@@ -29,8 +29,14 @@ from app.models.development_dispatch import (
 )
 from app.models.domain import Task
 from app.self_build.policy import digest
+from app.self_improvement.backlog_repository import ImprovementBacklogRepository
 
 POLICY_SOURCE_PATHS = (
+    "self_improvement/backlog_repository.py",
+    "self_improvement/backlog_selection.py",
+    "self_improvement/engine.py",
+    "models/improvement_backlog.py",
+    "models/self_improvement.py",
     "provider_configuration/bootstrap.py",
     "provider_configuration/runtime.py",
     "provider_configuration/repository.py",
@@ -203,6 +209,9 @@ class DevelopmentDispatchService:
             limits=limits,
             assembly_limits=AssemblyLimits.capture(self.app.state.context_assembler),
             policy_digest=POLICY_DIGEST,
+            improvement_evidence=ImprovementBacklogRepository.development_evidence_in_session(
+                session, row.task_id
+            ),
         )
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
         return row, provisional.model_copy(
@@ -255,6 +264,10 @@ class DevelopmentDispatchService:
             or plan.plan_hash != digest(plan.model_dump(mode="json", exclude={"plan_hash"}))
             or plan.task_id != stored.task_id
             or plan.task_fingerprint != fingerprint
+            or plan.improvement_evidence
+            != ImprovementBacklogRepository.development_evidence_in_session(
+                session, workspace_row.task_id
+            )
             or plan.actor_id != actor.actor_id
             or plan.workspace_id != workspace_row.id
             or plan.runtime_run_id != workspace_row.runtime_run_id

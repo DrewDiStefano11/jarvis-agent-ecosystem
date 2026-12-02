@@ -138,6 +138,7 @@ def test_executor_checks_current_endpoint_against_independent_admission():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("health_stop", [False, True])
+@pytest.mark.parametrize("workspace", [None, "improvement"], indirect=True)
 async def test_real_fixture_http_proposal_requires_native_source_approval_and_replays(
     development, health_stop
 ):
@@ -167,10 +168,23 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
 
         def do_GET(self):
             if health_stop:
-                from app.db.models import SystemStateRow
-
                 with app.state.repository.session_factory() as session, session.begin():
-                    session.get(SystemStateRow, 1).emergency_stop = True
+                    if admitted.plan.improvement_evidence:
+                        from app.self_improvement.repository import ImprovementRecordRow
+
+                        row = session.get(
+                            ImprovementRecordRow,
+                            admitted.plan.improvement_evidence.entry.baseline_id,
+                        )
+                        payload = json.loads(json.dumps(row.payload))
+                        payload["proposals"][0]["experiment"]["candidate_description"] = (
+                            "Changed after independent admission"
+                        )
+                        row.payload = payload
+                    else:
+                        from app.db.models import SystemStateRow
+
+                        session.get(SystemStateRow, 1).emergency_stop = True
             self.reply({"models": [{"name": "coding-model"}]})
 
         def do_POST(self):
@@ -218,6 +232,11 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
             preview.plan_hash,
         )
         assert admitted.plan.limits.local_endpoint == endpoint
+        if admitted.plan.task_id.startswith("task-improve-"):
+            assert admitted.plan.improvement_evidence is not None
+            assert admitted.plan.improvement_evidence.entry.task_id == admitted.plan.task_id
+        else:
+            assert "improvement_evidence" not in admitted.plan.model_dump(mode="json")
         args = (actor, context.workspace_id, authority, context.selection, "local-fixture-proposal")
         if health_stop:
             with pytest.raises(DomainError):
@@ -231,13 +250,21 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
         assert calls[0]["model"] == "coding-model" and "tools" not in calls[0]
         assert authority.lease_token not in json.dumps(calls)
         assert context.context_hash in json.dumps(calls)
+        if admitted.plan.improvement_evidence:
+            evidence = admitted.plan.improvement_evidence
+            assert evidence.proposal.experiment is not None
+            assert evidence.proposal.experiment.model_dump(mode="json")["primary"][0][
+                "observation_id"
+            ] in json.dumps(calls)
+            assert evidence.analysis_digest in json.dumps(calls)
+            assert "recorded-improvement-evidence" in json.dumps(calls)
         assert (target / "source.py").read_bytes() == b"value = 1\n" and not (
             target / "new.py"
         ).exists()
         assert await service.execute(*args) == result
         assert len(calls) == 1
         _, editing = dispatches.editing(actor, context.workspace_id, authority, result.dispatch_id)
-        grant_editing(app, actor, operator)
+        grant_editing(app, actor, operator, admitted.plan.task_id)
         mutation_plan = service.mutations.preview(actor, editing.record_id)
         approval = service.mutations.approve(
             operator,

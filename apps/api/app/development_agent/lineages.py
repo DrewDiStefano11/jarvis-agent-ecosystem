@@ -65,6 +65,7 @@ class DevelopmentLineageService:
         immutable = (
             "task_id",
             "task_fingerprint",
+            "improvement_evidence",
             "actor_id",
             "selection",
             "limits",
