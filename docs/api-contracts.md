@@ -683,3 +683,14 @@ Transport failure is `GUEST_CHANNEL_UNAVAILABLE`; it grants no execution authori
 The optional signed measurement guest_binding_digest binds complete guest command
 identity for no-I/O recovery and is omitted when absent, preserving legacy receipt
 signatures. Existing HTTP endpoints and response envelopes are unchanged.
+
+Protected original-command delivery also has no HTTP importer. Internal
+`ValidationJournalService.dispatch_guest_command` requires an acknowledged started
+step, exact current native authority, matching original capsule and protected
+enrollment. It appends a one-shot dispatch claim to audit/outbox before fixed native
+socket I/O; a claimed or uncertain command cannot be resent after restart.
+`SignedGuestCommand` contains only the exact binding, fixed action and short signed
+lifetime. Guest verification uses its protected local plan/capsule and the existing
+restricted executor. Delivery never counts as passing execution evidence. See
+[protected guest command delivery](protected-guest-command.md) for remaining host
+composition and acceptance requirements. Runtime registration stays disabled.
