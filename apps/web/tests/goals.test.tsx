@@ -7,6 +7,44 @@ const reply = (data: unknown) => ({ ok: true, json: async () => ({ data }) }) as
 beforeEach(() => sessionStorage.clear())
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
+test('follow-up parent is frozen with the exact retry body across reload and navigation', async () => {
+  const fetcher = vi.fn(async (_url, init) => {
+    if (init?.method === 'POST') throw new Error('Acknowledgement lost')
+    return reply(goal)
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const first = renderHook(() => useGoalsState())
+  await act(async () => { await first.result.current.open(goal.id) })
+  await act(async () => { await first.result.current.submit('Focus on electrical work', false, goal.id).catch(() => undefined) })
+  const original = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')![1]!
+  expect(JSON.parse(String(original.body)).continuedFromGoalId).toBe(goal.id)
+  first.unmount()
+  const second = renderHook(() => useGoalsState())
+  await act(async () => { await second.result.current.submit('Focus on electrical work', false, 'different-goal').catch(() => undefined) })
+  const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')
+  expect(posts[1]![1]!.body).toBe(original.body)
+  expect(posts[1]![1]!.headers).toEqual(original.headers)
+})
+
+test('a definitely missing follow-up parent releases the pending retry for correction', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404, json: async () => ({ error: { code: 'GOAL_NOT_FOUND', message: 'Saved goal not found' } }) })))
+  const { result } = renderHook(() => useGoalsState())
+  await act(async () => { await expect(result.current.submit('Continue the checklist', false, 'missing')).rejects.toThrow('Saved goal not found') })
+  expect(result.current.pending).toBeNull()
+  expect(sessionStorage.getItem('jarvis.goal.pending.v1')).toBeNull()
+  expect(result.current.error).toBe('Saved goal not found')
+})
+
+test('corrupted persisted follow-up scope never submits a standalone replacement', async () => {
+  sessionStorage.setItem('jarvis.goal.pending.v1', JSON.stringify({ key: 'follow-key', request: 'Continue the checklist', continuedFromGoalId: {} }))
+  const fetcher = vi.fn()
+  vi.stubGlobal('fetch', fetcher)
+  const { result } = renderHook(() => useGoalsState())
+  await act(async () => { await expect(result.current.submit('Continue the checklist')).rejects.toThrow(/scope is damaged/) })
+  expect(fetcher).not.toHaveBeenCalled()
+  expect(result.current.pending).not.toBeNull()
+})
+
 test('captured planning scope and actor survive policy changes and lost acknowledgement', async () => {
   let digest = 'a'.repeat(64)
   const fetcher = vi.fn(async (url, init) => {

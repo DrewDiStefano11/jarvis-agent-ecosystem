@@ -362,20 +362,36 @@ class GoalPlanningService:
                             "truncationAllowed": False,
                         },
                     }
+                ]
+                + [
+                    {
+                        "sourceId": "prior-goal-" + previous.id,
+                        "sourceType": "task_request",
+                        "trustLevel": "task_request",
+                        "title": "Earlier request",
+                        "content": previous.request,
+                        "contentHash": sha256(previous.request.encode()).hexdigest(),
+                        "metadata": {
+                            "projectId": task.projectId or "jarvis-agent-ecosystem",
+                            "approved": True,
+                            "inclusionPriority": index - len(goal.previousGoals),
+                            "truncationAllowed": True,
+                        },
+                    }
+                    for index, previous in enumerate(goal.previousGoals)
                 ],
             }
         )
-        assembly = self.app.state.context_assembler.assemble(task, body)
         providers = direct_providers(self.app.state.model_router)
+        models = tuple(
+            self.app.state.model_router.model_assignments.get(provider.name, {}).get("chat")
+            or provider.default_model
+            for provider in providers
+            if provider.default_model
+        )
         try:
-            validate_direct_assembly(
-                assembly,
-                tuple(
-                    self.app.state.model_router.model_assignments.get(provider.name, {}).get("chat")
-                    or provider.default_model
-                    for provider in providers
-                    if provider.default_model
-                ),
+            assembly = self._assemble_bounded_follow_up(
+                task, body, models, bool(goal.previousGoals)
             )
         except ValueError as error:
             raise DomainError("EXECUTION_BUDGET_EXCEEDED", str(error), 422) from None
@@ -465,6 +481,43 @@ class GoalPlanningService:
             )
 
         return effects
+
+    def _assemble_bounded_follow_up(self, task, body, models, has_history):
+        assembler = self.app.state.context_assembler
+        assembly = assembler.assemble(task, body)
+        try:
+            validate_direct_assembly(assembly, models)
+            return assembly
+        except ValueError:
+            if not has_history:
+                raise
+        # Fit optional history against the actual provider-visible request bound.
+        # Preserve current instructions exactly; the native manifest records all
+        # history truncations/exclusions. Included/truncated sources retain
+        # original hashes; excluded IDs resolve to immutable saved requests.
+        baseline = assembler.assemble(task, body.model_copy(update={"sources": body.sources[:1]}))
+        validate_direct_assembly(baseline, models)
+        minimum = baseline.report.estimatedInputTokens + body.policy.reservedOutputTokens + 32
+        maximum = body.policy.maximumContextTokens
+        best = None
+        while minimum <= maximum:
+            midpoint = (minimum + maximum) // 2
+            policy = body.policy.model_copy(update={"maximumContextTokens": midpoint})
+            candidate = assembler.assemble(task, body.model_copy(update={"policy": policy}))
+            try:
+                validate_direct_assembly(candidate, models)
+            except ValueError:
+                maximum = midpoint - 1
+            else:
+                best = candidate
+                minimum = midpoint + 1
+        if best is None:
+            # No contextual follow-up fits. Refuse rather than silently remove
+            # all historical sources or change the approved execution envelope.
+            raise ValueError(
+                "Earlier requests cannot fit the approved planning budget; shorten the follow-up or save a draft."
+            )
+        return best
 
     def admit(self, actor_id, goal_id):
         """Explicit submission/retry only; no background polling or new scheduler."""
