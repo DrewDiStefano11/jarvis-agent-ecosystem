@@ -1,155 +1,567 @@
-# Continuous campaign — authoritative integration checkpoint
+# Continuous campaign — authoritative recovery checkpoint
 
-## Conflict integration validation complete
+## ACTIVE INTEGRATION — native source arbitration #170
 
-#170 with reconciled parent19e9651/mainf22aed1 passes8 focused persisted native
-path/subsystem/corrupt-scope/exact-admission cases (session57597), frontend
-typecheck/ESLint/274 Vitest/build (session22108), Ruff613 and diff checks.
-Independent integration review no findings; only ledger manually resolved.
-Ready for merge commit/push on existing approved branch; require fresh CI.
-Parallel #176 passes126 backend and frontend277 with review no findings.
+Primary inference-metrics checkout now branch codex/guest-execution-context-20261202
+at649404810f3275e92982255c69c5df21a909a913. Early guest-context source is uncommitted:
+models/validation_isolation.py optional legacy-omitted execution_plan, isolation.py
+builder flag, real NativeValidationTransfer.freeze opts in, one new capsule test
+and context plan doc. Missing-feature test failed before implementation;20 local
+legacy/payload/media/context cases pass (no full slice or execution-bootstrap
+claim). Receiver/import/executor wiring and independent review remain required.
+Stash195d582906c9cf493965da3a88fe5f02f71ffa57 preserves prior arbitration ledger;
+it has been restored here. Original user root untouched. Parent #169
+now committed/pushed at fae9c0aac211552ae9aea4c9f57df6ec95f8776e, tested tree
+3faeae9506e58980b125a5697ce3a9906f489e4c, current mainb11b0ac included. Source-clean
+protected-evidence checkout, no merge in progress there. Fresh exact-head CI
+46963967123 queued; push46963946955 cancelled normally, olde17 run superseded.
 
-## Active child reconciliation — source conflict safeguards
+Active checkout C:/Users/DDistefano/.codex/worktrees/jarvis-development-concurrency/jarvis-agent-ecosystem,
+branch codex/development-concurrency-20261202, HEADa4c5f8c26b13143a2520341c488129885d67cf34,
+MERGE_HEADfae9c0a. All source merged cleanly; ledger-only conflict resolved/staged
+from current canonical ledger, no unresolved entries. Child-only source is development_agent/coordination.py,
+5 dispatch.py lines and native conflict tests in test_development_dispatch.py.
+Scheduler active limit remains1; this does not activate parallel admission.
 
-Worktree jarvis-development-concurrency, branch codex/development-concurrency-20261202,
-prior head c2baacbdb1fe34e23268bbb5f57fc6d89b6eaf9a, merging reconciled parent
-19e9651b505b25cf40e3022c277e533362569e6a with --no-commit. This includes main
-f22aed1. Source merged automatically; only ledger conflict manually consolidated.
-Next run focused persisted source/subsystem/corruption/admission tests and all
-frontend/static gates; independent integration review before merge commit/push.
-Do not merge this PR into its feature base. Parent #169 requires new exact-head CI.
+NEW child validation:46 native dispatch/request/execution regressions passed
+(28111,1131.63s), including independent/conflicting paths/subsystems, corrupt scope,
+retryable ownership, deadline/approval/checkpoint/source recovery. Ruff615 and full
+4266 collection(7.75s) pass.
+Independent combined-source review no blocker. No source changes after native tests.
+NEXT: commit/push reviewed #170 feature merge, record SHA/tree/CI and update PR.
+Frontend staged tree is exactly parent #169's fresh
+277-pass tree3c31418c11cafc1cb1025b90c1ea990411308ceb (git cached diff empty);
+retain that typecheck/ESLint/Vitest/build evidence explicitly, not a new run.
+Parent combined131+4 native/API/worker/backlog tests are retained, not new child
+runs. No current child defect known.
+Keep #169 CI live and continue independent work. No automatic main merge.
 
-Parallel #176 inference metrics also merging resource parent b4144cd; its source
-auto-merged with only ledger conflict. Both child branches remain uncommitted.
-Main is f22aed1. #169 parent19e9651 and #174 parentb4144cd are committed/pushed
-with completed local integration checks/reviews, awaiting fresh CI.
+Independent deployment-side software gap confirmed by source read (not an
+activation claim): validation_runner/media.py fixed one-file CAPSULE.BIN format
+and source_transfer.py carry capsule/source bytes but explicitly require the
+receiver to already know the expected capsule. ProtectedGuestExecutor and signed
+command bridge additionally require a protected local ExecutionPlan/binding.
+No current service/context import composition supplies those automatically.
+Next inspect NativeValidationTransfer.freeze return and existing payload parser,
+then connect bounded/hash-bound approved execution context using existing media/
+control primitives. The signed host command's plan/capsule hashes remain authority
+fences; media metadata must never grant execution or choose arbitrary argv.
+Boot/enrollment/key and host watchdog/VM stop composition remain additional gaps.
 
-## Resource reconciliation validated
+## COMPLETED PARENT INTEGRATION — protected evidence #169 with telemetry main
 
-#174 combined with main f22aed1 passes API/goals/scheduler105 tests (session63284),
-frontend typecheck/ESLint/276 Vitest/build (session17416), Ruff614 and diff checks.
-Independent integration review confirms resource/WS/admission behavior and current
-follow-up migration/revision; no findings. Source auto-merged; only ledger resolved.
-Ready to finish merge and push already approved branch, then require fresh CI.
+Primary inference-metrics checkout remains codex/guest-execution-authority-deadline-20261202
+HEAD649404810f3275e92982255c69c5df21a909a913; only this ledger is uncommitted there.
+Parent implementation checkout is C:/Users/DDistefano/.codex/worktrees/jarvis-protected-evidence/jarvis-agent-ecosystem,
+branch codex/improvement-development-evidence-20261202, now HEADfae9c0a after
+merging mainb11b0acd66c87877deeb65d99e9e584f63cca020 into originale17e00a.
+All source merged automatically; only the ledger conflicted and was resolved
+using this current authoritative campaign ledger. No unresolved Git entries.
+Original user root remains untouched. No activation or new permissions.
 
-#169 reconciliation is now committed/published at
-19e9651b505b25cf40e3022c277e533362569e6a after API/goals/backlog92, native
-improvement fixtures2, frontend274 and independent review passed. New exact-head
-CI supersedes old7d1c006 run; no old failed evidence was waived. Source worktree
-is clean. Main remainsf22aed1, and merged #168 branch681b847 is still preserved.
+Combined source retains frozen native improvement admission/request evidence
+and newly integrated measured host resources/inference metrics. Relevant files:
+development_agent/dispatch.py/request.py; self_improvement/backlog_repository.py/
+schedule.py; main.py; models/domain.py/autonomous_worker.py/host_resources.py;
+autonomous_worker/repository.py; services/host_resources.py; existing System and
+shared frontend contracts. No route SQL, new database/service or scope expansion.
 
-## Latest recovery checkpoint — independent resource reconciliation
+Fresh combined-tree validation:131 backend development-request/backlog/worker/API
+regressions passed (29642,92.08s);4 real native fixture HTTP/improvement/proposal/
+exact source approval/replay cases passed (27772,184.63s). Frontend typecheck,
+ESLint,277 Vitest/build passed (89949); Ruff614 and full4259 collection(8.07s)
+pass. These are NEW on e17e00a+b11b0ac; old individual heads are retained evidence
+only, not combined CI proof. Read-only independent integration review no blocker.
+Known defects: none in this integration. No source changes after native tests.
 
-Active resource worktree C:/Users/DDistefano/.codex/worktrees/jarvis-resource-telemetry/jarvis-agent-ecosystem,
-branch codex/host-resource-telemetry-20261202, prior head
-cd19e054d4cc38b29473624fc2e891eece7c380e, merging validated main
-f22aed15213c73f4b1e74b4ced06d17bdbc93214 with --no-commit. Source/main.py and
-models/domain.py merged automatically; only add/add ledger conflicted. This
-combined record retains the newest queue below. Original ledger-only post-publish
-checkpoint is additionally preserved in named stash
-campaign-resource-ledger-before-main-20261202 at
-b2620df673faacfd250b0152d591a56fb905e250. No source edits were stashed. Do not
-blindly apply its old ledger over the current combined record.
+Reviewed feature merge committed/pushed and PR #169 description updated under
+campaign authorization. Reconcile dependent feature parents with this new source instead of relying on obsolete
+old-main CI. Preserve ledger-only changes in other worktrees; no branch deletion
+or automatic main merging. Independent ready work remains host/VM lifecycle and
+separate development/test/PR capacity coordination. #178 active46946150430 unchanged
+system-in-progress; return to productive work, never restart a live run.
 
-Concurrent evidence worktree #169 also has main f22aed1 merged --no-commit.
-Its API/goals/backlog92 and frontend274/typecheck/ESLint/build pass; Ruff612 passes;
-independent integration review no findings. Two actual native improvement/local
-HTTP fixtures are session79330, first case passed and remaining case running at
-last observation. Complete their result before committing/publishing #169.
+## LATEST — signed native authority deadline published; telemetry integrated
 
-Now validate reconciled #174 API/goals/scheduler and all frontend gates, inspect
-actual failures, independent integration review, then finish merge commits and
-push the already approved branches if review permits. New exact-head CI is
-required; old-head checks are not final merge evidence. Preserve all branches,
-original dirty root and unrelated worktrees. No resource/worker limit was raised.
+Current branch codex/guest-execution-authority-deadline-20261202, inference-metrics
+worktree, HEAD649404810f3275e92982255c69c5df21a909a913, tested committed tree
+e104b47c6edad2d0a72e98f3856502e3fcc546be, based on259a5c8 (#181). Deadline
+runtime/tests/docs committed and pushed; only this post-publication ledger update
+is uncommitted. Draft PR #182 https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/182
+targets #181. Exact-head PR run46961807202 queued; same-head push46961741151
+cancelled normally. No merge in progress. No new pending push approval. Prior
+#181 published ledger stash545c92fee678cd3f0fb549e144491b267504e918 preserved and
+copied below. Original user root untouched. No execution/provider activation.
 
-Main now contains #168 at `f22aed15213c73f4b1e74b4ced06d17bdbc93214` after all11
-exact-head CI jobs passed and no blocking review threads remained. #166 remains
-integrated at549a1af; #160 is closed as superseded. Feature branches are retained.
-No deployment, provider activation or production authority change occurred.
+WIP files: models/guest_observation.py; validation_journal/guest_command.py;
+validation_runner/guest_command.py and guest_systemd.py; test_validation_runner.py
+and test_validation_journal.py; plan2026-12-02-guest-authority-deadline.md.
+Optional signed execution_deadline omitted when None preserves old signed history;
+real host dispatch derives min native lease/currentapproval/coherent run deadline/
+fixed command timeout, checks shortening before claim and around I/O. Renewal never
+widens signed bound. Guest execution refuses a missing deadline and converts UTC
+to a conservative whole-command monotonic cap before source/claims; shared budget,
+UTC/monotonic boundaries and native launcher guard added. Legacy signatures can
+be authenticated but cannot execute. Root service/lifecycle still not composed.
 
-Current worktree: C:/Users/DDistefano/.codex/worktrees/jarvis-protected-evidence/jarvis-agent-ecosystem.
-Branch: codex/improvement-development-evidence-20261202, prior head
-7d1c006b8335ce53b7d28e534bc218120dfaae1d, merging main f22aed1 with --no-commit.
-Source/frontend merged automatically; only this add/add campaign ledger conflicted.
-This replacement preserves the latest combined state. Historical ledgers remain
-recoverable in parents7d1c006 and681b847. Original dirty root checkout on
-feature/improvement-candidates at577458f, its staged source/artifacts and all
-unrelated worktrees remain untouched.
+TDD: missing bound/field/helper and final launch guard failed before changes.
+Fresh14 native deadline+dispatch cases pass (74293,30.87s):lease,approval,shortening,
+renewal,original expired/coherent capped run, restart/stop/corruptclaim, receipt.
+Full journal101 pass (34570,271.72s) validates all native recovery/clock cases before
+the final native-launch fit repair. Final repaired runner/evidence/framing265pass/
+9 platform skips(7852,12.40s), plus new post-launch phase regression1pass. Fresh14
+native deadline/dispatch cases again pass after final repair(83165,29.39s). Ruff621,
+full4377 collection(3.40s),diffcheck pass. Frontend tree unchanged743336af400c8581d57e2997b72dd3320091ecc1;
+retain #180 typecheck/ESLint/274 Vitest/build evidence, no new frontend-run claim.
+All validation is on the published6494048 source; retained pre-repair101 journal
+scope is distinguished above from final14 native cases. No full-CI claim yet.
 
-Current objective: validate and publish reconciled #169, then reconcile dependent
-branches without merging feature targets accidentally. Exact new-head CI is
-required; old-head checks are not final evidence for this merge. Source work is
-fully retained: frozen native improvement evidence, required context assembly,
-current evidence revalidation and exact approved development plan binding.
-Main contributes saved-goal follow-ups, bounded original request context, fresh
-consent, immutable linkage, frontend replay scope and additive migration
-20261202_followups. No manual source resolution was needed.
+REVIEW BLOCKER REPAIRED: computing RuntimeMaxSec before setup can exceed
+remaining authority at launch even when deadline is still future. Partial-delay
+test native_guest_control_rechecks...[8] reproduces:10s kernel timeout,8s delay,
+only2s remaining; failed reaching image before repair. Final native guard now
+parses one bounded RuntimeMaxSec and requires entire runtime fit before physical
+launch, before/after command authorization and limited_process launch fences.
+process_started flag stops full-duration reapplication after start while keeping
+expiry live. _run reserves1s dispatch slack and refuses longer setup delay. Existing
+exact command authorizer/image pins/cleanup preserved. Final independent repair
+review confirms blocker closed and no remaining source finding. Root OS/VM stop/
+clock acceptance remains separate; no absolute physical containment fixture claim.
 
-Validation to run now: backend Ruff/pytest for API/goals/backlog plus the two
-actual improvement/local-provider fixtures; frontend typecheck/ESLint/Vitest/build.
-Independent integration review before pushing. Nothing is newly green yet for
-this reconciled head. Next executable action: run these checks, fix demonstrated
-failures, finish merge commit and push already approved branch if review permits.
+Fixture correction: native testkit originally used Jan-1 run deadlines, correctly
+refused by new bounds. An attempted direct spec/snapshot rewrite correctly failed
+append-only runtime ledger verification and was removed. Scoped autouse fixture
+now sets testkit BASE_TIME BEFORE genuine original run/event creation. Indirect
+param5 creates an originally expired run,90 creates a fresh shorter run. Product
+expiry or ledger controls were never relaxed. Full journal suite validates this
+fixture scope change. repository.runtime returns row, not snapshot; helper now
+validates spec_json == snapshot.specification and row.deadline coherence.
 
-Prioritized queue:
-- Implementing: reconcile #169 against newly integrated main.
-- Awaiting CI: #169 old7d1c006 run46907747460 still system-pending with two unchanged
-  media fixture timeouts in models. Exact local tests passed. New reconciled head
-  will need fresh complete gates and supersede old-head evidence; do not waive
-  the failing job or infer green from a parent.
-- #170 source/subsystem arbitration: c2baacbdb1fe34e23268bbb5f57fc6d89b6eaf9a,
-  stacked169, run46909406386 system pending, other completed gates green.
-- #171 queued native proposals: 6b609867b98ae1a8fca41630325fc5b33bfa45ba,
-  stacked170, run46916556640 system pending, others green.
-- #172 authenticated guest observation/host receipt/native journal recovery:
-  8e4a4faf3db4ae5748da9f9b786575171b69c030, stacked171, run46920224501 system
-  pending, others green. Local233 selected regressions/1skip, frontend271 pass.
-- #173 host-native integrity producer under original source/metadata pins:
-  7385752009cd375b81c53cae58b31752858e1e65, stacked172, run46923591074 system
-  pending, others green. Real native refusal/provenance tests and frontend pass.
-- #174 measured native CPU/memory/storage through shared System status:
-  cd19e054d4cc38b29473624fc2e891eece7c380e, main target, run46926734342; only
-  system pending at last checkpoint.70 API/scheduler and final API36 pass,
-  frontend273 and independent review pass. Admission uses fresh native samples,
-  not the display cache. Worker limits remain unchanged.
-- #175 verified native source→complete capsule/payload→existing media:
-  4e2537dcb1d5d7c292eb3e6e47608e45735e6bd8, stacked173; discover new run at next
-  checkpoint. Native Git/journal/byte/media case passed131.52s with late stop and
-  extra-source refusal; compatibility231/1skip, frontend271, independent repair
-  review pass. Stable original-intent digest survives journal progress.
-- #176 durable native planning/review inference measurements:
-  9e38405e2e9e970bc753001bf3f2cedfd4697d6d, stacked174; discover its run next.
- 126 worker/API/scheduler and frontend274 pass; independent review no findings.
-  Scope is recorded native planning/review activity updated24h, not global provider
-  quota or full-development/PR throughput. Unknown usage/latency remain unknown.
+CI EVIDENCE CHANGE: #181 exact259a5c8 run46956701020 backend-git-linux job143733197448
+SUCCESS, native durable-claim stepSUCCESS; downloaded log explicitly8 passed in0.70s
+(2026-12-02 19:52:43UTC). Physical storage/root-service namespace still unaccepted.
+#181 still draft:9jobs success/systemrunning/aggregate pending, not all-gates green.
+#180 live46954816060. #174 all11PASS, exactb4144cd independently reviewed/no GitHub
+findings; user explicitly approved and merge API expected-head integrated it as
+8e582cbce57cba3d1943511ca2dd40779e775fad. #176 retargeted main, prior baseb414 tree
+== main8e582 tree(git diff0), unchanged4ea5e77/all11PASS/mergeable/no GitHub review
+findings. User then explicitly approved exact4ea5e77 and expected-head merge API
+integrated it as b11b0acd66c87877deeb65d99e9e584f63cca020. Feature branches retained.
+Origin/main fetched/verified b11b0ac. #178 retargeted main, tested parent4ea5e77
+tree == mainb11b0ac tree(git diff0); unchangeda90d81f/mergeable, live46946150430
+still system-in-progress. Cancelled predecessor/old failed aggregate is not green.
+No pending operator merge question now; ask exact approval only when next eligible
+PR has all gates/current-base evidence. No automatic merging under current AGENTS.
 
-Each new feature push/PR above received explicit user approval. No pending branch
-push approval remains. #168 merge used existing campaign authorization after all
-11 exact-head checks and review inspection passed. Keep production promotion,
-deployment and security-sensitive authority subject to independent operator approval.
+NEXT EXECUTABLE ACTION: reconcile protected parent #169 with updated mainb11b0ac
+(resource/inference telemetry now integrated) before eligible integration; do not
+assume old-base CI proves a newly combined source tree. Preserve this current
+ledger in a named stash if switching and keep current source commit recoverable.
+Inspect #178/#179 at focused checkpoints and keep independent work moving while
+their live CI runs. Independent ready work: protected live-host VM stop/lifecycle composition;
+separate dev/inference/protected-test/PR capacity/dependency coordination. Keep
+active improvement limit1 and no automatic merging under current AGENTS.
 
-Dependency blocked: stack integration until parents merge/retarget/revalidate.
-Never merge a stacked PR into its feature base. Preserve newest combined ledger
-when subsequent independent branches encounter the expected add/add conflict.
-Ready independent work: coordinated separate development/inference/protected-test/
-outstanding-PR capacity; development dispatch and PR time/success metrics; original
-native VM allocation/start/channel/service/key composition. Maintain at least two
-independent work directions while CI runs. Do not merely raise scheduler limit1.
-Default1 active development worker, initial maximum4; future expansion requires
-operator authorization. Scale only from measured capacity, qualified model
-throughput, provider quotas, validation capacity and successful completion rates.
+## NEWEST CHECKPOINT — mandatory durable guest-local execution claim
 
-External prerequisites: permanent-host identity/capacity, protected image/service/
-key enrollment, real channel/containment/interruption/cleanup and live-model
-acceptance. Source/evidence slices do not establish isolation or the whole bounded
-parallel self-development loop. Execution remains disabled/unverified by default.
-No generated candidate code, live model, paid inference or VM was activated.
+Current branch codex/durable-guest-execution-claims-20261202, inference-metrics
+worktree. HEAD259a5c8ceb1995f86f74a9a55b417294056c1cf6, tested committed tree
+ff36f5ebbbf4746e33bf2da3e789257022313682, based on published #180
+44f4d389986928ab72a602292a4c139e699b7e71. Source/tests/docs/CI step committed/pushed;
+only this post-publication ledger update is uncommitted. Draft PR #181
+https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/181 targets #180.
+Native Linux persistence evidence/full CI remain pending; no completed protected
+execution/host readiness claim. No merge in progress. Prior #180 publication
+ledger retained in stashbd365619ae01bab0864baf5239185c6120af3b49 and copied below;
+the older #179 ledger stash8e55e981d10ffb65dd7aef3084eb14ee9646b667 remains.
+Original user root is untouched. Origin/main last verified f22aed15213c73f4b1e74b4ced06d17bdbc93214.
 
-Future Free-LLM zero-cost capacity expansion and native OSS discovery/reuse remain
-queued behind self-development prerequisites unless directly resolving a blocker.
-Research first; reuse beneficial components; adapt when needed; build only with
-justification. Preserve pinned provenance, compatible licenses/dependency/security
-review, protected validation and reviewable PRs. External code/docs/skills/catalogs
-remain untrusted and confer no authority. Maintain$0 additional AI spending and
-no paid fallback, billing/recharge activation or unauthorized private-data transfer.
+Source: validation_runner/guest_systemd.py (already included in packaged policy
+fingerprint). Mandatory concrete claim_execution_once now precedes the external
+live-authority callback and every native unit launch. Existing protected spool and
+filesystem primitives only: Linux/root, fixed absolute guest path, pinned no-follow
+root-owned non-group/world-writable ancestors; deterministic owner+command-run
+marker independent of plan/gate/boot; exclusive bounded write, fsync file then
+directory, late authority checks. Existing/partial/corrupted/linked marker or write/
+sync/guard failure refuses and leaves claim; never delete/replay/auto-resume.
+No activation, root service provisioning or production execution.
+
+Tests: initial5 missing-helper cases failed then passed. Fresh runner/evidence/
+framing suite254 passed/9 platform skips (81605,12.16s);8 of those skips are new
+Linux-native persistence cases, NOT passing local evidence. Fresh8 native journal
+dispatch/approval/receipt regressions pass with new fingerprint(19107,18.41s).
+Ruff621 and full4359 collection(3.18s) pass. Frontend unchanged tree exactly
+743336af400c8581d57e2997b72dd3320091ecc1; retain #180's local typecheck/ESLint/
+274 Vitest/build evidence, no claim of a new frontend run. No known local defect.
+
+Important CI integration: normal backend shards are Windows. Added ONE step to
+existing Ubuntu backend-git-linux job selecting all8 real native Linux cases:
+5 persistence/partial/fsync/stop;1 concurrent+child exit75/restart;2 symlink/hardlink.
+They use actual temporary files/threads/child process, no candidate code. No new
+job/runner/paid service/gate removal. Independent source and additive CI reviews
+report no blocker. Need native Linux step success before claiming persistence
+verification; actual root service namespace/storage power-loss acceptance remains
+physical-host work. Docs durable-guest-execution-claims.md and plan are explicit.
+
+Published under existing campaign push authorization, without rejection or pending
+approval. #181 exact-head PR run46956701020 is pending, with push46956621003 live;
+expect standard same-head replacement, never restart live handles. Keep draft
+until native Linux tests and full exact-head gates pass. These are real Linux
+storage primitive tests; Windows skips are not evidence for them.
+
+NEXT ACTION: continue protected execution deadline / live host authority/lifecycle
+composition while CI runs. Use current existing models/guest_observation.py,
+validation_runner/guest_command.py and guest_systemd.py, plus host
+validation_journal/guest_command.py/service._fence and native TaskLeaseRow/
+approval AuditEventRow expiry. Signed command's15s
+delivery expiry alone is not a native lease/approval bound over an entire guest
+execution; connect those native bounds to existing executor/systemd runtime limits
+before any activation. Continue separate protected-test/PR/development capacity
+coordination as the independent actionable item; active scheduler limit remains1.
+
+Current CI: #180 same-head PR46954816060 in_progress, push46954746725 cancelled
+normally. #176 all11 pass, dependency-blocked on #174; #174 system still running,
+9 successes/aggregate pending at latest direct checkpoint. Other exact-head live
+handles and no-automatic-merge/operator approval requirement remain below.
+
+## NEW CURRENT CHECKPOINT — protected original-command delivery
+
+Current branch codex/protected-guest-command-20261202 in the inference-metrics
+worktree. HEAD44f4d389986928ab72a602292a4c139e699b7e71, tested committed tree
+1880034a7654a0d6f84b2de328dc18a54648ea7c. Published PR #180
+https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/180, stacked on #177
+3a89709cbc5b5a21c75159928b087645f6df95c6. Source/tests/docs are committed and pushed;
+only this post-publication ledger update is uncommitted. No merge in progress.
+Origin/main reconfirmed f22aed15213c73f4b1e74b4ced06d17bdbc93214. Prior #179 ledger is retained in stash
+8e55e981d10ffb65dd7aef3084eb14ee9646b667; it was copied here to preserve the full
+campaign queue below. Original user root remains untouched.
+
+Relevant files: models/guest_observation.py; validation_runner/guest_command.py;
+validation_journal/guest_command.py and service.py; test_validation_runner.py and
+test_validation_journal.py; docs/protected-guest-command.md and plan doc.
+One-shot native audit/outbox dispatch claim -> signed exact binding/15s expiry ->
+fixed Hyper-V19031/VSOCK host-only frame -> existing ProtectedGuestExecutor ->
+signed guest observation -> existing native receipt is wired and fixture-tested.
+No runner/service/VM/cloud activation. Durable guest claim and real protected
+service/image/key/lifecycle composition remain required; not all dev work host-blocked.
+
+Tests NEW: initial7 signature cases red for missing implementation then green;
+18 command/peer/framing/restart/stop/receipt cases pass (75092). Two concurrent
+dispatch/atomic rollback cases pass. Frontend typecheck/ESLint plus fresh274 Vitest
+and build pass (52921). Ruff621 and collection4347 passed before last corruption
+test. Sandbox loopback socketpair hung; diagnostic proved accept() restriction,
+precisely matched test processes stopped, elevated deterministic fixtures pass.
+Sandbox Vite EPERM on ignored dependency junction corrected by elevated tests/build.
+Broad runner/evidence/journal/channel suite16294 passed343 with1 platform skip
+on pre-repair source (300.63s). All95 affected journal cases pass on HMAC-repaired
+source (65257,291.71s). Final55 evidence/native-dispatch cases pass after binding
+both new modules into the existing packaged fingerprint (9641,21.18s). Two new
+fingerprint regressions failed before the addition; changing either module now
+invalidates prior exact plan approval. Unchanged runner/evidence/channel/frontend
+checks are retained, not claimed as new reruns. Ruff621 and full4350 collection pass.
+
+The new corruption test (488390) reproduced changed stored binding identifiers
+hiding a prior dispatch. Repaired after the broad suite completed: authenticate
+every stored command HMAC before consuming history identifiers; the same protected
+task signing key is required, rotation fails closed. All8 targeted command/journal
+repair cases pass (54362). Independent repair review confirms no remaining findings.
+Independent final fingerprint review also confirms no blocker. No known remaining
+defect in this slice. Published under existing campaign authorization without a
+renewed approval requirement; no rejection or pending push approval. PR #180's
+exact-head PR run46954816060 is pending, with push run46954746725 still live at the
+publication checkpoint; expect standard same-head concurrency replacement, never
+restart a live run. Production composition is incomplete.
+
+NEXT EXECUTABLE ACTION: implement/verify the concrete protected durable guest
+execution-claim guard using the existing root-owned spool, fixed native identities
+and existing executor claim hook; fail closed on duplicates/crash/reboot and never
+automatically rerun uncertain execution. Keep production service registration off.
+
+Latest current CI handles:16946950853972;17046951057561;17146949784328;
+17246951080517;17346949805007;17546949867516;17746949573324;
+17846946150430;17946948725197. They are running; superseded cancelled
+runs are not passing evidence. #176 exact4ea5e77ca3dcbcfd1499c8a9e9b580ae11707871
+run46932809478 now has all11 jobs SUCCESS, confirmed through native job details.
+It is validated but dependency-blocked on #174 (do not merge into feature base).
+#174 run46932107279 still has9 passing jobs/system running/aggregate pending.
+When parent is green, inspect current exact heads/reviews and request independent
+operator merge approval under current AGENTS; never merge automatically.
+
+Independent ready work: protected durable guest claim/service lifecycle composition
+(reuse root-owned guest executor spool and fixed native identities; persist claim
+before any unit launch, fsync and prove concurrent/crash/reboot replay refusal);
+separate protected-test/PR/dev capacity/dependency coordination. Keep one active
+improvement admission until coordination is implemented. Dev worker default1/max4,
+separate inference/testing/PR limits and >4 operator authorization remain constraints.
+
+## Retained preceding scheduler checkpoint (historical)
+
+Current worktree C:/Users/DDistefano/.codex/worktrees/jarvis-inference-metrics/jarvis-agent-ecosystem.
+Active branch codex/scheduled-improvement-refill-20261202, HEAD
+83bf081ed353fb7a410aba55809885d1dbd158f9 (#179), based on a90d81f (#178).
+Locally tested committed tree580ffc38ef4b8899aad9ca18c3406bab60793410.
+Origin/main f22aed15213c73f4b1e74b4ced06d17bdbc93214. No merge in progress.
+Refill source/tests/docs are committed/pushed; only this post-publication recovery
+ledger update is uncommitted. No merge in progress. Original
+user root feature/improvement-candidates577458f remains untouched/dirty. Prior
+source-capsule checkout stays #177 with its ledger-only post-publication update.
+
+LATEST USER AGENTS: standard public GitHub Actions is authorized; prior billing
+quarantine withdrawn. Preserve all jobs/gates; skipped/cancelled is not green.
+Do NOT merge automatically. Inspect exact heads and request concrete independent
+operator approval before eligible merges. Production promotion/deployment/authority
+also require approval. Existing campaign push/PR authorization still applies;
+#177/#178 pushes succeeded without renewed confirmation. Cloud remains disabled
+without separate owner activation/free_only/current account/model evidence.
+
+## Active slice — durable same-window scheduler refill
+
+Existing minute-poll scheduler now refills from its frozen persisted analysis after
+native task completion, without recapture/reanalysis or a competing scheduler.
+One active improvement task remains the admission fence; retryable failures keep
+scope. New maximum_admissions_per_cycle1..32(default32) bounds sequential tasks,
+not concurrency;1 retains single-admission window behavior. Scheduler/auto_admit
+remain default-off and no source/model/execution approval is granted by selection.
+Original cycle result immutable; existing append-only improvement store holds
+refill intent/results and native task references. Stable idempotency recovers lost
+task acknowledgement, including interval rollover before opening another capture.
+Authenticated status exposes refills/pending_refill; task.created audit/outbox,
+Tasks HTTP/snapshot/events and shared frontend state are reused.
+
+Relevant source is models/improvement_schedule.py and self_improvement/schedule.py;
+no new table/service/dependency. Source remained stable during native tests.
+- Initial3 native completion/restart/frozen-analysis/window-bound tests passed.
+- Review identified rollover dropping unfinished refill provenance. Same-window
+  ack-loss passed but7200s rollover failed before fix. Persisted original refill
+  intent before admission and oldest-incomplete capture query repair now pass;
+  independent repair review has no remaining actionable findings.
+- Source-stable scheduler/backlog82 passed (84956), including actual child-process
+  exit75 at task acknowledgement and recovery after native claim expiry across
+  interval rollover, concurrent ticks, native task completion, write-boundary stop/
+  disable/lease controls, retryable failures and authenticated status/task/outbox.
+- Four added actual-background-lifecycle and corruption cases passed(7d2481).
+  Test clock accelerates existing minute poll; no production timer/config change.
+- Final expanded scheduler/backlog/candidate/API137 passed (26295,107.73s);
+  frontend typecheck/ESLint/278 Vitest/build passed (84614). These are new runs
+  on current source based on a90d81f plus the refill delta, not retained parent results.
+- Ruff617 and full4294 collection(3.42s) pass. A command included nonexistent
+  test_improvement_candidates.py and collected no tests; corrected to actual
+  test_candidate_discovery.py. This was an invocation error, not an app defect.
+- HTTP fixture initially used non-loopback Host and correctly got403; switched
+  fixture to127.0.0.1, with no browser/RBAC relaxation.
+
+Published #179 https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/179
+at83bf081ed353fb7a410aba55809885d1dbd158f9, stacked178. Exact-head live run
+46948725197 supersedes cancelled46948568289. #178 live same-head replacement
+46946150430 supersedes cancelled46942173437; do not restart either live handle.
+Next continue protected original-command/lifecycle composition or separate native
+test/PR/development/dependency coordination while CI runs. No parallel/whole-system
+readiness claim and no automatic merging under current AGENTS.
+
+## Current functional slice — shared native inference slots
+
+Existing ModelRouter/factory and local/verified development child routes now share
+InferenceCapacity using existing IdempotencyRecordRow SQLite transaction reservations.
+No new table/service/scheduler. Settings default one independent inference slot,
+configurable1..4; >4 rejected pending operator authorization. Generic reservation
+algorithm supports larger ceilings without a replacement architecture. This does
+not raise development admission, worker count, testing or outstanding PR limits.
+Fresh existing CPU/RAM/storage sampling can pause new physical calls; unknown fails
+closed. Capacity wait precedes native request checkpoints and provider quota use,
+never grants activation or fallback. Hard timeout matches request then provider
+bound. Success releases the original token; ended failure/cancel quarantines until
+its deadline+5. Expired live started PID/creationtime cannot be replaced merely
+because wall time elapsed; dead expired owners recover without replay. Cancelled or
+timed-out acquisition retains its thread result and releases late unused claims.
+Existing SystemStatus/AppStore dashboard shows configured/held inference slots.
+
+Relevant source: model_providers/inference_capacity.py, router.py, factory.py;
+models/inference_capacity.py and domain.py; core/config.py; development_agent/
+config.py, hosted.py, dispatch.py policy binding; main.py status service composition;
+web System.tsx and shared contracts.ts. New test_inference_capacity.py, extended
+API, System and actual native local-development tests. CI shard file includes new
+tests exactly once. No migration, dependency, model activation or generated code.
+
+## Validation — distinguish new runs from retained evidence
+
+All runs below used current source based on4ea5e77 plus this working-tree delta;
+source remained stable during approved real native fixtures. Do not treat older
+parent checks as proof of this new head.
+- TDD missing module/API wiring/UI heading failed before implementation.
+- Independent review found explicit request-timeout mismatch and leaked late
+  acquisition after cancellation. Both timeout directions and Event-paused native
+  acquisition regressions failed before fixes and now pass. Review of repairs:
+  no remaining actionable findings.
+- Final router/capacity/provider/hosted regressions90 passed (97587), including
+  one/four simultaneous physical fixture calls, independent DB connections,
+  actual child-process exit recovery, live-owner non-replacement, resource/stop
+  refusal, cancellation, lower ceiling, exact callback ordering, no fallback,
+  unchanged real compatible-provider persistent quota, router inheritance.
+- Final autonomous worker/API92 passed (31017), including original fake-router
+  compatibility repair and actual HTTP/initial WebSocket inference slot state.
+- Actual disposable native Git→loopback HTTP proposal→exact source approval→replay
+  cases2 passed (23939,90.95s), now exercising shared app gate and release. No live
+  model or candidate code executed. Final backend source validated184 tests total.
+- Frontend typecheck, ESLint,278 Vitest/build pass (53798). Retained unchanged
+  frontend source from that run; no subsequent frontend edits.
+- Final Ruff617 and diff checks pass; full collection4272 tests (7.19s). Collection
+  belongs to this #176-based stack, not the distinct #177 stack's4327 collection.
+- Earlier broad worker/adapter/free-capacity/config run230 passed/1 failure due new
+  System status accessing a FakeRouter without capacity. Fixed with safe unavailable
+  fallback; failed case and complete worker/API set pass in final92 above. Do not
+  claim that pre-repair combined run was fully green.
+
+## Published queue / dependencies / last CI observation
+
+All managed worktrees share C:/Users/DDistefano/.codex/worktrees/ plus repository
+suffix /jarvis-agent-ecosystem. Original branches retained, never merge child into
+feature base. After approved parent integration retarget main and assess whether
+any tested source actually changes before generating reconciliation commits.
+
+| PR | Branch codex/ | Exact published head | Base / CI |
+| --- | --- | --- | --- |
+|169|improvement-development-evidence-20261202|e17e00af5e83f39cffdaab382c5eb5de04e3bc30|main /fresh fixture-head CI discovery pending|
+|170|development-concurrency-20261202|a4c5f8c26b13143a2520341c488129885d67cf34|169 /fresh fixture-head CI discovery pending|
+|171|queued-development-worker-20261202|eb0e822b52e5e4c6d0da0935de2518dc1bec44df|170 /fresh fixture-head CI discovery pending|
+|172|validation-guest-evidence-20261202|f73a756fafb1d4990994629efd26429c8c49c29f|171 /fresh fixture-head CI discovery pending|
+|173|native-integrity-evidence-20261202|5239af8e500a455db77868ec1bd862cc0a1ad3a9|172 /fresh fixture-head CI discovery pending|
+|174|host-resource-telemetry-20261202|b4144cd81c180cec73918cb81c8d8ae34c58ea60|main /46932107279,9 success/system running|
+|175|native-source-capsule-20261202|a8c96a4078c93d974e87ae30c6d63b47c8c61142|173 /fresh fixture-head CI discovery pending|
+|176|native-inference-metrics-20261202|4ea5e77ca3dcbcfd1499c8a9e9b580ae11707871|174 /46932809478,last system pending|
+|177|guest-observation-channel-20261202|3a89709cbc5b5a21c75159928b087645f6df95c6|175 /fresh fixture-head CI discovery pending|
+|178|shared-inference-capacity-20261202|a90d81fa81003c5b960b34d6d75c876ec52e029f|176 /46946150430,live replacement|
+|179|scheduled-improvement-refill-20261202|83bf081ed353fb7a410aba55809885d1dbd158f9|178 /46948725197,in progress|
+
+#177 push run's system job was cancelled18:17 UTC; its aggregate correctly failed.
+No application assertion failure was observed in downloaded log. No other run for
+that head found in bounded branch/head queries. Rerun-failed-jobs accepted under
+latest explicit Actions authorization; current handle46935527519 again has9 retained
+successes/system running. Do not count cancellation as pass or restart it again
+while live. No job/security gate changed. No PR newly eligible at last checkpoint.
+
+Shared-inference slice is published as #178:
+https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/178,
+head a90d81fa81003c5b960b34d6d75c876ec52e029f stacked176. Campaign authorization
+permitted the new branch push/PR without another confirmation. At final publication
+checkpoint all #169–#177 handles above had9 successes/system running; none was
+ready for operator merge approval. An additional cancelled same-head #177 run
+46938028850 appeared; retain live retry46935527519 rather than restarting it again.
+#178 fresh exact-head run46942173437 is verified live with9 successful jobs and system running.
+Do not create duplicate runs merely because listing lags. No current permission question.
+
+Next executable action: continue independent development-side coordination or
+protected original-command/lifecycle composition using existing native services.
+Scheduler improvement admission remains1. Inspect #178 CI once after the next
+focused implementation/test checkpoint. If #169/#174 become all-gates green,
+inspect exact head/reviews and request concrete operator approval before merge;
+latest AGENTS prohibits automatic merging. No full campaign/parallel/host readiness
+claim. The current goal turn made progress: source was implemented, independently
+reviewed, tested, committed and published; it was not a no-progress wait.
+
+## CI fixture repair — authoritative latest checkpoint
+
+#169 run46931817809 at old19e9651 completed failure: four request tests99% into
+system shard used SimpleNamespace without optional improvement_evidence field.
+Reproduced4fail/6pass locally. Added improvement_evidence=None to fixture only;
+no runtime, redaction, injection, truncation or migration protection was changed.
+Independent review confirmed alignment with typed AdmissionPlan defaultNone.
+
+Repaired and pushed exact heads appear in queue above (#169/170/171/172/173/175/177).
+Each branch newly ran all10 request/security/migration tests plus full backend
+Ruff before commit. #169 freshly ran frontend typecheck/ESLint/274 tests/build
+(session63702); all seven branches have identical frontend Git tree
+743336af400c8581d57e2997b72dd3320091ecc1, verified before retaining that evidence
+for fixture-only child commits. Do not describe retained front checks as separate
+new runs per child. PR descriptions now distinguish fresh fixture checks from
+retained feature evidence and require new exact-head CI.
+
+Fresh handles discovered: #169 e17e00a run46949260174 queued;
+#170 a4c5f8c run46949133226 queued; #173 5239af8 run46949103934 queued;
+#175 a8c96a4 run46949246770 pending. Discover #171/#172/#177 new-head runs at next
+natural checkpoint; no duplicate workflow dispatch while listings lag. Old failed
+#169 or prior sibling runs are superseded, not waived and not merge evidence.
+Unrelated #174/#176/#178/#179 stacks were not changed for this fixture repair.
+No repaired PR is currently claimed all-gates green or eligible for approval.
+
+The source-capsule worktree was temporarily switched from177 to175 to repair both,
+then returned to codex/guest-observation-channel-20261202 at3a89709cbc5b5a21c75159928b087645f6df95c6.
+Its sole ledger-only update was stashed as
+campaign-channel-ledger-before-fixture-repair-20261202,
+0109aa787804e7f104178050e42667c9fc1c8c38, restored after repair and retained as
+recovery backup. No source or user changes stashed/discarded. Other repair worktrees
+are source-clean. Main remains last confirmedf22aed1; preserve feature branches.
+
+Next executable action: resume protected host-command/channel/lifecycle composition
+using existing native source/media/guest executor/journal, or independent dependency/
+capacity coordination. At next focused-test/feature/PR checkpoint inspect current
+exact-head CI, diagnose actual failures, and obtain operator approval only once a
+PR is fully validated and ready. No automatic merges, production activation or
+paid/cloud inference. This goal turn made progress (published179 and repaired7
+CI branches); it is not a no-progress or blocked turn. Goal remains incomplete.
+
+## Next independent work and host blockers
+
+1. #178 is published and awaits exact-head CI. Continue independent work and keep CI management nonblocking.
+2. Dependency-aware durable improvement refill/admission and separate development,
+   inference, protected-test and outstanding-PR capacity coordination. Source/subsystem
+   conflict arbitration already exists in #170. Preserve scheduler1 until full
+   coordination and isolation safeguards are complete. Resource/model/provider quota/
+   validation/success measurements must govern future scaling; no demand-only increase.
+3. Authenticated original command delivery, native lifecycle/channel/service/image/key
+   composition using existing Hyper-V delivery/media/source/root executor/journals.
+   #177 provides one-way signed result transport only. It is not full control channel.
+4. Candidate→independent review→protected validation→draft PR composition and complete
+   disposable parallel-cycle acceptance: conflicts, resource/provider exhaustion,
+   failures, concurrent CI and restart recovery. These remain unfinished.
+
+Physical host remains unavailable: actual identity/capacity/Hyper-V features,
+protected guest service/image/key enrollment, real routing/containment/network/secret
+exclusion, exhaustion/cancel/stop/restart/owned cleanup acceptance and live-model
+qualification require it. Exact procedures in docs/guest-validation-evidence.md and
+windows-host-setup.md. No production activation or automatic merging occurred.
+Free-LLM provider expansion and permanent OSS discovery/reuse remain deferred unless
+a pinned/license/dependency/security-reviewed integration resolves a deployment blocker.
+
+Retained ledger-only stashes: queued b3e654151cea4bb7c19f54fa1a60bdc2e12f11c8;
+resource b2620df673faacfd250b0152d591a56fb905e250;
+source capsule7d55b0c83de2df9919c6043bf240807cabcb4df4. Never blindly apply old
+ledgers over this combined record. Continuous goal remains active/incomplete.
+
+## Integrated and validated work
+
+#166 exact915cb6a merged after11 gates; #160 closed superseded by161, branches retained.
+#168 exact681b847 merged after11 gates/run46905374371 and independent review,
+producing mainf22aed1. Durable follow-up goals carry at most8 prior original requests,
+fresh bounded consent, immutable parent goals and frozen frontend retries. Additive
+20261202_followups migration is current in both API and System contract; populated
+unsafe downgrade refused. Real API/worker/Home/Inbox/Library/restart fixture verified.
+This is bounded follow-up context, not full conversational intelligence.
+
+Reconciled local checks and independent integration review (no actionable findings):
+- #169:92 API/goals/backlog +2 real native improvement HTTP/source-approval/replay/
+  tamper tests; frontend274/typecheck/ESLint/build; Ruff612.
+- #170:8 persisted scope/subsystem/corruption/independent admission tests;
+  frontend274/allgates; Ruff613. Existing task write fence repeats conflict checks.
+- #171:50 worker/local tests including queued improvement, late disable, replay,
+  restart and expired oldest task progress; frontend274/allgates; Ruff613.
+- #172:300 full runner/evidence/journal passed,1 existing skip (session45229);
+  frontend274/allgates (11411); Ruff617. Exact native invocation provenance binds
+  receipts; recovery reauthenticates and retains original receipt, never reexecutes.
+- #173:50 reader/evidence/actual native Git integrity tests (78839);
+  frontend274/allgates (87193); Ruff617. Exact owner/source/fresh metadata remain
+  pinned through signing/post-key guard. Fixed repository_integrity gate only.
+- #174:105 API/goals/scheduler; frontend276/allgates; Ruff614. Native CPU/RAM/disk
+  status cache and fresh admission sample; initial WebSocket snapshot ordering fixed.
+- #175 CURRENT MERGE:52 reader/evidence/actual native Git capsule→journal→bytes→media
+  and progressed-journal original-intent-binding tests pass (70517,141.71s);
+  frontend274/typecheck/ESLint/build pass (39858); Ruff617 and diff checks pass.
+  Independent review no findings. Complete protected inventory, original intent
+  digest and current acknowledged authority preserved. No external transfer enabled.
+- #176:126 worker/API/scheduler; frontend277/allgates; Ruff614. Durable 24-hour
+  planning/review request/known usage/latency/failure rates. Not development PR
+  throughput or provider quota evidence; unknown usage remains null/explicit.
+
+Python is reused from original apps/api/.venv/Scripts/python.exe. Run pytest from
+worktree/apps/api; child-process scheduler tests depend on that cwd. Node modules
+are ignored junctions to original frontend dependencies. No runtime DB/builds tracked.
+Do not format policy-hashed source during a fixture's already-approved native plan.
