@@ -15,9 +15,12 @@ export function System() {
   const controlPending = useRef(false)
   const [refreshing, setRefreshing] = useState(false)
   const worker = system?.autonomousWorker
+  const host = system?.hostResources
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
   const demoDisabled = busy || !system || system.emergencyStop || stale
   const unknown = 'Unavailable'
+  const capacity = (value: number | null | undefined) => value == null ? unknown : `${(value / 1024 ** 3).toFixed(2)} GiB`
+  const resourceBlockers = { cpu_busy: 'CPU busy', memory_low: 'Available memory low', storage_low: 'Available storage low', measurement_unavailable: 'Measurement unavailable' }
   const date = (value: string | null | undefined) => value ? new Date(value).toLocaleString() : 'Not recorded'
   const run = async (path: string, label: string, body?: unknown, confirmation?: string) => {
     if (controlPending.current || (path !== '/api/system/emergency-stop' && stale) || (confirmation && !window.confirm(confirmation))) return
@@ -57,6 +60,13 @@ export function System() {
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}
     <div className="system-health-layout">
+      <section className="system-health-panel" aria-labelledby="system-resources-title"><h2 id="system-resources-title">Host resources</h2><p>Measured capacity for bounded admission. These measurements do not increase worker limits.</p><dl>
+        <HealthRow label="CPU utilization" value={host?.cpuPercent == null ? unknown : `${host.cpuPercent.toFixed(1)}%`}/>
+        <HealthRow label="Available memory" value={capacity(host?.availableMemoryBytes)}/>
+        <HealthRow label="Available storage" value={capacity(host?.availableStorageBytes)}/>
+        <HealthRow label="Resource admission" value={host?.status === 'available' ? 'Available' : host?.status === 'constrained' ? 'Deferred' : unknown}/>
+        <HealthRow label="Last sample" value={date(host?.sampledAt)}/>
+      </dl>{host?.blockers.map(code => <p key={code}>{resourceBlockers[code]}</p>)}</section>
       <section className="system-health-panel system-health-snapshot" aria-labelledby="system-snapshot-title"><h2 id="system-snapshot-title">Health snapshot</h2><p>{system ? `${stale ? 'Last-known' : 'Reported'} backend status: ${system.status}` : 'Current conditions have not been confirmed.'}</p><dl>
         <HealthRow label="Database" value={system ? system.databaseHealthy ? 'Reachable' : 'Unavailable' : unknown} tone={system ? system.databaseHealthy ? 'good' : 'danger' : 'muted'}/>
         <HealthRow label="Schema" value={system ? system.schemaCurrent ? 'Current' : 'Stale' : unknown} tone={system ? system.schemaCurrent ? 'good' : 'warning' : 'muted'}/>

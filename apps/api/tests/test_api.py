@@ -40,6 +40,46 @@ def test_health_status_and_lists() -> None:
         assert len(api.get("/api/tasks").json()["data"]) == 4
 
 
+@pytest.mark.parametrize(
+    "cpu,memory,disk,expected",
+    [
+        (12.5, 2 * 1024**3, 3 * 1024**3, "available"),
+        (90.0, 2 * 1024**3, 3 * 1024**3, "constrained"),
+        (12.5, 128 * 1024**2, 3 * 1024**3, "constrained"),
+        (12.5, 2 * 1024**3, 0, "constrained"),
+        (float("nan"), 2 * 1024**3, 3 * 1024**3, "unavailable"),
+    ],
+)
+def test_native_host_resources_reach_http_and_websocket(cpu, memory, disk, expected, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import host_resources
+
+    monkeypatch.setattr(host_resources.psutil, "cpu_percent", lambda interval: cpu)
+    monkeypatch.setattr(
+        host_resources.psutil, "virtual_memory", lambda: SimpleNamespace(available=memory)
+    )
+    monkeypatch.setattr(
+        host_resources.shutil, "disk_usage", lambda directory: SimpleNamespace(free=disk)
+    )
+    app = create_app(delay_ms=1)
+    with TestClient(app) as api:
+        actual = api.get("/api/system/status").json()["data"]["hostResources"]
+        assert actual["status"] == expected and actual["sampledAt"]
+        if expected != "unavailable":
+            assert actual["cpuPercent"] == cpu and actual["availableMemoryBytes"] == memory
+            assert actual["availableStorageBytes"] == disk
+        else:
+            assert actual["cpuPercent"] is None and actual["blockers"] == [
+                "measurement_unavailable"
+            ]
+        with api.websocket_connect("/ws/events") as socket:
+            message = socket.receive_json()
+            assert message["payload"]["system"]["hostResources"] == actual
+        schema = api.get("/openapi.json").json()["components"]["schemas"]
+        assert "hostResources" in schema["SystemStatus"]["properties"]
+
+
 def test_system_status_contract_advertises_current_database_revision() -> None:
     revision = SystemStatus.model_json_schema()["properties"]["databaseRevision"]
     root = Path(__file__).parents[1]
@@ -50,6 +90,134 @@ def test_system_status_contract_advertises_current_database_revision() -> None:
         == DATABASE_REVISION
         == ScriptDirectory.from_config(config).get_current_head()
     )
+
+
+def test_resource_cache_is_not_admission_authority(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.self_improvement.schedule import resources_available
+    from app.services import host_resources
+
+    clock = [0]
+    cpu = [12.5]
+    monkeypatch.setattr(host_resources, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(host_resources.psutil, "cpu_percent", lambda interval: cpu[0])
+    monkeypatch.setattr(
+        host_resources.psutil, "virtual_memory", lambda: SimpleNamespace(available=2 * 1024**3)
+    )
+    monkeypatch.setattr(
+        host_resources.shutil, "disk_usage", lambda directory: SimpleNamespace(free=3 * 1024**3)
+    )
+    probe = host_resources.HostResourceProbe(tmp_path)
+    assert probe.sample().status == "available"
+    cpu[0] = 90.0
+    assert probe.sample().status == "available"
+    assert resources_available(tmp_path) is False
+    clock[0] = 3
+    assert probe.sample().status == "constrained"
+
+    def unavailable(directory):
+        raise OSError("private path must not appear in a response")
+
+    monkeypatch.setattr(host_resources.shutil, "disk_usage", unavailable)
+    assert resources_available(tmp_path) is False
+    clock[0] = 6
+    failed = probe.sample()
+    assert failed.status == "unavailable" and failed.cpuPercent is None
+    assert "private path" not in failed.model_dump_json()
+
+
+def test_resource_sampling_does_not_expose_events_before_initial_snapshot(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from app.services import host_resources
+
+    entered, release = Event(), Event()
+
+    def cpu(interval):
+        entered.set()
+        if not release.wait(3):
+            raise OSError("resource sample did not resume")
+        return 12.5
+
+    monkeypatch.setattr(host_resources.psutil, "cpu_percent", cpu)
+    monkeypatch.setattr(
+        host_resources.psutil, "virtual_memory", lambda: SimpleNamespace(available=2 * 1024**3)
+    )
+    monkeypatch.setattr(
+        host_resources.shutil, "disk_usage", lambda directory: SimpleNamespace(free=3 * 1024**3)
+    )
+    with client() as api:
+
+        def initial_frame():
+            with api.websocket_connect("/ws/events") as socket:
+                frame = socket.receive_json()
+                release.wait(3)
+                return frame
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                received = executor.submit(initial_frame)
+                assert entered.wait(3)
+                created = api.post(
+                    "/api/tasks",
+                    json={
+                        "title": "During native resource sampling",
+                        "description": "Keep initial synchronization ordered",
+                    },
+                )
+                assert created.status_code == 201
+                release.set()
+                frame = received.result(timeout=3)
+                assert frame["eventType"] == "system.snapshot"
+                assert any(
+                    task["id"] == created.json()["data"]["id"]
+                    for task in frame["payload"]["snapshot"]["tasks"]
+                )
+        finally:
+            release.set()
+
+
+@pytest.mark.asyncio
+async def test_resource_sampling_keeps_status_event_loop_responsive(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.services import host_resources
+
+    release = Event()
+
+    def cpu(interval):
+        if not release.wait(1):
+            raise OSError("resource sampling blocked the event loop")
+        return 12.5
+
+    monkeypatch.setattr(host_resources.psutil, "cpu_percent", cpu)
+    monkeypatch.setattr(
+        host_resources.psutil, "virtual_memory", lambda: SimpleNamespace(available=2 * 1024**3)
+    )
+    monkeypatch.setattr(
+        host_resources.shutil, "disk_usage", lambda directory: SimpleNamespace(free=3 * 1024**3)
+    )
+    app = create_app(delay_ms=1)
+
+    async def unblock():
+        await asyncio.sleep(0.01)
+        release.set()
+
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+            ) as api:
+                response, _ = await asyncio.gather(api.get("/api/system/status"), unblock())
+                assert response.status_code == 200, response.text
+                assert response.json()["data"]["hostResources"]["status"] == "available"
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("configured_actor", ["", "local-worker-actor"])
