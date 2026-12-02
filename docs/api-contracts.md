@@ -701,3 +701,10 @@ launch. This is internal protected spool state, not a new HTTP API or execution
 grant. Existing/partial markers and persistence failure refuse replay; the native
 observation/receipt contracts remain authoritative for measured results. See
 [durable guest execution claims](durable-guest-execution-claims.md).
+
+SignedGuestCommand adds optional execution_deadline to its internal signed
+contract. Absent values are omitted to preserve historical signatures; executable
+commands require a present, current bound derived by the host from original native
+lease/approval/run records. Guest whole-command and final kernel runtime limits
+consume that signed bound. Existing HTTP envelopes and public activation controls
+are unchanged. See [native execution deadline](guest-execution-authority-deadline.md).
