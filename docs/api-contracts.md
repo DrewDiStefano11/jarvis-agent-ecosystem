@@ -462,6 +462,42 @@ See [discovery semantics](self-improvement.md#read-only-candidate-discovery).
 
 ## Durable goal drafts (Jarvis 2.0 intake slice)
 
+### Linked follow-up requests
+
+`CreateGoalRequest` additionally accepts optional `continuedFromGoalId` (native
+identifier, maximum 80 characters). It creates a fresh goal and native task linked
+to that saved goal; it never rewrites earlier tasks, results, conversations or
+consent. The local goals boundary is unchanged. A missing parent returns
+`GOAL_NOT_FOUND` before domain mutation. A repeated key with a different parent
+returns the existing idempotency conflict. Fields remain omitted for older
+standalone requests/responses, preserving their original replay hashes.
+
+Follow-up responses expose `continuedFromGoalId`, `previousGoals` (chronological
+`id`, `taskId`, original `request`, at most eight ancestors) and
+`historyTruncated`. Older requests remain independently retrievable; all original
+text is preserved. Invalid/cyclic bounded history returns `GOAL_HISTORY_INVALID`.
+Migration `20261202_followups` follows `20261106_goal_plans`; it adds a nullable
+indexed self-reference without rebuilding goals referenced by planning records.
+Downgrade refuses to discard populated follow-up links.
+
+Home's explicit **Follow up on this request** action freezes the selected parent
+alongside the request, retry key, actor and optional fresh consent before network
+dispatch. Reload and later navigation cannot retarget uncertain work. History
+buttons reopen the actual earlier goal and its own task/output. Each follow-up
+requires its own planning-consent capture; draft follow-ups inherit no authority.
+
+Planning supplies prior requests as hashed `task_request` context, with newer
+requests ranked first within the existing context assembler. Current instructions
+remain exact operator input. Deterministic context fitting accounts for the full
+provider-visible wire request, including schema and framing, without increasing
+the one-request/7500-token envelope. The native manifest records truncated and
+excluded historical sources. Included/truncated sources retain original hashes;
+excluded source IDs resolve to the immutable saved requests. A request that cannot fit is
+refused before execution; saving a draft remains available. Model output is not
+silently recalled as operator input. This slice supports linked, context-aware
+new work; structured clarification/resumption and in-place goal revision remain
+subsequent work.
+
 `POST /api/goals` accepts strict `CreateGoalRequest` with `request` (3–2000
 characters, at least three characters after trimming). It preserves the original
 text unchanged and requires `Idempotency-Key` (1–120 characters). The 201 response
