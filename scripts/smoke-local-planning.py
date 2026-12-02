@@ -357,7 +357,7 @@ for (const name of ['client', 'planning']) {
                 # The planning browser checks an original and a corrected task;
                 # the office browser observes one actual worker execution.
                 expected_tasks = (
-                    1
+                    2
                     if home_mode
                     else (
                         3
@@ -483,7 +483,7 @@ for (const name of ['client', 'planning']) {
                     library = json.loads(
                         review_get("/api/results/artifacts", reviewer)
                     )["data"]
-                    assert len(library) == 1
+                    assert len(library) == (2 if home_mode else 1)
                     content = review_get(
                         f"/api/results/artifacts/{library[0]['id']}/content", reviewer
                     )

@@ -91,6 +91,84 @@ def test_default_policy_and_navigation_never_admit_work(local):
             assert session.scalar(select(func.count()).select_from(row_type)) == 0
 
 
+def test_follow_up_never_inherits_parent_planning_authority(local):
+    app, client, origin = local
+    _, _, _, parent, _ = captured_goal(app, client, origin)
+    response = client.post(
+        "/api/goals",
+        headers={**origin, "Idempotency-Key": "draft-follow-up"},
+        json={"request": "Continue with inspection details.", "continuedFromGoalId": parent["id"]},
+    )
+    assert response.status_code == 201, response.text
+    child = response.json()["data"]
+    assert "planning" not in child
+    with app.state.repository.session_factory() as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AgentRuntimeRunRow)
+                .where(AgentRuntimeRunRow.task_id == child["taskId"])
+            )
+            == 0
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ContextAssemblyRow)
+                .where(ContextAssemblyRow.task_id == child["taskId"])
+            )
+            == 0
+        )
+    assert (
+        client.get("/api/goal-planning/policy", headers=origin).json()["data"]["admittedGoals"] == 1
+    )
+
+
+def test_long_follow_up_history_fits_existing_budget_without_losing_originals(local):
+    from app.models.context import ContextAssembly
+    from app.services.execution_budget import validate_direct_assembly
+
+    app, client, origin = local
+    ready_native_fixture(app)
+    headers = setup_operator(client, origin)
+    policy = allow_planning(client, headers)
+    parent = None
+    for index in range(8):
+        response = client.post(
+            "/api/goals",
+            headers={**origin, "Idempotency-Key": f"history-{index}"},
+            json={
+                "request": f"Project requirement {index}. "
+                + "Inspect the installation and preserve evidence. " * 30,
+                **({"continuedFromGoalId": parent["id"]} if parent else {}),
+            },
+        )
+        assert response.status_code == 201, response.text
+        parent = response.json()["data"]
+    response = client.post(
+        "/api/goals",
+        headers={**headers, "Idempotency-Key": "bounded-history"},
+        json={
+            "request": "Prepare the inspection sequence.",
+            "continuedFromGoalId": parent["id"],
+            "planningConsent": {"policyId": policy["id"], "policyHash": policy["policyHash"]},
+        },
+    )
+    assert response.status_code == 201, response.text
+    goal = response.json()["data"]
+    assert len(goal["previousGoals"]) == 8
+    assert goal["previousGoals"][-1]["request"] == parent["messages"][0]["content"]
+    with app.state.repository.session_factory() as session:
+        row = session.scalar(
+            select(ContextAssemblyRow).where(ContextAssemblyRow.task_id == goal["taskId"])
+        )
+        assembly = ContextAssembly.model_validate(row.payload)
+    assert validate_direct_assembly(assembly, ("fixture-model",)) <= 7500
+    assert assembly.manifest.truncatedSourceIds or assembly.manifest.excludedSources
+    assert "Prepare the inspection sequence." in str(assembly.modelRequest.messages)
+    assert client.get(f"/api/goals/{parent['id']}").json()["data"] == parent
+
+
 def test_setup_and_policy_do_not_activate_execution_or_accept_forged_scope(local):
     app, client, origin = local
     headers = setup_operator(client, origin)
@@ -286,8 +364,9 @@ def test_failed_capture_rolls_back_context_permissions_and_authority_slot(local,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_requests_review", [True, False])
+@pytest.mark.parametrize("follow_up", [False, True])
 async def test_native_worker_uses_one_fixture_request_for_captured_goal(
-    local, model_requests_review
+    local, model_requests_review, follow_up
 ):
     import json
 
@@ -296,7 +375,21 @@ async def test_native_worker_uses_one_fixture_request_for_captured_goal(
     from tests.test_autonomous_worker import VALID_RESULT
 
     app, client, origin = local
-    worker_actor, headers, policy, goal, _ = captured_goal(app, client, origin)
+    worker_actor, headers, policy, goal, original_body = captured_goal(app, client, origin)
+    if follow_up:
+        parent = goal
+        response = client.post(
+            "/api/goals",
+            headers={**headers, "Idempotency-Key": "planned-follow-up"},
+            json={
+                "request": "Focus on the installation inspection sequence.",
+                "continuedFromGoalId": parent["id"],
+                "planningConsent": original_body["planningConsent"],
+            },
+        )
+        assert response.status_code == 201, response.text
+        goal = response.json()["data"]
+        assert goal["planning"]["runId"] != parent["planning"]["runId"]
     calls = []
 
     def transport(request):
@@ -335,6 +428,20 @@ async def test_native_worker_uses_one_fixture_request_for_captured_goal(
     assert result.stage == "human_review_required", result
     assert result.requiresHumanReview is model_requests_review
     assert len(calls) == 1 and calls[0]["options"]["num_predict"] == 1536
+    if follow_up:
+        assert original_body["request"] in json.dumps(calls[0]["messages"])
+        assert "Focus on the installation inspection sequence." in json.dumps(calls[0]["messages"])
+        with app.state.repository.session_factory() as session:
+            assembly = session.scalar(
+                select(ContextAssemblyRow).where(ContextAssemblyRow.task_id == goal["taskId"])
+            )
+            prior = next(
+                source
+                for source in assembly.payload["manifest"]["includedSources"]
+                if source["sourceId"] == "prior-goal-" + parent["id"]
+            )
+            assert prior["trustLevel"] == "task_request"
+            assert assembly.payload["executionBudget"]["maximumRequests"] == 1
     assert result.targetAgentId == worker_actor
     assert client.get(f"/api/tasks/{goal['taskId']}").json()["data"]["status"] == "under_review"
     assert (

@@ -1,75 +1,131 @@
-# Continuous campaign — current resource telemetry checkpoint
+# Continuous campaign — authoritative integration checkpoint
 
-Current worktree: `C:/Users/DDistefano/.codex/worktrees/jarvis-resource-telemetry/jarvis-agent-ecosystem`.
-Branch `codex/host-resource-telemetry-20261202`, base integrated main
-`549a1af54eb43cdbd72004f4fd7698c3491203b8`; changes uncommitted. This is independent
-of the protected-evidence stack. Original root on feature/improvement-candidates
-at577458f remains dirty and untouched; preserve its staging and all other worktrees.
+## Resource reconciliation validated
 
-Current objective: actual native CPU/memory/storage telemetry through existing
-shared System API/WebSocket/AppStore/UI, and reuse the same native measurement
-policy for fresh improvement resource admission. No concurrency/authority changes.
+#174 combined with main f22aed1 passes API/goals/scheduler105 tests (session63284),
+frontend typecheck/ESLint/276 Vitest/build (session17416), Ruff614 and diff checks.
+Independent integration review confirms resource/WS/admission behavior and current
+follow-up migration/revision; no findings. Source auto-merged; only ledger resolved.
+Ready to finish merge and push already approved branch, then require fresh CI.
 
-Source changes: new `apps/api/app/models/host_resources.py` and
-`apps/api/app/services/host_resources.py`; optional/default status component in
-models/domain.py; read-through off-loop sampling in main.py; existing scheduler
-resource wrapper and policy source digests; frontend contracts/System display and
-System tests; existing backend test_api.py. No migration/dependency/new scheduler.
-Docs/plan accompany the feature. Default worker1/maximum4 stay unchanged.
+#169 reconciliation is now committed/published at
+19e9651b505b25cf40e3022c277e533362569e6a after API/goals/backlog92, native
+improvement fixtures2, frontend274 and independent review passed. New exact-head
+CI supersedes old7d1c006 run; no old failed evidence was waived. Source worktree
+is clean. Main remainsf22aed1, and merged #168 branch681b847 is still preserved.
 
-Completed validation: five native sample/API/OpenAPI/WS fixture cases passed;
-required frontend typecheck/ESLint/**273 Vitest**/build pass after consolidating
-an initial duplicate TypeScript interface. **70 API/scheduler tests pass** from
-apps/api CI working directory, including actual process crash/restart recovery.
-First run from repository root failed two existing child-process import fixtures;
-no production change was made for that invocation issue. Event-loop test needed
-a real loopback client (testserver hostname correctly refused). Additional actual
-race regression observed `task.created` before initial `system.snapshot` when CPU
-sampling followed client registration. Sampling now precedes registration; both
-ordering and event-loop responsiveness regressions pass. Fresh complete post-repair
-API file: **36 passed** (session34444). Final Ruff613/diff checks pass. A read-only
-actual development-machine sample returned measured CPU/memory/storage with no
-blockers; this is not permanent-host capacity evidence. Independent review reports
-no actionable defects. Ready for local feature commit and exact push approval.
+## Latest recovery checkpoint — independent resource reconciliation
 
-Prioritized work queue:
-- Implementing: finish this measured-resource slice, preserve/commit and publish
-  only after branch-specific approval if enforced.
-- Awaiting CI: #168 head681b847 main/run46905374371; #169 head7d1c006 main/
-  run46907747460; #170 headc2baacb stacked169/run46909406386; #171 head6b60986
-  stacked170/run46916556640; #172 head8e4a4fa stacked171/run46920224501;
-  #173 head7385752009cd375b81c53cae58b31752858e1e65 stacked172, workflow discovery
-  returned no PR-triggered run yet. At last checkpoint168/170/171/172 completed
-  gates all green, system shards running. #169 models has two unchanged media
-  timeout failures; exact local tests pass. Retry failed jobs after workflow
-  completes; GitHub previously refused retry while its system shard still ran.
-- Ready independently: native lifecycle/channel composition; immutable native
-  source→capsule/media handoff; separate capacity/throughput/quota coordination.
-- Dependency blocked: stack reconciliation/retarget to main after parent merges;
-  bounded candidate→independent review→protected tests→draft PR composition and
-  parallel end-to-end acceptance. Never merge stacked PRs into feature bases.
-- External resources: permanent-host identity/capacity, protected image/service/
-  key enrollment, actual channel/containment/cancellation/cleanup acceptance and
-  live model quality. No fixture can establish these properties.
-- Integrated: #166 at main549a1af; #160 closed superseded. Branches retained.
+Active resource worktree C:/Users/DDistefano/.codex/worktrees/jarvis-resource-telemetry/jarvis-agent-ecosystem,
+branch codex/host-resource-telemetry-20261202, prior head
+cd19e054d4cc38b29473624fc2e891eece7c380e, merging validated main
+f22aed15213c73f4b1e74b4ced06d17bdbc93214 with --no-commit. Source/main.py and
+models/domain.py merged automatically; only add/add ledger conflicted. This
+combined record retains the newest queue below. Original ledger-only post-publish
+checkpoint is additionally preserved in named stash
+campaign-resource-ledger-before-main-20261202 at
+b2620df673faacfd250b0152d591a56fb905e250. No source edits were stashed. Do not
+blindly apply its old ledger over the current combined record.
 
-New publications explicitly approved by user: #171 queued native proposals,
-#172 authenticated guest observations→receipts→journal recovery, #173 fixed
-host-native integrity producer under original source/metadata pins. Each slice
-locally validated and independently reviewed, but overall self-development and
-protected validation remain incomplete. Their detailed ledgers are preserved in
-their committed worktrees/PRs; native integrity worktree is clean after publishing.
+Concurrent evidence worktree #169 also has main f22aed1 merged --no-commit.
+Its API/goals/backlog92 and frontend274/typecheck/ESLint/build pass; Ruff612 passes;
+independent integration review no findings. Two actual native improvement/local
+HTTP fixtures are session79330, first case passed and remaining case running at
+last observation. Complete their result before committing/publishing #169.
 
-Next executable action: final telemetry checks, checkpoint/commit, then required
-exact branch push approval; inspect CI at that checkpoint and merge only eligible
-fully validated exact heads. Continue native handoff or coordination while CI runs.
-Any ledger add/add conflict when this independent main-based PR reconciles with
-#168/#169 must preserve the latest combined state and all authority restrictions.
+Now validate reconciled #174 API/goals/scheduler and all frontend gates, inspect
+actual failures, independent integration review, then finish merge commits and
+push the already approved branches if review permits. New exact-head CI is
+required; old-head checks are not final merge evidence. Preserve all branches,
+original dirty root and unrelated worktrees. No resource/worker limit was raised.
 
-Future priorities remain deferred until 24/7 prerequisites finish or are genuinely
-host-blocked: Free-LLM/cloud capacity expansion and native open-source discovery/
-evaluation/reuse (Aider/OpenHands/SWE-agent/Tree-sitter/Free-LLM/LiteLLM/OpenCode).
-Research first, reuse beneficial components, pin provenance, require compatible
-licenses/dependency/security review and protected validation. No external software
-was installed/imported or granted authority. Maintain$0 additional AI spending,
-no paid fallback, no private-data transmission, no automatic catalog activation.
+Main now contains #168 at `f22aed15213c73f4b1e74b4ced06d17bdbc93214` after all11
+exact-head CI jobs passed and no blocking review threads remained. #166 remains
+integrated at549a1af; #160 is closed as superseded. Feature branches are retained.
+No deployment, provider activation or production authority change occurred.
+
+Current worktree: C:/Users/DDistefano/.codex/worktrees/jarvis-protected-evidence/jarvis-agent-ecosystem.
+Branch: codex/improvement-development-evidence-20261202, prior head
+7d1c006b8335ce53b7d28e534bc218120dfaae1d, merging main f22aed1 with --no-commit.
+Source/frontend merged automatically; only this add/add campaign ledger conflicted.
+This replacement preserves the latest combined state. Historical ledgers remain
+recoverable in parents7d1c006 and681b847. Original dirty root checkout on
+feature/improvement-candidates at577458f, its staged source/artifacts and all
+unrelated worktrees remain untouched.
+
+Current objective: validate and publish reconciled #169, then reconcile dependent
+branches without merging feature targets accidentally. Exact new-head CI is
+required; old-head checks are not final evidence for this merge. Source work is
+fully retained: frozen native improvement evidence, required context assembly,
+current evidence revalidation and exact approved development plan binding.
+Main contributes saved-goal follow-ups, bounded original request context, fresh
+consent, immutable linkage, frontend replay scope and additive migration
+20261202_followups. No manual source resolution was needed.
+
+Validation to run now: backend Ruff/pytest for API/goals/backlog plus the two
+actual improvement/local-provider fixtures; frontend typecheck/ESLint/Vitest/build.
+Independent integration review before pushing. Nothing is newly green yet for
+this reconciled head. Next executable action: run these checks, fix demonstrated
+failures, finish merge commit and push already approved branch if review permits.
+
+Prioritized queue:
+- Implementing: reconcile #169 against newly integrated main.
+- Awaiting CI: #169 old7d1c006 run46907747460 still system-pending with two unchanged
+  media fixture timeouts in models. Exact local tests passed. New reconciled head
+  will need fresh complete gates and supersede old-head evidence; do not waive
+  the failing job or infer green from a parent.
+- #170 source/subsystem arbitration: c2baacbdb1fe34e23268bbb5f57fc6d89b6eaf9a,
+  stacked169, run46909406386 system pending, other completed gates green.
+- #171 queued native proposals: 6b609867b98ae1a8fca41630325fc5b33bfa45ba,
+  stacked170, run46916556640 system pending, others green.
+- #172 authenticated guest observation/host receipt/native journal recovery:
+  8e4a4faf3db4ae5748da9f9b786575171b69c030, stacked171, run46920224501 system
+  pending, others green. Local233 selected regressions/1skip, frontend271 pass.
+- #173 host-native integrity producer under original source/metadata pins:
+  7385752009cd375b81c53cae58b31752858e1e65, stacked172, run46923591074 system
+  pending, others green. Real native refusal/provenance tests and frontend pass.
+- #174 measured native CPU/memory/storage through shared System status:
+  cd19e054d4cc38b29473624fc2e891eece7c380e, main target, run46926734342; only
+  system pending at last checkpoint.70 API/scheduler and final API36 pass,
+  frontend273 and independent review pass. Admission uses fresh native samples,
+  not the display cache. Worker limits remain unchanged.
+- #175 verified native source→complete capsule/payload→existing media:
+  4e2537dcb1d5d7c292eb3e6e47608e45735e6bd8, stacked173; discover new run at next
+  checkpoint. Native Git/journal/byte/media case passed131.52s with late stop and
+  extra-source refusal; compatibility231/1skip, frontend271, independent repair
+  review pass. Stable original-intent digest survives journal progress.
+- #176 durable native planning/review inference measurements:
+  9e38405e2e9e970bc753001bf3f2cedfd4697d6d, stacked174; discover its run next.
+ 126 worker/API/scheduler and frontend274 pass; independent review no findings.
+  Scope is recorded native planning/review activity updated24h, not global provider
+  quota or full-development/PR throughput. Unknown usage/latency remain unknown.
+
+Each new feature push/PR above received explicit user approval. No pending branch
+push approval remains. #168 merge used existing campaign authorization after all
+11 exact-head checks and review inspection passed. Keep production promotion,
+deployment and security-sensitive authority subject to independent operator approval.
+
+Dependency blocked: stack integration until parents merge/retarget/revalidate.
+Never merge a stacked PR into its feature base. Preserve newest combined ledger
+when subsequent independent branches encounter the expected add/add conflict.
+Ready independent work: coordinated separate development/inference/protected-test/
+outstanding-PR capacity; development dispatch and PR time/success metrics; original
+native VM allocation/start/channel/service/key composition. Maintain at least two
+independent work directions while CI runs. Do not merely raise scheduler limit1.
+Default1 active development worker, initial maximum4; future expansion requires
+operator authorization. Scale only from measured capacity, qualified model
+throughput, provider quotas, validation capacity and successful completion rates.
+
+External prerequisites: permanent-host identity/capacity, protected image/service/
+key enrollment, real channel/containment/interruption/cleanup and live-model
+acceptance. Source/evidence slices do not establish isolation or the whole bounded
+parallel self-development loop. Execution remains disabled/unverified by default.
+No generated candidate code, live model, paid inference or VM was activated.
+
+Future Free-LLM zero-cost capacity expansion and native OSS discovery/reuse remain
+queued behind self-development prerequisites unless directly resolving a blocker.
+Research first; reuse beneficial components; adapt when needed; build only with
+justification. Preserve pinned provenance, compatible licenses/dependency/security
+review, protected validation and reviewable PRs. External code/docs/skills/catalogs
+remain untrusted and confer no authority. Maintain$0 additional AI spending and
+no paid fallback, billing/recharge activation or unauthorized private-data transfer.
