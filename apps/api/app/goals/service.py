@@ -3,11 +3,11 @@
 from uuid import uuid4
 
 from app.models.domain import CreateTaskRequest
-from app.models.goals import CreateGoalRequest, Goal, GoalMessage
+from app.models.goals import CreateGoalRequest, Goal, GoalMessage, PreviousGoal
 from app.services.task_creation import prepare_task_creation
 
 
-def prepare_goal(body: CreateGoalRequest):
+def prepare_goal(body: CreateGoalRequest, source: Goal | None = None):
     title = " ".join(body.request.split())[:160]
     task = prepare_task_creation(CreateTaskRequest(title=title, description=body.request))
     task.statusMessage = "Saved draft — execution has not been authorized or queued"
@@ -17,6 +17,16 @@ def prepare_goal(body: CreateGoalRequest):
         taskId=task.id,
         title=title,
         createdAt=task.createdAt,
+        continuedFromGoalId=source.id if source else None,
+        previousGoals=(
+            source.previousGoals
+            + [PreviousGoal(id=source.id, taskId=source.taskId, request=source.messages[0].content)]
+        )[-8:]
+        if source
+        else [],
+        historyTruncated=bool(
+            source and (source.historyTruncated or len(source.previousGoals) >= 8)
+        ),
         messages=[
             GoalMessage(id=f"message-{uuid4().hex}", content=body.request, createdAt=task.createdAt)
         ],
