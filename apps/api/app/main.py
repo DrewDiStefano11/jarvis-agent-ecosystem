@@ -112,7 +112,7 @@ from app.team_selection.router import router as team_selection_router
 from app.tool_execution.router import router as tool_execution_router
 from app.tool_execution.service import ToolExecutionService
 
-DATABASE_REVISION = "20261106_goal_plans"
+DATABASE_REVISION = "20261202_followups"
 IdempotencyKeyHeader = Annotated[
     str | None,
     Header(
@@ -1004,7 +1004,12 @@ def create_app(
             if body.planningConsent is not None:
                 app.state.goal_planning_service.admit_saved(actor_id, replay["id"])
             return TypedApiResponse(data=Goal.model_validate(replay))
-        goal, item = prepare_goal(body)
+        source = (
+            GoalRepository(repository.session_factory).get(body.continuedFromGoalId)
+            if body.continuedFromGoalId
+            else None
+        )
+        goal, item = prepare_goal(body, source)
         effects = None
         if body.planningConsent is not None:
             effects = app.state.goal_planning_service.prepare_capture(
