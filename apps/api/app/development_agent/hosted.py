@@ -79,7 +79,11 @@ def build_verified_router(settings, existing, application_settings):
         configuration_guard=original.configuration_guard,
         groq_capacity=original.groq_capacity,
     )
-    return ModelRouter(ProviderRegistry([selected]), RetryExecutor(RetryPolicy(maximum_attempts=1)))
+    return ModelRouter(
+        ProviderRegistry([selected]),
+        RetryExecutor(RetryPolicy(maximum_attempts=1)),
+        capacity=existing.capacity,
+    )
 
 
 def verified_router_enabled(settings, router, application_settings):

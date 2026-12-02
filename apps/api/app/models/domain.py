@@ -14,6 +14,7 @@ from app.models.autonomous_worker import AutonomousWorkerStatus
 from app.models.constraints import MAX_CORRELATION_ID_LENGTH
 from app.models.context import ContextAssemblerStatus
 from app.models.host_resources import HostResourceStatus
+from app.models.inference_capacity import InferenceCapacityStatus
 from app.models.team_selection import TeamSelectionRecord
 
 AgentStatus = Literal[
@@ -237,6 +238,7 @@ class SimulatorControl(ContractModel):
 
 class SystemStatus(ContractModel):
     hostResources: HostResourceStatus = Field(default_factory=HostResourceStatus)
+    inferenceCapacity: InferenceCapacityStatus = Field(default_factory=InferenceCapacityStatus)
     status: str = "healthy"
     environment: str = "development"
     apiSchemaVersion: str = "1.0"

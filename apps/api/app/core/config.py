@@ -168,6 +168,12 @@ class Settings(BaseSettings):
     autonomous_worker_max_repair_calls: int = Field(
         1, alias="JARVIS_AUTONOMOUS_WORKER_MAX_REPAIR_CALLS", ge=0, le=1
     )
+    model_inference_max_concurrency: int = Field(
+        1, alias="JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY", ge=1, le=4
+    )
+    model_inference_wait_seconds: float = Field(
+        30, alias="JARVIS_MODEL_INFERENCE_WAIT_SECONDS", ge=0.1, le=300, allow_inf_nan=False
+    )
     model_execution_mode: Literal["disabled", "local_only", "free_only"] = Field(
         "disabled", alias="JARVIS_MODEL_EXECUTION_MODE"
     )

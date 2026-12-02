@@ -110,6 +110,7 @@
     "tests/test_hosted_development.py",
     "tests/test_model_tool_calls.py",
     "tests/test_model_router.py",
+    "tests/test_inference_capacity.py",
     "tests/test_provider_configuration.py",
     "tests/test_groq_rate_limits.py",
     "tests/test_groq_acceptance.py",

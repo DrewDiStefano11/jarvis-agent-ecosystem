@@ -99,7 +99,9 @@ class ModelRouter:
         retry: RetryExecutor,
         *,
         model_assignments: dict[str, dict[str, str]] | None = None,
+        capacity=None,
     ) -> None:
+        self.capacity = capacity
         self.registry = registry
         self.retry = retry
         self.model_assignments = {
@@ -220,14 +222,29 @@ class ModelRouter:
             routed_request = request.model_copy(update={"model": effective_model})
 
             async def dispatch(provider=provider, routed_request=routed_request):
-                if before_dispatch is not None:
-                    await before_dispatch(provider.name, routed_request.model)
-                try:
-                    return await provider.execute(routed_request)
-                except ModelProviderError as exc:
-                    if after_failure is not None:
-                        await after_failure(provider.name, routed_request.model, exc.category.value)
-                    raise
+                async def before():
+                    if before_dispatch is not None:
+                        await before_dispatch(provider.name, routed_request.model)
+
+                async def physical():
+                    try:
+                        return await provider.execute(routed_request)
+                    except ModelProviderError as exc:
+                        if after_failure is not None:
+                            await after_failure(
+                                provider.name, routed_request.model, exc.category.value
+                            )
+                        raise
+
+                if self.capacity is not None:
+                    return await self.capacity.run(
+                        physical,
+                        timeout_seconds=routed_request.timeout_seconds
+                        or getattr(provider, "timeout_seconds", 30),
+                        before_dispatch=before,
+                    )
+                await before()
+                return await physical()
 
             try:
                 response = await self.retry.execute(

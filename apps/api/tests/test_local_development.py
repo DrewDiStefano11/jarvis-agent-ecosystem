@@ -195,9 +195,11 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
     try:
         endpoint = f"http://127.0.0.1:{server.server_port}"
         settings = local_configuration()
-        service = DevelopmentExecutor(
-            app, settings, build_development_router(settings, planning_router(base_url=endpoint))
-        )
+        route = planning_router(base_url=endpoint)
+        route.capacity = app.state.model_router.capacity
+        route.capacity.resources = lambda: True
+        service = DevelopmentExecutor(app, settings, build_development_router(settings, route))
+        assert service.router.capacity is route.capacity
         policy = DevelopmentLimits(
             provider="ollama",
             model="coding-model",
@@ -227,6 +229,7 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
             assert not (target / "new.py").exists()
             return
         result = await service.execute(*args)
+        assert route.capacity.snapshot().occupiedSlots == 0
         assert result.state == "awaiting_source_approval" and len(calls) == 1
         assert calls[0]["model"] == "coding-model" and "tools" not in calls[0]
         assert authority.lease_token not in json.dumps(calls)

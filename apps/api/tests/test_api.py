@@ -706,3 +706,21 @@ def test_autonomous_worker_max_concurrency_config(monkeypatch: pytest.MonkeyPatc
         monkeypatch.setenv("JARVIS_AUTONOMOUS_WORKER_MAX_CONCURRENCY", invalid)
         with pytest.raises(pydantic.ValidationError):
             Settings(_env_file=None)
+
+
+def test_shared_inference_slots_reach_http_and_initial_websocket(monkeypatch):
+    monkeypatch.setenv("JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY", "2")
+    app = create_app(delay_ms=1)
+    with TestClient(app) as api:
+        gate = app.state.model_router.capacity
+        gate.resources = lambda: True
+        claim = gate.try_acquire(1)
+        current = api.get("/api/system/status").json()["data"]["inferenceCapacity"]
+        assert current["maximumConcurrentRequests"] == 2 and current["occupiedSlots"] == 1
+        with api.websocket_connect("/ws/events") as websocket:
+            snapshot = websocket.receive_json()
+            assert snapshot["payload"]["system"]["inferenceCapacity"]["occupiedSlots"] == 1
+        gate.release(claim)
+        assert (
+            api.get("/api/system/status").json()["data"]["inferenceCapacity"]["occupiedSlots"] == 0
+        )

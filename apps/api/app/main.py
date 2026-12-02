@@ -83,6 +83,7 @@ from app.models.domain import (
     TypedApiResponse,
 )
 from app.models.goals import CreateGoalRequest, Goal
+from app.models.inference_capacity import InferenceCapacityStatus
 from app.office.router import router as office_router
 from app.office.service import OfficeService
 from app.remote_control.access import RemoteControlAccess
@@ -833,6 +834,13 @@ def create_app(
         context_status = snapshot["context_status"]
         return SystemStatus(
             hostResources=app.state.host_resources.current,
+            inferenceCapacity=app.state.model_router.capacity.snapshot()
+            if database_reachable
+            and schema_current
+            and getattr(app.state.model_router, "capacity", None) is not None
+            else InferenceCapacityStatus(
+                maximumConcurrentRequests=settings.model_inference_max_concurrency
+            ),
             status="degraded" if snapshot["degraded"] else "healthy",
             environment=settings.app_env,
             seedDataVersion=repository._system.seed_data_version,
