@@ -1,5 +1,59 @@
 # Continuous campaign deployment checkpoint
 
+## Authoritative checkpoint — native integrity producer
+
+Current worktree `C:/Users/DDistefano/.codex/worktrees/jarvis-native-integrity/jarvis-agent-ecosystem`,
+branch `codex/native-integrity-evidence-20261202`, base
+`8e4a4faf3db4ae5748da9f9b786575171b69c030` (#172). Changes uncommitted.
+Original dirty root and prior feature branches remain intact.
+
+Current slice reuses NativeValidationStateReader/inspect_recovery to sign only the
+host-native repository_integrity gate while original source, metadata and creation
+pins remain held. Native command comes from the existing protected workspace map;
+owner/attempt and exact CodeState are checked. Signed provenance includes complete
+source/native commit/fresh recovery metadata. Quarantined output remains unmeasured.
+No guest code, tests, scripts, channel, credentials or production runner is activated.
+
+Source delta: optional pinned finalize in `self_build/native_validation_state.py`;
+`NativeIntegrityCollector` and shared existing signing implementation in
+`validation_runner/collector.py`; policy source digests in validation evidence.
+Tests extend `test_native_validation_state.py` and `test_git_commit_completion.py`.
+Docs describe native producer vs remaining lifecycle/channel/host acceptance.
+No new migration, service, scheduler or dependency.
+
+Tests: missing collector failed in actual disposable native Git fixture (session82327)
+and fast configuration test. First repaired native test/config run **2 passed**
+(session90964). Compatibility runner/evidence/reader **229 passed, 1 existing skip**
+(session50996). Fresh metadata callback test corrected a fixture syntax error,
+then failed as intended for missing callback argument; now passes. Independent
+review confirms exact ownership/source/pins/post-key guard and fresh metadata
+provenance, no actionable findings. Final extended native fixture session82780
+completed **3 passed**, including owner/stale-plan/late-stop/source-tamper and
+partial readiness checks. Frontend session20503 completed typecheck/ESLint/**271
+Vitest**/build. Final Ruff616 and diff checks pass. Independent review confirms
+the fresh metadata adjustment; no actionable findings. Ready for local commit.
+
+New publication: #172 at 8e4a4faf3db4ae5748da9f9b786575171b69c030,
+branch codex/validation-guest-evidence-20261202 stacked171, run46920224501 in progress.
+User explicitly approved its exact branch push/PR. #171 head6b60986 stacked170,
+run46916556640; #170 headc2baacb stacked169 run46909406386; #169 head7d1c006 main
+run46907747460; #168 head681b847 main run46905374371. At last checkpoint all
+completed jobs of168/170/171/172 were green; long system shards running. #169 retains
+two unchanged media fixture timeouts; local exact tests pass. Retry failed jobs
+after containing run completes; earlier retry refused while still running.
+
+Next action: collect final native/frontend results, fix demonstrated failures,
+final static/diff check, update durable ledger and commit reviewed slice; obtain
+branch-specific push approval before publication if enforced. Check CI at this
+feature checkpoint and merge only fully validated eligible main-target PRs.
+Never merge stacked PRs into feature bases; reconcile/retarget after integration.
+
+Independent next work: native lifecycle/channel composition, protected service/key
+enrollment procedure and measured resource/throughput coordination of separate
+development/inference/test/outstanding-PR limits. Full bounded/parallel autonomous
+development acceptance remains unfinished, scheduler stays1, no >4-worker authority.
+Future free-cloud/OSS discovery stays deferred except direct deployment blockers.
+
 ## Authoritative recovery checkpoint — authenticated guest evidence
 
 Current feature worktree:
