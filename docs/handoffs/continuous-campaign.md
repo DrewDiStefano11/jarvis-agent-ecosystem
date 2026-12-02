@@ -1,5 +1,68 @@
 # Continuous campaign deployment checkpoint
 
+## Authoritative checkpoint — native source capsule handoff
+
+Current worktree `C:/Users/DDistefano/.codex/worktrees/jarvis-native-source-capsule/jarvis-agent-ecosystem`,
+branch `codex/native-source-capsule-20261202`, base
+`7385752009cd375b81c53cae58b31752858e1e65` (#173). Changes uncommitted.
+Original dirty root on feature/improvement-candidates remains untouched.
+
+Local slice: NativeValidationTransfer in existing source_transfer.py composes
+actual original validation journal authority and NativeValidationStateReader into
+complete native inventory→immutable capsule/payload→existing media codec. It
+accepts no caller root, subset or native command; source/metadata/creation pins
+remain held through capture, current validation authority is re-fenced before
+return. Capsule execution_authorized staysfalse; no transfer, VM or runner activates.
+
+Source delta: source_transfer.py; packaged evidence policy binds transfer/isolation
+sources; existing native reader/Git completion/journal tests extended. No schema
+migration, new module/service, scheduler or dependency. Runbook now links the
+implemented native capsule handoff and remaining lifecycle/channel composition.
+
+Validation: missing composer observed failing before implementation; native reader6
+pass. Runner/evidence/reader compatibility231 pass/1 existing skip (session28070).
+Required frontend typecheck/ESLint/271 Vitest/build pass (session94134). Review
+caught capsule binding to latest journal digest rather than original intent:
+actual progressed-journal regression failed before repair, passes after and
+NativeDeliveryJournal.prepare accepts unchanged source. Independent repair review
+confirms fix, no remaining actionable findings. Final real disposable Git→native
+journal→complete capsule/payload→media test passes with late stop and extra-source
+refusal (session75821,131.52s). Earlier native run was invalidated by implementation
+source formatting during approval; it correctly refused VALIDATION_PLAN_CHANGED.
+Final source was stable before the passing run. Ruff/diff final checkpoint needed.
+
+Published queue, exact latest heads and run IDs:
+- #168 681b847 main /46905374371 — only long system pending at last checkpoint.
+- #169 7d1c006 main /46907747460 — system pending; two unchanged media timeouts in
+  models. Exact local tests pass. Retry failed jobs once containing workflow ends;
+  earlier retry was refused while run remained active.
+- #170 c2baacb stacked169 /46909406386 — only system pending.
+- #171 6b60986 stacked170 /46916556640 — only system pending.
+- #172 8e4a4fa stacked171 /46920224501 — only system pending.
+- #173 7385752009cd375b81c53cae58b31752858e1e65 stacked172 /46923591074 — only system pending.
+- #174 cd19e054d4cc38b29473624fc2e891eece7c380e main /46926734342 — backend test
+  shards running; other completed gates success. User explicitly approved its
+  branch push/PR; resource worktree source clean after publish, subsequent ledger
+  checkpoint only is dirty there. CLI verified public repository and exact head;
+  workflow was already scheduled, so no manual duplicate dispatch was started.
+- #166 integrated main549a1af; #160 closed superseded; all branches preserved.
+
+Next executable action: final static/diff check and local commit; exact branch
+push approval if enforced; publish stacked173. Check CI at that checkpoint and
+merge only fully validated eligible main-target heads. Do not merge stacked PRs
+into feature bases; reconcile/retarget with main and require fresh validation.
+
+Two independent actionable directions remain: native VM allocation/start/channel
+composition and protected service/key enrollment procedure; separate measured
+development/inference/testing/PR capacity allocation plus durable throughput/
+quota/success metrics. Overall continuous parallel self-development is unfinished;
+scheduler admission remains1 and maximum development workers4 needs full safeguards.
+Host access still required for identity/capacity, image/service/key enrollment,
+actual channel/containment/interruption/cleanup acceptance and live model quality.
+Future zero-cost provider expansion and native OSS research/reuse remain deferred
+unless directly resolving a deployment blocker. No external software or model was
+installed/activated, no paid inference, authority change or production promotion.
+
 ## Authoritative checkpoint — native integrity producer
 
 Current worktree `C:/Users/DDistefano/.codex/worktrees/jarvis-native-integrity/jarvis-agent-ecosystem`,

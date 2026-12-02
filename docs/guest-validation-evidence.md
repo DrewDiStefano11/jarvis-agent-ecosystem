@@ -63,7 +63,8 @@ lifecycle. Complete publication validation still requires every other gate.
    the existing host credential target is `Jarvis.ValidationCollector.v1`.
    No default key, environment key, arbitrary candidate key or enrollment API is
    supplied. Channel transport/enrollment remain unimplemented prerequisites.
-6. Compose the existing immutable capsule export/media/native delivery journal,
+6. Use the [native capsule handoff](native-source-capsules.md) to derive complete
+   immutable source from the original native inspection, then compose media/native delivery journal,
    root guest import, executor and this result consumer. Verify exact source,
    sealed tool/dependency identities and original allocation ownership. Add the
    separate host-native repository integrity producer described above. Do not replace these checks
