@@ -31,6 +31,7 @@ from app.model_providers.policy import (
     require_provider_network_health,
 )
 from app.model_providers.tool_calls import (
+    begin_native_request,
     decode_model_response,
     parse_native_calls,
     post_model_response,
@@ -99,6 +100,7 @@ class OllamaProvider(ProviderBase):
         )
 
     async def execute(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
+        begin_native_request()
         request = ModelExecutionRequest.model_validate(request.model_dump())
         validate_tool_support(request, self.capabilities, self.name)
         model = request.model or self.default_model

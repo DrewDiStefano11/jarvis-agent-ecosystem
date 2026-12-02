@@ -6,7 +6,9 @@ background dispatcher. JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY defaults1 and acce
 1..4 independently of development worker count. Values above4 are rejected until
 an operator-authorized ceiling change. The reservation algorithm supports a larger
 ceiling without a replacement architecture; no automatic scale-up is implemented.
-JARVIS_MODEL_INFERENCE_WAIT_SECONDS defaults30 (0.1..300).
+JARVIS_MODEL_INFERENCE_WAIT_SECONDS defaults30 (1..300). The total admission wait
+includes the native CPU sample; the one-second minimum accommodates its100-ms
+measurement without making the former minimum silently unusable on an idle host.
 
 Fresh existing host CPU/available RAM/storage admission can pause new calls; an
 unknown sample fails closed. Capacity waiting precedes native physical-request
@@ -17,7 +19,13 @@ Derived development routes use the same gate, even when provider adapters differ
 
 Requests use the adapter's effective per-request timeout, then provider default,
 then30 seconds for adapters without a timeout attribute. The gate enforces that
-hard bound. Success releases the exact token. Ended failure/cancellation holds a
+hard bound. Success releases the exact token. Concrete native adapters also release
+after a definite preflight refusal before entering HTTP transport, so quota races
+and configuration refusal do not prevent already-authorized retries/fallback.
+This uses private execution-local native dispatch state, never error categories,
+HTTP status, response metadata or model text. Cancellation, timeout, uninstrumented
+providers and errors after entering transport retain conservative quarantine.
+Ended uncertain failure/cancellation holds a
 bounded reservation through its deadline plus5-second grace. On expiry a still-live
 started owner's native PID/creationtime prevents replacement; elapsed wall time alone
 cannot prove a process stopped its call. After owner exit, expired reservations are

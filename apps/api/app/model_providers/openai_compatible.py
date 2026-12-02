@@ -40,6 +40,7 @@ from app.model_providers.policy import (
 )
 from app.model_providers.security import redact_secrets
 from app.model_providers.tool_calls import (
+    begin_native_request,
     decode_model_response,
     parse_native_calls,
     post_model_response,
@@ -213,6 +214,7 @@ class OpenAICompatibleProvider(ProviderBase):
             )
 
     async def execute(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
+        begin_native_request()
         groq = self.free_allowance is not None and self.free_allowance.integration == "groq"
         if groq and self.groq_capacity is None:
             raise ProviderExecutionDisabledError(

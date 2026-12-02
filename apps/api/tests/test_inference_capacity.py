@@ -426,3 +426,161 @@ async def test_busy_inference_gate_preserves_real_nonbillable_provider_quota(nat
                 budget=TaskBudget(maximum_requests=1),
             )
         assert not calls and quota.snapshot() == before
+
+
+@pytest.mark.parametrize("failure", ["quota", "network", "rejection"])
+async def test_native_predispatch_refusal_releases_only_unused_capacity(
+    native, monkeypatch, failure
+):
+    import httpx
+    from pydantic import SecretStr
+
+    from app.model_providers.errors import QuotaExhaustedError
+    from app.model_providers.free_capacity import FreeCapacityRepository
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.model_providers.openai_compatible import HealthCheckStrategy, OpenAICompatibleProvider
+    from tests.test_free_ai_capacity import allowance
+
+    sessions, _ = native
+    quota = FreeCapacityRepository(sessions)
+    grant = allowance(provider="fixture-free", integration="openrouter", models={"model:free"})
+    quota.configure([grant])
+    endpoint = compatible_endpoint(grant)
+    calls = []
+
+    def transport(request):
+        calls.append(True)
+        if failure == "network":
+            raise httpx.ReadTimeout("ambiguous fixture", request=request)
+        return httpx.Response(429, json={"error": {"message": "quota exhausted"}})
+
+    def refuse(*args, **kwargs):
+        raise QuotaExhaustedError("native quota refusal before HTTP")
+
+    async with httpx.AsyncClient(
+        base_url=endpoint, transport=httpx.MockTransport(transport)
+    ) as client:
+        provider = OpenAICompatibleProvider(
+            name=grant.provider,
+            base_url=endpoint,
+            api_key=SecretStr("test-key"),
+            default_model="model:free",
+            execution_mode="free_only",
+            health_strategy=HealthCheckStrategy.CONFIGURATION,
+            free_allowance=grant,
+            free_capacity=quota,
+            client=client,
+        )
+        if failure == "quota":
+            monkeypatch.setattr(quota, "reserve", refuse)
+        gate = capacity(sessions)
+        from app.model_providers.errors import ModelProviderError
+
+        with pytest.raises(ModelProviderError):
+            await gate.run(
+                lambda: provider.execute(
+                    ModelExecutionRequest(prompt="fixture", max_output_tokens=64)
+                ),
+                timeout_seconds=30,
+            )
+        assert calls == ([] if failure == "quota" else [True])
+        assert gate.snapshot().occupiedSlots == (0 if failure == "quota" else 1)
+        if failure == "quota":
+            assert (
+                await gate.run(lambda: asyncio.sleep(0, result="next"), timeout_seconds=30)
+                == "next"
+            )
+            second = FakeProvider("second")
+            router = ModelRouter(
+                ProviderRegistry([provider, second]),
+                RetryExecutor(RetryPolicy(maximum_attempts=1)),
+                capacity=gate,
+            )
+            result = await router.execute(
+                request=ModelExecutionRequest(prompt="fixture", max_output_tokens=64),
+                requirements=RoutingRequirements(
+                    requested_provider=provider.name,
+                    allow_remote=True,
+                    allow_fallback=True,
+                    allow_quota_fallback=True,
+                    maximum_fallbacks=1,
+                ),
+                budget=TaskBudget(maximum_requests=2),
+            )
+            assert result.provider == "second" and not calls
+            assert gate.snapshot().occupiedSlots == 0
+
+
+async def test_local_native_configuration_refusal_releases_capacity(native):
+    from app.model_providers.ollama import OllamaProvider
+
+    sessions, _ = native
+    gate = capacity(sessions)
+    provider = OllamaProvider(default_model="fixture-cloud", execution_mode="local_only")
+    with pytest.raises(ProviderExecutionDisabledError):
+        await gate.run(
+            lambda: provider.execute(ModelExecutionRequest(prompt="fixture")), timeout_seconds=30
+        )
+    assert gate.snapshot().occupiedSlots == 0
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_native_preflight_cancellation_and_timeout_remain_quarantined(
+    native, monkeypatch, cancel
+):
+    from pydantic import SecretStr
+
+    from app.model_providers.errors import RequestTimeoutError
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+
+    sessions, _ = native
+    gate = capacity(sessions)
+    provider = OpenAICompatibleProvider(
+        name="fixture",
+        base_url="http://127.0.0.1:11434/v1",
+        api_key=SecretStr("fixture"),
+        default_model="fixture",
+        execution_mode="local_only",
+    )
+    entered = asyncio.Event()
+
+    async def preflight(*args):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(provider, "_execute", preflight)
+    task = asyncio.create_task(
+        gate.run(
+            lambda: provider.execute(ModelExecutionRequest(prompt="fixture")),
+            timeout_seconds=1 if cancel else 0.02,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 2)
+    if cancel:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else RequestTimeoutError):
+        await task
+    assert gate.snapshot().occupiedSlots == 1
+
+
+async def test_minimum_operator_wait_allows_real_cpu_sampling(native):
+    import psutil
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, JARVIS_MODEL_INFERENCE_WAIT_SECONDS=0.1)
+    settings = Settings(_env_file=None, JARVIS_MODEL_INFERENCE_WAIT_SECONDS=1)
+    samples = []
+
+    def measured():
+        samples.append(psutil.cpu_percent(interval=0.1))
+        return True
+
+    sessions, _ = native
+    gate = InferenceCapacity(
+        sessions, resources=measured, wait_seconds=settings.model_inference_wait_seconds
+    )
+    assert await gate.run(lambda: asyncio.sleep(0, result="idle"), timeout_seconds=1) == "idle"
+    assert len(samples) == 1 and gate.snapshot().occupiedSlots == 0
