@@ -3,23 +3,64 @@
 ## Current implementation and exact Git state
 
 Current worktree C:/Users/DDistefano/.codex/worktrees/jarvis-inference-metrics/jarvis-agent-ecosystem.
-Branch codex/shared-inference-capacity-20261202, based on published #176
-4ea5e77ca3dcbcfd1499c8a9e9b580ae11707871 (also current HEAD before commit).
+Active branch codex/scheduled-improvement-refill-20261202, HEAD/base
+ a90d81fa81003c5b960b34d6d75c876ec52e029f (#178, published/retained).
 Origin/main f22aed15213c73f4b1e74b4ced06d17bdbc93214. No merge in progress.
-All new shared-inference source/tests/docs below are uncommitted; no user changes
-were stashed or discarded. Original dirty root feature/improvement-candidates577458f
-remains untouched, with pre-existing staged/untracked work. Other feature heads stay
-published; source-capsule checkout remains on #177 with ledger-only recovery update.
+Uncommitted: models/improvement_schedule.py, self_improvement/schedule.py,
+tests/test_improvement_schedule.py, docs/api-contracts.md, new scheduled-refill
+doc/plan and this recovery ledger. No other source changed since #178. Original
+user root feature/improvement-candidates577458f remains untouched/dirty. Prior
+source-capsule checkout stays #177 with its ledger-only post-publication update.
 
-LATEST USER AGENTS supersedes historical merge guidance: standard public GitHub
-Actions is authorized, prior billing quarantine withdrawn. Preserve every gate;
-skipped/cancelled is not green. Do NOT merge automatically. Prepare exact validated
-PRs for independent operator approval; production promotion/deployment/authority
-changes also retain operator approval. Existing campaign push/PR authorization
-permitted new #177 publication without renewed confirmation. Do not ask again for
-ordinary already-authorized pushes unless actual automatic review rejects one.
-Cloud stays disabled without separate owner activation/free_only/current account
-and model evidence. No paid/credit fallback, account rotation or catalog authority.
+LATEST USER AGENTS: standard public GitHub Actions is authorized; prior billing
+quarantine withdrawn. Preserve all jobs/gates; skipped/cancelled is not green.
+Do NOT merge automatically. Inspect exact heads and request concrete independent
+operator approval before eligible merges. Production promotion/deployment/authority
+also require approval. Existing campaign push/PR authorization still applies;
+#177/#178 pushes succeeded without renewed confirmation. Cloud remains disabled
+without separate owner activation/free_only/current account/model evidence.
+
+## Active slice — durable same-window scheduler refill
+
+Existing minute-poll scheduler now refills from its frozen persisted analysis after
+native task completion, without recapture/reanalysis or a competing scheduler.
+One active improvement task remains the admission fence; retryable failures keep
+scope. New maximum_admissions_per_cycle1..32(default32) bounds sequential tasks,
+not concurrency;1 retains single-admission window behavior. Scheduler/auto_admit
+remain default-off and no source/model/execution approval is granted by selection.
+Original cycle result immutable; existing append-only improvement store holds
+refill intent/results and native task references. Stable idempotency recovers lost
+task acknowledgement, including interval rollover before opening another capture.
+Authenticated status exposes refills/pending_refill; task.created audit/outbox,
+Tasks HTTP/snapshot/events and shared frontend state are reused.
+
+Relevant source is models/improvement_schedule.py and self_improvement/schedule.py;
+no new table/service/dependency. Source remained stable during native tests.
+- Initial3 native completion/restart/frozen-analysis/window-bound tests passed.
+- Review identified rollover dropping unfinished refill provenance. Same-window
+  ack-loss passed but7200s rollover failed before fix. Persisted original refill
+  intent before admission and oldest-incomplete capture query repair now pass;
+  independent repair review has no remaining actionable findings.
+- Source-stable scheduler/backlog82 passed (84956), including actual child-process
+  exit75 at task acknowledgement and recovery after native claim expiry across
+  interval rollover, concurrent ticks, native task completion, write-boundary stop/
+  disable/lease controls, retryable failures and authenticated status/task/outbox.
+- Four added actual-background-lifecycle and corruption cases passed(7d2481).
+  Test clock accelerates existing minute poll; no production timer/config change.
+- Final expanded scheduler/backlog/candidate/API137 passed (26295,107.73s);
+  frontend typecheck/ESLint/278 Vitest/build passed (84614). These are new runs
+  on current source based on a90d81f plus the refill delta, not retained parent results.
+- Ruff617 and full4294 collection(3.42s) pass. A command included nonexistent
+  test_improvement_candidates.py and collected no tests; corrected to actual
+  test_candidate_discovery.py. This was an invocation error, not an app defect.
+- HTTP fixture initially used non-loopback Host and correctly got403; switched
+  fixture to127.0.0.1, with no browser/RBAC relaxation.
+
+Next executable action: final staging/commit of the reviewed and tested refill slice,
+push/open PR stacked178 under campaign authorization,
+then inspect CI once. No refill PR or new commit yet. Do not mark parallel or whole
+self-development complete. After publication continue separate test/PR/development
+capacity and dependency coordination or protected original-command/lifecycle work.
 
 ## Current functional slice — shared native inference slots
 
@@ -92,6 +133,7 @@ any tested source actually changes before generating reconciliation commits.
 |175|native-source-capsule-20261202|56db0750a97a758a40439f1aed219f3c3cc9dd0a|173 /46934468546,last system pending|
 |176|native-inference-metrics-20261202|4ea5e77ca3dcbcfd1499c8a9e9b580ae11707871|174 /46932809478,last system pending|
 |177|guest-observation-channel-20261202|972b51238d90d11e737a2e0ef19ed084f8bbdbca|175 /46935527519,retry system running|
+|178|shared-inference-capacity-20261202|a90d81fa81003c5b960b34d6d75c876ec52e029f|176 /46942173437,9 success/system running|
 
 #177 push run's system job was cancelled18:17 UTC; its aggregate correctly failed.
 No application assertion failure was observed in downloaded log. No other run for
@@ -100,15 +142,28 @@ latest explicit Actions authorization; current handle46935527519 again has9 reta
 successes/system running. Do not count cancellation as pass or restart it again
 while live. No job/security gate changed. No PR newly eligible at last checkpoint.
 
-New shared-inference slice is implementation complete locally, ready for final
-staging/commit/push and reviewable PR stacked176. No PR for it exists yet.
-Next executable action: inspect final diff/static results, commit exact tested
-source, push under existing campaign authorization, open PR with actual local
-revision/evidence and explicit remaining gaps, then check exact-head CI once.
+Shared-inference slice is published as #178:
+https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/178,
+head a90d81fa81003c5b960b34d6d75c876ec52e029f stacked176. Campaign authorization
+permitted the new branch push/PR without another confirmation. At final publication
+checkpoint all #169–#177 handles above had9 successes/system running; none was
+ready for operator merge approval. An additional cancelled same-head #177 run
+46938028850 appeared; retain live retry46935527519 rather than restarting it again.
+#178 fresh exact-head run46942173437 is verified live with9 successful jobs and system running.
+Do not create duplicate runs merely because listing lags. No current permission question.
+
+Next executable action: continue independent development-side coordination or
+protected original-command/lifecycle composition using existing native services.
+Scheduler improvement admission remains1. Inspect #178 CI once after the next
+focused implementation/test checkpoint. If #169/#174 become all-gates green,
+inspect exact head/reviews and request concrete operator approval before merge;
+latest AGENTS prohibits automatic merging. No full campaign/parallel/host readiness
+claim. The current goal turn made progress: source was implemented, independently
+reviewed, tested, committed and published; it was not a no-progress wait.
 
 ## Next independent work and host blockers
 
-1. Complete publication of this tested slice; keep CI management nonblocking.
+1. #178 is published and awaits exact-head CI. Continue independent work and keep CI management nonblocking.
 2. Dependency-aware durable improvement refill/admission and separate development,
    inference, protected-test and outstanding-PR capacity coordination. Source/subsystem
    conflict arbitration already exists in #170. Preserve scheduler1 until full

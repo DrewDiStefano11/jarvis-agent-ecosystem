@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
+from app.models.improvement_backlog import ImprovementBacklogSelection
 from app.models.self_improvement import (
     Contract,
     Digest,
@@ -25,6 +26,7 @@ class ImprovementSchedulePolicy(Contract):
     configuration_fingerprint: Digest | None = None
     safety_fingerprint: Digest | None = None
     auto_admit: bool = False
+    maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32, strict=True)
 
     @model_validator(mode="after")
     def activation(self):
@@ -84,6 +86,17 @@ class ImprovementScheduleResult(Contract):
         return self
 
 
+class ImprovementScheduleRefillIntent(Contract):
+    schema_version: Literal["1.0"] = "1.0"
+    capture_id: Digest
+    baseline_id: Digest
+    ordinal: int = Field(ge=1, le=32, strict=True)
+
+
+class ImprovementScheduleRefill(ImprovementScheduleRefillIntent):
+    selection: ImprovementBacklogSelection
+
+
 class ImprovementScheduleStatus(Contract):
     enabled: bool
     auto_admit: bool
@@ -91,3 +104,6 @@ class ImprovementScheduleStatus(Contract):
     capture_id: Digest | None = None
     window_end: datetime | None = None
     result: ImprovementScheduleResult | None = None
+    maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32)
+    refills: tuple[ImprovementScheduleRefill, ...] = Field(default=(), max_length=32)
+    pending_refill: ImprovementScheduleRefillIntent | None = None
