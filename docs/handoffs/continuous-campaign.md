@@ -1,5 +1,78 @@
 # Continuous campaign deployment checkpoint
 
+## Authoritative recovery checkpoint — authenticated guest evidence
+
+Current feature worktree:
+`C:/Users/DDistefano/.codex/worktrees/jarvis-validation-handoff/jarvis-agent-ecosystem`,
+branch `codex/validation-guest-evidence-20261202`, base
+`6b609867b98ae1a8fca41630325fc5b33bfa45ba` (#171). Changes are uncommitted.
+Original dirty root on `feature/improvement-candidates` remains untouched.
+
+Implemented local slice: protected guest native observations → domain-separated
+authenticated envelope → independently verified host measurement/receipt → existing
+append-only validation journal/outbox/checkpoint. It binds enrolled VM/boot, original
+owner/command/started digest, capsule/plan and complete ordered native invocations.
+No production channel, enrollment, key, service or executable profile is registered.
+Actual isolation remains unverified and disabled. Do not mark the overall protected
+validation or autonomous self-development prerequisites complete.
+
+Relevant changes: new `models/guest_observation.py`, `validation_runner/guest_evidence.py`,
+`validation_journal/guest_evidence.py`; native executor signing wrapper; journal
+consumer; optional `ExecutionMeasurement.native_observation_digest` with omission
+for legacy HMAC shape; collector policy source binding. Test changes are in existing
+runner/evidence/journal files plus `tests/guest_evidence_testkit.py`. No migration or
+dependency. `docs/guest-validation-evidence.md` records exact activation order and
+distinguishes development-side lifecycle/channel composition from host-only work.
+
+Observed regressions before implementation: missing collector module, missing
+journal consumer and missing native signing wrapper. Additional real failures:
+resource exhaustion substituted exit0 for an unknown exit; replay accepted a second
+native invocationID/PID with identical metrics. Repaired both; complete authenticated
+payload provenance now participates in the host receipt. Independent repair review
+confirms these fixes and late boundary recheck; no remaining actionable findings.
+
+Validation: initial runner/journal/evidence regression run **291 passed, 1 existing
+skip** (session26691, before final provenance repair); final focused authenticated
+runner/native journal repair run **29 passed** (session14572). Final runner/evidence
+plus guest-journal/legacy-shape/late-revocation set is session14706; collect result.
+Final session14706 completed **233 passed, 1 existing skip, 67 deselected**;
+includes legacy HMAC wire shape and late stop/boundary-revocation rejection.
+Frontend typecheck, ESLint, **271 Vitest tests**, build pass (session99728). Ruff
+format/check passes (616 files). All use disposable native SQLite and deterministic
+observations; no candidate code, live model, guest or cloud account was executed.
+
+Published queue at last natural checkpoint:
+- #168 head681b847, main, run46905374371: all completed jobs success; system running.
+- #169 head7d1c006, main, run46907747460: system running; two unchanged PowerShell
+  media fixtures timed out in models. Both pass locally. Retry failed jobs only
+  after workflow completes; GitHub refused earlier retry while running.
+- #170 headc2baacb, stacked169, run46909406386: all completed jobs success; system running.
+- #171 head6b609867b98ae1a8fca41630325fc5b33bfa45ba, stacked170,
+  run46916556640: all completed jobs success; system running. User explicitly
+  approved its push/PR. Queued proposal feature is default-off and does not raise
+  scheduler admission, automate mutation/validation/publication or grant authority.
+- #166 integrated at main549a1af; #160 closed superseded. Preserve all branches.
+
+Next executable action: final diff/static check; checkpoint/commit this reviewed
+local slice, then obtain branch-specific
+push approval before publication stacked171 if required by automatic review.
+Never merge stacked PRs into feature bases. Retarget/reconcile with main only
+after parents integrate and require fresh applicable exact-head CI.
+
+Independent actionable queue: native lifecycle/channel composition and permanent
+host preparation; measured resource/throughput coordination with separate worker,
+inference, protected-test and PR limits. Default one worker, initial maximum four,
+no automatic scale-up simply because work exists. Greater maximum requires operator
+authorization. Full bounded candidate→independent review→protected tests→draft PR
+and parallel disposable-cycle acceptance remain unfinished.
+
+External resources: permanent-host identity/capacity, protected guest/image/service
+and key enrollment, actual channel/containment attacks, interruption/owned cleanup
+acceptance and live model quality. Future Free-LLM inference expansion and native
+open-source discovery/reuse stay deferred unless directly resolving a blocker.
+Research first; pin provenance; require license/dependency/security review and
+protected validation. Nothing external was installed/imported or activated.
+
 ## Latest authoritative checkpoint — queued development worker
 
 Final queued-slice checkpoint: the real expired-admission→next native planning

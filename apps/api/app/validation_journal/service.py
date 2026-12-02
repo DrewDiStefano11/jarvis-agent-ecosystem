@@ -413,6 +413,23 @@ class ValidationJournalService:
                 fail("VALIDATION_OWNER_MISMATCH", "Journal belongs to another workspace.")
             return snapshot
 
+    def consume_guest_observation(
+        self, actor, workspace_id, request, journal_id, *, collector, binding, capsule, observation
+    ):
+        from app.validation_journal.guest_evidence import consume
+
+        return consume(
+            self,
+            actor,
+            workspace_id,
+            request,
+            journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=observation,
+        )
+
     def advance(
         self,
         actor,
