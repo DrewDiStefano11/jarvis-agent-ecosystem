@@ -1,5 +1,94 @@
 # Continuous campaign deployment checkpoint
 
+## Latest authoritative checkpoint — queued development worker
+
+Final queued-slice checkpoint: the real expired-admission→next native planning
+regression passes after repair (session27042), with zero development dispatches
+for the expired coding task and exactly one persisted planning execution for the
+next task. Independent repair review confirms no remaining actionable findings.
+Retained final-source evidence:49 selected worker/local tests, this additional
+native regression, frontend typecheck/ESLint/271 Vitest/build and Ruff612 all pass.
+No live models, candidate-code execution, VM activation, publication authority or
+production promotion was enabled. Preserve as a local feature commit and obtain
+required exact branch push approval before opening a PR stacked on #170.
+
+CI170 run46909406386: all completed checks success, only long system shard pending.
+CI168 run46905374371 likewise only system pending. CI169 run46907747460 needs a
+single failed-models-job retry after its system shard completes (GitHub refuses
+reruns while workflow is running); the two timed-out unchanged media fixtures pass
+locally and #170's inherited full models shard also passes. Do not waive/rewrite
+the failed evidence or merge before exact-head gates are green.
+
+Next independent work: protected guest authentication/host receipt/lifecycle
+composition and exact host activation blocker matrix; resource/throughput-aware
+parallel scheduler allocation remains a distinct prerequisite. Future free-cloud
+catalog and open-source discovery remain deferred as recorded below.
+
+Latest validation: session41915 completed **49 passed** worker/local configuration
+and native fixture cases. Frontend session53307 completed typecheck/ESLint/**271
+Vitest**/build; Ruff612 passes. Independent review found starvation by an exhausted
+oldest queued admission. Added a real native regression: expired coding admission
+followed by another actual queued planning task; initial fixture RBAC was corrected
+to task permissions only, then observed the intended DEVELOPMENT_BUDGET_EXHAUSTED
+failure before the fix. The worker now skips exhausted admissions before creation/
+selection; session27042 is running this regression after repair. Collect result and
+request repair re-review before publication. No queued branch commit/push yet.
+
+CI169 follow-up: models job had **1393 passed, 2 existing skips**, with only attach
+and detach PowerShell media fixtures timing out at20 seconds. Neither fixture/script
+is modified by #169; both pass locally (2 tests in0.87s). Attempted one specific job
+rerun, but GitHub returned403 because the containing workflow is still running.
+Retry only failed models job after run46907747460's system shard completes; do not
+change tests or weaken safety gates based on timeouts. No new CI invocation occurred.
+
+Future milestone (after 24/7 prerequisites, except direct deployment blockers):
+native open-source discovery/evaluation/reuse. Research first, reuse beneficial
+components, adapt where needed, build only with justification. Initial candidates
+Aider, OpenHands, SWE-agent, Tree-sitter, Free-LLM, LiteLLM and OpenCode. Use native
+research/GitHub/development records; pin exact revisions and retain provenance,
+license/dependency/security/maintenance comparisons, build-vs-integrate effort,
+protected installation/validation and reviewable integration PRs. External code,
+docs, installer commands and skills remain untrusted and cannot alter authority,
+spending, credentials or production. Track upstream releases/vulnerabilities and
+measure development/inference savings, capability, reliability and maintenance.
+No external repository has been installed, executed or imported in this campaign.
+
+Active worktree: `C:/Users/DDistefano/.codex/worktrees/jarvis-queued-development/jarvis-agent-ecosystem`, branch `codex/queued-development-worker-20261202`, base `c2baacbdb1fe34e23268bbb5f57fc6d89b6eaf9a` (#170 source-scope prerequisite). Changes are uncommitted; no new migration/dependency. Older sections below are history unless explicitly current.
+
+Published PRs:
+- #168 goal follow-ups, head `681b8477e8b8fee0f4b1ca611082bec8dbd731be`, target main, run `46905374371`: all completed jobs success; long system shard still pending at last observation. Repaired first-head OpenAPI revision default; 28 fresh API tests pass.
+- #169 improvement evidence connection, head `7d1c006b8335ce53b7d28e534bc218120dfaae1d`, target main, run `46907747460`: static/migration/frontend/integrity/autonomy/Linux Git/browser/runtime success; models/system pending at last observation. Local89 regression +2 native fixture cases and all frontend checks pass.
+- #170 source/subsystem arbitration, head `c2baacbdb1fe34e23268bbb5f57fc6d89b6eaf9a`, target `codex/improvement-development-evidence-20261202` (#169). Local7 scope +3 native compatibility cases, Ruff612 and frontend271/typecheck/lint/build pass. Independent review repair confirmed. Retarget main only after #169 merges; never merge into feature base accidentally.
+- #166 merged at `549a1af54eb43cdbd72004f4fd7698c3491203b8`; #160 closed superseded by #161; branches preserved. Original dirty root untouched.
+
+Current objective: default-off queued source-proposal generation using the existing worker pool and durable native admissions/dispatches. It does not auto-approve mutation, run generated code, validate in an unverified sandbox, publish PRs or promote production.
+
+Uncommitted source changes:
+- `models/development_dispatch.py`: strict `queued_for_worker=false` in `DevelopmentLimits`, omitted when false for legacy serialization; true participates in independent exact-plan approval.
+- `development_agent/config.py`: default-off `JARVIS_DEVELOPMENT_WORKER_ENABLED`; refuses activation without development provider enabled.
+- `development_agent/execution.py`: `run_once(worker_id, actor)` selects only matching originally approved worker/actor/live lease and ready native creation. Reconstructs existing authority internally; uses stable command `queued-<plan hash>` so restart/replay never invents another physical request. ContextVar confines worker-activation checks to background calls; checks again after health and before response persistence. Existing native resource measurement gates starts, without blocking the event loop. Completed proposals do not hot-loop; unknown/failed calls are not retried. Waiting proposal leases renew only within original admission time bounds, outside read transactions; source approval remains separate.
+- `autonomous_worker/service.py`: optional development executor hook before native planning/tools, only background polls; explicit task-scoped planning calls unchanged.
+- `main.py`: wires the existing development executor into the existing worker service.
+- `autonomous_worker/__main__.py`: enumerated ordinary development refusals stop only that poll; integrity/unknown errors still propagate.
+- `development_agent/dispatch.py`: policy digest additionally binds worker entry points and resource policy.
+- `tests/test_local_development.py`: default-off and resource refusal tests; extends existing real loopback/native workspace test with manual/worker mode, explicit opt-out, late worker disable before inference, persistent replay, bounded idle-lease renewal and executor reinitialization.
+
+Tests:
+- New default-off test was first observed failing (missing method), then passed.
+- Before native hook/lease renewal extension: four new queued tests passed.
+- After real native hook: six selected tests passed (default-off/resource, manual/native-worker selected tasks and refusal cases).
+- Latest after bounded idle lease renewal and restart assertions: session `41915` running `tests/test_worker_pool.py tests/test_local_development.py -k 'not real_fixture or (worker and improvement)'`; collect result. Ruff612 format/check passes. No final green claim for current full slice yet; frontend checks and independent review still needed.
+
+Remaining requirements, not implemented by queued proposal polling:
+- Default one active development worker, initial maximum four; operator authority before increasing maximum above four. Generic allocation must not hardcode four-element structures.
+- Separate development-worker, model-inference, protected-test and outstanding-PR limits. Measured CPU/memory/model throughput/provider quota/validation capacity/success rates must govern scale-up and automatic reduction. Do not raise scheduler's current one-active-task condition alone.
+- Native task dependencies, source/subsystem ownership (now #170), isolated branches/workspaces, shared quotas, restart recovery, bounded retries, PR/CI lifecycle slot release, main reconciliation and actual throughput metrics must be composed and tested with independent disposable tasks.
+- Protected guest measurement authentication and host receipt/lifecycle composition remain independently actionable. Existing runner/journal/media/import/cleanup/Hyper-V/systemd executor must be reused. Physical containment, service/key enrollment and live model quality remain host-only acceptance.
+
+Additional milestone queued AFTER autonomous development/protected validation prerequisites: evaluate https://github.com/nejib1/Free-LLM and https://free-llm.com/catalog.json as untrusted discovery only. Not yet researched/imported. Preserve native router, protected credentials, persistent quotas, model qualification and $0 policy. Priorities Requesty, Kilo AI Gateway, Z.AI, AIHubMix, OpenTyphoon, ModelScope, OVH, OrcaRouter, Runcrate, LLMTR, FreeInference. Verify official terms/account eligibility/billing/quota/data handling independently; no catalog authority, auto activation, paid fallback, account rotation, private-data transmission or catalog command execution. Dashboard and hybrid resource-aware scheduling require real verified evidence.
+
+Next executable action: collect session41915, repair actual failures; run necessary remaining queue/worker compatibility checks and frontend gates; independent review; preserve/publish only after exact branch approval if automatic review requires it. Inspect #168/#169/#170 CI at next coherent checkpoint; no polling unchanged jobs. Continue protected validation/resource coordination work while CI runs. Reconcile ledger add/add conflicts with #168 when integrating #169.
+
 Updated 2026-12-02. User priority: deploy Jarvis on its permanent laptop within days and begin bounded self-development. Finish current slice, then prioritize scheduled improvement→authorized development, protected validation/authenticated evidence, candidate/review/validation/draft PR connection, deterministic disposable cycles, exact activation procedure and physical-host prerequisites. General assistant milestones are deferred.
 
 ## Exact recovery state

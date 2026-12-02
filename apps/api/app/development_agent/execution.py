@@ -2,8 +2,13 @@
 
 import asyncio
 from contextlib import suppress
+from contextvars import ContextVar
+from datetime import UTC, datetime
+
+from sqlalchemy import select
 
 from app.core.errors import DomainError
+from app.db.models import DevelopmentWorkspaceRow, TaskLeaseRow
 from app.development_agent.config import (
     development_router_enabled,
     development_routing,
@@ -12,12 +17,15 @@ from app.development_agent.config import (
 from app.development_agent.context import refuse
 from app.development_agent.dispatch import DevelopmentDispatchService
 from app.development_agent.proposals import DevelopmentProposalService
+from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.budget import TaskBudget
 from app.model_providers.errors import ModelProviderError
 from app.models.development_agent import DevelopmentProposal
-from app.models.development_dispatch import DevelopmentIteration
+from app.models.development_dispatch import DevelopmentAdmission, DevelopmentIteration
 from app.models.source_mutation import ApplySourceMutation
+from app.models.workspace_creation import CreateWorkspaceRequest, WorkspaceCreationRecord
 from app.self_build.policy import digest
+from app.self_improvement.schedule import resources_available
 from app.source_mutation.service import SourceMutationService
 
 
@@ -28,6 +36,8 @@ def domain_failure_category(code):
         "DEVELOPMENT_BUDGET_EXHAUSTED": "budget_exceeded",
         "DEVELOPMENT_PROVIDER_CHANGED": "provider_configuration_failure",
         "DEVELOPMENT_EXECUTION_DISABLED": "provider_execution_disabled",
+        "DEVELOPMENT_WORKER_DISABLED": "provider_execution_disabled",
+        "DEVELOPMENT_WORKER_RESOURCE_BUSY": "budget_exceeded",
     }
     authority_codes = {
         "EMERGENCY_STOP_ACTIVE",
@@ -54,6 +64,110 @@ class DevelopmentExecutor:
         self.proposals = DevelopmentProposalService(app)
         self.mutations = SourceMutationService(app)
         self.monitor_interval_seconds = 1.0
+        self._worker_dispatch = ContextVar("development_worker_dispatch", default=False)
+
+    def worker_authorize(self, root):
+        if self._worker_dispatch.get() and (
+            not self.settings.worker_enabled or not root.plan.limits.queued_for_worker
+        ):
+            refuse("DEVELOPMENT_WORKER_DISABLED")
+
+    async def run_once(self, worker_id, actor):
+        # Neither provider construction nor work reads occur by default.
+        if not self.settings.worker_enabled:
+            return None
+        self.enabled()
+        if not await asyncio.to_thread(resources_available, self.app.state.settings.data_directory):
+            return None
+        renewals = []
+        with self.dispatches.repository.sessions() as session:
+            rows = session.execute(
+                select(DevelopmentAdmissionRow, DevelopmentWorkspaceRow, TaskLeaseRow)
+                .join(
+                    DevelopmentWorkspaceRow,
+                    DevelopmentWorkspaceRow.task_id == DevelopmentAdmissionRow.task_id,
+                )
+                .join(TaskLeaseRow, TaskLeaseRow.task_id == DevelopmentAdmissionRow.task_id)
+                .where(
+                    DevelopmentWorkspaceRow.actor_id == actor.actor_id,
+                    DevelopmentWorkspaceRow.worker_id == worker_id,
+                    DevelopmentWorkspaceRow.state == "reserved",
+                    TaskLeaseRow.worker_id == worker_id,
+                    TaskLeaseRow.expires_at > datetime.now(UTC),
+                )
+                .order_by(DevelopmentWorkspaceRow.created_at, DevelopmentWorkspaceRow.id)
+                .limit(9)
+            ).all()
+            if len(rows) > 8:
+                refuse("DEVELOPMENT_WORKER_SCAN_LIMIT")
+            selected = None
+            for stored, workspace, lease in rows:
+                try:
+                    root = DevelopmentAdmission.model_validate(stored.payload)
+                except ValueError:
+                    refuse("DEVELOPMENT_RECORD_INVALID")
+                if not root.plan.limits.queued_for_worker or root.plan.workspace_id != workspace.id:
+                    continue
+                try:
+                    remaining = self.dispatches.remaining_seconds(root)
+                except DomainError as error:
+                    if error.code != "DEVELOPMENT_BUDGET_EXHAUSTED":
+                        raise
+                    # Expired work must not consume every poll or starve later
+                    # approved development and ordinary native task work.
+                    continue
+                try:
+                    creation = WorkspaceCreationRecord.model_validate(
+                        workspace.creation_json["record"]
+                    )
+                except (ValueError, KeyError, TypeError):
+                    refuse("DEVELOPMENT_RECORD_INVALID")
+                if creation.state != "ready":
+                    continue
+                authority = CreateWorkspaceRequest(
+                    inspection_id=creation.plan.inspection_id,
+                    expected_plan_hash=creation.plan.plan_hash,
+                    approval_id=creation.approval_id,
+                    worker_id=worker_id,
+                    lease_token=lease.lease_token,
+                )
+                root = self.dispatches.admission(actor, workspace.id, authority, advancing=False)
+                command_id = "queued-" + root.plan.plan_hash
+                dispatch_id = digest([root.plan.task_id, command_id])
+                if session.get(DevelopmentDispatchRow, dispatch_id) is not None:
+                    previous = self.dispatches.recover(actor, workspace.id, authority, dispatch_id)
+                    if previous.failure is not None or previous.response is None:
+                        # Never repeat uncertain physical calls or hot-loop on
+                        # durable proposals already awaiting independent review.
+                        continue
+                    if previous.editing_binding is not None:
+                        seconds = min(
+                            self.app.state.settings.autonomous_worker_lease_seconds, int(remaining)
+                        )
+                        expiry = lease.expires_at
+                        if expiry.tzinfo is None:
+                            expiry = expiry.replace(tzinfo=UTC)
+                        if (
+                            seconds >= 15
+                            and (expiry - datetime.now(UTC)).total_seconds() < seconds / 2
+                        ):
+                            renewals.append(
+                                (root.plan.task_id, worker_id, lease.lease_token, seconds)
+                            )
+                        continue
+                selected = (workspace.id, authority, root.plan.selection, command_id)
+                break
+        if not self.settings.worker_enabled:
+            return None
+        for renewal in renewals:
+            self.app.state.task_leases.renew_lease(*renewal)
+        if selected is None:
+            return None
+        token = self._worker_dispatch.set(True)
+        try:
+            return await self.execute(actor, *selected)
+        finally:
+            self._worker_dispatch.reset(token)
 
     def enabled(self):
         application_settings = getattr(
@@ -99,6 +213,7 @@ class DevelopmentExecutor:
             dispatch_id,
             advancing=advancing,
         )
+        self.worker_authorize(root)
         self.route(root)
         return root, record
 
@@ -129,6 +244,10 @@ class DevelopmentExecutor:
                 or model != live_root.plan.limits.model
             ):
                 refuse("DEVELOPMENT_PROVIDER_CHANGED")
+            if self._worker_dispatch.get() and not await asyncio.to_thread(
+                resources_available, self.app.state.settings.data_directory
+            ):
+                refuse("DEVELOPMENT_WORKER_RESOURCE_BUSY")
 
         # Keep the exact stored request; this outer deadline can only shorten execution.
         provider = asyncio.create_task(
@@ -273,6 +392,7 @@ class DevelopmentExecutor:
         # Configuration/route checks precede reservation and every provider operation.
         self.enabled()
         root = self.dispatches.admission(actor, workspace_id, authority, advancing=False)
+        self.worker_authorize(root)
         self.route(root)
         dispatch_id = digest([root.plan.task_id, command_id])
         try:
@@ -298,6 +418,7 @@ class DevelopmentExecutor:
             )
             response = await self.call(actor, workspace_id, authority, record, root)
             self.enabled()
+            self.worker_authorize(root)
             record = self.dispatches.receive(
                 actor, workspace_id, authority, record.reservation.dispatch_id, response
             )

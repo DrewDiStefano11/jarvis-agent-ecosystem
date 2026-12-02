@@ -37,6 +37,47 @@ A successful proposal returns `awaiting_source_approval`. It does not alter file
 
 ## Evidence boundary
 
+### Explicitly queued native-worker proposals
+
+`JARVIS_DEVELOPMENT_WORKER_ENABLED` defaults false and requires the development
+provider itself to be enabled. It neither installs/activates a model nor enrolls
+new permissions. An operator must separately approve an exact development admission
+whose `DevelopmentLimits` contains `queued_for_worker: true`. False is omitted
+from legacy serialization; old admissions do not acquire background consent.
+Deployment changes to worker/configuration/resource policy invalidate old plan
+approvals through the existing implementation digest.
+
+The existing native worker pool invokes the existing `DevelopmentExecutor` for
+those admissions before looking for ordinary planning/tool work. Selection requires
+the exact original execution actor, registered worker, still-live original lease,
+ready native workspace and current independent admission/source permissions. It
+uses the existing protected authority records internally; lease secrets never enter
+model context. Expired budgets are skipped so later native work remains eligible.
+No new scheduler, run ledger or lease-transfer mechanism is introduced.
+
+Each admission uses a stable `queued-<plan_hash>` command. Durable dispatches own
+recovery: failed or uncertain physical calls are not blindly retried, and completed
+proposals awaiting source approval do not hot-loop or consume further inference.
+An acknowledged proposal can keep its original lease alive only while its original
+bounded admission still permits waiting; renewal preserves the token and occurs
+outside read transactions. A restarted executor reads the same durable position.
+
+The existing measured CPU/memory/disk gate defers queued starts without work reads;
+it is checked again before physical inference after health discovery. Live worker
+deactivation is rechecked at dispatch and before response persistence. These are
+start/authority controls, not an adaptive four-worker allocator. Keep the native
+pool's default concurrency one until separate development/inference/testing/PR
+capacity coordination and host acceptance are complete. The initial native maximum
+four and its generic slot registrations are unchanged; no automatic scale-up is
+introduced by this feature.
+
+Queued execution only prepares the native source proposal. It does not approve or
+apply source mutation, run candidate code, qualify validation evidence, publish a
+PR or promote production. Existing explicit iterations and correction APIs remain
+available under their original authority. Do not set the host flag on a permanent
+installation until its chosen model/worker/permissions have independent acceptance;
+this campaign's deterministic fixtures are not live model or host certification.
+
 ### Admitted improvement work
 
 An improvement selected by the existing guarded scheduler/backlog remains the same
