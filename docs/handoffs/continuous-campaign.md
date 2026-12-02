@@ -4,6 +4,10 @@ Updated 2026-12-02. User priority: deploy Jarvis on its permanent laptop within 
 
 ## Exact recovery state
 
+- Latest active worktree is now `C:/Users/DDistefano/.codex/worktrees/jarvis-development-concurrency/jarvis-agent-ecosystem`, branch `codex/development-concurrency-20261202`, stacked locally on evidence commit `7d1c006b8335ce53b7d28e534bc218120dfaae1d`. Source-scope arbitration changes are uncommitted: new `development_agent/coordination.py`, call in `dispatch.plan()` plus policy dependency, six tests in existing `test_development_dispatch.py`, contract documentation and this ledger. No schema/configuration changes, no scheduler limit increase.
+- Evidence connection is published as PR #169 at `7d1c006b8335ce53b7d28e534bc218120dfaae1d` after exact user push approval. Parent worktree is clean.
+- #168 repair head is `681b8477e8b8fee0f4b1ca611082bec8dbd731be`; latest hosted run `46905374371` still in progress at last observation, no inline review threads. Exact merge evidence still required.
+
 - Remote main: `549a1af54eb43cdbd72004f4fd7698c3491203b8` (merged #166, branches preserved).
 - #160 closed as superseded by merged #161; historical commits preserved.
 - #168: `codex/conversation-continuity-20261202`, exact published head `f52ab84b973707b09c17d81bd3027fd87a3fa694`, base main above. CI run `46902972059` in progress at last meaningful observation. Inspect exact-head CI/review at next checkpoint; do not poll unchanged status.
@@ -50,6 +54,43 @@ Tests modified: existing backlog regression and local development fixture HTTP/s
 `validation_runner/guest_systemd.py::ProtectedGuestExecutor` actually describes/launches restricted Linux systemd units and reads root-side cgroups/FIFOs, but returns `outcome=unmeasured`, no authenticated host receipt. `collector.py::QuarantinedEvidenceCollector` intentionally cannot assert passes. `validation_journal/service.py` already owns exact approvals, durable intent/start/receipt/checkpoint/recovery. `native_delivery.py` already composes exact optical media effects with journal ownership. Existing media/import/Hyper-V/cleanup are not to be rebuilt. A properly authenticated guest measurement channel and host receipt composition, plus actual enrolled host acceptance, remain necessary. Never treat HMAC alone, a VM flag or fixture assertions as proof of isolation.
 
 ## Exact next executable action
+
+Final source-coordination checkpoint: 7 focused scope cases and 3 existing native
+admission/replay/budget cases pass. Ruff format/check 612 files passes. Frontend
+typecheck/ESLint/271 Vitest/build passes, source unchanged after final query repair.
+Independent review reproduced a corruption bypass in the initial JSON workspace
+inner join; regression failed before repair and now passes. The query enumerates
+active admissions before trusting workspace references and refuses invalid/missing
+owners. Independent re-review confirms repair, no remaining actionable finding.
+Commit locally and publish as a clearly stacked prerequisite on PR169 only with
+required exact branch-push authorization. Do not claim full parallel execution.
+
+CI checkpoint: PR169 head7d1c006 run46907747460 has successful static, migration,
+frontend, integrity, autonomy, Linux Git, browser and runtime checks; models/system
+still running. PR168 repaired head681b847 run46905374371 has all completed checks
+successful and only its long system shard pending. No merges based on unfinished
+or historical heads. Reconcile this ledger's add/add conflict against #168 when
+integrating PR169; preserve latest combined state and rerun applicable checks.
+
+Source coordination checkpoint: six focused native persisted-scope tests pass
+(file overlap/case/component semantics, disjoint files, subsystem conflict,
+same-task replay, restart visibility and retryable-failure retention/exhaustion).
+Three existing native admission/replay/budget tests are running in session7298.
+Read-only review subagent `review_followups` is reviewing the diff; collect findings.
+Run required static/frontend checks before committing/publishing this small safety
+slice. It is not completion of parallel self-development: allocation across worker,
+inference, protected-test and PR capacities, automatic next-task admission,
+throughput-based scaling, lifecycle release/recovery and end-to-end parallel fixture
+acceptance remain open. Preserve default1/max4 and independent authority.
+
+The next missing runtime connection is automatic consumption of already approved
+development admissions by the existing worker pool. Current sidecar runs only
+autonomous planning/tool/coordinator work; development proposals are invoked by
+the protected iterations endpoint. Consider an explicit default-off, exact-plan
+opt-in queued proposal path using the same pool/leases/checkpoints and durable
+dispatch IDs. Never auto-approve source mutation, validation, PR publication or
+production merge. Keep inference concurrency separate using existing native
+dispatch reservations/provider quotas; uncertain requests must not be repeated.
 
 Final evidence-connection checkpoint: combined backlog/local-development/dispatch
 suite session78351 completed **89 passed**; selected native task healthy + frozen

@@ -40,6 +40,100 @@ def admit(development, **changes):
     return service, root
 
 
+def test_native_scope_arbitration_survives_restart_and_preserves_retryable_owner(development):
+    from app.db.models import DevelopmentWorkspaceRow
+    from app.development_agent.coordination import require_independent_scope
+    from app.models.development_agent import ContextSelection
+
+    app, _, _, _, _, _, _, context = development
+    _, root = admit(development)
+    contender = root.plan.model_copy(update={"task_id": "task-independent"})
+    with app.state.repository.session_factory() as session:
+        workspace = session.get(DevelopmentWorkspaceRow, context.workspace_id)
+        with pytest.raises(DomainError) as error:
+            require_independent_scope(session, workspace, contender)
+        assert error.value.code == "DEVELOPMENT_SOURCE_SCOPE_BUSY"
+        require_independent_scope(
+            session,
+            workspace,
+            contender.model_copy(update={"selection": ContextSelection(paths=("independent.py",))}),
+        )
+        # The current task retains its own scope across replay/correction.
+        require_independent_scope(session, workspace, root.plan)
+    app.state.repository.reload()
+    with app.state.repository.session_factory.begin() as session:
+        task = session.get(TaskRow, root.plan.task_id)
+        task.status = "failed"
+        task.retry_count = 0
+        task.maximum_retries = 2
+    with app.state.repository.session_factory() as session:
+        workspace = session.get(DevelopmentWorkspaceRow, context.workspace_id)
+        with pytest.raises(DomainError):
+            require_independent_scope(session, workspace, contender)
+    with app.state.repository.session_factory.begin() as session:
+        task = session.get(TaskRow, root.plan.task_id)
+        task.retry_count = task.maximum_retries
+    with app.state.repository.session_factory() as session:
+        require_independent_scope(
+            session, session.get(DevelopmentWorkspaceRow, context.workspace_id), contender
+        )
+
+
+@pytest.mark.parametrize("workspace", ["improvement"], indirect=True)
+def test_native_subsystem_scope_blocks_disjoint_files_of_another_improvement(development):
+    from app.db.models import DevelopmentWorkspaceRow
+    from app.development_agent.coordination import require_independent_scope
+    from app.models.development_agent import ContextSelection
+
+    app, _, _, _, _, _, _, context = development
+    _, root = admit(development)
+    contender = root.plan.model_copy(
+        update={
+            "task_id": "task-independent",
+            "selection": ContextSelection(paths=("independent.py",)),
+        }
+    )
+    with app.state.repository.session_factory() as session, pytest.raises(DomainError) as error:
+        require_independent_scope(
+            session, session.get(DevelopmentWorkspaceRow, context.workspace_id), contender
+        )
+    assert error.value.code == "DEVELOPMENT_SUBSYSTEM_BUSY"
+
+
+def test_corrupt_active_scope_cannot_disappear_through_workspace_lookup(development):
+    from app.db.models import DevelopmentWorkspaceRow
+    from app.development_agent.coordination import require_independent_scope
+
+    app, _, _, _, _, _, _, context = development
+    _, root = admit(development)
+    contender = root.plan.model_copy(update={"task_id": "task-independent"})
+    with app.state.repository.session_factory.begin() as session:
+        stored = session.get(DevelopmentAdmissionRow, root.plan.task_id)
+        payload = json.loads(json.dumps(stored.payload))
+        payload["plan"]["workspace_id"] = "missing-workspace"
+        stored.payload = payload
+    with app.state.repository.session_factory() as session, pytest.raises(DomainError) as error:
+        require_independent_scope(
+            session, session.get(DevelopmentWorkspaceRow, context.workspace_id), contender
+        )
+    assert error.value.code == "DEVELOPMENT_COORDINATION_INVALID"
+
+
+@pytest.mark.parametrize(
+    "left,right,conflict",
+    [
+        ("Source.py", "source.py", True),
+        ("src/module", "src/module/new.py", True),
+        ("src/module.py", "src/module_helpers.py", False),
+        ("api/source.py", "web/source.py", False),
+    ],
+)
+def test_development_source_scope_compares_native_path_components(left, right, conflict):
+    from app.development_agent.coordination import overlapping_paths
+
+    assert overlapping_paths(left, right) is conflict
+
+
 def test_request_dependency_upgrade_invalidates_persisted_admission(development, monkeypatch):
     from pathlib import Path
 
