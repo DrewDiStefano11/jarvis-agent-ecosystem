@@ -20,6 +20,67 @@ def submit(client, text="Review the schedules and prepare a discrepancy report."
     return client.post("/api/goals", json={"request": text}, headers={"Idempotency-Key": key})
 
 
+def test_follow_up_preserves_original_work_and_history_after_restart(settings):
+    with TestClient(create_app(database_url=settings)) as client:
+        first = submit(client, "Prepare the original project checklist.").json()["data"]
+        original_task = client.get(f"/api/tasks/{first['taskId']}").json()["data"]
+        body = {"request": "Focus on electrical installation.", "continuedFromGoalId": first["id"]}
+        headers = {"Idempotency-Key": "follow-up-once"}
+        response = client.post("/api/goals", json=body, headers=headers)
+        assert response.status_code == 201, response.text
+        follow = response.json()["data"]
+        assert follow["continuedFromGoalId"] == first["id"]
+        assert follow["previousGoals"] == [
+            {
+                "id": first["id"],
+                "taskId": first["taskId"],
+                "request": "Prepare the original project checklist.",
+            }
+        ]
+        assert follow["taskId"] != first["taskId"]
+        assert "planning" not in follow
+        assert client.get(f"/api/tasks/{first['taskId']}").json()["data"] == original_task
+        assert client.get(f"/api/goals/{first['id']}").json()["data"] == first
+        assert client.post("/api/goals", json=body, headers=headers).json()["data"] == follow
+        assert (
+            client.post(
+                "/api/goals", json={**body, "continuedFromGoalId": follow["id"]}, headers=headers
+            ).status_code
+            == 409
+        )
+    with TestClient(create_app(database_url=settings)) as client:
+        assert client.get(f"/api/goals/{follow['id']}").json()["data"] == follow
+        assert client.post("/api/goals", json=body, headers=headers).json()["data"] == follow
+
+
+def test_missing_follow_up_parent_has_no_side_effects_and_history_is_bounded(settings):
+    with TestClient(create_app(database_url=settings)) as client:
+        before = client.get("/api/tasks").json()["data"]
+        rejected = client.post(
+            "/api/goals",
+            json={"request": "Continue work", "continuedFromGoalId": "missing"},
+            headers={"Idempotency-Key": "missing"},
+        )
+        assert rejected.status_code == 404
+        assert client.get("/api/tasks").json()["data"] == before
+        current = submit(client).json()["data"]
+        for index in range(10):
+            response = client.post(
+                "/api/goals",
+                json={
+                    "request": f"Follow-up request {index}",
+                    "continuedFromGoalId": current["id"],
+                },
+                headers={"Idempotency-Key": f"follow-{index}"},
+            )
+            assert response.status_code == 201, response.text
+            current = response.json()["data"]
+        assert len(current["previousGoals"]) == 8
+        assert current["historyTruncated"] is True
+        assert current["previousGoals"][0]["request"] == "Follow-up request 1"
+        assert current["previousGoals"][-1]["request"] == "Follow-up request 8"
+
+
 def test_original_request_one_native_task_replay_and_restart(settings):
     original = "  Review schedules.\nKeep this original request unchanged.  "
     app = create_app(database_url=settings)
@@ -181,3 +242,35 @@ def test_downgrade_refuses_populated_goal_history(settings):
         with app.state.repository.session_factory() as session:
             assert session.execute(text("PRAGMA foreign_key_check")).all() == []
         assert client.get(f"/api/goals/{goal['id']}").json()["data"] == goal
+
+
+def test_followup_migration_preserves_existing_goals_and_refuses_lost_links(settings):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    app = create_app(database_url=settings)
+    with TestClient(app) as client:
+        parent = submit(client).json()["data"]
+        config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+        config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+        config.set_main_option("sqlalchemy.url", settings)
+        command.downgrade(config, "20261106_goal_plans")
+        command.upgrade(config, "head")
+        assert client.get(f"/api/goals/{parent['id']}").json()["data"] == parent
+        response = client.post(
+            "/api/goals",
+            json={"request": "Continue the checklist", "continuedFromGoalId": parent["id"]},
+            headers={"Idempotency-Key": "migrated-follow-up"},
+        )
+        assert response.status_code == 201, response.text
+        with pytest.raises(RuntimeError, match="Preserve saved follow-up history"):
+            command.downgrade(config, "20261106_goal_plans")
+        assert (
+            client.get(f"/api/goals/{response.json()['data']['id']}").json()["data"]
+            == response.json()["data"]
+        )
+        with app.state.repository.session_factory() as session:
+            assert session.execute(text("PRAGMA foreign_key_check")).all() == []
