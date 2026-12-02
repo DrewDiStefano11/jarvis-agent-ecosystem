@@ -6,10 +6,10 @@ from app.models.guest_observation import GuestCommandBinding
 from app.validation_journal.service import fail
 
 
-def consume(
-    service, actor, workspace_id, request, journal_id, *, collector, binding, capsule, observation
-):
-    expected = GuestCommandBinding.model_validate(binding)
+def prepare(service, actor, workspace_id, request, journal_id, *, binding):
+    expected = GuestCommandBinding.model_validate(
+        binding.model_dump(mode="json") if isinstance(binding, GuestCommandBinding) else binding
+    )
     snapshot = service.read(actor, workspace_id, journal_id)
     if (
         snapshot.intent.owner != expected.owner
@@ -21,11 +21,7 @@ def consume(
         or snapshot.steps[-1].state not in {"started", "measured"}
     ):
         fail("GUEST_OBSERVATION_INVALID", "Evidence does not match the original started command.")
-    # Includes current policy/source/approval/lease/attempt/stop and native
-    # checkpoint fences. No guest assertion supplies or renews this authority.
-    snapshot = service.acknowledge(actor, workspace_id, request, snapshot)
-    step = snapshot.steps[-1]
-    if step.state == "measured":
+    if snapshot.steps[-1].state == "measured":
         with service.repository.sessions() as session:
             history = service._entries(session, expected.owner.task_id, journal_id)
         started = history[-2]
@@ -35,6 +31,21 @@ def consume(
             or started.command_run_id != expected.command_run_id
         ):
             fail("GUEST_OBSERVATION_INVALID", "Evidence does not match recorded command intent.")
+        service.verifier.verify(snapshot.steps[-1].receipt)
+    # Includes current policy/source/approval/lease/attempt/stop and native
+    # checkpoint fences. No guest assertion supplies or renews this authority.
+    snapshot = service.acknowledge(actor, workspace_id, request, snapshot)
+    if snapshot.steps[-1].state == "started" and snapshot.digest != expected.started_digest:
+        fail("GUEST_OBSERVATION_INVALID", "Evidence does not match acknowledged started intent.")
+    return expected, snapshot
+
+
+def consume(
+    service, actor, workspace_id, request, journal_id, *, collector, binding, capsule, observation
+):
+    expected, snapshot = prepare(service, actor, workspace_id, request, journal_id, binding=binding)
+    step = snapshot.steps[-1]
+    if step.state == "measured":
         original = step.receipt
         measurement = collector.measure(
             observation,

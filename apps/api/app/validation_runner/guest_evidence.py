@@ -196,6 +196,7 @@ class GuestEvidenceCollector:
             output_bytes=sum(item.output_bytes for item in observed),
             output_truncated=False,
             diagnostic_codes=() if outcome == "passed" else ("unknown",),
+            guest_binding_digest=digest(value.binding.model_dump(mode="json")),
             native_observation_digest=digest(
                 value.model_dump(mode="json", exclude={"authentication_tag"})
             ),

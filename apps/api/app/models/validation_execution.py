@@ -82,12 +82,15 @@ class ExecutionMeasurement(Contract):
     # Allowlisted diagnostic codes only: raw logs, paths and model prose never persist.
     diagnostic_codes: tuple[DiagnosticCode, ...] = Field(default=(), max_length=16)
     native_observation_digest: Digest | None = None
+    guest_binding_digest: Digest | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_shape(self, handler):
         result = handler(self)
         if result.get("native_observation_digest") is None:
             result.pop("native_observation_digest", None)
+        if result.get("guest_binding_digest") is None:
+            result.pop("guest_binding_digest", None)
         return result
 
     @field_validator("started_at", "finished_at")

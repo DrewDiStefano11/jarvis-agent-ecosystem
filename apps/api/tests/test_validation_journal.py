@@ -1777,3 +1777,225 @@ def test_tampered_verdict_cannot_be_returned_as_durable_evidence(journal):
     with pytest.raises(DomainError) as failure:
         service.read_verdict(actor, workspace_id, final.intent.journal_id)
     assert failure.value.code == "VALIDATION_VERDICT_INVALID"
+
+
+@pytest.mark.parametrize("attack", ["none", "ack_loss", "tamper", "stop_before", "stop_during"])
+def test_guest_channel_to_authenticated_native_journal(
+    authenticated_guest_journal, monkeypatch, attack
+):
+    import socket
+
+    from app.validation_runner.guest_channel import (
+        NativeGuestObservationChannel,
+        encode_frame,
+        receive_frame,
+    )
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    channel = NativeGuestObservationChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    calls = []
+
+    def stop():
+        with app.state.repository.session_factory.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+
+    def receive(expected):
+        assert expected.model_dump(mode="json") == binding
+        assert not calls, "one-shot publisher cannot be read twice"
+        calls.append(True)
+        value = signed.model_dump(mode="json")
+        if attack == "tamper":
+            value["authentication_tag"] = "0" * 64
+        first, second = socket.socketpair()
+        with first, second:
+            second.sendall(encode_frame(value))
+            second.shutdown(socket.SHUT_WR)
+            value = receive_frame(first, authority_check=lambda: None)
+        if attack == "stop_during":
+            stop()
+        return value
+
+    monkeypatch.setattr(channel, "receive", receive)
+    if attack == "stop_before":
+        stop()
+
+    def consume():
+        return service.receive_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+        )
+
+    if attack in {"none", "ack_loss"}:
+        if attack == "ack_loss":
+            acknowledge = service.acknowledge
+
+            def lost_ack(*args):
+                if args[-1].steps and args[-1].steps[-1].state == "measured":
+                    raise RuntimeError("lost channel receipt acknowledgement")
+                return acknowledge(*args)
+
+            monkeypatch.setattr(service, "acknowledge", lost_ack)
+            with pytest.raises(RuntimeError, match="lost channel receipt"):
+                consume()
+            service = ValidationJournalService(
+                app, state_reader=service.state_reader, receipt_verifier=service.verifier
+            )
+        measured = consume()
+        assert measured.steps[-1].receipt.measurement.native_observation_digest
+        assert measured.steps[-1].state == "measured"
+        assert consume().steps[-1].receipt == measured.steps[-1].receipt
+        for field, changed in (
+            ("vm_id", "bbbbbbbb-1234-1234-1234-123456789abc"),
+            ("boot_id", "bbbbbbbb-1234-1234-1234-123456789abc"),
+            ("enrollment_id", "other-enrollment"),
+            ("capsule_digest", "b" * 64),
+            ("invocation_digest", "b" * 64),
+        ):
+            with pytest.raises(DomainError):
+                service.receive_guest_observation(
+                    actor,
+                    workspace_id,
+                    request,
+                    snapshot.intent.journal_id,
+                    channel=channel,
+                    collector=collector,
+                    binding={**binding, field: changed},
+                    capsule=capsule,
+                )
+        assert len(calls) == 1
+    else:
+        with pytest.raises(DomainError):
+            consume()
+        assert len(calls) == (0 if attack == "stop_before" else 1)
+
+
+@pytest.mark.parametrize("attack", ["none", "peer", "binding", "wildcard"])
+def test_native_hyperv_observation_channel_fixed_target(
+    authenticated_guest_journal, monkeypatch, attack
+):
+    import socket
+    from types import SimpleNamespace
+
+    from app.models.guest_observation import GuestCommandBinding
+    from app.validation_runner import guest_channel as wire
+
+    *_, binding, signed, _collector = authenticated_guest_journal
+    first, second = socket.socketpair()
+    target = (str(signed.binding.vm_id), wire.SERVICE_ID)
+    calls = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            first.close()
+
+        def settimeout(self, seconds):
+            first.settimeout(seconds)
+
+        def connect(self, address):
+            calls.append(address)
+
+        def getpeername(self):
+            return ("foreign", wire.SERVICE_ID) if attack == "peer" else target
+
+        def recv(self, size):
+            return first.recv(size)
+
+    with first, second:
+        value = signed.model_dump(mode="json")
+        if attack == "binding":
+            value["binding"]["boot_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+        second.sendall(wire.encode_frame(value))
+        second.shutdown(socket.SHUT_WR)
+        monkeypatch.setattr(wire, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(socket, "AF_HYPERV", 34, raising=False)
+        monkeypatch.setattr(socket, "HV_PROTOCOL_RAW", 1, raising=False)
+
+        def create(family, kind, protocol):
+            assert (family, kind, protocol) == (34, socket.SOCK_STREAM, 1)
+            return Connection()
+
+        monkeypatch.setattr(socket, "socket", create)
+        transport = wire.NativeGuestObservationChannel(
+            authority_check=lambda: None, boundary_check=lambda checked: None
+        )
+        if attack == "wildcard":
+            binding = GuestCommandBinding.model_validate(binding).model_copy(
+                update={"vm_id": "00000000-0000-0000-0000-000000000000"}
+            )
+        if attack == "none":
+            assert transport.receive(binding) == signed
+        else:
+            with pytest.raises(DomainError):
+                transport.receive(binding)
+        assert calls == ([] if attack == "wildcard" else [target])
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_native_guest_publishes_only_signed_observation_to_host(
+    authenticated_guest_journal, monkeypatch, foreign
+):
+    import socket
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_channel as wire
+
+    *_, signed, _collector = authenticated_guest_journal
+    first, second = socket.socketpair()
+    calls = []
+
+    class Listener:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def bind(self, address):
+            calls.append(address)
+
+        def listen(self, size):
+            assert size == 1
+
+        def settimeout(self, seconds):
+            assert 0 < seconds <= 0.1
+
+        def accept(self):
+            return first, (99 if foreign else 2, 3000)
+
+    with first, second:
+        monkeypatch.setattr(wire, "os", SimpleNamespace(geteuid=lambda: 0))
+        monkeypatch.setattr(wire, "sys", SimpleNamespace(platform="linux"))
+        for name, value in (
+            ("AF_VSOCK", 40),
+            ("VMADDR_CID_ANY", 0xFFFFFFFF),
+            ("VMADDR_CID_HOST", 2),
+        ):
+            monkeypatch.setattr(socket, name, value, raising=False)
+
+        def create(family, kind, protocol):
+            assert (family, kind, protocol) == (40, socket.SOCK_STREAM, 0)
+            return Listener()
+
+        monkeypatch.setattr(socket, "socket", create)
+        if foreign:
+            with pytest.raises(DomainError):
+                wire.publish_guest_observation(signed, authority_check=lambda: None)
+        else:
+            wire.publish_guest_observation(signed, authority_check=lambda: None)
+            assert wire.receive_frame(second, authority_check=lambda: None) == signed.model_dump(
+                mode="json"
+            )
+        assert calls == [(0xFFFFFFFF, wire.PORT)]
