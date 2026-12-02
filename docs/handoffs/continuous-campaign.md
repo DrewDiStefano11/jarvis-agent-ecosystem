@@ -1,5 +1,67 @@
 # Continuous campaign — current resource telemetry checkpoint
 
+## Authoritative checkpoint — durable native inference measurements
+
+Current worktree `C:/Users/DDistefano/.codex/worktrees/jarvis-inference-metrics/jarvis-agent-ecosystem`,
+branch `codex/native-inference-metrics-20261202`, base
+`cd19e054d4cc38b29473624fc2e891eece7c380e` (#174). Changes uncommitted.
+Original dirty root and all existing feature worktrees/branches remain preserved.
+
+Current completed local slice: existing ModelExecutionRepository.status aggregates
+numeric native planning/review ledger fields by indexed updated_at24h window;
+typed default-unavailable/null metrics flow through existing status/shared AppStore
+to System. Known partial token sums, unknown usage count, measured latency count
+and completed/(completed+failed) rate remain scoped and do not establish global
+provider quotas or whole-development throughput. No new DB, scheduler or provider.
+
+Source delta: autonomous_worker/repository.py + models/autonomous_worker.py;
+System.tsx + types/runtime.ts; existing worker/System tests; docs/plan. Missing
+metrics first failed on real native worker fixture; UI missing-heading failure
+observed. Final worker/API/scheduler regression **126 passed** (session48748),
+frontend typecheck/ESLint/**274 Vitest**/build pass (session15584), Ruff613 passes.
+Native fixture confirms persisted request/tokens/latency, no replay double count,
+fresh repository reopen without provider recall, unknown fields and old-window
+exclusion. Independent review reports no actionable findings. Final diff check,
+local commit and required branch push approval/publication remain next actions.
+
+Newly published #175 native capsule handoff, exact head
+`4e2537dcb1d5d7c292eb3e6e47608e45735e6bd8`, stacked173. User explicitly approved
+branch push/PR. Real native Git/journal/capsule/media and late-stop/extra-source
+case passed in131.52s, compatibility231 pass/1skip, frontend271 and static gates
+pass. Review found original-vs-current journal digest mismatch; progressed-journal
+regression failed then passes after original-intent repair. Detailed source ledger
+is committed in the capsule worktree, plus its post-publication ledger-only update.
+
+CI queue at last natural checkpoint:
+- #168 head681b847 main /46905374371 — only long system pending.
+- #169 head7d1c006 main /46907747460 — system pending, two unchanged media timeout
+  failures in models; exact local cases pass. Retry failed jobs after workflow
+  completes; GitHub refused prior retry while it was still running.
+- #170 headc2baacb stacked169 /46909406386 — only system pending.
+- #171 head6b60986 stacked170 /46916556640 — only system pending.
+- #172 head8e4a4fa stacked171 /46920224501 — only system pending.
+- #173 head7385752 stacked172 /46923591074 — only system pending.
+- #174 headcd19e05 main /46926734342 — backend shards running, completed gates green.
+- #175 head4e2537d stacked173 — discover its new exact-head run at next checkpoint.
+- Integrated #166 main549a1af; #160 closed superseded. No new PR was merged while
+  required gates remained pending. Preserve feature branches; no direct main work.
+
+Next action: final static/diff check and local commit; exact branch push approval
+if enforced, publish stacked174. Inspect CI at this checkpoint and merge only
+eligible fully validated main targets. Reconcile/retarget stacked PRs after parent
+integration, preserve latest ledger on add/add and require fresh applicable CI.
+
+Two independent actionable directions: coordinated separate development/inference/
+protected-test/outstanding-PR capacities using actual native ledgers; original
+native VM allocation/start/channel/service/key composition. Development proposal
+and PR timing/success metrics remain missing; don't label this partial scope as
+global inference or development throughput. Default worker1/initial maximum4 stay
+unchanged; no scale-up simply from task demand, >4 requires operator authorization.
+Full bounded/parallel disposable improvement-cycle acceptance remains unfinished.
+Permanent-host discovery, protected enrollment and physical containment/restart/
+cleanup/live-model acceptance remain external prerequisites. Future Free-LLM and
+open-source research/reuse stay deferred unless directly resolving a blocker.
+
 Current worktree: `C:/Users/DDistefano/.codex/worktrees/jarvis-resource-telemetry/jarvis-agent-ecosystem`.
 Branch `codex/host-resource-telemetry-20261202`, base integrated main
 `549a1af54eb43cdbd72004f4fd7698c3491203b8`; changes uncommitted. This is independent

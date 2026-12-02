@@ -9,7 +9,7 @@ from hashlib import sha256
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import JSON, and_, exists, func, or_, select, text
+from sqlalchemy import JSON, and_, case, exists, func, or_, select, text
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from app.autonomous_worker.errors import AutonomousWorkerError
@@ -32,6 +32,7 @@ from app.models.autonomous_worker import (
     AutonomousWorkerStatus,
     ModelExecutionResult,
     ModelExecutionStage,
+    NativeInferenceMetrics,
     PlanningReviewResult,
     WorkspacePlanResult,
 )
@@ -907,6 +908,7 @@ class ModelExecutionRepository:
                 )
             }
             now = datetime.now(UTC)
+            inference_metrics = self._inference_metrics(session, now)
             ownership_lost = any(
                 (lease := leases.get(row.task_id)) is None
                 or lease.worker_id != row.worker_id
@@ -1052,6 +1054,9 @@ class ModelExecutionRepository:
                 status = "degraded"
                 reason = "autonomous_worker_unavailable"
         return AutonomousWorkerStatus(
+            inferenceMetrics=inference_metrics
+            if not (runtime_state_corrupt or corrupt_results)
+            else NativeInferenceMetrics(),
             enabled=enabled,
             modelExecutionMode=execution_mode,
             activeExecutionCount=active,
@@ -1064,6 +1069,62 @@ class ModelExecutionRepository:
             providerReady=provider_ready,
             status=status,
             reasonCode=reason,
+        )
+
+    @staticmethod
+    def _inference_metrics(session, now):
+        start = now - timedelta(hours=24)
+        counts = session.execute(
+            select(
+                func.count(),
+                func.sum(
+                    case(
+                        (ModelExecutionRow.stage == ModelExecutionStage.COMPLETED.value, 1), else_=0
+                    )
+                ),
+                func.sum(
+                    case((ModelExecutionRow.stage == ModelExecutionStage.FAILED.value, 1), else_=0)
+                ),
+                func.sum(ModelExecutionRow.request_count),
+                func.sum(ModelExecutionRow.input_tokens),
+                func.sum(ModelExecutionRow.output_tokens),
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                ModelExecutionRow.request_count > 0,
+                                or_(
+                                    ModelExecutionRow.input_tokens.is_(None),
+                                    ModelExecutionRow.output_tokens.is_(None),
+                                ),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                func.avg(ModelExecutionRow.latency_ms),
+                func.count(ModelExecutionRow.latency_ms),
+            ).where(ModelExecutionRow.updated_at >= start, ModelExecutionRow.updated_at <= now)
+        ).one()
+        total, completed, failed, requests, inputs, outputs, unknown, latency, measured = counts
+        completed, failed = int(completed or 0), int(failed or 0)
+        return NativeInferenceMetrics(
+            status="available",
+            windowStartedAt=start,
+            observedAt=now,
+            executionCount=total,
+            completedExecutionCount=completed,
+            failedExecutionCount=failed,
+            recordedRequestCount=int(requests or 0),
+            recordedInputTokens=inputs,
+            recordedOutputTokens=outputs,
+            unknownUsageExecutionCount=int(unknown or 0),
+            meanRecordedLatencyMs=None if latency is None else float(latency),
+            latencyExecutionCount=measured,
+            successfulExecutionRate=None
+            if completed + failed == 0
+            else completed / (completed + failed),
         )
 
     def _transition(

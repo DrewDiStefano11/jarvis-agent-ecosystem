@@ -40,3 +40,21 @@ it('keeps unavailable measurements unknown instead of inventing capacity', () =>
   expect(screen.queryByText('0.0%')).not.toBeInTheDocument()
   expect(screen.queryByText('0.00 GiB')).not.toBeInTheDocument()
 })
+
+it('shows recorded native inference usage while retaining unknown measurements', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'healthy', simulator: { state: 'idle' }, autonomousWorker: { inferenceMetrics: {
+      status: 'available', scope: 'native_planning_review', executionCount: 3,
+      completedExecutionCount: 2, failedExecutionCount: 1, recordedRequestCount: 4,
+      recordedInputTokens: 120, recordedOutputTokens: null, unknownUsageExecutionCount: 2,
+      meanRecordedLatencyMs: null, latencyExecutionCount: 0, successfulExecutionRate: 2 / 3,
+      windowStartedAt: '2026-12-01T16:00:00Z', observedAt: '2026-12-02T16:00:00Z',
+    } } }, connection: 'connected', refresh: vi.fn(), action: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByRole('heading', { name: 'Native inference' })).toBeVisible()
+  expect(screen.getByText('120')).toBeVisible()
+  expect(screen.getByText('66.7%')).toBeVisible()
+  expect(screen.getByText('Records with unmeasured usage')).toBeVisible()
+  expect(screen.queryByText('0.00 ms')).not.toBeInTheDocument()
+})
