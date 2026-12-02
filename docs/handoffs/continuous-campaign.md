@@ -1,5 +1,30 @@
 # Continuous campaign — authoritative integration checkpoint
 
+## Inference metrics integration validation complete
+
+#176 with reconciled parentb4144cd/mainf22aed1 passes126 native worker/API/
+scheduler tests (session10366), frontend typecheck/ESLint/277 Vitest/build
+(session53916), Ruff614 and diff checks. Independent integration review no
+findings; only ledger manually resolved. Ready for merge commit/push on existing
+approved branch, followed by fresh exact-head CI. Scope/unknown usage and worker
+limits are unchanged. Parallel #170 passes8 focused native and frontend274.
+
+## Active child reconciliation — durable inference measurements
+
+Worktree jarvis-inference-metrics, branch codex/native-inference-metrics-20261202,
+prior head 9e38405e2e9e970bc753001bf3f2cedfd4697d6d, merging reconciled parent
+b4144cd81c180cec73918cb81c8d8ae34c58ea60 with --no-commit. This includes main
+f22aed1. Source merged automatically; only ledger conflict manually consolidated.
+Next run native worker/API/scheduler and all frontend/static gates; independent
+integration review before merge commit/push. Metrics remain scoped recorded
+native planning/review activity, not full development/provider/PR performance.
+No worker limits, quotas, execution authority or provider activation changed.
+
+Parallel #170 source-conflict safeguards also merging evidence parent19e9651;
+its source auto-merged with only ledger conflict. Both child branches remain
+uncommitted. #169 parent19e9651 and #174 parentb4144cd are committed/pushed with
+completed local integration checks/reviews, awaiting fresh exact-head CI.
+
 ## Resource reconciliation validated
 
 #174 combined with main f22aed1 passes API/goals/scheduler105 tests (session63284),

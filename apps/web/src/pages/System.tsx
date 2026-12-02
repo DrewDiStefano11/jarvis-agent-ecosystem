@@ -16,6 +16,7 @@ export function System() {
   const [refreshing, setRefreshing] = useState(false)
   const worker = system?.autonomousWorker
   const host = system?.hostResources
+  const inference = worker?.inferenceMetrics
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
   const demoDisabled = busy || !system || system.emergencyStop || stale
   const unknown = 'Unavailable'
@@ -60,6 +61,16 @@ export function System() {
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}
     <div className="system-health-layout">
+      <section className="system-health-panel" aria-labelledby="system-inference-title"><h2 id="system-inference-title">Native inference</h2><p>Planning and review records updated in the last 24 hours.</p><dl>
+        <HealthRow label="Recorded requests" value={inference?.recordedRequestCount ?? unknown}/>
+        <HealthRow label="Recorded input tokens" value={inference?.recordedInputTokens ?? unknown}/>
+        <HealthRow label="Recorded output tokens" value={inference?.recordedOutputTokens ?? unknown}/>
+        <HealthRow label="Records with unmeasured usage" value={inference?.unknownUsageExecutionCount ?? unknown}/>
+        <HealthRow label="Mean recorded latency" value={inference?.meanRecordedLatencyMs == null ? unknown : `${inference.meanRecordedLatencyMs.toFixed(2)} ms`}/>
+        <HealthRow label="Execution completion rate" value={inference?.successfulExecutionRate == null ? unknown : `${(inference.successfulExecutionRate * 100).toFixed(1)}%`}/>
+        <HealthRow label="Window start" value={date(inference?.windowStartedAt)}/>
+        <HealthRow label="Observed" value={date(inference?.observedAt)}/>
+      </dl></section>
       <section className="system-health-panel" aria-labelledby="system-resources-title"><h2 id="system-resources-title">Host resources</h2><p>Measured capacity for bounded admission. These measurements do not increase worker limits.</p><dl>
         <HealthRow label="CPU utilization" value={host?.cpuPercent == null ? unknown : `${host.cpuPercent.toFixed(1)}%`}/>
         <HealthRow label="Available memory" value={capacity(host?.availableMemoryBytes)}/>
