@@ -1,11 +1,64 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## NEWEST CHECKPOINT — mandatory durable guest-local execution claim
+
+Current branch codex/durable-guest-execution-claims-20261202, inference-metrics
+worktree, based on published #180 HEAD44f4d389986928ab72a602292a4c139e699b7e71.
+All current claim source/tests/docs/CI step changes are uncommitted and validated
+locally to the platform scope below. No merge in progress. Prior #180 publication
+ledger retained in stashbd365619ae01bab0864baf5239185c6120af3b49 and copied below;
+the older #179 ledger stash8e55e981d10ffb65dd7aef3084eb14ee9646b667 remains.
+Original user root is untouched. Origin/main last verified f22aed15213c73f4b1e74b4ced06d17bdbc93214.
+
+Source: validation_runner/guest_systemd.py (already included in packaged policy
+fingerprint). Mandatory concrete claim_execution_once now precedes the external
+live-authority callback and every native unit launch. Existing protected spool and
+filesystem primitives only: Linux/root, fixed absolute guest path, pinned no-follow
+root-owned non-group/world-writable ancestors; deterministic owner+command-run
+marker independent of plan/gate/boot; exclusive bounded write, fsync file then
+directory, late authority checks. Existing/partial/corrupted/linked marker or write/
+sync/guard failure refuses and leaves claim; never delete/replay/auto-resume.
+No activation, root service provisioning or production execution.
+
+Tests: initial5 missing-helper cases failed then passed. Fresh runner/evidence/
+framing suite254 passed/9 platform skips (81605,12.16s);8 of those skips are new
+Linux-native persistence cases, NOT passing local evidence. Fresh8 native journal
+dispatch/approval/receipt regressions pass with new fingerprint(19107,18.41s).
+Ruff621 and full4359 collection(3.18s) pass. Frontend unchanged tree exactly
+743336af400c8581d57e2997b72dd3320091ecc1; retain #180's local typecheck/ESLint/
+274 Vitest/build evidence, no claim of a new frontend run. No known local defect.
+
+Important CI integration: normal backend shards are Windows. Added ONE step to
+existing Ubuntu backend-git-linux job selecting all8 real native Linux cases:
+5 persistence/partial/fsync/stop;1 concurrent+child exit75/restart;2 symlink/hardlink.
+They use actual temporary files/threads/child process, no candidate code. No new
+job/runner/paid service/gate removal. Independent source and additive CI reviews
+report no blocker. Need native Linux step success before claiming persistence
+verification; actual root service namespace/storage power-loss acceptance remains
+physical-host work. Docs durable-guest-execution-claims.md and plan are explicit.
+
+NEXT ACTION: commit/push reviewed candidate as draft PR stacked180, record exact
+head/tree/run and inspect live CI. Then continue protected execution deadline /
+live host authority/lifecycle composition while CI runs. Signed command's15s
+delivery expiry alone is not a native lease/approval bound over an entire guest
+execution; connect those native bounds to existing executor/systemd runtime limits
+before any activation. Continue separate protected-test/PR/development capacity
+coordination as the independent actionable item; active scheduler limit remains1.
+
+Current CI: #180 same-head PR46954816060 in_progress, push46954746725 cancelled
+normally. #176 all11 pass, dependency-blocked on #174; #174 system still running,
+9 successes/aggregate pending at latest direct checkpoint. Other exact-head live
+handles and no-automatic-merge/operator approval requirement remain below.
+
 ## NEW CURRENT CHECKPOINT — protected original-command delivery
 
 Current branch codex/protected-guest-command-20261202 in the inference-metrics
-worktree. HEAD3a89709cbc5b5a21c75159928b087645f6df95c6 (published parent #177).
-All command runtime/tests/docs are uncommitted; this ledger is also dirty. No merge
-in progress. Prior #179 ledger is retained in stash
+worktree. HEAD44f4d389986928ab72a602292a4c139e699b7e71, tested committed tree
+1880034a7654a0d6f84b2de328dc18a54648ea7c. Published PR #180
+https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/180, stacked on #177
+3a89709cbc5b5a21c75159928b087645f6df95c6. Source/tests/docs are committed and pushed;
+only this post-publication ledger update is uncommitted. No merge in progress.
+Origin/main reconfirmed f22aed15213c73f4b1e74b4ced06d17bdbc93214. Prior #179 ledger is retained in stash
 8e55e981d10ffb65dd7aef3084eb14ee9646b667; it was copied here to preserve the full
 campaign queue below. Original user root remains untouched.
 
@@ -39,15 +92,26 @@ every stored command HMAC before consuming history identifiers; the same protect
 task signing key is required, rotation fails closed. All8 targeted command/journal
 repair cases pass (54362). Independent repair review confirms no remaining findings.
 Independent final fingerprint review also confirms no blocker. No known remaining
-defect in this slice. NEXT ACTION: commit/push/publish this validated reviewed slice
-under campaign authorization; record resulting exact SHA/tree/PR/CI and inspect
-outstanding CI without restarting live runs. Production composition is incomplete.
+defect in this slice. Published under existing campaign authorization without a
+renewed approval requirement; no rejection or pending push approval. PR #180's
+exact-head PR run46954816060 is pending, with push run46954746725 still live at the
+publication checkpoint; expect standard same-head concurrency replacement, never
+restart a live run. Production composition is incomplete.
+
+NEXT EXECUTABLE ACTION: implement/verify the concrete protected durable guest
+execution-claim guard using the existing root-owned spool, fixed native identities
+and existing executor claim hook; fail closed on duplicates/crash/reboot and never
+automatically rerun uncertain execution. Keep production service registration off.
 
 Latest current CI handles:16946950853972;17046951057561;17146949784328;
 17246951080517;17346949805007;17546949867516;17746949573324;
-17846946150430;17946948725197. They are queued/running; superseded cancelled
-runs are not passing evidence.17446932107279 and17646932809478 still need final
-exact-head checkpoint. Do not restart live runs or merge automatically.
+17846946150430;17946948725197. They are running; superseded cancelled
+runs are not passing evidence. #176 exact4ea5e77ca3dcbcfd1499c8a9e9b580ae11707871
+run46932809478 now has all11 jobs SUCCESS, confirmed through native job details.
+It is validated but dependency-blocked on #174 (do not merge into feature base).
+#174 run46932107279 still has9 passing jobs/system running/aggregate pending.
+When parent is green, inspect current exact heads/reviews and request independent
+operator merge approval under current AGENTS; never merge automatically.
 
 Independent ready work: protected durable guest claim/service lifecycle composition
 (reuse root-owned guest executor spool and fixed native identities; persist claim

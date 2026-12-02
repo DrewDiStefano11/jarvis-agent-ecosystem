@@ -2292,6 +2292,10 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
     monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(guest, "describe_invocations", lambda _: (selected,))
+    # Kernel/namespace fixture: concrete durable persistence has separate native
+    # Linux filesystem tests; never claim this fake root is an accepted guest.
+    claims = []
+    monkeypatch.setattr(guest, "claim_execution_once", lambda *args, **kwargs: claims.append(args))
     monkeypatch.setattr(guest, "monotonic", lambda: 100)
     executor = guest.ProtectedGuestExecutor(
         None,
@@ -2309,7 +2313,7 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
         ),
         authority_check=lambda: None,
         source_check=lambda *_: None,
-        claim_execution=lambda *_: None,
+        claim_execution=lambda *_: claims.append("native-authority"),
     )
     executor.rootfs, executor.source, executor.spool = map(
         PurePosixPath, ("/rootfs", "/source", "/spool")
@@ -2317,6 +2321,7 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
     calls = []
 
     def run(unit, invocation, selected_command, deadline, output):
+        assert len(claims) == 2 and claims[1] == "native-authority"
         assert deadline == 102
         assert selected_command is command
         calls.append(invocation)
@@ -2341,3 +2346,134 @@ def test_guest_output_budget_accepts_exact_combined_limit_then_refuses():
     with pytest.raises(DomainError):
         output.consume(b"x")
     assert output.remaining == 0
+
+
+def test_concrete_guest_claim_refuses_unsupported_host_before_io(
+    isolation_bundle, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    plan, owner, _, _ = isolation_bundle
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="win32"))
+    with pytest.raises(DomainError):
+        guest.claim_execution_once(
+            tmp_path, owner, "command", describe_invocations(plan)[0], authority_check=lambda: None
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(__import__("sys").platform != "linux", reason="native Linux directory fsync")
+@pytest.mark.parametrize("attack", ["none", "partial", "file_sync", "directory_sync", "stop"])
+def test_native_guest_claim_is_exclusive_and_durable(tmp_path, monkeypatch, attack):
+    import os
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner import guest_systemd as guest
+
+    calls, sync = [], os.fsync
+
+    def fsync(fd):
+        calls.append(fd)
+        if (attack == "file_sync" and len(calls) == 1) or (
+            attack == "directory_sync" and len(calls) == 2
+        ):
+            raise OSError("storage unavailable")
+        sync(fd)
+
+    def guard():
+        if attack == "stop" and calls:
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "stop", 423)
+
+    monkeypatch.setattr(guest.os, "fsync", fsync)
+    name = ".jarvis-command-" + "a" * 64
+    if attack == "partial":
+        (tmp_path / name).write_bytes(b"partial")
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+        if attack == "none":
+            guest._persist_execution_claim(root, name, b"original command", guard)
+            assert (tmp_path / name).read_bytes() == b"original command"
+            assert len(calls) == 2 and calls[-1] == root.fd
+        else:
+            with pytest.raises(DomainError):
+                guest._persist_execution_claim(root, name, b"original command", guard)
+        # No successful retry after an earlier write, partial record or sync loss.
+        with pytest.raises(DomainError):
+            guest._persist_execution_claim(root, name, b"replacement command", lambda: None)
+    assert (tmp_path / name).exists()
+
+
+@pytest.mark.skipif(__import__("sys").platform != "linux", reason="native Linux directory fsync")
+def test_native_guest_claim_competing_threads_and_child_restart(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner.guest_systemd import _persist_execution_claim
+
+    name = ".jarvis-command-" + "b" * 64
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+
+        def claim():
+            try:
+                _persist_execution_claim(root, name, b"command", lambda: None)
+                return True
+            except DomainError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert sum(pool.map(lambda _: claim(), range(4))) == 1
+        assert (tmp_path / name).read_bytes() == b"command"
+
+    other = ".jarvis-command-" + "c" * 64
+    script = """import os, sys
+from contextlib import ExitStack
+from pathlib import Path
+from app.tool_execution.filesystem import open_directory
+from app.validation_runner.guest_systemd import _persist_execution_claim
+with ExitStack() as stack:
+    root = open_directory(stack, Path(sys.argv[1]), internal=True)
+    _persist_execution_claim(root, sys.argv[2], b"original", lambda: None)
+    os._exit(75)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), other],
+        env={**os.environ, "PYTHONPATH": os.getcwd()},
+        timeout=30,
+    )
+    assert result.returncode == 75
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+        with pytest.raises(DomainError):
+            _persist_execution_claim(root, other, b"replayed", lambda: None)
+    assert (tmp_path / other).read_bytes() == b"original"
+
+
+@pytest.mark.skipif(__import__("sys").platform != "linux", reason="native Linux directory fsync")
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_native_guest_claim_cannot_overwrite_linked_files(tmp_path, link):
+    import os
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner.guest_systemd import _persist_execution_claim
+
+    target = tmp_path / "original"
+    target.write_bytes(b"untouched")
+    name = ".jarvis-command-" + "d" * 64
+    if link == "symbolic":
+        (tmp_path / name).symlink_to(target)
+    else:
+        os.link(target, tmp_path / name)
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+        with pytest.raises(DomainError):
+            _persist_execution_claim(root, name, b"replacement", lambda: None)
+    assert target.read_bytes() == b"untouched"

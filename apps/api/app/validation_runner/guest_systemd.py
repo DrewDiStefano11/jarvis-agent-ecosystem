@@ -6,6 +6,7 @@ module is not deployed or registered and emits no authenticated host receipts.
 It is never an alternative to the required Hyper-V VM/acceptance boundary.
 """
 
+import json
 import os
 import re
 import select
@@ -383,6 +384,87 @@ def kernel_cgroup_metrics(unit, *, memory_bytes, process_count, cpu_count):
         }
 
 
+def _persist_execution_claim(directory, name, content, guard):
+    """Exclusive native file + parent fsync. Existing/partial records never resume."""
+    if (
+        directory.fd is None
+        or not re.fullmatch(r"\.jarvis-command-[a-f0-9]{64}", name)
+        or type(content) is not bytes
+        or not 1 <= len(content) <= 8192
+    ):
+        refuse()
+    guard()
+    try:
+        with open_file(directory, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, internal=True) as fd:
+            remaining = memoryview(content)
+            while remaining:
+                guard()
+                count = os.write(fd, remaining)
+                if count <= 0:
+                    refuse()
+                remaining = remaining[count:]
+            guard()
+            os.fsync(fd)
+            guard()
+            os.fsync(directory.fd)
+            guard()
+    except OSError:
+        # Never unlink an uncertain claim, including disk/sync/acknowledgment loss.
+        refuse()
+
+
+def claim_execution_once(spool, owner, command_run_id, selected, *, authority_check):
+    """Concrete guest-local replay fence, not an approval or execution receipt."""
+    from app.models.validation_journal import JournalOwner
+    from app.models.validation_runner import GateInvocation
+
+    if sys.platform != "linux" or os.geteuid() != 0:
+        refuse()
+    authority_check()
+    try:
+        owner = JournalOwner.model_validate(owner.model_dump(mode="json"))
+        selected = GateInvocation.model_validate(selected.model_dump(mode="json"))
+        if (
+            type(command_run_id) is not str
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", command_run_id)
+            or selected.gate == "repository_integrity"
+            or selected.gate != selected.command.gate
+            or digest(selected.model_dump(mode="json", exclude={"invocation_digest"}))
+            != selected.invocation_digest
+        ):
+            refuse()
+        spool = Path(spool)
+        guest_path(str(spool))
+        if not spool.is_absolute() or spool == Path("/"):
+            refuse()
+        # Filename excludes mutable plan/gate/boot so none can hide a prior claim.
+        identity = {"owner": owner.model_dump(mode="json"), "command_run_id": command_run_id}
+        name = ".jarvis-command-" + digest(identity)
+        content = json.dumps(
+            {
+                "version": "1.0",
+                "state": "claimed",
+                **identity,
+                "execution_plan_hash": selected.execution_plan_hash,
+                "invocation_digest": selected.invocation_digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        with ExitStack() as stack:
+            parent = None
+            for path in (*reversed(spool.parents), spool):
+                parent = open_directory(
+                    stack, path, parent=parent, leaf=path.name if parent else None, internal=True
+                )
+                info = os.fstat(parent.fd)
+                if info.st_uid != 0 or info.st_mode & 0o022:
+                    refuse()
+            _persist_execution_claim(parent, name, content, authority_check)
+    except (OSError, ValueError, TypeError, AttributeError):
+        refuse()
+
+
 class ProtectedGuestExecutor:
     def __init__(
         self,
@@ -485,6 +567,9 @@ class ProtectedGuestExecutor:
         if selected is None or gate == "repository_integrity":
             refuse()  # Host-native source integrity needs its separate trusted gate.
         self.source_check(self.source, capsule, plan)
+        claim_execution_once(
+            self.spool, owner, command_run_id, selected, authority_check=self.guard
+        )
         self.claim(owner, command_run_id, selected)
         observations = []
         deadline = monotonic() + min(self.limits.wall_seconds, selected.command.timeout_seconds)
