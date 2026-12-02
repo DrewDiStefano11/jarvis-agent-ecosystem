@@ -25,7 +25,12 @@ KEY = b"fixture-collector-key-32-bytes-minimum"
 
 
 @pytest.mark.parametrize(
-    "module", ["validation_runner/guest_command.py", "validation_journal/guest_command.py"]
+    "module",
+    [
+        "validation_runner/guest_command.py",
+        "validation_journal/guest_command.py",
+        "validation_runner/media.py",
+    ],
 )
 def test_command_delivery_implementation_is_bound_to_exact_approval(monkeypatch, module):
     from pathlib import Path

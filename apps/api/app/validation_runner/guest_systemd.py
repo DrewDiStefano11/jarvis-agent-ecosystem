@@ -25,6 +25,7 @@ from app.self_build.git_process import limited_process
 from app.tool_execution.filesystem import open_directory, open_file, read_bytes
 from app.validation_runner.catalog import describe_invocations
 from app.validation_runner.isolation import verify_capsule
+from app.validation_runner.source_transfer import verify_linux_guest_source
 
 UNIT = re.compile(r"jarvis-validation-[a-f0-9]{32}\.service")
 SHOW_FIELDS = (
@@ -632,6 +633,7 @@ class ProtectedGuestExecutor:
             if monotonic() >= deadline or datetime.now(UTC) >= execution_deadline:
                 refuse()
 
+        verify_linux_guest_source(self.source, capsule, authority_check=execution_guard)
         self.source_check(self.source, capsule, plan)
         execution_guard()
         claim_execution_once(
@@ -659,6 +661,7 @@ class ProtectedGuestExecutor:
                 + ".service"
             )
             observations.append(self._run(unit, invocation, selected.command, deadline, output))
+        verify_linux_guest_source(self.source, capsule, authority_check=execution_guard)
         self.source_check(self.source, capsule, plan)
         execution_guard()
         # These are native observations only. The separately authenticated host

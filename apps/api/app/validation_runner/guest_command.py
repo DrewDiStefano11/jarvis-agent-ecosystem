@@ -81,29 +81,85 @@ def seal_command(
     return command.model_copy(update={"authentication_tag": tag})
 
 
-def authenticate_command(
-    raw, *, binding, plan, capsule, host_keys, authority_check, binding_check, now=None
-):
+def _authenticate_signed_command(raw, *, host_keys, authority_check, now=None):
     authority_check()
     try:
-        expected = verify_binding(binding, plan, capsule)
         command = SignedGuestCommand.model_validate(
             raw.model_dump(mode="json") if isinstance(raw, SignedGuestCommand) else raw
         )
-        key = host_keys.get((expected.enrollment_id, command.key_id))
+        key = host_keys.get((command.binding.enrollment_id, command.key_id))
         tag = _tag(DOMAIN, command.model_dump(mode="json", exclude={"authentication_tag"}), key)
         now = now or datetime.now(UTC)
         if (
-            command.binding != expected
-            or not hmac.compare_digest(tag, command.authentication_tag)
+            not hmac.compare_digest(tag, command.authentication_tag)
             or not command.issued_at <= now < command.expires_at
         ):
             refuse()
     except (TypeError, ValueError, AttributeError):
         refuse()
+    authority_check()
+    return command
+
+
+def authenticate_command(
+    raw, *, binding, plan, capsule, host_keys, authority_check, binding_check, now=None
+):
+    authority_check()
+    expected = verify_binding(binding, plan, capsule)
+    command = _authenticate_signed_command(
+        raw, host_keys=host_keys, authority_check=authority_check, now=now
+    )
+    if command.binding != expected:
+        refuse()
     binding_check(expected)
     authority_check()
     return command
+
+
+def receive_guest_execution_context(
+    raw, medium, *, enrollment_id, vm_id, boot_id, host_keys, authority_check, binding_check
+):
+    """Resolve only the context selected by an authenticated original command.
+
+    Enrollment/VM/boot arguments come from protected native service configuration,
+    never the medium or candidate. This function grants no execution authority.
+    """
+    from app.validation_runner.media import source_payload_from_media
+    from app.validation_runner.source_transfer import capsule_from_payload
+
+    command = _authenticate_signed_command(
+        raw, host_keys=host_keys, authority_check=authority_check
+    )
+    expected = command.binding
+    if command.execution_deadline is None or (
+        expected.enrollment_id,
+        str(expected.vm_id),
+        str(expected.boot_id),
+    ) != (enrollment_id, str(vm_id), str(boot_id)):
+        refuse()
+
+    def guard():
+        authority_check()
+        binding_check(expected)
+        if datetime.now(UTC) >= command.execution_deadline:
+            refuse()
+
+    guard()  # Identity and signature precede parsing any untrusted media metadata.
+    payload = source_payload_from_media(medium, authority_check=guard)
+    capsule = capsule_from_payload(payload, expected.capsule_digest, authority_check=guard)
+    if capsule.execution_plan is None:
+        refuse()
+    authenticate_command(
+        command,
+        binding=expected,
+        plan=capsule.execution_plan,
+        capsule=capsule,
+        host_keys=host_keys,
+        authority_check=guard,
+        binding_check=binding_check,
+    )
+    guard()
+    return command, capsule, payload
 
 
 def execute_command(
@@ -145,6 +201,62 @@ def execute_command(
 
     return executor.execute_authenticated(
         plan,
+        capsule,
+        expected.owner,
+        expected.command_run_id,
+        expected.gate,
+        binding=expected.model_dump(mode="json"),
+        key_id=result_key_id,
+        key_provider=result_key_provider,
+        binding_check=guard,
+        execution_deadline=command.execution_deadline,
+    )
+
+
+def execute_source_media_command(
+    raw,
+    medium,
+    *,
+    executor,
+    enrollment_id,
+    vm_id,
+    boot_id,
+    host_keys,
+    authority_check,
+    binding_check,
+    result_key_id,
+    result_key_provider,
+):
+    """Protected service composition: signed context -> source -> existing executor."""
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from app.validation_runner.source_transfer import ensure_linux_guest_source
+
+    if type(executor) is not ProtectedGuestExecutor:
+        refuse()
+    command, capsule, payload = receive_guest_execution_context(
+        raw,
+        medium,
+        enrollment_id=enrollment_id,
+        vm_id=vm_id,
+        boot_id=boot_id,
+        host_keys=host_keys,
+        authority_check=authority_check,
+        binding_check=binding_check,
+    )
+    expected = command.binding
+
+    def guard(checked=expected):
+        authority_check()
+        if checked != expected or datetime.now(UTC) >= command.execution_deadline:
+            refuse()
+        binding_check(checked)
+
+    guard()
+    # Fixed root from protected executor configuration, never from media/message.
+    ensure_linux_guest_source(executor.source, capsule, payload, authority_check=guard)
+    guard()
+    return executor.execute_authenticated(
+        capsule.execution_plan,
         capsule,
         expected.owner,
         expected.command_run_id,

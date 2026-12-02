@@ -1,10 +1,146 @@
 # Continuous campaign — authoritative recovery checkpoint
 
-## LATEST — signed native authority deadline (validated, publication pending)
+## CURRENT — authenticated source media execution context
+
+Primary checkout C:/Users/DDistefano/.codex/worktrees/jarvis-inference-metrics/jarvis-agent-ecosystem
+branch codex/guest-execution-context-20261202, HEAD649404810f3275e92982255c69c5df21a909a913.
+Uncommitted implementation connects approved embedded ExecutionPlan -> signed
+host authentication/local enrollment+VM+boot -> bounded canonical source media ->
+fixed protected source import/reverification -> existing executor -> signed guest
+observation/native receipt. Legacy capsule field omitted; native freezer opts in.
+Concrete read-only source checks run before/after execution; media.py fingerprinted.
+No service registration, generated-code activation, new transport or permissions.
+Relevant runtime: models/validation_isolation.py, validation_runner/{isolation,
+source_transfer,media,guest_command,guest_systemd}.py; development_validation/evidence.py.
+Tests: validation_runner/evidence/journal, git_commit_completion; existing Linux CI
+job adds5 real filesystem verification cases. Docs/plan updated; still uncommitted.
+Independent review reported no blocker before documentation-only additions.
+Fresh final regression session1612 PASSED387 tests,14 platform skips in299.98s;
+session28397 real native source freeze PASSED1 in137.79s. Logs TEMP/jarvis-context-{regression,
+native}-final.log. Prior truncated-call results unrecoverable; no active pytest
+process remained before these final reruns. Do not count lost output as pass.
+Earlier33/44/12 focused tests passed; final Ruff621 and4396 collection pass. Linux/root/Hyper-V lifecycle acceptance pending.
+Fresh frontend session58198 tree743336af400c8581d57e2997b72dd3320091ecc1 PASSED274 tests and
+typecheck/ESLint/build. No frontend edits.169/170/181/182 GitHub threads empty.
+Next: commit and publish
+reviewed context candidate stacked on182; keep Linux acceptance explicit.
+
+## INTEGRATION QUEUE — telemetry merged, source arbitration published
+
+Main b11b0acd66c87877deeb65d99e9e584f63cca020 after explicitly approved174/176
+merges. Both branch heads retained. No outstanding merge approval request.
+169 fae9c0aac211552ae9aea4c9f57df6ec95f8776e and170
+c94957f7d512df14d0eb35dd66c83d97f5bbfb7b are committed/pushed source-clean,
+no merges in progress. Trees3faeae9506e58980b125a5697ce3a9906f489e4c and
+5b45da64c49af45e14f7c083e1d1066ccbfc3346.169 fresh131+4native/frontend277;
+170 fresh46 native dispatch/request/execution, Ruff615/4266collection; identical
+frontend tree3c31418c11cafc1cb1025b90c1ea990411308ceb retains169 gates.
+CI169 run46963967123 models FAILED: PowerShell attach fixture subprocess startup
+exceeded20s;1397 passed2skipped. Inspect/repair or justified bounded failed-job
+retry; never call it green. System still live.170 run46968650330 system live,
+other9 jobs pass.182 run46961807202 live. Full178 run46946150430 all11 SUCCESS,
+but two OPEN automated review findings block merge: inference_capacity.py treats
+definite pre-dispatch errors as uncertain quarantine, and minimum0.1s wait is
+consumed by mandatory0.1s CPU sampling. No approval requested; repair and revalidate.
+
+Independent actionable work: repair178 findings in isolated worktree; reconcile
+171 with newly published170; host key/service/boot/watchdog composition; distinct
+development/testing/outstanding-PR coordination and measured scaling. Keep default1,
+max4 and independent promotion approval. Physical host acceptance still unavailable.
+Original dirty user checkout remains untouched. Stash195d582906c9cf493965da3a88fe5f02f71ffa57
+preserves older arbitration ledger; restored here. Below entries are historical;
+this current checkpoint supersedes stale pending merge/source status.
+
+## ACTIVE INTEGRATION — native source arbitration #170
+
+Primary inference-metrics checkout now branch codex/guest-execution-context-20261202
+at649404810f3275e92982255c69c5df21a909a913. Early guest-context source is uncommitted:
+models/validation_isolation.py optional legacy-omitted execution_plan, isolation.py
+builder flag, real NativeValidationTransfer.freeze opts in, one new capsule test
+and context plan doc. Missing-feature test failed before implementation;20 local
+legacy/payload/media/context cases pass (no full slice or execution-bootstrap
+claim). Receiver/import/executor wiring and independent review remain required.
+Stash195d582906c9cf493965da3a88fe5f02f71ffa57 preserves prior arbitration ledger;
+it has been restored here. Original user root untouched. Parent #169
+now committed/pushed at fae9c0aac211552ae9aea4c9f57df6ec95f8776e, tested tree
+3faeae9506e58980b125a5697ce3a9906f489e4c, current mainb11b0ac included. Source-clean
+protected-evidence checkout, no merge in progress there. Fresh exact-head CI
+46963967123 queued; push46963946955 cancelled normally, olde17 run superseded.
+
+Active checkout C:/Users/DDistefano/.codex/worktrees/jarvis-development-concurrency/jarvis-agent-ecosystem,
+branch codex/development-concurrency-20261202, HEADa4c5f8c26b13143a2520341c488129885d67cf34,
+MERGE_HEADfae9c0a. All source merged cleanly; ledger-only conflict resolved/staged
+from current canonical ledger, no unresolved entries. Child-only source is development_agent/coordination.py,
+5 dispatch.py lines and native conflict tests in test_development_dispatch.py.
+Scheduler active limit remains1; this does not activate parallel admission.
+
+NEW child validation:46 native dispatch/request/execution regressions passed
+(28111,1131.63s), including independent/conflicting paths/subsystems, corrupt scope,
+retryable ownership, deadline/approval/checkpoint/source recovery. Ruff615 and full
+4266 collection(7.75s) pass.
+Independent combined-source review no blocker. No source changes after native tests.
+NEXT: commit/push reviewed #170 feature merge, record SHA/tree/CI and update PR.
+Frontend staged tree is exactly parent #169's fresh
+277-pass tree3c31418c11cafc1cb1025b90c1ea990411308ceb (git cached diff empty);
+retain that typecheck/ESLint/Vitest/build evidence explicitly, not a new run.
+Parent combined131+4 native/API/worker/backlog tests are retained, not new child
+runs. No current child defect known.
+Keep #169 CI live and continue independent work. No automatic main merge.
+
+Independent deployment-side software gap confirmed by source read (not an
+activation claim): validation_runner/media.py fixed one-file CAPSULE.BIN format
+and source_transfer.py carry capsule/source bytes but explicitly require the
+receiver to already know the expected capsule. ProtectedGuestExecutor and signed
+command bridge additionally require a protected local ExecutionPlan/binding.
+No current service/context import composition supplies those automatically.
+Next inspect NativeValidationTransfer.freeze return and existing payload parser,
+then connect bounded/hash-bound approved execution context using existing media/
+control primitives. The signed host command's plan/capsule hashes remain authority
+fences; media metadata must never grant execution or choose arbitrary argv.
+Boot/enrollment/key and host watchdog/VM stop composition remain additional gaps.
+
+## COMPLETED PARENT INTEGRATION — protected evidence #169 with telemetry main
+
+Primary inference-metrics checkout remains codex/guest-execution-authority-deadline-20261202
+HEAD649404810f3275e92982255c69c5df21a909a913; only this ledger is uncommitted there.
+Parent implementation checkout is C:/Users/DDistefano/.codex/worktrees/jarvis-protected-evidence/jarvis-agent-ecosystem,
+branch codex/improvement-development-evidence-20261202, now HEADfae9c0a after
+merging mainb11b0acd66c87877deeb65d99e9e584f63cca020 into originale17e00a.
+All source merged automatically; only the ledger conflicted and was resolved
+using this current authoritative campaign ledger. No unresolved Git entries.
+Original user root remains untouched. No activation or new permissions.
+
+Combined source retains frozen native improvement admission/request evidence
+and newly integrated measured host resources/inference metrics. Relevant files:
+development_agent/dispatch.py/request.py; self_improvement/backlog_repository.py/
+schedule.py; main.py; models/domain.py/autonomous_worker.py/host_resources.py;
+autonomous_worker/repository.py; services/host_resources.py; existing System and
+shared frontend contracts. No route SQL, new database/service or scope expansion.
+
+Fresh combined-tree validation:131 backend development-request/backlog/worker/API
+regressions passed (29642,92.08s);4 real native fixture HTTP/improvement/proposal/
+exact source approval/replay cases passed (27772,184.63s). Frontend typecheck,
+ESLint,277 Vitest/build passed (89949); Ruff614 and full4259 collection(8.07s)
+pass. These are NEW on e17e00a+b11b0ac; old individual heads are retained evidence
+only, not combined CI proof. Read-only independent integration review no blocker.
+Known defects: none in this integration. No source changes after native tests.
+
+Reviewed feature merge committed/pushed and PR #169 description updated under
+campaign authorization. Reconcile dependent feature parents with this new source instead of relying on obsolete
+old-main CI. Preserve ledger-only changes in other worktrees; no branch deletion
+or automatic main merging. Independent ready work remains host/VM lifecycle and
+separate development/test/PR capacity coordination. #178 active46946150430 unchanged
+system-in-progress; return to productive work, never restart a live run.
+
+## LATEST — signed native authority deadline published; telemetry integrated
 
 Current branch codex/guest-execution-authority-deadline-20261202, inference-metrics
-worktree, HEAD259a5c8ceb1995f86f74a9a55b417294056c1cf6 (#181 parent). New deadline
-runtime/tests/plan plus this ledger are uncommitted. No merge in progress. Prior
+worktree, HEAD649404810f3275e92982255c69c5df21a909a913, tested committed tree
+e104b47c6edad2d0a72e98f3856502e3fcc546be, based on259a5c8 (#181). Deadline
+runtime/tests/docs committed and pushed; only this post-publication ledger update
+is uncommitted. Draft PR #182 https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/182
+targets #181. Exact-head PR run46961807202 queued; same-head push46961741151
+cancelled normally. No merge in progress. No new pending push approval. Prior
 #181 published ledger stash545c92fee678cd3f0fb549e144491b267504e918 preserved and
 copied below. Original user root untouched. No execution/provider activation.
 
@@ -28,7 +164,8 @@ the final native-launch fit repair. Final repaired runner/evidence/framing265pas
 native deadline/dispatch cases again pass after final repair(83165,29.39s). Ruff621,
 full4377 collection(3.40s),diffcheck pass. Frontend tree unchanged743336af400c8581d57e2997b72dd3320091ecc1;
 retain #180 typecheck/ESLint/274 Vitest/build evidence, no new frontend-run claim.
-All validation is on parent259a5c8 plus this delta; record exact commit/tree on publication.
+All validation is on the published6494048 source; retained pre-repair101 journal
+scope is distinguished above from final14 native cases. No full-CI claim yet.
 
 REVIEW BLOCKER REPAIRED: computing RuntimeMaxSec before setup can exceed
 remaining authority at launch even when deadline is still future. Partial-delay
@@ -55,15 +192,24 @@ CI EVIDENCE CHANGE: #181 exact259a5c8 run46956701020 backend-git-linux job143733
 SUCCESS, native durable-claim stepSUCCESS; downloaded log explicitly8 passed in0.70s
 (2026-12-02 19:52:43UTC). Physical storage/root-service namespace still unaccepted.
 #181 still draft:9jobs success/systemrunning/aggregate pending, not all-gates green.
-#180 live46954816060. #174 now all11PASS, exactb4144cd reviewed/no GitHub findings;
-user explicitly approved merge and it merged via protected expected-head API,
-main8e582cbce57cba3d1943511ca2dd40779e775fad. Feature branch retained. #176 retargeted
-main; prior baseb414 tree == main8e582 tree (git diff0), head4ea5e77 unchanged/all11PASS,
-mergeable/no GitHub review findings. Exact operator merge approval question pending.
-NEXT: commit/push/publish reviewed deadline slice stacked181, record SHA/tree/run;
-honor incoming #176 approval without losing active work. Reconcile protected stack
-#169 against updated main before eligible integration; do not assume old-base CI
-proves a newly combined source tree. Independent ready work: protected live-host VM stop/lifecycle composition;
+#180 live46954816060. #174 all11PASS, exactb4144cd independently reviewed/no GitHub
+findings; user explicitly approved and merge API expected-head integrated it as
+8e582cbce57cba3d1943511ca2dd40779e775fad. #176 retargeted main, prior baseb414 tree
+== main8e582 tree(git diff0), unchanged4ea5e77/all11PASS/mergeable/no GitHub review
+findings. User then explicitly approved exact4ea5e77 and expected-head merge API
+integrated it as b11b0acd66c87877deeb65d99e9e584f63cca020. Feature branches retained.
+Origin/main fetched/verified b11b0ac. #178 retargeted main, tested parent4ea5e77
+tree == mainb11b0ac tree(git diff0); unchangeda90d81f/mergeable, live46946150430
+still system-in-progress. Cancelled predecessor/old failed aggregate is not green.
+No pending operator merge question now; ask exact approval only when next eligible
+PR has all gates/current-base evidence. No automatic merging under current AGENTS.
+
+NEXT EXECUTABLE ACTION: reconcile protected parent #169 with updated mainb11b0ac
+(resource/inference telemetry now integrated) before eligible integration; do not
+assume old-base CI proves a newly combined source tree. Preserve this current
+ledger in a named stash if switching and keep current source commit recoverable.
+Inspect #178/#179 at focused checkpoints and keep independent work moving while
+their live CI runs. Independent ready work: protected live-host VM stop/lifecycle composition;
 separate dev/inference/protected-test/PR capacity/dependency coordination. Keep
 active improvement limit1 and no automatic merging under current AGENTS.
 

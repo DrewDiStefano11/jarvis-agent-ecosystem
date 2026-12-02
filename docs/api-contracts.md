@@ -708,3 +708,10 @@ commands require a present, current bound derived by the host from original nati
 lease/approval/run records. Guest whole-command and final kernel runtime limits
 consume that signed bound. Existing HTTP envelopes and public activation controls
 are unchanged. See [native execution deadline](guest-execution-authority-deadline.md).
+
+Internal `SourceCapsule` adds optional `execution_plan`, omitted when absent so
+historical capsule serialization stays compatible. Native freezing includes the
+approved plan. The authenticated media bootstrap requires it, verifies the signed
+host identity and capsule digest before use, and retains the original execution
+deadline. It introduces no HTTP endpoint or activation permission. See
+[native source capsule handoff](native-source-capsules.md).
