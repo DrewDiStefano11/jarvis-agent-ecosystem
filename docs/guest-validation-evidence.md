@@ -62,7 +62,8 @@ lifecycle. Complete publication validation still requires every other gate.
    independent guest and host collector keys under protected service identities;
    the existing host credential target is `Jarvis.ValidationCollector.v1`.
    No default key, environment key, arbitrary candidate key or enrollment API is
-   supplied. Channel transport/enrollment remain unimplemented prerequisites.
+   supplied. Fixed signed-result transport is implemented as described below; protected
+   enrollment, service deployment and authenticated command delivery remain prerequisites.
 6. Use the [native capsule handoff](native-source-capsules.md) to derive complete
    immutable source from the original native inspection, then compose media/native delivery journal,
    root guest import, executor and this result consumer. Verify exact source,
@@ -85,3 +86,45 @@ native lifecycle/channel composition work; it is not dismissed as host-only.
 Measured parallel allocation and the complete candidate→independent review→test→
 draft PR cycle remain separate unfinished prerequisites. Production merging,
 deployment and authority changes retain independent operator approval.
+
+
+## Fixed signed-result transport (not activated)
+
+`validation_runner/guest_channel.py` connects Windows `AF_HYPERV` only to the
+concrete VM in the protected command binding and fixed service
+`00004a56-facb-11e6-bd58-64006a7986d3`. The protected Linux service publishes one
+already signed observation on `AF_VSOCK` port19030, accepting only the host CID.
+There is no TCP/DNS fallback, command parser, key enrollment or execution trigger.
+The native Windows path requires Python3.12+ with Hyper-V socket support; its
+absence fails closed without changing the application's Python3.11 baseline.
+
+The versioned frame permits at most65536 UTF-8 JSON bytes, rejects duplicate keys,
+unknown versions, truncation and trailing data, requires EOF and shares one
+five-second connect/read or accept/write deadline. Read/accept waits recheck
+current authority at most100ms apart. Socket loss never retries execution. An already recorded receipt is signature-verified
+and checkpoint recovery completes without a second channel read or guest publication.
+The optional signed `guest_binding_digest` commits the complete original command
+binding. Recovery compares it before returning a measured result; a changed VM,
+boot, enrollment, capsule or invocation cannot replay that result. Both optional
+provenance fields are omitted when absent, preserving legacy receipt signatures.
+A legacy receipt without the binding digest needs the original authenticated-envelope
+consumer; the new channel recovery path refuses it.
+
+`ValidationJournalService.receive_guest_observation` acknowledges current original
+native authority/checkpoints before I/O, then calls the existing authenticated
+consumer, which repeats source/plan/approval/lease/stop checks after I/O. HMAC,
+VM/boot/enrollment, invocation provenance and host receipt recovery are unchanged.
+A framed or connected guest result cannot produce a passing receipt by itself.
+
+Before physical acceptance an operator must independently approve the fixed service
+registration, protected guest service/image, key/VM/boot enrollment and installed
+Windows Python socket support. This code changes no registry, Windows feature,
+service or production configuration. Verify actual Hyper-V/VSOCK routing without
+network adapters and exercise cancellation, forged/foreign results and restart.
+Protected command delivery and native lifecycle orchestration remain unfinished;
+this one-way result channel is not the complete self-development runner.
+
+Protocol references: [Python socket](https://docs.python.org/3.12/library/socket.html)
+and [Microsoft Hyper-V sockets](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/make-integration-service).
+Real local socket-pair tests establish framing and journal integration; deterministic
+native-address fixtures are not evidence of physical Hyper-V containment.

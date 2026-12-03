@@ -673,3 +673,13 @@ Migration `20261106_goal_plans` follows results and refuses populated authority
 history downgrade. Automatic cleanup, general graph profiles, conversational
 clarification revisions, attachments and full Work retention remain subsequent
 campaign scope; this API does not imply those capabilities are available.
+
+
+Protected validation result transport has no new HTTP endpoint. Internal
+`ValidationJournalService.receive_guest_observation` preflights current native
+journal authority, receives one fixed Hyper-V/VSOCK signed observation and reuses
+`consume_guest_observation` for HMAC, exact binding, receipt and checkpoint recovery.
+Transport failure is `GUEST_CHANNEL_UNAVAILABLE`; it grants no execution authority.
+The optional signed measurement guest_binding_digest binds complete guest command
+identity for no-I/O recovery and is omitted when absent, preserving legacy receipt
+signatures. Existing HTTP endpoints and response envelopes are unchanged.

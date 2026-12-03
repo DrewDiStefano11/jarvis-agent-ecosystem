@@ -186,7 +186,9 @@ def build_execution_plan(state, **derivation):
                     (root / name).read_text(encoding="utf-8").encode()
                     for name in (
                         "models/guest_observation.py",
+                        "models/validation_execution.py",
                         "validation_runner/guest_evidence.py",
+                        "validation_runner/guest_channel.py",
                         "validation_runner/guest_systemd.py",
                         "validation_journal/guest_evidence.py",
                         "validation_runner/collector.py",

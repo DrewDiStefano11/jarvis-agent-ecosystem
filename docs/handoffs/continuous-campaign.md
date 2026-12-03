@@ -20,7 +20,7 @@ feature/improvement-candidates at577458f, with pre-existing staged/untracked sou
 evidence and handoffs. Never stage it wholesale or disturb its changes.
 
 Managed worktrees share prefix C:/Users/DDistefano/.codex/worktrees/ and suffix
-/jarvis-agent-ecosystem. All source work is committed except the active merge below.
+/jarvis-agent-ecosystem. Other feature source work is committed; the new local channel slice below is uncommitted.
 
 | Queue / PR | Worktree / branch codex/ | Published head | Dependency |
 | --- | --- | --- | --- |
@@ -30,14 +30,48 @@ Managed worktrees share prefix C:/Users/DDistefano/.codex/worktrees/ and suffix
 | CI #172 authenticated guest evidence | jarvis-validation-handoff / validation-guest-evidence-20261202 | 3e13f1e85f9b4507bf6443b9d43c79c908da2493 | #171 |
 | CI #173 native integrity | jarvis-native-integrity / native-integrity-evidence-20261202 | 7d25a6aff138f3e4a33c06e68d67d1240c9de4aa | #172 |
 | CI #174 measured host resources | jarvis-resource-telemetry / host-resource-telemetry-20261202 | b4144cd81c180cec73918cb81c8d8ae34c58ea60 | main |
-| Implementing #175 native capsule | jarvis-native-source-capsule / native-source-capsule-20261202 | 4e2537dcb1d5d7c292eb3e6e47608e45735e6bd8 | #173 |
+| CI #175 native capsule | jarvis-native-source-capsule (now channel branch) / native-source-capsule-20261202 | 56db0750a97a758a40439f1aed219f3c3cc9dd0a | #173 |
 | CI #176 native inference metrics | jarvis-inference-metrics / native-inference-metrics-20261202 | 4ea5e77ca3dcbcfd1499c8a9e9b580ae11707871 | #174 |
 
-Current active checkout is jarvis-native-source-capsule, merging parent
-7d25a6aff138f3e4a33c06e68d67d1240c9de4aa into prior4e2537d. Only ledger conflicted;
-source merged automatically. Staged follow-up-goal integration and this resolved
-ledger; no unstaged source. Merge is validated and ready to commit/push under the
-user's existing explicit #175 branch authorization. Update exact head after push.
+Current active checkout is jarvis-native-source-capsule on NEW feature branch
+codex/guest-observation-channel-20261202, HEAD56db0750a97a758a40439f1aed219f3c3cc9dd0a.
+#175 reconciliation is committed/pushed; no merge in progress. New channel source,
+tests/docs and this ledger are uncommitted. Relevant files: new runner/guest_channel.py,
+journal/guest_evidence.py prepare extraction, journal/service.py receive consumer,
+collector policy source binding, new test_guest_channel.py, extended native journal
+tests and CI shard manifest. No migration/dependency/production registration.
+
+Channel: fixed AF_HYPERV exact VM/service, root Linux VSOCK publisher of already
+signed native observations,65536-byte versioned frame, duplicate/version/EOF/deadline
+bounds, repeated boundary/authority guards. Existing journal authority preflight before
+I/O; existing authenticated consumer after I/O retains native receipt/recovery.
+No commands, execution trigger, registry/service/key enrollment or TCP fallback.
+Result transport is not complete control-channel/runner readiness. Host needs actual
+Python3.12+ AF_HYPERV support and independent native routing/containment acceptance.
+
+Channel validation complete for reviewed local commit:
+- Initial source-stable runner/evidence/journal/frame323 passed/1 existing skip
+  (69652); after first recovery repair full journal/evidence/frame143 passed(88728).
+- Review found second-read checkpoint recovery and missing full binding replay
+  checks. Both regressions failed before repairs. Final signed guest_binding_digest
+  is omitted when absent for legacy HMAC shape; exact full binding is checked on
+  retained receipt recovery, with no second I/O. Changed VM/boot/enrollment/capsule/
+  invocation and receipt ack-loss/reconstructed service cases pass.
+- Final source: runner/evidence/framing238 passed/1 existing skip(44477), focused
+  authenticated native journal19 passed/68 deselected(8685); independent final
+  repair review no remaining actionable findings. Frontend typecheck/ESLint/274
+  tests/build pass(17615). Ruff619/diff checks pass. No source changed in-flight
+  under approved native test plans. Full collection initially4325; final collection
+  includes two additional repair parameter cases; collect final result next.
+- Native CI file manifest coverage155 files, channel assigned exactly once.
+  An attempted aggregate verify before shard artifacts existed failed as expected;
+  actual full collection and file coverage pass. Do not claim full shard executions.
+
+Next: final collection/static check; commit this reviewed new local branch. Try
+publication under campaign authorization; if automatic approval review again
+requires branch-specific confirmation, record rejection and ask exact commit/branch
+push+PR approval. No PR exists for this new branch yet. Other previously approved
+branch pushes succeeded and their approvals remain valid.
 
 Three retained named ledger-only stashes (no source):
 - campaign-queued-ledger-before-parent-20261202: b3e654151cea4bb7c19f54fa1a60bdc2e12f11c8
@@ -92,8 +126,7 @@ Fresh exact heads observed: #169 run46931817809, #170 run46932800807,
 #171 run46933508059, #174 run46932107279, #176 run46932809478:
 9 completed jobs successful, backend-tests-system still running; final aggregate
 not yet available. Return to productive work if unchanged. #172 fresh run46934076964;
-#173 fresh run46934211679 in progress, jobs not inspected yet. #175 old run46929183719
-will be superseded after reconciliation push; do not use old-head green evidence.
+#173 fresh run46934211679 in progress, jobs not inspected yet. #175 fresh run46934468546 at56db075 has9 successful jobs/system running; do not use old-head evidence.
 Old #169 media timeout failures are superseded by new19e9651 CI; both fresh media
 checks pass in its models shard. Do not waive failures or rerun obsolete heads.
 
@@ -106,7 +139,7 @@ these reconciliation pushes; all already succeeded without renewed confirmation.
 
 ## Prioritized executable queue
 
-1. Finish #175 merge commit/push and update PR description/head/CI record.
+1. Complete and publish reviewed guest-observation-channel slice; #175 merge and PR description are updated.
 2. Protected native lifecycle/channel composition: existing hyper_v.py provides
    fixed inspect/stop/unregister/absence/media adapters, no start/create/execute.
    Existing manual provision-validation-vm.ps1 creates only a stopped VM and lacks

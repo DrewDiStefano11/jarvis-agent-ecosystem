@@ -77,6 +77,7 @@
     "tests/test_tool_filesystem.py",
     "tests/test_validation_journal.py",
     "tests/test_validation_runner.py",
+    "tests/test_guest_channel.py",
     "tests/test_validation_repair.py",
     "tests/test_publication_policy.py",
     "tests/test_publication_status.py",
