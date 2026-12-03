@@ -17,6 +17,7 @@ from app.models.research_execution import (
     RepositoryPin,
     ResearchPlan,
     ResearchProgress,
+    SearchEvaluations,
 )
 from app.remote_control.router import Actor as Operator
 
@@ -83,4 +84,11 @@ def evaluate(body: EvaluateRepository, request: Request, operator: Operator):
 def find(body: RepositoryPin, request: Request, actor: Actor):
     return TypedApiResponse(
         data=request.app.state.repository_research_service.find_evaluation(actor, body)
+    )
+
+
+@router.post("/evaluations/search", response_model=TypedApiResponse[list[RepositoryEvaluation]])
+def search(body: SearchEvaluations, request: Request, actor: Actor):
+    return TypedApiResponse(
+        data=request.app.state.repository_research_service.search_evaluations(actor, body)
     )

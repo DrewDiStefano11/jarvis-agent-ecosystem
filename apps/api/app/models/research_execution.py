@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from app.context.security import redact_sensitive_data
 from app.models.research_search import SearchQuery
@@ -146,3 +146,23 @@ class ApproveResearch(Contract):
 class AdvanceResearch(Contract):
     authority: ResearchAuthority
     approval_id: Identifier
+
+
+class SearchEvaluations(Contract):
+    query: str = Field(min_length=1, max_length=128)
+    sourceTaskIds: tuple[Identifier, ...] = Field(min_length=1, max_length=4)
+
+    @field_validator("query")
+    @classmethod
+    def literal_query(cls, value):
+        value = value.strip()
+        if not value or any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError("Use bounded literal search text")
+        return value
+
+    @field_validator("sourceTaskIds")
+    @classmethod
+    def distinct_sources(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("Search source tasks must be distinct")
+        return value

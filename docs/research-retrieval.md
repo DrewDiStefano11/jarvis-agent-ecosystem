@@ -169,3 +169,24 @@ import remain outstanding separately authorized capabilities.
 
 GitHub specifies [resource-specific rate headers and rate-limit observations](https://docs.github.com/en/rest/rate-limit/rate-limit?apiVersion=2022-11-28)
 and the [repository search contract](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28).
+
+### Search prior native evaluations locally
+
+`POST /api/research/github/evaluations/search` accepts a trimmed literal `query`
+(1–128 characters) and one to four distinct explicit `sourceTaskIds`. This searches
+prior native decisions within those original research tasks, including rejected
+choices; it is not global or semantic search. Every source requires current
+`research.github.read` and `runtime.read` before enumeration or overflow checks.
+Candidates come from append-only audit task identities, never mutable content
+selectors. All candidate records and canonical evaluation identities are verified
+before matching, including nonmatching records and records beyond the result cap.
+
+The read-only scan refuses more than 256 scoped candidates with
+`RESEARCH_SEARCH_HISTORY_LIMIT`, and returns at most ten existing
+`RepositoryEvaluation` records in native receipt order. Matching is case-insensitive
+literal substring over repository name/numeric ID/commit, evaluation reason,
+decision and license status. No hidden-task counts, regex/SQL content search,
+model calls, new index/store, transport calls or quota claims are involved. Reads
+work while external research is disabled. Returned evaluations retain their
+original evidence IDs, source permissions and no-import authority; existing
+context selection/replay checks still apply.
