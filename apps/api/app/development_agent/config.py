@@ -24,6 +24,7 @@ class DevelopmentProviderSettings(BaseSettings):
         hide_input_in_errors=True,
     )
     enabled: bool = False
+    worker_enabled: bool = False
     provider: Literal["codex_app_server", "local", "openai", "verified"] = "codex_app_server"
     model: str = Field(default="", max_length=200)
     local_provider: str = Field(default="ollama", pattern=r"^[A-Za-z0-9_.:-]{1,120}$")
@@ -32,6 +33,8 @@ class DevelopmentProviderSettings(BaseSettings):
 
     @model_validator(mode="after")
     def explicit_configuration(self):
+        if self.worker_enabled and not self.enabled:
+            raise ValueError("DEVELOPMENT_WORKER_CONFIGURATION_INVALID")
         model_pattern = (
             r"[A-Za-z0-9_.:/@-]{1,200}"
             if self.provider == "verified"

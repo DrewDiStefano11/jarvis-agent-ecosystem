@@ -455,6 +455,7 @@ def create_app(
     app.state.development_executor = DevelopmentExecutor(
         app, app.state.development_provider_settings, app.state.development_model_router
     )
+    app.state.autonomous_worker_service.development_executor = app.state.development_executor
     app.include_router(development_review_router)
     app.include_router(self_build_router)
     app.include_router(commit_router)
