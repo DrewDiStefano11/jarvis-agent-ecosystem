@@ -37,6 +37,37 @@ A successful proposal returns `awaiting_source_approval`. It does not alter file
 
 ## Evidence boundary
 
+### Admitted improvement work
+
+An improvement selected by the existing guarded scheduler/backlog remains the same
+native task throughout workspace reservation and development. No bridge creates a
+duplicate coding task or grants scheduler execution authority. For that task,
+development admission resolves the native append-only backlog entry and original
+analysis, verifies proposal/weakness/evidence/scope/experiment lineage, and binds
+an optional `improvement_evidence` envelope into the exact operator-approved plan.
+The envelope includes the analysis digest, original proposal and frozen experiment,
+selected observations and source provenance. Normal tasks omit the new field.
+
+Protected admission reads re-resolve the evidence, including immediately before
+physical inference after asynchronous provider health checks. Missing, ambiguous
+or changed native origins refuse; replacing the task description cannot substitute
+another baseline. Correction workspaces retain the original evidence binding.
+The policy digest includes the resolver and evidence contracts; deployments changing
+these semantics invalidate previous approvals and require a fresh exact review.
+
+The model request includes the complete hashed evidence as external reference
+data through the existing Context Assembler. It is neither operator instruction
+nor execution authority. Frozen criteria cannot be silently truncated or omitted;
+incomplete, redacted, unsafe or over-budget context refuses before inference.
+Operator completion criteria and independently approved source scope remain required.
+Existing physical-request reservations, leases, stop checks, native source review,
+mutation approval, validation and publication gates remain authoritative.
+
+This connection does not activate the scheduler, providers, protected tests or PR
+publication. The scheduler still only admits advisory tasks under its existing
+policy. Parallel development coordination and host-protected validation require
+their separate acceptance described in the campaign ledger.
+
 Tests use a real loopback HTTP server implementing controlled Ollama responses, real migrated temporary SQLite, native disposable Git workspace/source services and independent native approvals. They demonstrate proposal persistence, no mutation before approval, real approved source-byte changes, replay without another model call, and nonpassing validation/publication handoff. Fast controls cover no factory network/client construction, disabled/hosted/remote/unsupported providers, one physical attempt, endpoint validation and stale live configuration.
 
 These tests do not establish real model coding quality, secure candidate-code execution, sandbox containment, live GitHub publication or independent production operation. Complete permanent-host model/isolation acceptance separately. No real Ollama model was installed, downloaded, started or benchmarked on the development computer.

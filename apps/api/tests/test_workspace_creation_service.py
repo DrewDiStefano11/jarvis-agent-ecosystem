@@ -863,7 +863,9 @@ def creation(git_workspace):
             action="materialize",
         ),
     )
-    scope = dict(permission_id=permission.id, resource_type="task", resource_id="task-demo")
+    scope = dict(
+        permission_id=permission.id, resource_type="task", resource_id=reservation.plan.task_id
+    )
     for principal in (actor, operator):
         app.state.identity_service.assign_permission(
             principal.actor_id, AssignPermissionRequest(effect="allow", **scope)

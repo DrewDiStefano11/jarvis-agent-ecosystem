@@ -57,7 +57,13 @@ def git_workspace(workspace, request):
             action="git_inspect",
         ),
     )
-    scope = dict(permission_id=permission.id, resource_type="task", resource_id="task-demo")
+    scope = dict(
+        permission_id=permission.id,
+        resource_type="task",
+        resource_id=app.state.agent_runtime_service.read_run_authorized(
+            "run-1", actor
+        ).specification.task_id,
+    )
     for principal in (actor, operator):
         app.state.identity_service.assign_permission(
             principal.actor_id, AssignPermissionRequest(effect="allow", **scope)

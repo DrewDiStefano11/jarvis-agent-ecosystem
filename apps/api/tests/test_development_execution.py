@@ -105,7 +105,7 @@ def executor(app, client, *, enabled=True):
     return service
 
 
-def grant_editing(app, actor, operator):
+def grant_editing(app, actor, operator, task_id="task-demo"):
     permission = app.state.identity_service.create_definition(
         "permission",
         CreatePermissionRequest(
@@ -122,7 +122,7 @@ def grant_editing(app, actor, operator):
                 permission_id=permission.id,
                 effect="allow",
                 resource_type="task",
-                resource_id="task-demo",
+                resource_id=task_id,
             ),
         )
 

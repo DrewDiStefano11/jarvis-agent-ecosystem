@@ -12,6 +12,7 @@ from app.agent_runtime.repository import RuntimeExecutionFence
 from app.db.models import AuditEventRow, TaskRow
 from app.development_agent import request as request_builder
 from app.development_agent.context import RepositoryContextReader, refuse
+from app.development_agent.coordination import require_independent_scope
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.contracts import ModelExecutionResponse, UsageQuality
 from app.model_providers.tool_calls import decode_model_response
@@ -29,8 +30,14 @@ from app.models.development_dispatch import (
 )
 from app.models.domain import Task
 from app.self_build.policy import digest
+from app.self_improvement.backlog_repository import ImprovementBacklogRepository
 
 POLICY_SOURCE_PATHS = (
+    "self_improvement/backlog_repository.py",
+    "self_improvement/backlog_selection.py",
+    "self_improvement/engine.py",
+    "models/improvement_backlog.py",
+    "models/self_improvement.py",
     "provider_configuration/bootstrap.py",
     "provider_configuration/runtime.py",
     "provider_configuration/repository.py",
@@ -51,6 +58,7 @@ POLICY_SOURCE_PATHS = (
     "development_agent/repository.py",
     "development_agent/request.py",
     "development_agent/context.py",
+    "development_agent/coordination.py",
     "development_agent/provider.py",
     "development_agent/proposals.py",
     "development_agent/execution.py",
@@ -207,8 +215,14 @@ class DevelopmentDispatchService:
             limits=limits,
             assembly_limits=AssemblyLimits.capture(self.app.state.context_assembler),
             policy_digest=POLICY_DIGEST,
+            improvement_evidence=ImprovementBacklogRepository.development_evidence_in_session(
+                session, row.task_id
+            ),
         )
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
+        # Preview is advisory. admit() repeats this read under the native
+        # BEGIN IMMEDIATE fence before reserving source scope atomically.
+        require_independent_scope(session, row, provisional)
         return row, provisional.model_copy(
             update={"plan_hash": digest(provisional.model_dump(mode="json", exclude={"plan_hash"}))}
         )
@@ -259,6 +273,10 @@ class DevelopmentDispatchService:
             or plan.plan_hash != digest(plan.model_dump(mode="json", exclude={"plan_hash"}))
             or plan.task_id != stored.task_id
             or plan.task_fingerprint != fingerprint
+            or plan.improvement_evidence
+            != ImprovementBacklogRepository.development_evidence_in_session(
+                session, workspace_row.task_id
+            )
             or plan.actor_id != actor.actor_id
             or plan.workspace_id != workspace_row.id
             or plan.runtime_run_id != workspace_row.runtime_run_id

@@ -35,7 +35,7 @@ from tests.test_persistence import database_url
 
 
 @pytest.fixture
-def workspace(tmp_path):
+def workspace(tmp_path, request):
     primary, worktrees = tmp_path / "repository", tmp_path / "worktrees"
     primary.mkdir()
     worktrees.mkdir()
@@ -49,7 +49,51 @@ def workspace(tmp_path):
     )
     app.state.settings.self_build_repositories_json = json.dumps({"jarvis": policy})
     queue_only_demo_task(app)
-    actor_id = grant_runtime_permissions(app, "builder", task_id="task-demo")
+    task_id = "task-demo"
+    if getattr(request, "param", None) == "improvement":
+        import asyncio
+
+        from app.models.improvement_backlog import SelectImprovementRequest
+        from app.self_improvement.backlog_service import ImprovementBacklogService
+        from app.self_improvement.engine import analyze
+        from app.self_improvement.repository import ImprovementRepository
+        from tests.test_agent_runtime_authorization import create_actor
+        from tests.test_self_improvement import baseline
+
+        selector_id = create_actor(app, "improvement-selector")
+        permission = app.state.identity_service.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key="self_improvement.select",
+                display_name="Select improvement work",
+                resource_type="administrative_function",
+                action="select_improvement",
+            ),
+        )
+        app.state.identity_service.assign_permission(
+            selector_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="administrative_function",
+                resource_id="improvement_backlog",
+            ),
+        )
+        selector = app.state.agent_runtime_service.authenticate_actor(selector_id)
+        analysis = ImprovementRepository(app.state.repository.session_factory).save_analysis(
+            analyze(baseline())
+        )
+        selected = asyncio.run(
+            ImprovementBacklogService(
+                app.state.repository, app.state.broker, app.state.identity_service
+            ).select(
+                selector,
+                SelectImprovementRequest(baseline_ids=(analysis.baseline.id,)),
+                "development-origin",
+            )
+        )
+        task_id = selected.entry.task_id
+    actor_id = grant_runtime_permissions(app, "builder", task_id=task_id)
     actor = app.state.agent_runtime_service.authenticate_actor(actor_id)
     permission = app.state.identity_service.create_definition(
         "permission",
@@ -60,14 +104,14 @@ def workspace(tmp_path):
             action="workspace",
         ),
     )
-    scope = dict(permission_id=permission.id, resource_type="task", resource_id="task-demo")
+    scope = dict(permission_id=permission.id, resource_type="task", resource_id=task_id)
     app.state.identity_service.assign_permission(
         actor_id, AssignPermissionRequest(effect="allow", **scope)
     )
     runtime = app.state.agent_runtime_service
     runtime.handle_authorized(
         CreateAgentRunCommand(
-            specification=make_spec(agent_id=actor_id, task_id="task-demo"),
+            specification=make_spec(agent_id=actor_id, task_id=task_id),
             command_id="create",
             expected_run_version=0,
             timestamp=ts(0),
@@ -81,7 +125,7 @@ def workspace(tmp_path):
         actor,
     )
     worker = app.state.task_leases.register_worker("builder", "builder", lease_seconds=3600)
-    lease = app.state.task_leases.acquire_task(worker.id, lease_seconds=3600, task_id="task-demo")
+    lease = app.state.task_leases.acquire_task(worker.id, lease_seconds=3600, task_id=task_id)
     assert lease is not None
     runtime.handle_authorized(
         ClaimAgentRunCommand(
@@ -122,7 +166,7 @@ def workspace(tmp_path):
                 permission_id=permission.id,
                 effect="allow",
                 resource_type="task",
-                resource_id="task-demo",
+                resource_id=task_id,
             ),
         )
     remote_permission = app.state.identity_service.create_definition(
