@@ -112,6 +112,7 @@ class NativeValidationTransfer:
                 journal_digest=origin_digest,
                 native_inventory_digest=inventory,
                 files=files,
+                include_execution_plan=True,
             )
 
             def guard(checked_root, checked_capsule):
@@ -230,6 +231,42 @@ def receive_payload(capsule, payload, *, authority_check):
     return tuple(records)
 
 
+def capsule_from_payload(payload, expected_digest, *, authority_check):
+    """Read context only after a protected command supplied the expected hash.
+
+    Self-consistent media metadata is not authority. Callers must authenticate the
+    expected digest independently before using this bounded data decoder.
+    """
+    from app.validation_runner.guest_channel import _constant, _object
+
+    authority_check()
+    if type(expected_digest) is not str or len(expected_digest) != 64:
+        raise ValueError("CAPSULE_EXPECTED_DIGEST_REQUIRED")
+    if (
+        type(payload) is not bytes
+        or not len(MAGIC) + 4 <= len(payload) <= MAX_PAYLOAD
+        or not payload.startswith(MAGIC)
+    ):
+        raise ValueError("CAPSULE_PAYLOAD_INVALID")
+    start = len(MAGIC) + 4
+    size = unpack(">I", payload[len(MAGIC) : start])[0]
+    if not 1 <= size <= MAX_MANIFEST or start + size > len(payload):
+        raise ValueError("CAPSULE_MANIFEST_LIMIT")
+    try:
+        raw = json.loads(
+            payload[start : start + size].decode("ascii"),
+            object_pairs_hook=_object,
+            parse_constant=_constant,
+        )
+        capsule = SourceCapsule.model_validate(raw)
+    except (UnicodeError, TypeError, ValueError, RecursionError):
+        raise ValueError("CAPSULE_CONTEXT_INVALID") from None
+    if capsule.capsule_digest != expected_digest:
+        raise ValueError("CAPSULE_CONTEXT_BINDING_MISMATCH")
+    receive_payload(capsule, payload, authority_check=authority_check)
+    return capsule
+
+
 def export_snapshot(
     root, capsule, plan, *, owner, journal_digest, native_inventory_digest, authority_check
 ):
@@ -299,6 +336,98 @@ def export_snapshot(
         return payload
 
 
+def _open_guest_root(stack, root):
+    if sys.platform != "linux" or os.geteuid() != 0:
+        raise ValueError("CAPSULE_GUEST_IMPORT_UNAVAILABLE")
+    root = Path(root)
+    if not root.is_absolute() or root == Path("/") or ".." in root.parts:
+        raise ValueError("CAPSULE_ROOT_INVALID")
+    parent = None
+    for path in (*reversed(root.parents), root):
+        parent = open_directory(
+            stack, path, parent=parent, leaf=path.name if parent else None, internal=True
+        )
+        info = os.fstat(parent.fd)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("CAPSULE_GUEST_ROOT_UNPROTECTED")
+    return root, parent
+
+
+def _verify_guest_tree(root, capsule, *, owner_uid, authority_check):
+    """Read-only native primitive; root service wrapper always requires UID0."""
+    capsule = SourceCapsule.model_validate(capsule.model_dump(mode="json"))
+    preflight_directory_pins(root.path, capsule.files)
+    root_device = os.fstat(root.fd).st_dev
+
+    def protected(directory):
+        info = os.fstat(directory.fd)
+        if (
+            info.st_uid != owner_uid
+            or info.st_dev != root_device
+            or stat.S_IMODE(info.st_mode) != 0o555
+        ):
+            raise ValueError("CAPSULE_GUEST_ROOT_UNPROTECTED")
+
+    protected(root)
+    with ExitStack() as stack:
+        directories, children = {(): root}, {(): set()}
+        for item in capsule.files:
+            authority_check()
+            parts = tuple(item.path.split("/"))
+            for index in range(1, len(parts)):
+                prefix = parts[:index]
+                if prefix not in directories:
+                    directories[prefix] = open_directory(
+                        stack,
+                        root.path.joinpath(*prefix),
+                        parent=directories[prefix[:-1]],
+                        leaf=prefix[-1],
+                        internal=True,
+                    )
+                    protected(directories[prefix])
+                    children[prefix] = set()
+                    children[prefix[:-1]].add(prefix[-1])
+            with open_file(directories[parts[:-1]], parts[-1], os.O_RDONLY, internal=True) as fd:
+                info = os.fstat(fd)
+                if (
+                    info.st_uid != owner_uid
+                    or info.st_dev != root_device
+                    or stat.S_IMODE(info.st_mode) != (0o555 if item.mode == "100755" else 0o444)
+                    or sha256(read_bytes(fd, item.byte_count)).hexdigest() != item.content_digest
+                ):
+                    raise ValueError("CAPSULE_GUEST_IMPORT_MISMATCH")
+            children[parts[:-1]].add(parts[-1])
+        for prefix, directory in directories.items():
+            authority_check()
+            protected(directory)
+            if set(os.listdir(directory.fd)) != children[prefix]:
+                raise ValueError("CAPSULE_GUEST_UNEXPECTED_ENTRY")
+        authority_check()
+    return capsule.capsule_digest
+
+
+def verify_linux_guest_source(root, capsule, *, authority_check):
+    authority_check()
+    with ExitStack() as stack:
+        _, directory = _open_guest_root(stack, root)
+        return _verify_guest_tree(directory, capsule, owner_uid=0, authority_check=authority_check)
+
+
+def ensure_linux_guest_source(root, capsule, payload, *, authority_check):
+    """Import once into a provisioned empty root, otherwise reverify exact bytes."""
+    authority_check()
+    with ExitStack() as stack:
+        _, directory = _open_guest_root(stack, root)
+        empty = stat.S_IMODE(os.fstat(directory.fd).st_mode) == 0o700 and not os.listdir(
+            directory.fd
+        )
+        if not empty:
+            return _verify_guest_tree(
+                directory, capsule, owner_uid=0, authority_check=authority_check
+            )
+    return import_linux_guest(root, capsule, payload, authority_check=authority_check)
+
+
 def import_linux_guest(root, capsule, payload, *, authority_check):
     """Materialize into an empty root-owned private Linux guest directory.
 
@@ -317,14 +446,7 @@ def import_linux_guest(root, capsule, payload, *, authority_check):
         raise ValueError("CAPSULE_ROOT_INVALID")
     preflight_directory_pins(root, capsule.files)
     with ExitStack() as stack:
-        parent = None
-        for path in (*reversed(root.parents), root):
-            parent = open_directory(
-                stack, path, parent=parent, leaf=path.name if parent else None, internal=True
-            )
-            info = os.fstat(parent.fd)
-            if info.st_uid != 0 or info.st_mode & 0o022:
-                raise ValueError("CAPSULE_GUEST_ROOT_UNPROTECTED")
+        root, parent = _open_guest_root(stack, root)
         if stat.S_IMODE(os.fstat(parent.fd).st_mode) != 0o700 or os.listdir(parent.fd):
             raise ValueError("CAPSULE_GUEST_ROOT_NOT_EMPTY_PRIVATE")
         # Inspect the actual destination before creating even the first path.
@@ -374,24 +496,13 @@ def import_linux_guest(root, capsule, payload, *, authority_check):
                 os.fchmod(fd, 0o555 if mode == "100755" else 0o444)
                 os.fsync(fd)
             children[parts[:-1]].add(parts[-1])
-        # Reopen every file and measure the materialized inventory, modes and bytes.
-        for path, mode, content in records:
-            authority_check()
-            parts = tuple(path.split("/"))
-            with open_file(directories[parts[:-1]], parts[-1], os.O_RDONLY, internal=True) as fd:
-                info = os.fstat(fd)
-                if (
-                    info.st_uid != 0
-                    or info.st_dev != root_device
-                    or stat.S_IMODE(info.st_mode) != (0o555 if mode == "100755" else 0o444)
-                    or read_bytes(fd, len(content)) != content
-                ):
-                    raise ValueError("CAPSULE_GUEST_IMPORT_MISMATCH")
         for prefix, directory in reversed(tuple(directories.items())):
             authority_check()
             if set(os.listdir(directory.fd)) != children[prefix]:
                 raise ValueError("CAPSULE_GUEST_UNEXPECTED_ENTRY")
             os.fchmod(directory.fd, 0o555)
             os.fsync(directory.fd)
-        authority_check()
+    # Release creation pins before the independent read-back walk so the existing
+    # descriptor budget is not doubled. Root-owned read-only ancestry is re-pinned.
+    verify_linux_guest_source(root, capsule, authority_check=authority_check)
     return capsule.capsule_digest

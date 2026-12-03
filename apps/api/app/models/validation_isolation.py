@@ -3,13 +3,13 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
 from app.core.errors import DomainError
 from app.development_validation.planner import digest, ignored_output
 from app.models.development_validation import Contract, Digest
 from app.models.source_change import source_path
-from app.models.validation_execution import Identifier
+from app.models.validation_execution import ExecutionPlan, Identifier
 from app.models.validation_journal import JournalOwner
 
 
@@ -67,6 +67,7 @@ class SourceCapsule(Contract):
     owner: JournalOwner
     journal_digest: Digest
     execution_plan_hash: Digest
+    execution_plan: ExecutionPlan | None = None
     code_state_hash: Digest
     # Independently measured complete native inventory, not a caller's subset.
     files: tuple[CapsuleFile, ...] = Field(min_length=1, max_length=4096)
@@ -74,8 +75,22 @@ class SourceCapsule(Contract):
     capsule_digest: Digest
     execution_authorized: Literal[False] = False
 
+    @model_serializer(mode="wrap")
+    def legacy_payload(self, handler):
+        value = handler(self)
+        if self.execution_plan is None:
+            value.pop("execution_plan", None)
+        return value
+
     @model_validator(mode="after")
     def complete_inventory(self):
+        if self.execution_plan is not None and (
+            self.execution_plan.execution_plan_hash != self.execution_plan_hash
+            or self.execution_plan.validation.code_state_hash != self.code_state_hash
+            or digest(self.execution_plan.model_dump(mode="json", exclude={"execution_plan_hash"}))
+            != self.execution_plan_hash
+        ):
+            raise ValueError("CAPSULE_EXECUTION_CONTEXT_MISMATCH")
         names = [item.path for item in self.files]
         folded = {name.casefold() for name in names}
         if names != sorted(names) or len(folded) != len(names):

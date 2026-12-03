@@ -12,7 +12,9 @@ from app.development_validation.planner import digest
 from app.models.validation_isolation import CapsuleFile, IsolationLifecycle, SourceCapsule
 
 
-def build_capsule(plan, *, owner, journal_digest, native_inventory_digest, files):
+def build_capsule(
+    plan, *, owner, journal_digest, native_inventory_digest, files, include_execution_plan=False
+):
     plan = verify_plan(plan)
     bounded = tuple(
         CapsuleFile.model_validate(item.model_dump(mode="json")) for item in islice(files, 4097)
@@ -21,6 +23,7 @@ def build_capsule(plan, *, owner, journal_digest, native_inventory_digest, files
         owner=owner,
         journal_digest=journal_digest,
         execution_plan_hash=plan.execution_plan_hash,
+        execution_plan=plan if include_execution_plan else None,
         code_state_hash=plan.validation.code_state_hash,
         files=bounded,
         inventory_digest=native_inventory_digest,
@@ -52,6 +55,7 @@ def verify_capsule(capsule, plan, *, owner, journal_digest, native_inventory_dig
         or capsule.inventory_digest != native_inventory_digest
         or capsule.execution_plan_hash != plan.execution_plan_hash
         or capsule.code_state_hash != plan.validation.code_state_hash
+        or (capsule.execution_plan is not None and capsule.execution_plan != plan)
         or plan.validation.blocked_paths
     ):
         raise ValueError("CAPSULE_AUTHORITY_MISMATCH")

@@ -14,6 +14,235 @@ from app.validation_runner.catalog import (
 )
 
 
+def test_capsule_embeds_approved_plan_without_changing_legacy_payload(isolation_bundle):
+    from app.validation_runner.isolation import build_capsule
+
+    plan, owner, capsule, _ = isolation_bundle
+    legacy = capsule.model_dump(mode="json")
+    assert "execution_plan" not in legacy
+    enriched = build_capsule(
+        plan,
+        owner=owner,
+        journal_digest=capsule.journal_digest,
+        native_inventory_digest=capsule.inventory_digest,
+        files=capsule.files,
+        include_execution_plan=True,
+    )
+    assert enriched.execution_plan == plan
+    assert enriched.execution_plan_hash == capsule.execution_plan_hash
+    assert enriched.capsule_digest != capsule.capsule_digest
+    assert capsule.model_dump(mode="json") == legacy
+
+
+def test_media_context_reaches_existing_authenticated_executor(
+    isolation_bundle, tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner import guest_command as guest
+    from app.validation_runner import source_transfer as transfer
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from app.validation_runner.isolation import build_capsule
+    from app.validation_runner.media import build_source_media
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, legacy, content = isolation_bundle
+    capsule = build_capsule(
+        plan,
+        owner=owner,
+        journal_digest=legacy.journal_digest,
+        native_inventory_digest=legacy.inventory_digest,
+        files=legacy.files,
+        include_execution_plan=True,
+    )
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    command = guest.seal_command(
+        expected,
+        key_id="host",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+        execution_deadline=datetime.now(UTC) + timedelta(seconds=30),
+    )
+    payload = transfer.freeze_payload(
+        capsule,
+        [(capsule.files[0].path, capsule.files[0].mode, content)],
+        authority_check=lambda: None,
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+    executor = object.__new__(ProtectedGuestExecutor)
+    executor.source = tmp_path / "fixed-operator-source"
+    executor.guard = lambda: None
+    calls = []
+
+    def imported(root, actual_capsule, actual_payload, *, authority_check):
+        authority_check()
+        assert root == executor.source and actual_capsule == capsule and actual_payload == payload
+        calls.append("import")
+
+    def execute(*args, **kwargs):
+        assert calls == ["import"] and args[:2] == (plan, capsule)
+        assert kwargs["execution_deadline"] == command.execution_deadline
+        calls.append("execute")
+        return {"observations": observations(owner, expected["command_run_id"], selected)}
+
+    monkeypatch.setattr(transfer, "ensure_linux_guest_source", imported, raising=False)
+    executor.execute = execute
+    signed = guest.execute_source_media_command(
+        command,
+        medium,
+        executor=executor,
+        enrollment_id=expected["enrollment_id"],
+        vm_id=expected["vm_id"],
+        boot_id=expected["boot_id"],
+        host_keys={("fixture-enrollment", "host"): b"h" * 32},
+        authority_check=lambda: None,
+        binding_check=lambda checked: None,
+        result_key_id="guest",
+        result_key_provider=lambda: b"g" * 32,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="host",
+        key_id="host-receipt",
+        key_provider=lambda: b"r" * 32,
+        guest_keys={("fixture-enrollment", "guest"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    collector.authenticate(signed, binding=expected, plan=plan, capsule=capsule)
+    assert calls == ["import", "execute"]
+
+
+@pytest.mark.skipif(
+    __import__("sys").platform != "linux", reason="native Linux read-only source verification"
+)
+@pytest.mark.parametrize("attack", ["none", "extra", "mode", "content", "link"])
+def test_native_readonly_guest_source_reverification(isolation_bundle, tmp_path, attack):
+    import os
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner.source_transfer import _verify_guest_tree
+
+    _, _, capsule, content = isolation_bundle
+    source = tmp_path / "source"
+    file = source / capsule.files[0].path
+    file.parent.mkdir(parents=True)
+    file.write_bytes(content if attack != "content" else b"altered")
+    file.chmod(0o644 if attack == "mode" else 0o444)
+    if attack == "extra":
+        (source / "unexpected").write_bytes(b"extra")
+    if attack == "link":
+        file.unlink()
+        file.symlink_to(tmp_path / "outside")
+    directories = [source, *[path for path in source.rglob("*") if path.is_dir()]]
+    for directory in directories:
+        directory.chmod(0o555)
+    try:
+        with ExitStack() as stack:
+            root = open_directory(stack, source, internal=True)
+            if attack == "none":
+                assert (
+                    _verify_guest_tree(
+                        root, capsule, owner_uid=os.geteuid(), authority_check=lambda: None
+                    )
+                    == capsule.capsule_digest
+                )
+            else:
+                with pytest.raises((ValueError, DomainError, OSError)):
+                    _verify_guest_tree(
+                        root, capsule, owner_uid=os.geteuid(), authority_check=lambda: None
+                    )
+    finally:
+        for directory in directories:
+            directory.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "none",
+        "signature",
+        "enrollment",
+        "vm",
+        "boot",
+        "capsule",
+        "plan",
+        "source",
+        "trailing",
+        "legacy",
+    ],
+)
+def test_authenticated_guest_context_comes_from_fixed_media(isolation_bundle, attack):
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner import guest_command as guest
+    from app.validation_runner.isolation import build_capsule
+    from app.validation_runner.media import DATA_SECTOR, SECTOR, build_source_media
+    from app.validation_runner.source_transfer import freeze_payload
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, legacy, content = isolation_bundle
+    capsule = build_capsule(
+        plan,
+        owner=owner,
+        journal_digest=legacy.journal_digest,
+        native_inventory_digest=legacy.inventory_digest,
+        files=legacy.files,
+        include_execution_plan=attack != "legacy",
+    )
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    if attack in {"capsule", "plan"}:
+        expected["capsule_digest" if attack == "capsule" else "execution_plan_hash"] = "f" * 64
+    command = guest.seal_command(
+        expected,
+        key_id="host",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+        execution_deadline=datetime.now(UTC) + timedelta(seconds=30),
+    ).model_dump(mode="json")
+    if attack == "signature":
+        command["authentication_tag"] = "0" * 64
+    payload = freeze_payload(
+        capsule,
+        [(capsule.files[0].path, capsule.files[0].mode, content)],
+        authority_check=lambda: None,
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+    if attack == "source":
+        damaged = bytearray(medium)
+        damaged[DATA_SECTOR * SECTOR + len(payload) - 1] ^= 1
+        medium = bytes(damaged)
+    if attack == "trailing":
+        medium += b"x"
+    identity = dict(
+        enrollment_id=expected["enrollment_id"],
+        vm_id=expected["vm_id"],
+        boot_id=expected["boot_id"],
+    )
+    if attack == "enrollment":
+        identity["enrollment_id"] = "other-enrollment"
+    if attack in {"vm", "boot"}:
+        identity[attack + "_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+    arguments = dict(
+        **identity,
+        host_keys={("fixture-enrollment", "host"): b"h" * 32},
+        authority_check=lambda: None,
+        binding_check=lambda checked: None,
+    )
+    if attack == "none":
+        checked, decoded, actual_payload = guest.receive_guest_execution_context(
+            command, medium, **arguments
+        )
+        assert checked.binding.capsule_digest == decoded.capsule_digest
+        assert decoded == capsule and decoded.execution_plan == plan and actual_payload == payload
+    else:
+        with pytest.raises((DomainError, ValueError)):
+            guest.receive_guest_execution_context(command, medium, **arguments)
+
+
 def test_guest_execution_deadline_caps_monotonic_budget_and_refuses_unknown(monkeypatch):
     from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
@@ -171,6 +400,7 @@ def test_guest_setup_expiry_prevents_first_unit(isolation_bundle, monkeypatch, p
         kwargs["authority_check"]()
 
     executor.source_check = source
+    monkeypatch.setattr(guest, "verify_linux_guest_source", lambda *args, **kwargs: None)
     executor.claim = lambda *args: calls.append("authority")
     executor._run = lambda *args: calls.append("launch")
     monkeypatch.setattr(guest, "claim_execution_once", claim)
@@ -2483,6 +2713,7 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
     monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(guest, "describe_invocations", lambda _: (selected,))
+    monkeypatch.setattr(guest, "verify_linux_guest_source", lambda *args, **kwargs: None)
     # Kernel/namespace fixture: concrete durable persistence has separate native
     # Linux filesystem tests; never claim this fake root is an accepted guest.
     claims = []

@@ -292,6 +292,7 @@ def test_native_source_capsule_uses_real_complete_inventory_and_preserves_author
         c.actor, c.record.workspace_id, request, snapshot.intent.journal_id
     )
     assert capsule.execution_authorized is False and capsule.owner == snapshot.intent.owner
+    assert capsule.execution_plan == snapshot.intent.plan
     assert (
         capsule.journal_digest == snapshot.digest
         and capsule.code_state_hash == plan.validation.code_state_hash

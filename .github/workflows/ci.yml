@@ -90,9 +90,9 @@ jobs:
       - name: Verify sealed Linux executable and native Git boundaries
         working-directory: apps/api
         run: python -m pytest tests/test_git_process.py tests/test_self_build_git_observer.py tests/test_self_build_git_inspection.py tests/test_owned_process.py tests/test_checkout_driver.py::test_mutation_on_unconfined_platform_fails_before_side_effects --basetemp "${{ runner.temp }}/git-native-linux" --timeout=300 -q
-      - name: Verify durable native Linux guest execution claims
+      - name: Verify durable claims and read-only native guest source
         working-directory: apps/api
-        run: python -m pytest tests/test_validation_runner.py::test_native_guest_claim_is_exclusive_and_durable tests/test_validation_runner.py::test_native_guest_claim_competing_threads_and_child_restart tests/test_validation_runner.py::test_native_guest_claim_cannot_overwrite_linked_files --basetemp "${{ runner.temp }}/guest-claims-linux" --timeout=60 -q
+        run: python -m pytest tests/test_validation_runner.py::test_native_guest_claim_is_exclusive_and_durable tests/test_validation_runner.py::test_native_guest_claim_competing_threads_and_child_restart tests/test_validation_runner.py::test_native_guest_claim_cannot_overwrite_linked_files tests/test_validation_runner.py::test_native_readonly_guest_source_reverification --basetemp "${{ runner.temp }}/guest-claims-linux" --timeout=60 -q
 
   # Preserve the existing required status context while gating every backend job.
   backend:

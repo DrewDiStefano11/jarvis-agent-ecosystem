@@ -196,6 +196,7 @@ def build_execution_plan(state, **derivation):
                         "validation_runner/collector.py",
                         "self_build/native_validation_state.py",
                         "validation_runner/source_transfer.py",
+                        "validation_runner/media.py",
                         "validation_runner/isolation.py",
                         "models/validation_isolation.py",
                     )

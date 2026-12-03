@@ -366,15 +366,22 @@ def test_guest_command_dispatch_claim_survives_restart(
         assert len(events) == len(outbox) == (0 if attack == "stop_before" else 1)
 
 
+@pytest.mark.parametrize("from_media", [False, True])
 def test_host_command_frame_to_guest_executor_to_native_receipt(
-    authenticated_guest_journal, monkeypatch
+    authenticated_guest_journal, monkeypatch, tmp_path, from_media
 ):
     import socket
 
+    from app.validation_runner import source_transfer
     from app.validation_runner.catalog import describe_invocations
     from app.validation_runner.guest_channel import encode_frame, receive_frame
-    from app.validation_runner.guest_command import NativeGuestCommandChannel, execute_command
+    from app.validation_runner.guest_command import (
+        NativeGuestCommandChannel,
+        execute_command,
+        execute_source_media_command,
+    )
     from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from app.validation_runner.media import build_source_media
     from tests.guest_evidence_testkit import observations
 
     app, actor, service, workspace_id, request, snapshot, capsule, binding, _, collector = (
@@ -384,7 +391,22 @@ def test_host_command_frame_to_guest_executor_to_native_receipt(
     selected = next(i for i in describe_invocations(plan) if i.gate == binding["gate"])
     executor = object.__new__(ProtectedGuestExecutor)
     executor.guard = lambda: None
+    executor.source = tmp_path / "operator-fixed-source"
     measured = []
+    payload = source_transfer.freeze_payload(
+        capsule,
+        [(capsule.files[0].path, capsule.files[0].mode, b"value = 1\n")],
+        authority_check=lambda: None,
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+
+    def imported(root, expected_capsule, expected_payload, *, authority_check):
+        authority_check()
+        assert (
+            root == executor.source and expected_capsule == capsule and expected_payload == payload
+        )
+
+    monkeypatch.setattr(source_transfer, "ensure_linux_guest_source", imported)
 
     def native_execute(*args, **kwargs):
         assert args == (plan, capsule, owner, binding["command_run_id"], selected.gate)
@@ -406,6 +428,23 @@ def test_host_command_frame_to_guest_executor_to_native_receipt(
             second.sendall(encode_frame(command.model_dump(mode="json")))
             second.shutdown(socket.SHUT_WR)
             raw = receive_frame(first, authority_check=authority_check)
+        if from_media:
+            result.append(
+                execute_source_media_command(
+                    raw,
+                    medium,
+                    executor=executor,
+                    enrollment_id=binding["enrollment_id"],
+                    vm_id=binding["vm_id"],
+                    boot_id=binding["boot_id"],
+                    host_keys={("fixture-enrollment", "host-command"): b"h" * 32},
+                    authority_check=authority_check,
+                    binding_check=lambda checked: None,
+                    result_key_id="guest-key",
+                    result_key_provider=lambda: b"g" * 32,
+                )
+            )
+            return
         result.append(
             execute_command(
                 raw,
@@ -476,6 +515,7 @@ def native_delivery_bundle(journal):
         journal_digest=snapshot.digest,
         native_inventory_digest=digest([file.model_dump(mode="json")]),
         files=[file],
+        include_execution_plan=True,
     )
     registration = StorageRegistration(
         binding=HyperVBinding(
@@ -918,6 +958,8 @@ def entries(app):
 
 @pytest.fixture
 def authenticated_guest_journal(journal):
+    from hashlib import sha256
+
     from app.development_validation.planner import digest
     from app.models.development_validation import FileChange
     from app.models.validation_isolation import CapsuleFile
@@ -928,7 +970,10 @@ def authenticated_guest_journal(journal):
 
     app, actor, operator, old_service, workspace_id, old_request = journal
     file = CapsuleFile(
-        path="apps/api/app/example.py", mode="100644", content_digest="a" * 64, byte_count=1
+        path="apps/api/app/example.py",
+        mode="100644",
+        content_digest=sha256(b"value = 1\n").hexdigest(),
+        byte_count=10,
     )
 
     def reader(row, session):
@@ -961,6 +1006,7 @@ def authenticated_guest_journal(journal):
         journal_digest=snapshot.digest,
         native_inventory_digest=digest([file.model_dump(mode="json")]),
         files=[file],
+        include_execution_plan=True,
     )
     selected = describe_invocations(plan)[0]
     command_run = "authenticated-command"

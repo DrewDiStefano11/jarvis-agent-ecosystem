@@ -32,3 +32,29 @@ cannot authorize execution. Protected channel enrollment, original native VM
 allocation/start/service composition and actual containment/interruption/cleanup
 acceptance remain prerequisites. The separate host-native integrity receipt and
 authenticated guest result consumer retain their existing boundaries.
+
+The native freezer now embeds the exact approved `ExecutionPlan` in its capsule.
+The optional field is omitted for historical capsules, preserving their hashes.
+It is data covered by the capsule digest; it does not grant execution authority.
+
+`receive_guest_execution_context` authenticates the existing host command and
+checks protected local enrollment, VM and boot identities before parsing media.
+The existing single-file optical codec and bounded canonical payload parser
+then check the independently signed capsule digest, embedded plan, fixed current
+invocations and every source byte. Legacy capsules remain readable but cannot
+supply this execution bootstrap. `media.py` is part of the protected code fingerprint.
+
+`execute_source_media_command` connects that context to the existing restricted
+executor and authenticated result collector. It imports only into the executor's
+protected fixed source root; media cannot select a path or command. An empty
+provisioned root is imported once. An existing tree must pass exact read-only
+ownership, mode, inventory and content verification. The executor repeats this
+native verification before and after execution. The original signed execution
+deadline remains in force throughout import and execution.
+
+Deterministic command/media/receipt fixtures validate this composition. Linux CI
+additionally exercises real read-only file verification, including extra files,
+mode changes, changed content and symlinks. Those primitive tests do not establish
+root-service, systemd, VM interruption or physical-host acceptance. Protected key
+provisioning, boot identity, service enrollment and host watchdog composition
+remain required; no production service or execution activation is added here.
