@@ -5,7 +5,14 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from app.models.self_improvement import Contract, Digest, Identifier
+from app.models.self_improvement import (
+    Contract,
+    Digest,
+    EvaluationObservation,
+    Identifier,
+    Proposal,
+    SourceProvenance,
+)
 
 
 class ImprovementBacklogEntry(Contract):
@@ -74,3 +81,13 @@ class ImprovementCandidate(Contract):
     work_kind: Literal["gather_evidence", "prepare_experiment"]
     evidence_ids: tuple[Digest, ...] = Field(min_length=1, max_length=4096)
     experiment_digest: Digest | None
+
+
+class ImprovementDevelopmentEvidence(Contract):
+    """Immutable recorded reference data; never development or mutation authority."""
+
+    entry: ImprovementBacklogEntry
+    analysis_digest: Digest
+    proposal: Proposal
+    observations: tuple[EvaluationObservation, ...] = Field(min_length=1, max_length=4096)
+    sources: tuple[SourceProvenance, ...] = Field(min_length=1, max_length=64)

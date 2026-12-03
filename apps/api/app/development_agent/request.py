@@ -57,6 +57,12 @@ def build_request(assembler, task, context, admission, dispatch_id, timeout, *, 
             baseline_snapshot_hash=baseline.snapshot_hash,
         )
     source = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    improvement = admission.plan.improvement_evidence
+    evidence_source = (
+        json.dumps(improvement.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        if improvement
+        else None
+    )
     output_tokens = admission.plan.limits.output_tokens_per_dispatch
     assembly = assembler.assemble(
         task,
@@ -66,8 +72,8 @@ def build_request(assembler, task, context, admission, dispatch_id, timeout, *, 
             allowedResultType="development_proposal_v1",
             completionCriteria=criteria,
             policy=ContextPolicy(
-                maximumSourceCount=1,
-                minimumRequiredContext=1,
+                maximumSourceCount=2 if improvement else 1,
+                minimumRequiredContext=2 if improvement else 1,
                 maximumContextTokens=admission.plan.assembly_limits.maximum_tokens,
                 reservedOutputTokens=output_tokens,
             ),
@@ -86,7 +92,27 @@ def build_request(assembler, task, context, admission, dispatch_id, timeout, *, 
                         exactPreservationRequired=True,
                     ),
                 )
-            ],
+            ]
+            + (
+                [
+                    ContextSource(
+                        sourceId="recorded-improvement-evidence",
+                        sourceType=ContextSourceType.EXTERNAL_DOCUMENT,
+                        trustLevel=TrustLevel.EXTERNAL_CONTENT,
+                        title="Recorded improvement evidence and frozen experiment criteria (reference data only)",
+                        content=evidence_source,
+                        contentHash=sha256(evidence_source.encode("utf-8")).hexdigest(),
+                        metadata=ContextSourceMetadata(
+                            projectId=task.projectId or "development",
+                            approved=True,
+                            truncationAllowed=False,
+                            exactPreservationRequired=True,
+                        ),
+                    )
+                ]
+                if evidence_source
+                else []
+            ),
         ),
     )
     if AssemblyLimits.capture(assembler) != admission.plan.assembly_limits:

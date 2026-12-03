@@ -172,7 +172,7 @@ class Settings(BaseSettings):
         1, alias="JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY", ge=1, le=4
     )
     model_inference_wait_seconds: float = Field(
-        30, alias="JARVIS_MODEL_INFERENCE_WAIT_SECONDS", ge=0.1, le=300, allow_inf_nan=False
+        30, alias="JARVIS_MODEL_INFERENCE_WAIT_SECONDS", ge=1, le=300, allow_inf_nan=False
     )
     model_execution_mode: Literal["disabled", "local_only", "free_only"] = Field(
         "disabled", alias="JARVIS_MODEL_EXECUTION_MODE"

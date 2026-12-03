@@ -12,6 +12,42 @@ operator and workspace-creation boundaries remain authoritative.
 
 ## Admission
 
+### Independent source scope
+
+Development admission refuses overlapping selected source paths held by another
+active task in the same native repository identity. Path comparisons use complete
+components and conservative case folding; parent/child paths overlap, while common
+filename prefixes do not. For evidence-backed improvement tasks, the same recorded
+target subsystem also conflicts even when selected files differ. The current task's
+replay and correction workspaces retain their own original scope.
+
+The existing native admission transaction repeats this check under its serialized
+write fence before storing the approved root. Scope comes from native persisted
+admissions and workspaces, not model lock declarations. Restart reads those same
+rows. Retryable failed tasks retain scope; exhausted terminal tasks no longer count
+as active under the existing native task policy. Invalid ownership/integrity or a
+bounded-scan overflow refuses rather than assuming capacity. Nothing grants a new
+source approval or changes exact workspace/lease/runtime fences.
+
+This arbitration is a prerequisite for safe parallel development. It does not
+increase the advisory scheduler limit, allocate model/test resources, manage PR
+capacity, or certify concurrent autonomous development. Those coordinated limits
+remain separate work. In particular, pending PR/CI stages need native lifecycle
+integration before a development slot can be released while preserving source
+conflict and duplicate-prevention state.
+
+Native improvement tasks carry an optional typed `improvement_evidence` binding
+in `AdmissionPlan`. The application resolves it from the append-only backlog and
+analysis using the exact native task ID; requests and model text cannot supply it.
+It preserves recorded evidence, source provenance and frozen experiment criteria
+in the independently approved hash, then rechecks them at protected reads and
+physical-dispatch fences. The complete reference source must fit native context
+bounds without truncation. It does not grant authority, change operator completion
+criteria, increase dispatch budgets or bypass source/validation/publication review.
+Ordinary plans omit this field, preserving their serialized shape. Resolver and
+model source changes participate in the existing policy digest; prior policy
+approvals become stale. Correction lineages retain the original binding.
+
 Dispatch failure evidence preserves expected domain categories: expired budgets
 record `budget_exceeded`, changed provider configuration records
 `provider_configuration_failure`, disabled execution records

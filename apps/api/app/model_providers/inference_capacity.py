@@ -22,6 +22,7 @@ from app.model_providers.errors import (
     ProviderExecutionDisabledError,
     RequestTimeoutError,
 )
+from app.model_providers.tool_calls import track_native_dispatch
 from app.models.inference_capacity import InferenceCapacityStatus
 
 COMMAND = "model.inference.capacity"
@@ -252,26 +253,35 @@ class InferenceCapacity:
                 "Native inference capacity wait exceeded its bound",
                 metadata={"reason": "inference_capacity_busy"},
             )
-        started = False
-        try:
-            await asyncio.to_thread(self.start, claim, timeout_seconds)
-            if before_dispatch is not None:
-                await before_dispatch()
-            started = True
+        with track_native_dispatch() as outcome:
+            started = False
             try:
-                response = await asyncio.wait_for(operation(), timeout=timeout_seconds)
-            except TimeoutError:
-                raise RequestTimeoutError(
-                    "Native inference request exceeded its deadline"
-                ) from None
-            await asyncio.to_thread(self.release, claim)
-            return response
-        except BaseException:
-            # A live started owner is never reclaimed just because a clock/lease
-            # elapsed. Only an ended operation can enter bounded quarantine.
-            cleanup = asyncio.create_task(
-                asyncio.to_thread(self.settle if started else self.release, claim)
-            )
-            with suppress(ProviderExecutionDisabledError, asyncio.CancelledError):
-                await asyncio.shield(cleanup)
-            raise
+                await asyncio.to_thread(self.start, claim, timeout_seconds)
+                if before_dispatch is not None:
+                    await before_dispatch()
+                started = True
+                try:
+                    response = await asyncio.wait_for(operation(), timeout=timeout_seconds)
+                except TimeoutError:
+                    raise RequestTimeoutError(
+                        "Native inference request exceeded its deadline"
+                    ) from None
+                await asyncio.to_thread(self.release, claim)
+                return response
+            except BaseException as error:
+                unused = (
+                    isinstance(error, Exception)
+                    and not isinstance(error, (RequestTimeoutError, TimeoutError))
+                    and outcome["native"]
+                    and not outcome["transport_entered"]
+                )
+                # Uninstrumented calls, cancellation and entered transport retain
+                # quarantine. Native preflight failures prove no HTTP was sent.
+                cleanup = asyncio.create_task(
+                    asyncio.to_thread(
+                        self.settle if started and not unused else self.release, claim
+                    )
+                )
+                with suppress(ProviderExecutionDisabledError, asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+                raise

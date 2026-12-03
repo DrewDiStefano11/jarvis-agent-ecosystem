@@ -15,6 +15,7 @@ from app.model_providers.contracts import (
 from app.models.development_agent import ContextSelection, RepositoryContext
 from app.models.development_publication import PublicationSourceAnchor
 from app.models.development_validation import Contract, Digest
+from app.models.improvement_backlog import ImprovementDevelopmentEvidence
 from app.models.self_build import Identifier
 
 
@@ -121,6 +122,7 @@ class AdmissionPlan(Contract):
     baseline_snapshot_hash: Digest | None = None
     repair_selection: ContextSelection | None = None
     publication_source: PublicationSourceAnchor | None = None
+    improvement_evidence: ImprovementDevelopmentEvidence | None = None
 
     @model_serializer(mode="wrap")
     def original_shape(self, handler):
@@ -131,6 +133,7 @@ class AdmissionPlan(Contract):
             "baseline_snapshot_hash",
             "repair_selection",
             "publication_source",
+            "improvement_evidence",
         ):
             if value[key] is None:
                 value.pop(key)

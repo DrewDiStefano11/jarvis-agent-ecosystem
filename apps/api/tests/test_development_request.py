@@ -31,6 +31,7 @@ def assembler():
 def admission(context_assembler=None):
     return SimpleNamespace(
         plan=SimpleNamespace(
+            improvement_evidence=None,
             assembly_limits=AssemblyLimits.capture(context_assembler or assembler()),
             limits=DevelopmentLimits(
                 provider="openai-development",

@@ -3,7 +3,7 @@
 import pytest
 
 from app.self_improvement.backlog_selection import ordered_candidates, scope_key
-from app.self_improvement.engine import analyze
+from app.self_improvement.engine import analyze, digest
 from tests.test_self_improvement import baseline, source
 
 
@@ -90,6 +90,45 @@ async def test_native_admission_and_uncertain_ack_replay_are_one_durable_task(
         ).all()
     blocked = await service.select(actor, request, "admission-2")
     assert blocked.outcome == "blocked" and blocked.blocked_proposals == 1
+
+
+@pytest.mark.asyncio
+async def test_development_evidence_resolves_native_task_and_rejects_changed_experiment(
+    backlog_app,
+):
+    from app.core.errors import DomainError
+    from app.self_improvement.backlog_repository import ImprovementBacklogRepository
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    app, actor, service, analysis, request, _ = backlog_app
+    selection = await service.select(actor, request, "development-origin")
+    with app.state.repository.session_factory() as session:
+        evidence = ImprovementBacklogRepository.development_evidence_in_session(
+            session, selection.entry.task_id
+        )
+        assert evidence.entry == selection.entry
+        assert evidence.proposal.id == selection.entry.proposal_id
+        assert evidence.analysis_digest == digest(analysis)
+        assert evidence.proposal.experiment == analysis.proposals[0].experiment
+        assert {item.id for item in evidence.observations} >= set(evidence.entry.evidence_ids)
+        assert (
+            ImprovementBacklogRepository.development_evidence_in_session(session, "task-demo")
+            is None
+        )
+    with app.state.repository.session_factory.begin() as session:
+        row = session.get(ImprovementRecordRow, analysis.baseline.id)
+        changed = dict(row.payload)
+        changed["proposals"] = [dict(item) for item in changed["proposals"]]
+        changed["proposals"][0]["experiment"] = {
+            **changed["proposals"][0]["experiment"],
+            "candidate_description": "Substituted frozen experiment",
+        }
+        row.payload = changed
+    with app.state.repository.session_factory() as session, pytest.raises(DomainError) as error:
+        ImprovementBacklogRepository.development_evidence_in_session(
+            session, selection.entry.task_id
+        )
+    assert error.value.code == "IMPROVEMENT_BACKLOG_LINEAGE_INVALID"
 
 
 @pytest.mark.asyncio
