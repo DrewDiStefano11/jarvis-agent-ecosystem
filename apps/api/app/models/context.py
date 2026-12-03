@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
@@ -172,9 +172,23 @@ class CreateContextAssemblyRequest(BudgetContextContract):
     toolAvailabilitySummary: dict[str, list[str]] = Field(default_factory=dict)
     policy: ContextPolicy = Field(default_factory=ContextPolicy)
     sources: list[ContextSource] = Field(default_factory=list, max_length=64)
+    reviewedArtifactIds: list[
+        Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")]
+    ] = Field(default_factory=list, max_length=4)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_serialization(self, handler):
+        value = handler(self)
+        if self.executionBudget is None:
+            value.pop("executionBudget", None)
+        if not self.reviewedArtifactIds:
+            value.pop("reviewedArtifactIds", None)
+        return value
 
     @model_validator(mode="after")
     def validate_tool_summary(self) -> CreateContextAssemblyRequest:
+        if len(set(self.reviewedArtifactIds)) != len(self.reviewedArtifactIds):
+            raise ValueError("reviewedArtifactIds must be distinct")
         if len(self.toolAvailabilitySummary) > 32:
             raise ValueError("toolAvailabilitySummary accepts at most 32 keys")
         total_characters = 0
@@ -291,6 +305,14 @@ class ContextAssemblyReport(ContextContract):
     finalAssemblyStatus: Literal["completed", "review_required"]
 
 
+class ReviewedArtifactReference(ContextContract):
+    artifactId: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+    sourceTaskId: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
+    reviewId: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+    executionId: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+    resultHash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class ContextAssembly(BudgetContextContract):
     id: str
     schemaVersion: str = "1.0"
@@ -305,6 +327,18 @@ class ContextAssembly(BudgetContextContract):
     manifest: ContextManifest
     report: ContextAssemblyReport
     createdAt: datetime
+    reviewedArtifactReferences: list[ReviewedArtifactReference] = Field(
+        default_factory=list, max_length=4
+    )
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_serialization(self, handler):
+        value = handler(self)
+        if self.executionBudget is None:
+            value.pop("executionBudget", None)
+        if not self.reviewedArtifactReferences:
+            value.pop("reviewedArtifactReferences", None)
+        return value
 
 
 class ContextAssemblyResponse(ContextContract):

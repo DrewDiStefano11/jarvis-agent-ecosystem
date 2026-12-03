@@ -95,3 +95,35 @@ characters and `prior_model_output` source/trust, with normal injection/redactio
 and context-budget rules. Restart does not erase that history or promote it to
 trusted instructions. This supplies task-scoped recall, not a cross-task memory
 store or self-modifying policy.
+
+## Reusing accepted Library knowledge
+
+`POST /api/context/assemblies` optionally accepts `reviewedArtifactIds`: up to
+four distinct saved result-artifact IDs. Empty selections are omitted from
+serialization, preserving existing request hashes. An authenticated reader must
+have current `results.read` access to every source task. The result-review service
+resolves the selection from existing durable Library records and checks content,
+execution, accepted review receipt and artifact provenance together. No source
+bytes or trust labels supplied by the client establish that provenance.
+
+The resolved content is a `prior_model_output` source. Operator acceptance does
+not verify its factual claims or grant new instructions, tools or permissions.
+Existing injection, redaction, project, source-count, character and token limits
+still apply. Selected content cannot be silently truncated; a saved result whose
+provenance wrapper exceeds the 200,000-character source bound returns
+`CONTEXT_REVIEWED_ARTIFACT_TOO_LARGE` (422). Source tasks must
+share the destination task's durable project (including an unassigned project),
+unless both server and assembly policy explicitly allow cross-project context.
+
+The assembly records `reviewedArtifactReferences` containing the artifact ID,
+original source-task ID, review ID, execution ID and result hash. This field is
+omitted for legacy assemblies. Provenance also enters the source bytes and their
+hash before assembly. The saved request/manifest is the frozen context consumed
+by the existing worker; retrying a completed idempotency key never rereads source
+content, even after restart. Replay and individual reads recheck current access
+to the original source tasks; list reads hide inaccessible assemblies. Context
+responses use `Cache-Control: no-store`.
+
+This is explicit reuse of accepted saved work through the existing Library and
+context pipeline. It does not add automatic semantic discovery, repository
+cloning, external-code execution, factual verification or a new memory store.

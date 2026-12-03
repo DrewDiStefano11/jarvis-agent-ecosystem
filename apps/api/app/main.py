@@ -533,7 +533,9 @@ def create_app(
                 },
             )
         response = await call_next(request)
-        if request.url.path.startswith(("/api/results", "/api/goal-planning")):
+        if request.url.path.startswith(
+            ("/api/results", "/api/goal-planning", "/api/context/assemblies")
+        ):
             response.headers["Cache-Control"] = "no-store"
         if (
             request.method in {"POST", "PATCH"}
@@ -1145,24 +1147,39 @@ def create_app(
         return ApiResponse(data=await task_action(task_id, "cancel"))
 
     @app.get("/api/context/assemblies", response_model=ContextAssemblyListResponse)
-    async def context_assemblies(taskId: str | None = None) -> ApiResponse:
+    async def context_assemblies(
+        taskId: str | None = None,
+        x_jarvis_actor_id: Annotated[str | None, Header(alias="X-Jarvis-Actor-Id")] = None,
+    ) -> ApiResponse:
         items = list(repository.context_assemblies.values())
         if taskId is not None:
             items = [item for item in items if item.taskId == taskId]
-        return ApiResponse(data=items)
+        actor = (
+            app.state.agent_runtime_service.authenticate_actor(x_jarvis_actor_id).actor_id
+            if x_jarvis_actor_id is not None
+            else None
+        )
+        return ApiResponse(data=app.state.result_review_service.visible_contexts(actor, items))
 
     @app.get(
         "/api/context/assemblies/{assembly_id}",
         response_model=ContextAssemblyResponse,
     )
-    async def context_assembly(assembly_id: str) -> ApiResponse:
-        return ApiResponse(
-            data=repository.require(
-                repository.context_assemblies,
-                assembly_id,
-                "context_assembly",
+    async def context_assembly(
+        assembly_id: str,
+        x_jarvis_actor_id: Annotated[str | None, Header(alias="X-Jarvis-Actor-Id")] = None,
+    ) -> ApiResponse:
+        item = repository.require(repository.context_assemblies, assembly_id, "context_assembly")
+        if item.reviewedArtifactReferences:
+            actor = (
+                app.state.agent_runtime_service.authenticate_actor(x_jarvis_actor_id).actor_id
+                if x_jarvis_actor_id is not None
+                else None
             )
-        )
+            app.state.result_review_service.authorize_context_references(
+                actor, item.reviewedArtifactReferences
+            )
+        return ApiResponse(data=item)
 
     @app.post(
         "/api/context/assemblies",
@@ -1227,6 +1244,11 @@ def create_app(
         )
         if replay is not None:
             assembly = ContextAssembly.model_validate(replay)
+            if assembly.reviewedArtifactReferences:
+                reader = app.state.agent_runtime_service.authenticate_actor(x_jarvis_actor_id)
+                app.state.result_review_service.authorize_context_references(
+                    reader.actor_id, assembly.reviewedArtifactReferences
+                )
             replay_task = repository.get_task_durable(assembly.taskId)
             if (
                 body.executionBudget is None
@@ -1253,6 +1275,15 @@ def create_app(
             actor_id = actor_context.actor_id
 
         task = repository.get_task_durable(body.taskId)
+
+        reviewed_sources, reviewed_references = app.state.result_review_service.context_sources(
+            actor_id,
+            body.reviewedArtifactIds,
+            project_id=task.projectId,
+            allow_cross_project=(
+                settings.context_cross_project_allowed and body.policy.crossProjectContextAllowed
+            ),
+        )
 
         if body.executionBudget is None and (
             not task.teamSelection or task.teamSelection.status != "completed"
@@ -1287,8 +1318,10 @@ def create_app(
             else enricher.enrich(body.taskId, actor_id=actor_id, task=task)
         )
         body.sources.extend(system_sources)
+        body.sources.extend(reviewed_sources)
 
         item = context_assembler.assemble(task, body)
+        item.reviewedArtifactReferences = reviewed_references
         if item.executionBudget is not None:
             providers = direct_providers(app.state.model_router)
             if not providers:
