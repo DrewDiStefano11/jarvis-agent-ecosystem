@@ -126,3 +126,29 @@ error path, keeping worker slots alive while authority is stopped. A candidate
 whose independent workspace-creation approval expired is skipped without dispatch
 or lease renewal, so later eligible native work can progress. Other authority
 failures remain fenced errors.
+
+
+## Separate admitted development-task capacity
+
+`JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS` is an operator-configured integer from 1 to
+4, default 1. It bounds durable admitted development tasks globally across
+repositories, independently of planning workers and inference requests. Increasing
+inference or worker concurrency does not increase this limit, grant development
+approval or activate execution. Keep the default until separate capacity and host
+acceptance requirements are met; no automatic scaling is implemented.
+
+Preview is advisory. Native admission repeats the capacity and source/subsystem
+conflict checks under its existing SQLite `BEGIN IMMEDIATE` transaction before
+persisting an admission. Active ownership is derived from existing task/admission
+rows, survives restart, and includes failed tasks with retries remaining. Completed,
+cancelled and retry-exhausted tasks release their task slot. A lower ceiling blocks
+new admissions but preserves exact replay/correction of already admitted tasks.
+Malformed ownership fails closed, and disjoint repositories still share the global
+ceiling. At higher limits, conflicting paths/subsystems remain serialized.
+
+`DEVELOPMENT_TASK_CAPACITY_BUSY` explains a refused new admission. This is an
+admitted-task ceiling, not validation capacity, PR/CI backlog coordination or
+adaptive resource allocation. System displays the configured limit and validated
+durable reservation count through the existing shared application state. Missing,
+corrupt or unreachable records report unavailable counts rather than zero. This
+read-only observation never grants task, source or execution authority.

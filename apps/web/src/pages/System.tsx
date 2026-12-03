@@ -18,6 +18,7 @@ export function System() {
   const host = system?.hostResources
   const inference = worker?.inferenceMetrics
   const slots = system?.inferenceCapacity
+  const development = system?.developmentCapacity
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
   const demoDisabled = busy || !system || system.emergencyStop || stale
   const unknown = 'Unavailable'
@@ -62,6 +63,11 @@ export function System() {
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}
     <div className="system-health-layout">
+      <section className="system-health-panel" aria-labelledby="system-development-title"><h2 id="system-development-title">Development tasks</h2><p>Retryable tasks retain their reservation until resolved.</p><dl>
+        <HealthRow label="Task admission" value={development?.status === 'available' ? 'Available' : development?.status === 'waiting' ? 'Waiting' : unknown}/>
+        <HealthRow label="Reserved / configured" value={development?.admittedTasks == null ? unknown : `${development.admittedTasks} / ${development.maximumActiveTasks}`}/>
+        <HealthRow label="Observed" value={date(development?.observedAt)}/>
+      </dl></section>
       <section className="system-health-panel" aria-labelledby="system-slots-title"><h2 id="system-slots-title">Inference slots</h2><p>Held slots include requests awaiting safe failure recovery.</p><dl>
         <HealthRow label="Admission" value={slots?.status ?? unknown}/>
         <HealthRow label="Held / configured" value={slots?.occupiedSlots == null ? unknown : `${slots.occupiedSlots} / ${slots.maximumConcurrentRequests}`}/>

@@ -1,5 +1,41 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## Development cap and System visibility — active merge, December 3
+
+Current .campaign-work merges reviewedc85cd18ac08fcfc649d29e2358a2ec8e51dddcaf into
+03504b5. Parent cap source independently passed28 full dispatch tests667.17s,
+6 earlier focused144.20s,4278collection,Ruff615; retained exact171 frontend tree.
+Root completes its real System/shared-AppStore projection with validated global
+reservation counts (same bounded owner/hash validation as admission), unknown
+count/time on corrupt/unreachable records, and newmodels/development_capacity.py
+included in native dispatch policy fingerprints. No separate domain store/table.
+Count is reservation capacity, never execution readiness or authority.
+
+Red evidence:2 missing UI/card cases, missing HTTP developmentCapacity field,
+missing native observer after real admission with inference4. Final source now
+passes11 selected capacity/scope/subsystem/native/API cases162.77s (55deselected),
+fullAPI38pass25.95s, frontend typecheck/ESLint/280Vitest/build (session28638).
+Independent cap+projection actual-diff review no findings. Full backend Ruff627/
+format passed before green suite; final check/collection follows. Preserve explicit
+new model file when staging; --untracked-files=no cannot show it.
+
+Rendered QA: real Vite/React/AppStore in headless installed Edge, desktop1440x1000
+and mobile390x844. API/WebSocket boundaries intercepted fixtures, not live metrics.
+System -> Refresh changes held1/1 to0/1, inference stays0/4. Page identity, nonblank,
+no overlay, no console/page errors and mobile no horizontal overflow pass; reviewed
+TEMP/jarvis-dec3-capacity-{desktop,mobile}.png. Initial fixture route wrongly caught
+/src/api/client.ts and returned JSON; narrowed to exact8000/api prefix and reran
+successfully. No app fix or passing claim from the failed fixture. Temporary Vite
+session69648 stopped. Browser plugin absent; existing Playwright/Edge used, no install.
+One invalidCP1252 dash in inherited cap API documentation normalized to UTF8/ASCII.
+
+Next queued integration: dependency knowledge550a1e3ae3618c447f15ea40093ce9040657529f,
+113affectedtests64.89s,Ruff615/format/diff; independent review reproduced source-task
+status disclosure and verified authorization-before-status repair. Native requires
+parent accepted result -> child planning -> restart/frozen replay tested. No new
+provider, database, scheduler, publication or activation. Merge after this checkpoint,
+then perform selected real native capsule/integrity/final acceptance on combined tree.
+
 ## ACTIVE INTEGRATION — c5cf8df, December 3 continuation
 
 Authoritative writable checkout: C:/Users/DDistefano/Documents/jarvis-agent-ecosystem/.campaign-work

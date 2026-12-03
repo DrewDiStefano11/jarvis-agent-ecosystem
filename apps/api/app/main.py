@@ -39,6 +39,7 @@ from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.transitions import InvalidTransitionError, validate_transition
 from app.db.session import create_database_engine, create_session_factory
+from app.development_agent.coordination import development_capacity_status
 from app.development_agent.router import operator_router as development_operator_router
 from app.development_agent.router import router as development_review_router
 from app.github_publication.router import operator_router as publication_operator_router
@@ -58,6 +59,7 @@ from app.models.context import (
     CreateContextAssemblyRequest,
     TrustLevel,
 )
+from app.models.development_capacity import DevelopmentCapacityStatus
 from app.models.domain import (
     AcquireTaskLeaseRequest,
     Agent,
@@ -836,6 +838,13 @@ def create_app(
         schema_current = snapshot["schema_current"]
         context_status = snapshot["context_status"]
         return SystemStatus(
+            developmentCapacity=development_capacity_status(
+                repository.session_factory, settings.development_max_active_tasks
+            )
+            if database_reachable and schema_current
+            else DevelopmentCapacityStatus(
+                maximumActiveTasks=settings.development_max_active_tasks
+            ),
             hostResources=app.state.host_resources.current,
             inferenceCapacity=app.state.model_router.capacity.snapshot()
             if database_reachable

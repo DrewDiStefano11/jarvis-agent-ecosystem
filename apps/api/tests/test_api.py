@@ -685,10 +685,12 @@ def test_system_status_does_not_query_runtime_when_database_unreachable_or_schem
         health = client.get("/api/health").json()["data"]
         system_status = client.get("/api/system/status").json()["data"]
         assert health["status"] == system_status["status"] == "degraded"
+        assert system_status["developmentCapacity"]["admittedTasks"] is None
         app.state.repository.health_probe = lambda _revision: (True, False)
         health = client.get("/api/health").json()["data"]
         system_status = client.get("/api/system/status").json()["data"]
         assert health["status"] == system_status["status"] == "degraded"
+        assert system_status["developmentCapacity"]["status"] == "unavailable"
     assert calls["count"] == 0
 
 
@@ -724,3 +726,19 @@ def test_shared_inference_slots_reach_http_and_initial_websocket(monkeypatch):
         assert (
             api.get("/api/system/status").json()["data"]["inferenceCapacity"]["occupiedSlots"] == 0
         )
+
+
+def test_development_capacity_reaches_http_and_initial_websocket(monkeypatch):
+    monkeypatch.setenv("JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS", "2")
+    monkeypatch.setenv("JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY", "4")
+    app = create_app(delay_ms=1)
+    with TestClient(app) as api:
+        current = api.get("/api/system/status").json()["data"]
+        capacity = current["developmentCapacity"]
+        assert capacity["maximumActiveTasks"] == 2
+        assert capacity["admittedTasks"] == 0 and capacity["status"] == "available"
+        assert capacity["observedAt"] is not None
+        assert current["inferenceCapacity"]["maximumConcurrentRequests"] == 4
+        with api.websocket_connect("/ws/events") as websocket:
+            snapshot = websocket.receive_json()
+            assert snapshot["payload"]["system"]["developmentCapacity"]["admittedTasks"] == 0
