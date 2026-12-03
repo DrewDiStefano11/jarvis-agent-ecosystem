@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.model_providers.contracts import BUILTIN_ADAPTER_CAPABILITIES
@@ -150,6 +150,17 @@ class Settings(BaseSettings):
     autonomous_worker_poll_interval_ms: int = Field(
         1000, alias="JARVIS_AUTONOMOUS_WORKER_POLL_INTERVAL_MS", ge=100, le=60_000
     )
+    development_max_active_tasks: int = Field(
+        1, alias="JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS", ge=1, le=4
+    )
+
+    @field_validator("development_max_active_tasks", mode="before")
+    @classmethod
+    def development_task_limit(cls, value):
+        if type(value) is int or (type(value) is str and value in {"1", "2", "3", "4"}):
+            return value
+        raise ValueError("Development task capacity requires an integer from one to four")
+
     autonomous_worker_max_concurrency: int = Field(
         1, alias="JARVIS_AUTONOMOUS_WORKER_MAX_CONCURRENCY", ge=1, le=4
     )

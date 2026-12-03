@@ -221,7 +221,12 @@ class DevelopmentDispatchService:
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
         # Preview is advisory. admit() repeats this read under the native
         # BEGIN IMMEDIATE fence before reserving source scope atomically.
-        require_independent_scope(session, row, provisional)
+        require_independent_scope(
+            session,
+            row,
+            provisional,
+            maximum_active_tasks=self.app.state.settings.development_max_active_tasks,
+        )
         return row, provisional.model_copy(
             update={"plan_hash": digest(provisional.model_dump(mode="json", exclude={"plan_hash"}))}
         )

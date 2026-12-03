@@ -316,6 +316,15 @@ Campaign C integration (2026-10-16) retains both native/publication operator rou
 
 ## Development admission and source review
 
+New development task admissions are additionally bounded by the operator setting
+`JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS` (integer 1–4, default 1), independently of
+worker and inference concurrency. Preview is advisory; approval repeats global
+active-admission counting and source/subsystem checks in its native transaction.
+`DEVELOPMENT_TASK_CAPACITY_BUSY` refuses a new slot; `DEVELOPMENT_TASK_CAPACITY_INVALID`
+fails closed for an invalid current native ceiling. Existing own-task replay retains
+its slot when a ceiling is lowered and still requires original approval/lease/source
+authority. Request/response envelopes and plan schemas are unchanged.
+
 OpenAPI now describes authenticated POST endpoints under
 `/api/development/workspaces/{workspace_id}`: `admission/preview`,
 `admission/read`, `iterations`, and `iterations/{dispatch_id}/source-review`.

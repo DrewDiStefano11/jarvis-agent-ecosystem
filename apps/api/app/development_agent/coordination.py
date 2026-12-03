@@ -17,18 +17,20 @@ def overlapping_paths(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
-def require_independent_scope(session, workspace, plan):
+def require_independent_scope(session, workspace, plan, *, maximum_active_tasks=1):
+    if type(maximum_active_tasks) is not int or not 1 <= maximum_active_tasks <= 4:
+        refuse("DEVELOPMENT_TASK_CAPACITY_INVALID")
     rows = session.execute(
         select(DevelopmentAdmissionRow, TaskRow.id)
         .outerjoin(TaskRow, TaskRow.id == DevelopmentAdmissionRow.task_id)
         .where(
-            DevelopmentAdmissionRow.task_id != plan.task_id,
             active_task_scope() | TaskRow.id.is_(None),
         )
         .limit(513)
     ).all()
     if len(rows) > 512:
         refuse("DEVELOPMENT_COORDINATION_LIMIT")
+    already_admitted = False
     for stored, task_id in rows:
         # Validate first: an untrusted JSON join must never make a corrupt
         # reservation disappear from the conflict set.
@@ -47,6 +49,11 @@ def require_independent_scope(session, workspace, plan):
             or other.plan_hash != digest(other.model_dump(mode="json", exclude={"plan_hash"}))
         ):
             refuse("DEVELOPMENT_COORDINATION_INVALID")
+        if task_id == plan.task_id:
+            # An existing task owns its durable slot even after the operator
+            # lowers the ceiling. Replay/correction still uses original authority.
+            already_admitted = True
+            continue
         if owner.repository_identity != workspace.repository_identity:
             continue
         if any(
@@ -62,3 +69,9 @@ def require_independent_scope(session, workspace, plan):
             == other.improvement_evidence.proposal.target_subsystem.casefold()
         ):
             refuse("DEVELOPMENT_SUBSYSTEM_BUSY")
+
+    # Count globally, including other repositories. All records above were
+    # validated first; malformed ownership cannot hide behind a capacity refusal.
+    # This is advisory in preview and runs under BEGIN IMMEDIATE in admit().
+    if not already_admitted and len(rows) >= maximum_active_tasks:
+        refuse("DEVELOPMENT_TASK_CAPACITY_BUSY")
