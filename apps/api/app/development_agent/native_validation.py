@@ -1,0 +1,256 @@
+"""Trusted B-journal composition for an explicitly operator-selected native commit.
+No collector, signing key, guest or passing fixture is configured by default.
+"""
+
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+
+from app.core.errors import DomainError
+from app.db.models import AuditEventRow, TaskLeaseRow
+from app.development_agent.context import refuse
+from app.development_agent.native_queue import (
+    native_plan,
+    original_state,
+    resolved_request,
+    selected,
+)
+from app.development_validation.evidence import assess_receipts, build_execution_plan
+from app.github_publication.validation_consumer import require_guard
+from app.models.workspace_creation import CreateWorkspaceRequest, WorkspaceCreationRecord
+from app.self_build.change_verifier import ChangeVerifier
+from app.self_build.native_validation_state import NativeValidationStateReader
+from app.self_build.policy import digest
+from app.validation_journal.service import ValidationJournalService
+
+
+def workspace_binding(app, row, session):
+    actor = app.state.agent_runtime_service.authenticate_actor(row.actor_id)
+    lease = session.get(TaskLeaseRow, row.task_id)
+    creation = WorkspaceCreationRecord.model_validate(row.creation_json["record"])
+    if lease is None or lease.worker_id != row.worker_id:
+        refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+    authority = CreateWorkspaceRequest(
+        inspection_id=creation.plan.inspection_id,
+        expected_plan_hash=creation.plan.plan_hash,
+        approval_id=creation.approval_id,
+        worker_id=row.worker_id,
+        lease_token=lease.lease_token,
+    )
+    executor = app.state.development_executor
+    executor.dispatches.admission(actor, row.id, authority, advancing=False)
+    with executor.dispatches.repository.sessions() as local:
+        records = local.scalars(
+            select(AuditEventRow)
+            .where(
+                AuditEventRow.task_id == row.task_id,
+                AuditEventRow.event_type == "development.native.queued",
+            )
+            .limit(65)
+        ).all()
+    if len(records) > 64:
+        refuse("DEVELOPMENT_NATIVE_QUEUE_LIMIT")
+    dispatches = set()
+    for event in records:
+        from app.models.development_native import NativeQueueSelection
+
+        value = NativeQueueSelection.model_validate(event.payload["payload"]["selection"])
+        if value.kind == "commit" and value.workspace_id == row.id:
+            dispatches.add(value.dispatch_id)
+    if len(dispatches) != 1:
+        refuse("DEVELOPMENT_NATIVE_QUEUE_AMBIGUOUS")
+    value = selected(executor, actor, row.id, authority, next(iter(dispatches)), "commit")
+    if value is None:
+        refuse("DEVELOPMENT_NATIVE_QUEUE_REQUIRED")
+    return actor, authority, value, resolved_request(value, authority)
+
+
+def capture(app, actor, workspace_id, request, *, finalize=None):
+    executor = app.state.development_executor
+    plan = native_plan(executor, actor, workspace_id, request)
+    native = app.state.self_build_native_commit_service
+    from app.self_build.commit_journal import NativeCommitJournal
+
+    try:
+        current = NativeCommitJournal(native).read(actor, workspace_id, request.command_id)
+    except DomainError as error:
+        if error.code != "GIT_COMMIT_EXECUTION_NOT_FOUND":
+            raise
+        current = None
+    if current is not None:
+
+        def measured(state, history, preview, guard):
+            if history.original.plan != plan or state.head_sha not in {
+                plan.preparation.plan.proposal.parent_sha,
+                plan.preparation.plan.proposal.prospective_commit_sha,
+            }:
+                refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+            return state if finalize is None else finalize(state, plan, guard)
+
+        return NativeValidationStateReader(native, lambda row, session: request.command_id).capture(
+            actor, workspace_id, request.command_id, finalize=measured
+        )
+    with native.repository.sessions() as session:
+        row, attempt, policy, creation, nonce = native.preparation.live(
+            actor, workspace_id, session, request=request
+        )
+        native.permission(actor, row, session)
+        NativeCommitJournal(native).approval(actor, row, plan, request, session)
+    source = native.applied.source(actor, workspace_id, plan.preparation.plan.source_edit_record_id)
+    if source != plan.applied_source:
+        refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+
+    def authority():
+        with native.repository.sessions() as session:
+            row, live_attempt, live_policy, live_creation, live_nonce = native.preparation.live(
+                actor, workspace_id, session, request=request
+            )
+            native.permission(actor, row, session)
+            NativeCommitJournal(native).approval(actor, row, plan, request, session)
+            if (live_attempt, live_policy, live_creation, live_nonce) != (
+                attempt,
+                policy,
+                creation,
+                nonce,
+            ):
+                refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+        if (
+            native.applied.source(actor, workspace_id, plan.preparation.plan.source_edit_record_id)
+            != source
+        ):
+            refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+
+    def measured(observation, guard):
+        if digest(observation.model_dump(mode="json")) != plan.snapshot_digest:
+            refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+        authority()
+        guard()
+        state = original_state(plan)
+        return state if finalize is None else finalize(state, plan, guard)
+
+    from app.self_build.native_artifacts import mutation_artifacts
+
+    artifacts = mutation_artifacts(
+        app,
+        actor,
+        native.preparation.source_record(
+            actor, workspace_id, plan.preparation.plan.source_edit_record_id
+        ),
+    )
+    return ChangeVerifier(native.preparation.git.tool(), authority).inspect(
+        policy, creation, nonce, finalize=measured, native_artifacts=artifacts.artifacts
+    )
+
+
+class QueuedCommitStateReader:
+    def __init__(self, app):
+        self.app = app
+
+    def __call__(self, row, session):
+        actor, authority, value, request = workspace_binding(self.app, row, session)
+        return capture(self.app, actor, row.id, request)
+
+
+class JournalNativeCommitConsumer:
+    def __init__(self, app, journal, *, verified_boundary_guard=None):
+        self.app, self.journal, self.boundary_guard = app, journal, verified_boundary_guard
+
+    def _evidence(self, actor, workspace_id, request):
+        if getattr(
+            self.app.state, "development_commit_validation_consumer", None
+        ) is not self or not callable(self.boundary_guard):
+            refuse("GIT_COMMIT_VALIDATION_UNAVAILABLE")
+        require_guard(self.boundary_guard, "GIT_COMMIT_VALIDATION_UNAVAILABLE")
+        with self.journal.repository.sessions() as session:
+            row = self.journal.repository.lookup(session, workspace_id)
+            owner, authority, value, bound = workspace_binding(self.app, row, session)
+        if owner.actor_id != actor.actor_id or bound != request:
+            refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+        snapshot = self.journal._final_snapshot(actor, workspace_id, value.validation_journal_id)
+        with self.journal.repository.sessions() as session:
+            row = self.journal.repository.lookup(session, workspace_id)
+            approved = self.journal._approved_hash(session, row, snapshot)
+        if (
+            approved != value.validation_execution_plan_hash
+            or snapshot.intent.plan.execution_plan_hash != value.validation_execution_plan_hash
+            or snapshot.intent.owner.attempt_id != value.attempt_id
+        ):
+            refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+
+        return snapshot, approved
+
+    def _assess(self, snapshot, approved, state, plan, guard):
+        original = original_state(plan)
+        # Actual native recovery has already proved parent/exact prospective HEAD.
+        if state.model_copy(update={"head_sha": original.head_sha}) != original:
+            refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+        if build_execution_plan(original, boundary="publication") != snapshot.intent.plan:
+            refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+        result = assess_receipts(
+            original,
+            snapshot.intent.plan,
+            tuple(step.receipt for step in snapshot.steps if step.receipt is not None),
+            self.journal.verifier,
+            now=datetime.now(UTC),
+            expected_execution_plan_hash=approved,
+        )
+        guard()
+        require_guard(self.boundary_guard, "GIT_COMMIT_VALIDATION_UNAVAILABLE")
+        if result.ready is not True:
+            refuse("GITHUB_VALIDATION_PENDING")
+
+    def _proof(self, actor, workspace_id, request):
+        snapshot, approved = self._evidence(actor, workspace_id, request)
+
+        def assess(state, plan, guard):
+            self._assess(snapshot, approved, state, plan, guard)
+            return original_state(plan), plan
+
+        return capture(self.app, actor, workspace_id, request, finalize=assess)
+
+    def require_commit(self, actor, workspace_id, request):
+        self._proof(actor, workspace_id, request)
+
+    def execution_gate(self, actor, workspace_id, request):
+        """One native.execute invocation; rebuild full proof on every retry.
+
+        The runner retains its own complete per-effect source/metadata fences.
+        Recursively reopening that namespace during an owned Windows write would
+        collide with those exclusive handles. This closure retains no handles or
+        global cache and continues checking exact durable B/native authority and
+        receipt freshness at every inner guard.
+        """
+        state, plan = self._proof(actor, workspace_id, request)
+        consumer = self
+
+        class ExecutionGate:
+            def require_commit(self, current_actor, current_workspace, current_request):
+                if (current_actor, current_workspace, current_request) != (
+                    actor,
+                    workspace_id,
+                    request,
+                ):
+                    refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+                snapshot, approved = consumer._evidence(actor, workspace_id, request)
+                current = native_plan(
+                    consumer.app.state.development_executor, actor, workspace_id, request
+                )
+                if current != plan:
+                    refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+                consumer._assess(snapshot, approved, state, current, lambda: None)
+
+        return ExecutionGate()
+
+
+def configure_commit_validation(app, *, receipt_verifier, verified_boundary_guard=None):
+    """Trusted host-only composition; keys/guest authority are never HTTP inputs."""
+    journal = ValidationJournalService(
+        app, state_reader=QueuedCommitStateReader(app), receipt_verifier=receipt_verifier
+    )
+    consumer = JournalNativeCommitConsumer(
+        app, journal, verified_boundary_guard=verified_boundary_guard
+    )
+    app.state.development_commit_validation_consumer = consumer
+    app.state.native_commit_validation_consumer = consumer
+    app.state.development_validation_journal_service = journal
+    return journal

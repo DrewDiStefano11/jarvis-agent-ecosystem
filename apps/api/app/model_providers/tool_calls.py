@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import httpx
 from pydantic import ValidationError
@@ -16,6 +18,24 @@ from app.model_providers.errors import InvalidModelRequestError, MalformedProvid
 from app.models.model_tools import MAX_ARGUMENT_BYTES, ModelToolRequest, tool_call_identity
 
 MAX_TOOL_WIRE_BYTES = 262_144
+_native_dispatch = ContextVar("native_model_dispatch", default=None)
+
+
+@contextmanager
+def track_native_dispatch():
+    """Private adapter evidence, never provider response/error metadata."""
+    state = {"native": False, "transport_entered": False}
+    token = _native_dispatch.set(state)
+    try:
+        yield state
+    finally:
+        _native_dispatch.reset(token)
+
+
+def begin_native_request():
+    state = _native_dispatch.get()
+    if state is not None:
+        state["native"] = True
 
 
 async def post_model_response(
@@ -27,6 +47,11 @@ async def post_model_response(
     model: str,
     **kwargs,
 ) -> httpx.Response:
+    state = _native_dispatch.get()
+    if state is not None:
+        # Set before either streaming or buffered HTTP. Any later error remains
+        # ambiguous, regardless of its category or apparent rejection status.
+        state["transport_entered"] = True
     if not tools_enabled:
         return await client.post(path, **kwargs)
     # Read decompressed chunks with a hard cap before JSON parsing/buffering.

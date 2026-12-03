@@ -1,0 +1,182 @@
+"""Durable one-shot dispatch; an uncertain command is never automatically resent."""
+
+import hmac
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+
+from app.db.models import AuditEventRow, SystemStateRow
+from app.models.agent_runtime import AgentRunSnapshot, AgentRunSpecification
+from app.models.guest_observation import SignedGuestCommand
+from app.repositories.task_leases import _utc
+from app.validation_journal.guest_evidence import prepare
+from app.validation_journal.reducer import fold
+from app.validation_journal.service import fail
+from app.validation_runner.guest_command import (
+    DOMAIN,
+    NativeGuestCommandChannel,
+    seal_command,
+    verify_binding,
+)
+from app.validation_runner.guest_evidence import _tag
+
+
+def _native_deadline(service, request, expected, snapshot, session):
+    # Read original native records; a message/quantity/model never grants time.
+    lease = service.repository.leases._require_lease(
+        session, expected.owner.task_id, request.worker_id, request.lease_token, datetime.now(UTC)
+    )
+    approval = session.get(AuditEventRow, request.approval_id)
+    try:
+        approval_end = datetime.fromisoformat(approval.payload["payload"]["expiresAt"])
+        if approval_end.tzinfo is None or approval_end.utcoffset() is None:
+            raise ValueError("missing native approval time")
+        selected = next(c for c in snapshot.intent.plan.commands if c.gate == expected.gate)
+        ends = [
+            _utc(lease.expires_at),
+            approval_end,
+            datetime.now(UTC) + timedelta(seconds=selected.timeout_seconds),
+        ]
+        run = service.repository.runtime(session, expected.owner.runtime_run_id)
+        specification = AgentRunSpecification.model_validate_json(run.specification_json)
+        runtime_snapshot = AgentRunSnapshot.model_validate_json(run.snapshot_json)
+        persisted_deadline = _utc(run.deadline) if run.deadline is not None else None
+        if (
+            specification != runtime_snapshot.specification
+            or persisted_deadline != specification.deadline
+        ):
+            raise ValueError("incoherent native run deadline")
+        if specification.deadline is not None:
+            ends.append(specification.deadline)
+        deadline = min(ends)
+        if deadline <= datetime.now(UTC):
+            raise ValueError("native authority expired")
+        return deadline
+    except (AttributeError, KeyError, TypeError, ValueError, StopIteration):
+        fail("GUEST_COMMAND_UNAVAILABLE", "Native execution deadline unavailable.")
+
+
+def dispatch(
+    service,
+    actor,
+    workspace_id,
+    request,
+    journal_id,
+    *,
+    channel,
+    binding,
+    capsule,
+    key_id,
+    key_provider,
+    boundary_check,
+):
+    if type(channel) is not NativeGuestCommandChannel:
+        fail("GUEST_COMMAND_UNAVAILABLE", "Protected native command channel required.")
+    expected, snapshot = prepare(service, actor, workspace_id, request, journal_id, binding=binding)
+    if snapshot.steps[-1].state != "started":
+        fail("GUEST_COMMAND_UNAVAILABLE", "Only the original started gate may be dispatched.")
+    verify_binding(expected, snapshot.intent.plan, capsule)
+    with service.repository.sessions() as session:
+        origin = service._entries(session, expected.owner.task_id, journal_id)[0]
+    if capsule.journal_digest != origin.entry_digest:
+        fail("GUEST_COMMAND_UNAVAILABLE", "Capsule does not bind the original journal intent.")
+    with service.repository.sessions() as session:
+        execution_deadline = _native_deadline(service, request, expected, snapshot, session)
+
+    def guard():
+        current, checked = prepare(
+            service, actor, workspace_id, request, journal_id, binding=expected
+        )
+        if (
+            current != expected
+            or checked.digest != snapshot.digest
+            or checked.steps[-1].state != "started"
+        ):
+            fail("GUEST_COMMAND_UNAVAILABLE", "Original command authority changed.")
+        boundary_check(expected)
+        with service.repository.sessions() as session:
+            if _native_deadline(service, request, expected, checked, session) < execution_deadline:
+                fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
+
+    guard()
+    try:
+        signing_key = key_provider()
+    except Exception:
+        fail("GUEST_COMMAND_UNAVAILABLE", "Protected command signing key unavailable.")
+    command = seal_command(
+        expected,
+        key_id=key_id,
+        key_provider=lambda: signing_key,
+        authority_check=guard,
+        execution_deadline=execution_deadline,
+    )
+    with service.repository.leases._write() as session:
+        # Existing global state serializes stop, lease fences and competing claims.
+        if (
+            session.scalar(select(SystemStateRow).where(SystemStateRow.id == 1).with_for_update())
+            is None
+        ):
+            fail("GUEST_COMMAND_UNAVAILABLE", "Native runtime state unavailable.")
+        row, _, plan = service._fence(actor, workspace_id, request, session)
+        checked = fold(service._entries(session, row.task_id, journal_id))
+        if checked != snapshot or plan != snapshot.intent.plan:
+            fail("GUEST_COMMAND_UNAVAILABLE", "Original command journal changed.")
+        if _native_deadline(service, request, expected, checked, session) < execution_deadline:
+            fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
+        history = list(
+            session.scalars(
+                select(AuditEventRow)
+                .where(
+                    AuditEventRow.task_id == row.task_id,
+                    AuditEventRow.event_type == "development_validation.guest_command_dispatch",
+                )
+                .limit(129)
+            )
+        )
+        if len(history) >= 129:
+            fail("GUEST_COMMAND_UNAVAILABLE", "Command dispatch history requires reconciliation.")
+        for event in history:
+            try:
+                previous = SignedGuestCommand.model_validate(event.payload["payload"]["command"])
+                # Expired commands remain durable claims. Verify their signature
+                # before reading identifiers; malformed lineage cannot hide one.
+                # A task's key rotation requires explicit reconciliation, not a
+                # permissive verification fallback or automatic claim reset.
+                if previous.key_id != key_id or not hmac.compare_digest(
+                    _tag(
+                        DOMAIN,
+                        previous.model_dump(mode="json", exclude={"authentication_tag"}),
+                        signing_key,
+                    ),
+                    previous.authentication_tag,
+                ):
+                    fail(
+                        "GUEST_COMMAND_UNAVAILABLE", "Command dispatch history is unauthenticated."
+                    )
+            except (KeyError, TypeError, ValueError):
+                fail("GUEST_COMMAND_UNAVAILABLE", "Command dispatch history is invalid.")
+            if previous.binding.journal_id == expected.journal_id and (
+                previous.binding.started_digest == expected.started_digest
+                or previous.binding.command_run_id == expected.command_run_id
+            ):
+                fail(
+                    "GUEST_COMMAND_ALREADY_CLAIMED", "Recover evidence or reconcile; never resend."
+                )
+        boundary_check(expected)
+        service._emit(
+            session,
+            actor,
+            row.task_id,
+            "guest_command_dispatch",
+            {
+                "command": command.model_dump(mode="json"),
+                "state": "claimed",
+            },
+        )
+    service.repository.leases.repository.refresh_event_cursor()
+    guard()
+    channel.send(command, authority_check=guard)
+    guard()
+    # Delivery is not execution evidence. Only the signed observation consumer
+    # may advance the existing started journal step to measured.
+    return command

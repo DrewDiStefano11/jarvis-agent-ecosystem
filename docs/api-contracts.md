@@ -60,6 +60,18 @@ Routes:
 - Agents: `GET /api/agents`, `GET /api/agents/{id}`, `POST /api/agents/temporary`
 - Tasks: `GET /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks`, and `POST /api/tasks/{id}/{pause|resume|retry|cancel}`
 - Context: `GET /api/context/assemblies`, `GET /api/context/assemblies/{id}`, and `POST /api/context/assemblies`
+  Creation may select at most four distinct `reviewedArtifactIds`. Native resolution
+  requires current source-task `results.read` and accepted, hash-bound Library
+  provenance. Assemblies freeze optional `reviewedArtifactReferences`; their
+  contents remain `prior_model_output`, pass normal context policy, and cannot
+  grant authority. Replay and reads recheck original source-task access; list
+  reads hide inaccessible assemblies. Empty fields remain omitted for compatible
+  legacy serialization. See `docs/context-assembler.md` for project and replay rules.
+  New context also reuses accepted artifacts from direct native `requires`
+  prerequisites. Source-task read access precedes status/project checks; pending
+  prerequisites return 409 and foreign-project prerequisites return 403. The
+  automatic/explicit union remains bounded to four distinct artifacts and reuses
+  the same frozen provenance and context security checks.
 - Workers: `GET /api/workers`, `POST /api/workers`, `POST /api/workers/{id}/{heartbeat|drain|stop}`, and `POST /api/workers/{id}/tasks/acquire`
 - Task leases: `POST /api/tasks/{id}/lease/{renew|release|complete|fail}`
 - Approvals: `GET /api/approvals`, `GET /api/approvals/{id}`, and `POST /api/approvals/{id}/{approve|reject|edit}`
@@ -315,6 +327,22 @@ with `SELF_BUILD_MATERIALIZATION_UNSAFE` before target/branch registration.
 Campaign C integration (2026-10-16) retains both native/publication operator routes and current shared model-router persistence. The real composed commit/recovery acceptance case has a bounded 600-second test budget for fixture setup plus two native executions on Windows hosted runners (existing 300-second runs reached the second completion guard before timing out). Assertions, production deadlines, authority checks and recovery invariants are unchanged.
 
 ## Development admission and source review
+
+New development task admissions are additionally bounded by the operator setting
+`JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS` (integer 1-4, default 1), independently of
+worker and inference concurrency. Preview is advisory; approval repeats global
+active-admission counting and source/subsystem checks in its native transaction.
+`DEVELOPMENT_TASK_CAPACITY_BUSY` refuses a new slot; `DEVELOPMENT_TASK_CAPACITY_INVALID`
+fails closed for an invalid current native ceiling. Existing own-task replay retains
+its slot when a ceiling is lowered and still requires original approval/lease/source
+authority. Request/response envelopes and plan schemas are unchanged.
+
+System status and initial event snapshots add `developmentCapacity`: `status`
+(`available`, `waiting`, `unavailable`), `maximumActiveTasks` (1 through 4),
+`admittedTasks` and `observedAt`. Counts use the same bounded native ownership
+validation as admission. Failed tasks with remaining retries retain capacity;
+terminal tasks release it. Unavailable measurements have null count/time. This
+projection reports reservation capacity, not execution readiness or permission.
 
 OpenAPI now describes authenticated POST endpoints under
 `/api/development/workspaces/{workspace_id}`: `admission/preview`,
@@ -673,3 +701,197 @@ Migration `20261106_goal_plans` follows results and refuses populated authority
 history downgrade. Automatic cleanup, general graph profiles, conversational
 clarification revisions, attachments and full Work retention remain subsequent
 campaign scope; this API does not imply those capabilities are available.
+
+
+System status now includes inferenceCapacity with status (available/waiting/unavailable),
+maximumConcurrentRequests, occupiedSlots and observedAt. Counts are shared native
+router reservations, including bounded uncertain outcomes; unavailable counts remain
+null. Existing HTTP/event envelopes and worker status fields are unchanged. This
+observation is not quota, provider activation, task authority or validation capacity.
+
+
+Scheduled improvement policy adds maximum_admissions_per_cycle (strict integer1..32,
+default32). This bounds admissions from a frozen analysis window. The independent
+maximum_active_tasks policy is a strict integer1..4 (default1), counts durable native
+owners including retryable failures, and appears in schedule status. It bounds
+admission rather than workers, inference or protected validation. Setting the cycle limit1 retains one-admission window
+behavior. Scheduling and auto_admit remain disabled by default. Existing schedule
+status preserves its original immutable result and adds maximum_admissions_per_cycle,
+refills (bounded native selection history) and pending_refill (original durable intent).
+Each result refers to the same frozen capture/baseline; task.created audit/outbox,
+Task HTTP/snapshot/event contracts and source/development approvals are reused.
+Protected validation result transport has no new HTTP endpoint. Internal
+`ValidationJournalService.receive_guest_observation` preflights current native
+journal authority, receives one fixed Hyper-V/VSOCK signed observation and reuses
+`consume_guest_observation` for HMAC, exact binding, receipt and checkpoint recovery.
+Transport failure is `GUEST_CHANNEL_UNAVAILABLE`; it grants no execution authority.
+The optional signed measurement guest_binding_digest binds complete guest command
+identity for no-I/O recovery and is omitted when absent, preserving legacy receipt
+signatures. Existing HTTP endpoints and response envelopes are unchanged.
+
+Protected original-command delivery also has no HTTP importer. Internal
+`ValidationJournalService.dispatch_guest_command` requires an acknowledged started
+step, exact current native authority, matching original capsule and protected
+enrollment. It appends a one-shot dispatch claim to audit/outbox before fixed native
+socket I/O; a claimed or uncertain command cannot be resent after restart.
+`SignedGuestCommand` contains only the exact binding, fixed action and short signed
+lifetime. Guest verification uses its protected local plan/capsule and the existing
+restricted executor. Delivery never counts as passing execution evidence. See
+[protected guest command delivery](protected-guest-command.md) for remaining host
+composition and acceptance requirements. Runtime registration stays disabled.
+
+The existing restricted guest executor also requires a concrete exclusive durable
+local execution marker before its native authority callback and before any unit
+launch. This is internal protected spool state, not a new HTTP API or execution
+grant. Existing/partial markers and persistence failure refuse replay; the native
+observation/receipt contracts remain authoritative for measured results. See
+[durable guest execution claims](durable-guest-execution-claims.md).
+
+SignedGuestCommand adds optional execution_deadline to its internal signed
+contract. Absent values are omitted to preserve historical signatures; executable
+commands require a present, current bound derived by the host from original native
+lease/approval/run records. Guest whole-command and final kernel runtime limits
+consume that signed bound. Existing HTTP envelopes and public activation controls
+are unchanged. See [native execution deadline](guest-execution-authority-deadline.md).
+
+Internal `SourceCapsule` adds optional `execution_plan`, omitted when absent so
+historical capsule serialization stays compatible. Native freezing includes the
+approved plan. The authenticated media bootstrap requires it, verifies the signed
+host identity and capsule digest before use, and retains the original execution
+deadline. It introduces no HTTP endpoint or activation permission. See
+[native source capsule handoff](native-source-capsules.md).
+
+
+### Internal owned-VM containment contracts
+
+`models.validation_cleanup` adds `RegisteredValidationVm`, `MaintenanceRequest`,
+`MaintenanceOwner`, `ContainmentPlan`, `ContainmentApproval` and hash-chained
+`ContainmentEntry`. They are internal host-service contracts, not new HTTP/model
+routes. Exact independent approval and a previously acknowledged maintenance-run
+intent checkpoint precede stop-only native effects. Observation entries explicitly
+retain `runtime_completion_acknowledged=false`, `capacity_released=false` and
+`execution_authorized=false`; they cannot qualify a validation gate or promotion.
+Existing response envelopes, event versions and journal sequence semantics remain.
+See [owned-VM stop maintenance](guest-validation-evidence.md#separately-approved-owned-vm-stop-maintenance).
+## Native repository research
+
+`/api/research/github` adds typed envelopes for `POST /plans`,
+`POST /plans/{plan_hash}/approve`, `POST /plans/{plan_hash}/advance`,
+`GET /records/{record_id}`, `POST /evaluations`, and `POST /evaluations/find`.
+OpenAPI models in `models/research_execution.py` define their exact requests.
+Plan preview/advance requires an authenticated native actor with a running owned
+attempt and exact task lease; approval/evaluation uses the existing independently
+configured operator bearer/cookie authentication. Distinct `research.github.*`
+permissions do not reuse workspace or publication authority. Responses use
+`Cache-Control: no-store`. Execution defaults off; the endpoints do not activate it.
+
+`CreateContextAssemblyRequest.researchEvaluationIds` selects at most two distinct
+native evaluation hashes. `ContextAssembly.researchReferences` freezes evaluation,
+evidence, original source-task and rendered-content hashes. Empty fields are omitted
+to preserve historical serialization. Native source resolution and subsequent
+assembly read/list/idempotent replay and worker dispatch all recheck current source
+permissions. Research content remains untrusted `external_content`, including after
+operator review. See [bounded metadata research](research-retrieval.md#native-public-repository-metadata-research)
+for endpoints, resource quotas, uncertain-outcome recovery and unavailable import.
+
+`POST /api/research/github/evaluations/search` adds bounded local prior-decision
+lookup: literal trimmed `query` (1–128 characters) plus one to four distinct
+`sourceTaskIds`. It returns at most ten existing `RepositoryEvaluation` records,
+including rejected decisions, without network/model calls or writes. All original
+source rights are checked before enumerating up to 256 audit-backed candidates;
+overflow refuses with `RESEARCH_SEARCH_HISTORY_LIMIT`. Every candidate is verified
+before any matching or result cap. This is explicit source-scoped search, with no
+inaccessible counts or global semantic discovery. See the native research contract
+in [research retrieval](research-retrieval.md#search-prior-native-evaluations-locally).
+
+
+Pinned source-reference reading uses existing research plans with operation=source,
+source_path (one regular file, 1..4 path segments, maximum 64KiB) and an exact
+evaluation_record_id. The original same-task/revision metadata evaluation must
+record compatible license and reviewed dependencies/security with reuse/adapt.
+Distinct research.github.fetch_source permission gates ingestion at preview and
+each effect fence; existing task research.read/runtime.read govern retained output.
+Independent exact-plan approval, fixed GitHub endpoints, observed quotas and durable
+intent/checkpoints remain mandatory. Symlinks, submodules, oversized/binary content
+and changed pins refuse; sensitive content is withheld after hashing. Evaluated
+source patterns enter existing untrusted research context with no import, install
+or execution authority. No filesystem clone or external code execution is added.
+Development iterations expose authenticated
+`POST /api/development/workspaces/{workspace_id}/iterations/{dispatch_id}/commit-preparation`.
+`PrepareDevelopmentCommit` combines existing workspace authority, original source
+mutation request and independently approved `PrepareNativeCommitRequest`. It returns
+existing `AppliedCommitPreparation` after complete exact dispatch/source linkage
+checks; `DEVELOPMENT_COMMIT_LINEAGE_INVALID` refuses partial/foreign input. Existing
+preparation intent/audit/outbox/checkpoint semantics own replay; the route grants no
+Git commit, validation, publication or promotion authority.
+
+
+### Explicitly selected native development stages
+
+`POST /api/development/workspaces/{workspace_id}/iterations/{dispatch_id}/native-commit/preview`
+accepts `PreviewDevelopmentNative` and returns `CommitValidationPreview`: the exact
+independently approved native plan, original publication-bound B execution plan
+and deterministic journal ID. No commit or passing validation is produced.
+Operator-only routes under `/api/remote/development/workspaces/{workspace_id}/iterations/{dispatch_id}`
+are `native-commit/queue` (`QueueDevelopmentCommit`) and `publication/queue`
+(`QueueDevelopmentPublication`), returning `NativeQueueSelection`. OpenAPI remains
+authoritative. These routes require separately enabled remote operator authority.
+
+Queue selectors freeze explicit native command/approval/plan references, original
+dispatch/editing/run/attempt and, for commits, exact future B journal/execution
+hashes. The independent operator selects each stage; model output and task
+metadata cannot select approvals. Replacements explicitly name the superseded
+queue ID. The selector contains no lease secret. Existing task audit/outbox and
+acknowledged runtime checkpoints persist selection; native journals alone own
+progress/recovery. Missing/invalid/stale authority defers and scans other work.
+Absent or unfinished validation does not spend native effect/recovery attempts.
+
+Only explicitly worker-queued, enabled development can advance selected stages.
+The default commit-validation consumer and publication/credentials remain absent.
+Trusted host composition may configure `JournalNativeCommitConsumer` through
+`configure_commit_validation`, using the real B journal, protected receipt verifier
+and independent boundary guard. It requires exact acknowledged final evidence,
+independent validation approval and current signed receipts/source authority.
+It configures no guest, signing key, fake receipt or external credential.
+
+A native draft-PR receipt is checkpointed with the exact queue/receipt digest,
+then the existing native runtime/task review pause releases only the task lease
+and sets `under_review` with its `publication:` reference. No result acceptance,
+merge, completion or validation/VM capacity release is implied. The original
+admission continues counting toward development capacity while review is pending.
+A pause acknowledgement loss leaves durable awaiting-review state; it is never
+selected for another model call or publication effect.
+
+Post-PR limitation: existing hosted-CI observation still requires live native
+execution authority. After review pause releases the original task lease, fresh
+operator recovery authority is required for further native observation or release;
+this change supplies neither stale-lease bypass nor automatic admission release.
+The task exposes its exact native `publication:` reference and the checkpoint
+retains the exact PR number/publication digest. A bounded recovery confirms an
+already requested native review pause without minting a lease or effect authority.
+
+Native stage lease monitoring renews the same original task lease near expiry
+under current exact queue/operator/native approval checks, bounded by original
+admission time. Cancellation or monitor failure revokes the current native guard
+and waits for its actual thread settlement before another poll. A proved review
+handoff intentionally stops renewal; no replacement lease or effect is inferred.
+
+### Independent native PR delivery review
+
+`GET/POST /api/results/native-publications/{workspace_id}/{publication_id}/review`
+uses the existing configured authenticated independent operator. Current
+`results.read`, `results.review` and native runtime/source read rights are checked
+before replay and under the native commit fence. `ReviewNativePublicationCommand`
+binds the original run/attempt/version, task timestamp, queue ID, frozen C digest,
+review proof and acknowledged checkpoint. It is excluded from generic runtime/API
+command unions. Required typed proof/effect callbacks reject no-op finalization.
+
+The service verifies the entire current C chain before selecting the exact
+acknowledged prefix frozen by the original review pause; later same-identity
+observations do not become current-validation claims. Missing/tampered evidence,
+queue supersession, source changes, live work or a different prior decision refuse.
+Accept completes the existing task/run; reject uses existing cancellation semantics.
+One immutable native audit/outbox receipt and runtime command identity own atomic
+replay/restart. No ModelExecution, Library artifact, merge, execution or physical
+capacity release is invented. Receipt flags `automatic_merge_allowed`,
+`current_validation_claimed` and `physical_capacity_released` remain false.

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.model_providers.contracts import BUILTIN_ADAPTER_CAPABILITIES
@@ -19,6 +19,8 @@ class Settings(BaseSettings):
         extra="ignore",
         hide_input_in_errors=True,
     )
+
+    research_github_enabled: bool = Field(False, alias="JARVIS_RESEARCH_GITHUB_ENABLED")
 
     improvement_schedule_json: str = Field(
         "{}", alias="JARVIS_IMPROVEMENT_SCHEDULE_JSON", max_length=8192
@@ -150,6 +152,17 @@ class Settings(BaseSettings):
     autonomous_worker_poll_interval_ms: int = Field(
         1000, alias="JARVIS_AUTONOMOUS_WORKER_POLL_INTERVAL_MS", ge=100, le=60_000
     )
+    development_max_active_tasks: int = Field(
+        1, alias="JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS", ge=1, le=4
+    )
+
+    @field_validator("development_max_active_tasks", mode="before")
+    @classmethod
+    def development_task_limit(cls, value):
+        if type(value) is int or (type(value) is str and value in {"1", "2", "3", "4"}):
+            return value
+        raise ValueError("Development task capacity requires an integer from one to four")
+
     autonomous_worker_max_concurrency: int = Field(
         1, alias="JARVIS_AUTONOMOUS_WORKER_MAX_CONCURRENCY", ge=1, le=4
     )
@@ -167,6 +180,12 @@ class Settings(BaseSettings):
     )
     autonomous_worker_max_repair_calls: int = Field(
         1, alias="JARVIS_AUTONOMOUS_WORKER_MAX_REPAIR_CALLS", ge=0, le=1
+    )
+    model_inference_max_concurrency: int = Field(
+        1, alias="JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY", ge=1, le=4
+    )
+    model_inference_wait_seconds: float = Field(
+        30, alias="JARVIS_MODEL_INFERENCE_WAIT_SECONDS", ge=1, le=300, allow_inf_nan=False
     )
     model_execution_mode: Literal["disabled", "local_only", "free_only"] = Field(
         "disabled", alias="JARVIS_MODEL_EXECUTION_MODE"

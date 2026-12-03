@@ -24,6 +24,34 @@ NOW = datetime(2026, 10, 12, tzinfo=UTC)
 KEY = b"fixture-collector-key-32-bytes-minimum"
 
 
+@pytest.mark.parametrize(
+    "module",
+    [
+        "validation_runner/guest_command.py",
+        "validation_journal/guest_command.py",
+        "validation_runner/media.py",
+    ],
+)
+def test_command_delivery_implementation_is_bound_to_exact_approval(monkeypatch, module):
+    from pathlib import Path
+
+    before = build_execution_plan(state())
+    read = Path.read_text
+
+    def changed(path, *args, **kwargs):
+        content = read(path, *args, **kwargs)
+        return (
+            content + "\n# changed protected command implementation\n"
+            if path.as_posix().endswith(module)
+            else content
+        )
+
+    monkeypatch.setattr(Path, "read_text", changed)
+    after = build_execution_plan(state())
+    assert after.execution_plan_hash != before.execution_plan_hash
+    assert after.commands[0].policy_fingerprint != before.commands[0].policy_fingerprint
+
+
 def state():
     return CodeState(
         repository_identity="github.com/example/jarvis",
@@ -86,6 +114,22 @@ def test_authenticated_measurement_and_missing_gate():
     plan = build_execution_plan(state())
     assert assess(plan, [receipt(plan)]).ready
     assert assess(plan, []).missing == ("repository_integrity",)
+
+
+@pytest.mark.parametrize("field", ["native_observation_digest", "guest_binding_digest"])
+def test_legacy_receipt_shape_and_native_provenance_authentication(field):
+    plan = build_execution_plan(state())
+    legacy = receipt(plan)
+    raw = legacy.model_dump(mode="json")
+    assert "native_observation_digest" not in raw["measurement"]
+    assert "guest_binding_digest" not in raw["measurement"]
+    verifier = ReceiptVerifier({("fixture", "key-1"): KEY})
+    assert verifier.verify(SignedReceipt.model_validate(raw)) == legacy.measurement
+    tampered = legacy.model_copy(
+        update={"measurement": legacy.measurement.model_copy(update={field: "a" * 64})}
+    )
+    with pytest.raises(ValueError, match="unauthenticated"):
+        verifier.verify(tampered)
 
 
 def test_full_publication_requires_every_exact_suite():

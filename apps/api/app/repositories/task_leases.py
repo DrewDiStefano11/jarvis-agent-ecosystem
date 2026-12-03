@@ -485,10 +485,14 @@ class TaskLeaseRepository:
         lease_token: str,
         lease_seconds: int | None = None,
         checkpoint_id: str | None = None,
+        *,
+        commit_guard=None,
     ) -> TaskLease:
         now = datetime.now(UTC)
         with self._write() as session:
             lease = self._require_lease(session, task_id, worker_id, lease_token, now)
+            if commit_guard is not None:
+                commit_guard(session)
             worker = session.get(WorkerRow, worker_id)
             assert worker is not None
             if checkpoint_id:
@@ -546,51 +550,71 @@ class TaskLeaseRepository:
         *,
         allow_emergency_stop: bool = False,
     ) -> Task:
-        now = datetime.now(UTC)
         with self._write() as session:
-            lease = self._require_lease(session, task_id, worker_id, lease_token, now)
-            if not allow_emergency_stop:
-                self._require_execution_enabled(session)
-            task = session.get(TaskRow, task_id)
-            assert task is not None
-            payload = dict(task.payload)
-            payload.update(
-                {
-                    "status": "under_review",
-                    "statusMessage": "Paused for human review",
-                    "result": result_reference,
-                    "updatedAt": now.isoformat(),
-                }
-            )
-            task.status = "under_review"
-            task.status_message = "Paused for human review"
-            task.result = result_reference
-            task.updated_at = now
-            task.payload = payload
-            attempt = session.scalar(
-                select(TaskAttemptRow).where(TaskAttemptRow.lease_token == lease_token)
-            )
-            if attempt:
-                attempt.ended_at = now
-                attempt.outcome = "human_review_required"
-            session.delete(lease)
-            self._add_event(
+            self.pause_for_review_in_session(
                 session,
-                "task.review_required",
-                f"Task {task_id} paused for human review",
-                task_id=task_id,
-                worker_id=worker_id,
-                previous="in_progress",
-                new="under_review",
-                payload={
-                    "workerId": worker_id,
-                    "attemptNumber": lease.attempt_number,
-                    "leaseTokenFingerprint": self._token_fingerprint(lease_token),
-                    "resultReference": result_reference,
-                },
+                task_id,
+                worker_id,
+                lease_token,
+                result_reference,
+                allow_emergency_stop=allow_emergency_stop,
             )
         self.repository.reload()
         return self.repository.tasks[task_id]
+
+    def pause_for_review_in_session(
+        self,
+        session,
+        task_id,
+        worker_id,
+        lease_token,
+        result_reference=None,
+        *,
+        allow_emergency_stop=False,
+    ):
+        """Existing review boundary composed atomically with a runtime pause."""
+        now = datetime.now(UTC)
+        lease = self._require_lease(session, task_id, worker_id, lease_token, now)
+        if not allow_emergency_stop:
+            self._require_execution_enabled(session)
+        task = session.get(TaskRow, task_id)
+        assert task is not None
+        payload = dict(task.payload)
+        payload.update(
+            {
+                "status": "under_review",
+                "statusMessage": "Paused for human review",
+                "result": result_reference,
+                "updatedAt": now.isoformat(),
+            }
+        )
+        task.status = "under_review"
+        task.status_message = "Paused for human review"
+        task.result = result_reference
+        task.updated_at = now
+        task.payload = payload
+        attempt = session.scalar(
+            select(TaskAttemptRow).where(TaskAttemptRow.lease_token == lease_token)
+        )
+        if attempt:
+            attempt.ended_at = now
+            attempt.outcome = "human_review_required"
+        session.delete(lease)
+        self._add_event(
+            session,
+            "task.review_required",
+            f"Task {task_id} paused for human review",
+            task_id=task_id,
+            worker_id=worker_id,
+            previous="in_progress",
+            new="under_review",
+            payload={
+                "workerId": worker_id,
+                "attemptNumber": lease.attempt_number,
+                "leaseTokenFingerprint": self._token_fingerprint(lease_token),
+                "resultReference": result_reference,
+            },
+        )
 
     def _release_in_transaction(self, session: Session, lease: TaskLeaseRow, outcome: str) -> None:
         now = datetime.now(UTC)

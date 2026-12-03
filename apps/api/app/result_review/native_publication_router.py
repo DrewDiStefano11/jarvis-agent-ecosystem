@@ -1,0 +1,63 @@
+"""Native PR delivery review transport; source proof and transactions stay in service."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request
+
+from app.agent_runtime.authorization import RuntimeActorContext
+from app.core.errors import DomainError
+from app.models.domain import TypedApiResponse
+from app.models.native_publication_review import (
+    NativePublicationReviewItem,
+    NativePublicationReviewReceipt,
+    ReviewNativePublicationCommand,
+)
+from app.models.self_build import Identifier
+from app.remote_control.router import actor as authenticated_operator
+
+router = APIRouter(prefix="/api/results/native-publications", tags=["native PR delivery review"])
+
+
+def configured_operator(request: Request):
+    if getattr(request.app.state, "remote_control_service", None) is None:
+        raise DomainError(
+            "NATIVE_PUBLICATION_REVIEW_UNCONFIGURED", "Configure independent operator access.", 503
+        )
+    return authenticated_operator(request)
+
+
+Operator = Annotated[RuntimeActorContext, Depends(configured_operator)]
+
+
+@router.get(
+    "/{workspace_id}/{publication_id}/review",
+    response_model=TypedApiResponse[NativePublicationReviewItem],
+)
+def preview(
+    workspace_id: Identifier, publication_id: Identifier, request: Request, actor: Operator
+):
+    return TypedApiResponse(
+        data=request.app.state.native_publication_review_service.preview(
+            actor, workspace_id, publication_id
+        )
+    )
+
+
+@router.post(
+    "/{workspace_id}/{publication_id}/review",
+    response_model=TypedApiResponse[NativePublicationReviewReceipt],
+)
+def decide(
+    workspace_id: Identifier,
+    publication_id: Identifier,
+    body: ReviewNativePublicationCommand,
+    request: Request,
+    actor: Operator,
+):
+    if (body.workspace_id, body.publication_id) != (workspace_id, publication_id):
+        raise DomainError(
+            "NATIVE_PUBLICATION_REVIEW_CONFLICT", "Review source differs from the URL.", 409
+        )
+    return TypedApiResponse(
+        data=request.app.state.native_publication_review_service.decide(actor, body)
+    )

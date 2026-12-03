@@ -95,3 +95,68 @@ characters and `prior_model_output` source/trust, with normal injection/redactio
 and context-budget rules. Restart does not erase that history or promote it to
 trusted instructions. This supplies task-scoped recall, not a cross-task memory
 store or self-modifying policy.
+
+## Reusing accepted Library knowledge
+
+`POST /api/context/assemblies` optionally accepts `reviewedArtifactIds`: up to
+four distinct saved result-artifact IDs. Empty selections are omitted from
+serialization, preserving existing request hashes. An authenticated reader must
+have current `results.read` access to every source task. The result-review service
+resolves the selection from existing durable Library records and checks content,
+execution, accepted review receipt and artifact provenance together. No source
+bytes or trust labels supplied by the client establish that provenance.
+
+The resolved content is a `prior_model_output` source. Operator acceptance does
+not verify its factual claims or grant new instructions, tools or permissions.
+Existing injection, redaction, project, source-count, character and token limits
+still apply. Selected content cannot be silently truncated; a saved result whose
+provenance wrapper exceeds the 200,000-character source bound returns
+`CONTEXT_REVIEWED_ARTIFACT_TOO_LARGE` (422). Source tasks must
+share the destination task's durable project (including an unassigned project),
+unless both server and assembly policy explicitly allow cross-project context.
+
+The assembly records `reviewedArtifactReferences` containing the artifact ID,
+original source-task ID, review ID, execution ID and result hash. This field is
+omitted for legacy assemblies. Provenance also enters the source bytes and their
+hash before assembly. The saved request/manifest is the frozen context consumed
+by the existing worker; retrying a completed idempotency key never rereads source
+content, even after restart. Replay and individual reads recheck current access
+to the original source tasks; list reads hide inaccessible assemblies. Context
+responses use `Cache-Control: no-store`.
+
+This is bounded reuse of accepted saved work through the existing Library and
+context pipeline. It does not add automatic semantic discovery, repository
+cloning, external-code execution, factual verification or a new memory store.
+
+### Native prerequisite knowledge
+
+Before new task context is frozen, the result-review service also reads direct
+`requires` edges from the same durable `task_dependencies` table used by native
+worker eligibility. It checks `results.read` on every prerequisite before
+revealing status or project facts, including prerequisites without artifacts.
+All required tasks must be completed (`CONTEXT_PREREQUISITE_PENDING`, 409) and
+share the destination's durable project (`CONTEXT_PREREQUISITE_PROJECT`, 403).
+Automatic prerequisite reuse never enables cross-project access. `informs` and
+`blocks` edges, model-generated dependency text and unrelated tasks do not select
+knowledge. The read is bounded to 64 direct prerequisites; it never walks a
+transitive graph or performs a semantic search.
+
+Only accepted saved artifacts are considered; completed tasks with no accepted
+artifact supply no content. The combined automatic and explicit selection is
+deduplicated by artifact ID and remains limited to four artifacts. A fifth
+artifact returns `CONTEXT_REVIEWED_ARTIFACT_LIMIT` (422) before any new model call.
+Selection uses the existing resolver for the complete provenance, RBAC,
+injection/redaction and context-budget checks. Source bytes and original
+`reviewedArtifactReferences` are frozen in the existing assembly for native
+planning and restart; idempotent replay does not rediscover prerequisites or
+reread their content. Native task/lease eligibility still checks the current
+dependency graph before work starts.
+
+Explicit `researchEvaluationIds` additionally resolve at most two independently
+evaluated native public-repository records from the same project, as untrusted
+`external_content`. Assemblies freeze `researchReferences`; read/list/replay check
+current original-source RBAC without rereading evidence. Both research references
+and accepted `reviewedArtifactReferences` are reauthorized by the shared frozen
+context access service before worker planning and provider dispatch, including
+restart. Revocation after assembly freeze therefore prevents model I/O.
+See [native metadata research](research-retrieval.md#native-public-repository-metadata-research).

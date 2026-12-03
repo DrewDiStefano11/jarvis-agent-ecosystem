@@ -62,9 +62,14 @@ POLICY_SOURCE_PATHS = (
     "development_agent/request.py",
     "development_agent/context.py",
     "development_agent/coordination.py",
+    "models/development_capacity.py",
     "development_agent/provider.py",
     "development_agent/proposals.py",
     "development_agent/execution.py",
+    "development_agent/native_queue.py",
+    "repositories/task_leases.py",
+    "development_agent/native_validation.py",
+    "models/development_native.py",
     "development_agent/config.py",
     "development_agent/hosted.py",
     "development_agent/review.py",
@@ -117,8 +122,16 @@ POLICY_SOURCE_PATHS = (
     "model_providers/retry.py",
     "model_providers/http.py",
     "model_providers/budget.py",
+    "model_providers/inference_capacity.py",
+    "models/inference_capacity.py",
+    "services/host_resources.py",
+    "models/host_resources.py",
     "model_providers/tool_calls.py",
     "self_build/change_verifier.py",
+    "self_build/applied_source.py",
+    "self_build/commit_service.py",
+    "models/git_applied_source.py",
+    "models/git_commit_authorization.py",
     "source_edit_planning/service.py",
     "source_edit_planning/projection.py",
     "source_mutation/service.py",
@@ -221,7 +234,12 @@ class DevelopmentDispatchService:
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
         # Preview is advisory. admit() repeats this read under the native
         # BEGIN IMMEDIATE fence before reserving source scope atomically.
-        require_independent_scope(session, row, provisional)
+        require_independent_scope(
+            session,
+            row,
+            provisional,
+            maximum_active_tasks=self.app.state.settings.development_max_active_tasks,
+        )
         return row, provisional.model_copy(
             update={"plan_hash": digest(provisional.model_dump(mode="json", exclude={"plan_hash"}))}
         )

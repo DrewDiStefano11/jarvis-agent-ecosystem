@@ -135,6 +135,19 @@ def build_model_router(
             maximum_backoff_seconds=settings.model_retry_maximum_backoff_seconds,
         )
     )
+    from app.model_providers.inference_capacity import InferenceCapacity
+    from app.services.host_resources import sample_host_resources
+
+    capacity = (
+        InferenceCapacity(
+            sessions,
+            maximum=settings.model_inference_max_concurrency,
+            wait_seconds=settings.model_inference_wait_seconds,
+            resources=lambda: sample_host_resources(settings.data_directory).status == "available",
+        )
+        if sessions is not None
+        else None
+    )
     return ModelRouter(
         build_provider_registry(
             settings,
@@ -146,6 +159,7 @@ def build_model_router(
         ),
         retry,
         model_assignments=model_assignments,
+        capacity=capacity,
     )
 
 

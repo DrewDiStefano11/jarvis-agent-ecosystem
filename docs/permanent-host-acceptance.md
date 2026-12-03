@@ -8,6 +8,12 @@ From the configured installation, build the frontend once with `pnpm --dir apps/
 
 The supervisor's optional autostart is **current-user logon**, not a boot service. Ollama is installed and operated separately by the owner. No production application data is changed by the offline acceptance command.
 
+Runtime Doctor also samples the configured database/data volume using the existing
+native CPU, memory and storage probe. Missing measurements, low memory or low storage
+block readiness; transient CPU pressure is degraded. Readings grant no execution or
+concurrency authority, and admission takes a fresh independent sample. Doctor creates
+no storage paths and performs no cleanup or resource-limit changes.
+
 ## Automated acceptance entry point
 
 Run from repository root with the API environment's Python:

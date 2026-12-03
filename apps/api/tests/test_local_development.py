@@ -342,9 +342,11 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
         settings = local_configuration().model_copy(
             update={"worker_enabled": dispatch_mode == "worker"}
         )
-        service = DevelopmentExecutor(
-            app, settings, build_development_router(settings, planning_router(base_url=endpoint))
-        )
+        route = planning_router(base_url=endpoint)
+        route.capacity = app.state.model_router.capacity
+        route.capacity.resources = lambda: True
+        service = DevelopmentExecutor(app, settings, build_development_router(settings, route))
+        assert service.router.capacity is route.capacity
         if dispatch_mode == "worker":
             native_worker = app.state.autonomous_worker_service
             native_worker.development_executor = service
@@ -403,6 +405,7 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
             if dispatch_mode == "worker"
             else await service.execute(*args)
         )
+        assert route.capacity.snapshot().occupiedSlots == 0
         assert result.state == "awaiting_source_approval" and len(calls) == 1
         assert calls[0]["model"] == "coding-model" and "tools" not in calls[0]
         assert authority.lease_token not in json.dumps(calls)
