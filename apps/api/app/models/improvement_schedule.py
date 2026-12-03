@@ -27,6 +27,7 @@ class ImprovementSchedulePolicy(Contract):
     safety_fingerprint: Digest | None = None
     auto_admit: bool = False
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32, strict=True)
+    maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
 
     @model_validator(mode="after")
     def activation(self):
@@ -105,5 +106,6 @@ class ImprovementScheduleStatus(Contract):
     window_end: datetime | None = None
     result: ImprovementScheduleResult | None = None
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32)
+    maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
     refills: tuple[ImprovementScheduleRefill, ...] = Field(default=(), max_length=32)
     pending_refill: ImprovementScheduleRefillIntent | None = None

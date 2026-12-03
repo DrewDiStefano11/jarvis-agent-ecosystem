@@ -522,13 +522,17 @@ async def test_inflight_cancellation_releases_only_native_uncommitted_claims(
     assert (await scheduler.tick(now)).outcome == "selected"
 
 
-def configure_refill(schedule_app, maximum=2):
+def configure_refill(schedule_app, maximum=2, active=1):
     from app.models.improvement_schedule import ImprovementSchedulePolicy
     from tests.test_self_improvement import baseline
 
     app, actor, scheduler, policy, calls, scope = schedule_app
     scheduler.policy = ImprovementSchedulePolicy.model_validate(
-        {**policy.model_dump(), "maximum_admissions_per_cycle": maximum}
+        {
+            **policy.model_dump(),
+            "maximum_admissions_per_cycle": maximum,
+            "maximum_active_tasks": active,
+        }
     )
     first = baseline()
     second = baseline(values=(0, 0), metric="retry_success_rate", category="reliability")
@@ -540,6 +544,60 @@ def configure_refill(schedule_app, maximum=2):
 
     scheduler.source_factory = lambda *_args: Frozen()
     return app, actor, scheduler, calls, scope
+
+
+@pytest.mark.parametrize("value", [0, 5, True, "2", 1.5])
+def test_active_improvement_policy_requires_bounded_integer(value):
+    from pydantic import ValidationError
+
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+
+    with pytest.raises(ValidationError):
+        ImprovementSchedulePolicy(maximum_active_tasks=value)
+
+
+@pytest.mark.asyncio
+async def test_independent_refill_uses_free_slot_while_failed_owner_remains(
+    schedule_app, monkeypatch
+):
+    from app.self_improvement.schedule import ImprovementScheduler
+    from tests.test_self_improvement import baseline
+
+    app, _, scheduler, calls, _ = configure_refill(schedule_app, maximum=3, active=2)
+    original_factory = scheduler.source_factory
+    third = baseline(values=(0, 0), metric="completion_rate", category="planning")
+
+    class ThreeScopes:
+        def collect(self):
+            source, observations = original_factory().collect()
+            return source, (*observations, *third.observations)
+
+    scheduler.source_factory = lambda *_args: ThreeScopes()
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    worker = app.state.task_leases.register_worker("capacity-failure", "capacity-failure")
+    _, lease = app.state.task_leases.acquire_task(worker.id, task_id=first.task_id)
+    app.state.task_leases.fail_task(
+        first.task_id, worker.id, lease.leaseToken, {"code": "FIXTURE"}, retryable=False
+    )
+    monkeypatch.setattr(scheduler.analyzer, "analyze", lambda *a, **k: pytest.fail("reanalysis"))
+    second = await scheduler.tick(now + timedelta(seconds=1))
+    assert second.outcome == "selected" and second.task_id != first.task_id
+    restarted = ImprovementScheduler(
+        app.state.repository,
+        app.state.broker,
+        app.state.identity_service,
+        scheduler.policy,
+        source_factory=lambda *a: pytest.fail("recaptured"),
+        resources=lambda: True,
+    )
+    assert await restarted.tick(now + timedelta(seconds=2)) == second
+    with app.state.repository.session_factory() as session:
+        assert restarted.backlog.backlog.active_scopes_in_session(session)[0] == 2
+    finish_scheduled_task(app, second.task_id)
+    final = await restarted.tick(now + timedelta(seconds=3))
+    assert final.outcome == "selected" and final.task_id not in (first.task_id, second.task_id)
+    assert calls == ["frozen"] and len(scheduler.backlog.backlog.entries()) == 3
 
 
 def finish_scheduled_task(app, task_id):
@@ -752,6 +810,7 @@ async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
         data = response.json()["data"]
         assert data["result"] == first.model_dump(mode="json")
         assert data["maximum_admissions_per_cycle"] == 2
+        assert data["maximum_active_tasks"] == 1
         assert data["refills"][0]["selection"]["entry"]["task_id"] == second.task_id
         tasks = (await client.get("/api/tasks")).json()["data"]
         assert {first.task_id, second.task_id} <= {task["id"] for task in tasks}

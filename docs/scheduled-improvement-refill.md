@@ -2,15 +2,20 @@
 
 The existing API lifecycle polls ImprovementScheduler once per minute. For an
 enabled, independently configured policy with auto_admit=true, a completed analysis
-window can select its next eligible independent proposal when the current native
-improvement task becomes terminal. It reuses the frozen analysis: no recapture,
+window can select its next eligible independent proposal when an admission slot
+is available. It reuses the frozen analysis: no recapture,
 reanalyzing, model request or competing scheduler. The original cycle result stays
 immutable; refill history refers to real native backlog entries and tasks.
 
-maximum_admissions_per_cycle bounds sequential admissions1..32 (default32). This is
-not a worker count or concurrency increase. Setting1 preserves the old single-admission
-window behavior. The active improvement admission limit remains1; retryable failures
-continue to reserve their scope. Duplicate proposals cannot be selected again within
+maximum_admissions_per_cycle bounds admissions1..32 (default32). Setting1 preserves
+the old single-admission window behavior. maximum_active_tasks independently bounds
+active improvement tasks1..4 (strict integer, default1). Configure it in the existing
+JARVIS_IMPROVEMENT_SCHEDULE_JSON policy; scheduling remains disabled by default.
+Retryable failures continue to reserve their scope and slot, while another independent
+proposal can use a free slot. Native transactional admission counts existing owners,
+including earlier policies, before each write; lowering the limit never cancels owners.
+This does not increase worker, inference, development or protected validation limits.
+Duplicate proposals cannot be selected again within
 the same baseline. Empty/drained work stops polling selections for that window.
 Priority/evidence ordering and native active-scope exclusion remain authoritative.
 

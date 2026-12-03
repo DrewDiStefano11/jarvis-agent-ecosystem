@@ -122,10 +122,10 @@ class ImprovementScheduler:
             )
         if admission:
             count, _ = self.backlog.backlog.active_scopes_in_session(session)
-            if count >= 1:
+            if count >= self.policy.maximum_active_tasks:
                 raise DomainError(
                     "IMPROVEMENT_SCHEDULE_WORK_ACTIVE",
-                    "An improvement task is already active.",
+                    "The configured active improvement task limit is reached.",
                     409,
                 )
 
@@ -545,6 +545,7 @@ class ImprovementScheduler:
             window_end=capture.window_end if capture else None,
             result=completed,
             maximum_admissions_per_cycle=self.policy.maximum_admissions_per_cycle,
+            maximum_active_tasks=self.policy.maximum_active_tasks,
             refills=refills,
             pending_refill=pending_refill,
         )

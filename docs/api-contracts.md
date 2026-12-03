@@ -711,8 +711,10 @@ observation is not quota, provider activation, task authority or validation capa
 
 
 Scheduled improvement policy adds maximum_admissions_per_cycle (strict integer1..32,
-default32). This bounds sequential admissions from a frozen analysis window; the
-concurrent active improvement limit remains1. Setting1 retains one-admission window
+default32). This bounds admissions from a frozen analysis window. The independent
+maximum_active_tasks policy is a strict integer1..4 (default1), counts durable native
+owners including retryable failures, and appears in schedule status. It bounds
+admission rather than workers, inference or protected validation. Setting the cycle limit1 retains one-admission window
 behavior. Scheduling and auto_admit remain disabled by default. Existing schedule
 status preserves its original immutable result and adds maximum_admissions_per_cycle,
 refills (bounded native selection history) and pending_refill (original durable intent).

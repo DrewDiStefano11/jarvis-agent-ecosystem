@@ -1,5 +1,25 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## December 3 follow-up — bounded improvement admission
+
+Local branch codex/improvement-admission-capacity-20261203 adds operator-policy
+maximum_active_tasks, strict1..4/default1, independent of development/inference/VM
+capacity. Existing native admission transactions count durable owners, including
+retryable failures; frozen-analysis refill can use another independent free slot.
+Three-scope regression proves cap refusal, failed-owner retention and restart plus
+completion replenishment without recapture/reanalysis.166 scheduler/backlog/learning
+tests pass67.83s; full Ruff629/format and exact4527collection pass3.43s. Independent
+actual-diff review clear. Frontend unchangedfeb503b7: retain280-test/typecheck/ESLint/
+build evidence from0023fdc. No activation or publication of this follow-up.
+
+Hosted CI184 exact02b3f1e run47134315676 passed all11jobs. Measured pytest seconds:
+runtime3856/autonomy1558/models2124/system3032. Longest step31.6% below5638-second
+recorded baseline; runner/fixture variance limits comparison. PR184 evidence updated.
+178/179/185 remain live at last snapshot, no completed failure claimed or retried.
+Continue integration of owned containment2a8c539 and agent commit/publication/research
+work, review exact combined candidate, then batch publication approval. All original
+objectives remain in scope; no merge/permanent-host setup/paid calls authorized.
+
 ## December 3 continuation — published185 and active functional delivery
 
 PR185 published with explicit operator approval at0023fdc1244f8cb5085a649b521ee1fce07a448b;
