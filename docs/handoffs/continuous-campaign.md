@@ -1,5 +1,25 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## December 3 follow-up integration checkpoint
+
+Root branch codex/campaign-followup-20261203 combines schedulera93b665 and reviewed
+owned containment2a8c539 (merge2c91e2b), preserving native authority and quarantine.
+Runtime Doctor now reuses existing read-only host resource sampling on the configured
+database/data volume, reports unknown/low-memory/low-storage blockers and transient
+CPU pressure, and creates/deletes nothing. Final stable57 diagnostics/real-runtime
+tests pass173.90s; independent review clear. Initial run56pass/1failure exposed
+host-dependent metrics in the existing repeat-report test; deterministic native-sample
+fixture repaired that test dependency. Frontend source unchanged; retain280 gates.
+
+PR185 run47143460304 failed only system test
+test_native_preflight_cancellation_and_timeout_remain_quarantined[False];9 independent
+jobs passed, backendaggregate correctly failed. Logs show entered-event timeout
+before the exercised preflight; fixture acquisition wait is50milliseconds. Both exact
+unmodified cases pass locally1.03s. Root investigating deterministic acquisition-delay
+reproduction; do not claim CIgreen or blindly rerun.178/179 still live last snapshot.
+Pipeline/research agents retain isolated uncommitted work; finish their actual effect
+and source-RBAC checks, review, integrate and batch exact publication approval.
+
 ## December 3 follow-up — bounded improvement admission
 
 Local branch codex/improvement-admission-capacity-20261203 adds operator-policy
