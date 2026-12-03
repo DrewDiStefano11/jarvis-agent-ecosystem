@@ -694,3 +694,10 @@ lifetime. Guest verification uses its protected local plan/capsule and the exist
 restricted executor. Delivery never counts as passing execution evidence. See
 [protected guest command delivery](protected-guest-command.md) for remaining host
 composition and acceptance requirements. Runtime registration stays disabled.
+
+The existing restricted guest executor also requires a concrete exclusive durable
+local execution marker before its native authority callback and before any unit
+launch. This is internal protected spool state, not a new HTTP API or execution
+grant. Existing/partial markers and persistence failure refuse replay; the native
+observation/receipt contracts remain authoritative for measured results. See
+[durable guest execution claims](durable-guest-execution-claims.md).
