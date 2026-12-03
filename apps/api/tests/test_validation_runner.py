@@ -14,6 +14,263 @@ from app.validation_runner.catalog import (
 )
 
 
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "signature",
+        "unsigned_resource",
+        "boot",
+        "vm",
+        "owner",
+        "started",
+        "command",
+        "invocation_digest",
+        "missing",
+        "reordered",
+        "duplicate",
+        "populated",
+        "output",
+        "outcome",
+    ],
+)
+def test_authenticated_guest_observations_reject_tamper_and_wrong_lineage(isolation_bundle, attack):
+    from copy import deepcopy
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    changed = deepcopy(expected)
+    observed = list(observations(owner, expected["command_run_id"], selected))
+    if attack in {"boot", "vm"}:
+        changed[attack + "_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+    elif attack == "owner":
+        changed["owner"]["lease_fingerprint"] = "f" * 64
+    elif attack in {"started", "invocation_digest"}:
+        changed["started_digest" if attack == "started" else attack] = "f" * 64
+    elif attack == "command":
+        changed["command_run_id"] = "foreign"
+    elif attack == "missing":
+        observed.pop()
+    elif attack == "reordered":
+        observed.reverse()
+    elif attack == "duplicate":
+        observed[1] = observed[0]
+    elif attack == "populated":
+        observed[0]["populated"] = 1
+    elif attack == "output":
+        observed[0]["output_bytes"] = selected.command.output_limit_bytes
+    signed = seal_observations(
+        changed,
+        observed,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    ).model_dump(mode="json")
+    if attack == "signature":
+        signed["authentication_tag"] = "0" * 64
+    elif attack == "unsigned_resource":
+        signed["observations"][0]["peak_memory_bytes"] += 1
+    elif attack == "outcome":
+        signed["outcome"] = "passed"
+
+    def no_host_key_read():
+        raise AssertionError("invalid observations must never reach receipt signing")
+
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=no_host_key_read,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    now = datetime.now(UTC)
+    with pytest.raises(DomainError, match="reconciliation"):
+        collector.capture(
+            signed,
+            binding=expected,
+            plan=plan,
+            capsule=capsule,
+            started_at=now - timedelta(seconds=1),
+            finished_at=now,
+        )
+
+
+@pytest.mark.parametrize(
+    "change,outcome",
+    [
+        ({"exit_code": 7, "native_result": "exit-code"}, "failed"),
+        ({"exit_code": None, "native_result": "signal"}, "unmeasured"),
+        ({"native_result": "exit-code"}, "unmeasured"),
+        ({"oom_kill": 1}, "unmeasured"),
+        ({"process_limit_events": 1}, "unmeasured"),
+        ({"peak_memory_bytes": 2147483649}, "failed"),
+        (
+            {"exit_code": None, "native_result": "oom-kill", "peak_memory_bytes": 2147483649},
+            "failed",
+        ),
+    ],
+)
+def test_authenticated_guest_outcome_uses_native_exit_and_resources(
+    isolation_bundle, change, outcome
+):
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    observed = list(observations(owner, expected["command_run_id"], selected))
+    observed[0].update(change)
+    signed = seal_observations(
+        expected,
+        observed,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=lambda: b"h" * 32,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    now = datetime.now(UTC)
+    result = collector.capture(
+        signed,
+        binding=expected,
+        plan=plan,
+        capsule=capsule,
+        started_at=now - timedelta(seconds=1),
+        finished_at=now,
+    )
+    assert result.measurement.outcome == outcome
+    if change.get("exit_code", 0) is None:
+        assert result.measurement.exit_code is None
+
+
+def test_native_guest_authenticated_path_requires_exact_original_command(isolation_bundle):
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    executor = object.__new__(ProtectedGuestExecutor)
+    calls = []
+    executor.guard = lambda: calls.append("authority")
+
+    def execute(*args):
+        calls.append("execute")
+        return {"observations": observations(owner, expected["command_run_id"], selected)}
+
+    executor.execute = execute
+    signed = executor.execute_authenticated(
+        plan,
+        capsule,
+        owner,
+        expected["command_run_id"],
+        selected.gate,
+        binding=expected,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        binding_check=lambda checked: calls.append("binding"),
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=lambda: b"h" * 32,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    collector.authenticate(signed, binding=expected, plan=plan, capsule=capsule)
+    assert calls.count("execute") == 1
+    with pytest.raises(DomainError):
+        executor.execute_authenticated(
+            plan,
+            capsule,
+            owner,
+            "foreign",
+            selected.gate,
+            binding=expected,
+            key_id="guest-key",
+            key_provider=lambda: b"g" * 32,
+            binding_check=lambda checked: None,
+        )
+    assert calls.count("execute") == 1
+
+
+def test_authenticated_guest_measurement_consumes_exact_native_observations(isolation_bundle):
+    from datetime import UTC, datetime, timedelta
+
+    from app.development_validation.evidence import ReceiptVerifier
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    binding = dict(
+        enrollment_id="fixture-enrollment",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        boot_id="aaaaaaaa-1234-1234-1234-123456789abc",
+        owner=owner.model_dump(mode="json"),
+        journal_id="journal-fixture",
+        started_digest="a" * 64,
+        capsule_digest=capsule.capsule_digest,
+        execution_plan_hash=plan.execution_plan_hash,
+        command_run_id="command-fixture",
+        gate=selected.gate,
+        invocation_digest=selected.invocation_digest,
+    )
+    from tests.guest_evidence_testkit import observations
+
+    guards = []
+
+    def guard():
+        guards.append(True)
+
+    signed = seal_observations(
+        binding,
+        observations(owner, binding["command_run_id"], selected),
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=guard,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=lambda: b"h" * 32,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: guards.append(checked),
+        authority_check=guard,
+    )
+    started = datetime.now(UTC) - timedelta(seconds=1)
+    receipt = collector.capture(
+        signed,
+        binding=binding,
+        plan=plan,
+        capsule=capsule,
+        started_at=started,
+        finished_at=started + timedelta(seconds=1),
+    )
+    measurement = ReceiptVerifier({("fixture", "host-key"): b"h" * 32}).verify(receipt)
+    assert measurement.outcome == "passed" and measurement.exit_code == 0
+    assert measurement.resources.cpu_time_ms == len(selected.invocations) * 5
+    assert measurement.resources.peak_memory_bytes == 4096
+    assert measurement.output_bytes == len(selected.invocations) * 2
+    assert measurement.task_id == owner.task_id
+    assert len(guards) >= 6
+
+
 @pytest.fixture
 def isolation_bundle():
     from hashlib import sha256

@@ -1,3 +1,36 @@
+# Guest evidence integration validated
+
+#172 merges parent39b0f80d/mainf22aed1; full runner/evidence/journal regression
+suite300 passed/1 existing skip (session45229), frontend typecheck/ESLint/274 tests/
+build (11411), Ruff617 and diff check. Independent integration review found no
+issues. Only ledger conflict resolved; source auto-merged. Commit/push under the
+existing explicit branch approval next; require fresh exact-head CI before merge.
+No execution or production profile activated. Prior checkpoints below are historical.
+
+# Protected guest evidence — active integration checkpoint
+
+Worktree C:/Users/DDistefano/.codex/worktrees/jarvis-validation-handoff/jarvis-agent-ecosystem,
+branch codex/validation-guest-evidence-20261202, head8e4a4faf3db4ae5748da9f9b786575171b69c030,
+merging parent39b0f80d9981918ca995a796e91b7faec56a1531 (mainf22aed1).
+Only this ledger conflicted; source merged automatically. Merge is not committed.
+Next: runner/evidence/journal regression tests, frontend gates, independent review,
+then commit and push existing explicitly approved branch #172. Fresh CI required.
+Guest envelope/host receipt/native journal remain fixture-tested and default-off;
+no production enrollment, channel, key or executable profile is registered.
+Original source slice validation:233 passed/1 skip; frontend271. Current integration
+validation pending. Relevant files: guest_observation model, runner/guest_evidence,
+journal/guest_evidence, protected guest executor, journal consumer and collector policy.
+
+Fresh-head CI observed in progress: #169 run46931817809 head19e9651;
+#170 run46932800807 head60a5058; #171 run46933508059 head39b0f80;
+#174 run46932107279 headb4144cd; #176 run46932809478 head4ea5e77.
+Old runs superseded; do not use old-head checks for merging. #175 run46929183719
+head4e2537d remains in progress. #173/#175 still need parent reconciliation.
+Independent actionable work: protected lifecycle/channel integration and separate
+resource-aware development/inference/test/PR capacity coordination. Physical host
+acceptance blocked externally. Future provider/OSS milestones remain deferred.
+
+# Continuous campaign — authoritative integration checkpoint
 # Continuous campaign — authoritative recovery checkpoint
 
 ## Queued-worker integration validation complete

@@ -415,6 +415,53 @@ class ProtectedGuestExecutor:
             refuse()
         self.command_memory = self.limits.memory_bytes - reserve_guest_memory_bytes
 
+    def execute_authenticated(
+        self,
+        plan,
+        capsule,
+        owner,
+        command_run_id,
+        gate,
+        *,
+        binding,
+        key_id,
+        key_provider,
+        binding_check,
+    ):
+        from app.models.guest_observation import GuestCommandBinding
+        from app.validation_runner.guest_evidence import seal_observations
+
+        expected = GuestCommandBinding.model_validate(binding)
+        selected = next((item for item in describe_invocations(plan) if item.gate == gate), None)
+        if (
+            selected is None
+            or gate == "repository_integrity"
+            or expected.owner != owner
+            or expected.capsule_digest != capsule.capsule_digest
+            or expected.execution_plan_hash != plan.execution_plan_hash
+            or expected.command_run_id != command_run_id
+            or expected.gate != gate
+            or expected.invocation_digest != selected.invocation_digest
+        ):
+            refuse()
+
+        def guard():
+            self.guard()
+            # Protected enrollment/boot/channel and original host command only.
+            # This guard must not accept candidate-supplied enrollment assertions.
+            binding_check(expected)
+
+        guard()
+        measured = self.execute(plan, capsule, owner, command_run_id, gate)
+        guard()
+        return seal_observations(
+            expected,
+            measured["observations"],
+            key_id=key_id,
+            key_provider=key_provider,
+            authority_check=guard,
+        )
+
     def execute(self, plan, capsule, owner, command_run_id, gate):
         if sys.platform != "linux" or os.geteuid() != 0:
             refuse()

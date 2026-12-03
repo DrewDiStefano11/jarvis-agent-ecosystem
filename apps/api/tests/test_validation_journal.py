@@ -403,6 +403,263 @@ def entries(app):
         )
 
 
+@pytest.fixture
+def authenticated_guest_journal(journal):
+    from app.development_validation.planner import digest
+    from app.models.development_validation import FileChange
+    from app.models.validation_isolation import CapsuleFile
+    from app.validation_runner.catalog import describe_invocations
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+    from app.validation_runner.isolation import build_capsule
+    from tests.guest_evidence_testkit import observations
+
+    app, actor, operator, old_service, workspace_id, old_request = journal
+    file = CapsuleFile(
+        path="apps/api/app/example.py", mode="100644", content_digest="a" * 64, byte_count=1
+    )
+
+    def reader(row, session):
+        return old_service.state_reader(row, session).model_copy(
+            update={
+                "changes": (
+                    FileChange(
+                        path=file.path,
+                        before_hash=None,
+                        before_mode=None,
+                        after_hash=file.content_digest,
+                        after_mode=file.mode,
+                    ),
+                )
+            }
+        )
+
+    service = ValidationJournalService(
+        app, state_reader=reader, receipt_verifier=old_service.verifier
+    )
+    plan = service.preview(actor, workspace_id)
+    approval = service.approve(operator, workspace_id, plan.execution_plan_hash)
+    request = old_request.model_copy(
+        update={"expected_plan_hash": plan.execution_plan_hash, "approval_id": approval.approval_id}
+    )
+    snapshot = service.prepare(actor, workspace_id, request)
+    capsule = build_capsule(
+        plan,
+        owner=snapshot.intent.owner,
+        journal_digest=snapshot.digest,
+        native_inventory_digest=digest([file.model_dump(mode="json")]),
+        files=[file],
+    )
+    selected = describe_invocations(plan)[0]
+    command_run = "authenticated-command"
+    for kind in ("step_intent", "step_started"):
+        snapshot = advance(
+            service,
+            actor,
+            workspace_id,
+            request,
+            snapshot,
+            kind,
+            gate=selected.gate,
+            command_run_id=command_run,
+        )
+    binding = dict(
+        enrollment_id="fixture-enrollment",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        boot_id="aaaaaaaa-1234-1234-1234-123456789abc",
+        owner=snapshot.intent.owner.model_dump(mode="json"),
+        journal_id=snapshot.intent.journal_id,
+        started_digest=snapshot.digest,
+        capsule_digest=capsule.capsule_digest,
+        execution_plan_hash=plan.execution_plan_hash,
+        command_run_id=command_run,
+        gate=selected.gate,
+        invocation_digest=selected.invocation_digest,
+    )
+    signed = seal_observations(
+        binding,
+        observations(snapshot.intent.owner, command_run, selected),
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="key-1",
+        key_provider=lambda: KEY,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    return app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector
+
+
+def test_authenticated_guest_result_recovers_after_native_checkpoint_ack_loss(
+    authenticated_guest_journal, monkeypatch
+):
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    acknowledge = service.acknowledge
+
+    def lost_ack(*args):
+        if args[-1].steps and args[-1].steps[-1].state == "measured":
+            raise RuntimeError("lost native acknowledgement")
+        return acknowledge(*args)
+
+    monkeypatch.setattr(service, "acknowledge", lost_ack)
+    with pytest.raises(RuntimeError, match="lost native acknowledgement"):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=signed,
+        )
+    stored = service.read(actor, workspace_id, snapshot.intent.journal_id)
+    assert stored.steps[-1].receipt.measurement.outcome == "passed"
+    count = len(entries(app))
+    restarted = ValidationJournalService(
+        app, state_reader=service.state_reader, receipt_verifier=service.verifier
+    )
+
+    def do_not_resign():
+        raise AssertionError("recovery must retain the original authenticated receipt")
+
+    collector.key_provider = do_not_resign
+    recovered = restarted.consume_guest_observation(
+        actor,
+        workspace_id,
+        request,
+        snapshot.intent.journal_id,
+        collector=collector,
+        binding=binding,
+        capsule=capsule,
+        observation=signed,
+    )
+    assert recovered == stored and len(entries(app)) == count
+    assert restarted._checkpoint(actor, recovered)[0] is not None
+
+
+@pytest.mark.parametrize("attack", ["signature", "started", "stop", "boundary"])
+def test_guest_result_refusal_retains_native_started_intent(authenticated_guest_journal, attack):
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    if attack == "signature":
+        signed = signed.model_copy(update={"authentication_tag": "0" * 64})
+    elif attack == "started":
+        binding = {**binding, "started_digest": "f" * 64}
+    elif attack == "stop":
+        with service.repository.sessions.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+    else:
+
+        def revoked(checked):
+            raise DomainError("GUEST_BOUNDARY_REVOKED", "Boundary enrollment was revoked.", 409)
+
+        collector.boundary_check = revoked
+    count = len(entries(app))
+    with pytest.raises(DomainError):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=signed,
+        )
+    assert len(entries(app)) == count
+    assert service.read(actor, workspace_id, snapshot.intent.journal_id) == snapshot
+    if attack == "signature":
+        recovered = service.reconcile(actor, workspace_id, request, snapshot.intent.journal_id)
+        assert recovered.steps[-1].state == "uncertain" and recovered.steps[-1].receipt is None
+
+
+def test_guest_recovery_rejects_a_second_native_execution_identity(authenticated_guest_journal):
+    from app.validation_runner.guest_evidence import seal_observations
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    measured = service.consume_guest_observation(
+        actor,
+        workspace_id,
+        request,
+        snapshot.intent.journal_id,
+        collector=collector,
+        binding=binding,
+        capsule=capsule,
+        observation=signed,
+    )
+    changed = signed.model_dump(mode="json")["observations"]
+    changed[0]["invocation_id"] = "f" * 32
+    changed[0]["pid"] += 1
+    other = seal_observations(
+        binding,
+        changed,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    )
+    count = len(entries(app))
+    with pytest.raises(DomainError):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=other,
+        )
+    assert service.read(actor, workspace_id, snapshot.intent.journal_id) == measured
+    assert len(entries(app)) == count
+
+
+@pytest.mark.parametrize("revocation", ["stop", "boundary"])
+def test_guest_result_rechecks_revocation_during_host_signing(
+    authenticated_guest_journal, revocation
+):
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    active = [True]
+
+    def boundary(checked):
+        if not active[0]:
+            raise DomainError("GUEST_BOUNDARY_REVOKED", "Boundary enrollment was revoked.", 409)
+
+    def key():
+        if revocation == "stop":
+            with service.repository.sessions.begin() as session:
+                session.get(SystemStateRow, 1).emergency_stop = True
+        else:
+            active[0] = False
+        return KEY
+
+    collector.boundary_check, collector.key_provider = boundary, key
+    count = len(entries(app))
+    with pytest.raises(DomainError):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=signed,
+        )
+    assert len(entries(app)) == count
+    assert service.read(actor, workspace_id, snapshot.intent.journal_id) == snapshot
+
+
 def advance(service, actor, workspace_id, request, snapshot, kind, **fields):
     return service.advance(
         actor,

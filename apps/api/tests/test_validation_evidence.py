@@ -88,6 +88,24 @@ def test_authenticated_measurement_and_missing_gate():
     assert assess(plan, []).missing == ("repository_integrity",)
 
 
+def test_legacy_receipt_shape_and_native_provenance_authentication():
+    plan = build_execution_plan(state())
+    legacy = receipt(plan)
+    raw = legacy.model_dump(mode="json")
+    assert "native_observation_digest" not in raw["measurement"]
+    verifier = ReceiptVerifier({("fixture", "key-1"): KEY})
+    assert verifier.verify(SignedReceipt.model_validate(raw)) == legacy.measurement
+    tampered = legacy.model_copy(
+        update={
+            "measurement": legacy.measurement.model_copy(
+                update={"native_observation_digest": "a" * 64}
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="unauthenticated"):
+        verifier.verify(tampered)
+
+
 def test_full_publication_requires_every_exact_suite():
     plan = build_execution_plan(state(), boundary="publication")
     values = [receipt(plan, c, sequence=i + 1) for i, c in enumerate(plan.commands)]
