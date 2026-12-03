@@ -76,6 +76,7 @@ class CoordinatorService:
         task_leases=None,
         *,
         settings=None,
+        context_access=None,
         heartbeat_interval_seconds: int = 15,
         lease_seconds: int = 60,
     ):
@@ -85,10 +86,13 @@ class CoordinatorService:
         self.runtime = runtime
         self.router = router
         self.settings = settings
+        self.context_access = context_access
         self.task_leases = task_leases
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.lease_seconds = lease_seconds
-        self.decomposition = DecompositionService(tasks, identities, router, settings=settings)
+        self.decomposition = DecompositionService(
+            tasks, identities, router, settings=settings, context_access=context_access
+        )
         self.authorizer = IdentityRuntimeAuthorizer(identities)
         self.verifier = NodeVerifier(self)
 
@@ -125,6 +129,9 @@ class CoordinatorService:
                     "COORDINATION_CONTEXT_REQUIRED", "Grounded task context is required.", 409
                 )
             context = ContextAssembly.model_validate(context_row.payload)
+            from app.context.access import authorize_frozen_context
+
+            authorize_frozen_context(self.context_access, actor.actor_id, context)
             if context.status != "completed" or context.modelRequest is None:
                 raise DomainError(
                     "COORDINATION_CONTEXT_REQUIRED", "Completed grounded context is required.", 409
@@ -270,7 +277,7 @@ class CoordinatorService:
         )
         if node is None:
             return self._required(record.id)
-        graph = self.decomposition.current(record.taskId)
+        graph = self.decomposition.current(record.taskId, actor_id=actor.actor_id)
         assert graph is not None
         planned = next(item for item in graph.subtasks if item.id == node.subtaskId)
         try:
@@ -288,7 +295,10 @@ class CoordinatorService:
             result = await self._call_with_heartbeat(
                 fence,
                 self._specialist_call(
-                    record, planned, **self.dispatch_options(record.id, fence, actor)
+                    record,
+                    planned,
+                    actor_id=actor.actor_id,
+                    **self.dispatch_options(record.id, fence, actor),
                 ),
             )
             expected = set(planned.completionCriteria)
@@ -354,7 +364,7 @@ class CoordinatorService:
         if checkpoint is not None:
             metadata = checkpoint.metadata
             result = self._validated_checkpoint(checkpoint, SpecialistResult)
-            graph = self.decomposition.current(record.taskId)
+            graph = self.decomposition.current(record.taskId, actor_id=actor.actor_id)
             planned = next(item for item in graph.subtasks if item.id == node.subtaskId)
             if set(result.completionCriteriaSatisfied) != set(planned.completionCriteria):
                 raise DomainError(
@@ -750,7 +760,7 @@ class CoordinatorService:
             return
 
     async def _specialist_call(
-        self, record, planned: PlannedSubtask, *, before_dispatch=None
+        self, record, planned: PlannedSubtask, *, before_dispatch=None, actor_id=None
     ) -> SpecialistResult:
         dependencies = {
             node.key: node.resultSummary
@@ -760,7 +770,8 @@ class CoordinatorService:
         payload = {
             "subtaskId": planned.id,
             "context": self.decomposition._context(
-                record.taskId, self.decomposition.current(record.taskId).contextAssemblyId
+                record.taskId,
+                self.decomposition.current(record.taskId, actor_id=actor_id).contextAssemblyId,
             ).modelRequest.model_dump(mode="json"),
             "title": planned.title,
             "description": planned.description,
@@ -846,11 +857,17 @@ class CoordinatorService:
         return response
 
     def dispatch_options(self, record_id, fence, actor):
-        if not planning_requirements(self.settings).allow_remote:
+        remote = planning_requirements(self.settings).allow_remote
+        record = self._required(record_id)
+        graph = self.decomposition.current(record.taskId, actor_id=actor.actor_id)
+        assembly = self.decomposition._context(record.taskId, graph.contextAssemblyId)
+        if not remote and not (assembly.reviewedArtifactReferences or assembly.researchReferences):
             return {}
 
         async def before_dispatch(provider_name, model):
-            if not planning_dispatch_allowed(self.settings, self.router.registry, provider_name):
+            if remote and not planning_dispatch_allowed(
+                self.settings, self.router.registry, provider_name
+            ):
                 raise DomainError(
                     "COORDINATION_CLOUD_DISABLED",
                     "Current routing authority refuses this dispatch.",

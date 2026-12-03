@@ -151,3 +151,12 @@ injection/redaction and context-budget checks. Source bytes and original
 planning and restart; idempotent replay does not rediscover prerequisites or
 reread their content. Native task/lease eligibility still checks the current
 dependency graph before work starts.
+
+Explicit `researchEvaluationIds` additionally resolve at most two independently
+evaluated native public-repository records from the same project, as untrusted
+`external_content`. Assemblies freeze `researchReferences`; read/list/replay check
+current original-source RBAC without rereading evidence. Both research references
+and accepted `reviewedArtifactReferences` are reauthorized by the shared frozen
+context access service before worker planning and provider dispatch, including
+restart. Revocation after assembly freeze therefore prevents model I/O.
+See [native metadata research](research-retrieval.md#native-public-repository-metadata-research).

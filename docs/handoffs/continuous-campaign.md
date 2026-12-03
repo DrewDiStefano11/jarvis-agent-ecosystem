@@ -1,5 +1,37 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## December 3 � native metadata research candidate validated
+
+Isolated branch `codex/native-github-research-20261203` in `.worktrees/dec3-knowledge`
+based on 0023fdc, with reviewed transport 0d02def integrated. Implements actual
+native approved anonymous public-GitHub metadata research, pinned Git evidence,
+independent evaluation/rejection cache and existing context/planning/accepted
+Library composition. Reuses native task/run/attempt/lease/checkpoint/audit/outbox
+and append-only ImprovementRecordRow; no new database or orchestration.
+Distinct research permissions, independent exact-hash approvals, observed core/search
+quotas, audit-proved bounded history and durable uncertain intents own authority.
+Research remains disabled; no outbound requests/keys/clone/install/external code.
+Host activation/physical acceptance and whole Phase J remain outstanding.
+
+Independent review repaired lifetime quota exhaustion, proof-before-filtering,
+global reservation serialization, inaccessible/bounded cache selection and missing
+frozen-source authorization. Shared source RBAC now rechecks original research and
+accepted-artifact tasks before worker/critic/decomposition/coordinator dispatch,
+including local dispatch, read/replay and recovery. Actual native/caller identities
+are explicit; unavailable authority fails closed. Existing Library acceptance
+retains prior-model-output trust; research text stays untrusted external content.
+
+Final isolated affected suite: 336 passed in 295.72s, timeout 300, JUnit
+`%TEMP%/jarvis-github-research-final2.xml`; no failures/skips. Covers nine native
+research/coordination/verification/hosted/decomposition/worker/review/context files.
+CI-exact Ruff lint/format pass for 635 files; diff check and exact 4,554-test collection with
+complete shard coverage pass. Frontend tree remains
+feb503b760645b1494d29657409f8b4cff9a52d5; retain existing 280 frontend gates, not a new run.
+Independent final review is clear. Earlier 203 affected/18 focused and 183 transport
+checks are retained supporting evidence; stopped fixture-adapter signature runs
+are not passing evidence. Source stable throughout the final 336-test run. No push.
+
+
 ## December 3 continuation — published185 and active functional delivery
 
 PR185 published with explicit operator approval at0023fdc1244f8cb5085a649b521ee1fce07a448b;

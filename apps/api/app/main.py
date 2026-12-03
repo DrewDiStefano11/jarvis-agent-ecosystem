@@ -404,6 +404,16 @@ def create_app(
     app.state.result_review_service = ResultReviewService(
         session_factory, app.state.identity_service, app.state.agent_runtime_service, task_leases
     )
+    from app.research.execution import RepositoryResearchService
+    from app.research.router import router as research_router
+
+    app.state.repository_research_service = RepositoryResearchService(app)
+    from app.context.access import FrozenContextAccess
+
+    app.state.frozen_context_access = FrozenContextAccess(
+        app.state.result_review_service, app.state.repository_research_service
+    )
+    app.include_router(research_router)
     app.include_router(result_review_router)
     from app.goal_planning.router import router as goal_planning_router
     from app.goal_planning.service import GoalPlanningService
@@ -416,6 +426,7 @@ def create_app(
         task_leases=task_leases,
         runtime=app.state.agent_runtime_service,
         router=app.state.model_router,
+        context_access=app.state.frozen_context_access,
     )
     app.state.coordinator_service = CoordinatorService(
         repository,
@@ -424,6 +435,7 @@ def create_app(
         app.state.model_router,
         task_leases,
         settings=settings,
+        context_access=app.state.frozen_context_access,
         heartbeat_interval_seconds=settings.autonomous_worker_heartbeat_interval_seconds,
         lease_seconds=settings.autonomous_worker_lease_seconds,
     )
@@ -537,7 +549,13 @@ def create_app(
             )
         response = await call_next(request)
         if request.url.path.startswith(
-            ("/api/results", "/api/goal-planning", "/api/context/assemblies")
+            (
+                "/api/results",
+                "/api/goal-planning",
+                "/api/context/assemblies",
+                "/api/research/github",
+                "/api/tasks/",
+            )
         ):
             response.headers["Cache-Control"] = "no-store"
         if (
@@ -1176,7 +1194,10 @@ def create_app(
             if x_jarvis_actor_id is not None
             else None
         )
-        return ApiResponse(data=app.state.result_review_service.visible_contexts(actor, items))
+        items = app.state.result_review_service.visible_contexts(actor, items)
+        return ApiResponse(
+            data=app.state.repository_research_service.visible_contexts(actor, items)
+        )
 
     @app.get(
         "/api/context/assemblies/{assembly_id}",
@@ -1187,15 +1208,13 @@ def create_app(
         x_jarvis_actor_id: Annotated[str | None, Header(alias="X-Jarvis-Actor-Id")] = None,
     ) -> ApiResponse:
         item = repository.require(repository.context_assemblies, assembly_id, "context_assembly")
-        if item.reviewedArtifactReferences:
+        if item.reviewedArtifactReferences or item.researchReferences:
             actor = (
                 app.state.agent_runtime_service.authenticate_actor(x_jarvis_actor_id).actor_id
                 if x_jarvis_actor_id is not None
                 else None
             )
-            app.state.result_review_service.authorize_context_references(
-                actor, item.reviewedArtifactReferences
-            )
+            app.state.frozen_context_access.authorize(actor, item)
         return ApiResponse(data=item)
 
     @app.post(
@@ -1261,11 +1280,9 @@ def create_app(
         )
         if replay is not None:
             assembly = ContextAssembly.model_validate(replay)
-            if assembly.reviewedArtifactReferences:
+            if assembly.reviewedArtifactReferences or assembly.researchReferences:
                 reader = app.state.agent_runtime_service.authenticate_actor(x_jarvis_actor_id)
-                app.state.result_review_service.authorize_context_references(
-                    reader.actor_id, assembly.reviewedArtifactReferences
-                )
+                app.state.frozen_context_access.authorize(reader.actor_id, assembly)
             replay_task = repository.get_task_durable(assembly.taskId)
             if (
                 body.executionBudget is None
@@ -1282,7 +1299,8 @@ def create_app(
                     app.state.identity_service,
                     app.state.model_router,
                     settings=settings,
-                ).prepare(assembly.taskId, assembly.id)
+                    context_access=app.state.frozen_context_access,
+                ).prepare(assembly.taskId, assembly.id, actor_id=x_jarvis_actor_id)
                 await broker.dispatch_pending()
             return ApiResponse(data=assembly)
 
@@ -1302,6 +1320,11 @@ def create_app(
                     settings.context_cross_project_allowed
                     and body.policy.crossProjectContextAllowed
                 ),
+            )
+        )
+        research_sources, research_references = (
+            app.state.repository_research_service.context_sources(
+                actor_id, body.researchEvaluationIds, task.id
             )
         )
 
@@ -1339,9 +1362,11 @@ def create_app(
         )
         body.sources.extend(system_sources)
         body.sources.extend(reviewed_sources)
+        body.sources.extend(research_sources)
 
         item = context_assembler.assemble(task, body)
         item.reviewedArtifactReferences = reviewed_references
+        item.researchReferences = research_references
         if item.executionBudget is not None:
             providers = direct_providers(app.state.model_router)
             if not providers:
@@ -1385,7 +1410,8 @@ def create_app(
                     app.state.identity_service,
                     app.state.model_router,
                     settings=settings,
-                ).prepare(task.id, existing.id)
+                    context_access=app.state.frozen_context_access,
+                ).prepare(task.id, existing.id, actor_id=actor_id)
             completion = idempotency_result(
                 request,
                 idempotency_key,
@@ -1452,8 +1478,12 @@ def create_app(
             }
         ):
             await DecompositionService(
-                repository, app.state.identity_service, app.state.model_router, settings=settings
-            ).prepare(task.id, item.id)
+                repository,
+                app.state.identity_service,
+                app.state.model_router,
+                settings=settings,
+                context_access=app.state.frozen_context_access,
+            ).prepare(task.id, item.id, actor_id=actor_id)
             await broker.dispatch_pending()
         return ApiResponse(data=item)
 
