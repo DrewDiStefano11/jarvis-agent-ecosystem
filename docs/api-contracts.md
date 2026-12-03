@@ -895,3 +895,17 @@ One immutable native audit/outbox receipt and runtime command identity own atomi
 replay/restart. No ModelExecution, Library artifact, merge, execution or physical
 capacity release is invented. Receipt flags `automatic_merge_allowed`,
 `current_validation_claimed` and `physical_capacity_released` remain false.
+
+
+POST /api/results/native-publications/{workspace_id}/{publication_id}/observe
+accepts only expected_delivery_digest. It requires the configured independent
+operator, current native review/source read permissions and distinct task-scoped
+self_build.github.observe. It verifies acknowledged queue/C/review lineage and
+current repository/broker/profile scope, then performs one bounded30-second
+GET-only collection with permission/stop/profile guards before and after I/O.
+It works after lease release and accepted/rejected result finalization without
+restoring execution authority or reusing an expired execution approval. Output
+contains fresh bounded PR metadata and the frozen delivered commit; stale/wrong
+PR/repository/base scope refuses. It does not persist observations into the
+execution journal, claim current B validation, release capacity, authorize merge
+or start a background watcher. Default unconfigured publication remains closed.

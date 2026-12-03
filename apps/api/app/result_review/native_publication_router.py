@@ -7,6 +7,10 @@ from fastapi import APIRouter, Depends, Request
 from app.agent_runtime.authorization import RuntimeActorContext
 from app.core.errors import DomainError
 from app.models.domain import TypedApiResponse
+from app.models.native_publication_observation import (
+    NativePublicationObservation,
+    ObserveNativePublication,
+)
 from app.models.native_publication_review import (
     NativePublicationReviewItem,
     NativePublicationReviewReceipt,
@@ -27,6 +31,22 @@ def configured_operator(request: Request):
 
 
 Operator = Annotated[RuntimeActorContext, Depends(configured_operator)]
+
+
+@router.post(
+    "/{workspace_id}/{publication_id}/observe",
+    response_model=TypedApiResponse[NativePublicationObservation],
+)
+def observe(
+    workspace_id: Identifier,
+    publication_id: Identifier,
+    body: ObserveNativePublication,
+    request: Request,
+    actor: Operator,
+):
+    from app.result_review.post_publication import observe as collect
+
+    return TypedApiResponse(data=collect(request.app, actor, workspace_id, publication_id, body))
 
 
 @router.get(
