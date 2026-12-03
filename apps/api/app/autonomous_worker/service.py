@@ -161,15 +161,15 @@ class AutonomousWorkerService:
     ):
         self.validate_enabled()
         actor = self.runtime.authenticate_actor(self.settings.autonomous_worker_actor_id)
-        if self.development_executor is not None and task_id is None:
-            development = await self.development_executor.run_once(worker_id, actor)
-            if development is not None:
-                return development
-        if self.tool_executor is not None and task_id is None:
-            tool_result = await self.tool_executor.run_once(worker_id, actor)
-            if tool_result is not None:
-                return tool_result
         try:
+            if self.development_executor is not None and task_id is None:
+                development = await self.development_executor.run_once(worker_id, actor)
+                if development is not None:
+                    return development
+            if self.tool_executor is not None and task_id is None:
+                tool_result = await self.tool_executor.run_once(worker_id, actor)
+                if tool_result is not None:
+                    return tool_result
             if self._recover_pre_execution_pause(worker_id, actor, task_id):
                 return None
             recovered = await self._recover_finalization(worker_id, actor, task_id)

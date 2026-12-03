@@ -50,6 +50,7 @@ export interface ModelExecution {
   createdAt: string; completedAt: string | null
 }
 export interface AutonomousStatus {
+  inferenceMetrics?: {status:'available'|'unavailable';scope:'native_planning_review';windowStartedAt:string|null;observedAt:string|null;executionCount:number|null;completedExecutionCount:number|null;failedExecutionCount:number|null;recordedRequestCount:number|null;recordedInputTokens:number|null;recordedOutputTokens:number|null;unknownUsageExecutionCount:number|null;meanRecordedLatencyMs:number|null;latencyExecutionCount:number|null;successfulExecutionRate:number|null}
   enabled: boolean; modelExecutionMode: string; status: string; reasonCode: string | null
   workerActorId: string | null
   activeExecutionCount: number; queuedEligibleRuntimeCount: number; completedExecutionCount: number

@@ -158,8 +158,9 @@ def test_executor_checks_current_endpoint_against_independent_admission():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expired_authority", ["budget", "creation_approval"])
 async def test_expired_queued_admission_does_not_starve_next_native_planning_task(
-    development, monkeypatch
+    development, monkeypatch, expired_authority
 ):
     import json
     from datetime import datetime, timedelta
@@ -231,7 +232,22 @@ async def test_expired_queued_admission_does_not_starve_next_native_planning_tas
         def now(cls, tz=None):
             return datetime.now(tz) + timedelta(hours=1)
 
-    monkeypatch.setattr(dispatch_module, "datetime", ExpiredClock)
+    if expired_authority == "budget":
+        monkeypatch.setattr(dispatch_module, "datetime", ExpiredClock)
+    else:
+        from app.db.models import AuditEventRow
+
+        # Expire only the creation approval; keep the native lease and
+        # independently timed development budget live.
+        with app.state.repository.session_factory.begin() as session:
+            event = session.get(AuditEventRow, authority.approval_id)
+            event.payload = {
+                **event.payload,
+                "payload": {
+                    **event.payload["payload"],
+                    "expiresAt": "2000-01-01T00:00:00+00:00",
+                },
+            }
     result = await app.state.autonomous_worker_service.run_once(authority.worker_id)
     assert result.taskId == second.id
     assert (target / "source.py").read_bytes() == b"value = 1\n"
@@ -594,3 +610,25 @@ async def test_native_ollama_cloud_names_are_refused_before_any_http_client(
     engine = OllamaProvider(default_model=model, execution_mode=mode, capabilities=CAPABILITIES)
     with pytest.raises(ProviderExecutionDisabledError):
         await engine.execute(request(model=model))
+
+
+@pytest.mark.asyncio
+async def test_queued_development_emergency_stop_is_normalized_without_stopping_polling():
+    from app.autonomous_worker.__main__ import _run_once_resilient
+    from app.autonomous_worker.errors import AutonomousWorkerError
+    from app.autonomous_worker.service import AutonomousWorkerService
+
+    class StoppedDevelopment:
+        async def run_once(self, worker_id, actor):
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "Stopped", status_code=423)
+
+    service = object.__new__(AutonomousWorkerService)
+    service.validate_enabled = lambda: None
+    service.settings = SimpleNamespace(autonomous_worker_actor_id="actor")
+    service.runtime = SimpleNamespace(authenticate_actor=lambda _: object())
+    service.development_executor = StoppedDevelopment()
+    with pytest.raises(AutonomousWorkerError) as error:
+        await service.run_once("worker")
+    assert error.value.code == "EXECUTION_EMERGENCY_STOPPED"
+    for _ in range(2):
+        assert await _run_once_resilient(service, "worker") is None
