@@ -690,3 +690,43 @@ status preserves its original immutable result and adds maximum_admissions_per_c
 refills (bounded native selection history) and pending_refill (original durable intent).
 Each result refers to the same frozen capture/baseline; task.created audit/outbox,
 Task HTTP/snapshot/event contracts and source/development approvals are reused.
+Protected validation result transport has no new HTTP endpoint. Internal
+`ValidationJournalService.receive_guest_observation` preflights current native
+journal authority, receives one fixed Hyper-V/VSOCK signed observation and reuses
+`consume_guest_observation` for HMAC, exact binding, receipt and checkpoint recovery.
+Transport failure is `GUEST_CHANNEL_UNAVAILABLE`; it grants no execution authority.
+The optional signed measurement guest_binding_digest binds complete guest command
+identity for no-I/O recovery and is omitted when absent, preserving legacy receipt
+signatures. Existing HTTP endpoints and response envelopes are unchanged.
+
+Protected original-command delivery also has no HTTP importer. Internal
+`ValidationJournalService.dispatch_guest_command` requires an acknowledged started
+step, exact current native authority, matching original capsule and protected
+enrollment. It appends a one-shot dispatch claim to audit/outbox before fixed native
+socket I/O; a claimed or uncertain command cannot be resent after restart.
+`SignedGuestCommand` contains only the exact binding, fixed action and short signed
+lifetime. Guest verification uses its protected local plan/capsule and the existing
+restricted executor. Delivery never counts as passing execution evidence. See
+[protected guest command delivery](protected-guest-command.md) for remaining host
+composition and acceptance requirements. Runtime registration stays disabled.
+
+The existing restricted guest executor also requires a concrete exclusive durable
+local execution marker before its native authority callback and before any unit
+launch. This is internal protected spool state, not a new HTTP API or execution
+grant. Existing/partial markers and persistence failure refuse replay; the native
+observation/receipt contracts remain authoritative for measured results. See
+[durable guest execution claims](durable-guest-execution-claims.md).
+
+SignedGuestCommand adds optional execution_deadline to its internal signed
+contract. Absent values are omitted to preserve historical signatures; executable
+commands require a present, current bound derived by the host from original native
+lease/approval/run records. Guest whole-command and final kernel runtime limits
+consume that signed bound. Existing HTTP envelopes and public activation controls
+are unchanged. See [native execution deadline](guest-execution-authority-deadline.md).
+
+Internal `SourceCapsule` adds optional `execution_plan`, omitted when absent so
+historical capsule serialization stays compatible. Native freezing includes the
+approved plan. The authenticated media bootstrap requires it, verifies the signed
+host identity and capsule digest before use, and retains the original execution
+deadline. It introduces no HTTP endpoint or activation permission. See
+[native source capsule handoff](native-source-capsules.md).

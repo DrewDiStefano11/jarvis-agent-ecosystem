@@ -173,6 +173,7 @@ def build_execution_plan(state, **derivation):
     from app.validation_runner import catalog
 
     validation = plan_validation(state, **derivation)
+    root = Path(__file__).resolve().parents[1]
     policy = digest(
         {
             "version": "jarvis-validation-collector-v1",
@@ -181,6 +182,25 @@ def build_execution_plan(state, **derivation):
                 + Path(validation_execution.__file__).read_text(encoding="utf-8").encode()
                 + Path(catalog.__file__).read_text(encoding="utf-8").encode()
                 + Path(validation_runner.__file__).read_text(encoding="utf-8").encode()
+                + b"".join(
+                    (root / name).read_text(encoding="utf-8").encode()
+                    for name in (
+                        "models/guest_observation.py",
+                        "models/validation_execution.py",
+                        "validation_runner/guest_evidence.py",
+                        "validation_runner/guest_channel.py",
+                        "validation_runner/guest_command.py",
+                        "validation_runner/guest_systemd.py",
+                        "validation_journal/guest_evidence.py",
+                        "validation_journal/guest_command.py",
+                        "validation_runner/collector.py",
+                        "self_build/native_validation_state.py",
+                        "validation_runner/source_transfer.py",
+                        "validation_runner/media.py",
+                        "validation_runner/isolation.py",
+                        "models/validation_isolation.py",
+                    )
+                )
             ).hexdigest(),
         }
     )

@@ -16,7 +16,7 @@ class NativeValidationStateReader:
         self.service = native_service
         self.command_for_workspace = command_for_workspace
 
-    def capture(self, actor, workspace_id, command_id):
+    def capture(self, actor, workspace_id, command_id, *, finalize=None):
         def captured(preview, history, program, guard):
             record = history.current
             proposal = record.plan.preparation.plan.proposal
@@ -50,7 +50,8 @@ class NativeValidationStateReader:
                 ),
             )
             guard()
-            return value
+            # Trusted finalization remains inside all original native pins.
+            return value if finalize is None else finalize(value, history, preview, guard)
 
         return inspect_recovery(self.service, actor, workspace_id, command_id, finalize=captured)
 

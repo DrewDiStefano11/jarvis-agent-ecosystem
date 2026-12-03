@@ -6,11 +6,13 @@ module is not deployed or registered and emits no authenticated host receipts.
 It is never an alternative to the required Hyper-V VM/acceptance boundary.
 """
 
+import json
 import os
 import re
 import select
 import sys
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -23,6 +25,7 @@ from app.self_build.git_process import limited_process
 from app.tool_execution.filesystem import open_directory, open_file, read_bytes
 from app.validation_runner.catalog import describe_invocations
 from app.validation_runner.isolation import verify_capsule
+from app.validation_runner.source_transfer import verify_linux_guest_source
 
 UNIT = re.compile(r"jarvis-validation-[a-f0-9]{32}\.service")
 SHOW_FIELDS = (
@@ -94,7 +97,15 @@ class NativeSystemdControl:
         self.cleanup_guard = cleanup_authority_check
         self.command_guard = command_authority_check
 
-    def invoke(self, program, arguments, *, expected_return_codes=(0,), maintenance_unit=None):
+    def invoke(
+        self,
+        program,
+        arguments,
+        *,
+        expected_return_codes=(0,),
+        maintenance_unit=None,
+        execution_deadline=None,
+    ):
         if sys.platform != "linux" or os.geteuid() != 0:
             refuse()
         if program == "ctl":
@@ -108,6 +119,7 @@ class NativeSystemdControl:
         elif program != "run" or maintenance_unit is not None:
             refuse()
         guard = self.guard
+        process_started = False
         if maintenance_unit is not None:
             if (
                 program != "ctl"
@@ -119,12 +131,33 @@ class NativeSystemdControl:
             def guard():
                 self.cleanup_guard(maintenance_unit)
         elif program == "run":
+            runtimes = [
+                value for value in arguments if value.startswith("--property=RuntimeMaxSec=")
+            ]
+            if len(runtimes) != 1 or not re.fullmatch(
+                r"--property=RuntimeMaxSec=[1-9][0-9]{0,3}", runtimes[0]
+            ):
+                refuse()
+            kernel_seconds = int(runtimes[0].split("=", 2)[2])
+            if kernel_seconds > 3600:
+                refuse()
+
+            def budget():
+                if (
+                    type(execution_deadline) not in (int, float)
+                    or not 0 < execution_deadline - monotonic() <= 3600
+                ):
+                    refuse()
+                if not process_started and kernel_seconds > execution_deadline - monotonic():
+                    refuse()  # Do not start a stale kernel timeout after setup delay.
 
             def guard():
+                budget()
                 self.guard()
                 # Must compare the exact generated command against the original
                 # authenticated host request; no model-selected root CLI exists.
                 self.command_guard(tuple(arguments))
+                budget()
 
         guard()
         path, image_digest = self.programs[program]
@@ -155,6 +188,7 @@ class NativeSystemdControl:
             with limited_process(
                 [str(path), *arguments], cwd="/", env=env, authority_check=guard, launch=launch
             ) as process:
+                process_started = True
                 threads = [
                     Thread(target=drain, args=(pipe, retain), daemon=True)
                     for pipe, retain in ((process.stdout, True), (process.stderr, False))
@@ -383,6 +417,109 @@ def kernel_cgroup_metrics(unit, *, memory_bytes, process_count, cpu_count):
         }
 
 
+def _persist_execution_claim(directory, name, content, guard):
+    """Exclusive native file + parent fsync. Existing/partial records never resume."""
+    if (
+        directory.fd is None
+        or not re.fullmatch(r"\.jarvis-command-[a-f0-9]{64}", name)
+        or type(content) is not bytes
+        or not 1 <= len(content) <= 8192
+    ):
+        refuse()
+    guard()
+    try:
+        with open_file(directory, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, internal=True) as fd:
+            remaining = memoryview(content)
+            while remaining:
+                guard()
+                count = os.write(fd, remaining)
+                if count <= 0:
+                    refuse()
+                remaining = remaining[count:]
+            guard()
+            os.fsync(fd)
+            guard()
+            os.fsync(directory.fd)
+            guard()
+    except OSError:
+        # Never unlink an uncertain claim, including disk/sync/acknowledgment loss.
+        refuse()
+
+
+def claim_execution_once(spool, owner, command_run_id, selected, *, authority_check):
+    """Concrete guest-local replay fence, not an approval or execution receipt."""
+    from app.models.validation_journal import JournalOwner
+    from app.models.validation_runner import GateInvocation
+
+    if sys.platform != "linux" or os.geteuid() != 0:
+        refuse()
+    authority_check()
+    try:
+        owner = JournalOwner.model_validate(owner.model_dump(mode="json"))
+        selected = GateInvocation.model_validate(selected.model_dump(mode="json"))
+        if (
+            type(command_run_id) is not str
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", command_run_id)
+            or selected.gate == "repository_integrity"
+            or selected.gate != selected.command.gate
+            or digest(selected.model_dump(mode="json", exclude={"invocation_digest"}))
+            != selected.invocation_digest
+        ):
+            refuse()
+        spool = Path(spool)
+        guest_path(str(spool))
+        if not spool.is_absolute() or spool == Path("/"):
+            refuse()
+        # Filename excludes mutable plan/gate/boot so none can hide a prior claim.
+        identity = {"owner": owner.model_dump(mode="json"), "command_run_id": command_run_id}
+        name = ".jarvis-command-" + digest(identity)
+        content = json.dumps(
+            {
+                "version": "1.0",
+                "state": "claimed",
+                **identity,
+                "execution_plan_hash": selected.execution_plan_hash,
+                "invocation_digest": selected.invocation_digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        with ExitStack() as stack:
+            parent = None
+            for path in (*reversed(spool.parents), spool):
+                parent = open_directory(
+                    stack, path, parent=parent, leaf=path.name if parent else None, internal=True
+                )
+                info = os.fstat(parent.fd)
+                if info.st_uid != 0 or info.st_mode & 0o022:
+                    refuse()
+            _persist_execution_claim(parent, name, content, authority_check)
+    except (OSError, ValueError, TypeError, AttributeError):
+        refuse()
+
+
+def execution_budget_deadline(execution_deadline, maximum_seconds):
+    """A signed UTC bound becomes a conservative monotonic whole-command cap."""
+    start = monotonic()
+    try:
+        if (
+            execution_deadline is None
+            or execution_deadline.tzinfo is None
+            or execution_deadline.utcoffset() is None
+        ):
+            refuse()
+        remaining = (execution_deadline - datetime.now(UTC)).total_seconds()
+        if (
+            not 0 < remaining <= 3600
+            or type(maximum_seconds) is not int
+            or not 1 <= maximum_seconds <= 3600
+        ):
+            refuse()
+        return start + min(remaining, maximum_seconds)
+    except (TypeError, AttributeError, ValueError):
+        refuse()
+
+
 class ProtectedGuestExecutor:
     def __init__(
         self,
@@ -415,7 +552,58 @@ class ProtectedGuestExecutor:
             refuse()
         self.command_memory = self.limits.memory_bytes - reserve_guest_memory_bytes
 
-    def execute(self, plan, capsule, owner, command_run_id, gate):
+    def execute_authenticated(
+        self,
+        plan,
+        capsule,
+        owner,
+        command_run_id,
+        gate,
+        *,
+        binding,
+        key_id,
+        key_provider,
+        binding_check,
+        execution_deadline=None,
+    ):
+        from app.models.guest_observation import GuestCommandBinding
+        from app.validation_runner.guest_evidence import seal_observations
+
+        expected = GuestCommandBinding.model_validate(binding)
+        selected = next((item for item in describe_invocations(plan) if item.gate == gate), None)
+        if (
+            selected is None
+            or gate == "repository_integrity"
+            or expected.owner != owner
+            or expected.capsule_digest != capsule.capsule_digest
+            or expected.execution_plan_hash != plan.execution_plan_hash
+            or expected.command_run_id != command_run_id
+            or expected.gate != gate
+            or expected.invocation_digest != selected.invocation_digest
+        ):
+            refuse()
+
+        def guard():
+            self.guard()
+            # Protected enrollment/boot/channel and original host command only.
+            # This guard must not accept candidate-supplied enrollment assertions.
+            binding_check(expected)
+
+        guard()
+        execution_budget_deadline(execution_deadline, selected.command.timeout_seconds)
+        measured = self.execute(
+            plan, capsule, owner, command_run_id, gate, execution_deadline=execution_deadline
+        )
+        guard()
+        return seal_observations(
+            expected,
+            measured["observations"],
+            key_id=key_id,
+            key_provider=key_provider,
+            authority_check=guard,
+        )
+
+    def execute(self, plan, capsule, owner, command_run_id, gate, *, execution_deadline=None):
         if sys.platform != "linux" or os.geteuid() != 0:
             refuse()
         # This guard must authenticate the real guest/boot/enrollment and current
@@ -437,14 +625,29 @@ class ProtectedGuestExecutor:
         selected = next((item for item in groups if item.gate == gate), None)
         if selected is None or gate == "repository_integrity":
             refuse()  # Host-native source integrity needs its separate trusted gate.
+        maximum = min(self.limits.wall_seconds, selected.command.timeout_seconds)
+        deadline = execution_budget_deadline(execution_deadline, maximum)
+
+        def execution_guard():
+            self.guard()
+            if monotonic() >= deadline or datetime.now(UTC) >= execution_deadline:
+                refuse()
+
+        verify_linux_guest_source(self.source, capsule, authority_check=execution_guard)
         self.source_check(self.source, capsule, plan)
+        execution_guard()
+        claim_execution_once(
+            self.spool, owner, command_run_id, selected, authority_check=execution_guard
+        )
+        execution_guard()
         self.claim(owner, command_run_id, selected)
+        execution_guard()
         observations = []
-        deadline = monotonic() + min(self.limits.wall_seconds, selected.command.timeout_seconds)
+        deadline = min(deadline, execution_budget_deadline(execution_deadline, maximum))
         # Both pipes and every invocation share this command/run budget.
         output = _OutputBudget(min(self.limits.output_bytes, selected.command.output_limit_bytes))
         for index, invocation in enumerate(selected.invocations):
-            self.guard()
+            execution_guard()
             unit = (
                 "jarvis-validation-"
                 + digest(
@@ -458,8 +661,9 @@ class ProtectedGuestExecutor:
                 + ".service"
             )
             observations.append(self._run(unit, invocation, selected.command, deadline, output))
+        verify_linux_guest_source(self.source, capsule, authority_check=execution_guard)
         self.source_check(self.source, capsule, plan)
-        self.guard()
+        execution_guard()
         # These are native observations only. The separately authenticated host
         # collector must verify provenance before creating any qualifying receipt.
         return {
@@ -528,7 +732,9 @@ class ProtectedGuestExecutor:
 
             for fd in keepers:
                 stack.callback(close_keeper, fd)
-            remaining = int(deadline - monotonic())
+            # Leave dispatch slack; native launch guard independently refuses
+            # any longer delay instead of starting a stale kernel runtime bound.
+            remaining = int(deadline - monotonic()) - 1
             if remaining < 1:
                 refuse()
             args = unit_arguments(
@@ -553,7 +759,7 @@ class ProtectedGuestExecutor:
             try:
                 self.guard()
                 launched = True  # Even lost launch acknowledgments need native stop/reconciliation.
-                self.control.invoke("run", args)
+                self.control.invoke("run", args, execution_deadline=deadline)
                 eof = set()
                 while True:
                     self.guard()
