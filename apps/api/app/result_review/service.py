@@ -24,6 +24,13 @@ from app.db.models import (
 )
 from app.models.agent_runtime import AgentRunState, canonical_json
 from app.models.autonomous_worker import PlanningReviewResult
+from app.models.context import (
+    ContextSource,
+    ContextSourceMetadata,
+    ContextSourceType,
+    ReviewedArtifactReference,
+    TrustLevel,
+)
 from app.models.domain import Artifact, CreateTaskRequest, Task
 from app.models.result_review import ResultReviewItem, ResultReviewReceipt, ReviewedArtifact
 from app.repositories.sqlalchemy import SqlAlchemyRepository
@@ -433,6 +440,138 @@ class ResultReviewService:
             ):
                 conflict("Result artifact provenance failed.")
             return content.content
+
+    def authorize_context_references(self, actor_id, references):
+        """Recheck live access to frozen source tasks without rereading knowledge."""
+        if not references:
+            return
+        if actor_id is None:
+            raise DomainError(
+                "RESULT_REVIEW_PERMISSION_DENIED", "An authenticated reader is required.", 403
+            )
+        with self.sessions() as session:
+            for reference in references:
+                self.authorize(actor_id, reference.sourceTaskId, session=session)
+
+    def visible_contexts(self, actor_id, assemblies):
+        visible = []
+        for assembly in assemblies:
+            try:
+                self.authorize_context_references(actor_id, assembly.reviewedArtifactReferences)
+            except DomainError as exc:
+                if exc.code != "RESULT_REVIEW_PERMISSION_DENIED":
+                    raise
+            else:
+                visible.append(assembly)
+        return visible
+
+    def context_sources(self, actor_id, artifact_ids, *, project_id, allow_cross_project=False):
+        """Resolve explicit accepted outputs as untrusted reference data, never authority."""
+        if not artifact_ids:
+            return [], []
+        if actor_id is None:
+            raise DomainError(
+                "RESULT_REVIEW_PERMISSION_DENIED", "An authenticated reader is required.", 403
+            )
+        if len(artifact_ids) > 4 or len(set(artifact_ids)) != len(artifact_ids):
+            raise DomainError(
+                "CONTEXT_REVIEWED_ARTIFACT_LIMIT", "Select at most four distinct artifacts.", 422
+            )
+        sources, references = [], []
+        with self.sessions() as session:
+            for artifact_id in artifact_ids:
+                artifact = session.get(ArtifactRow, artifact_id)
+                if artifact is None:
+                    raise DomainError("ARTIFACT_NOT_FOUND", "Result artifact was not found.", 404)
+                self.authorize(actor_id, artifact.task_id, session=session)
+                task = session.get(TaskRow, artifact.task_id)
+                content = session.get(ResultArtifactContentRow, artifact_id)
+                if (
+                    content is None
+                    or sha256(content.content.encode()).hexdigest() != content.content_hash
+                ):
+                    conflict("Result artifact integrity failed.")
+                review = session.get(ResultReviewRow, content.review_id)
+                execution = (
+                    None if review is None else session.get(ModelExecutionRow, review.execution_id)
+                )
+                if task is None or review is None or execution is None:
+                    conflict("Result artifact provenance failed.")
+                try:
+                    receipt = ResultReviewReceipt.model_validate(review.payload)
+                except ValueError:
+                    conflict("Result artifact provenance failed.")
+                expected = content.content_hash
+                if (
+                    review.decision != "accept"
+                    or receipt.decision != "accept"
+                    or receipt.id != review.id
+                    or receipt.artifactId != artifact_id
+                    or receipt.taskId != artifact.task_id
+                    or execution.task_id != artifact.task_id
+                    or receipt.executionId != execution.execution_id
+                    or receipt.actorId != review.actor_id
+                    or receipt.commandId != review.command_id
+                    or receipt.reviewedAt != utc(review.created_at)
+                    or execution.stage != "completed"
+                    or receipt.resultHash != expected
+                    or review.result_hash != expected
+                    or execution.result_hash != expected
+                    or sha256(canonical_json(execution.result_json).encode()).hexdigest()
+                    != expected
+                    or artifact.metadata_json.get("resultHash") != expected
+                    or artifact.metadata_json.get("reviewId") != review.id
+                    or artifact.content_reference != f"reviewed-result:{execution.execution_id}"
+                ):
+                    conflict("Result artifact provenance failed.")
+                if task.project_id != project_id and not allow_cross_project:
+                    raise DomainError(
+                        "CONTEXT_REVIEWED_ARTIFACT_PROJECT",
+                        "Source artifact belongs to another project.",
+                        403,
+                    )
+                reference = ReviewedArtifactReference(
+                    artifactId=artifact_id,
+                    sourceTaskId=artifact.task_id,
+                    reviewId=review.id,
+                    executionId=execution.execution_id,
+                    resultHash=expected,
+                )
+                # Bind review provenance into the context bytes and source digest.
+                text = canonical_json(
+                    {
+                        "provenance": reference.model_dump(mode="json"),
+                        "trust": "prior_model_output",
+                        "acceptanceDoesNotVerifyClaims": True,
+                        "result": execution.result_json,
+                    }
+                )
+                if len(text) > 200_000:
+                    # Valid saved results can exceed one ContextSource's bound.
+                    # Refuse before Pydantic constructs an exception with source bytes.
+                    raise DomainError(
+                        "CONTEXT_REVIEWED_ARTIFACT_TOO_LARGE",
+                        "The saved result exceeds the context-source size limit.",
+                        422,
+                    )
+                sources.append(
+                    ContextSource(
+                        sourceId=f"reviewed-{artifact_id}",
+                        sourceType=ContextSourceType.PRIOR_MODEL_OUTPUT,
+                        trustLevel=TrustLevel.PRIOR_MODEL_OUTPUT,
+                        title="Accepted prior model output (reference data only)",
+                        content=text,
+                        contentHash=sha256(text.encode()).hexdigest(),
+                        metadata=ContextSourceMetadata(
+                            projectId=task.project_id,
+                            approved=True,
+                            truncationAllowed=False,
+                            exactPreservationRequired=True,
+                        ),
+                    )
+                )
+                references.append(reference)
+        return sources, references
 
     def artifacts(self, actor_id):
         with self.sessions() as session:

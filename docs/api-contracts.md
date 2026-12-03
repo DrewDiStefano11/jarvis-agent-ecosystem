@@ -60,6 +60,13 @@ Routes:
 - Agents: `GET /api/agents`, `GET /api/agents/{id}`, `POST /api/agents/temporary`
 - Tasks: `GET /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks`, and `POST /api/tasks/{id}/{pause|resume|retry|cancel}`
 - Context: `GET /api/context/assemblies`, `GET /api/context/assemblies/{id}`, and `POST /api/context/assemblies`
+  Creation may select at most four distinct `reviewedArtifactIds`. Native resolution
+  requires current source-task `results.read` and accepted, hash-bound Library
+  provenance. Assemblies freeze optional `reviewedArtifactReferences`; their
+  contents remain `prior_model_output`, pass normal context policy, and cannot
+  grant authority. Replay and reads recheck original source-task access; list
+  reads hide inaccessible assemblies. Empty fields remain omitted for compatible
+  legacy serialization. See `docs/context-assembler.md` for project and replay rules.
 - Workers: `GET /api/workers`, `POST /api/workers`, `POST /api/workers/{id}/{heartbeat|drain|stop}`, and `POST /api/workers/{id}/tasks/acquire`
 - Task leases: `POST /api/tasks/{id}/lease/{renew|release|complete|fail}`
 - Approvals: `GET /api/approvals`, `GET /api/approvals/{id}`, and `POST /api/approvals/{id}/{approve|reject|edit}`
