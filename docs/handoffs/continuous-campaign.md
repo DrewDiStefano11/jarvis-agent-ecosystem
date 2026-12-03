@@ -15,8 +15,12 @@ PR185 run47143460304 failed only system test
 test_native_preflight_cancellation_and_timeout_remain_quarantined[False];9 independent
 jobs passed, backendaggregate correctly failed. Logs show entered-event timeout
 before the exercised preflight; fixture acquisition wait is50milliseconds. Both exact
-unmodified cases pass locally1.03s. Root investigating deterministic acquisition-delay
-reproduction; do not claim CIgreen or blindly rerun.178/179 still live last snapshot.
+unmodified cases pass locally1.03s. Forced100ms SQLite/thread acquisition reproduces
+both failures before provider entry. Test-specific acquisition wait5seconds now
+separates setup from the unchanged20ms operation deadline, retains forced delay and
+quarantine assertion, and always gathers cleanup. Full22cases pass5.46s; production
+source/policies unchanged. Exact combined4548collection passes3.64s. Do not claim
+CIgreen or blindly rerun.178/179 still live last snapshot.
 Pipeline/research agents retain isolated uncommitted work; finish their actual effect
 and source-RBAC checks, review, integrate and batch exact publication approval.
 
