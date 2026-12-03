@@ -1,13 +1,60 @@
 # Continuous campaign — authoritative recovery checkpoint
 
-## ACTIVE INTEGRATION — protected evidence #169 with telemetry main
+## ACTIVE INTEGRATION — native source arbitration #170
+
+Primary inference-metrics checkout now branch codex/guest-execution-context-20261202
+at649404810f3275e92982255c69c5df21a909a913. Early guest-context source is uncommitted:
+models/validation_isolation.py optional legacy-omitted execution_plan, isolation.py
+builder flag, real NativeValidationTransfer.freeze opts in, one new capsule test
+and context plan doc. Missing-feature test failed before implementation;20 local
+legacy/payload/media/context cases pass (no full slice or execution-bootstrap
+claim). Receiver/import/executor wiring and independent review remain required.
+Stash195d582906c9cf493965da3a88fe5f02f71ffa57 preserves prior arbitration ledger;
+it has been restored here. Original user root untouched. Parent #169
+now committed/pushed at fae9c0aac211552ae9aea4c9f57df6ec95f8776e, tested tree
+3faeae9506e58980b125a5697ce3a9906f489e4c, current mainb11b0ac included. Source-clean
+protected-evidence checkout, no merge in progress there. Fresh exact-head CI
+46963967123 queued; push46963946955 cancelled normally, olde17 run superseded.
+
+Active checkout C:/Users/DDistefano/.codex/worktrees/jarvis-development-concurrency/jarvis-agent-ecosystem,
+branch codex/development-concurrency-20261202, HEADa4c5f8c26b13143a2520341c488129885d67cf34,
+MERGE_HEADfae9c0a. All source merged cleanly; ledger-only conflict resolved/staged
+from current canonical ledger, no unresolved entries. Child-only source is development_agent/coordination.py,
+5 dispatch.py lines and native conflict tests in test_development_dispatch.py.
+Scheduler active limit remains1; this does not activate parallel admission.
+
+NEW child validation:46 native dispatch/request/execution regressions passed
+(28111,1131.63s), including independent/conflicting paths/subsystems, corrupt scope,
+retryable ownership, deadline/approval/checkpoint/source recovery. Ruff615 and full
+4266 collection(7.75s) pass.
+Independent combined-source review no blocker. No source changes after native tests.
+NEXT: commit/push reviewed #170 feature merge, record SHA/tree/CI and update PR.
+Frontend staged tree is exactly parent #169's fresh
+277-pass tree3c31418c11cafc1cb1025b90c1ea990411308ceb (git cached diff empty);
+retain that typecheck/ESLint/Vitest/build evidence explicitly, not a new run.
+Parent combined131+4 native/API/worker/backlog tests are retained, not new child
+runs. No current child defect known.
+Keep #169 CI live and continue independent work. No automatic main merge.
+
+Independent deployment-side software gap confirmed by source read (not an
+activation claim): validation_runner/media.py fixed one-file CAPSULE.BIN format
+and source_transfer.py carry capsule/source bytes but explicitly require the
+receiver to already know the expected capsule. ProtectedGuestExecutor and signed
+command bridge additionally require a protected local ExecutionPlan/binding.
+No current service/context import composition supplies those automatically.
+Next inspect NativeValidationTransfer.freeze return and existing payload parser,
+then connect bounded/hash-bound approved execution context using existing media/
+control primitives. The signed host command's plan/capsule hashes remain authority
+fences; media metadata must never grant execution or choose arbitrary argv.
+Boot/enrollment/key and host watchdog/VM stop composition remain additional gaps.
+
+## COMPLETED PARENT INTEGRATION — protected evidence #169 with telemetry main
 
 Primary inference-metrics checkout remains codex/guest-execution-authority-deadline-20261202
 HEAD649404810f3275e92982255c69c5df21a909a913; only this ledger is uncommitted there.
-Active implementation checkout is C:/Users/DDistefano/.codex/worktrees/jarvis-protected-evidence/jarvis-agent-ecosystem,
-branch codex/improvement-development-evidence-20261202, HEAD
-e17e00af5e83f39cffdaab382c5eb5de04e3bc30. Merge of main
-b11b0acd66c87877deeb65d99e9e584f63cca020 is ready to commit (MERGE_HEAD exists).
+Parent implementation checkout is C:/Users/DDistefano/.codex/worktrees/jarvis-protected-evidence/jarvis-agent-ecosystem,
+branch codex/improvement-development-evidence-20261202, now HEADfae9c0a after
+merging mainb11b0acd66c87877deeb65d99e9e584f63cca020 into originale17e00a.
 All source merged automatically; only the ledger conflicted and was resolved
 using this current authoritative campaign ledger. No unresolved Git entries.
 Original user root remains untouched. No activation or new permissions.
@@ -27,9 +74,8 @@ pass. These are NEW on e17e00a+b11b0ac; old individual heads are retained eviden
 only, not combined CI proof. Read-only independent integration review no blocker.
 Known defects: none in this integration. No source changes after native tests.
 
-NEXT: commit the reviewed feature merge, push existing #169 branch under campaign
-authorization, record exact new head/tree/CI, update PR description. Then reconcile
-dependent feature parents with this new source instead of relying on obsolete
+Reviewed feature merge committed/pushed and PR #169 description updated under
+campaign authorization. Reconcile dependent feature parents with this new source instead of relying on obsolete
 old-main CI. Preserve ledger-only changes in other worktrees; no branch deletion
 or automatic main merging. Independent ready work remains host/VM lifecycle and
 separate development/test/PR capacity coordination. #178 active46946150430 unchanged

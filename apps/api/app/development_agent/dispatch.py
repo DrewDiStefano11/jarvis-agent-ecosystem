@@ -12,6 +12,7 @@ from app.agent_runtime.repository import RuntimeExecutionFence
 from app.db.models import AuditEventRow, TaskRow
 from app.development_agent import request as request_builder
 from app.development_agent.context import RepositoryContextReader, refuse
+from app.development_agent.coordination import require_independent_scope
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.contracts import ModelExecutionResponse, UsageQuality
 from app.model_providers.tool_calls import decode_model_response
@@ -57,6 +58,7 @@ POLICY_SOURCE_PATHS = (
     "development_agent/repository.py",
     "development_agent/request.py",
     "development_agent/context.py",
+    "development_agent/coordination.py",
     "development_agent/provider.py",
     "development_agent/proposals.py",
     "development_agent/execution.py",
@@ -214,6 +216,9 @@ class DevelopmentDispatchService:
             ),
         )
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
+        # Preview is advisory. admit() repeats this read under the native
+        # BEGIN IMMEDIATE fence before reserving source scope atomically.
+        require_independent_scope(session, row, provisional)
         return row, provisional.model_copy(
             update={"plan_hash": digest(provisional.model_dump(mode="json", exclude={"plan_hash"}))}
         )
