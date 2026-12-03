@@ -183,3 +183,21 @@ This is source measurement and checkpointed preparation, not a Git commit,
 independent candidate-review verdict, protected test pass, PR publication or merge.
 Existing protected-validation consumers and separate publication approvals remain
 required before those effects. Autonomous execution remains disabled by default.
+
+
+Explicit native worker continuation uses the typed preview/queue routes documented
+in `api-contracts.md`. Queueing is a separate independent operator choice of exact
+persisted native requests; no latest-approval search or model-selected authority
+exists. With genuinely verified B evidence and configured native publication
+boundaries, the existing development worker advances actual native commit and
+feature push/draft PR journals. Unconfigured host/guest/credential boundaries
+remain closed. Draft PR handoff pauses the task for human review and retains its
+original admission; manual review/merge remains separate.
+
+Post-PR limitation: existing hosted-CI observation still requires live native
+execution authority. After review pause releases the original task lease, fresh
+operator recovery authority is required for further native observation or release;
+this change supplies neither stale-lease bypass nor automatic admission release.
+The task exposes its exact native `publication:` reference and the checkpoint
+retains the exact PR number/publication digest. A bounded recovery confirms an
+already requested native review pause without minting a lease or effect authority.

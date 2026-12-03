@@ -77,3 +77,18 @@ def test_http_native_preview_independent_approval_read_and_disabled_execution(de
     with app.state.repository.session_factory() as session:
         assert len(session.scalars(select(DevelopmentAdmissionRow)).all()) == 1
         assert not session.scalars(select(DevelopmentDispatchRow)).all()
+
+
+def test_native_development_queue_is_operator_only_and_default_effects_unavailable(tmp_path):
+    from app.main import create_app
+
+    app = create_app(database_url="sqlite:///" + (tmp_path / "native-queue.db").as_posix())
+    try:
+        schema = app.openapi()
+        path = "/api/development/workspaces/{workspace_id}/iterations/{dispatch_id}/native-commit/preview"
+        assert path in schema["paths"], "Missing native commit queue composition"
+        assert not any("/native-commit/queue" in value for value in schema["paths"])
+        assert getattr(app.state, "native_commit_validation_consumer", None) is None
+        assert getattr(app.state, "github_publication_service", None) is None
+    finally:
+        app.state.engine.dispose()

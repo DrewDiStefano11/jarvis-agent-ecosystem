@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from threading import Event
 
 from sqlalchemy import select
 
@@ -65,6 +66,7 @@ class DevelopmentExecutor:
         self.mutations = SourceMutationService(app)
         self.monitor_interval_seconds = 1.0
         self._worker_dispatch = ContextVar("development_worker_dispatch", default=False)
+        self._native_stop = ContextVar("development_native_stop", default=None)
 
     def worker_authorize(self, root):
         if self._worker_dispatch.get() and (
@@ -79,6 +81,9 @@ class DevelopmentExecutor:
         self.enabled()
         if not await asyncio.to_thread(resources_available, self.app.state.settings.data_directory):
             return None
+        from app.development_agent.native_queue import confirm_review_handoffs
+
+        await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor)
         renewals = []
         with self.dispatches.repository.sessions() as session:
             rows = session.execute(
@@ -150,6 +155,14 @@ class DevelopmentExecutor:
                         # durable proposals already awaiting independent review.
                         continue
                     if previous.editing_binding is not None:
+                        try:
+                            advanced = await self.native_call(
+                                actor, workspace.id, authority, dispatch_id
+                            )
+                        except DomainError:
+                            continue
+                        if advanced is not None:
+                            return advanced
                         seconds = min(
                             self.app.state.settings.autonomous_worker_lease_seconds, int(remaining)
                         )
@@ -226,15 +239,71 @@ class DevelopmentExecutor:
         self.route(root)
         return root, record
 
-    async def monitor(self, actor, workspace_id, authority, dispatch_id):
+    async def monitor(self, actor, workspace_id, authority, dispatch_id, *, native=False):
         while True:
-            await asyncio.sleep(self.monitor_interval_seconds)
+            await asyncio.sleep(
+                max(0.1, self.monitor_interval_seconds) if native else self.monitor_interval_seconds
+            )
+            if native:
+                from app.development_agent.native_queue import renew_queued, review_paused
+
+                try:
+                    renew_queued(self, actor, workspace_id, authority, dispatch_id)
+                except DomainError:
+                    if review_paused(self, actor, workspace_id, authority):
+                        return
+                    raise
+                continue
             root, _ = self.check(actor, workspace_id, authority, dispatch_id)
             self.dispatches.repository.leases.renew_lease(
                 root.plan.task_id,
                 authority.worker_id,
                 authority.lease_token,
             )
+
+    async def native_call(self, actor, workspace_id, authority, dispatch_id):
+        """One owned native thread; revocation waits for its actual settlement."""
+        from app.development_agent.native_queue import advance_queued
+
+        stopped = Event()
+        token = self._native_stop.set(stopped)
+        effect = asyncio.create_task(
+            asyncio.to_thread(advance_queued, self, actor, workspace_id, authority, dispatch_id)
+        )
+        monitor = asyncio.create_task(
+            self.monitor(actor, workspace_id, authority, dispatch_id, native=True)
+        )
+        try:
+            done, _ = await asyncio.wait((effect, monitor), return_when=asyncio.FIRST_COMPLETED)
+            if effect in done:
+                return effect.result()
+            stopped.set()
+            result = await asyncio.shield(effect)
+            # A proven review handoff may intentionally remove the lease while
+            # the same thread finishes pause confirmation. Preserve real receipts
+            # and lost-ack exceptions; never start another effect here.
+            if result is not None:
+                return result
+            monitor.result()
+            return None
+        except asyncio.CancelledError:
+            stopped.set()
+            while not effect.done():
+                try:
+                    await asyncio.shield(effect)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            raise
+        finally:
+            stopped.set()
+            if not monitor.done():
+                monitor.cancel()
+            try:
+                await asyncio.gather(monitor, return_exceptions=True)
+            finally:
+                self._native_stop.reset(token)
 
     async def call(self, actor, workspace_id, authority, record, root):
         timeout = min(

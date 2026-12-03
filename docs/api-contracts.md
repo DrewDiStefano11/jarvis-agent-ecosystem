@@ -768,3 +768,54 @@ existing `AppliedCommitPreparation` after complete exact dispatch/source linkage
 checks; `DEVELOPMENT_COMMIT_LINEAGE_INVALID` refuses partial/foreign input. Existing
 preparation intent/audit/outbox/checkpoint semantics own replay; the route grants no
 Git commit, validation, publication or promotion authority.
+
+
+### Explicitly selected native development stages
+
+`POST /api/development/workspaces/{workspace_id}/iterations/{dispatch_id}/native-commit/preview`
+accepts `PreviewDevelopmentNative` and returns `CommitValidationPreview`: the exact
+independently approved native plan, original publication-bound B execution plan
+and deterministic journal ID. No commit or passing validation is produced.
+Operator-only routes under `/api/remote/development/workspaces/{workspace_id}/iterations/{dispatch_id}`
+are `native-commit/queue` (`QueueDevelopmentCommit`) and `publication/queue`
+(`QueueDevelopmentPublication`), returning `NativeQueueSelection`. OpenAPI remains
+authoritative. These routes require separately enabled remote operator authority.
+
+Queue selectors freeze explicit native command/approval/plan references, original
+dispatch/editing/run/attempt and, for commits, exact future B journal/execution
+hashes. The independent operator selects each stage; model output and task
+metadata cannot select approvals. Replacements explicitly name the superseded
+queue ID. The selector contains no lease secret. Existing task audit/outbox and
+acknowledged runtime checkpoints persist selection; native journals alone own
+progress/recovery. Missing/invalid/stale authority defers and scans other work.
+Absent or unfinished validation does not spend native effect/recovery attempts.
+
+Only explicitly worker-queued, enabled development can advance selected stages.
+The default commit-validation consumer and publication/credentials remain absent.
+Trusted host composition may configure `JournalNativeCommitConsumer` through
+`configure_commit_validation`, using the real B journal, protected receipt verifier
+and independent boundary guard. It requires exact acknowledged final evidence,
+independent validation approval and current signed receipts/source authority.
+It configures no guest, signing key, fake receipt or external credential.
+
+A native draft-PR receipt is checkpointed with the exact queue/receipt digest,
+then the existing native runtime/task review pause releases only the task lease
+and sets `under_review` with its `publication:` reference. No result acceptance,
+merge, completion or validation/VM capacity release is implied. The original
+admission continues counting toward development capacity while review is pending.
+A pause acknowledgement loss leaves durable awaiting-review state; it is never
+selected for another model call or publication effect.
+
+Post-PR limitation: existing hosted-CI observation still requires live native
+execution authority. After review pause releases the original task lease, fresh
+operator recovery authority is required for further native observation or release;
+this change supplies neither stale-lease bypass nor automatic admission release.
+The task exposes its exact native `publication:` reference and the checkpoint
+retains the exact PR number/publication digest. A bounded recovery confirms an
+already requested native review pause without minting a lease or effect authority.
+
+Native stage lease monitoring renews the same original task lease near expiry
+under current exact queue/operator/native approval checks, bounded by original
+admission time. Cancellation or monitor failure revokes the current native guard
+and waits for its actual thread settlement before another poll. A proved review
+handoff intentionally stops renewal; no replacement lease or effect is inferred.

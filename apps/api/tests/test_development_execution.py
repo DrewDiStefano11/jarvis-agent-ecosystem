@@ -742,3 +742,907 @@ async def test_development_commit_preparation_binds_real_mutation_and_recovers_l
                 )
         finally:
             restarted.state.engine.dispose()
+
+
+async def approved_worker_preparation(development):
+
+    from app.models.git_commit import CommitMetadata, CommitPerson
+    from app.models.git_commit_authorization import (
+        ApproveCommitInspection,
+        ApproveNativeCommitPreparation,
+        CommitSelection,
+        PrepareNativeCommitRequest,
+        PreviewCommitPreparation,
+    )
+
+    app, actor, operator, authority, _, target, _, context = development
+    assert callable(getattr(DevelopmentExecutor, "prepare_commit", None)), (
+        "Missing development commit preparation"
+    )
+    _, root = admit(development, queued_for_worker=True, maximum_seconds=3600)
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        return httpx.Response(200, json=output(request))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), trust_env=False
+    ) as provider:
+        service = executor(app, provider)
+        service.settings.worker_enabled = True
+        app.state.development_executor = service
+        iteration = await service.execute(
+            actor,
+            context.workspace_id,
+            authority,
+            context.selection,
+            "queued-" + root.plan.plan_hash,
+        )
+        grant_editing(app, actor, operator)
+        plan = service.mutations.preview(actor, iteration.editing_record_id)
+        approval = service.mutations.approve(
+            operator,
+            ApproveSourceMutation(
+                editing_record_id=iteration.editing_record_id, expected_plan_hash=plan.plan_hash
+            ),
+        )
+        mutation = ApplySourceMutation(
+            editing_record_id=iteration.editing_record_id,
+            expected_plan_hash=plan.plan_hash,
+            approval_id=approval.approval_id,
+            worker_id=authority.worker_id,
+            lease_token=authority.lease_token,
+        )
+        service.apply_approved(
+            actor, context.workspace_id, authority, iteration.dispatch_id, mutation
+        )
+        prep = app.state.self_build_commit_service
+        permission = app.state.identity_service.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key="self_build.git.commit.prepare",
+                display_name="Prepare reviewed commit",
+                resource_type="task",
+                action="commit_prepare",
+            ),
+        )
+        for principal in (actor, operator):
+            app.state.identity_service.assign_permission(
+                principal.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permission.id,
+                    effect="allow",
+                    resource_type="task",
+                    resource_id=iteration.task_id,
+                ),
+            )
+        person = CommitPerson(
+            name="Operator", email="fixture@example.invalid", timestamp=1796309601, timezone="-0500"
+        )
+        selection = CommitSelection(
+            source_edit_record_id=iteration.editing_record_id,
+            selection=("source.py", "new.py"),
+            metadata=CommitMetadata(author=person, committer=person, message="Reviewed change\n"),
+        )
+        inspection = prep.inspection_plan(actor, context.workspace_id, selection)
+        approved_inspection = prep.approve_inspection(
+            operator,
+            ApproveCommitInspection(
+                **selection.model_dump(),
+                workspace_id=context.workspace_id,
+                expected_plan_hash=inspection.plan_hash,
+            ),
+        )
+        preview = PreviewCommitPreparation(
+            **selection.model_dump(),
+            inspection_approval_id=approved_inspection.approval_id,
+            expected_inspection_plan_hash=inspection.plan_hash,
+        )
+        proposed = prep.preview(actor, context.workspace_id, preview)
+        approved = prep.approve(
+            operator,
+            ApproveNativeCommitPreparation(
+                **preview.model_dump(),
+                workspace_id=context.workspace_id,
+                expected_plan_hash=proposed.plan_hash,
+            ),
+        )
+        request = PrepareNativeCommitRequest(
+            **preview.model_dump(),
+            command_id="develop-preparation",
+            expected_plan_hash=proposed.plan_hash,
+            approval_id=approved.approval_id,
+            worker_id=authority.worker_id,
+            lease_token=authority.lease_token,
+        )
+        service.prepare_commit(
+            actor, context.workspace_id, authority, iteration.dispatch_id, mutation, request
+        )
+        return dict(
+            app=app,
+            actor=actor,
+            operator=operator,
+            authority=authority,
+            target=target,
+            context=context,
+            service=service,
+            iteration=iteration,
+            preparation=request,
+            calls=calls,
+            provider=provider,
+        )
+
+
+@pytest.mark.asyncio
+async def test_approved_worker_commits_and_publishes_once_with_real_validation_journal(
+    development, monkeypatch
+):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace as NS
+
+    from app.development_agent.native_queue import enqueue, preview_commit
+    from app.development_agent.native_validation import configure_commit_validation
+    from app.development_validation.evidence import ReceiptVerifier
+    from app.github_publication import orchestrator
+    from app.github_publication.git_https import GitHubPushHTTPS
+    from app.github_publication.publisher_api import GitHubPublisherAPI
+    from app.github_publication.service import PublicationService
+    from app.github_publication.transport import RepositoryTarget
+    from app.github_publication.validation_consumer import PublicationValidationConsumer
+    from app.models.development_native import QueueDevelopmentCommit, QueueDevelopmentPublication
+    from app.models.git_execution import (
+        ApproveNativeCommitPlan,
+        ExecuteNativeCommit,
+        PreviewNativeCommit,
+    )
+    from app.models.publication_lifecycle import AdvancePublication, PublicationRequest
+    from app.models.validation_journal import JournalRequest
+    from app.self_build.commit_journal import NativeCommitJournal
+    from tests.test_github_git_https import Broker
+    from tests.test_github_git_protocol import packet, synthetic_advertisement
+    from tests.test_validation_evidence import KEY as BKEY
+    from tests.test_validation_evidence import receipt
+
+    c = NS(**await approved_worker_preparation(development))
+    app, actor, operator, authority, workspace = (
+        c.app,
+        c.actor,
+        c.operator,
+        c.authority,
+        c.context.workspace_id,
+    )
+    service = c.service
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+
+    def grant(key, action):
+        permission = app.state.identity_service.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key=key, display_name=action, resource_type="task", action=action
+            ),
+        )
+        for principal in (actor, operator):
+            app.state.identity_service.assign_permission(
+                principal.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permission.id,
+                    effect="allow",
+                    resource_type="task",
+                    resource_id=c.iteration.task_id,
+                ),
+            )
+
+    grant("self_build.git.commit.create", "commit_create")
+    grant("self_build.github.publish", "publish")
+    native = app.state.self_build_native_commit_service
+    body = PreviewNativeCommit(
+        preparation_command_id=c.preparation.command_id,
+        inspection_approval_id=c.preparation.inspection_approval_id,
+        expected_inspection_plan_hash=c.preparation.expected_inspection_plan_hash,
+    )
+    plan = native.preview(actor, workspace, body)
+    approval = native.approve(
+        operator,
+        ApproveNativeCommitPlan(
+            **body.model_dump(),
+            workspace_id=workspace,
+            expected_plan_hash=plan.plan_hash,
+            valid_for_seconds=3600,
+        ),
+    )
+    execution = ExecuteNativeCommit(
+        **body.model_dump(),
+        command_id="worker-exact-commit",
+        expected_plan_hash=plan.plan_hash,
+        approval_id=approval.approval_id,
+        worker_id=authority.worker_id,
+        lease_token=authority.lease_token,
+    )
+    preview = preview_commit(
+        service, actor, workspace, authority, c.iteration.dispatch_id, execution
+    )
+    selection = QueueDevelopmentCommit(
+        authority=authority,
+        execution_actor_id=actor.actor_id,
+        execution=execution,
+        validation_journal_id=preview.journal_id,
+        validation_execution_plan_hash=preview.validation.execution_plan_hash,
+    )
+    with pytest.raises(DomainError):
+        enqueue(service, actor, actor, workspace, c.iteration.dispatch_id, selection, kind="commit")
+    real_ack = service.dispatches.runtime.handle_authorized
+
+    def lost_queue_ack(command, *args, **kwargs):
+        result = real_ack(command, *args, **kwargs)
+        if (
+            getattr(command, "checkpoint_metadata", {}).get("schemaName")
+            == "development-native-queue-1"
+        ):
+            raise RuntimeError("lost queue acknowledgement")
+        return result
+
+    monkeypatch.setattr(service.dispatches.runtime, "handle_authorized", lost_queue_ack)
+    with pytest.raises(RuntimeError, match="lost queue acknowledgement"):
+        enqueue(
+            service, operator, actor, workspace, c.iteration.dispatch_id, selection, kind="commit"
+        )
+    monkeypatch.setattr(service.dispatches.runtime, "handle_authorized", real_ack)
+    queued = enqueue(
+        service, operator, actor, workspace, c.iteration.dispatch_id, selection, kind="commit"
+    )
+    assert authority.lease_token not in queued.model_dump_json()
+    from fastapi.testclient import TestClient
+
+    from app.development_agent.router import operator_router
+
+    app.include_router(operator_router)
+    queue_path = f"/api/remote/development/workspaces/{workspace}/iterations/{c.iteration.dispatch_id}/native-commit/queue"
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.post(queue_path, json=selection.model_dump(mode="json")).status_code == 401
+        replay = client.post(
+            queue_path,
+            json=selection.model_dump(mode="json"),
+            headers={"Authorization": "Bearer " + "x" * 48},
+        )
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["data"] == queued.model_dump(mode="json")
+        assert authority.lease_token not in replay.text
+    for _ in range(5):
+        assert await service.run_once(authority.worker_id, actor) is None
+    assert not (c.target / ".git").is_dir()
+    # The actual B journal authenticates deterministic guest-boundary receipts.
+    journal = configure_commit_validation(
+        app,
+        receipt_verifier=ReceiptVerifier({("fixture", "key-1"): BKEY}),
+        verified_boundary_guard=lambda: None,
+    )
+    checked = journal.preview(actor, workspace)
+    assert checked == preview.validation
+    # Physical runner is unavailable: retain its verified immutable source snapshot
+    # for fixture publication of signed measurements, never execute candidate code.
+    state = [checked.code_state]
+    journal.state_reader = lambda row, session: state[0]
+
+    def finish_validation(expected):
+        approved = journal.approve(
+            operator, workspace, expected.execution_plan_hash, valid_for_seconds=3600
+        )
+        request = JournalRequest(
+            expected_plan_hash=expected.execution_plan_hash,
+            approval_id=approved.approval_id,
+            worker_id=authority.worker_id,
+            lease_token=authority.lease_token,
+        )
+        snapshot = journal.prepare(actor, workspace, request)
+        for index, command in enumerate(expected.commands):
+            command_id = f"fixture-{expected.execution_plan_hash[:16]}-{index}"
+            snapshot = journal.advance(
+                actor,
+                workspace,
+                request,
+                snapshot.intent.journal_id,
+                expected_sequence=snapshot.sequence,
+                kind="step_intent",
+                gate=command.gate,
+                command_run_id=command_id,
+            )
+            snapshot = journal.advance(
+                actor,
+                workspace,
+                request,
+                snapshot.intent.journal_id,
+                expected_sequence=snapshot.sequence,
+                kind="step_started",
+                gate=command.gate,
+                command_run_id=command_id,
+            )
+            started = datetime.now(UTC)
+            signed = receipt(
+                expected,
+                command,
+                task_id=c.iteration.task_id,
+                runtime_run_id=c.iteration.runtime_run_id,
+                attempt_id=c.iteration.attempt_id,
+                command_run_id=command_id,
+                started_at=started,
+                finished_at=started,
+                resources={"wall_time_ms": 0},
+            )
+            snapshot = journal.advance(
+                actor,
+                workspace,
+                request,
+                snapshot.intent.journal_id,
+                expected_sequence=snapshot.sequence,
+                kind="step_result",
+                gate=command.gate,
+                command_run_id=command_id,
+                receipt=signed,
+            )
+        return journal.advance(
+            actor,
+            workspace,
+            request,
+            snapshot.intent.journal_id,
+            expected_sequence=snapshot.sequence,
+            kind="finalized",
+        )
+
+    for _ in range(5):
+        assert await service.run_once(authority.worker_id, actor) is None
+    with app.state.repository.session_factory() as session:
+        assert not session.scalars(
+            select(AuditEventRow).where(AuditEventRow.event_type == "development.native.attempted")
+        ).all()
+    evidence = finish_validation(checked)
+    assert evidence.intent.journal_id == preview.journal_id
+    # Revocation inside the real receipt/source guard must prevent the next effect.
+    journal_consumer = app.state.development_commit_validation_consumer
+
+    def pause_during_verification():
+        service.settings.worker_enabled = False
+
+    journal_consumer.boundary_guard = pause_during_verification
+    assert await service.run_once(authority.worker_id, actor) is None
+    service.settings.worker_enabled = True
+    journal_consumer.boundary_guard = lambda: None
+    with app.state.repository.session_factory() as session:
+        assert not session.scalars(
+            select(AuditEventRow).where(AuditEventRow.event_type == "development.native.attempted")
+        ).all()
+    # The actual Git stage must renew its original short lease while it runs.
+    from datetime import timedelta
+
+    from app.db.models import TaskLeaseRow
+
+    app.state.settings.autonomous_worker_lease_seconds = 60
+    with native.repository.leases._write() as session:
+        session.get(TaskLeaseRow, c.iteration.task_id).expires_at = datetime.now(UTC) + timedelta(
+            seconds=15
+        )
+    # Lose the final native acknowledgement after actual owned ref movement.
+    from app.self_build.commit_completion import FINISHED
+
+    native_event = native.preparation.git.event
+
+    def lose_commit_ack(session, row, owner, kind, payload):
+        if kind == FINISHED:
+            raise RuntimeError("lost native commit acknowledgement")
+        return native_event(session, row, owner, kind, payload)
+
+    monkeypatch.setattr(native.preparation.git, "event", lose_commit_ack)
+    with pytest.raises(RuntimeError, match="lost native commit acknowledgement"):
+        await service.run_once(authority.worker_id, actor)
+    monkeypatch.setattr(native.preparation.git, "event", native_event)
+    assert (
+        NativeCommitJournal(native).read(actor, workspace, execution.command_id).state
+        == "committed"
+    )
+    restarted_apps = []
+
+    def restart_pipeline():
+        nonlocal app, service, native, journal
+        from app.main import create_app
+        from app.remote_control.access import RemoteControlAccess
+
+        app = create_app(database_url=c.app.state.settings.database_url)
+        restarted_apps.append(app)
+        for key in (
+            "self_build_enabled",
+            "self_build_repositories_json",
+            "self_build_git_executable",
+            "self_build_git_sha256",
+        ):
+            setattr(app.state.settings, key, getattr(c.app.state.settings, key))
+        app.state.remote_control_service = NS(
+            access=RemoteControlAccess(
+                app.state.identity_service, operator.actor_id, SecretStr("x" * 48)
+            )
+        )
+        service = executor(app, c.provider)
+        service.settings.worker_enabled = True
+        app.state.development_executor = service
+        native = app.state.self_build_native_commit_service
+        journal = configure_commit_validation(
+            app,
+            receipt_verifier=ReceiptVerifier({("fixture", "key-1"): BKEY}),
+            verified_boundary_guard=lambda: None,
+        )
+        journal.state_reader = lambda row, session: state[0]
+
+    restart_pipeline()
+    committed = await service.run_once(authority.worker_id, actor)
+    assert committed.state == "checkpointed"
+    assert NativeCommitJournal(native).read(actor, workspace, execution.command_id) == committed
+    # The unavailable physical B producer below is a synchronous signed-receipt
+    # fixture; restore its original long fixture lease outside native execution.
+    with native.repository.leases._write() as session:
+        lease = session.get(TaskLeaseRow, c.iteration.task_id)
+        assert lease.lease_token == authority.lease_token
+        lease.expires_at = datetime.now(UTC) + timedelta(seconds=3600)
+    assert await service.run_once(authority.worker_id, actor) is None
+    from app.development_agent.native_validation import capture
+    from app.development_validation.evidence import build_execution_plan
+
+    state[0] = capture(app, actor, workspace, execution)
+    post = finish_validation(build_execution_plan(state[0], boundary="publication"))
+    consumer = PublicationValidationConsumer(service=journal, verified_boundary_guard=lambda: None)
+    publication = PublicationService(
+        native,
+        target=RepositoryTarget(123, "example", "jarvis", "main", "codex/"),
+        publisher_ids=(42,),
+        validation=consumer,
+        broker=Broker(),
+        hosted_ci_guard=lambda: None,
+    )
+    app.state.github_publication_service = publication
+    pubplan = publication.preview(actor, workspace, execution.command_id, post.intent.journal_id)
+    approved = publication.approve(
+        operator, pubplan, expected_plan_hash=pubplan.plan_hash, valid_for_seconds=3600
+    )
+    pubrequest = PublicationRequest(
+        command_id="worker-exact-publication",
+        expected_plan_hash=pubplan.plan_hash,
+        approval_id=approved["approval_id"],
+        worker_id=authority.worker_id,
+        lease_token=authority.lease_token,
+    )
+    enqueue(
+        service,
+        operator,
+        actor,
+        workspace,
+        c.iteration.dispatch_id,
+        QueueDevelopmentPublication(
+            authority=authority,
+            execution_actor_id=actor.actor_id,
+            publication=AdvancePublication(plan=pubplan, execution=pubrequest),
+        ),
+        kind="publication",
+    )
+    remote, prs, counts = [None], [], {"git": 0, "pr": 0}
+
+    def github(request):
+        path = request.url.path
+        if path == "/repos/example/jarvis":
+            return httpx.Response(200, json={"id": 123, "full_name": "example/jarvis"})
+        if path == "/user":
+            return httpx.Response(200, json={"id": 42})
+        if path == "/repos/example/jarvis/branches/main":
+            return httpx.Response(
+                200, json={"name": "main", "commit": {"sha": pubplan.approved_base_sha}}
+            )
+        if path.startswith("/repos/example/jarvis/git/ref/heads/"):
+            return (
+                httpx.Response(404, json={})
+                if remote[0] is None
+                else httpx.Response(
+                    200,
+                    json={
+                        "ref": "refs/heads/" + pubplan.branch,
+                        "object": {"sha": remote[0], "type": "commit"},
+                    },
+                )
+            )
+        if path.endswith("/info/refs"):
+            return httpx.Response(
+                200,
+                content=synthetic_advertisement(refs={"refs/heads/main": pubplan.parent_sha}),
+                headers={"content-type": "application/x-git-receive-pack-advertisement"},
+            )
+        if path.endswith("/git-receive-pack"):
+            counts["git"] += 1
+            remote[0] = pubplan.commit_sha
+            return httpx.Response(
+                200,
+                content=packet(b"unpack ok\n")
+                + packet(("ok refs/heads/" + pubplan.branch + "\n").encode())
+                + b"0000",
+                headers={"content-type": "application/x-git-receive-pack-result"},
+            )
+        if path == "/repos/example/jarvis/pulls" and request.method == "GET":
+            return httpx.Response(200, json=prs)
+        if path == "/repos/example/jarvis/pulls" and request.method == "POST":
+            counts["pr"] += 1
+            body = json.loads(request.content)
+            prs.append(
+                dict(
+                    number=7,
+                    state="open",
+                    draft=True,
+                    merged_at=None,
+                    title=body["title"],
+                    body=body["body"],
+                    user={"id": 42},
+                    head={"ref": pubplan.branch, "sha": pubplan.commit_sha, "repo": {"id": 123}},
+                    base={"ref": "main", "repo": {"id": 123}},
+                    html_url="https://github.com/example/jarvis/pull/7",
+                )
+            )
+            raise httpx.ReadError("lost PR acknowledgement", request=request)
+        if path == "/repos/example/jarvis/pulls/7":
+            return httpx.Response(200, json=prs[0])
+        raise AssertionError("unexpected fixture endpoint")
+
+    transport = httpx.MockTransport(github)
+    monkeypatch.setattr(
+        orchestrator,
+        "GitHubPushHTTPS",
+        lambda *a, **k: GitHubPushHTTPS(*a, **k, transport=transport),
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "GitHubPublisherAPI",
+        lambda *a, **k: GitHubPublisherAPI(*a, **k, transport=transport),
+    )
+    first = await service.run_once(authority.worker_id, actor)
+    assert first.state == "blocked" and counts == {"git": 1, "pr": 1}
+    restart_pipeline()
+    publication = PublicationService(
+        native,
+        target=RepositoryTarget(123, "example", "jarvis", "main", "codex/"),
+        publisher_ids=(42,),
+        validation=PublicationValidationConsumer(
+            service=journal, verified_boundary_guard=lambda: None
+        ),
+        broker=Broker(),
+        hosted_ci_guard=lambda: None,
+    )
+    app.state.github_publication_service = publication
+    real_runtime = service.dispatches.runtime.handle_authorized
+
+    def lost_review_ack(command, *args, **kwargs):
+        result = real_runtime(command, *args, **kwargs)
+        if getattr(command, "reason_code", None) == "development_pull_request_review_required":
+            raise RuntimeError("lost review pause acknowledgement")
+        return result
+
+    monkeypatch.setattr(service.dispatches.runtime, "handle_authorized", lost_review_ack)
+    with pytest.raises(RuntimeError, match="lost review pause acknowledgement"):
+        await service.run_once(authority.worker_id, actor)
+    monkeypatch.setattr(service.dispatches.runtime, "handle_authorized", real_runtime)
+    from app.github_publication.journal import PublicationJournal
+    from app.self_build.policy import digest
+
+    operation_id = "publication-" + digest(
+        dict(task=pubplan.task_id, workspace=pubplan.workspace_id, command=pubrequest.command_id)
+    )
+    second = PublicationJournal(publication).read(actor, workspace, operation_id)
+    assert second.state == "pr_created" and second.pr_number == 7
+    assert (
+        service.dispatches.runtime.read_run_authorized(c.iteration.runtime_run_id, actor).state
+        == "pause_requested"
+    )
+    restart_pipeline()
+    assert await service.run_once(authority.worker_id, actor) is None
+    app.state.repository.reload()
+    reviewed = app.state.repository.tasks[c.iteration.task_id]
+    assert reviewed.status == "under_review"
+    assert reviewed.result == "publication:" + second.operation_id
+    runtime_snapshot = service.dispatches.runtime.read_run_authorized(
+        c.iteration.runtime_run_id, actor
+    )
+    assert runtime_snapshot.state == "paused"
+    assert counts == {"git": 1, "pr": 1} and len(c.calls) == 1
+    assert await service.run_once(authority.worker_id, actor) is None
+    for restarted in restarted_apps:
+        restarted.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["renew", "worker", "cancel"])
+async def test_native_monitor_preserves_original_lease_and_waits_for_gate_settlement(
+    development, monkeypatch, mode
+):
+    from datetime import UTC, datetime, timedelta
+    from threading import Event
+    from types import SimpleNamespace
+
+    from app.db.models import TaskLeaseRow
+    from app.development_agent import native_queue
+
+    app, actor, operator, authority, _, target, _, context = development
+    grant_editing(app, actor, operator)
+    _, root = admit(development, queued_for_worker=True, maximum_seconds=3600)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json=output(request))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as provider:
+        service = executor(app, provider)
+        await service.execute(
+            actor,
+            context.workspace_id,
+            authority,
+            context.selection,
+            "queued-" + root.plan.plan_hash,
+        )
+        service.settings.worker_enabled = True
+        service.monitor_interval_seconds = 0.03
+        app.state.settings.autonomous_worker_lease_seconds = 15
+        entered, revoked, release, settled = Event(), Event(), Event(), Event()
+        short_expiry = datetime.now(UTC) + timedelta(seconds=0.8)
+        with service.dispatches.repository.leases._write() as session:
+            session.get(TaskLeaseRow, root.plan.task_id).expires_at = short_expiry
+
+        # This test owns a blocking native-boundary fixture, with no Git/network
+        # effect or permissive production validation consumer. Exact stage
+        # approval checks are exercised by the separate real pipeline case.
+        def fixture_renew(owner, principal, workspace, original, dispatch):
+            checked, _ = owner.check(principal, workspace, original, dispatch, advancing=False)
+            if not owner.settings.worker_enabled or not checked.plan.limits.queued_for_worker:
+                raise DomainError("DEVELOPMENT_WORKER_DISABLED", "Paused", 409)
+            owner.dispatches.repository.leases.renew_lease(
+                checked.plan.task_id,
+                original.worker_id,
+                original.lease_token,
+                min(15, int(owner.dispatches.remaining_seconds(checked))),
+            )
+
+        monkeypatch.setattr(native_queue, "renew_queued", fixture_renew, raising=False)
+
+        def gate(owner, principal, workspace, original, dispatch):
+            entered.set()
+            try:
+                while not release.wait(0.015):
+                    stopped = getattr(owner, "_native_stop", None)
+                    if stopped is not None and stopped.get() is not None and stopped.get().is_set():
+                        revoked.set()
+                        release.wait(2)
+                        return None
+                    app.state.task_leases.assert_current(
+                        root.plan.task_id, original.worker_id, original.lease_token
+                    )
+                return SimpleNamespace(state="fixture-completed")
+            finally:
+                settled.set()
+
+        monkeypatch.setattr(native_queue, "advance_queued", gate)
+        monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+        running = asyncio.create_task(service.run_once(authority.worker_id, actor))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            if mode == "renew":
+                await asyncio.sleep(1.05)
+                release.set()
+                result = await running
+                assert result.state == "fixture-completed"
+                current = app.state.task_leases.assert_current(
+                    root.plan.task_id, authority.worker_id, authority.lease_token
+                )
+                assert current.expiresAt.replace(tzinfo=UTC) > short_expiry
+                assert current.leaseToken == authority.lease_token
+            else:
+                if mode == "worker":
+                    service.settings.worker_enabled = False
+                else:
+                    running.cancel()
+                assert await asyncio.to_thread(revoked.wait, 3)
+                assert not running.done(), (
+                    "Native thread must settle before returning or rescanning"
+                )
+                release.set()
+                if mode == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await running
+                else:
+                    assert await running is None
+            assert settled.is_set() and len(calls) == 1
+            assert (target / "source.py").read_bytes() == b"value = 1\n"
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_ack", [False, True])
+async def test_native_pr_handoff_uses_actual_pause_contracts_and_no_lease_restart(
+    development, monkeypatch, lost_ack
+):
+    from types import SimpleNamespace as NS
+
+    from app.db.models import OutboxEventRow, TaskLeaseRow
+    from app.development_agent.native_queue import (
+        QUEUED,
+        acknowledge,
+        confirm_review_handoffs,
+        review_handoff,
+    )
+    from app.github_publication.journal import PublicationJournal
+    from app.main import create_app
+    from app.models.development_native import NativeQueueSelection
+    from app.models.publication_lifecycle import PublicationPlan, PublicationRequest
+    from app.self_build.policy import digest
+    from tests.test_publication_lifecycle import plan as sample_plan
+
+    app, actor, operator, authority, _, target, _, context = development
+    grant_editing(app, actor, operator)
+    _, root = admit(development, queued_for_worker=True, maximum_seconds=3600)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json=output(request))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as provider:
+        service = executor(app, provider)
+        service.settings.worker_enabled = True
+        app.state.development_executor = service
+        iteration = await service.execute(
+            actor,
+            context.workspace_id,
+            authority,
+            context.selection,
+            "queued-" + root.plan.plan_hash,
+        )
+        payload = sample_plan().model_dump(mode="json", exclude={"plan_hash"})
+        payload.update(
+            task_id=root.plan.task_id,
+            workspace_id=context.workspace_id,
+            actor_id=actor.actor_id,
+            runtime_run_id=root.plan.runtime_run_id,
+            attempt_id=root.plan.attempt_id,
+        )
+        plan = PublicationPlan(**payload, plan_hash=digest(payload))
+        request = PublicationRequest(
+            command_id="review-boundary-fixture",
+            expected_plan_hash=plan.plan_hash,
+            approval_id="publication-boundary-fixture",
+            worker_id=authority.worker_id,
+            lease_token=authority.lease_token,
+        )
+        raw = dict(
+            schema_version="1.0",
+            kind="publication",
+            supersedes_queue_id=None,
+            task_id=root.plan.task_id,
+            workspace_id=context.workspace_id,
+            dispatch_id=iteration.dispatch_id,
+            actor_id=actor.actor_id,
+            queued_by=operator.actor_id,
+            runtime_run_id=root.plan.runtime_run_id,
+            attempt_id=root.plan.attempt_id,
+            root_plan_hash=root.plan.plan_hash,
+            editing_record_id=iteration.editing_record_id,
+            editing_plan_hash=iteration.editing_plan_hash,
+            refs=request.model_dump(mode="json", exclude={"lease_token"}),
+            validation_journal_id=plan.validation_journal_id,
+            validation_execution_plan_hash=plan.validation_execution_plan_hash,
+        )
+        queued = NativeQueueSelection(**raw, queue_id=digest(raw))
+        with service.dispatches.repository.leases._write() as session:
+            row, *_ = service.dispatches.creation.fence(
+                actor, context.workspace_id, authority, session
+            )
+            service.dispatches.creation.git.event(
+                session, row, operator, QUEUED, dict(selection=queued.model_dump(mode="json"))
+            )
+        acknowledge(service, actor, authority, queued)
+
+        # C receipt protocol fixture only: no Git/guest/network effect or production
+        # authority is claimed here. The separate real pipeline case exercises those
+        # effects. This boundary keeps the actual SQLite/runtime/RBAC/checkpoints.
+        def live(principal, selected, approved, session):
+            assert selected == request and approved == plan
+            row, *_ = service.dispatches.creation.fence(
+                principal, context.workspace_id, authority, session
+            )
+            return row
+
+        configured = NS(native=app.state.self_build_native_commit_service, live=live)
+        app.state.github_publication_service = configured
+        journal = PublicationJournal(configured)
+        operation_id = "publication-" + digest(
+            dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
+        )
+        snapshot = None
+        for kind, evidence in [
+            ("prepared", {}),
+            ("push_intent", {"request_digest": "1" * 64}),
+            ("pushed", {}),
+            ("pr_intent", {"request_digest": "2" * 64}),
+            ("pr_created", {"pr_number": 7, "pr_url": "https://github.com/example/jarvis/pull/7"}),
+        ]:
+            snapshot = journal.append(
+                actor,
+                request,
+                operation_id,
+                plan,
+                kind,
+                lambda **kwargs: None,
+                expected=snapshot,
+                **evidence,
+            )
+            snapshot = journal.acknowledge(actor, request, snapshot, lambda **kwargs: None)
+        real = service.dispatches.runtime.handle_authorized
+
+        def lose(command, *args, **kwargs):
+            result = real(command, *args, **kwargs)
+            if getattr(command, "reason_code", None) == "development_pull_request_review_required":
+                raise RuntimeError("lost native review request acknowledgement")
+            return result
+
+        if lost_ack:
+            monkeypatch.setattr(service.dispatches.runtime, "handle_authorized", lose)
+            with pytest.raises(RuntimeError, match="lost native review request acknowledgement"):
+                review_handoff(service, actor, authority, queued, snapshot)
+            monkeypatch.setattr(service.dispatches.runtime, "handle_authorized", real)
+            assert (
+                service.dispatches.runtime.read_run_authorized(
+                    root.plan.runtime_run_id, actor
+                ).state
+                == "pause_requested"
+            )
+        else:
+            assert review_handoff(service, actor, authority, queued, snapshot) == snapshot
+        app.state.repository.reload()
+        assert app.state.repository.tasks[root.plan.task_id].status == "under_review"
+        assert app.state.repository.tasks[root.plan.task_id].result == "publication:" + operation_id
+        with app.state.repository.session_factory() as session:
+            assert session.get(TaskLeaseRow, root.plan.task_id) is None
+            assert (
+                len(
+                    session.scalars(
+                        select(AuditEventRow).where(
+                            AuditEventRow.event_type == "task.review_required"
+                        )
+                    ).all()
+                )
+                == 1
+            )
+            assert (
+                len(
+                    session.scalars(
+                        select(OutboxEventRow).where(
+                            OutboxEventRow.event_type == "task.review_required"
+                        )
+                    ).all()
+                )
+                == 1
+            )
+        restarted = create_app(database_url=app.state.settings.database_url)
+        try:
+            restarted_service = executor(restarted, provider)
+            restarted.state.development_executor = restarted_service
+            confirm_review_handoffs(restarted_service, authority.worker_id, actor)
+            assert (
+                restarted_service.dispatches.runtime.read_run_authorized(
+                    root.plan.runtime_run_id, actor
+                ).state
+                == "paused"
+            )
+            confirm_review_handoffs(restarted_service, authority.worker_id, actor)
+            from app.development_agent.coordination import development_capacity_status
+
+            assert (
+                development_capacity_status(
+                    restarted.state.repository.session_factory, 1
+                ).admittedTasks
+                == 1
+            )
+        finally:
+            restarted.state.engine.dispose()
+        assert len(calls) == 1 and (target / "source.py").read_bytes() == b"value = 1\n"

@@ -14,6 +14,13 @@ from app.models.development_lineage import (
     LineageRecord,
     PreviewCorrectionWorkspace,
 )
+from app.models.development_native import (
+    CommitValidationPreview,
+    NativeQueueSelection,
+    PreviewDevelopmentNative,
+    QueueDevelopmentCommit,
+    QueueDevelopmentPublication,
+)
 from app.models.development_review import (
     ApproveDevelopmentAdmission,
     CaptureDevelopmentBaseline,
@@ -158,5 +165,84 @@ def prepare_commit(
     return TypedApiResponse(
         data=request.app.state.development_executor.prepare_commit(
             principal, workspace_id, body.authority, dispatch_id, body.mutation, body.preparation
+        )
+    )
+
+
+@router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/native-commit/preview",
+    response_model=TypedApiResponse[CommitValidationPreview],
+)
+def native_commit_preview(
+    workspace_id: str,
+    dispatch_id: str,
+    body: PreviewDevelopmentNative,
+    request: Request,
+    principal: Actor,
+):
+    from app.development_agent.native_queue import preview_commit
+
+    return TypedApiResponse(
+        data=preview_commit(
+            request.app.state.development_executor,
+            principal,
+            workspace_id,
+            body.authority,
+            dispatch_id,
+            body.execution,
+        )
+    )
+
+
+@operator_router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/native-commit/queue",
+    response_model=TypedApiResponse[NativeQueueSelection],
+)
+def queue_native_commit(
+    workspace_id: str,
+    dispatch_id: str,
+    body: QueueDevelopmentCommit,
+    request: Request,
+    principal: Operator,
+):
+    from app.development_agent.native_queue import enqueue
+
+    owner = request.app.state.agent_runtime_service.authenticate_actor(body.execution_actor_id)
+    return TypedApiResponse(
+        data=enqueue(
+            request.app.state.development_executor,
+            principal,
+            owner,
+            workspace_id,
+            dispatch_id,
+            body,
+            kind="commit",
+        )
+    )
+
+
+@operator_router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/publication/queue",
+    response_model=TypedApiResponse[NativeQueueSelection],
+)
+def queue_publication(
+    workspace_id: str,
+    dispatch_id: str,
+    body: QueueDevelopmentPublication,
+    request: Request,
+    principal: Operator,
+):
+    from app.development_agent.native_queue import enqueue
+
+    owner = request.app.state.agent_runtime_service.authenticate_actor(body.execution_actor_id)
+    return TypedApiResponse(
+        data=enqueue(
+            request.app.state.development_executor,
+            principal,
+            owner,
+            workspace_id,
+            dispatch_id,
+            body,
+            kind="publication",
         )
     )
