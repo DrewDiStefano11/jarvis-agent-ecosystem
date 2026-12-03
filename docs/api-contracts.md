@@ -758,3 +758,13 @@ approved plan. The authenticated media bootstrap requires it, verifies the signe
 host identity and capsule digest before use, and retains the original execution
 deadline. It introduces no HTTP endpoint or activation permission. See
 [native source capsule handoff](native-source-capsules.md).
+
+
+Development iterations expose authenticated
+`POST /api/development/workspaces/{workspace_id}/iterations/{dispatch_id}/commit-preparation`.
+`PrepareDevelopmentCommit` combines existing workspace authority, original source
+mutation request and independently approved `PrepareNativeCommitRequest`. It returns
+existing `AppliedCommitPreparation` after complete exact dispatch/source linkage
+checks; `DEVELOPMENT_COMMIT_LINEAGE_INVALID` refuses partial/foreign input. Existing
+preparation intent/audit/outbox/checkpoint semantics own replay; the route grants no
+Git commit, validation, publication or promotion authority.

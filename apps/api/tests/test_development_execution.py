@@ -502,3 +502,243 @@ async def test_binding_deadline_at_commit_rolls_back_without_discarding_known_re
                     AuditEventRow.event_type == "development.dispatch.planned"
                 )
             ).all()
+
+
+@pytest.mark.asyncio
+async def test_development_commit_preparation_binds_real_mutation_and_recovers_lost_ack(
+    development, monkeypatch
+):
+    from copy import deepcopy
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.db.models import OutboxEventRow
+    from app.main import create_app
+    from app.models.git_commit import CommitMetadata, CommitPerson
+    from app.models.git_commit_authorization import (
+        ApproveCommitInspection,
+        ApproveNativeCommitPreparation,
+        CommitSelection,
+        PrepareNativeCommitRequest,
+        PreviewCommitPreparation,
+    )
+    from app.remote_control.access import RemoteControlAccess
+    from app.self_build import commit_service as prep_module
+
+    app, actor, operator, authority, _, target, _, context = development
+    assert callable(getattr(DevelopmentExecutor, "prepare_commit", None)), (
+        "Missing development commit preparation"
+    )
+    admit(development)
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        return httpx.Response(200, json=output(request))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), trust_env=False
+    ) as provider:
+        service = executor(app, provider)
+        iteration = await service.execute(
+            actor, context.workspace_id, authority, context.selection, "develop-to-prepare"
+        )
+        grant_editing(app, actor, operator)
+        plan = service.mutations.preview(actor, iteration.editing_record_id)
+        approval = service.mutations.approve(
+            operator,
+            ApproveSourceMutation(
+                editing_record_id=iteration.editing_record_id, expected_plan_hash=plan.plan_hash
+            ),
+        )
+        mutation = ApplySourceMutation(
+            editing_record_id=iteration.editing_record_id,
+            expected_plan_hash=plan.plan_hash,
+            approval_id=approval.approval_id,
+            worker_id=authority.worker_id,
+            lease_token=authority.lease_token,
+        )
+        service.apply_approved(
+            actor, context.workspace_id, authority, iteration.dispatch_id, mutation
+        )
+        prep = app.state.self_build_commit_service
+        permission = app.state.identity_service.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key="self_build.git.commit.prepare",
+                display_name="Prepare reviewed commit",
+                resource_type="task",
+                action="commit_prepare",
+            ),
+        )
+        for principal in (actor, operator):
+            app.state.identity_service.assign_permission(
+                principal.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permission.id,
+                    effect="allow",
+                    resource_type="task",
+                    resource_id=iteration.task_id,
+                ),
+            )
+        person = CommitPerson(
+            name="Operator", email="fixture@example.invalid", timestamp=1796309601, timezone="-0500"
+        )
+        selection = CommitSelection(
+            source_edit_record_id=iteration.editing_record_id,
+            selection=("source.py", "new.py"),
+            metadata=CommitMetadata(author=person, committer=person, message="Reviewed change\n"),
+        )
+        inspection = prep.inspection_plan(actor, context.workspace_id, selection)
+        approved_inspection = prep.approve_inspection(
+            operator,
+            ApproveCommitInspection(
+                **selection.model_dump(),
+                workspace_id=context.workspace_id,
+                expected_plan_hash=inspection.plan_hash,
+            ),
+        )
+        preview = PreviewCommitPreparation(
+            **selection.model_dump(),
+            inspection_approval_id=approved_inspection.approval_id,
+            expected_inspection_plan_hash=inspection.plan_hash,
+        )
+        proposed = prep.preview(actor, context.workspace_id, preview)
+        approved = prep.approve(
+            operator,
+            ApproveNativeCommitPreparation(
+                **preview.model_dump(),
+                workspace_id=context.workspace_id,
+                expected_plan_hash=proposed.plan_hash,
+            ),
+        )
+        request = PrepareNativeCommitRequest(
+            **preview.model_dump(),
+            command_id="develop-preparation",
+            expected_plan_hash=proposed.plan_hash,
+            approval_id=approved.approval_id,
+            worker_id=authority.worker_id,
+            lease_token=authority.lease_token,
+        )
+        args = (actor, context.workspace_id, authority, iteration.dispatch_id, mutation)
+        policy = prep.workspace.policies.get("jarvis")
+        primary = Path(policy.primary_root)
+        index = primary / ".git/worktrees" / context.workspace_id / "index"
+        ref = primary / ".git/refs/heads" / ("codex/" + context.workspace_id)
+        git_before = (index.read_bytes(), ref.read_bytes())
+        for change in (
+            {"source_edit_record_id": "0" * 64},
+            {"selection": ("source.py",)},
+            {"worker_id": "foreign"},
+            {"lease_token": "foreign"},
+        ):
+            with pytest.raises(DomainError) as error:
+                service.prepare_commit(*args, request.model_copy(update=change))
+            assert error.value.code == "DEVELOPMENT_COMMIT_LINEAGE_INVALID"
+        with pytest.raises(DomainError):
+            service.prepare_commit(operator, *args[1:], request)
+        with pytest.raises(DomainError):
+            service.prepare_commit(*args[:3], "foreign-dispatch", mutation, request)
+        with pytest.raises(DomainError):
+            service.prepare_commit(
+                *args[:4], mutation.model_copy(update={"editing_record_id": "0" * 64}), request
+            )
+        service.settings.enabled = False
+        with pytest.raises(DomainError) as error:
+            service.prepare_commit(*args, request)
+        assert error.value.code == "DEVELOPMENT_EXECUTION_DISABLED"
+        service.settings.enabled = True
+        with prep.repository.leases._write() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+        with pytest.raises(DomainError):
+            service.prepare_commit(*args, request)
+        with prep.repository.leases._write() as session:
+            session.get(SystemStateRow, 1).emergency_stop = False
+        for identifier in (request.approval_id, request.inspection_approval_id):
+            with prep.repository.leases._write() as session:
+                row = session.get(AuditEventRow, identifier)
+                original = deepcopy(row.payload)
+                changed = deepcopy(original)
+                changed["payload"]["expiresAt"] = (
+                    datetime.now(UTC) - timedelta(seconds=1)
+                ).isoformat()
+                row.payload = changed
+            with pytest.raises(DomainError):
+                service.prepare_commit(*args, request)
+            with prep.repository.leases._write() as session:
+                session.get(AuditEventRow, identifier).payload = original
+        (target / "source.py").write_bytes(b"changed after approval\n")
+        with pytest.raises(DomainError):
+            service.prepare_commit(*args, request)
+        (target / "source.py").write_bytes(b"value = 2\n")
+        with prep.repository.sessions() as session:
+            assert not session.scalars(
+                select(AuditEventRow).where(AuditEventRow.event_type == prep_module.PREPARED)
+            ).all()
+        original_handle = prep.runtime.handle_authorized
+
+        def lost_ack(command, *more, **kwargs):
+            result = original_handle(command, *more, **kwargs)
+            if getattr(command, "state_reference", "").startswith("git-commit-preparation:"):
+                raise RuntimeError("lost preparation acknowledgement")
+            return result
+
+        monkeypatch.setattr(prep.runtime, "handle_authorized", lost_ack)
+        with pytest.raises(RuntimeError, match="lost preparation acknowledgement"):
+            service.prepare_commit(*args, request)
+        monkeypatch.setattr(prep.runtime, "handle_authorized", original_handle)
+        pending = prep.read(actor, context.workspace_id, request.command_id)
+        assert pending.state == "prepared" and len(calls) == 1
+        assert (index.read_bytes(), ref.read_bytes()) == git_before
+        restarted = create_app(database_url=app.state.settings.database_url)
+        try:
+            for key in (
+                "self_build_enabled",
+                "self_build_repositories_json",
+                "self_build_git_executable",
+                "self_build_git_sha256",
+            ):
+                setattr(restarted.state.settings, key, getattr(app.state.settings, key))
+            restarted.state.remote_control_service = SimpleNamespace(
+                access=RemoteControlAccess(
+                    restarted.state.identity_service, operator.actor_id, SecretStr("x" * 48)
+                )
+            )
+            restarted.state.development_executor = executor(restarted, provider)
+            with TestClient(restarted, base_url="https://testserver") as api:
+                path = f"/api/development/workspaces/{context.workspace_id}/iterations/{iteration.dispatch_id}/commit-preparation"
+                body = {
+                    "authority": authority.model_dump(mode="json"),
+                    "mutation": mutation.model_dump(mode="json"),
+                    "preparation": request.model_dump(mode="json"),
+                }
+                assert api.post(path, json=body).status_code == 401
+                headers = {"X-Jarvis-Actor-Id": actor.actor_id}
+                response = api.post(path, headers=headers, json=body)
+                assert response.status_code == 200, response.text
+                result = response.json()["data"]
+                assert result["preparation"]["operation_id"] == pending.operation_id
+                assert (
+                    result["preparation"]["state"] == "checkpointed"
+                    and result["git_commit_created"] is False
+                )
+                assert result["source_evidence"]["editing_record_id"] == iteration.editing_record_id
+                assert authority.lease_token not in response.text
+                assert api.post(path, headers=headers, json=body).json()["data"] == result
+            assert len(calls) == 1 and (index.read_bytes(), ref.read_bytes()) == git_before
+            with restarted.state.repository.session_factory() as session:
+                events = session.scalars(
+                    select(AuditEventRow).where(AuditEventRow.event_type == prep_module.PREPARED)
+                ).all()
+                outbox = session.scalars(
+                    select(OutboxEventRow).where(OutboxEventRow.event_type == prep_module.PREPARED)
+                ).all()
+                assert (
+                    len(events) == len(outbox) == 1
+                    and events[0].sequence_number == outbox[0].sequence_number
+                )
+        finally:
+            restarted.state.engine.dispose()

@@ -15,7 +15,7 @@ from app.development_agent.config import (
     hosted_route_digest,
 )
 from app.development_agent.context import refuse
-from app.development_agent.dispatch import DevelopmentDispatchService
+from app.development_agent.dispatch import DevelopmentDispatchService, protected_storage
 from app.development_agent.proposals import DevelopmentProposalService
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.budget import TaskBudget
@@ -498,3 +498,39 @@ class DevelopmentExecutor:
             native_source=native,
             requested_validation=editing.plan.validation_plan,
         )
+
+    @protected_storage
+    def prepare_commit(self, actor, workspace_id, authority, dispatch_id, mutation, request):
+        """Checkpoint approved preparation for this exact mutation; never create a commit."""
+        from app.models.git_commit_authorization import PrepareNativeCommitRequest
+        from app.self_build.applied_source import AppliedSourceCommitService
+
+        self.enabled()
+        _, before = self.check(actor, workspace_id, authority, dispatch_id, advancing=False)
+        _, editing = self.dispatches.editing(actor, workspace_id, authority, dispatch_id)
+        request = PrepareNativeCommitRequest.model_validate(
+            request.model_dump(mode="json", warnings=False)
+        )
+        if (
+            request.source_edit_record_id != editing.record_id
+            or request.worker_id != authority.worker_id
+            or request.lease_token != authority.lease_token
+            or request.selection
+            != tuple(sorted(change.path for change in editing.plan.expected_code_state.changes))
+        ):
+            refuse("DEVELOPMENT_COMMIT_LINEAGE_INVALID")
+        # Existing handoff authenticates original mutation approval/checkpoints
+        # and current bytes. Request metadata and iteration state grant nothing.
+        handoff = self.handoff(actor, workspace_id, authority, dispatch_id, mutation)
+        result = AppliedSourceCommitService(self.app).bind(actor, workspace_id, request)
+        _, after = self.check(actor, workspace_id, authority, dispatch_id, advancing=False)
+        source = result.source_evidence
+        if (
+            after != before
+            or source.editing_record_id != handoff.iteration.editing_record_id
+            or source.editing_plan_hash != handoff.iteration.editing_plan_hash
+            or source.mutation_operation_id != handoff.source_history.record.operation_id
+            or source.mutation_checkpoint_id != handoff.source_history.record.checkpoint_id
+        ):
+            refuse("DEVELOPMENT_COMMIT_LINEAGE_INVALID")
+        return result

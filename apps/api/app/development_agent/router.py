@@ -17,11 +17,13 @@ from app.models.development_lineage import (
 from app.models.development_review import (
     ApproveDevelopmentAdmission,
     CaptureDevelopmentBaseline,
+    PrepareDevelopmentCommit,
     PreviewDevelopmentAdmission,
     ReadDevelopmentAdmission,
     RunDevelopmentIteration,
 )
 from app.models.domain import TypedApiResponse
+from app.models.git_applied_source import AppliedCommitPreparation
 from app.models.source_edit_planning import EditingPlanRecord
 from app.remote_control.router import Actor as Operator
 from app.self_build.router import Actor
@@ -138,5 +140,23 @@ def correction_approve(
     return TypedApiResponse(
         data=request.app.state.development_lineage_service.approve(
             principal, owner, workspace_id, body
+        )
+    )
+
+
+@router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/commit-preparation",
+    response_model=TypedApiResponse[AppliedCommitPreparation],
+)
+def prepare_commit(
+    workspace_id: str,
+    dispatch_id: str,
+    body: PrepareDevelopmentCommit,
+    request: Request,
+    principal: Actor,
+):
+    return TypedApiResponse(
+        data=request.app.state.development_executor.prepare_commit(
+            principal, workspace_id, body.authority, dispatch_id, body.mutation, body.preparation
         )
     )
