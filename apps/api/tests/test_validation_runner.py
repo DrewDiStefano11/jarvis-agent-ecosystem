@@ -14,7 +14,181 @@ from app.validation_runner.catalog import (
 )
 
 
-@pytest.mark.parametrize("attack", ["none", "tag", "boot", "expired", "future", "key", "stop"])
+def test_guest_execution_deadline_caps_monotonic_budget_and_refuses_unknown(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    now = datetime.now(UTC)
+    monkeypatch.setattr(guest, "datetime", SimpleNamespace(now=lambda zone: now))
+    monkeypatch.setattr(guest, "monotonic", lambda: 100)
+    assert guest.execution_budget_deadline(now + timedelta(seconds=3), 900) == 103
+    assert guest.execution_budget_deadline(now + timedelta(seconds=30), 2) == 102
+    for value in (None, now, now - timedelta(seconds=1), now.replace(tzinfo=None)):
+        with pytest.raises(DomainError):
+            guest.execution_budget_deadline(value, 900)
+
+
+@pytest.mark.parametrize("delay", [2, 8])
+def test_native_guest_control_rechecks_expiry_after_authorization(tmp_path, monkeypatch, delay):
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    clock, calls = [100], []
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(guest, "monotonic", lambda: clock[0])
+
+    def command_guard(arguments):
+        calls.append("authorization")
+        clock[0] = 100 + delay
+
+    def no_image(*args):
+        raise AssertionError("kernel runtime must fit before touching executable image")
+
+    monkeypatch.setattr(guest, "pinned_image", no_image)
+
+    control = guest.NativeSystemdControl(
+        systemd_run=tmp_path / "run",
+        systemd_run_digest="a" * 64,
+        systemctl=tmp_path / "ctl",
+        systemctl_digest="b" * 64,
+        authority_check=lambda: None,
+        cleanup_authority_check=lambda _: None,
+        command_authority_check=command_guard,
+    )
+    with pytest.raises(DomainError):
+        # Second case is still live, but an old 10s RuntimeMaxSec would outlive it.
+        control.invoke(
+            "run",
+            ["--property=RuntimeMaxSec=" + ("1" if delay == 2 else "10")],
+            execution_deadline=101 if delay == 2 else 110,
+        )
+    assert calls == ["authorization"]
+
+
+def test_legacy_signed_command_cannot_execute_without_native_deadline(isolation_bundle):
+    from app.validation_runner.guest_command import execute_command, seal_command
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    expected = binding(plan, owner, capsule, describe_invocations(plan)[0])
+    command = seal_command(
+        expected, key_id="host", key_provider=lambda: b"h" * 32, authority_check=lambda: None
+    )
+    executor = object.__new__(ProtectedGuestExecutor)
+    with pytest.raises(DomainError):
+        execute_command(
+            command,
+            executor=executor,
+            binding=expected,
+            plan=plan,
+            capsule=capsule,
+            host_keys={("fixture-enrollment", "host"): b"h" * 32},
+            authority_check=lambda: None,
+            binding_check=lambda checked: None,
+            result_key_id="guest",
+            result_key_provider=lambda: b"g" * 32,
+        )
+
+
+def test_native_guest_control_keeps_expiry_guard_after_process_started(tmp_path, monkeypatch):
+    import io
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    clock, observations = [100], []
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(guest, "monotonic", lambda: clock[0])
+
+    @contextmanager
+    def image(*args):
+        yield "native-image-fixture"
+
+    @contextmanager
+    def process(argv, *, authority_check, **kwargs):
+        assert "--property=RuntimeMaxSec=9" in argv
+        authority_check()  # Physical launch fence while original9s fits remaining10s.
+
+        def poll():
+            clock[0] = 105
+            observations.append("poll")
+            return None if len(observations) == 1 else 0
+
+        yield SimpleNamespace(stdout=io.BytesIO(), stderr=io.BytesIO(), returncode=0, poll=poll)
+
+    monkeypatch.setattr(guest, "pinned_image", image)
+    monkeypatch.setattr(guest, "limited_process", process)
+    control = guest.NativeSystemdControl(
+        systemd_run=tmp_path / "run",
+        systemd_run_digest="a" * 64,
+        systemctl=tmp_path / "ctl",
+        systemctl_digest="b" * 64,
+        authority_check=lambda: None,
+        cleanup_authority_check=lambda _: None,
+        command_authority_check=lambda args: None,
+    )
+    assert control.invoke("run", ["--property=RuntimeMaxSec=9"], execution_deadline=110) == b""
+    assert len(observations) == 2
+
+
+@pytest.mark.parametrize("phase", ["source", "claim"])
+def test_guest_setup_expiry_prevents_first_unit(isolation_bundle, monkeypatch, phase):
+    from datetime import UTC, datetime, timedelta
+    from pathlib import PurePosixPath
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    plan, owner, capsule, _ = isolation_bundle
+    now, elapsed, calls = datetime.now(UTC), [0], []
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(guest, "monotonic", lambda: 100 + elapsed[0])
+    monkeypatch.setattr(
+        guest, "datetime", SimpleNamespace(now=lambda zone: now + timedelta(seconds=elapsed[0]))
+    )
+    executor = object.__new__(guest.ProtectedGuestExecutor)
+    executor.rootfs, executor.source, executor.spool = map(
+        PurePosixPath, ("/rootfs", "/source", "/spool")
+    )
+    executor.limits = SimpleNamespace(wall_seconds=30, output_bytes=65536)
+    executor.guard = lambda: None
+
+    def source(*args):
+        if phase == "source":
+            elapsed[0] = 2
+
+    def claim(*args, **kwargs):
+        if phase == "claim":
+            elapsed[0] = 2
+        kwargs["authority_check"]()
+
+    executor.source_check = source
+    executor.claim = lambda *args: calls.append("authority")
+    executor._run = lambda *args: calls.append("launch")
+    monkeypatch.setattr(guest, "claim_execution_once", claim)
+    with pytest.raises(DomainError):
+        executor.execute(
+            plan,
+            capsule,
+            owner,
+            "command",
+            "backend_ruff",
+            execution_deadline=now + timedelta(seconds=1),
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "attack", ["none", "tag", "boot", "expired", "future", "key", "stop", "deadline"]
+)
 def test_original_host_command_signature_and_binding(isolation_bundle, attack):
     from datetime import UTC, datetime, timedelta
 
@@ -36,10 +210,13 @@ def test_original_host_command_signature_and_binding(isolation_bundle, attack):
         authority_check=lambda: None,
         now=issued,
     ).model_dump(mode="json")
+    assert "execution_deadline" not in message  # Legacy signed history is byte-compatible.
     if attack == "tag":
         message["authentication_tag"] = "0" * 64
     if attack == "boot":
         message["binding"]["boot_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+    if attack == "deadline":
+        message["execution_deadline"] = (now + timedelta(seconds=60)).isoformat()
 
     def guard():
         if attack == "stop":
@@ -335,6 +512,8 @@ def test_authenticated_guest_outcome_uses_native_exit_and_resources(
 
 
 def test_native_guest_authenticated_path_requires_exact_original_command(isolation_bundle):
+    from datetime import UTC, datetime, timedelta
+
     from app.validation_runner.guest_evidence import GuestEvidenceCollector
     from app.validation_runner.guest_systemd import ProtectedGuestExecutor
     from tests.guest_evidence_testkit import binding, observations
@@ -346,7 +525,10 @@ def test_native_guest_authenticated_path_requires_exact_original_command(isolati
     calls = []
     executor.guard = lambda: calls.append("authority")
 
-    def execute(*args):
+    deadline = datetime.now(UTC) + timedelta(seconds=30)
+
+    def execute(*args, **kwargs):
+        assert kwargs["execution_deadline"] == deadline
         calls.append("execute")
         return {"observations": observations(owner, expected["command_run_id"], selected)}
 
@@ -361,6 +543,7 @@ def test_native_guest_authenticated_path_requires_exact_original_command(isolati
         key_id="guest-key",
         key_provider=lambda: b"g" * 32,
         binding_check=lambda checked: calls.append("binding"),
+        execution_deadline=deadline,
     )
     collector = GuestEvidenceCollector(
         collector_id="fixture",
@@ -2272,9 +2455,17 @@ def test_cleanup_acl_policy_deterministically_rejects_unsafe_descriptors(monkeyp
 
 @pytest.mark.parametrize("isolation_wall,command_wall", [(2, 30), (30, 2)])
 @pytest.mark.parametrize("isolation_output,command_output", [(7, 100), (100, 7)])
+@pytest.mark.parametrize("authority_seconds", [1, 30])
 def test_guest_execution_shares_stricter_limits_across_invocations(
-    isolation_bundle, monkeypatch, isolation_wall, command_wall, isolation_output, command_output
+    isolation_bundle,
+    monkeypatch,
+    isolation_wall,
+    command_wall,
+    isolation_output,
+    command_output,
+    authority_seconds,
 ):
+    from datetime import UTC, datetime, timedelta
     from pathlib import PurePosixPath
     from types import SimpleNamespace
 
@@ -2297,6 +2488,8 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
     claims = []
     monkeypatch.setattr(guest, "claim_execution_once", lambda *args, **kwargs: claims.append(args))
     monkeypatch.setattr(guest, "monotonic", lambda: 100)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(guest, "datetime", SimpleNamespace(now=lambda zone: now))
     executor = guest.ProtectedGuestExecutor(
         None,
         rootfs="/rootfs",
@@ -2322,7 +2515,7 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
 
     def run(unit, invocation, selected_command, deadline, output):
         assert len(claims) == 2 and claims[1] == "native-authority"
-        assert deadline == 102
+        assert deadline == 100 + min(2, authority_seconds)
         assert selected_command is command
         calls.append(invocation)
         # Combined stdout/stderr fits on the first invocation, but not the second.
@@ -2332,7 +2525,14 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
 
     monkeypatch.setattr(executor, "_run", run)
     with pytest.raises(DomainError, match="Protected guest execution"):
-        executor.execute(plan, capsule, owner, "command", "backend_ruff")
+        executor.execute(
+            plan,
+            capsule,
+            owner,
+            "command",
+            "backend_ruff",
+            execution_deadline=now + timedelta(seconds=authority_seconds),
+        )
     assert calls == ["first", "second"]
 
 

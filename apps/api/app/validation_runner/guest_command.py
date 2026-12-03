@@ -56,14 +56,19 @@ def verify_binding(binding, plan, capsule):
     return expected
 
 
-def seal_command(binding, *, key_id, key_provider, authority_check, now=None):
+def seal_command(
+    binding, *, key_id, key_provider, authority_check, now=None, execution_deadline=None
+):
     authority_check()
     now = now or datetime.now(UTC)
     command = SignedGuestCommand(
         key_id=key_id,
         binding=binding,
         issued_at=now,
-        expires_at=now + timedelta(seconds=15),
+        expires_at=min(now + timedelta(seconds=15), execution_deadline)
+        if execution_deadline is not None
+        else now + timedelta(seconds=15),
+        execution_deadline=execution_deadline,
         authentication_tag="0" * 64,
     )
     try:
@@ -128,6 +133,8 @@ def execute_command(
 
     if type(executor) is not ProtectedGuestExecutor:
         refuse()
+    if command.execution_deadline is None:
+        refuse()
     expected = command.binding
 
     def guard(checked):
@@ -146,6 +153,7 @@ def execute_command(
         key_id=result_key_id,
         key_provider=result_key_provider,
         binding_check=guard,
+        execution_deadline=command.execution_deadline,
     )
 
 

@@ -1,6 +1,6 @@
 """Native ownership, append-only journal and conservative crash recovery tests."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -15,6 +15,130 @@ from tests.agent_runtime_testkit import ts
 from tests.test_validation_evidence import KEY, receipt, state
 
 pytest_plugins = ["tests.test_self_build_workspaces"]
+
+
+@pytest.fixture(autouse=True)
+def native_validation_clock(monkeypatch, request):
+    from tests import agent_runtime_testkit, test_self_build_workspaces
+
+    # Persist original native run/event contracts at a coherent current test clock.
+    # Do not rewrite snapshots or weaken the append-only execution-ledger checks.
+    monkeypatch.setattr(
+        agent_runtime_testkit, "BASE_TIME", datetime.now(UTC) - timedelta(seconds=10)
+    )
+    seconds = getattr(request, "param", 3600)
+    if seconds != 3600:
+        make_spec = test_self_build_workspaces.make_spec
+
+        def specification(**kwargs):
+            return make_spec(**kwargs).model_copy(update={"deadline": ts(seconds)})
+
+        monkeypatch.setattr(test_self_build_workspaces, "make_spec", specification)
+
+
+@pytest.mark.parametrize("change", ["lease", "approval", "shorten", "renew"])
+def test_dispatched_guest_deadline_uses_original_native_expirations(
+    authenticated_guest_journal, monkeypatch, change
+):
+    from datetime import timedelta
+
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    now = datetime.now(UTC)
+    lease_end, approval_end = now + timedelta(seconds=30), now + timedelta(seconds=60)
+    if change == "approval":
+        approval_end = now + timedelta(seconds=10)
+    with app.state.repository.session_factory.begin() as session:
+        session.get(TaskLeaseRow, binding["owner"]["task_id"]).expires_at = lease_end
+        event = session.get(AuditEventRow, request.approval_id)
+        payload = dict(event.payload)
+        payload["payload"] = {**payload["payload"], "expiresAt": approval_end.isoformat()}
+        event.payload = payload
+    messages = []
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    monkeypatch.setattr(channel, "send", lambda command, **kwargs: messages.append(command))
+
+    def key():
+        if change in {"shorten", "renew"}:
+            with app.state.repository.session_factory.begin() as session:
+                session.get(TaskLeaseRow, binding["owner"]["task_id"]).expires_at = now + timedelta(
+                    seconds=2 if change == "shorten" else 90
+                )
+        return b"h" * 32
+
+    def dispatch():
+        return service.dispatch_guest_command(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id="host-command",
+            key_provider=key,
+            boundary_check=lambda checked: None,
+        )
+
+    if change == "shorten":
+        with pytest.raises(DomainError):
+            dispatch()
+        assert not messages
+    else:
+        command = dispatch()
+        assert command.execution_deadline == min(lease_end, approval_end)
+        assert command.expires_at <= command.execution_deadline
+        assert len(messages) == 1
+
+
+@pytest.mark.parametrize("native_validation_clock", [5, 90], indirect=True)
+def test_original_run_deadline_caps_or_refuses_guest_execution(
+    native_validation_clock, authenticated_guest_journal, monkeypatch
+):
+    from app.db.models import AgentRuntimeRunRow
+    from app.repositories.task_leases import _utc
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    messages = []
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    monkeypatch.setattr(channel, "send", lambda command, **kwargs: messages.append(command))
+    with app.state.repository.session_factory.begin() as session:
+        session.get(TaskLeaseRow, snapshot.intent.owner.task_id).expires_at = datetime.now(
+            UTC
+        ) + timedelta(seconds=200)
+        end = _utc(session.get(AgentRuntimeRunRow, snapshot.intent.owner.runtime_run_id).deadline)
+
+    def dispatch():
+        return service.dispatch_guest_command(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id="host-command",
+            key_provider=lambda: b"h" * 32,
+            boundary_check=lambda checked: None,
+        )
+
+    if end <= datetime.now(UTC):
+        with pytest.raises(DomainError):
+            dispatch()
+        assert not messages
+    else:
+        assert dispatch().execution_deadline == end
+        assert len(messages) == 1
 
 
 def test_corrupt_dispatch_binding_cannot_hide_a_claim(authenticated_guest_journal, monkeypatch):
@@ -262,8 +386,9 @@ def test_host_command_frame_to_guest_executor_to_native_receipt(
     executor.guard = lambda: None
     measured = []
 
-    def native_execute(*args):
+    def native_execute(*args, **kwargs):
         assert args == (plan, capsule, owner, binding["command_run_id"], selected.gate)
+        assert kwargs["execution_deadline"] > datetime.now(UTC)
         assert not measured
         measured.append(True)
         return {"observations": observations(owner, binding["command_run_id"], selected)}

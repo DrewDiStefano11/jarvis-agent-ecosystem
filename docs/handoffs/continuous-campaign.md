@@ -1,11 +1,82 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## LATEST — signed native authority deadline (validated, publication pending)
+
+Current branch codex/guest-execution-authority-deadline-20261202, inference-metrics
+worktree, HEAD259a5c8ceb1995f86f74a9a55b417294056c1cf6 (#181 parent). New deadline
+runtime/tests/plan plus this ledger are uncommitted. No merge in progress. Prior
+#181 published ledger stash545c92fee678cd3f0fb549e144491b267504e918 preserved and
+copied below. Original user root untouched. No execution/provider activation.
+
+WIP files: models/guest_observation.py; validation_journal/guest_command.py;
+validation_runner/guest_command.py and guest_systemd.py; test_validation_runner.py
+and test_validation_journal.py; plan2026-12-02-guest-authority-deadline.md.
+Optional signed execution_deadline omitted when None preserves old signed history;
+real host dispatch derives min native lease/currentapproval/coherent run deadline/
+fixed command timeout, checks shortening before claim and around I/O. Renewal never
+widens signed bound. Guest execution refuses a missing deadline and converts UTC
+to a conservative whole-command monotonic cap before source/claims; shared budget,
+UTC/monotonic boundaries and native launcher guard added. Legacy signatures can
+be authenticated but cannot execute. Root service/lifecycle still not composed.
+
+TDD: missing bound/field/helper and final launch guard failed before changes.
+Fresh14 native deadline+dispatch cases pass (74293,30.87s):lease,approval,shortening,
+renewal,original expired/coherent capped run, restart/stop/corruptclaim, receipt.
+Full journal101 pass (34570,271.72s) validates all native recovery/clock cases before
+the final native-launch fit repair. Final repaired runner/evidence/framing265pass/
+9 platform skips(7852,12.40s), plus new post-launch phase regression1pass. Fresh14
+native deadline/dispatch cases again pass after final repair(83165,29.39s). Ruff621,
+full4377 collection(3.40s),diffcheck pass. Frontend tree unchanged743336af400c8581d57e2997b72dd3320091ecc1;
+retain #180 typecheck/ESLint/274 Vitest/build evidence, no new frontend-run claim.
+All validation is on parent259a5c8 plus this delta; record exact commit/tree on publication.
+
+REVIEW BLOCKER REPAIRED: computing RuntimeMaxSec before setup can exceed
+remaining authority at launch even when deadline is still future. Partial-delay
+test native_guest_control_rechecks...[8] reproduces:10s kernel timeout,8s delay,
+only2s remaining; failed reaching image before repair. Final native guard now
+parses one bounded RuntimeMaxSec and requires entire runtime fit before physical
+launch, before/after command authorization and limited_process launch fences.
+process_started flag stops full-duration reapplication after start while keeping
+expiry live. _run reserves1s dispatch slack and refuses longer setup delay. Existing
+exact command authorizer/image pins/cleanup preserved. Final independent repair
+review confirms blocker closed and no remaining source finding. Root OS/VM stop/
+clock acceptance remains separate; no absolute physical containment fixture claim.
+
+Fixture correction: native testkit originally used Jan-1 run deadlines, correctly
+refused by new bounds. An attempted direct spec/snapshot rewrite correctly failed
+append-only runtime ledger verification and was removed. Scoped autouse fixture
+now sets testkit BASE_TIME BEFORE genuine original run/event creation. Indirect
+param5 creates an originally expired run,90 creates a fresh shorter run. Product
+expiry or ledger controls were never relaxed. Full journal suite validates this
+fixture scope change. repository.runtime returns row, not snapshot; helper now
+validates spec_json == snapshot.specification and row.deadline coherence.
+
+CI EVIDENCE CHANGE: #181 exact259a5c8 run46956701020 backend-git-linux job143733197448
+SUCCESS, native durable-claim stepSUCCESS; downloaded log explicitly8 passed in0.70s
+(2026-12-02 19:52:43UTC). Physical storage/root-service namespace still unaccepted.
+#181 still draft:9jobs success/systemrunning/aggregate pending, not all-gates green.
+#180 live46954816060. #174 now all11PASS, exactb4144cd reviewed/no GitHub findings;
+user explicitly approved merge and it merged via protected expected-head API,
+main8e582cbce57cba3d1943511ca2dd40779e775fad. Feature branch retained. #176 retargeted
+main; prior baseb414 tree == main8e582 tree (git diff0), head4ea5e77 unchanged/all11PASS,
+mergeable/no GitHub review findings. Exact operator merge approval question pending.
+NEXT: commit/push/publish reviewed deadline slice stacked181, record SHA/tree/run;
+honor incoming #176 approval without losing active work. Reconcile protected stack
+#169 against updated main before eligible integration; do not assume old-base CI
+proves a newly combined source tree. Independent ready work: protected live-host VM stop/lifecycle composition;
+separate dev/inference/protected-test/PR capacity/dependency coordination. Keep
+active improvement limit1 and no automatic merging under current AGENTS.
+
 ## NEWEST CHECKPOINT — mandatory durable guest-local execution claim
 
 Current branch codex/durable-guest-execution-claims-20261202, inference-metrics
-worktree, based on published #180 HEAD44f4d389986928ab72a602292a4c139e699b7e71.
-All current claim source/tests/docs/CI step changes are uncommitted and validated
-locally to the platform scope below. No merge in progress. Prior #180 publication
+worktree. HEAD259a5c8ceb1995f86f74a9a55b417294056c1cf6, tested committed tree
+ff36f5ebbbf4746e33bf2da3e789257022313682, based on published #180
+44f4d389986928ab72a602292a4c139e699b7e71. Source/tests/docs/CI step committed/pushed;
+only this post-publication ledger update is uncommitted. Draft PR #181
+https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/181 targets #180.
+Native Linux persistence evidence/full CI remain pending; no completed protected
+execution/host readiness claim. No merge in progress. Prior #180 publication
 ledger retained in stashbd365619ae01bab0864baf5239185c6120af3b49 and copied below;
 the older #179 ledger stash8e55e981d10ffb65dd7aef3084eb14ee9646b667 remains.
 Original user root is untouched. Origin/main last verified f22aed15213c73f4b1e74b4ced06d17bdbc93214.
@@ -37,9 +108,17 @@ report no blocker. Need native Linux step success before claiming persistence
 verification; actual root service namespace/storage power-loss acceptance remains
 physical-host work. Docs durable-guest-execution-claims.md and plan are explicit.
 
-NEXT ACTION: commit/push reviewed candidate as draft PR stacked180, record exact
-head/tree/run and inspect live CI. Then continue protected execution deadline /
-live host authority/lifecycle composition while CI runs. Signed command's15s
+Published under existing campaign push authorization, without rejection or pending
+approval. #181 exact-head PR run46956701020 is pending, with push46956621003 live;
+expect standard same-head replacement, never restart live handles. Keep draft
+until native Linux tests and full exact-head gates pass. These are real Linux
+storage primitive tests; Windows skips are not evidence for them.
+
+NEXT ACTION: continue protected execution deadline / live host authority/lifecycle
+composition while CI runs. Use current existing models/guest_observation.py,
+validation_runner/guest_command.py and guest_systemd.py, plus host
+validation_journal/guest_command.py/service._fence and native TaskLeaseRow/
+approval AuditEventRow expiry. Signed command's15s
 delivery expiry alone is not a native lease/approval bound over an entire guest
 execution; connect those native bounds to existing executor/systemd runtime limits
 before any activation. Continue separate protected-test/PR/development capacity

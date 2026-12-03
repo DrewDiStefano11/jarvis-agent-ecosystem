@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from app.models.development_validation import Contract, Digest, Gate
 from app.models.validation_execution import Identifier
@@ -32,7 +32,15 @@ class SignedGuestCommand(Contract):
     binding: GuestCommandBinding
     issued_at: datetime
     expires_at: datetime
+    execution_deadline: datetime | None = None
     authentication_tag: Digest
+
+    @model_serializer(mode="wrap")
+    def legacy_payload(self, handler):
+        value = handler(self)
+        if self.execution_deadline is None:
+            value.pop("execution_deadline", None)
+        return value
 
     @model_validator(mode="after")
     def bounded_lifetime(self):
@@ -42,6 +50,13 @@ class SignedGuestCommand(Contract):
             raise ValueError("command timestamps require timezone")
         if not 0 < (self.expires_at - self.issued_at).total_seconds() <= 30:
             raise ValueError("command lifetime exceeds delivery bound")
+        if self.execution_deadline is not None and (
+            self.execution_deadline.tzinfo is None
+            or self.execution_deadline.utcoffset() is None
+            or not 0 < (self.execution_deadline - self.issued_at).total_seconds() <= 3600
+            or self.expires_at > self.execution_deadline
+        ):
+            raise ValueError("command execution deadline exceeds native bound")
         return self
 
 

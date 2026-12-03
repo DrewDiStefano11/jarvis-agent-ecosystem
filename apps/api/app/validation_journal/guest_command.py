@@ -1,11 +1,14 @@
 """Durable one-shot dispatch; an uncertain command is never automatically resent."""
 
 import hmac
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
 from app.db.models import AuditEventRow, SystemStateRow
+from app.models.agent_runtime import AgentRunSnapshot, AgentRunSpecification
 from app.models.guest_observation import SignedGuestCommand
+from app.repositories.task_leases import _utc
 from app.validation_journal.guest_evidence import prepare
 from app.validation_journal.reducer import fold
 from app.validation_journal.service import fail
@@ -16,6 +19,41 @@ from app.validation_runner.guest_command import (
     verify_binding,
 )
 from app.validation_runner.guest_evidence import _tag
+
+
+def _native_deadline(service, request, expected, snapshot, session):
+    # Read original native records; a message/quantity/model never grants time.
+    lease = service.repository.leases._require_lease(
+        session, expected.owner.task_id, request.worker_id, request.lease_token, datetime.now(UTC)
+    )
+    approval = session.get(AuditEventRow, request.approval_id)
+    try:
+        approval_end = datetime.fromisoformat(approval.payload["payload"]["expiresAt"])
+        if approval_end.tzinfo is None or approval_end.utcoffset() is None:
+            raise ValueError("missing native approval time")
+        selected = next(c for c in snapshot.intent.plan.commands if c.gate == expected.gate)
+        ends = [
+            _utc(lease.expires_at),
+            approval_end,
+            datetime.now(UTC) + timedelta(seconds=selected.timeout_seconds),
+        ]
+        run = service.repository.runtime(session, expected.owner.runtime_run_id)
+        specification = AgentRunSpecification.model_validate_json(run.specification_json)
+        runtime_snapshot = AgentRunSnapshot.model_validate_json(run.snapshot_json)
+        persisted_deadline = _utc(run.deadline) if run.deadline is not None else None
+        if (
+            specification != runtime_snapshot.specification
+            or persisted_deadline != specification.deadline
+        ):
+            raise ValueError("incoherent native run deadline")
+        if specification.deadline is not None:
+            ends.append(specification.deadline)
+        deadline = min(ends)
+        if deadline <= datetime.now(UTC):
+            raise ValueError("native authority expired")
+        return deadline
+    except (AttributeError, KeyError, TypeError, ValueError, StopIteration):
+        fail("GUEST_COMMAND_UNAVAILABLE", "Native execution deadline unavailable.")
 
 
 def dispatch(
@@ -42,6 +80,8 @@ def dispatch(
         origin = service._entries(session, expected.owner.task_id, journal_id)[0]
     if capsule.journal_digest != origin.entry_digest:
         fail("GUEST_COMMAND_UNAVAILABLE", "Capsule does not bind the original journal intent.")
+    with service.repository.sessions() as session:
+        execution_deadline = _native_deadline(service, request, expected, snapshot, session)
 
     def guard():
         current, checked = prepare(
@@ -54,6 +94,9 @@ def dispatch(
         ):
             fail("GUEST_COMMAND_UNAVAILABLE", "Original command authority changed.")
         boundary_check(expected)
+        with service.repository.sessions() as session:
+            if _native_deadline(service, request, expected, checked, session) < execution_deadline:
+                fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
 
     guard()
     try:
@@ -65,6 +108,7 @@ def dispatch(
         key_id=key_id,
         key_provider=lambda: signing_key,
         authority_check=guard,
+        execution_deadline=execution_deadline,
     )
     with service.repository.leases._write() as session:
         # Existing global state serializes stop, lease fences and competing claims.
@@ -77,6 +121,8 @@ def dispatch(
         checked = fold(service._entries(session, row.task_id, journal_id))
         if checked != snapshot or plan != snapshot.intent.plan:
             fail("GUEST_COMMAND_UNAVAILABLE", "Original command journal changed.")
+        if _native_deadline(service, request, expected, checked, session) < execution_deadline:
+            fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
         history = list(
             session.scalars(
                 select(AuditEventRow)
