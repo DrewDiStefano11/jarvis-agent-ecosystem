@@ -114,12 +114,14 @@ class AutonomousWorkerService:
         task_leases: TaskLeaseRepository,
         runtime: AgentRuntimeService,
         router: ModelRouter,
+        context_access=None,
     ) -> None:
         self.settings = settings
         self.executions = executions
         self.task_leases = task_leases
         self.runtime = runtime
         self.router = router
+        self.context_access = context_access
         self.tool_executor = None
         self.development_executor = None
         self.verifier = IndependentVerifier(self)
@@ -127,6 +129,11 @@ class AutonomousWorkerService:
         self._checkpoint_execution_fence: ContextVar[RuntimeExecutionFence | None] = ContextVar(
             "autonomous_checkpoint_execution_fence", default=None
         )
+
+    def _authorize_frozen_context(self, actor, assembly):
+        from app.context.access import authorize_frozen_context
+
+        authorize_frozen_context(self.context_access, actor.actor_id, assembly)
 
     def validate_enabled(self) -> None:
         if not self.settings.autonomous_worker_enabled:
@@ -206,13 +213,14 @@ class AutonomousWorkerService:
             if not self.executions.target_identity_active(snapshot.specification.agent_id):
                 raise AutonomousWorkerError("RUNTIME_EXECUTION_NOT_ELIGIBLE")
             assembly = self.executions.load_context_assembly(request.context_assembly_id)
+            self._authorize_frozen_context(actor, assembly)
             self._validate_assembly(snapshot, assembly)
             revision_findings = self._revision_findings(snapshot.specification.run_id, cycle, actor)
             messages, execution_request_hash = self._execution_messages(
                 assembly,
                 revision_findings,
                 request.response_format,
-                self._planned_work(snapshot, assembly),
+                self._planned_work(snapshot, assembly, actor),
             )
             if request.verification_criteria:
                 criteria = [c.model_dump(mode="json") for c in request.verification_criteria]
@@ -936,6 +944,7 @@ class AutonomousWorkerService:
         self._assert_live_policy(snapshot, actor, worker_id, lease_token)
         execution = self.executions.get(execution_id)
         assembly = self.executions.load_context_assembly(request.context_assembly_id)
+        self._authorize_frozen_context(actor, assembly)
         allowed_direct = None
         if assembly.executionBudget is not None:
             providers = direct_providers(self.router)
@@ -1173,6 +1182,10 @@ class AutonomousWorkerService:
         }:
             raise AutonomousWorkerError("EXECUTION_CANCELLED")
         request = current.specification.autonomous_execution
+        if request is not None:
+            self._authorize_frozen_context(
+                actor, self.executions.load_context_assembly(request.context_assembly_id)
+            )
         if (
             request is not None
             and request.correction_policy is not None
@@ -1683,7 +1696,9 @@ class AutonomousWorkerService:
             lease_token=lease_token,
         )
         if self.coordinator is not None:
-            graph = self.coordinator.decomposition.current(execution.taskId)
+            graph = self.coordinator.decomposition.current(
+                execution.taskId, actor_id=actor.actor_id
+            )
             if graph is not None and graph.status == "ready":
                 self.coordinator.prepare(
                     execution.taskId,
@@ -2445,7 +2460,7 @@ class AutonomousWorkerService:
             "prefer_no_reasoning": True,
         }
 
-    def _planned_work(self, snapshot, assembly) -> str | None:
+    def _planned_work(self, snapshot, assembly, actor) -> str | None:
         if assembly.executionBudget is not None:
             return None
         from app.decomposition.repository import DecompositionRepository
@@ -2461,8 +2476,11 @@ class AutonomousWorkerService:
         if not task.teamSelection.selectedAgentIds:
             return None
         record = DecompositionService(
-            repository, IdentityService(self.executions.sessions), self.router
-        ).current(task.id)
+            repository,
+            IdentityService(self.executions.sessions),
+            self.router,
+            context_access=self.context_access,
+        ).current(task.id, actor_id=actor.actor_id)
         if not record or record.status != "ready" or record.contextAssemblyId != assembly.id:
             raise AutonomousWorkerError("CONTEXT_ASSEMBLY_REVIEW_REQUIRED")
         if snapshot.specification.agent_id != task.teamSelection.managerId:

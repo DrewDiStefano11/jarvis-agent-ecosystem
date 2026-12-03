@@ -300,6 +300,17 @@ async def test_native_requires_child_planning_reuses_accepted_parent_once_after_
         receipt["artifactId"]
     ]
     grant_task_worker(app, worker_actor, body["taskId"])
+    from app.autonomous_worker.provisioning import _find_permission
+
+    app.state.identity_service.assign_permission(
+        worker_actor,
+        AssignPermissionRequest(
+            permission_id=_find_permission(app.state.identity_service, "results.read").id,
+            effect="allow",
+            resource_type="task",
+            resource_id=execution.taskId,
+        ),
+    )
     queue_autonomous_runtime(
         app,
         worker_actor,
@@ -1135,3 +1146,44 @@ async def test_populated_review_history_refuses_migration_downgrade(paused, monk
     )
     assert response.status_code == 200
     assert sha256(response.content).hexdigest() == execution.resultHash
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_worker_rechecks_reviewed_source_after_freeze_before_provider(paused, reopen):
+    from app.autonomous_worker.provisioning import _find_permission
+    from app.core.errors import DomainError
+    from app.main import create_app
+    from tests.test_autonomous_worker import configure_worker, queue_autonomous_runtime
+
+    app, client, worker_actor, router, execution, _ = paused
+    headers, _, body = require_accepted_parent(paused)
+    response = client.post("/api/context/assemblies", headers=headers, json=body)
+    assert response.status_code == 201, response.text
+    grant_task_worker(app, worker_actor, body["taskId"])
+    queue_autonomous_runtime(
+        app,
+        worker_actor,
+        assembly_id=response.json()["data"]["id"],
+        run_id="revoked-frozen-source",
+        task_id=body["taskId"],
+    )
+    app.state.identity_service.assign_permission(
+        worker_actor,
+        AssignPermissionRequest(
+            permission_id=_find_permission(app.state.identity_service, "results.read").id,
+            effect="deny",
+            resource_type="task",
+            resource_id=execution.taskId,
+        ),
+    )
+    if reopen:
+        app = create_app(database_url=app.state.settings.database_url)
+        configure_worker(app, worker_actor, router)
+    count = len(router.plan_requests)
+    with pytest.raises(DomainError) as denied:
+        await app.state.autonomous_worker_service.run_once(
+            execution.workerId, task_id=body["taskId"]
+        )
+    assert denied.value.code == "RESULT_REVIEW_PERMISSION_DENIED"
+    assert len(router.plan_requests) == count

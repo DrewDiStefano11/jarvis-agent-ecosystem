@@ -237,15 +237,20 @@ class AutonomyHarness:
         team = ProductionTeamSelector(app, task_id).select_team()
         if team.status != "completed":
             raise GraphValidationError("missing_capability", "Production team selection is blocked")
-        graph_record = app.state.coordinator_service.decomposition.current(task_id)
+        actor = app.state.agent_runtime_service.authenticate_actor(
+            app.state.settings.autonomous_worker_actor_id
+        )
+        graph_record = app.state.coordinator_service.decomposition.current(
+            task_id, actor_id=actor.actor_id
+        )
         if graph_record is None:
             raise GraphValidationError(
                 "context_required",
                 "Prepare bounded context and decomposition before queuing acceptance",
             )
-        graph = ProductionDecomposer(app, task_id, graph_record.contextAssemblyId).decompose(
-            objective_key=task_id, team=team
-        )
+        graph = ProductionDecomposer(
+            app, task_id, graph_record.contextAssemblyId, actor_id=actor.actor_id
+        ).decompose(objective_key=task_id, team=team)
         graph.validate_structure(max_tasks=limits.max_tasks, max_depth=limits.max_dependency_depth)
         executor = ProductionSpecialistExecutor(app, worker_id, task_id)
         record = app.state.coordinator_service.repository.current(task_id)

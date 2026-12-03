@@ -175,6 +175,9 @@ class CreateContextAssemblyRequest(BudgetContextContract):
     reviewedArtifactIds: list[
         Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")]
     ] = Field(default_factory=list, max_length=4)
+    researchEvaluationIds: list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(
+        default_factory=list, max_length=2
+    )
 
     @model_serializer(mode="wrap")
     def preserve_legacy_serialization(self, handler):
@@ -183,12 +186,16 @@ class CreateContextAssemblyRequest(BudgetContextContract):
             value.pop("executionBudget", None)
         if not self.reviewedArtifactIds:
             value.pop("reviewedArtifactIds", None)
+        if not self.researchEvaluationIds:
+            value.pop("researchEvaluationIds", None)
         return value
 
     @model_validator(mode="after")
     def validate_tool_summary(self) -> CreateContextAssemblyRequest:
         if len(set(self.reviewedArtifactIds)) != len(self.reviewedArtifactIds):
             raise ValueError("reviewedArtifactIds must be distinct")
+        if len(set(self.researchEvaluationIds)) != len(self.researchEvaluationIds):
+            raise ValueError("researchEvaluationIds must be distinct")
         if len(self.toolAvailabilitySummary) > 32:
             raise ValueError("toolAvailabilitySummary accepts at most 32 keys")
         total_characters = 0
@@ -313,6 +320,13 @@ class ReviewedArtifactReference(ContextContract):
     resultHash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class ResearchReference(ContextContract):
+    evaluation_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    evidence_record_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_task_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
+    content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class ContextAssembly(BudgetContextContract):
     id: str
     schemaVersion: str = "1.0"
@@ -330,6 +344,7 @@ class ContextAssembly(BudgetContextContract):
     reviewedArtifactReferences: list[ReviewedArtifactReference] = Field(
         default_factory=list, max_length=4
     )
+    researchReferences: list[ResearchReference] = Field(default_factory=list, max_length=2)
 
     @model_serializer(mode="wrap")
     def preserve_legacy_serialization(self, handler):
@@ -338,6 +353,8 @@ class ContextAssembly(BudgetContextContract):
             value.pop("executionBudget", None)
         if not self.reviewedArtifactReferences:
             value.pop("reviewedArtifactReferences", None)
+        if not self.researchReferences:
+            value.pop("researchReferences", None)
         return value
 
 

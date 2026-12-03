@@ -20,6 +20,8 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+    research_github_enabled: bool = Field(False, alias="JARVIS_RESEARCH_GITHUB_ENABLED")
+
     improvement_schedule_json: str = Field(
         "{}", alias="JARVIS_IMPROVEMENT_SCHEDULE_JSON", max_length=8192
     )

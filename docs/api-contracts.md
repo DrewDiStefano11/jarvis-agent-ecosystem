@@ -773,3 +773,23 @@ retain `runtime_completion_acknowledged=false`, `capacity_released=false` and
 `execution_authorized=false`; they cannot qualify a validation gate or promotion.
 Existing response envelopes, event versions and journal sequence semantics remain.
 See [owned-VM stop maintenance](guest-validation-evidence.md#separately-approved-owned-vm-stop-maintenance).
+## Native repository research
+
+`/api/research/github` adds typed envelopes for `POST /plans`,
+`POST /plans/{plan_hash}/approve`, `POST /plans/{plan_hash}/advance`,
+`GET /records/{record_id}`, `POST /evaluations`, and `POST /evaluations/find`.
+OpenAPI models in `models/research_execution.py` define their exact requests.
+Plan preview/advance requires an authenticated native actor with a running owned
+attempt and exact task lease; approval/evaluation uses the existing independently
+configured operator bearer/cookie authentication. Distinct `research.github.*`
+permissions do not reuse workspace or publication authority. Responses use
+`Cache-Control: no-store`. Execution defaults off; the endpoints do not activate it.
+
+`CreateContextAssemblyRequest.researchEvaluationIds` selects at most two distinct
+native evaluation hashes. `ContextAssembly.researchReferences` freezes evaluation,
+evidence, original source-task and rendered-content hashes. Empty fields are omitted
+to preserve historical serialization. Native source resolution and subsequent
+assembly read/list/idempotent replay and worker dispatch all recheck current source
+permissions. Research content remains untrusted `external_content`, including after
+operator review. See [bounded metadata research](research-retrieval.md#native-public-repository-metadata-research)
+for endpoints, resource quotas, uncertain-outcome recovery and unavailable import.
