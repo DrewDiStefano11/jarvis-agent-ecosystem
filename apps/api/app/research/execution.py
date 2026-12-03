@@ -166,7 +166,45 @@ class RepositoryResearchService:
         )
         if plan is not None and (plan.owner != owner or plan.policy_fingerprint != policy()):
             fail("RESEARCH_PLAN_CHANGED")
+        if plan is not None and plan.scope.operation == "source":
+            self.source_reference_scope(session, actor, plan.scope, owner.task_id)
         return owner, snapshot, utc(lease.expires_at)
+
+    def source_reference_scope(self, session, actor, scope, task_id, *, fetching=True):
+        # Network ingestion is separately granted. Once retained, native task
+        # read permissions continue to own access to all research output.
+        if fetching:
+            self.permission(actor, task_id, "fetch_source", session)
+        evaluation = RepositoryEvaluation.model_validate(
+            self.load(
+                session, scope.evaluation_record_id, actor, kind="research_evaluation"
+            ).payload
+        )
+        if (
+            evaluation.task_id != task_id
+            or evaluation.repository != scope.repository
+            or evaluation.decision not in {"reuse", "adapt"}
+            or evaluation.license_status != "compatible"
+            or not evaluation.dependencies_reviewed
+            or not evaluation.security_reviewed
+            or evaluation.evaluation_id != scope.evaluation_record_id
+            or digest(evaluation.model_dump(mode="json", exclude={"evaluation_id"}))
+            != evaluation.evaluation_id
+        ):
+            fail("RESEARCH_SOURCE_REVIEW_REQUIRED", 403)
+        evidence = ResearchProgress.model_validate(
+            self.load(session, evaluation.evidence_record_id, actor, kind="research_result").payload
+        )
+        evidence_plan = self.plan(session, evidence.plan_hash, actor)
+        if (
+            not evidence.complete
+            or evidence.operation != "evidence"
+            or evidence.task_id != task_id
+            or evidence_plan.scope.repository != scope.repository
+            or not evidence.facts.get("files", {}).get("LICENSE", {}).get("content_available")
+        ):
+            fail("RESEARCH_SOURCE_REVIEW_REQUIRED", 403)
+        return evidence
 
     def emit(self, session, actor, task_id, record_id, kind, body):
         self.leases._add_event(
@@ -252,7 +290,9 @@ class RepositoryResearchService:
         with self.write() as session:
             owner, _, _ = self.fence(actor, authority, session)
             cached = None
-            if scope.operation == "evidence":
+            if scope.operation == "source":
+                self.source_reference_scope(session, actor, scope, owner.task_id)
+            elif scope.operation == "evidence":
                 source = ResearchProgress.model_validate(
                     self.load(
                         session, scope.search_record_id, actor, kind="research_result"
@@ -749,7 +789,7 @@ class RepositoryResearchService:
             self.operator(operator, result.task_id, plan.owner.actor_id, "evaluate", session)
             if (
                 not result.complete
-                or result.operation != "evidence"
+                or result.operation not in {"evidence", "source"}
                 or result.cached_evaluation_id
                 or plan.policy_fingerprint != policy()
             ):
@@ -760,11 +800,20 @@ class RepositoryResearchService:
                 for c in self.runtime.checkpoints_authorized(plan.owner.run_id, operator)
             ):
                 fail("RESEARCH_CHECKPOINT_REQUIRED")
-            if request.decision in {"reuse", "adapt"} and not result.facts["files"].get(
+            license_facts = result.facts
+            if result.operation == "source":
+                license_facts = self.source_reference_scope(
+                    session, operator, plan.scope, result.task_id, fetching=False
+                ).facts
+            if request.decision in {"reuse", "adapt"} and not license_facts["files"].get(
                 "LICENSE", {}
             ).get("content_available"):
                 fail("RESEARCH_LICENSE_EVIDENCE_REQUIRED")
-            previous = self.cached_evaluation(session, operator, plan.scope.repository)
+            previous = (
+                self.cached_evaluation(session, operator, plan.scope.repository)
+                if result.operation == "evidence"
+                else None
+            )
             if previous:
                 return RepositoryEvaluation.model_validate(
                     self.load(session, previous, operator).payload
@@ -785,6 +834,8 @@ class RepositoryResearchService:
                     policy(),
                 ]
             )
+            if result.operation == "source":
+                key = digest(["github-public-source-evaluation", plan.plan_hash, result.record_id])
             value = RepositoryEvaluation(evaluation_id="0" * 64, **body)
             value = value.model_copy(
                 update={
@@ -949,7 +1000,7 @@ class RepositoryResearchService:
                 plan = self.plan(session, evidence.plan_hash, actor)
                 if (
                     not evidence.complete
-                    or evidence.operation != "evidence"
+                    or evidence.operation not in {"evidence", "source"}
                     or evidence.task_id != evaluation.task_id
                     or plan.scope.repository != evaluation.repository
                 ):

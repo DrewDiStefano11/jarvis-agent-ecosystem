@@ -803,3 +803,16 @@ overflow refuses with `RESEARCH_SEARCH_HISTORY_LIMIT`. Every candidate is verifi
 before any matching or result cap. This is explicit source-scoped search, with no
 inaccessible counts or global semantic discovery. See the native research contract
 in [research retrieval](research-retrieval.md#search-prior-native-evaluations-locally).
+
+
+Pinned source-reference reading uses existing research plans with operation=source,
+source_path (one regular file, 1..4 path segments, maximum 64KiB) and an exact
+evaluation_record_id. The original same-task/revision metadata evaluation must
+record compatible license and reviewed dependencies/security with reuse/adapt.
+Distinct research.github.fetch_source permission gates ingestion at preview and
+each effect fence; existing task research.read/runtime.read govern retained output.
+Independent exact-plan approval, fixed GitHub endpoints, observed quotas and durable
+intent/checkpoints remain mandatory. Symlinks, submodules, oversized/binary content
+and changed pins refuse; sensitive content is withheld after hashing. Evaluated
+source patterns enter existing untrusted research context with no import, install
+or execution authority. No filesystem clone or external code execution is added.

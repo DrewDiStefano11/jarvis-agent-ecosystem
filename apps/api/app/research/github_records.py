@@ -33,6 +33,8 @@ def text(value, maximum=500):
 
 
 def steps(plan):
+    if plan.scope.operation == "source":
+        return 3 + len(plan.scope.source_path.split("/"))
     return 3 + len(plan.scope.files) if plan.scope.operation == "evidence" else 1
 
 
@@ -54,6 +56,10 @@ def path(plan, step, facts):
         return prefix + "/git/commits/" + pin.commit
     if step == 2:
         return prefix + "/git/trees/" + hex40(facts.get("tree"))
+    if scope.operation == "source":
+        if step < steps(plan) - 1:
+            return prefix + "/git/trees/" + hex40(facts.get("tree"))
+        return prefix + "/git/blobs/" + hex40(facts["files"][scope.source_path]["blob"])
     selected = facts["files"][scope.files[step - 3]]
     return prefix + "/git/blobs/" + hex40(selected["blob"]) if selected["present"] else None
 
@@ -138,7 +144,13 @@ def parse(plan, step, payload, previous, now=None):
             "search": batch.model_dump(mode="json"),
         }
     if step == 0:
-        return {"repository": public_repository(payload, pin=scope.repository), "files": {}}
+        facts = {"repository": public_repository(payload, pin=scope.repository), "files": {}}
+        if scope.operation == "source":
+            facts["source_reference"] = {
+                "path": scope.source_path,
+                "license_evaluation_id": scope.evaluation_record_id,
+            }
+        return facts
     if step == 1:
         if payload.get("sha") != scope.repository.commit or not isinstance(
             payload.get("tree"), dict
@@ -147,7 +159,7 @@ def parse(plan, step, payload, previous, now=None):
         facts["commit"] = hex40(payload["sha"])
         facts["tree"] = hex40(payload["tree"].get("sha"))
         return facts
-    if step == 2:
+    if step == 2 or (scope.operation == "source" and step < steps(plan) - 1):
         entries = payload.get("tree")
         if (
             payload.get("sha") != facts["tree"]
@@ -156,6 +168,30 @@ def parse(plan, step, payload, previous, now=None):
             or len(entries) > 1024
         ):
             fail("RESEARCH_TREE_UNAVAILABLE")
+        if scope.operation == "source":
+            parts = scope.source_path.split("/")
+            found = [
+                item
+                for item in entries
+                if isinstance(item, dict) and item.get("path") == parts[step - 2]
+            ]
+            if len(found) != 1:
+                fail("RESEARCH_SOURCE_PATH_UNAVAILABLE")
+            item = found[0]
+            if step < steps(plan) - 2:
+                if item.get("type") != "tree" or item.get("mode") != "040000":
+                    fail("RESEARCH_FILE_TYPE_DENIED", 403)
+                facts["tree"] = hex40(item.get("sha"))
+            else:
+                if item.get("type") != "blob" or item.get("mode") not in {"100644", "100755"}:
+                    fail("RESEARCH_FILE_TYPE_DENIED", 403)
+                if type(item.get("size")) is not int or not 0 <= item["size"] <= 65536:
+                    fail("RESEARCH_BLOB_LIMIT")
+                facts["files"][scope.source_path] = {
+                    "present": True,
+                    "blob": hex40(item.get("sha")),
+                }
+            return facts
         for selected in scope.files:
             found = [
                 item for item in entries if isinstance(item, dict) and item.get("path") == selected
@@ -170,7 +206,9 @@ def parse(plan, step, payload, previous, now=None):
                 fail("RESEARCH_FILE_TYPE_DENIED", 403)
             facts["files"][selected] = {"present": True, "blob": hex40(item.get("sha"))}
         return facts
-    selected = facts["files"][scope.files[step - 3]]
+    selected = facts["files"][
+        scope.source_path if scope.operation == "source" else scope.files[step - 3]
+    ]
     if not selected["present"]:
         return facts
     encoded = payload.get("content")

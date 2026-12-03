@@ -265,6 +265,222 @@ def execute_scope(f, scope):
             return plan, approval, result
 
 
+def test_source_reference_scope_is_explicit_and_preserves_legacy_scope():
+    from pydantic import ValidationError
+
+    from app.models.research_execution import RepositoryPin, ResearchScope
+
+    assert "source_path" not in ResearchScope(command_id="old", operation="bootstrap").model_dump()
+    pin = RepositoryPin(repository_id=42, name="example/library", commit="a" * 40)
+    scope = ResearchScope(
+        command_id="code",
+        operation="source",
+        repository=pin,
+        source_path="src/example.py",
+        evaluation_record_id="f" * 64,
+    )
+    assert scope.source_path == "src/example.py"
+    for path in ("../file.py", "/file.py", "src//file.py", "a/b/c/d/e.py", "src/.git/config"):
+        with pytest.raises(ValidationError):
+            scope.model_validate({**scope.model_dump(), "source_path": path})
+
+
+class SourceReferenceFixture(OfficialFixture):
+    def __init__(self, mode="100644"):
+        super().__init__()
+        self.code = b"def example(value):\n    return value + 1\n"
+        self.code_sha = sha1(
+            b"blob " + str(len(self.code)).encode() + b"\0" + self.code
+        ).hexdigest()
+        self.blobs[self.code_sha] = self.code
+        self.mode = mode
+
+    def get(self, path, *, deadline, guard):
+        if path.endswith("/git/trees/" + "c" * 40):
+            guard()
+            self.calls.append(path)
+            self.core -= 1
+            return SimpleNamespace(
+                status=200,
+                headers={
+                    "x-ratelimit-resource": "core",
+                    "x-ratelimit-remaining": str(self.core),
+                    "x-ratelimit-limit": "100",
+                    "x-ratelimit-reset": str(self.reset),
+                },
+                body=json.dumps(
+                    {
+                        "sha": "c" * 40,
+                        "truncated": False,
+                        "tree": [
+                            {
+                                "path": "example.py",
+                                "sha": self.code_sha,
+                                "mode": self.mode,
+                                "type": "blob",
+                                "size": len(self.code),
+                            }
+                        ],
+                    }
+                ).encode(),
+            )
+        response = super().get(path, deadline=deadline, guard=guard)
+        if path.endswith("/git/trees/" + "b" * 40):
+            body = json.loads(response.body)
+            body["tree"].append({"path": "src", "sha": "c" * 40, "type": "tree", "mode": "040000"})
+            response.body = json.dumps(body).encode()
+        return response
+
+
+def source_reference_scope(f, *, mode="100644", decision="reuse"):
+    from app.models.research_execution import EvaluateRepository, RepositoryPin, ResearchScope
+
+    fixture = SourceReferenceFixture(mode)
+    search = discover(f, fixture)
+    pin = RepositoryPin(repository_id=42, name="example/library", commit="a" * 40)
+    evidence = execute_scope(
+        f,
+        ResearchScope(
+            command_id="meta-for-source",
+            operation="evidence",
+            repository=pin,
+            search_record_id=search.record_id,
+            files=("LICENSE", "README.md"),
+        ),
+    )[2]
+    evaluation = f.service.evaluate(
+        f.operator,
+        EvaluateRepository(
+            evidence_record_id=evidence.record_id,
+            decision=decision,
+            license_status="compatible",
+            dependencies_reviewed=True,
+            security_reviewed=True,
+            reason="Reviewed pinned fixture license, dependencies and security.",
+        ),
+    )
+    permission = f.app.state.identity_service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="research.github.fetch_source",
+            display_name="Fetch source references",
+            resource_type="task",
+            action="fetch_source",
+        ),
+    )
+    scope = ResearchScope(
+        command_id="source-one",
+        operation="source",
+        repository=pin,
+        source_path="src/example.py",
+        evaluation_record_id=evaluation.evaluation_id,
+    )
+    return fixture, permission, scope
+
+
+def test_approved_pinned_source_flows_into_reviewed_untrusted_context(native_research):
+    from app.core.errors import DomainError
+    from app.models.research_execution import EvaluateRepository
+
+    f = native_research
+    fixture, permission, scope = source_reference_scope(f)
+    before = len(fixture.calls)
+    with pytest.raises(DomainError) as caught:
+        f.service.preview(f.owner, f.authority, scope)
+    assert caught.value.code == "RESEARCH_PERMISSION_DENIED"
+    assert len(fixture.calls) == before
+    f.app.state.identity_service.assign_permission(
+        f.owner.actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="allow",
+            resource_type="task",
+            resource_id="task-demo",
+        ),
+    )
+    plan, approval, result = execute_scope(f, scope)
+    assert result.facts["files"][scope.source_path]["text"] == fixture.code.decode()
+    assert fixture.calls[-2:] == [
+        "/repos/example/library/git/trees/" + "c" * 40,
+        "/repos/example/library/git/blobs/" + fixture.code_sha,
+    ]
+    count = len(fixture.calls)
+    assert f.service.advance(f.owner, f.authority, plan.plan_hash, approval) == result
+    assert len(fixture.calls) == count
+    evaluated = f.service.evaluate(
+        f.operator,
+        EvaluateRepository(
+            evidence_record_id=result.record_id,
+            decision="adapt",
+            license_status="compatible",
+            dependencies_reviewed=True,
+            security_reviewed=True,
+            reason="Reviewed source pattern as reference, no import or execution authority.",
+        ),
+    )
+    sources, refs = f.service.context_sources(
+        f.owner.actor_id, [evaluated.evaluation_id], "task-demo"
+    )
+    assert fixture.code.decode().replace("\n", "\\n") in sources[0].content
+    assert sources[0].trustLevel.value == "external_content"
+    assert refs[0].evidence_record_id == result.record_id
+
+
+@pytest.mark.parametrize("mode", ["120000", "160000"])
+def test_source_reference_refuses_link_and_submodule_before_blob_fetch(native_research, mode):
+    from app.core.errors import DomainError
+
+    f = native_research
+    fixture, permission, scope = source_reference_scope(f, mode=mode)
+    f.app.state.identity_service.assign_permission(
+        f.owner.actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="allow",
+            resource_type="task",
+            resource_id="task-demo",
+        ),
+    )
+    with pytest.raises(DomainError) as caught:
+        execute_scope(f, scope)
+    assert caught.value.code == "RESEARCH_FILE_TYPE_DENIED"
+    assert not any(path.endswith(fixture.code_sha) for path in fixture.calls)
+
+
+@pytest.mark.parametrize("failure", ["rejected", "pin_changed", "revoked"])
+def test_source_reference_requires_current_exact_review_and_fetch_permission(
+    native_research, failure
+):
+    from app.core.errors import DomainError
+
+    f = native_research
+    fixture, permission, scope = source_reference_scope(
+        f, decision="reject" if failure == "rejected" else "reuse"
+    )
+    identity = f.app.state.identity_service
+    grant = dict(permission_id=permission.id, resource_type="task", resource_id="task-demo")
+    identity.assign_permission(f.owner.actor_id, AssignPermissionRequest(effect="allow", **grant))
+    if failure == "pin_changed":
+        scope = scope.model_copy(
+            update={"repository": scope.repository.model_copy(update={"commit": "d" * 40})}
+        )
+    before = len(fixture.calls)
+    if failure == "revoked":
+        plan = f.service.preview(f.owner, f.authority, scope)
+        approval = f.service.approve(f.operator, plan.plan_hash)
+        identity.assign_permission(
+            f.owner.actor_id, AssignPermissionRequest(effect="deny", **grant)
+        )
+        with pytest.raises(DomainError) as caught:
+            f.service.advance(f.owner, f.authority, plan.plan_hash, approval)
+        assert caught.value.code == "RESEARCH_PERMISSION_DENIED"
+    else:
+        with pytest.raises(DomainError) as caught:
+            f.service.preview(f.owner, f.authority, scope)
+        assert caught.value.code == "RESEARCH_SOURCE_REVIEW_REQUIRED"
+    assert len(fixture.calls) == before
+
+
 def discover(f, fixture=None):
     from app.models.research_execution import ResearchScope
 

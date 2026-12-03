@@ -1,5 +1,6 @@
 """Native read-only research contracts. No record authorizes import or execution."""
 
+import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -39,16 +40,38 @@ class RepositoryPin(Contract):
 
 class ResearchScope(Contract):
     command_id: Identifier
-    operation: Literal["bootstrap", "search", "evidence"]
+    operation: Literal["bootstrap", "search", "evidence", "source"]
     query: str | None = Field(default=None, min_length=1, max_length=256)
     search_record_id: Hash | None = None
     repository: RepositoryPin | None = None
     files: tuple[EvidenceFile, ...] = Field(default=(), max_length=4)
+    source_path: str | None = Field(default=None, max_length=200, exclude_if=lambda v: v is None)
+    evaluation_record_id: Hash | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def exact_scope(self):
         if len(set(self.files)) != len(self.files):
             raise ValueError("Evidence paths must be distinct")
+        if self.operation == "source":
+            parts = (self.source_path or "").split("/")
+            if (
+                self.query
+                or self.files
+                or self.search_record_id
+                or not self.repository
+                or not self.evaluation_record_id
+                or not 1 <= len(parts) <= 4
+                or any(
+                    not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", part)
+                    or part in {".", ".."}
+                    or part.casefold() == ".git"
+                    for part in parts
+                )
+            ):
+                raise ValueError("Source reference requires a reviewed pin and one bounded path")
+            return self
+        if self.source_path is not None or self.evaluation_record_id is not None:
+            raise ValueError("Source reference fields require their distinct operation")
         if self.operation == "search":
             if self.query is None or self.repository or self.files or self.search_record_id:
                 raise ValueError("Search requires only an exact query")
@@ -86,7 +109,7 @@ class ResearchProgress(Contract):
     record_id: Hash
     plan_hash: Hash
     task_id: Identifier
-    operation: Literal["bootstrap", "search", "evidence"]
+    operation: Literal["bootstrap", "search", "evidence", "source"]
     step: int = Field(ge=0, le=7)
     complete: bool
     facts: dict[str, Any]

@@ -31,6 +31,7 @@
   enable paid services or larger runners, purchase review credits, activate cloud
   inference, or merge automatically. Skipped checks are not passing CI evidence.
 - Phase J's authorized software exception is anonymous public GitHub metadata
+  and separately approved pinned source-reference reading (no filesystem import)
   research through fixed bounded endpoints under distinct native permissions and
   independent exact-plan approval. It remains disabled until separate host
   activation and acceptance. Reuse native leases/checkpoints/audit/outbox and
