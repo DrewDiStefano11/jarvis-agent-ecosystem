@@ -91,6 +91,84 @@ def test_native_delivery_durable_claim_blocks_restart_replay(native_delivery_bun
         effects.claim(intent)
 
 
+def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
+    native_delivery_bundle, monkeypatch
+):
+    from types import SimpleNamespace as NS
+
+    from app.self_build.native_validation_state import NativeValidationStateReader
+    from app.validation_runner import source_transfer
+
+    app, effects, registration, original, plan = native_delivery_bundle
+    service, actor, workspace_id, request = (
+        effects.service,
+        effects.actor,
+        effects.workspace_id,
+        effects.request,
+    )
+    initial = service.read(actor, workspace_id, effects.journal_id)
+    current = initial
+    command = plan.commands[0]
+    for kind in ("step_intent", "step_started"):
+        current = service.advance(
+            actor,
+            workspace_id,
+            request,
+            effects.journal_id,
+            expected_sequence=current.sequence,
+            kind=kind,
+            gate=command.gate,
+            command_run_id="started-before-transfer",
+        )
+    native = NS(app=app, preparation=NS(workspace=service.workspace))
+    reader = NativeValidationStateReader(native, lambda row, session: "original-native-command")
+    owner = initial.intent.owner
+    lineage = NS(
+        actor_id=actor.actor_id,
+        runtime_run_id=owner.runtime_run_id,
+        attempt_id=owner.attempt_id,
+        worker_id=owner.worker_id,
+    )
+    proposal = NS(lineage=lineage)
+    preparation = NS(plan=NS(proposal=proposal))
+    inventory = tuple(
+        NS(
+            path=file.path,
+            identity=NS(mode=file.mode, sha256=file.content_digest, byte_count=file.byte_count),
+        )
+        for file in original.files
+    )
+    history = NS(
+        current=NS(plan=NS(preparation=preparation)),
+        source_snapshot=NS(current_inventory=inventory),
+    )
+
+    def capture(actor, workspace, command, *, finalize=None):
+        return (
+            plan.code_state
+            if finalize is None
+            else finalize(plan.code_state, history, None, lambda: None)
+        )
+
+    monkeypatch.setattr(reader, "capture", capture)
+    service.state_reader = reader
+
+    # Only the native byte-inspection boundary is stubbed here; the separate
+    # disposable Git test covers it. Journal/delivery/checkpoints remain real.
+    def exported(root, capsule, checked_plan, **kwargs):
+        kwargs["authority_check"](root, capsule)
+        return b"frozen-native-payload"
+
+    monkeypatch.setattr(source_transfer, "export_snapshot", exported)
+    transfer = source_transfer.NativeValidationTransfer(journal_service=service, reader=reader)
+    capsule, payload = transfer.freeze(actor, workspace_id, request, effects.journal_id)
+    assert capsule.journal_digest == initial.digest and capsule == original
+    assert payload == b"frozen-native-payload"
+    intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+    effects.require_acknowledged(intent)
+    assert intent.capsule_digest == original.capsule_digest
+
+
 def test_native_delivery_real_checkpoint_and_outbox_unmeasured_observation(native_delivery_bundle):
     app, effects, registration, capsule, plan = native_delivery_bundle
     intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)

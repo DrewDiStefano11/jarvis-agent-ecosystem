@@ -42,6 +42,13 @@ def test_native_integrity_requires_existing_native_state_reader():
         )
 
 
+def test_native_source_transfer_requires_existing_trusted_services():
+    from app.validation_runner.source_transfer import NativeValidationTransfer
+
+    with pytest.raises(ValueError):
+        NativeValidationTransfer(journal_service=object(), reader=object())
+
+
 def test_host_reader_uses_protected_workspace_primary_key(monkeypatch):
     row = NS(id="owned-workspace", actor_id="owner")
     session = object()

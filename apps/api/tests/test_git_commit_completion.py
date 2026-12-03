@@ -260,6 +260,71 @@ def test_forged_completed_cursor_cannot_create_final_checkpoint(context):
     assert c.journal.read(c.actor, record.workspace_id, record.command_id).state == "committed"
 
 
+def test_native_source_capsule_uses_real_complete_inventory_and_preserves_authority(
+    context, monkeypatch
+):
+    from app.db.models import SystemStateRow
+    from app.development_validation.evidence import ReceiptVerifier
+    from app.models.validation_journal import JournalRequest
+    from app.validation_journal.service import ValidationJournalService
+    from app.validation_runner import source_transfer
+    from app.validation_runner.media import build_source_media, receive_source_media
+
+    c = context
+    reader = NativeValidationStateReader(c.native, lambda row, session: c.record.command_id)
+    service = ValidationJournalService(
+        c.app, state_reader=reader, receipt_verifier=ReceiptVerifier({})
+    )
+    operator = c.app.state.remote_control_service.access.authenticate(
+        "Bearer " + "x" * 48, secure_transport=True
+    )
+    plan = service.preview(c.actor, c.record.workspace_id)
+    approval = service.approve(operator, c.record.workspace_id, plan.execution_plan_hash)
+    request = JournalRequest(
+        expected_plan_hash=plan.execution_plan_hash,
+        approval_id=approval.approval_id,
+        worker_id=c.request.worker_id,
+        lease_token=c.request.lease_token,
+    )
+    snapshot = service.prepare(c.actor, c.record.workspace_id, request)
+    transfer = source_transfer.NativeValidationTransfer(journal_service=service, reader=reader)
+    capsule, payload = transfer.freeze(
+        c.actor, c.record.workspace_id, request, snapshot.intent.journal_id
+    )
+    assert capsule.execution_authorized is False and capsule.owner == snapshot.intent.owner
+    assert (
+        capsule.journal_digest == snapshot.digest
+        and capsule.code_state_hash == plan.validation.code_state_hash
+    )
+    assert tuple(item.path for item in capsule.files) == tuple(
+        item.path for item in c.snapshot.current_inventory
+    )
+    records = source_transfer.receive_payload(capsule, payload, authority_check=lambda: None)
+    assert (
+        next(content for path, mode, content in records if path == "source.py")
+        == (c.target / "source.py").read_bytes()
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+    assert receive_source_media(capsule, medium, authority_check=lambda: None) == payload
+    original_freeze = source_transfer.freeze_payload
+
+    def stop_after_sealing(*args, **kwargs):
+        result = original_freeze(*args, **kwargs)
+        with service.repository.sessions.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+        return result
+
+    monkeypatch.setattr(source_transfer, "freeze_payload", stop_after_sealing)
+    with pytest.raises(DomainError):
+        transfer.freeze(c.actor, c.record.workspace_id, request, snapshot.intent.journal_id)
+    with service.repository.sessions.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = False
+    monkeypatch.setattr(source_transfer, "freeze_payload", original_freeze)
+    (c.target / "foreign.py").write_bytes(b"not part of native source\n")
+    with pytest.raises(DomainError):
+        transfer.freeze(c.actor, c.record.workspace_id, request, snapshot.intent.journal_id)
+
+
 def test_lost_final_ack_reuses_real_checkpoint_and_preserves_original_evidence(
     context, monkeypatch
 ):
