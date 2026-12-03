@@ -75,3 +75,13 @@ approval guard, for at most remaining original root budget. A per-call revocatio
 Event reaches every queued effect guard; cancellation/monitor failure waits for
 actual native thread settlement. A proven atomic review pause stops renewal while
 its original thread finishes confirmation; lost acknowledgements still propagate.
+
+
+Upfront publication composition follow-up: `ConfiguredNativeConsumer` now forwards
+an available `execution_gate` factory with profile checks before/after factory
+creation and every returned gate call. Without a factory it retains the existing
+full-proof wrapper; invalid/async factory results fail closed. This prevents an
+upfront C configuration from hiding the per-call B gate and recursively reopening
+Windows native write metadata. Eight missing-method regressions failed before the
+fix; all 15 existing/new deployment wrapper tests passed in 0.65s. No additional
+Git/guest/external effect or combined end-to-end run is claimed for this follow-up.
