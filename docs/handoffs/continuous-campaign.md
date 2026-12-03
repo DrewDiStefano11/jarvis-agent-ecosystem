@@ -1,3 +1,25 @@
+# Native integrity integration validated
+
+#173 reconciled parent3e13f1e/mainf22aed1:50 reader/evidence/actual native Git
+integrity tests passed (78839), frontend typecheck/ESLint/274 tests/build (87193),
+Ruff617 and diff check pass. Read-only independent integration review found no
+issues. Commit/push already-approved branch next; fresh exact-head CI required.
+Source capsule ledger-only update preserved in named stash
+campaign-source-capsule-ledger-before-parent-20261202,
+7d55b0c83de2df9919c6043bf240807cabcb4df4; no source stashed.
+Next reconcile #175 against this committed parent and validate real capsule/native
+journal binding. Execution remains disabled. Older checkpoint text is historical.
+
+# Native integrity — active integration checkpoint
+
+Worktree C:/Users/DDistefano/.codex/worktrees/jarvis-native-integrity/jarvis-agent-ecosystem,
+branch codex/native-integrity-evidence-20261202, prior7385752009cd375b81c53cae58b31752858e1e65,
+merging parent3e13f1e85f9b4507bf6443b9d43c79c908da2493 (#172/mainf22aed1).
+Only ledger conflicted; source auto-merged. Merge uncommitted. Next: reader/evidence
+and actual native integrity fixture, frontend gates, independent integration review,
+then commit/push previously approved branch #173. No execution/profile activation.
+Fresh exact-head CI required; do not merge stacked PR into feature base.
+
 # Guest evidence integration validated
 
 #172 merges parent39b0f80d/mainf22aed1; full runner/evidence/journal regression

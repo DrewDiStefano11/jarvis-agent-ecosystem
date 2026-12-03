@@ -104,6 +104,129 @@ def transition(context, record, action, **claims):
     )
 
 
+def test_native_integrity_receipt_uses_real_pinned_source_and_refuses_tamper(context):
+    from datetime import UTC, datetime
+
+    from app.development_validation.evidence import (
+        ReceiptVerifier,
+        assess_receipts,
+        build_execution_plan,
+    )
+    from app.models.validation_journal import JournalOwner
+    from app.validation_runner.collector import NativeIntegrityCollector
+
+    c = context
+    reader = NativeValidationStateReader(c.native, lambda row, session: c.record.command_id)
+    state = reader.capture(c.actor, c.record.workspace_id, c.record.command_id)
+    plan = build_execution_plan(state)
+    with c.native.repository.sessions() as session:
+        row = c.native.repository.lookup(session, c.record.workspace_id)
+        owner = JournalOwner(
+            workspace_id=row.id,
+            task_id=row.task_id,
+            runtime_run_id=row.runtime_run_id,
+            attempt_id=c.record.plan.preparation.plan.proposal.lineage.attempt_id,
+            worker_id=row.worker_id,
+            approval_id="independent-validation-approval",
+            lease_fingerprint=row.lease_fingerprint,
+        )
+    calls = []
+
+    def key():
+        calls.append("key")
+        return b"h" * 32
+
+    collector = NativeIntegrityCollector(
+        reader=reader,
+        collector_id="native-host",
+        key_id="host-key",
+        key_provider=key,
+        authority_check=lambda: calls.append("guard"),
+    )
+    signed = collector.capture(
+        c.actor,
+        owner.workspace_id,
+        plan=plan,
+        owner=owner,
+        command_run_id="native-integrity",
+        started_at=datetime.now(UTC),
+    )
+    measurement = ReceiptVerifier({("native-host", "host-key"): b"h" * 32}).verify(signed)
+    assert measurement.command.gate == "repository_integrity" and measurement.outcome == "passed"
+    assert measurement.code_state_hash == plan.validation.code_state_hash
+    assert measurement.native_observation_digest and measurement.output_bytes == 0
+    assessment = assess_receipts(
+        state,
+        plan,
+        [signed],
+        ReceiptVerifier({("native-host", "host-key"): b"h" * 32}),
+        now=datetime.now(UTC),
+        expected_execution_plan_hash=plan.execution_plan_hash,
+    )
+    assert "repository_integrity" not in assessment.missing and not assessment.ready
+    assert (
+        measurement.resources.cpu_time_ms is None
+        and measurement.resources.peak_memory_bytes is None
+    )
+    assert calls.count("key") == 1
+    foreign = owner.model_copy(update={"worker_id": "foreign-worker"})
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=plan,
+            owner=foreign,
+            command_run_id="native-integrity-foreign",
+            started_at=datetime.now(UTC),
+        )
+    stale = build_execution_plan(state.model_copy(update={"head_sha": "f" * 40}))
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=stale,
+            owner=owner,
+            command_run_id="native-integrity-stale",
+            started_at=datetime.now(UTC),
+        )
+    assert calls.count("key") == 1
+
+    from app.db.models import SystemStateRow
+
+    def stop_during_key_read():
+        calls.append("key")
+        with c.native.repository.sessions.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+        return b"h" * 32
+
+    collector.key_provider = stop_during_key_read
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=plan,
+            owner=owner,
+            command_run_id="native-integrity-stopped",
+            started_at=datetime.now(UTC),
+        )
+    with c.native.repository.sessions.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = False
+    collector.key_provider = key
+    changed = c.target / "source.py"
+    original = changed.read_bytes()
+    changed.write_bytes(original + b"# foreign change\n")
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=plan,
+            owner=owner,
+            command_run_id="native-integrity-tamper",
+            started_at=datetime.now(UTC),
+        )
+    assert calls.count("key") == 2
+
+
 def test_forged_completed_cursor_cannot_create_final_checkpoint(context):
     c = context
     record = c.record

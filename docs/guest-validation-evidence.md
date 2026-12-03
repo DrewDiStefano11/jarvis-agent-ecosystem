@@ -35,7 +35,9 @@ it does not run a command or sign another receipt. Different native execution
 identities cannot replace a recorded result. Failed authentication leaves no
 result; existing `reconcile` marks unfinished work uncertain without rerunning it.
 The host-native repository integrity gate is deliberately refused by this guest
-consumer. Complete publication validation still requires its separate trusted gate.
+consumer. Its separate [native integrity producer](native-integrity-evidence.md)
+uses existing protected Git observations, and must be composed into the host
+lifecycle. Complete publication validation still requires every other gate.
 
 ## Permanent-host activation order
 
@@ -64,7 +66,7 @@ consumer. Complete publication validation still requires its separate trusted ga
 6. Compose the existing immutable capsule export/media/native delivery journal,
    root guest import, executor and this result consumer. Verify exact source,
    sealed tool/dependency identities and original allocation ownership. Add the
-   separate host-native repository integrity gate. Do not replace these checks
+   separate host-native repository integrity producer described above. Do not replace these checks
    with fixture callbacks or signed guest claims.
 7. Perform actual adversarial containment, network/host-secret exclusion,
    resource/output/process exhaustion, cancellation, emergency stop, stale/forged

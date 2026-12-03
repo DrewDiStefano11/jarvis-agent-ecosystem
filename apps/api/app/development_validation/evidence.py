@@ -189,6 +189,8 @@ def build_execution_plan(state, **derivation):
                         "validation_runner/guest_evidence.py",
                         "validation_runner/guest_systemd.py",
                         "validation_journal/guest_evidence.py",
+                        "validation_runner/collector.py",
+                        "self_build/native_validation_state.py",
                     )
                 )
             ).hexdigest(),
