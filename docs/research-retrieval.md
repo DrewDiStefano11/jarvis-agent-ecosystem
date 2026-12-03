@@ -55,3 +55,41 @@ end-to-end research or network retrieval acceptance evidence.
 
 References: Python's [URL parsing security documentation](https://docs.python.org/3/library/urllib.parse.html#url-parsing-security)
 and [address classification documentation](https://docs.python.org/3/library/ipaddress.html).
+
+## Fixed public GitHub transport
+
+`research/github_transport.py` implements one synchronous, guarded GET to
+`api.github.com` for internally generated rate, search, repository and pinned Git
+commit/tree/blob paths. It does not register a tool or grant research authority.
+Research remains disabled pending its distinct native approved-plan executor and
+host acceptance; workspace and publication permissions cannot substitute for it.
+
+Every DNS answer passes the existing public-address policy. A process retains at
+most one pending daemon lookup; deadline/cancellation returns without permitting a
+late HTTP send or accumulating resolver threads. The chosen numeric IPv4/IPv6
+address is passed directly to a socket, with no second hostname resolution. TLS
+and HTTP retain `api.github.com`; hostname/chain verification and actual peer
+checks remain mandatory. The client reads native/compiled trust roots and ignores
+ambient proxy, credential, key-logging and CA-file settings.
+
+Native guards run throughout connect, TLS, send, receive and acceptance. Each call
+has an absolute monotonic deadline of at most 30 seconds, one connection and no
+retry. Response body is bounded to 262,144 bytes; headers and framing overhead are
+bounded to 16,384 bytes. Redirects, informational upgrades, compression, ambiguous
+framing, duplicate selected metadata and trailers are refused. Cookies and raw
+error details never leave the transport. Only selected rate/content provenance
+headers and raw bounded bytes are returned to the separate native executor.
+
+HTTP framing reuses the already installed MIT-licensed `h11` library rather than
+a new parser. The explicit dependency floor is 0.16, whose upstream release fixes
+malformed chunk handling; local package 0.16.0 and its license were reviewed.
+No package was downloaded or installed for this change. Preserve the upstream
+license notice in distribution. See the [h11 API](https://h11.readthedocs.io/en/stable/api.html),
+[release/security notes](https://h11.readthedocs.io/en/stable/changes.html),
+[license](https://github.com/python-hyper/h11/blob/master/LICENSE.txt), and
+[Python TLS documentation](https://docs.python.org/3.12/library/ssl.html).
+
+Deterministic wire, DNS and socket/TLS fixtures verify these boundaries without
+outbound requests. Actual native trust-store, DNS, certificate and cancellation
+acceptance remains a separately authorized host check. Transport availability
+does not authorize discovery, source import, external-code execution or billing.

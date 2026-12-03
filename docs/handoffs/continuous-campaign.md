@@ -1,5 +1,41 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## December 3 continuation — published185 and active functional delivery
+
+PR185 published with explicit operator approval at0023fdc1244f8cb5085a649b521ee1fce07a448b;
+PR184 and repaired178/179 also published. No main merge/activation/host setup.
+User steering retains ALL objectives; approximately49% allocation remains and
+prioritizes full approved development->commit->push/draftPR, protected lifecycle,
+research, then remaining coordination/provider/readiness. Batch future publications.
+
+Current root .campaign-work branch codex/pinned-github-research-transport-20261203
+from0023fdc implements fixed api.github.com numeric-pinned guarded TLS GET, one
+bounded pending DNS lookup, fixed paths/byte/header/deadline limits, no credentials/
+redirects/proxies/decompression/retry. Uses alreadyinstalled MIT h110.16 with explicit
+minimumdependency after official license/security/API review; no installation.
+Independent review reproduced async/False authority callback bypass; two red tests
+and strict synchronousNone guard repair now pass.183 transport+existing research
+policy/contract tests pass0.81s, Ruff629/format, exact4521collection and manifest
+coverage pass2.70s. No outbound requests. Frontend unchangedfeb503b7, retain280 gates.
+Initial first test missing module failedasexpected; two oversized parametrization
+IDs caused setup errors, fixed bounded descriptive IDs; neither counted as passing.
+Two mistargeted Ruff commands used root-relative paths fromapi cwd and failed before
+checking; corrected finalfull checks above are evidence. No source changes afterward.
+
+Next merge-ready independent commits: ownedstop-only containment2a8c539c35b7f52ff1edfb1dfea4781b023218fe
+(final16pass17.65s; retained347pass/14platformskip284.23s before global-state lock;
+Ruff628/4503collection; independent authority/lock review clear) and development
+commit preparationf9f487287bedaac1d6830ae06f9e5113aaec9dca (15affectedtests578.82s,
+4488collection/Ruff627, independentreview). Both source-clean localworktrees, no push.
+Pipeline agent extends actual approved commit/validation/push/PR stages next;
+research agent implements distinct approved native discovery/evaluation/context
+workflow in .worktrees/dec3-knowledge oncodex/native-github-research-20261203, still
+uncommitted. Root transport must merge there before final tests. Research source
+RBAC must recheck frozen research AND reviewed-artifact refs before provider I/O.
+No new network authority may derive from workspace/publication permission or text.
+Containment remains unregistered until physical host wiring/acceptance; stop-only
+never means guestpassed, capacityreleased or runtimecompletionacknowledged.
+
 ## READY LOCAL INTEGRATION CANDIDATE — December 3
 
 Authoritative checkout remains repository-local .campaign-work on
