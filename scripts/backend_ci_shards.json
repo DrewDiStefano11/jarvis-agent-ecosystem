@@ -20,7 +20,8 @@
     "tests/test_remote_runtime_control.py",
     "tests/test_runtime_control_plane_hardening.py",
     "tests/test_task_leases.py",
-    "tests/test_tool_execution_recovery.py"
+    "tests/test_tool_execution_recovery.py",
+    "tests/test_workspace_creation_service.py"
   ],
   "autonomy": [
     "tests/test_agent_runtime_idempotency.py",
@@ -43,7 +44,10 @@
     "tests/test_remote_goal_submission.py",
     "tests/test_remote_http.py",
     "tests/test_task_projects.py",
-    "tests/test_tool_execution.py"
+    "tests/test_tool_execution.py",
+    "tests/test_git_applied_source.py",
+    "tests/test_git_commit_authorization.py",
+    "tests/test_git_commit_runner.py"
   ],
   "models": [
     "tests/test_free_ai_capacity.py",
@@ -87,14 +91,16 @@
     "tests/test_publication_deployment.py",
     "tests/test_current_publication_observation.py",
     "tests/test_publication_source_base.py",
-    "tests/test_correction_publication_link.py"
+    "tests/test_correction_publication_link.py",
+    "tests/test_development_dispatch.py",
+    "tests/test_git_commit_execution.py",
+    "tests/test_development_execution.py",
+    "tests/test_development_agent.py"
   ],
   "system": [
     "tests/test_git_process.py",
     "tests/test_git_change_verifier.py",
     "tests/test_git_commit_preparation.py",
-    "tests/test_git_commit_authorization.py",
-    "tests/test_git_applied_source.py",
     "tests/test_self_build_workspaces.py",
     "tests/test_self_build_git_observer.py",
     "tests/test_self_build_git_inspection.py",
@@ -128,15 +134,12 @@
     "tests/test_workspace_namespace.py",
     "tests/test_workspace_creation_contract.py",
     "tests/test_owned_process.py",
-    "tests/test_workspace_creation_service.py",
     "tests/test_checkout_driver.py",
     "tests/test_materialization.py",
     "tests/test_git_commit_capacity.py",
     "tests/test_git_commit_completion.py",
-    "tests/test_git_commit_runner.py",
     "tests/test_native_commit_api.py",
     "tests/test_native_validation_state.py",
-    "tests/test_git_commit_execution.py",
     "tests/test_git_commit_metadata.py",
     "tests/test_git_commit_namespace.py",
     "tests/test_git_commit_objects.py",
@@ -154,9 +157,6 @@
     "tests/test_publication_api.py",
     "tests/test_publication_journal.py",
     "tests/test_publication_orchestrator.py",
-    "tests/test_development_agent.py",
-    "tests/test_development_dispatch.py",
-    "tests/test_development_execution.py",
     "tests/test_development_baselines.py",
     "tests/test_development_lineage.py",
     "tests/test_development_review.py",
