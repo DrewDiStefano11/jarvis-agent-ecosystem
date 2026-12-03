@@ -1,54 +1,57 @@
-# December 3 publication recovery checkpoint
+# December 3 final publication and recovery checkpoint
 
-Completed follow-up is published in draft PR185 on
-codex/campaign-integration-20261203 at e2dcd3792e71b3fae880e71260cc6befe26ee3ff
-(tree 8df65d536329715e727f66bf5f5dc29128da4c7b). Main remains765a4975.
-The user explicitly authorized pushing all completed work at the11% usage warning.
-No merge, activation, permanent-host setup or paid consumption was performed.
+All completed source is integrated in draft PR185:
+https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/185
+Branch: codex/campaign-integration-20261203. Final code commit881f9cefa6e2ccccd97106be7efd143d012d4cff;
+code tree c18c69416cfc0ede6e974e0d9ace93f302803bdc;
+API subtree425f35739ff5734fbfd76c7652ce1c68175929e4.
+The final documentation commit follows this code commit. The user explicitly
+approved pushing all completed work at the11% usage warning. No merge, activation,
+permanent-host setup, actual external inference or paid consumption occurred.
 
 Delivered: recovered guest stack/178/179/184; separate development admission and
 System visibility; bounded improvement replenishment; accepted Library/dependency
-knowledge with current source RBAC; protected stop-only containment; native approved
-GitHub discovery/evidence/evaluation/rejection search; separately permitted pinned
-source-reference reading into untrusted context; original-lease-monitored native
-commit and approved feature-push/draft-PR queues with human-review pause.
+knowledge and current source RBAC; protected stop-only containment; approved GitHub
+discovery/evidence/evaluated-rejected search and pinned source-reference reading;
+native commit/approved feature-push/draft-PR queues with original-lease heartbeat,
+lost-ack recovery and human-review pause; explicit independent operator acceptance/
+rejection of PR delivery with atomic task/runtime finalization and safe replay.
+Acceptance releases development admission, never merges or claims current CI/B/VM
+capacity. Configured publication wrappers preserve scoped validation/current guards.
 
-Validation: final research/source48pass76.54s; research/scheduler integration92pass
-79.06s; scheduler/backlog166pass67.83s; Doctor57pass173.90s; inference-capacity22pass
-5.46s; pipeline72companion cases and5focused lease/pause/restart boundaries passed.
-Independent reviews clear. Ruff639/format and exact4608test manifest/collection pass.
-Frontend unchangedfeb503b760645b1494d29657409f8b4cff9a52d5; retain typecheck/ESLint/
-280Vitest/build evidence. Full4608 local execution is NOT claimed.
+Fresh combined real-Git-to-fixture-PR recovery test PASSED725.52s on e2dcd37 API
+source, including short-lease renewal and actual lost-ack/restart paths. Subsequent
+wrapper/native-result-review deltas passed their15 and4focused cases and independent
+review; final integrated existing-runtime/result-review regressions passed81tests113.13s
+on881f9ce (JUnit apps/api/.local/final-review-integration2.xml). Do not repeat the expensive native case
+without a material source/effect concern; distinguish this retained exact-source
+boundary evidence from any new combined run.
 
-The single final combined real-Git/fixture-publication case is RUNNING on e2dcd37:
-apps/api/tests/test_development_execution.py::test_approved_worker_commits_and_publishes_once_with_real_validation_journal
-Root exec session13110, test-specific900s bound; JUnit under
-.campaign-work/apps/api/.local/final-native-integration.xml. Do not claim passing
-until the actual result is read. Earlier cases proved actual Git/PR lost-ack recovery
-but failed handoff constructors; corrected boundaries passed focused real-DB tests.
-This is fixture publication/validation, not physical Hyper-V or real provider proof.
+Other fresh evidence: research/source48pass76.54s; research/scheduler92pass79.06s;
+scheduler/backlog166pass67.83s; Doctor57pass173.90s; inference22pass5.46s; pipeline72
+companion cases and5lease/pause/restart boundaries passed. Final Ruff643/format and
+exact4620test collection/fullmanifest pass3.79s. Full4620 local execution is NOT
+claimed. Frontend unchangedfeb503b760645b1494d29657409f8b4cff9a52d5: retain prior
+280Vitest/typecheck/ESLint/build evidence. Guest/GitHub/provider fixtures do not prove
+physical Hyper-V, actual external publication by Jarvis, or permanent-host operation.
 
-CI184 run47134315676 passed11jobs; longest pytest3856s versus baseline5638s.
-178/179 remained running at last checkpoint. Earlier185/0023fdc failed only the50ms
-SQLite-acquisition fixture; deterministic100ms delay reproduced it, test-only fix
-retains20ms request timeout and quarantine. New185 head CI remains pending.
+CI184 run47134315676 passed11jobs; longest pytest3856s versus baseline5638s (31.6%
+lower, runner variation applies).178/179 were still running at last natural check.
+Old185/0023fdc failed only50ms SQLite fixture acquisition; forced100ms reproduced it;
+test-only repair retains20ms request timeout/quarantine. Latest185 hosted CI pending.
+The new long native case has a specific900s marker; global/production deadlines and
+all serial/platform/security/coverage gates remain.
 
-In-flight isolated follow-ups (not yet claimed delivered):
-- .worktrees/dec3-knowledge, codex/native-publication-result-review-20261203:
-  explicit operator accept/reject for native PR-delivery results, no fake model
-  execution, no merge/current-CI claim. Three reserved-runtime SQL tests passed;
-  consolidated real paused-task/replay/revocation integration test is running.
-- dec3-commit-preparation app worktree: forward scoped validation through
-  ConfiguredNativeConsumer so upfront C configuration retains per-execution proof;
-  cheap forwarding/revocation tests and independent review are required.
+All completed agent commits are integrated:943d1b9,690b77e,c1d43a7,f9f487,69a149,
+45c459b andf746ddc; isolated agent worktrees are clean. No completed feature remains
+only in an unpublished worktree. Original dirty root checkout/index, branches and
+ledger stashes are preserved. Continue in .campaign-work on codex/campaign-followup-20261203.
 
-Next: finish/test/review these coherent deltas, integrate without altering source
-mid-native-case, publish under current authorization, update PR185 and this checkpoint.
-Keep incomplete work recoverable rather than claiming it passed. All original
-attachment objectives/PhasesA-R remain in scope. Outstanding work includes independent
-protected-validation/PR/CI capacities and fresh post-PR observation authority,
-approved isolated cloning/import, additional intelligent routing/recovery/maintenance
-integration and host acceptance. No automatic merging or permanent-host setup.
-
-Work only in isolated worktrees. Preserve the original dirty root checkout/index,
-all feature branches and ledger stashes. Source remains default-off/fail-closed.
+Remaining original objectives/PhasesA-R are NOT abandoned: independent protected
+validation/PR/CI capacity and fresh post-PR observation authority; approved isolated
+cloning/import; remaining intelligent routing, automated research/CI-repair and
+maintenance integration; complete acceptance and host-specific configuration/keys/
+images/services on the unavailable permanent host. All activation stays fail-closed.
+Next: inspect latest exact-head CI/reviews at a natural checkpoint, repair actual
+failures, and continue remaining capabilities. Local final regression result is green.
+Never merge automatically or perform permanent-host setup in this session.

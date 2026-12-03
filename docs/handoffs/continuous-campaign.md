@@ -1,5 +1,7 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+Latest publication/recovery checkpoint: [December 3 final handoff](2026-12-03-publication-checkpoint.md).
+
 ## December 3 - bounded local prior-decision search
 
 Isolated `codex/native-research-memory-search-20261203` from 943d1b9 adds
