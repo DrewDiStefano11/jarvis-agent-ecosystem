@@ -128,3 +128,60 @@ Protocol references: [Python socket](https://docs.python.org/3.12/library/socket
 and [Microsoft Hyper-V sockets](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/make-integration-service).
 Real local socket-pair tests establish framing and journal integration; deterministic
 native-address fixtures are not evidence of physical Hyper-V containment.
+
+
+## Separately approved owned-VM stop maintenance
+
+`validation_journal.containment.OwnedVmContainmentService` composes a stop-only
+maintenance action over the existing native task/run/lease, append-only audit,
+transactional outbox and runtime checkpoint infrastructure. It is internal and
+unregistered by default. The application does not provision its mandatory
+protected registration lookup or native adapter factory, create maintenance tasks,
+assign permissions, approve plans or activate VM control automatically.
+
+The host service must resolve an original protected `RegisteredValidationVm` by
+native registry ID. A caller-supplied `StorageRegistration`, self-hash, VM discovery
+or model response is not enrollment. The original source journal intent, task,
+workspace, plan hash, capsule, provisioning, ownership, VM/host identity and native
+storage IDs stay bound. Trusted creation/enrollment issuance remains a deployment
+requirement; deterministic fixtures supply this boundary explicitly.
+
+Maintenance uses a distinct task, run, actor, worker and live lease. The dedicated
+`validation.maintenance_stop` task-scoped permission must be explicitly provisioned
+for that original source task. The configured independent operator also needs its
+existing native control permission and this scoped action. Source execution actors
+and maintenance workers cannot self-approve. `preview` freezes the exact plan;
+`approve` checks its hash and appends native approval; `prepare` persists intent
+and records/validates a maintenance-run checkpoint through the normal execution
+fence. A fresh approval/checkpoint cannot be created during emergency stop.
+
+The plan binds the native executable/script paths and hashes, SystemRoot and the
+current authority policy fingerprint. Its deadline never exceeds the independent
+maintenance lease/run or five minutes from lease acquisition. Stop/inspect use a
+shared monotonic bound of at most 120 seconds and recheck current native authority
+before, during and after native I/O. Expired/revoked maintenance authority, changed
+registry/configuration, clock rollback, source substitution and corrupt history
+refuse effects. Source execution lease expiry does not become maintenance authority.
+
+If emergency stop becomes active after this separate intent was acknowledged,
+`stop` may claim that still-current preapproved maintenance action. One durable
+claim commits before adapter I/O. This does not relax native lease acquisition,
+renewal or runtime checkpoint stop fences. Claimed/uncertain recovery calls
+`reconcile`, which only inspects the same registered VM; it never repeats stop or
+a guest command. A freshly verified off observation is appended with no claim of
+guest-test success. The original claim remains uncertain if authority loss prevents
+recording the outcome. An intent without its checkpoint requires intervention;
+stop cannot manufacture the missing acknowledgement.
+
+Results explicitly retain `runtime_completion_acknowledged=false` and
+`capacity_released=false`. The completion observation is durable audit evidence,
+not a post-stop runtime checkpoint. Runtime completion reconciliation must wait
+for separately valid native authority. Off state alone never frees quarantined
+execution capacity, unregisters a VM or deletes storage. Those independently
+owned cleanup/reconciliation stages remain required.
+
+Local acceptance uses real isolated SQLite, existing audit/outbox/runtime
+checkpoints and application restart. Native registration and Hyper-V transport
+observations/effects are deterministic doubles. Real key/enrollment protection,
+service deployment, host configuration, Hyper-V stop/containment and owned storage
+cleanup still require permanent-host acceptance. No live VM was controlled.

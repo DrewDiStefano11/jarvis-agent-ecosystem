@@ -760,3 +760,16 @@ approved plan. The authenticated media bootstrap requires it, verifies the signe
 host identity and capsule digest before use, and retains the original execution
 deadline. It introduces no HTTP endpoint or activation permission. See
 [native source capsule handoff](native-source-capsules.md).
+
+
+### Internal owned-VM containment contracts
+
+`models.validation_cleanup` adds `RegisteredValidationVm`, `MaintenanceRequest`,
+`MaintenanceOwner`, `ContainmentPlan`, `ContainmentApproval` and hash-chained
+`ContainmentEntry`. They are internal host-service contracts, not new HTTP/model
+routes. Exact independent approval and a previously acknowledged maintenance-run
+intent checkpoint precede stop-only native effects. Observation entries explicitly
+retain `runtime_completion_acknowledged=false`, `capacity_released=false` and
+`execution_authorized=false`; they cannot qualify a validation gate or promotion.
+Existing response envelopes, event versions and journal sequence semantics remain.
+See [owned-VM stop maintenance](guest-validation-evidence.md#separately-approved-owned-vm-stop-maintenance).

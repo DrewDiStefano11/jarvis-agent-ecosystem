@@ -9,6 +9,7 @@ from app.core.errors import DomainError
 from app.db.models import AuditEventRow, OutboxEventRow, SystemStateRow, TaskLeaseRow
 from app.development_validation.evidence import ReceiptVerifier
 from app.models.agent_runtime import BeginAttemptCommand, StartAttemptCommand
+from app.models.identity import AssignPermissionRequest
 from app.models.validation_journal import JournalRequest
 from app.validation_journal.service import ValidationJournalService
 from tests.agent_runtime_testkit import ts
@@ -2480,3 +2481,492 @@ def test_native_guest_publishes_only_signed_observation_to_host(
                 mode="json"
             )
         assert calls == [(0xFFFFFFFF, wire.PORT)]
+
+
+@pytest.fixture
+def containment_bundle(native_delivery_bundle):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app.db.models import IdentityPermissionRow
+    from app.models.agent_runtime import (
+        ClaimAgentRunCommand,
+        CreateAgentRunCommand,
+        QueueAgentRunCommand,
+    )
+    from app.models.domain import Task
+    from app.models.identity import CreatePermissionRequest
+    from app.models.validation_cleanup import MaintenanceRequest, RegisteredValidationVm
+    from app.validation_journal.containment import MAINTENANCE_PERMISSION, OwnedVmContainmentService
+    from app.validation_runner.hyper_v import NativeHyperVAdapter, NativeHyperVTransport
+    from tests.agent_runtime_testkit import make_spec
+    from tests.test_agent_runtime_authorization import create_actor
+
+    app, delivery, registration, _, _ = native_delivery_bundle
+    now = datetime.now(UTC)
+    task = Task(
+        id="task-maintenance",
+        title="Stop owned validation VM",
+        description="Bounded maintenance only",
+        request="Stop the enrolled VM; no execution or cleanup",
+        createdBy="operator",
+        createdAt=now,
+        updatedAt=now,
+    )
+    with app.state.task_leases._write() as session:
+        app.state.repository._insert_created_task(session, task)
+    actor_id = create_actor(app, "maintenance-worker")
+    with app.state.repository.session_factory() as session:
+        permissions = list(
+            session.scalars(
+                select(IdentityPermissionRow).where(
+                    IdentityPermissionRow.stable_key.like("runtime.%")
+                )
+            )
+        )
+    for permission in permissions:
+        app.state.identity_service.assign_permission(
+            actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=task.id,
+            ),
+        )
+    runtime = app.state.agent_runtime_service
+    actor = runtime.authenticate_actor(actor_id)
+    operator = app.state.remote_control_service.access.authenticate(
+        "Bearer " + "x" * 48, secure_transport=True
+    )
+    permission = app.state.identity_service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key=MAINTENANCE_PERMISSION,
+            display_name="Stop original owned validation VM",
+            resource_type="task",
+            action="stop_owned_validation_vm",
+        ),
+    )
+    scope = dict(
+        permission_id=permission.id, resource_type="task", resource_id=registration.owner.task_id
+    )
+    grants = []
+    for principal in (actor, operator):
+        grants.append(
+            app.state.identity_service.assign_permission(
+                principal.actor_id, AssignPermissionRequest(effect="allow", **scope)
+            )
+        )
+    worker = app.state.task_leases.register_worker("maintenance", "maintenance", lease_seconds=600)
+    lease = app.state.task_leases.acquire_task(worker.id, task_id=task.id, lease_seconds=600)[1]
+    spec = make_spec(run_id="maintenance-run", task_id=task.id, agent_id=actor_id)
+    commands = (
+        CreateAgentRunCommand(
+            specification=spec,
+            command_id="maintenance-create",
+            expected_run_version=0,
+            timestamp=ts(0),
+        ),
+        QueueAgentRunCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-queue",
+            expected_run_version=1,
+            timestamp=ts(1),
+        ),
+        ClaimAgentRunCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-claim",
+            expected_run_version=2,
+            timestamp=ts(2),
+            executor_reference=worker.id,
+        ),
+        BeginAttemptCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-begin",
+            expected_run_version=3,
+            timestamp=ts(3),
+            executor_reference=worker.id,
+        ),
+    )
+    for command in commands:
+        result = runtime.handle_authorized(command, actor)
+    runtime.handle_authorized(
+        StartAttemptCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-start",
+            expected_run_version=result.snapshot.version,
+            timestamp=ts(4),
+            attempt_id=result.snapshot.active_attempt_id,
+        ),
+        actor,
+    )
+    request = MaintenanceRequest(
+        task_id=task.id, run_id=spec.run_id, worker_id=worker.id, lease_token=lease.leaseToken
+    )
+    record = RegisteredValidationVm(registration=registration, journal_id=delivery.journal_id)
+    registry = {"enrolled-1": record}
+    calls, mode = [], {"failure": False, "state": "running", "script_digest": "b" * 64}
+
+    def factory(guard):
+        transport = NativeHyperVTransport(
+            executable=Path("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
+            executable_digest="a" * 64,
+            script=Path("C:/protected/control.ps1"),
+            script_digest=mode["script_digest"],
+            system_root=Path("C:/Windows"),
+            authority_check=guard,
+        )
+
+        def invoke(binding, operation, **kwargs):
+            guard(binding, operation)
+            calls.append(operation)
+            if operation == "stop":
+                if mode["failure"]:
+                    if mode["failure"] == "lost-ack":
+                        mode["state"] = "off"
+                    raise DomainError("HYPERV_EFFECT_UNCERTAIN", "Fixture native stop failed", 409)
+                mode["state"] = "off"
+            guard(binding, operation)
+            return dict(
+                vmId=str(binding.vm_id),
+                ownershipDigest=binding.ownership_digest,
+                hostMachineGuid=str(binding.host_machine_guid),
+                observedAt=datetime.now(UTC).isoformat(),
+                state=mode["state"],
+                memoryAssignedBytes=0,
+                memoryStartupBytes=2147483648,
+                cpuCount=1,
+                hostVmUptimeSeconds=0,
+                hostCpuUsagePercent=0,
+                connectedNetworkAdapters=0,
+                checkpointCount=0,
+                dynamicMemory=False,
+                automaticStart="nothing",
+            )
+
+        transport.invoke = invoke
+        return NativeHyperVAdapter(transport, authority_check=guard)
+
+    service = OwnedVmContainmentService(
+        app,
+        journal_service=delivery.service,
+        registration_lookup=lambda key, session: registry[key],
+        adapter_factory=factory,
+    )
+    return SimpleNamespace(
+        app=app,
+        service=service,
+        actor=actor,
+        operator=operator,
+        request=request,
+        record=record,
+        registry=registry,
+        calls=calls,
+        mode=mode,
+        scope=scope,
+    )
+
+
+def approve_containment(bundle):
+    plan = bundle.service.preview(bundle.actor, "enrolled-1", bundle.request)
+    approval = bundle.service.approve(
+        bundle.operator, bundle.actor, "enrolled-1", bundle.request, plan.plan_hash
+    )
+    return plan, approval
+
+
+def test_owned_containment_uses_distinct_preapproved_native_checkpoint_during_stop(
+    containment_bundle,
+):
+    b = containment_bundle
+    plan, approval = approve_containment(b)
+    intent = b.service.prepare(b.actor, b.request, approval.approval_id)
+    assert intent.kind == "intent"
+    with b.app.state.repository.session_factory.begin() as session:
+        session.get(TaskLeaseRow, b.record.registration.owner.task_id).expires_at = datetime.now(
+            UTC
+        ) - timedelta(seconds=1)
+        session.get(SystemStateRow, 1).emergency_stop = True
+    result = b.service.stop(b.actor, b.request, approval.approval_id)
+    assert result.kind == "observed" and result.observation.state == "off"
+    assert not result.capacity_released and not result.runtime_completion_acknowledged
+    assert b.calls == ["stop", "inspect"]
+    assert b.service.stop(b.actor, b.request, approval.approval_id) == result
+    with b.app.state.repository.session_factory() as session:
+        audits = list(
+            session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type == "development_validation.containment_entry"
+                )
+            )
+        )
+        outbox = list(
+            session.scalars(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == "development_validation.containment_entry"
+                )
+            )
+        )
+    assert len(audits) == len(outbox) == 3
+    assert b.request.lease_token not in str([r.payload for r in audits])
+    assert not hasattr(b.app.state, "owned_vm_containment")
+
+
+@pytest.mark.parametrize(
+    "loss", ["lease", "approval", "permission", "operator", "registry", "foreign-request"]
+)
+def test_owned_containment_refuses_expired_revoked_or_substituted_authority(
+    containment_bundle, monkeypatch, loss
+):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    if loss == "lease":
+        with b.app.state.repository.session_factory.begin() as session:
+            session.get(TaskLeaseRow, b.request.task_id).expires_at = datetime.now(UTC) - timedelta(
+                seconds=1
+            )
+    elif loss == "approval":
+        from app.validation_journal import containment
+
+        future = datetime.now(UTC) + timedelta(seconds=301)
+
+        class ExpiredClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return future
+
+        monkeypatch.setattr(containment, "datetime", ExpiredClock)
+    elif loss in {"permission", "operator"}:
+        principal = b.actor if loss == "permission" else b.operator
+        b.app.state.identity_service.assign_permission(
+            principal.actor_id, AssignPermissionRequest(effect="deny", **b.scope)
+        )
+    elif loss == "registry":
+        from uuid import UUID
+
+        registration = b.record.registration
+        foreign = registration.model_copy(
+            update={
+                "binding": registration.binding.model_copy(
+                    update={"vm_id": UUID("11111111-2222-3333-4444-555555555555")}
+                )
+            }
+        )
+        b.registry["enrolled-1"] = b.record.model_copy(update={"registration": foreign})
+    else:
+        b.request = b.request.model_copy(
+            update={"worker_id": b.record.registration.owner.worker_id}
+        )
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_uncertain_restart_inspects_without_stop_replay(containment_bundle):
+    from app.validation_journal.containment import OwnedVmContainmentService
+
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["failure"] = True
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop"]
+    reopened = OwnedVmContainmentService(
+        b.app,
+        journal_service=b.service.journal,
+        registration_lookup=b.service.registration_lookup,
+        adapter_factory=b.service.adapter_factory,
+    )
+    with pytest.raises(DomainError):
+        reopened.stop(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop"]
+    with pytest.raises(DomainError):
+        reopened.reconcile(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop", "inspect"]
+    b.mode["state"] = "off"
+    result = reopened.reconcile(b.actor, b.request, approval.approval_id)
+    assert result.kind == "reconciled" and not result.capacity_released
+    assert b.calls == ["stop", "inspect", "inspect"]
+
+
+def test_owned_containment_cannot_create_new_authority_or_checkpoint_after_stop(containment_bundle):
+    b = containment_bundle
+    plan, approval = approve_containment(b)
+    with b.app.state.repository.session_factory.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = True
+    with pytest.raises(DomainError):
+        b.service.prepare(b.actor, b.request, approval.approval_id)
+    with pytest.raises(DomainError):
+        b.service.approve(b.operator, b.actor, "enrolled-1", b.request, plan.plan_hash)
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_lost_stop_ack_reopens_real_application_without_resend(
+    containment_bundle,
+):
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from app.main import create_app
+    from app.remote_control.access import RemoteControlAccess
+    from app.validation_journal.containment import OwnedVmContainmentService
+
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["failure"] = "lost-ack"
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert b.mode["state"] == "off" and b.calls == ["stop"]
+    reopened = create_app(database_url=b.app.state.settings.database_url)
+    try:
+        reopened.state.remote_control_service = SimpleNamespace(
+            access=RemoteControlAccess(
+                reopened.state.identity_service, b.operator.actor_id, SecretStr("x" * 48)
+            )
+        )
+        journal = ValidationJournalService(
+            reopened,
+            state_reader=b.service.journal.state_reader,
+            receipt_verifier=b.service.journal.verifier,
+        )
+        service = OwnedVmContainmentService(
+            reopened,
+            journal_service=journal,
+            registration_lookup=b.service.registration_lookup,
+            adapter_factory=b.service.adapter_factory,
+        )
+        result = service.reconcile(b.actor, b.request, approval.approval_id)
+        assert result.kind == "reconciled" and result.observation.state == "off"
+        assert b.calls == ["stop", "inspect"]
+        assert not result.runtime_completion_acknowledged and not result.capacity_released
+    finally:
+        reopened.state.engine.dispose()
+
+
+def test_owned_containment_intent_ack_loss_cannot_gain_checkpoint_during_stop(
+    containment_bundle, monkeypatch
+):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    original = b.service.runtime.handle_authorized
+
+    def fail_checkpoint(*args, **kwargs):
+        raise DomainError("FIXTURE_CHECKPOINT_LOST", "Native ack unavailable", 409)
+
+    monkeypatch.setattr(b.service.runtime, "handle_authorized", fail_checkpoint)
+    with pytest.raises(DomainError):
+        b.service.prepare(b.actor, b.request, approval.approval_id)
+    monkeypatch.setattr(b.service.runtime, "handle_authorized", original)
+    with b.app.state.repository.session_factory.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = True
+    with pytest.raises(DomainError):
+        b.service.prepare(b.actor, b.request, approval.approval_id)
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_corrupt_effect_selector_cannot_hide_uncertain_claim(containment_bundle):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["failure"] = True
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    with b.app.state.repository.session_factory.begin() as session:
+        rows = list(
+            session.scalars(
+                select(AuditEventRow)
+                .where(AuditEventRow.event_type == "development_validation.containment_entry")
+                .order_by(AuditEventRow.sequence_number)
+            )
+        )
+        event = rows[-1]
+        payload = dict(event.payload)
+        event.payload = {
+            **payload,
+            "payload": {**payload["payload"], "effectId": "foreign-selector"},
+        }
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    with pytest.raises(DomainError):
+        b.service.reconcile(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop"]
+
+
+def test_owned_containment_native_transport_policy_is_part_of_exact_approval(containment_bundle):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["script_digest"] = "c" * 64
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_native_guard_rechecks_monotonic_bound_after_storage(
+    containment_bundle, monkeypatch
+):
+    from app.validation_journal import containment
+
+    b = containment_bundle
+    plan, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    with b.service.leases._write() as session:
+        b.service._append(plan, approval.approval_id, "claimed", b.actor, session)
+    clock = [0.0]
+    monkeypatch.setattr(containment, "monotonic", lambda: clock[0])
+    guard = b.service._native_guard(b.actor, b.request, approval.approval_id, plan)
+    original = b.service._acknowledged
+
+    def delayed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        clock[0] = 121.0
+        return result
+
+    monkeypatch.setattr(b.service, "_acknowledged", delayed)
+    with pytest.raises(DomainError):
+        guard(plan.source.registration.binding, "stop")
+    assert not b.calls
+
+
+def test_owned_containment_competing_native_claims_send_only_one_stop(containment_bundle):
+    from concurrent.futures import ThreadPoolExecutor
+
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+
+    def stop_once():
+        try:
+            return b.service.stop(b.actor, b.request, approval.approval_id)
+        except DomainError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stop_once(), range(2)))
+    assert b.calls.count("stop") == 1
+    assert any(not isinstance(result, str) and result.kind == "observed" for result in results)
+    assert all(
+        not isinstance(result, str) or result == "CONTAINMENT_RECONCILIATION_REQUIRED"
+        for result in results
+    )
+
+
+def test_owned_containment_missing_global_sequence_row_refuses_before_effect(containment_bundle):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    with b.app.state.repository.session_factory.begin() as session:
+        session.delete(session.get(SystemStateRow, 1))
+    with pytest.raises(DomainError) as error:
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert error.value.code == "CONTAINMENT_RUNTIME_UNAVAILABLE"
+    assert not b.calls
