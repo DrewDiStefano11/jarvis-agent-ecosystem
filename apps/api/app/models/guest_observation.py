@@ -1,9 +1,10 @@
 """Protected service messages; no public importer, enrollment or execution authority."""
 
+from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app.models.development_validation import Contract, Digest, Gate
 from app.models.validation_execution import Identifier
@@ -22,6 +23,26 @@ class GuestCommandBinding(Contract):
     command_run_id: Identifier
     gate: Gate
     invocation_digest: Digest
+
+
+class SignedGuestCommand(Contract):
+    schema_version: Literal["1.0"] = "1.0"
+    action: Literal["execute_gate"] = "execute_gate"
+    key_id: Identifier
+    binding: GuestCommandBinding
+    issued_at: datetime
+    expires_at: datetime
+    authentication_tag: Digest
+
+    @model_validator(mode="after")
+    def bounded_lifetime(self):
+        if any(
+            t.tzinfo is None or t.utcoffset() is None for t in (self.issued_at, self.expires_at)
+        ):
+            raise ValueError("command timestamps require timezone")
+        if not 0 < (self.expires_at - self.issued_at).total_seconds() <= 30:
+            raise ValueError("command lifetime exceeds delivery bound")
+        return self
 
 
 class NativeInvocationObservation(Contract):

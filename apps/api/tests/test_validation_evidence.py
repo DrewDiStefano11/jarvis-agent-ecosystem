@@ -24,6 +24,29 @@ NOW = datetime(2026, 10, 12, tzinfo=UTC)
 KEY = b"fixture-collector-key-32-bytes-minimum"
 
 
+@pytest.mark.parametrize(
+    "module", ["validation_runner/guest_command.py", "validation_journal/guest_command.py"]
+)
+def test_command_delivery_implementation_is_bound_to_exact_approval(monkeypatch, module):
+    from pathlib import Path
+
+    before = build_execution_plan(state())
+    read = Path.read_text
+
+    def changed(path, *args, **kwargs):
+        content = read(path, *args, **kwargs)
+        return (
+            content + "\n# changed protected command implementation\n"
+            if path.as_posix().endswith(module)
+            else content
+        )
+
+    monkeypatch.setattr(Path, "read_text", changed)
+    after = build_execution_plan(state())
+    assert after.execution_plan_hash != before.execution_plan_hash
+    assert after.commands[0].policy_fingerprint != before.commands[0].policy_fingerprint
+
+
 def state():
     return CodeState(
         repository_identity="github.com/example/jarvis",

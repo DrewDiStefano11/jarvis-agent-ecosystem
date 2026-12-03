@@ -413,6 +413,36 @@ class ValidationJournalService:
                 fail("VALIDATION_OWNER_MISMATCH", "Journal belongs to another workspace.")
             return snapshot
 
+    def dispatch_guest_command(
+        self,
+        actor,
+        workspace_id,
+        request,
+        journal_id,
+        *,
+        channel,
+        binding,
+        capsule,
+        key_id,
+        key_provider,
+        boundary_check,
+    ):
+        from app.validation_journal.guest_command import dispatch
+
+        return dispatch(
+            self,
+            actor,
+            workspace_id,
+            request,
+            journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id=key_id,
+            key_provider=key_provider,
+            boundary_check=boundary_check,
+        )
+
     def receive_guest_observation(
         self, actor, workspace_id, request, journal_id, *, channel, collector, binding, capsule
     ):

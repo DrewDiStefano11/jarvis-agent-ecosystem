@@ -14,6 +14,183 @@ from app.validation_runner.catalog import (
 )
 
 
+@pytest.mark.parametrize("attack", ["none", "tag", "boot", "expired", "future", "key", "stop"])
+def test_original_host_command_signature_and_binding(isolation_bundle, attack):
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.guest_observation import GuestCommandBinding
+    from app.validation_runner.guest_command import authenticate_command, seal_command
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = GuestCommandBinding(**binding(plan, owner, capsule, selected))
+    now = datetime.now(UTC)
+    issued = now - timedelta(seconds=60) if attack == "expired" else now
+    if attack == "future":
+        issued += timedelta(seconds=60)
+    message = seal_command(
+        expected,
+        key_id="host-command",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+        now=issued,
+    ).model_dump(mode="json")
+    if attack == "tag":
+        message["authentication_tag"] = "0" * 64
+    if attack == "boot":
+        message["binding"]["boot_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+
+    def guard():
+        if attack == "stop":
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "stop", 423)
+
+    arguments = dict(
+        binding=expected,
+        plan=plan,
+        capsule=capsule,
+        host_keys={
+            (expected.enrollment_id, "host-command"): b"x" * 32 if attack == "key" else b"h" * 32
+        },
+        authority_check=guard,
+        binding_check=lambda checked: None,
+        now=now,
+    )
+    if attack == "none":
+        assert authenticate_command(message, **arguments).binding == expected
+    else:
+        with pytest.raises(DomainError):
+            authenticate_command(message, **arguments)
+
+
+@pytest.mark.parametrize("attack", ["none", "peer", "wildcard", "stop"])
+def test_native_host_command_uses_fixed_concrete_vm(isolation_bundle, monkeypatch, attack):
+    import socket
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_command as native
+    from app.validation_runner.guest_channel import receive_frame
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    expected = binding(plan, owner, capsule, describe_invocations(plan)[0])
+    if attack == "wildcard":
+        expected["vm_id"] = "00000000-0000-0000-0000-000000000000"
+    command = native.seal_command(
+        expected, key_id="host", key_provider=lambda: b"h" * 32, authority_check=lambda: None
+    )
+    first, second = socket.socketpair()
+    calls = []
+    target = (expected["vm_id"], native.SERVICE_ID)
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            first.close()
+
+        def settimeout(self, seconds):
+            first.settimeout(seconds)
+
+        def connect(self, address):
+            calls.append(address)
+
+        def getpeername(self):
+            return ("foreign", native.SERVICE_ID) if attack == "peer" else target
+
+        def send(self, raw):
+            return first.send(raw)
+
+        def shutdown(self, how):
+            first.shutdown(how)
+
+    def guard():
+        if attack == "stop":
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "stop", 423)
+
+    with first, second:
+        monkeypatch.setattr(native, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(socket, "AF_HYPERV", 34, raising=False)
+        monkeypatch.setattr(socket, "HV_PROTOCOL_RAW", 1, raising=False)
+
+        def create(family, kind, protocol):
+            assert (family, kind, protocol) == (34, socket.SOCK_STREAM, 1)
+            return Connection()
+
+        monkeypatch.setattr(socket, "socket", create)
+        channel = native.NativeGuestCommandChannel(
+            authority_check=guard, boundary_check=lambda checked: None
+        )
+        if attack == "none":
+            channel.send(command, authority_check=lambda: None)
+            assert receive_frame(second, authority_check=lambda: None) == command.model_dump(
+                mode="json"
+            )
+        else:
+            with pytest.raises(DomainError):
+                channel.send(command, authority_check=lambda: None)
+        assert calls == ([] if attack in {"wildcard", "stop"} else [target])
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_root_guest_command_listener_accepts_host_only(isolation_bundle, monkeypatch, foreign):
+    import socket
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_command as native
+    from app.validation_runner.guest_channel import encode_frame
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    command = native.seal_command(
+        binding(plan, owner, capsule, describe_invocations(plan)[0]),
+        key_id="host",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+    )
+    first, second = socket.socketpair()
+    addresses = []
+
+    class Listener:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def bind(self, address):
+            addresses.append(address)
+
+        def listen(self, backlog):
+            assert backlog == 1
+
+        def settimeout(self, timeout):
+            assert 0 < timeout <= 0.1
+
+        def accept(self):
+            return first, (99 if foreign else 2, 3000)
+
+    with first, second:
+        second.sendall(encode_frame(command.model_dump(mode="json")))
+        second.shutdown(socket.SHUT_WR)
+        monkeypatch.setattr(native, "os", SimpleNamespace(geteuid=lambda: 0))
+        monkeypatch.setattr(native, "sys", SimpleNamespace(platform="linux"))
+        for name, value in (
+            ("AF_VSOCK", 40),
+            ("VMADDR_CID_ANY", 0xFFFFFFFF),
+            ("VMADDR_CID_HOST", 2),
+        ):
+            monkeypatch.setattr(socket, name, value, raising=False)
+        monkeypatch.setattr(socket, "socket", lambda family, kind, protocol: Listener())
+        if foreign:
+            with pytest.raises(DomainError):
+                native.receive_guest_command(authority_check=lambda: None)
+        else:
+            assert native.receive_guest_command(authority_check=lambda: None) == command
+        assert addresses == [(0xFFFFFFFF, 19031)]
+
+
 @pytest.mark.parametrize(
     "attack",
     [
