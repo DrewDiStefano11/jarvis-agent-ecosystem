@@ -67,6 +67,11 @@ Routes:
   grant authority. Replay and reads recheck original source-task access; list
   reads hide inaccessible assemblies. Empty fields remain omitted for compatible
   legacy serialization. See `docs/context-assembler.md` for project and replay rules.
+  New context also reuses accepted artifacts from direct native `requires`
+  prerequisites. Source-task read access precedes status/project checks; pending
+  prerequisites return 409 and foreign-project prerequisites return 403. The
+  automatic/explicit union remains bounded to four distinct artifacts and reuses
+  the same frozen provenance and context security checks.
 - Workers: `GET /api/workers`, `POST /api/workers`, `POST /api/workers/{id}/{heartbeat|drain|stop}`, and `POST /api/workers/{id}/tasks/acquire`
 - Task leases: `POST /api/tasks/{id}/lease/{renew|release|complete|fail}`
 - Approvals: `GET /api/approvals`, `GET /api/approvals/{id}`, and `POST /api/approvals/{id}/{approve|reject|edit}`
