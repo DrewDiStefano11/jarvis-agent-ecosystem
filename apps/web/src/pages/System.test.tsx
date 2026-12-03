@@ -58,3 +58,17 @@ it('shows recorded native inference usage while retaining unknown measurements',
   expect(screen.getByText('Records with unmeasured usage')).toBeVisible()
   expect(screen.queryByText('0.00 ms')).not.toBeInTheDocument()
 })
+
+
+it('shows shared inference limits and held requests independently of worker slots', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'healthy', simulator: { state: 'idle' }, inferenceCapacity: {
+      status: 'waiting', maximumConcurrentRequests: 2, occupiedSlots: 2,
+      observedAt: '2026-12-02T16:00:00Z',
+    } }, connection: 'connected', refresh: vi.fn(), action: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByRole('heading', { name: 'Inference slots' })).toBeVisible()
+  expect(screen.getByText('2 / 2')).toBeVisible()
+  expect(screen.getByText('Held slots include requests awaiting safe failure recovery.')).toBeVisible()
+})

@@ -114,7 +114,11 @@ def build_development_router(settings, local_router, application_settings=None):
         execution_mode="local_only",
         client=original._client,
     )
-    return ModelRouter(ProviderRegistry([selected]), RetryExecutor(RetryPolicy(maximum_attempts=1)))
+    return ModelRouter(
+        ProviderRegistry([selected]),
+        RetryExecutor(RetryPolicy(maximum_attempts=1)),
+        capacity=local_router.capacity,
+    )
 
 
 def development_router_enabled(settings, router, application_settings=None):

@@ -17,6 +17,7 @@ export function System() {
   const worker = system?.autonomousWorker
   const host = system?.hostResources
   const inference = worker?.inferenceMetrics
+  const slots = system?.inferenceCapacity
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
   const demoDisabled = busy || !system || system.emergencyStop || stale
   const unknown = 'Unavailable'
@@ -61,6 +62,10 @@ export function System() {
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}
     <div className="system-health-layout">
+      <section className="system-health-panel" aria-labelledby="system-slots-title"><h2 id="system-slots-title">Inference slots</h2><p>Held slots include requests awaiting safe failure recovery.</p><dl>
+        <HealthRow label="Admission" value={slots?.status ?? unknown}/>
+        <HealthRow label="Held / configured" value={slots?.occupiedSlots == null ? unknown : `${slots.occupiedSlots} / ${slots.maximumConcurrentRequests}`}/>
+      </dl></section>
       <section className="system-health-panel" aria-labelledby="system-inference-title"><h2 id="system-inference-title">Native inference</h2><p>Planning and review records updated in the last 24 hours.</p><dl>
         <HealthRow label="Recorded requests" value={inference?.recordedRequestCount ?? unknown}/>
         <HealthRow label="Recorded input tokens" value={inference?.recordedInputTokens ?? unknown}/>

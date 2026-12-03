@@ -673,3 +673,10 @@ Migration `20261106_goal_plans` follows results and refuses populated authority
 history downgrade. Automatic cleanup, general graph profiles, conversational
 clarification revisions, attachments and full Work retention remain subsequent
 campaign scope; this API does not imply those capabilities are available.
+
+
+System status now includes inferenceCapacity with status (available/waiting/unavailable),
+maximumConcurrentRequests, occupiedSlots and observedAt. Counts are shared native
+router reservations, including bounded uncertain outcomes; unavailable counts remain
+null. Existing HTTP/event envelopes and worker status fields are unchanged. This
+observation is not quota, provider activation, task authority or validation capacity.
