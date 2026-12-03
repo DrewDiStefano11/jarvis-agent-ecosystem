@@ -326,6 +326,9 @@ def create_app(
     app.state.simulator = simulator
     app.state.context_assembler = context_assembler
     app.state.settings = settings
+    from app.services.host_resources import HostResourceProbe
+
+    app.state.host_resources = HostResourceProbe(settings.data_directory)
     app.state.provider_configuration = provider_configuration
     from app.provider_configuration.service import ProviderConfigurationService
 
@@ -830,6 +833,7 @@ def create_app(
         schema_current = snapshot["schema_current"]
         context_status = snapshot["context_status"]
         return SystemStatus(
+            hostResources=app.state.host_resources.current,
             status="degraded" if snapshot["degraded"] else "healthy",
             environment=settings.app_env,
             seedDataVersion=repository._system.seed_data_version,
@@ -866,6 +870,7 @@ def create_app(
 
     @app.get("/api/system/status", response_model=TypedApiResponse[SystemStatus])
     async def get_system_status() -> ApiResponse:
+        await asyncio.to_thread(app.state.host_resources.sample)
         return ApiResponse(data=system_status())
 
     @app.post("/api/system/emergency-stop", response_model=ApiResponse)
@@ -1690,6 +1695,7 @@ def create_app(
         if not _is_loopback_peer(websocket.client.host if websocket.client else None):
             await websocket.close(code=1008, reason="This phase accepts loopback clients only.")
             return
+        await asyncio.to_thread(app.state.host_resources.sample)
         await broker.connect(websocket)
         try:
             await broker.send_snapshot(
@@ -1705,6 +1711,7 @@ def create_app(
                     await websocket.close(code=1009, reason="WebSocket command is too large.")
                     return
                 if message == "resync":
+                    await asyncio.to_thread(app.state.host_resources.sample)
                     await broker.send_snapshot(
                         websocket,
                         lambda: {

@@ -4,7 +4,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-import psutil
 from sqlalchemy import exists, select, text
 from sqlalchemy.orm import aliased
 
@@ -23,6 +22,7 @@ from app.self_improvement.engine import digest
 from app.self_improvement.repository import ImprovementRecordRow
 from app.self_improvement.runtime import RuntimeHistorySource
 from app.self_improvement.service import ImprovementService
+from app.services.host_resources import sample_host_resources
 
 CAPTURE = "schedule_capture"
 RESULT = "schedule_result"
@@ -42,6 +42,8 @@ POLICY_SOURCES = (
     "self_improvement/backlog_selection.py",
     "identity/service.py",
     "repositories/sqlalchemy.py",
+    "services/host_resources.py",
+    "models/host_resources.py",
 )
 
 
@@ -57,16 +59,7 @@ def policy_digest(policy):
 
 def resources_available(directory):
     """Read-only, bounded sample. Unknown resource state fails closed."""
-    try:
-        import shutil
-
-        return (
-            psutil.cpu_percent(interval=0.1) < 85
-            and psutil.virtual_memory().available >= 512 * 1024**2
-            and shutil.disk_usage(directory).free >= 1024**3
-        )
-    except (OSError, psutil.Error):
-        return False
+    return sample_host_resources(directory).status == "available"
 
 
 class ImprovementScheduler:
