@@ -30,6 +30,7 @@ class DevelopmentLimits(Contract):
     output_tokens_per_dispatch: int = Field(default=4096, ge=1, le=16384, strict=True)
     maximum_seconds: int = Field(default=600, ge=1, le=3600, strict=True)
     allow_delete: bool = Field(default=False, strict=True)
+    queued_for_worker: bool = Field(default=False, strict=True)
 
     _safe_identifiers = field_validator("provider", "model")(validate_safe_identifier)
 
@@ -68,6 +69,8 @@ class DevelopmentLimits(Contract):
             value.pop("local_endpoint", None)
         if value.get("hosted_route_digest") is None:
             value.pop("hosted_route_digest", None)
+        if not self.queued_for_worker:
+            value.pop("queued_for_worker", None)
         return value
 
     @model_validator(mode="after")

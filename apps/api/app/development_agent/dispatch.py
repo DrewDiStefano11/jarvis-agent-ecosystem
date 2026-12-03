@@ -33,6 +33,9 @@ from app.self_build.policy import digest
 from app.self_improvement.backlog_repository import ImprovementBacklogRepository
 
 POLICY_SOURCE_PATHS = (
+    "autonomous_worker/service.py",
+    "autonomous_worker/__main__.py",
+    "self_improvement/schedule.py",
     "self_improvement/backlog_repository.py",
     "self_improvement/backlog_selection.py",
     "self_improvement/engine.py",

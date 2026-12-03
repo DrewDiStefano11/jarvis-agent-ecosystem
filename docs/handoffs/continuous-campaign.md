@@ -1,5 +1,39 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## Queued-worker integration validation complete
+
+#171 with parent60a5058/mainf22aed1 passes50 worker/local tests (session24169),
+including actual queued improvement/late-disable/replay/restart and expired-root
+progress; frontend typecheck/ESLint/274 Vitest/build (session40951); Ruff613 and
+diff checks. Independent integration review no findings. Only ledger resolved.
+Ready to commit/push existing approved branch, then require fresh exact-head CI.
+Both named ledger-only stashes remain retained; no source or authority changed.
+
+## Active queued-worker reconciliation
+
+Current worktree C:/Users/DDistefano/.codex/worktrees/jarvis-queued-development/jarvis-agent-ecosystem,
+branch codex/queued-development-worker-20261202, prior
+6b609867b98ae1a8fca41630325fc5b33bfa45ba, merging reconciled source-conflict
+parent60a50580288c9f9bd5e96d7ebafdbd1806dea303 with --no-commit. Source/main.py
+merged automatically; only ledger conflict resolved. Native queued proposal
+execution remains default-off and scoped by original exact admission/lease/budget.
+Next execute worker/local/expired-admission native regressions plus all frontend
+and static gates; independent integration review before merge commit/push.
+
+Original queued-ledger-only checkpoint is retained in named stash
+campaign-queued-ledger-before-parent-20261202 at
+b3e654151cea4bb7c19f54fa1a60bdc2e12f11c8. Resource ledger stash b2620df remains
+retained. No source was stashed. Do not replace the newest combined ledger with
+these older checkpoints.
+
+Current published reconciled heads: #16919e9651, #17060a5058, #174b4144cd,
+#1764ea5e77ca3dcbcfd1499c8a9e9b580ae11707871. All have completed local
+integration tests/reviews and require fresh exact-head CI. Source-conflict branch
+passed8 native/274frontend; inference metrics126 backend/277frontend. Main f22aed1
+contains validated #168 and its branch681b847 is preserved. No direct main edits,
+production promotion, provider activation or worker-limit changes occurred.
+
+## Conflict integration validation complete
 ## ACTIVE INTEGRATION — native source arbitration #170
 
 Primary inference-metrics checkout now branch codex/guest-execution-context-20261202
