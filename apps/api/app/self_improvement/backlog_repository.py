@@ -4,7 +4,11 @@ from sqlalchemy import and_, or_, select
 
 from app.core.errors import DomainError
 from app.db.models import SystemStateRow, TaskRow
-from app.models.improvement_backlog import ImprovementBacklogEntry, ImprovementBacklogItem
+from app.models.improvement_backlog import (
+    ImprovementBacklogEntry,
+    ImprovementBacklogItem,
+    ImprovementDevelopmentEvidence,
+)
 from app.models.self_improvement import Analysis
 from app.self_improvement.backlog_selection import SELECTABLE, scope_key
 from app.self_improvement.engine import digest
@@ -106,12 +110,7 @@ class ImprovementBacklogRepository:
         return len(rows), scopes
 
     @staticmethod
-    def admit_in_session(session, entry):
-        state = session.get(SystemStateRow, 1)
-        if state is None or state.emergency_stop:
-            raise DomainError(
-                "EMERGENCY_STOP_ACTIVE", "Emergency stop blocks improvement admission.", 423
-            )
+    def validate_lineage(session, entry):
         analysis = ImprovementBacklogRepository.analysis_in_session(session, entry.baseline_id)
         proposal = next((item for item in analysis.proposals if item.id == entry.proposal_id), None)
         expected_id = digest(
@@ -139,6 +138,57 @@ class ImprovementBacklogRepository:
             raise DomainError(
                 "IMPROVEMENT_BACKLOG_LINEAGE_INVALID", "Admission evidence changed.", 409
             )
+        return analysis, proposal
+
+    @staticmethod
+    def development_evidence_in_session(session, task_id):
+        rows = session.scalars(
+            select(ImprovementRecordRow)
+            .where(
+                ImprovementRecordRow.kind == ENTRY_KIND,
+                ImprovementRecordRow.payload["task_id"].as_string() == task_id,
+            )
+            .limit(2)
+        ).all()
+        if not rows and not task_id.startswith("task-improve-"):
+            return None
+        if len(rows) != 1:
+            raise DomainError(
+                "IMPROVEMENT_BACKLOG_LINEAGE_INVALID",
+                "Recorded improvement origin is missing or ambiguous.",
+                409,
+            )
+        row = rows[0]
+        entry = ImprovementBacklogEntry.model_validate(row.payload)
+        analysis, proposal = ImprovementBacklogRepository.validate_lineage(session, entry)
+        if row.id != entry.id or row.baseline_id != entry.baseline_id or entry.task_id != task_id:
+            raise DomainError(
+                "IMPROVEMENT_BACKLOG_LINEAGE_INVALID", "Recorded improvement origin changed.", 409
+            )
+        observation_ids = set(entry.evidence_ids)
+        if proposal.experiment:
+            observation_ids.update(
+                item.observation_id
+                for item in (*proposal.experiment.primary, *proposal.experiment.regression)
+            )
+        return ImprovementDevelopmentEvidence(
+            entry=entry,
+            analysis_digest=digest(analysis),
+            proposal=proposal,
+            observations=tuple(
+                item for item in analysis.baseline.observations if item.id in observation_ids
+            ),
+            sources=analysis.baseline.sources,
+        )
+
+    @staticmethod
+    def admit_in_session(session, entry):
+        state = session.get(SystemStateRow, 1)
+        if state is None or state.emergency_stop:
+            raise DomainError(
+                "EMERGENCY_STOP_ACTIVE", "Emergency stop blocks improvement admission.", 423
+            )
+        ImprovementBacklogRepository.validate_lineage(session, entry)
         active_count, active_scopes = ImprovementBacklogRepository.active_scopes_in_session(session)
         if (
             entry.scope_key in active_scopes

@@ -12,6 +12,18 @@ operator and workspace-creation boundaries remain authoritative.
 
 ## Admission
 
+Native improvement tasks carry an optional typed `improvement_evidence` binding
+in `AdmissionPlan`. The application resolves it from the append-only backlog and
+analysis using the exact native task ID; requests and model text cannot supply it.
+It preserves recorded evidence, source provenance and frozen experiment criteria
+in the independently approved hash, then rechecks them at protected reads and
+physical-dispatch fences. The complete reference source must fit native context
+bounds without truncation. It does not grant authority, change operator completion
+criteria, increase dispatch budgets or bypass source/validation/publication review.
+Ordinary plans omit this field, preserving their serialized shape. Resolver and
+model source changes participate in the existing policy digest; prior policy
+approvals become stale. Correction lineages retain the original binding.
+
 Dispatch failure evidence preserves expected domain categories: expired budgets
 record `budget_exceeded`, changed provider configuration records
 `provider_configuration_failure`, disabled execution records
