@@ -124,6 +124,30 @@ content, even after restart. Replay and individual reads recheck current access
 to the original source tasks; list reads hide inaccessible assemblies. Context
 responses use `Cache-Control: no-store`.
 
-This is explicit reuse of accepted saved work through the existing Library and
+This is bounded reuse of accepted saved work through the existing Library and
 context pipeline. It does not add automatic semantic discovery, repository
 cloning, external-code execution, factual verification or a new memory store.
+
+### Native prerequisite knowledge
+
+Before new task context is frozen, the result-review service also reads direct
+`requires` edges from the same durable `task_dependencies` table used by native
+worker eligibility. It checks `results.read` on every prerequisite before
+revealing status or project facts, including prerequisites without artifacts.
+All required tasks must be completed (`CONTEXT_PREREQUISITE_PENDING`, 409) and
+share the destination's durable project (`CONTEXT_PREREQUISITE_PROJECT`, 403).
+Automatic prerequisite reuse never enables cross-project access. `informs` and
+`blocks` edges, model-generated dependency text and unrelated tasks do not select
+knowledge. The read is bounded to 64 direct prerequisites; it never walks a
+transitive graph or performs a semantic search.
+
+Only accepted saved artifacts are considered; completed tasks with no accepted
+artifact supply no content. The combined automatic and explicit selection is
+deduplicated by artifact ID and remains limited to four artifacts. A fifth
+artifact returns `CONTEXT_REVIEWED_ARTIFACT_LIMIT` (422) before any new model call.
+Selection uses the existing resolver for the complete provenance, RBAC,
+injection/redaction and context-budget checks. Source bytes and original
+`reviewedArtifactReferences` are frozen in the existing assembly for native
+planning and restart; idempotent replay does not rediscover prerequisites or
+reread their content. Native task/lease eligibility still checks the current
+dependency graph before work starts.

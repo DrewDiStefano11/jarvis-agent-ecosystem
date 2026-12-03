@@ -1,5 +1,45 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## READY LOCAL INTEGRATION CANDIDATE — December 3
+
+Authoritative checkout remains repository-local .campaign-work on
+codex/campaign-integration-20261203. Current merge combines82fb1a6 and reviewed
+prerequisite-knowledge550a1e3. Runtime source is frozen and independently reviewed.
+Tested API subtree: 6e9ae5d4dbb71af0da1123a26ab63d4a858cf9d0
+Tested frontend subtree: feb503b760645b1494d29657409f8b4cff9a52d5
+These identify the exact source despite ledger-only checkpoint changes.
+
+Fresh final combined checks:113 context/result/enrichment/assembler tests passed62.42s;
+2 REAL disposable native Git integrity/source-capsule/embedded-plan tests passed231.46s;
+7 repeated native cycle/worker-pool tests passed4.78s. Root cap/visibility source
+also freshly passed11 focused native/status cases162.77s,38 fullAPI25.95s,
+frontend typecheck/ESLint/280Vitest/build, Ruff627/format/diff. Retained on their
+specified pre-cap trees:108 journal/state tests248.67s;279 guest runner/evidence/
+channel tests12.11s with14 platform skips;95 originalcapacity and138 refill checks.
+Do not sum these as a full final-tree backend run. Exact final collection follows.
+No source changed during the two real native acceptance cases. Backend migrations
+unchanged since this session's successful disposable roundtrip at20261202_followups.
+
+Intermediate82fb1a6 accidentally committed doubled documentation CR line endings
+after an unchecked whitespace command. Current merge restores valid UTF8/LF and
+preserves all contracts; semantic API-doc diff vs03504b5 is only21 added lines.
+Final staged diff whitespace check must exit0 before commit/publication. Runtime
+source/tests were unaffected. Original user root and all branches/stashes preserved.
+
+Most recent natural CI checkpoint:178/179 each9 jobs success and system shard live;
+1847jobs success with runtime/models/system live. No completed failures or retries.
+CI184 speedup remains UNMEASURED. No source merge, host install, provider or guest
+activation occurred. Only178/179/184 publication was approved; this new integration
+still needs explicit push/PR approval, then exact-head CI and separate merge approval.
+
+Next independent native pipeline slice: DevelopmentExecutor -> existing
+AppliedSourceCommitService.bind approved preparation, retaining its durable audit/
+outbox/checkpoint/replay semantics. No new scheduler/table/stage authority. Separate
+native GitHub research authority/storage feasibility remains under targeted review.
+Protected post-expiry maintenance authority/watchdog and physical host acceptance,
+validation/PR/CI coordination and wider research/operational tasks remain unfinished.
+This is a coherent software integration checkpoint, not campaign completion.
+
 ## Development cap and System visibility — active merge, December 3
 
 Current .campaign-work merges reviewedc85cd18ac08fcfc649d29e2358a2ec8e51dddcaf into

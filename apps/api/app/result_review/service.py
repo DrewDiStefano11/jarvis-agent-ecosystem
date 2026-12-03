@@ -5,6 +5,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.orm import aliased
 
 from app.agent_runtime.transitions import TERMINAL_STATES
 from app.autonomous_worker.repository import ModelExecutionRepository
@@ -19,6 +20,7 @@ from app.db.models import (
     ResultArtifactContentRow,
     ResultReviewRow,
     SystemStateRow,
+    TaskDependencyRow,
     TaskLeaseRow,
     TaskRow,
 )
@@ -572,6 +574,69 @@ class ResultReviewService:
                 )
                 references.append(reference)
         return sources, references
+
+    def context_sources_for_task(
+        self, actor_id, task_id, artifact_ids, *, allow_cross_project=False
+    ):
+        """Reuse only explicit native requires edges; never discover model-selected tasks."""
+        prerequisite = aliased(TaskRow)
+        with self.sessions() as session:
+            task = session.get(TaskRow, task_id)
+            if task is None:
+                raise DomainError("TASK_NOT_FOUND", "The destination task was not found.", 404)
+            project_id = task.project_id
+            dependencies = session.execute(
+                select(TaskDependencyRow, prerequisite)
+                .outerjoin(prerequisite, prerequisite.id == TaskDependencyRow.dependency_task_id)
+                .where(
+                    TaskDependencyRow.task_id == task_id,
+                    TaskDependencyRow.dependency_type == "requires",
+                )
+                .order_by(TaskDependencyRow.dependency_task_id)
+                .limit(65)
+            ).all()
+            if len(dependencies) > 64:
+                raise DomainError(
+                    "CONTEXT_PREREQUISITE_LIMIT", "Prerequisite scan exceeds its bound.", 422
+                )
+            if dependencies and actor_id is None:
+                raise DomainError(
+                    "RESULT_REVIEW_PERMISSION_DENIED", "An authenticated reader is required.", 403
+                )
+            # Protect status/project facts even when no accepted artifact exists.
+            for dependency, _ in dependencies:
+                self.authorize(actor_id, dependency.dependency_task_id, session=session)
+            for _, source_task in dependencies:
+                if source_task is None or source_task.status != "completed":
+                    raise DomainError(
+                        "CONTEXT_PREREQUISITE_PENDING", "A required task has not completed.", 409
+                    )
+                if source_task.project_id != project_id:
+                    raise DomainError(
+                        "CONTEXT_PREREQUISITE_PROJECT",
+                        "Prerequisite knowledge requires the same project.",
+                        403,
+                    )
+            ids = [row.dependency_task_id for row, _ in dependencies]
+            automatic = (
+                session.scalars(
+                    select(ArtifactRow.id)
+                    .join(
+                        ResultArtifactContentRow,
+                        ResultArtifactContentRow.artifact_id == ArtifactRow.id,
+                    )
+                    .join(ResultReviewRow, ResultReviewRow.id == ResultArtifactContentRow.review_id)
+                    .where(ArtifactRow.task_id.in_(ids), ResultReviewRow.decision == "accept")
+                    .order_by(ArtifactRow.task_id, ArtifactRow.created_at.desc(), ArtifactRow.id)
+                    .limit(5)
+                ).all()
+                if ids
+                else []
+            )
+        selected = list(dict.fromkeys([*artifact_ids, *automatic]))
+        return self.context_sources(
+            actor_id, selected, project_id=project_id, allow_cross_project=allow_cross_project
+        )
 
     def artifacts(self, actor_id):
         with self.sessions() as session:

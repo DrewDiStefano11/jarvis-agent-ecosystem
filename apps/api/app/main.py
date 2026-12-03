@@ -1293,13 +1293,16 @@ def create_app(
 
         task = repository.get_task_durable(body.taskId)
 
-        reviewed_sources, reviewed_references = app.state.result_review_service.context_sources(
-            actor_id,
-            body.reviewedArtifactIds,
-            project_id=task.projectId,
-            allow_cross_project=(
-                settings.context_cross_project_allowed and body.policy.crossProjectContextAllowed
-            ),
+        reviewed_sources, reviewed_references = (
+            app.state.result_review_service.context_sources_for_task(
+                actor_id,
+                task.id,
+                body.reviewedArtifactIds,
+                allow_cross_project=(
+                    settings.context_cross_project_allowed
+                    and body.policy.crossProjectContextAllowed
+                ),
+            )
         )
 
         if body.executionBudget is None and (
