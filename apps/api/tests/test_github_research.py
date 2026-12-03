@@ -1038,3 +1038,274 @@ def test_inaccessible_cache_scan_is_bounded_and_refuses_overflow(native_research
     with pytest.raises(DomainError) as error:
         f.service.find_evaluation(outsider, pin)
     assert error.value.code == "RESEARCH_CACHE_HISTORY_LIMIT"
+
+
+def test_local_evaluation_search_reuses_rejected_decision_without_transport_or_writes(
+    native_research,
+):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import func
+
+    from app.db.models import AuditEventRow, OutboxEventRow
+    from app.models.research_execution import ResearchScope
+    from app.research.execution import RepositoryResearchService
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    f = native_research
+    search, pin, _, evaluation = evaluated_fixture(f, decision="reject")
+    transport = f.service.transport
+    count = len(transport.calls)
+    transport.failure = AssertionError("Local evaluation search cannot spend quota")
+    f.app.state.settings.research_github_enabled = False
+
+    def counts():
+        with f.service.sessions() as session:
+            return tuple(
+                session.scalar(select(func.count()).select_from(model))
+                for model in (ImprovementRecordRow, AuditEventRow, OutboxEventRow)
+            )
+
+    before = counts()
+    with TestClient(f.app) as client:
+        for _ in range(2):
+            response = client.post(
+                "/api/research/github/evaluations/search",
+                headers={"X-Jarvis-Actor-Id": f.owner.actor_id},
+                json={"query": "  EXAMPLE/LIBRARY  ", "sourceTaskIds": ["task-demo"]},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["data"] == [evaluation.model_dump(mode="json")]
+            assert response.headers["Cache-Control"] == "no-store"
+    assert counts() == before
+    f.service = RepositoryResearchService(f.app, transport=transport)
+    f.app.state.settings.research_github_enabled = True
+    _, _, cached = execute_scope(
+        f,
+        ResearchScope(
+            command_id="searched-rejection-cache",
+            operation="evidence",
+            search_record_id=search.record_id,
+            repository=pin,
+            files=("LICENSE",),
+        ),
+    )
+    assert cached.cached_evaluation_id == evaluation.evaluation_id
+    assert len(transport.calls) == count
+
+
+def test_local_evaluation_search_authorizes_every_explicit_source_before_enumerating(
+    native_research, monkeypatch
+):
+    from app.core.errors import DomainError
+    from app.db.models import AuditEventRow
+    from app.models.research_execution import SearchEvaluations
+
+    f = native_research
+    evaluated_fixture(f)
+    calls = []
+    original = f.service.sessions.class_.scalars
+
+    def record_query(session, statement, *args, **kwargs):
+        if any(item.get("entity") is AuditEventRow for item in statement.column_descriptions):
+            calls.append(statement)
+        return original(session, statement, *args, **kwargs)
+
+    monkeypatch.setattr(f.service.sessions.class_, "scalars", record_query)
+    for query in ("example", "no matching content"):
+        with pytest.raises(DomainError) as denied:
+            f.service.search_evaluations(
+                f.owner,
+                SearchEvaluations(query=query, sourceTaskIds=("task-demo", "unread-source")),
+            )
+        assert denied.value.code == "RESEARCH_PERMISSION_DENIED"
+    assert calls == []
+
+
+def test_local_evaluation_search_hidden_history_does_not_leak_counts_or_results(native_research):
+    from app.models.research_execution import SearchEvaluations
+    from app.self_improvement.engine import digest
+
+    f = native_research
+    _, _, _, evaluation = evaluated_fixture(f, decision="reject")
+    hidden = (
+        f.app.state.repository.get_task_durable("task-market")
+        if "task-market" in f.app.state.repository.tasks
+        else next(task for task in f.app.state.repository.tasks.values() if task.id != "task-demo")
+    )
+    for index in range(257):
+        body = evaluation.model_dump(mode="json") | {
+            "task_id": hidden.id,
+            "reason": "Hidden disallowed repository choice " + str(index),
+        }
+        body["evaluation_id"] = digest(
+            {key: value for key, value in body.items() if key != "evaluation_id"}
+        )
+        with f.service.write() as session:
+            f.service.save(
+                session,
+                f.operator,
+                hidden.id,
+                "research_evaluation",
+                "hidden",
+                body,
+                record_id=body["evaluation_id"],
+            )
+    assert f.service.search_evaluations(
+        f.owner, SearchEvaluations(query="EXAMPLE", sourceTaskIds=("task-demo",))
+    ) == [evaluation]
+    assert (
+        f.service.search_evaluations(
+            f.owner, SearchEvaluations(query="Hidden disallowed", sourceTaskIds=("task-demo",))
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize("tamper", ["reason", "source", "delete"])
+def test_local_evaluation_search_verifies_audit_before_matching_even_nonmatching_records(
+    native_research, tamper
+):
+    from app.core.errors import DomainError
+    from app.models.research_execution import SearchEvaluations
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    f = native_research
+    _, _, _, evaluation = evaluated_fixture(f)
+    with f.service.sessions.begin() as session:
+        row = session.get(ImprovementRecordRow, evaluation.evaluation_id)
+        if tamper == "delete":
+            session.delete(row)
+        elif tamper == "source":
+            row.payload = row.payload | {"task_id": "hidden-source"}
+        else:
+            row.payload = row.payload | {"reason": "Tampered content deliberately does not match"}
+    with pytest.raises(DomainError) as invalid:
+        f.service.search_evaluations(
+            f.owner, SearchEvaluations(query="nonexistent query", sourceTaskIds=("task-demo",))
+        )
+    assert invalid.value.code == "RESEARCH_RECORD_INVALID"
+
+
+def test_local_evaluation_search_bounds_literal_query_and_source_scopes():
+    from pydantic import ValidationError
+
+    from app.models.research_execution import SearchEvaluations
+
+    assert (
+        SearchEvaluations(query="  MiXeD literal.*  ", sourceTaskIds=("task-demo",)).query
+        == "MiXeD literal.*"
+    )
+    for values in (
+        {"query": "   "},
+        {"query": "a" * 129},
+        {"query": "line\nbreak"},
+        {"sourceTaskIds": []},
+        {"sourceTaskIds": ["task-demo"] * 2},
+        {"sourceTaskIds": ["source-" + str(index) for index in range(5)]},
+    ):
+        with pytest.raises(ValidationError):
+            SearchEvaluations.model_validate(
+                {"query": "repository", "sourceTaskIds": ["task-demo"]} | values
+            )
+
+
+def seed_search_evaluations(f, evaluation, count):
+    from app.models.research_execution import RepositoryEvaluation
+    from app.self_improvement.engine import digest
+
+    with f.service.write() as session:
+        for index in range(count):
+            body = evaluation.model_dump(mode="json") | {
+                "reason": "Searchable native fixture decision " + str(index),
+                "evaluated_at": datetime.now(UTC).isoformat(),
+                "evaluation_id": "0" * 64,
+            }
+            value = RepositoryEvaluation.model_validate(body)
+            identifier = digest(value.model_dump(mode="json", exclude={"evaluation_id"}))
+            f.service.save(
+                session,
+                f.operator,
+                evaluation.task_id,
+                "research_evaluation",
+                "search-fixture",
+                value.model_copy(update={"evaluation_id": identifier}).model_dump(mode="json"),
+                record_id=identifier,
+            )
+
+
+@pytest.mark.parametrize("extra", [10, 255, 256])
+def test_local_evaluation_search_ten_result_and_256_candidate_boundaries(native_research, extra):
+    from app.core.errors import DomainError
+    from app.models.research_execution import SearchEvaluations
+
+    f = native_research
+    _, _, _, evaluation = evaluated_fixture(f)
+    seed_search_evaluations(f, evaluation, extra)
+    request = SearchEvaluations(query="EXAMPLE/LIBRARY", sourceTaskIds=("task-demo",))
+    if extra == 256:
+        with pytest.raises(DomainError) as error:
+            f.service.search_evaluations(f.owner, request)
+        assert error.value.code == "RESEARCH_SEARCH_HISTORY_LIMIT"
+    else:
+        results = f.service.search_evaluations(f.owner, request)
+        assert len(results) == 10 and all(
+            value.repository == evaluation.repository for value in results
+        )
+        assert (
+            f.service.search_evaluations(
+                f.owner, SearchEvaluations(query=".*", sourceTaskIds=("task-demo",))
+            )
+            == []
+        )
+
+
+def test_local_evaluation_search_refuses_tampering_after_ten_matching_candidates(native_research):
+    from app.core.errors import DomainError
+    from app.models.research_execution import SearchEvaluations
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    f = native_research
+    _, _, _, oldest = evaluated_fixture(f)
+    seed_search_evaluations(f, oldest, 10)
+    with f.service.sessions.begin() as session:
+        row = session.get(ImprovementRecordRow, oldest.evaluation_id)
+        row.payload = row.payload | {"reason": "Tampered old nonmatch"}
+    with pytest.raises(DomainError) as invalid:
+        f.service.search_evaluations(
+            f.owner,
+            SearchEvaluations(query="Searchable native fixture", sourceTaskIds=("task-demo",)),
+        )
+    assert invalid.value.code == "RESEARCH_RECORD_INVALID"
+
+
+def test_local_evaluation_search_denies_other_actor_and_live_source_revocation(native_research):
+    from app.core.errors import DomainError
+    from app.models.research_execution import SearchEvaluations
+
+    f = native_research
+    evaluated_fixture(f)
+    outsider = f.app.state.agent_runtime_service.authenticate_actor(
+        create_actor(f.app, "search-outsider")
+    )
+    request = SearchEvaluations(query="example", sourceTaskIds=("task-demo",))
+    with pytest.raises(DomainError) as denied:
+        f.service.search_evaluations(outsider, request)
+    assert denied.value.code == "RESEARCH_PERMISSION_DENIED"
+    with f.service.sessions() as session:
+        permission = session.scalar(
+            select(IdentityPermissionRow).where(
+                IdentityPermissionRow.stable_key == "research.github.read"
+            )
+        )
+    f.app.state.identity_service.assign_permission(
+        f.owner.actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="deny",
+            resource_type="task",
+            resource_id="task-demo",
+        ),
+    )
+    with pytest.raises(DomainError) as revoked:
+        f.service.search_evaluations(f.owner, request)
+    assert revoked.value.code == "RESEARCH_PERMISSION_DENIED"

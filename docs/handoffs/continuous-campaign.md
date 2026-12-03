@@ -1,5 +1,29 @@
 # Continuous campaign â€” authoritative recovery checkpoint
 
+## December 3 — bounded local prior-decision search
+
+Isolated `codex/native-research-memory-search-20261203` from 943d1b9 adds
+`POST /api/research/github/evaluations/search`: a trimmed literal query and 1..4
+explicit original source task IDs, all authorized before any enumeration/overflow.
+Native audit task/kind scopes exclude hidden records/counts; every candidate's
+audit/body/canonical evaluation identity is checked before matching or taking ten.
+Maximum 256 scoped candidates, explicit overflow refusal, no global semantic index.
+Existing evaluated/rejected decisions retain pinned evidence/no-import authority.
+No network/model calls, writes, new store or activation; disabled research can read.
+
+Seven initial regressions failed on missing endpoint/contract as expected. Final
+41 source-specific native tests pass in 57.22s, including 12 new search cases for
+cross-actor/current rights, 257 hidden records, canonical tamper/deletion, nonmatching
+corruption after ten matches, 256/257 candidate boundaries, literal casefold query,
+readonly counts and rejected cache reuse with zero additional transport calls.
+JUnit: C:/Users/DDistefano/AppData/Local/Temp/jarvis-evaluation-search-green.xml.
+CI Ruff lint/format for 635 files and diff check pass; 4,566-test collection and full manifest
+coverage pass. Retain prior 336 broader affected tests and unchanged frontend
+feb503b760645b1494d29657409f8b4cff9a52d5/280 gates; neither is a new run.
+Independent scoped review is clear. Local commit only; host activation/acceptance
+and broader Phase J remain unfinished.
+
+
 ## December 3 — native metadata research candidate validated
 
 Isolated branch `codex/native-github-research-20261203` in `.worktrees/dec3-knowledge`

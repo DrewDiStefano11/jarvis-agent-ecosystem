@@ -779,3 +779,13 @@ assembly read/list/idempotent replay and worker dispatch all recheck current sou
 permissions. Research content remains untrusted `external_content`, including after
 operator review. See [bounded metadata research](research-retrieval.md#native-public-repository-metadata-research)
 for endpoints, resource quotas, uncertain-outcome recovery and unavailable import.
+
+`POST /api/research/github/evaluations/search` adds bounded local prior-decision
+lookup: literal trimmed `query` (1–128 characters) plus one to four distinct
+`sourceTaskIds`. It returns at most ten existing `RepositoryEvaluation` records,
+including rejected decisions, without network/model calls or writes. All original
+source rights are checked before enumerating up to 256 audit-backed candidates;
+overflow refuses with `RESEARCH_SEARCH_HISTORY_LIMIT`. Every candidate is verified
+before any matching or result cap. This is explicit source-scoped search, with no
+inaccessible counts or global semantic discovery. See the native research contract
+in [research retrieval](research-retrieval.md#search-prior-native-evaluations-locally).

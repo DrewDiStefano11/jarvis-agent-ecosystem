@@ -8,6 +8,7 @@ from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.agent_runtime.authorization import RuntimeActorContext
@@ -27,6 +28,7 @@ from app.models.research_execution import (
     ResearchPlan,
     ResearchProgress,
     ResearchScope,
+    SearchEvaluations,
 )
 from app.research import github_records
 from app.self_improvement.engine import digest
@@ -825,6 +827,66 @@ class RepositoryResearchService:
                     self.load(session, identifier, actor).payload
                 )
             )
+
+    def search_evaluations(self, actor, request):
+        request = SearchEvaluations.model_validate_json(request.model_dump_json())
+        with self.sessions() as session:
+            # Authorize the complete explicit scope before enumeration, matching
+            # or overflow. Hidden tasks cannot affect candidate counts/results.
+            for task_id in request.sourceTaskIds:
+                self.permission(actor, task_id, "read", session)
+            events = session.scalars(
+                select(AuditEventRow)
+                .where(
+                    AuditEventRow.event_type == "research.recorded",
+                    AuditEventRow.task_id.in_(request.sourceTaskIds),
+                    AuditEventRow.payload["payload"]["kind"].as_string() == "research_evaluation",
+                )
+                .order_by(AuditEventRow.timestamp.desc(), AuditEventRow.id)
+                .limit(257)
+            ).all()
+            if len(events) > 256:
+                fail("RESEARCH_SEARCH_HISTORY_LIMIT")
+            evaluations = []
+            for event in events:
+                row = session.get(ImprovementRecordRow, event.payload["payload"]["record_id"])
+                if (
+                    row is None
+                    or row.kind != "research_evaluation"
+                    or not isinstance(row.payload, dict)
+                ):
+                    fail("RESEARCH_RECORD_INVALID")
+                original_task = self.verify_record(session, row)
+                if original_task not in request.sourceTaskIds:
+                    fail("RESEARCH_RECORD_INVALID")
+                try:
+                    value = RepositoryEvaluation.model_validate(row.payload)
+                except ValidationError:
+                    fail("RESEARCH_RECORD_INVALID")
+                if (
+                    value.evaluation_id != row.id
+                    or digest(value.model_dump(mode="json", exclude={"evaluation_id"})) != row.id
+                ):
+                    fail("RESEARCH_RECORD_INVALID")
+                evaluations.append(value)
+            # Validate every candidate before matching or taking ten results;
+            # an excluded/nonmatching corrupt native record still fails closed.
+            needle = request.query.casefold()
+            return [
+                value
+                for value in evaluations
+                if any(
+                    needle in field.casefold()
+                    for field in (
+                        value.repository.name,
+                        str(value.repository.repository_id),
+                        value.repository.commit,
+                        value.reason,
+                        value.decision,
+                        value.license_status,
+                    )
+                )
+            ][:10]
 
     def authorize_references(self, actor_id, references):
         if not references:
