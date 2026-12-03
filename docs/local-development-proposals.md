@@ -201,3 +201,11 @@ this change supplies neither stale-lease bypass nor automatic admission release.
 The task exposes its exact native `publication:` reference and the checkpoint
 retains the exact PR number/publication digest. A bounded recovery confirms an
 already requested native review pause without minting a lease or effect authority.
+
+Native PR delivery can now be independently accepted or rejected through the
+[native review contract](api-contracts.md#independent-native-pr-delivery-review).
+Acceptance closes only the delivered task/runtime after exact acknowledged native
+queue/C/review proof and current operator permissions; rejection cancels them.
+Physical VM capacity, branch merge and current CI/B validity remain separately
+controlled. Exact command replay revalidates original source proof and current
+rights, including after a committed acknowledgement is lost and the app restarts.

@@ -1880,3 +1880,24 @@ Two real native Git/loopback HTTP/exact source approval/replay fixtures PASSED
 4279collection and independent review pass. Source unchanged after native tests.
 Repair remains uncommitted on a90d81f until next commit/push; no other uncommitted
 code outside its isolated checkout. Primary183 source clean, ledger-only dirty.
+
+## December 3 — native PR delivery review closure
+
+Isolated codex/native-publication-result-review-20261203 from e994 integrates
+reviewed f9/69 dependencies as e237e54/37933a1, then adds a reserved native review
+command/service/router. It is excluded from generic runtime dispatch. Configured
+independent operator task review/native read authority and exact acknowledged
+queue/full C chain/frozen prefix/review checkpoint/original task+attempt proof run
+before fast replay and under the durable transaction. Bound typed proof/effect
+callbacks refuse no-op completion. Accept closes task/runtime, reject cancels;
+no fake ModelExecution/artifact, merge/current CI/B claim or physical capacity release.
+
+Final four targeted tests pass48.17s: three actual SQL runtime boundaries and one
+real paused-native handoff/SQLite case cloned for accept/reject, lost commit ack +
+HTTP restart/replay, revocation, stale/queue/C/checkpoint/scope/stop refusals and
+no-op rollback. Existing ModelExecution/artifact counts remain unchanged; native
+admission count becomes terminal without deleting its record. JUnit:
+C:/Users/DDistefano/AppData/Local/Temp/jarvis-native-publication-review-final.xml.
+Independent actual-source review clear. No external call, host activation or push
+from this isolated checkout. Root owns the separate actual Git/fixture PR900s test
+and final mixed integration/publication. Broader host acceptance remains unfinished.

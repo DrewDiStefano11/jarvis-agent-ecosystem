@@ -459,6 +459,13 @@ def create_app(
     app.state.development_proposal_service = DevelopmentProposalService(app)
     app.state.self_build_native_commit_service = NativeCommitService(app)
     app.state.development_dispatch_service = DevelopmentDispatchService(app)
+    from app.result_review.native_publication import NativePublicationReviewService
+    from app.result_review.native_publication_router import (
+        router as native_publication_review_router,
+    )
+
+    app.state.native_publication_review_service = NativePublicationReviewService(app)
+    app.include_router(native_publication_review_router)
     app.state.development_baseline_service = DevelopmentBaselineService(app)
     app.state.development_lineage_service = DevelopmentLineageService(app)
     app.state.development_review_service = DevelopmentReviewService(app)

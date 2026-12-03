@@ -40,6 +40,7 @@
     "tests/test_persistence.py",
     "tests/test_planning_review_orchestration.py",
     "tests/test_result_review.py",
+    "tests/test_native_publication_review.py",
     "tests/test_goal_planning.py",
     "tests/test_remote_goal_submission.py",
     "tests/test_remote_http.py",

@@ -114,6 +114,10 @@ def preview_commit(service, actor, workspace_id, authority, dispatch_id, request
 
 
 def history(service, actor, root, dispatch_id, session):
+    return history_for_owner(service, actor.actor_id, root, dispatch_id, session)
+
+
+def history_for_owner(service, owner_id, root, dispatch_id, session):
     rows = session.scalars(
         select(AuditEventRow)
         .where(AuditEventRow.task_id == root.plan.task_id, AuditEventRow.event_type == QUEUED)
@@ -139,7 +143,7 @@ def history(service, actor, root, dispatch_id, session):
         if (
             value.root_plan_hash != root.plan.plan_hash
             or value.workspace_id != root.plan.workspace_id
-            or value.actor_id != actor.actor_id
+            or value.actor_id != owner_id
             or value.runtime_run_id != root.plan.runtime_run_id
             or value.attempt_id != root.plan.attempt_id
         ):

@@ -1459,11 +1459,7 @@ async def test_native_monitor_preserves_original_lease_and_waits_for_gate_settle
             await asyncio.gather(running, return_exceptions=True)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("lost_ack", [False, True])
-async def test_native_pr_handoff_uses_actual_pause_contracts_and_no_lease_restart(
-    development, monkeypatch, lost_ack
-):
+async def prepare_native_pr_handoff_boundary(development, monkeypatch, lost_ack=False):
     from types import SimpleNamespace as NS
 
     from app.db.models import OutboxEventRow, TaskLeaseRow
@@ -1648,3 +1644,11 @@ async def test_native_pr_handoff_uses_actual_pause_contracts_and_no_lease_restar
         finally:
             restarted.state.engine.dispose()
         assert len(calls) == 1 and (target / "source.py").read_bytes() == b"value = 1\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_ack", [False, True])
+async def test_native_pr_handoff_uses_actual_pause_contracts_and_no_lease_restart(
+    development, monkeypatch, lost_ack
+):
+    await prepare_native_pr_handoff_boundary(development, monkeypatch, lost_ack)

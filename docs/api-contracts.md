@@ -875,3 +875,23 @@ under current exact queue/operator/native approval checks, bounded by original
 admission time. Cancellation or monitor failure revokes the current native guard
 and waits for its actual thread settlement before another poll. A proved review
 handoff intentionally stops renewal; no replacement lease or effect is inferred.
+
+### Independent native PR delivery review
+
+`GET/POST /api/results/native-publications/{workspace_id}/{publication_id}/review`
+uses the existing configured authenticated independent operator. Current
+`results.read`, `results.review` and native runtime/source read rights are checked
+before replay and under the native commit fence. `ReviewNativePublicationCommand`
+binds the original run/attempt/version, task timestamp, queue ID, frozen C digest,
+review proof and acknowledged checkpoint. It is excluded from generic runtime/API
+command unions. Required typed proof/effect callbacks reject no-op finalization.
+
+The service verifies the entire current C chain before selecting the exact
+acknowledged prefix frozen by the original review pause; later same-identity
+observations do not become current-validation claims. Missing/tampered evidence,
+queue supersession, source changes, live work or a different prior decision refuse.
+Accept completes the existing task/run; reject uses existing cancellation semantics.
+One immutable native audit/outbox receipt and runtime command identity own atomic
+replay/restart. No ModelExecution, Library artifact, merge, execution or physical
+capacity release is invented. Receipt flags `automatic_merge_allowed`,
+`current_validation_claimed` and `physical_capacity_released` remain false.
