@@ -1,5 +1,37 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## ACTIVE INTEGRATION — c5cf8df, December 3 continuation
+
+Authoritative writable checkout: C:/Users/DDistefano/Documents/jarvis-agent-ecosystem/.campaign-work
+branch codex/campaign-integration-20261203, HEADc5cf8dfe6b74573ed25250ae0345040e742ac64a,
+tree6b13ef94715802c9ad10310b14b0e969a79d523d. No merge in progress. Original root
+source/index and every ledger-only stash remain untouched. Provider research and
+permanent-host doc updates accompany this documentation checkpoint.
+
+Source integration commits:467a35c completed guest stack+capacity/refill, c96e96a
+accepted Library artifact context reuse, c5cf8df measured CI rebalance. All original
+feature commits/branches preserved; none merged to main in this continuation.
+CI merge preserves guest Linux cases, guest-channel and inference-capacity shard
+entries as well as exact eight whole-file moves. Fresh37 CI regressions pass12.16s,
+full4464collection+exact file coverage pass3.13s, Ruff626/format/diff pass.
+Fresh combined-context94 pass43.52s and independent final integration review pass;
+frontend tree remains56181d3 with retained fresh278/typecheck/ESLint/build evidence.
+Guest runner/evidence/channel279pass/14skip before context merge retained on467a35c.
+Fresh native journal/state tests session48416 PASSED108 in248.67s with300s guards, JUnit
+apps/api/.local/test-dec3-journal-combined.xml. This test run completed before any further policy source edits. Separate development-cap agent worktree still testing.
+
+Published only under explicit new approvals:178304f552,179e3c7bec,CI18402b3f1e.
+Fresh178/179 runs47136213475/47136217282 queued;18447134315676 active at last natural
+checkpoint. No CI-green, merge-readiness, physical containment or activation claim.
+Knowledge8e65b417 is ancestor of local integration but unpublished;94 source tests,
+review no findings. Separate task-cap branch codex/development-task-capacity-20261203
+in app worktree dec3-development-capacity has6 focused native tests passing144.20s,
+4278collection/Ruff615 pass; full dispatch regression still live, no commit yet.
+Reviewer found no actionable cap defect. Next: finish journal/cap, merge cap, add
+combined inference4-vs-development1 admission assertion, run selected native capsule
+and acceptance cases, update host/provider docs and final review/publication request.
+Do not repeat unchanged expensive suites; clearly retain source-specific evidence.
+
 ## Guest-stack integration checkpoint — December 3
 
 Active .campaign-work branch codex/campaign-integration-20261203 combines repaired
