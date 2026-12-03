@@ -131,7 +131,16 @@ class DevelopmentExecutor:
                     worker_id=worker_id,
                     lease_token=lease.lease_token,
                 )
-                root = self.dispatches.admission(actor, workspace.id, authority, advancing=False)
+                try:
+                    root = self.dispatches.admission(
+                        actor, workspace.id, authority, advancing=False
+                    )
+                except DomainError as error:
+                    if error.code != "SELF_BUILD_APPROVAL_REQUIRED":
+                        raise
+                    # Candidate-local approval expiry must not starve later
+                    # native work. Never dispatch or renew this candidate.
+                    continue
                 command_id = "queued-" + root.plan.plan_hash
                 dispatch_id = digest([root.plan.task_id, command_id])
                 if session.get(DevelopmentDispatchRow, dispatch_id) is not None:
