@@ -120,3 +120,9 @@ Known `-cloud`/`:cloud` model identifiers (case-insensitive) are refused during 
 Immediately before physical inference, the router callback rechecks the original native admission/lease/runtime/emergency-stop authority and current provider/model/endpoint/activation. A revocation during asynchronous health/discovery requests prevents the subsequent inference POST. Health reads do not grant execution authority. Complete provider response validation and exact independent source approval remain required afterward.
 
 The shared native Ollama adapter also denies known cloud suffixes before client construction in local_only and free_only modes. This protects ordinary native adapter calls as well as development proposals; it does not prove the absence of renamed remote aliases.
+
+Queued polling normalizes emergency stop through the worker's existing pause
+error path, keeping worker slots alive while authority is stopped. A candidate
+whose independent workspace-creation approval expired is skipped without dispatch
+or lease renewal, so later eligible native work can progress. Other authority
+failures remain fenced errors.

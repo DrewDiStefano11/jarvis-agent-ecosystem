@@ -122,7 +122,25 @@ class ModelExecutionResult(AutonomousWorkerContract):
     completedAt: datetime | None = None
 
 
+class NativeInferenceMetrics(AutonomousWorkerContract):
+    status: Literal["available", "unavailable"] = "unavailable"
+    scope: Literal["native_planning_review"] = "native_planning_review"
+    windowStartedAt: datetime | None = None
+    observedAt: datetime | None = None
+    executionCount: int | None = Field(default=None, ge=0)
+    completedExecutionCount: int | None = Field(default=None, ge=0)
+    failedExecutionCount: int | None = Field(default=None, ge=0)
+    recordedRequestCount: int | None = Field(default=None, ge=0)
+    recordedInputTokens: int | None = Field(default=None, ge=0)
+    recordedOutputTokens: int | None = Field(default=None, ge=0)
+    unknownUsageExecutionCount: int | None = Field(default=None, ge=0)
+    meanRecordedLatencyMs: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    latencyExecutionCount: int | None = Field(default=None, ge=0)
+    successfulExecutionRate: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+
+
 class AutonomousWorkerStatus(AutonomousWorkerContract):
+    inferenceMetrics: NativeInferenceMetrics = Field(default_factory=NativeInferenceMetrics)
     enabled: bool
     modelExecutionMode: Literal["disabled", "local_only", "free_only"]
     workerActorId: str | None = Field(

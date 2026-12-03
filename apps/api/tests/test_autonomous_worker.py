@@ -1080,6 +1080,48 @@ async def test_worker_completes_one_queued_planning_result_once(tmp_path: Path) 
         )
         assert response.status_code == 200
         assert response.json()["data"]["resultHash"] == result.resultHash
+        metrics = client.get("/api/system/status").json()["data"]["autonomousWorker"][
+            "inferenceMetrics"
+        ]
+        assert metrics["status"] == "available" and metrics["scope"] == "native_planning_review"
+        assert metrics["executionCount"] == 1 and metrics["recordedRequestCount"] == 1
+        assert metrics["recordedInputTokens"] == 20 and metrics["recordedOutputTokens"] == 40
+        assert metrics["unknownUsageExecutionCount"] == 0
+        assert metrics["meanRecordedLatencyMs"] == 2.5 and metrics["latencyExecutionCount"] == 1
+        assert metrics["successfulExecutionRate"] == 1
+        assert VALID_RESULT["summary"] not in json.dumps(metrics)
+        from app.autonomous_worker.repository import ModelExecutionRepository
+
+        original_repository = app.state.model_execution_repository
+        reopened = ModelExecutionRepository(
+            original_repository.sessions,
+            outbox_max_attempts=original_repository.outbox_max_attempts,
+            goal_settings=original_repository.goal_settings,
+        )
+        restored = reopened.status(
+            enabled=True, execution_mode="local_only", provider_ready=True
+        ).inferenceMetrics
+        assert restored.recordedRequestCount == 1 and restored.recordedInputTokens == 20
+        assert restored.recordedOutputTokens == 40 and len(router.requests) == 1
+        with app.state.model_execution_repository.sessions.begin() as session:
+            stored = session.get(ModelExecutionRow, result.executionId)
+            stored.input_tokens, stored.output_tokens, stored.latency_ms = None, None, None
+        unknown = client.get("/api/system/status").json()["data"]["autonomousWorker"][
+            "inferenceMetrics"
+        ]
+        assert unknown["recordedInputTokens"] is None and unknown["recordedOutputTokens"] is None
+        assert (
+            unknown["unknownUsageExecutionCount"] == 1 and unknown["meanRecordedLatencyMs"] is None
+        )
+        with app.state.model_execution_repository.sessions.begin() as session:
+            session.get(ModelExecutionRow, result.executionId).updated_at = datetime.now(
+                UTC
+            ) - timedelta(days=2)
+        expired = client.get("/api/system/status").json()["data"]["autonomousWorker"][
+            "inferenceMetrics"
+        ]
+        assert expired["executionCount"] == 0 and expired["recordedRequestCount"] == 0
+        assert expired["successfulExecutionRate"] is None
     finally:
         client.__exit__(None, None, None)
 
