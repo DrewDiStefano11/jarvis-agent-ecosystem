@@ -520,3 +520,434 @@ async def test_inflight_cancellation_releases_only_native_uncommitted_claims(
         ).all()
     monkeypatch.setattr(app.state.broker, "emit", emit)
     assert (await scheduler.tick(now)).outcome == "selected"
+
+
+def configure_refill(schedule_app, maximum=2):
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+    from tests.test_self_improvement import baseline
+
+    app, actor, scheduler, policy, calls, scope = schedule_app
+    scheduler.policy = ImprovementSchedulePolicy.model_validate(
+        {**policy.model_dump(), "maximum_admissions_per_cycle": maximum}
+    )
+    first = baseline()
+    second = baseline(values=(0, 0), metric="retry_success_rate", category="reliability")
+
+    class Frozen:
+        def collect(self):
+            calls.append("frozen")
+            return first.sources[0], (*first.observations, *second.observations)
+
+    scheduler.source_factory = lambda *_args: Frozen()
+    return app, actor, scheduler, calls, scope
+
+
+def finish_scheduled_task(app, task_id):
+    leases = app.state.task_leases
+    worker = leases.register_worker("refill-fixture", "refill-worker-" + task_id)
+    _, lease = leases.acquire_task(worker.id, task_id=task_id)
+    result = leases.complete_task(
+        task_id, worker.id, lease.leaseToken, "Fixture evidence gathering completed"
+    )
+    assert result.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_native_completion_refills_frozen_window_without_reanalysis(
+    schedule_app, monkeypatch
+):
+    from app.self_improvement.schedule import ImprovementScheduler
+
+    app, actor, scheduler, calls, _ = configure_refill(schedule_app)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    assert first.outcome == "selected"
+    assert await scheduler.tick(now + timedelta(seconds=1)) == first
+    finish_scheduled_task(app, first.task_id)
+    monkeypatch.setattr(
+        scheduler.analyzer, "analyze", lambda *a, **k: pytest.fail("reanalysed completed cycle")
+    )
+    second = await scheduler.tick(now + timedelta(seconds=2))
+    assert second.outcome == "selected" and second.task_id != first.task_id
+    assert calls == ["frozen"] and len(scheduler.backlog.backlog.entries()) == 2
+    assert app.state.repository.get_task_durable(second.task_id).createdBy == actor.actor_id
+    restarted = ImprovementScheduler(
+        app.state.repository,
+        app.state.broker,
+        app.state.identity_service,
+        scheduler.policy,
+        source_factory=lambda *a: pytest.fail("recaptured"),
+        resources=lambda: True,
+    )
+    assert await restarted.tick(now + timedelta(seconds=3)) == second
+    finish_scheduled_task(app, second.task_id)
+    assert await restarted.tick(now + timedelta(seconds=4)) == second
+    assert len(restarted.backlog.backlog.entries()) == 2
+    with app.state.repository.session_factory() as session:
+        from app.self_improvement.engine import digest
+        from app.self_improvement.repository import ImprovementRecordRow
+
+        original = session.get(
+            ImprovementRecordRow, digest(["improvement-schedule-result-v1", first.capture_id])
+        )
+        assert original.payload == first.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_explicit_single_admission_policy_retains_window_limit(schedule_app):
+    app, _, scheduler, calls, _ = configure_refill(schedule_app, maximum=1)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    assert await scheduler.tick(now + timedelta(seconds=5)) == first
+    assert calls == ["frozen"] and len(scheduler.backlog.backlog.entries()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [2, 7200])
+async def test_refill_task_ack_loss_recovers_without_duplicate(schedule_app, monkeypatch, delay):
+    app, _, scheduler, calls, _ = configure_refill(schedule_app)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    publish = app.state.broker._publish
+
+    async def lose(*a, **k):
+        raise RuntimeError("refill acknowledgement lost")
+
+    monkeypatch.setattr(app.state.broker, "_publish", lose)
+    with pytest.raises(RuntimeError, match="refill acknowledgement"):
+        await scheduler.tick(now + timedelta(seconds=1))
+    assert len(scheduler.backlog.backlog.entries()) == 2
+    monkeypatch.setattr(app.state.broker, "_publish", publish)
+    scheduler.source_factory = lambda *a: pytest.fail("lost refill must recover before new capture")
+    recovered = await scheduler.tick(now + timedelta(seconds=delay))
+    assert recovered.task_id != first.task_id and recovered.outcome == "selected"
+    assert len(scheduler.backlog.backlog.entries()) == 2 and calls == ["frozen"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["stop", "deny", "disable", "resource"])
+async def test_refill_controls_never_admit_new_task(schedule_app, control):
+    from app.core.errors import DomainError
+    from app.models.identity import AssignPermissionRequest
+
+    app, actor, scheduler, _, scope = configure_refill(schedule_app)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    if control == "stop":
+        app.state.repository.emergency_stop = True
+        app.state.repository.persist()
+    elif control == "deny":
+        app.state.identity_service.assign_permission(
+            actor.actor_id, AssignPermissionRequest(effect="deny", **scope)
+        )
+    elif control == "disable":
+        scheduler.policy = scheduler.policy.model_copy(update={"enabled": False})
+    else:
+        scheduler.resources = lambda: False
+    if control in {"resource", "disable"}:
+        assert await scheduler.tick(now + timedelta(seconds=1)) is None
+    else:
+        with pytest.raises(DomainError):
+            await scheduler.tick(now + timedelta(seconds=1))
+    assert len(scheduler.backlog.backlog.entries()) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_refill_ticks_have_one_native_winner(schedule_app, monkeypatch):
+    import asyncio
+
+    from app.core.errors import DomainError
+    from app.self_improvement.schedule import ImprovementScheduler
+
+    app, _, scheduler, _, _ = configure_refill(schedule_app)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    entered, proceed = asyncio.Event(), asyncio.Event()
+    emit = app.state.broker.emit
+
+    async def paused(*a, **k):
+        entered.set()
+        await proceed.wait()
+        return await emit(*a, **k)
+
+    monkeypatch.setattr(app.state.broker, "emit", paused)
+    pending = asyncio.create_task(scheduler.tick(now + timedelta(seconds=1)))
+    await asyncio.wait_for(entered.wait(), 2)
+    other = ImprovementScheduler(
+        app.state.repository,
+        app.state.broker,
+        app.state.identity_service,
+        scheduler.policy,
+        source_factory=lambda *a: pytest.fail("recaptured"),
+        resources=lambda: True,
+    )
+    try:
+        with pytest.raises(DomainError) as error:
+            await other.tick(now + timedelta(seconds=1))
+        assert error.value.code == "IDEMPOTENCY_REQUEST_IN_PROGRESS"
+    finally:
+        proceed.set()
+        selected = await pending
+    assert selected.task_id != first.task_id and len(scheduler.backlog.backlog.entries()) == 2
+
+
+@pytest.mark.asyncio
+async def test_retryable_failed_work_keeps_refill_waiting(schedule_app):
+    app, _, scheduler, _, _ = configure_refill(schedule_app)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    leases = app.state.task_leases
+    worker = leases.register_worker("refill-failure", "refill-failure")
+    _, lease = leases.acquire_task(worker.id, task_id=first.task_id)
+    leases.fail_task(
+        first.task_id, worker.id, lease.leaseToken, {"code": "FIXTURE"}, retryable=False
+    )
+    assert await scheduler.tick(now + timedelta(seconds=1)) == first
+    assert len(scheduler.backlog.backlog.entries()) == 1
+
+
+@pytest.mark.asyncio
+async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
+    import httpx
+    from sqlalchemy import select
+
+    from app.db.models import AuditEventRow, OutboxEventRow
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    app.state.improvement_scheduler = scheduler
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    second = await scheduler.tick(now + timedelta(seconds=1))
+    permission = app.state.identity_service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="refill.read",
+            display_name="Read refill",
+            resource_type="administrative_function",
+            action="read_improvement",
+        ),
+    )
+    app.state.identity_service.assign_permission(
+        actor.actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="allow",
+            resource_type="administrative_function",
+            resource_id="improvement_schedule",
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        response = await client.get(
+            "/api/self-improvement/schedule", headers={"X-Jarvis-Actor-Id": actor.actor_id}
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["result"] == first.model_dump(mode="json")
+        assert data["maximum_admissions_per_cycle"] == 2
+        assert data["refills"][0]["selection"]["entry"]["task_id"] == second.task_id
+        tasks = (await client.get("/api/tasks")).json()["data"]
+        assert {first.task_id, second.task_id} <= {task["id"] for task in tasks}
+    with app.state.repository.session_factory() as session:
+        assert session.scalar(select(AuditEventRow).where(AuditEventRow.task_id == second.task_id))
+        assert session.scalar(
+            select(OutboxEventRow).where(
+                OutboxEventRow.envelope["taskId"].as_string() == second.task_id
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_real_process_refill_ack_loss_recovers_across_window(schedule_app):
+    import os
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    app, _, scheduler, calls, _ = configure_refill(schedule_app)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    script = """
+import asyncio, os, sys
+from datetime import datetime
+from app.main import create_app
+from app.models.improvement_schedule import ImprovementSchedulePolicy
+from app.self_improvement.schedule import ImprovementScheduler
+app=create_app(database_url=sys.argv[1])
+app.state.repository.idempotency_lease_seconds=1
+policy=ImprovementSchedulePolicy.model_validate_json(sys.argv[2])
+def no_source(*args): raise AssertionError('refill recaptured source')
+scheduler=ImprovementScheduler(app.state.repository,app.state.broker,app.state.identity_service,policy,source_factory=no_source,resources=lambda:True)
+async def crash(*args,**kwargs): os._exit(75)
+app.state.broker._publish=crash
+asyncio.run(scheduler.tick(datetime.fromisoformat(sys.argv[3])))
+raise AssertionError('no crash')
+"""
+    stopped = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            app.state.settings.database_url,
+            scheduler.policy.model_dump_json(),
+            now.isoformat(),
+        ],
+        cwd=Path.cwd(),
+        env={**os.environ, "PYTHONPATH": str(Path.cwd())},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stopped.returncode == 75, stopped.stderr
+    assert len(scheduler.backlog.backlog.entries()) == 2
+    time.sleep(1.05)
+    scheduler.source_factory = lambda *a: pytest.fail("lost native refill must recover first")
+    recovered = await scheduler.tick(now + timedelta(hours=2))
+    assert recovered.task_id != first.task_id and recovered.outcome == "selected"
+    assert calls == ["frozen"] and len(scheduler.backlog.backlog.entries()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["admission", "record"])
+@pytest.mark.parametrize("control", ["stop", "disable", "lease"])
+async def test_refill_writes_recheck_original_control(schedule_app, monkeypatch, boundary, control):
+    from sqlalchemy import select
+
+    from app.core.errors import DomainError
+    from app.db.models import IdempotencyRecordRow
+
+    app, _, scheduler, _, _ = configure_refill(schedule_app)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+
+    def revoke():
+        if control == "stop":
+            app.state.repository.emergency_stop = True
+            app.state.repository.persist()
+        elif control == "disable":
+            scheduler.policy = scheduler.policy.model_copy(update={"enabled": False})
+        else:
+            with app.state.repository.session_factory.begin() as session:
+                row = session.scalar(
+                    select(IdempotencyRecordRow).where(
+                        IdempotencyRecordRow.command_type == "improvement.schedule",
+                        IdempotencyRecordRow.idempotency_key.like("improvement-schedule-refill-%"),
+                    )
+                )
+                row.expiration_at = datetime(2020, 1, 1, tzinfo=UTC)
+
+    if boundary == "admission":
+        emit = app.state.broker.emit
+
+        async def intercept(*a, **k):
+            revoke()
+            return await emit(*a, **k)
+
+        monkeypatch.setattr(app.state.broker, "emit", intercept)
+    else:
+        complete = app.state.repository.complete_idempotency
+
+        def intercept(result, **kwargs):
+            if result.command == "improvement.schedule" and result.key.startswith(
+                "improvement-schedule-refill-"
+            ):
+                revoke()
+            return complete(result, **kwargs)
+
+        monkeypatch.setattr(app.state.repository, "complete_idempotency", intercept)
+    with pytest.raises(DomainError):
+        await scheduler.tick(now + timedelta(seconds=1))
+    assert len(scheduler.backlog.backlog.entries()) == (1 if boundary == "admission" else 2)
+    with app.state.repository.session_factory() as session:
+        from app.self_improvement.repository import ImprovementRecordRow
+
+        assert not session.scalar(
+            select(ImprovementRecordRow).where(ImprovementRecordRow.kind == "schedule_refill")
+        )
+
+
+def test_existing_background_scheduler_refills_after_native_completion(schedule_app, monkeypatch):
+    import asyncio
+    import time
+
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    app, _, scheduler, calls, _ = configure_refill(schedule_app)
+    app.state.improvement_scheduler = scheduler
+    app.state.settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    original_tick = scheduler.tick
+
+    async def frozen_tick():
+        return await original_tick(datetime(2026, 12, 2, 12, tzinfo=UTC))
+
+    monkeypatch.setattr(scheduler, "tick", frozen_tick)
+
+    class TestClock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, seconds):
+            await asyncio.sleep(0.02 if seconds == 60 else seconds)
+
+    monkeypatch.setattr(main_module, "asyncio", TestClock())
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            entries = scheduler.backlog.backlog.entries()
+            if entries:
+                break
+            time.sleep(0.01)
+        assert len(entries) == 1
+        finish_scheduled_task(app, entries[0].task_id)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            entries = scheduler.backlog.backlog.entries()
+            if len(entries) == 2:
+                break
+            time.sleep(0.01)
+        assert len(entries) == 2 and calls == ["frozen"]
+        tasks = client.get("/api/tasks").json()["data"]
+        assert {entry.task_id for entry in entries} <= {task["id"] for task in tasks}
+        assert (
+            app.state.improvement_schedule_task and not app.state.improvement_schedule_task.done()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["intent", "refill", "entry"])
+async def test_refill_corruption_does_not_create_more_work(schedule_app, damage):
+    from sqlalchemy import select
+
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    app, _, scheduler, _, _ = configure_refill(schedule_app, maximum=3)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    second = await scheduler.tick(now + timedelta(seconds=1))
+    finish_scheduled_task(app, second.task_id)
+    kind = {"intent": "refill_intent", "refill": "schedule_refill", "entry": "backlog_entry"}[
+        damage
+    ]
+    with app.state.repository.session_factory.begin() as session:
+        row = session.scalar(
+            select(ImprovementRecordRow)
+            .where(ImprovementRecordRow.kind == kind)
+            .order_by(ImprovementRecordRow.created_at.desc())
+        )
+        row.payload = {**row.payload, "baseline_id": "0" * 64}
+    with pytest.raises(ValueError):
+        await scheduler.tick(now + timedelta(seconds=2))
+    assert len(scheduler.backlog.backlog.entries()) == 2

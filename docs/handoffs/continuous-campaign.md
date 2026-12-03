@@ -1,5 +1,24 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## Validated capacity and refill reconciliation — December 3
+
+#178 repair committed locally304f55227aa30b7138f7c7e494a608f655a79b64,
+treea614b0eba50779e1570ab1ee490acc124934597c on
+codex/campaign-capacity-reconcile-20261203. Fresh95 native/backend tests passed822.42s;
+Ruff618/4298collection/disposable migrations pass; freshfrontend278/typecheck/ESLint/build.
+Independent actual-diff review no findings. No new runtime implementation defect.
+
+Current checkout branch codex/campaign-refill-reconcile-20261203 merges this repair
+into origin1795fc34f29938db6bd32bdd07327ebfc428868f309; source merged cleanly.
+Fresh138 scheduler/backlog/candidate/API tests passed89.90s, JUnit
+apps/api/.local/test-dec3-refill-corrected.xml. First invocation named a nonexistent
+candidate test file and collected no tests; corrected invocation above is evidence.
+Ruff618/format/diff pass. Frontend exacttree56181d31836cd55f1716bdc86beda1b512357fb8
+matches fresh278 evidence retained from178, not a new run. Independent combined
+review no actionable findings. Ready for local commit then exact operator publication
+approval for existing178/179 branches; neither is pushed by this continuation yet.
+Only newCI184 was explicitly approved and published. No merge/activation authority.
+
 ## December 3 continuation — active recovery
 
 Authoritative checkout for this continuation: repository-local `.campaign-work`,
@@ -630,6 +649,12 @@ separate inference/testing/PR limits and >4 operator authorization remain constr
 ## Retained preceding scheduler checkpoint (historical)
 
 Current worktree C:/Users/DDistefano/.codex/worktrees/jarvis-inference-metrics/jarvis-agent-ecosystem.
+Active branch codex/scheduled-improvement-refill-20261202, HEAD/base
+ a90d81fa81003c5b960b34d6d75c876ec52e029f (#178, published/retained).
+Origin/main f22aed15213c73f4b1e74b4ced06d17bdbc93214. No merge in progress.
+Uncommitted: models/improvement_schedule.py, self_improvement/schedule.py,
+tests/test_improvement_schedule.py, docs/api-contracts.md, new scheduled-refill
+doc/plan and this recovery ledger. No other source changed since #178. Original
 Active branch codex/scheduled-improvement-refill-20261202, HEAD
 83bf081ed353fb7a410aba55809885d1dbd158f9 (#179), based on a90d81f (#178).
 Locally tested committed tree580ffc38ef4b8899aad9ca18c3406bab60793410.
@@ -683,6 +708,11 @@ no new table/service/dependency. Source remained stable during native tests.
 - HTTP fixture initially used non-loopback Host and correctly got403; switched
   fixture to127.0.0.1, with no browser/RBAC relaxation.
 
+Next executable action: final staging/commit of the reviewed and tested refill slice,
+push/open PR stacked178 under campaign authorization,
+then inspect CI once. No refill PR or new commit yet. Do not mark parallel or whole
+self-development complete. After publication continue separate test/PR/development
+capacity and dependency coordination or protected original-command/lifecycle work.
 Published #179 https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/179
 at83bf081ed353fb7a410aba55809885d1dbd158f9, stacked178. Exact-head live run
 46948725197 supersedes cancelled46948568289. #178 live same-head replacement
@@ -761,6 +791,8 @@ any tested source actually changes before generating reconciliation commits.
 |174|host-resource-telemetry-20261202|b4144cd81c180cec73918cb81c8d8ae34c58ea60|main /46932107279,9 success/system running|
 |175|native-source-capsule-20261202|a8c96a4078c93d974e87ae30c6d63b47c8c61142|173 /fresh fixture-head CI discovery pending|
 |176|native-inference-metrics-20261202|4ea5e77ca3dcbcfd1499c8a9e9b580ae11707871|174 /46932809478,last system pending|
+|177|guest-observation-channel-20261202|972b51238d90d11e737a2e0ef19ed084f8bbdbca|175 /46935527519,retry system running|
+|178|shared-inference-capacity-20261202|a90d81fa81003c5b960b34d6d75c876ec52e029f|176 /46942173437,9 success/system running|
 |177|guest-observation-channel-20261202|3a89709cbc5b5a21c75159928b087645f6df95c6|175 /fresh fixture-head CI discovery pending|
 |178|shared-inference-capacity-20261202|a90d81fa81003c5b960b34d6d75c876ec52e029f|176 /46946150430,live replacement|
 |179|scheduled-improvement-refill-20261202|83bf081ed353fb7a410aba55809885d1dbd158f9|178 /46948725197,in progress|

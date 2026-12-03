@@ -680,3 +680,13 @@ maximumConcurrentRequests, occupiedSlots and observedAt. Counts are shared nativ
 router reservations, including bounded uncertain outcomes; unavailable counts remain
 null. Existing HTTP/event envelopes and worker status fields are unchanged. This
 observation is not quota, provider activation, task authority or validation capacity.
+
+
+Scheduled improvement policy adds maximum_admissions_per_cycle (strict integer1..32,
+default32). This bounds sequential admissions from a frozen analysis window; the
+concurrent active improvement limit remains1. Setting1 retains one-admission window
+behavior. Scheduling and auto_admit remain disabled by default. Existing schedule
+status preserves its original immutable result and adds maximum_admissions_per_cycle,
+refills (bounded native selection history) and pending_refill (original durable intent).
+Each result refers to the same frozen capture/baseline; task.created audit/outbox,
+Task HTTP/snapshot/event contracts and source/development approvals are reused.

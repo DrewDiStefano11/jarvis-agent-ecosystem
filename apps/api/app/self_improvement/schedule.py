@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from sqlalchemy import exists, select, text
+from sqlalchemy import exists, or_, select, text
 from sqlalchemy.orm import aliased
 
 from app.core.errors import DomainError
@@ -13,6 +13,8 @@ from app.models.improvement_backlog import SelectImprovementRequest
 from app.models.improvement_schedule import (
     ImprovementScheduleCapture,
     ImprovementSchedulePolicy,
+    ImprovementScheduleRefill,
+    ImprovementScheduleRefillIntent,
     ImprovementScheduleResult,
     ImprovementScheduleStatus,
 )
@@ -26,6 +28,8 @@ from app.services.host_resources import sample_host_resources
 
 CAPTURE = "schedule_capture"
 RESULT = "schedule_result"
+REFILL = "schedule_refill"
+REFILL_INTENT = "refill_intent"
 COMMAND = "improvement.schedule"
 # Changes to capture, analysis, authority or native admission invalidate policy identity.
 POLICY_SOURCES = (
@@ -133,16 +137,36 @@ class ImprovementScheduler:
         # Recover one oldest incomplete cycle for this exact policy before opening
         # a new window. Completed historical windows are never caught up in bulk.
         result = aliased(ImprovementRecordRow)
+        intent, refill = aliased(ImprovementRecordRow), aliased(ImprovementRecordRow)
+        unfinished_refill = exists(
+            select(intent.id).where(
+                intent.kind == REFILL_INTENT,
+                intent.baseline_id == ImprovementRecordRow.id,
+                ~exists(
+                    select(refill.id)
+                    .where(
+                        refill.kind == REFILL,
+                        refill.baseline_id == ImprovementRecordRow.id,
+                        refill.payload["ordinal"].as_integer()
+                        == intent.payload["ordinal"].as_integer(),
+                    )
+                    .correlate(ImprovementRecordRow, intent)
+                ),
+            )
+        )
         with self.sessions() as session:
             pending = session.scalar(
                 select(ImprovementRecordRow)
                 .where(
                     ImprovementRecordRow.kind == CAPTURE,
                     ImprovementRecordRow.baseline_id == expected,
-                    ~exists(
-                        select(result.id).where(
-                            result.kind == RESULT, result.baseline_id == ImprovementRecordRow.id
-                        )
+                    or_(
+                        unfinished_refill,
+                        ~exists(
+                            select(result.id).where(
+                                result.kind == RESULT, result.baseline_id == ImprovementRecordRow.id
+                            )
+                        ),
                     ),
                 )
                 .order_by(ImprovementRecordRow.created_at, ImprovementRecordRow.id)
@@ -216,7 +240,8 @@ class ImprovementScheduler:
         payload = {"capture_id": capture.id, "snapshot_digest": capture.snapshot_digest}
         claim = self.repository.idempotency_claim(key, COMMAND, payload)
         if claim.response:
-            return ImprovementScheduleResult.model_validate(claim.response[1]["data"])
+            original = ImprovementScheduleResult.model_validate(claim.response[1]["data"])
+            return await self.refill(capture, original, expected)
         assert claim.owned and claim.lease_expires_at is not None
         fence = (key, claim.lease_expires_at)
         try:
@@ -285,6 +310,197 @@ class ImprovementScheduler:
         finally:
             self.repository.idempotency_abandon(key, COMMAND, claim.lease_expires_at)
 
+    @staticmethod
+    def refill_id(capture_id, ordinal):
+        return digest(["improvement-schedule-refill-v1", capture_id, ordinal])
+
+    def refill_intent(self, session, capture, original, ordinal):
+        row = session.get(
+            ImprovementRecordRow, digest(["schedule-refill-intent-v1", capture.id, ordinal])
+        )
+        if row is None:
+            return None
+        value = ImprovementScheduleRefillIntent.model_validate(row.payload)
+        if (
+            row.kind != REFILL_INTENT
+            or row.baseline_id != capture.id
+            or value.capture_id != capture.id
+            or value.baseline_id != original.baseline_id
+            or value.ordinal != ordinal
+            or ordinal > self.policy.maximum_admissions_per_cycle
+        ):
+            raise ValueError("Scheduled refill intent differs")
+        return value
+
+    def validate_refill(self, session, value, capture, original, *, stored=True):
+        if (
+            value.capture_id != capture.id
+            or value.baseline_id != original.baseline_id
+            or not 1 <= value.ordinal <= self.policy.maximum_admissions_per_cycle
+        ):
+            raise ValueError("Scheduled refill lineage differs")
+        if self.refill_intent(session, capture, original, value.ordinal) is None:
+            raise ValueError("Scheduled refill intent missing")
+        if stored:
+            row = session.get(ImprovementRecordRow, self.refill_id(capture.id, value.ordinal))
+            if (
+                row is None
+                or row.kind != REFILL
+                or row.baseline_id != capture.id
+                or row.payload != value.model_dump(mode="json")
+            ):
+                raise ValueError("Scheduled refill record differs")
+        entry = value.selection.entry
+        if entry is not None:
+            row = session.get(ImprovementRecordRow, entry.id)
+            if (
+                entry.baseline_id != original.baseline_id
+                or entry.selected_by != self.policy.actor_id
+                or row is None
+                or row.kind != "backlog_entry"
+                or row.baseline_id != entry.baseline_id
+                or row.payload != entry.model_dump(mode="json")
+            ):
+                raise ValueError("Scheduled refill task lineage differs")
+        return value
+
+    def refill_history(self, session, capture, original):
+        if original.capture_id != capture.id:
+            raise ValueError("Scheduled cycle result differs")
+        row = session.get(
+            ImprovementRecordRow, digest(["improvement-schedule-result-v1", capture.id])
+        )
+        if (
+            row is None
+            or row.kind != RESULT
+            or row.baseline_id != capture.id
+            or row.payload != original.model_dump(mode="json")
+        ):
+            raise ValueError("Scheduled cycle record differs")
+        rows = session.scalars(
+            select(ImprovementRecordRow)
+            .where(
+                ImprovementRecordRow.kind == REFILL, ImprovementRecordRow.baseline_id == capture.id
+            )
+            .order_by(ImprovementRecordRow.payload["ordinal"].as_integer())
+            .limit(33)
+        ).all()
+        if len(rows) > 32:
+            raise ValueError("Scheduled refill bound exceeded")
+        values = tuple(
+            self.validate_refill(
+                session, ImprovementScheduleRefill.model_validate(row.payload), capture, original
+            )
+            for row in rows
+        )
+        first = 2 if original.task_id else 1
+        if [value.ordinal for value in values] != list(range(first, first + len(values))):
+            raise ValueError("Scheduled refill sequence differs")
+        return values
+
+    @staticmethod
+    def refill_result(value):
+        entry = value.selection.entry
+        return ImprovementScheduleResult(
+            capture_id=value.capture_id,
+            baseline_id=value.baseline_id,
+            outcome="selected" if entry else value.selection.outcome,
+            task_id=entry.task_id if entry else None,
+        )
+
+    async def refill(self, capture, original, expected):
+        if not self.policy.auto_admit or self.policy.maximum_admissions_per_cycle == 1:
+            return original
+        with self.sessions() as session:
+            history = self.refill_history(session, capture, original)
+        latest = self.refill_result(history[-1]) if history else original
+        ordinal = (1 if original.task_id else 0) + len(history) + 1
+        if ordinal > self.policy.maximum_admissions_per_cycle or (
+            history and history[-1].selection.entry is None
+        ):
+            return latest
+        key = "improvement-schedule-refill-" + self.refill_id(capture.id, ordinal)
+        payload = {
+            "capture_id": capture.id,
+            "baseline_id": original.baseline_id,
+            "ordinal": ordinal,
+        }
+        claim = self.repository.idempotency_claim(key, COMMAND, payload)
+        if claim.response:
+            value = ImprovementScheduleRefill.model_validate(claim.response[1]["data"])
+            with self.sessions() as session:
+                self.validate_refill(session, value, capture, original)
+            return self.refill_result(value)
+        assert claim.owned and claim.lease_expires_at is not None
+        fence = key, claim.lease_expires_at
+        try:
+            self._check(expected, claim=fence)
+            try:
+                with self.sessions() as session:
+                    intent = self.refill_intent(session, capture, original, ordinal)
+                if intent is None:
+                    value = ImprovementScheduleRefillIntent(
+                        capture_id=capture.id, baseline_id=original.baseline_id, ordinal=ordinal
+                    )
+                    self.analyzer.repository._append(
+                        digest(["schedule-refill-intent-v1", capture.id, ordinal]),
+                        REFILL_INTENT,
+                        capture.id,
+                        value.model_dump(mode="json"),
+                        authorize=lambda session: self.authorize(
+                            session, expected, claim=fence, admission=True
+                        ),
+                    )
+                selection = await self.backlog.select(
+                    SimpleNamespace(actor_id=self.policy.actor_id),
+                    SelectImprovementRequest(baseline_ids=(original.baseline_id,)),
+                    key,
+                    additional_authorize=lambda session: self.authorize(
+                        session, expected, claim=fence, admission=True
+                    ),
+                )
+            except DomainError as error:
+                if error.code != "IMPROVEMENT_SCHEDULE_WORK_ACTIVE":
+                    raise
+                return latest
+            value = ImprovementScheduleRefill(
+                capture_id=capture.id,
+                baseline_id=original.baseline_id,
+                ordinal=ordinal,
+                selection=selection,
+            )
+
+            def commit(session):
+                self.authorize(session, expected, claim=fence)
+                current = self.refill_history(session, capture, original)
+                if len(current) != len(history):
+                    raise ValueError("Scheduled refill history changed")
+                self.validate_refill(session, value, capture, original, stored=False)
+                session.add(
+                    ImprovementRecordRow(
+                        id=self.refill_id(capture.id, ordinal),
+                        kind=REFILL,
+                        baseline_id=capture.id,
+                        created_at=datetime.now(UTC),
+                        payload=value.model_dump(mode="json"),
+                    )
+                )
+
+            self.repository.complete_idempotency(
+                IdempotencyResult(
+                    key=key,
+                    command=COMMAND,
+                    payload=payload,
+                    status=200,
+                    body={"data": value.model_dump(mode="json")},
+                    lease_expires_at=claim.lease_expires_at,
+                ),
+                authorize=commit,
+            )
+            return self.refill_result(value)
+        finally:
+            self.repository.idempotency_abandon(key, COMMAND, claim.lease_expires_at)
+
     def status(self, actor_id):
         decision = self.identity.check_resource_access(
             actor_id, "administrative_function", "improvement_schedule", "read_improvement"
@@ -294,7 +510,7 @@ class ImprovementScheduler:
                 "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED", "Scheduled evidence read is denied.", 403
             )
         expected = policy_digest(self.policy)
-        capture, completed = None, None
+        capture, completed, refills, pending_refill = None, None, (), None
         with self.sessions() as session:
             row = session.scalar(
                 select(ImprovementRecordRow)
@@ -314,6 +530,13 @@ class ImprovementScheduler:
                     if result.kind != RESULT or result.baseline_id != capture.id:
                         raise ValueError("schedule result identity conflicts")
                     completed = ImprovementScheduleResult.model_validate(result.payload)
+                    refills = self.refill_history(session, capture, completed)
+                    pending_refill = self.refill_intent(
+                        session,
+                        capture,
+                        completed,
+                        (1 if completed.task_id else 0) + len(refills) + 1,
+                    )
         return ImprovementScheduleStatus(
             enabled=self.policy.enabled,
             auto_admit=self.policy.auto_admit,
@@ -321,6 +544,9 @@ class ImprovementScheduler:
             capture_id=capture.id if capture else None,
             window_end=capture.window_end if capture else None,
             result=completed,
+            maximum_admissions_per_cycle=self.policy.maximum_admissions_per_cycle,
+            refills=refills,
+            pending_refill=pending_refill,
         )
 
     def records(self):
@@ -330,7 +556,7 @@ class ImprovementScheduler:
                 row.payload
                 for row in session.scalars(
                     select(ImprovementRecordRow)
-                    .where(ImprovementRecordRow.kind.in_((CAPTURE, RESULT)))
+                    .where(ImprovementRecordRow.kind.in_((CAPTURE, RESULT, REFILL, REFILL_INTENT)))
                     .order_by(ImprovementRecordRow.created_at, ImprovementRecordRow.id)
                     .limit(100)
                 )
