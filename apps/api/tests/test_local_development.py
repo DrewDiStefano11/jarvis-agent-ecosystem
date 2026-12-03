@@ -27,6 +27,27 @@ CAPABILITIES = frozenset(
 )
 
 
+@pytest.mark.asyncio
+async def test_queued_development_default_off_never_reads_work_or_builds_provider():
+    service = object.__new__(DevelopmentExecutor)
+    service.settings = SimpleNamespace(worker_enabled=False)
+    assert await service.run_once("worker", SimpleNamespace(actor_id="actor")) is None
+
+
+@pytest.mark.asyncio
+async def test_queued_development_busy_resources_defer_before_work_reads(monkeypatch):
+    import app.development_agent.execution as execution
+
+    monkeypatch.setattr(execution, "resources_available", lambda _: False)
+    service = object.__new__(DevelopmentExecutor)
+    service.settings = SimpleNamespace(worker_enabled=True)
+    service.enabled = lambda: None
+    service.app = SimpleNamespace(
+        state=SimpleNamespace(settings=SimpleNamespace(data_directory="unused"))
+    )
+    assert await service.run_once("worker", SimpleNamespace(actor_id="actor")) is None
+
+
 def local_configuration(**changes):
     values = dict(enabled=True, provider="local", model="coding-model", _env_file=None)
     values.update(changes)
@@ -137,10 +158,117 @@ def test_executor_checks_current_endpoint_against_independent_admission():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expired_authority", ["budget", "creation_approval"])
+async def test_expired_queued_admission_does_not_starve_next_native_planning_task(
+    development, monkeypatch, expired_authority
+):
+    import json
+    from datetime import datetime, timedelta
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy import func, select
+
+    import app.development_agent.dispatch as dispatch_module
+    from app.db.models import ModelExecutionRow
+    from app.development_agent.dispatch import DevelopmentDispatchService
+    from app.development_agent.repository import DevelopmentDispatchRow
+    from app.models.identity import AssignPermissionRequest
+    from tests.test_autonomous_worker import (
+        VALID_RESULT,
+        FakeRouter,
+        configure_worker,
+        create_assembly_and_runtime,
+    )
+
+    app, actor, operator, authority, _, target, _, context = development
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+    settings = local_configuration().model_copy(update={"worker_enabled": True})
+    service = DevelopmentExecutor(
+        app, settings, build_development_router(settings, planning_router())
+    )
+    policy = DevelopmentLimits(
+        provider="ollama",
+        model="coding-model",
+        local_endpoint="http://127.0.0.1:11434",
+        completion_criteria=("The accessor returns the configured value.",),
+        queued_for_worker=True,
+    )
+    dispatches = DevelopmentDispatchService(app)
+    preview = dispatches.preview(actor, context.workspace_id, authority, context.selection, policy)
+    dispatches.admit(
+        operator,
+        actor,
+        context.workspace_id,
+        authority,
+        context.selection,
+        policy,
+        preview.plan_hash,
+    )
+    app.state.repository.reload()
+    second = app.state.repository.tasks["task-completed"]
+    second.status, second.startedAt, second.completedAt, second.result = "queued", None, None, None
+    app.state.repository.persist()
+    for permission in app.state.identity_service.list_definitions("permission", 0, 100):
+        if permission.resource_type != "task":
+            continue
+        app.state.identity_service.assign_permission(
+            actor.actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=second.id,
+            ),
+        )
+    configure_worker(app, actor.actor_id, FakeRouter([json.dumps(VALID_RESULT)]))
+    client = TestClient(app)
+    create_assembly_and_runtime(
+        client, app, actor.actor_id, run_id="after-expired-development", task_id=second.id
+    )
+    app.state.autonomous_worker_service.development_executor = service
+
+    class ExpiredClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(hours=1)
+
+    if expired_authority == "budget":
+        monkeypatch.setattr(dispatch_module, "datetime", ExpiredClock)
+    else:
+        from app.db.models import AuditEventRow
+
+        # Expire only the creation approval; keep the native lease and
+        # independently timed development budget live.
+        with app.state.repository.session_factory.begin() as session:
+            event = session.get(AuditEventRow, authority.approval_id)
+            event.payload = {
+                **event.payload,
+                "payload": {
+                    **event.payload["payload"],
+                    "expiresAt": "2000-01-01T00:00:00+00:00",
+                },
+            }
+    result = await app.state.autonomous_worker_service.run_once(authority.worker_id)
+    assert result.taskId == second.id
+    assert (target / "source.py").read_bytes() == b"value = 1\n"
+    with app.state.repository.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(DevelopmentDispatchRow)) == 0
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ModelExecutionRow)
+                .where(ModelExecutionRow.task_id == second.id)
+            )
+            == 1
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("health_stop", [False, True])
 @pytest.mark.parametrize("workspace", [None, "improvement"], indirect=True)
+@pytest.mark.parametrize("dispatch_mode", ["manual", "worker"])
 async def test_real_fixture_http_proposal_requires_native_source_approval_and_replays(
-    development, health_stop
+    development, health_stop, dispatch_mode, monkeypatch
 ):
     import json
     import threading
@@ -152,6 +280,7 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
     from tests.test_development_execution import grant_editing
 
     app, actor, operator, authority, _, target, _, context = development
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
     calls = []
 
     class FixtureOllama(BaseHTTPRequestHandler):
@@ -169,7 +298,9 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
         def do_GET(self):
             if health_stop:
                 with app.state.repository.session_factory() as session, session.begin():
-                    if admitted.plan.improvement_evidence:
+                    if dispatch_mode == "worker":
+                        service.settings.worker_enabled = False
+                    elif admitted.plan.improvement_evidence:
                         from app.self_improvement.repository import ImprovementRecordRow
 
                         row = session.get(
@@ -208,17 +339,27 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
     thread.start()
     try:
         endpoint = f"http://127.0.0.1:{server.server_port}"
-        settings = local_configuration()
+        settings = local_configuration().model_copy(
+            update={"worker_enabled": dispatch_mode == "worker"}
+        )
         route = planning_router(base_url=endpoint)
         route.capacity = app.state.model_router.capacity
         route.capacity.resources = lambda: True
         service = DevelopmentExecutor(app, settings, build_development_router(settings, route))
         assert service.router.capacity is route.capacity
+        if dispatch_mode == "worker":
+            native_worker = app.state.autonomous_worker_service
+            native_worker.development_executor = service
+            native_worker.router = planning_router(base_url=endpoint)
+            app.state.settings.autonomous_worker_enabled = True
+            app.state.settings.model_execution_mode = "local_only"
+            app.state.settings.autonomous_worker_actor_id = actor.actor_id
         policy = DevelopmentLimits(
             provider="ollama",
             model="coding-model",
             local_endpoint=endpoint,
             completion_criteria=("The accessor returns the configured value.",),
+            queued_for_worker=dispatch_mode == "worker",
         )
         dispatches = DevelopmentDispatchService(app)
         preview = dispatches.preview(
@@ -239,15 +380,31 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
             assert admitted.plan.improvement_evidence.entry.task_id == admitted.plan.task_id
         else:
             assert "improvement_evidence" not in admitted.plan.model_dump(mode="json")
-        args = (actor, context.workspace_id, authority, context.selection, "local-fixture-proposal")
+        command = (
+            "queued-" + admitted.plan.plan_hash
+            if dispatch_mode == "worker"
+            else "local-fixture-proposal"
+        )
+        args = (actor, context.workspace_id, authority, context.selection, command)
+        if dispatch_mode == "manual":
+            service.settings.worker_enabled = True
+            assert await service.run_once(authority.worker_id, actor) is None
+            service.settings.worker_enabled = False
         if health_stop:
             with pytest.raises(DomainError):
-                await service.execute(*args)
+                if dispatch_mode == "worker":
+                    await native_worker.run_once(authority.worker_id)
+                else:
+                    await service.execute(*args)
             assert not calls
             assert (target / "source.py").read_bytes() == b"value = 1\n"
             assert not (target / "new.py").exists()
             return
-        result = await service.execute(*args)
+        result = (
+            await native_worker.run_once(authority.worker_id)
+            if dispatch_mode == "worker"
+            else await service.execute(*args)
+        )
         assert route.capacity.snapshot().occupiedSlots == 0
         assert result.state == "awaiting_source_approval" and len(calls) == 1
         assert calls[0]["model"] == "coding-model" and "tools" not in calls[0]
@@ -265,6 +422,21 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
             target / "new.py"
         ).exists()
         assert await service.execute(*args) == result
+        if dispatch_mode == "worker":
+            from datetime import UTC, datetime, timedelta
+
+            from app.db.models import TaskLeaseRow
+
+            expiring = datetime.now(UTC) + timedelta(seconds=15)
+            with app.state.repository.session_factory.begin() as session:
+                session.get(TaskLeaseRow, admitted.plan.task_id).expires_at = expiring
+            assert await service.run_once(authority.worker_id, actor) is None
+            with app.state.repository.session_factory() as session:
+                lease = session.get(TaskLeaseRow, admitted.plan.task_id)
+                assert lease.lease_token == authority.lease_token
+                assert lease.expires_at.replace(tzinfo=UTC) > expiring
+            restarted = DevelopmentExecutor(app, settings, service.router)
+            assert await restarted.run_once(authority.worker_id, actor) is None
         assert len(calls) == 1
         _, editing = dispatches.editing(actor, context.workspace_id, authority, result.dispatch_id)
         grant_editing(app, actor, operator, admitted.plan.task_id)
@@ -441,3 +613,25 @@ async def test_native_ollama_cloud_names_are_refused_before_any_http_client(
     engine = OllamaProvider(default_model=model, execution_mode=mode, capabilities=CAPABILITIES)
     with pytest.raises(ProviderExecutionDisabledError):
         await engine.execute(request(model=model))
+
+
+@pytest.mark.asyncio
+async def test_queued_development_emergency_stop_is_normalized_without_stopping_polling():
+    from app.autonomous_worker.__main__ import _run_once_resilient
+    from app.autonomous_worker.errors import AutonomousWorkerError
+    from app.autonomous_worker.service import AutonomousWorkerService
+
+    class StoppedDevelopment:
+        async def run_once(self, worker_id, actor):
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "Stopped", status_code=423)
+
+    service = object.__new__(AutonomousWorkerService)
+    service.validate_enabled = lambda: None
+    service.settings = SimpleNamespace(autonomous_worker_actor_id="actor")
+    service.runtime = SimpleNamespace(authenticate_actor=lambda _: object())
+    service.development_executor = StoppedDevelopment()
+    with pytest.raises(AutonomousWorkerError) as error:
+        await service.run_once("worker")
+    assert error.value.code == "EXECUTION_EMERGENCY_STOPPED"
+    for _ in range(2):
+        assert await _run_once_resilient(service, "worker") is None

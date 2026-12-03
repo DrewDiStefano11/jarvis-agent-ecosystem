@@ -81,6 +81,7 @@ from app.models.autonomous_worker import (
 )
 from app.models.context import ContextAssembly
 from app.models.coordination import CoordinationRecord
+from app.models.development_dispatch import DevelopmentIteration
 from app.models.tool_execution import ToolExecutionResult
 from app.repositories.task_leases import TaskLeaseRepository
 from app.services.execution_budget import (
@@ -120,6 +121,7 @@ class AutonomousWorkerService:
         self.runtime = runtime
         self.router = router
         self.tool_executor = None
+        self.development_executor = None
         self.verifier = IndependentVerifier(self)
         self.coordinator = None
         self._checkpoint_execution_fence: ContextVar[RuntimeExecutionFence | None] = ContextVar(
@@ -150,14 +152,24 @@ class AutonomousWorkerService:
 
     async def run_once(
         self, worker_id: str, *, task_id: str | None = None
-    ) -> ModelExecutionResult | ToolExecutionResult | CoordinationRecord | None:
+    ) -> (
+        ModelExecutionResult
+        | ToolExecutionResult
+        | CoordinationRecord
+        | DevelopmentIteration
+        | None
+    ):
         self.validate_enabled()
         actor = self.runtime.authenticate_actor(self.settings.autonomous_worker_actor_id)
-        if self.tool_executor is not None and task_id is None:
-            tool_result = await self.tool_executor.run_once(worker_id, actor)
-            if tool_result is not None:
-                return tool_result
         try:
+            if self.development_executor is not None and task_id is None:
+                development = await self.development_executor.run_once(worker_id, actor)
+                if development is not None:
+                    return development
+            if self.tool_executor is not None and task_id is None:
+                tool_result = await self.tool_executor.run_once(worker_id, actor)
+                if tool_result is not None:
+                    return tool_result
             if self._recover_pre_execution_pause(worker_id, actor, task_id):
                 return None
             recovered = await self._recover_finalization(worker_id, actor, task_id)

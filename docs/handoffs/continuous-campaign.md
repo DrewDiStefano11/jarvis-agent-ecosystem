@@ -1,5 +1,93 @@
 # Continuous campaign — authoritative recovery checkpoint
 
+## Validated capacity and refill reconciliation — December 3
+
+#178 repair committed locally304f55227aa30b7138f7c7e494a608f655a79b64,
+treea614b0eba50779e1570ab1ee490acc124934597c on
+codex/campaign-capacity-reconcile-20261203. Fresh95 native/backend tests passed822.42s;
+Ruff618/4298collection/disposable migrations pass; freshfrontend278/typecheck/ESLint/build.
+Independent actual-diff review no findings. No new runtime implementation defect.
+
+Current checkout branch codex/campaign-refill-reconcile-20261203 merges this repair
+into origin1795fc34f29938db6bd32bdd07327ebfc428868f309; source merged cleanly.
+Fresh138 scheduler/backlog/candidate/API tests passed89.90s, JUnit
+apps/api/.local/test-dec3-refill-corrected.xml. First invocation named a nonexistent
+candidate test file and collected no tests; corrected invocation above is evidence.
+Ruff618/format/diff pass. Frontend exacttree56181d31836cd55f1716bdc86beda1b512357fb8
+matches fresh278 evidence retained from178, not a new run. Independent combined
+review no actionable findings. Ready for local commit then exact operator publication
+approval for existing178/179 branches; neither is pushed by this continuation yet.
+Only newCI184 was explicitly approved and published. No merge/activation authority.
+
+## December 3 continuation — active recovery
+
+Authoritative checkout for this continuation: repository-local `.campaign-work`,
+branch `codex/campaign-capacity-reconcile-20261203`, merging main `765a497`
+into reviewed #178 head `b388e76`. Original root index/source and all stashes preserved.
+Recovered this morning's PR repair report at root `docs/handoffs/pr-backlog-repair-20261203.md`
+and `.campaign-evidence/pr-backlog-20261203`; retained evidence is not fresh testing.
+Live GitHub: only #178/#179 open; #171 merged to main, #172–183 merged to feature
+parents. Those closed PRs do not establish integration to main. #178 has a new main
+conflict in the local development fixture and this ledger. Fixture resolution keeps
+worker dispatch coverage and shared capacity assertions together. No new runtime fix.
+Both PRs' existing CI runs are active; no rerun or CI waiting. Review threads resolved.
+Next: validate/review merged capacity candidate, reconcile #179, compose one guest
+stack integration path, inspect measured CI bottlenecks and remaining lifecycle work.
+No push or merge authorization inferred from historical published work. Prepare
+reviewable candidates before requesting new publication approval. No activation.
+
+### Work completed during recovery
+
+- Independent capacity/main actual-diff review: no actionable findings. Fresh frontend
+  on tree `56181d31836cd55f1716bdc86beda1b512357fb8`: typecheck, ESLint,278 tests/build pass.
+  Ruff618 files pass; full4298 collection and disposable upgrade/current/history/
+  downgrade/re-upgrade pass at20261202_followups.95 focused capacity/queued-worker/
+  execution/request tests PASSED in822.42s with300s guards (session59851). Earlier sandboxed run was
+  interrupted without a result and a first bounded retry had22 setup errors from a
+  missing basetemp parent; neither is passing evidence. Corrected native run owns
+  disposable apps/api/.local/test-dec3-capacity-native. Completed source test evidence applies to this merged capacity/main tree;
+  no policy source changed during approved native fixtures.
+- CI rebalance independently implemented/reviewed and operator-approved publication:
+  PR184, branch codex/ci-shard-balance-20261203, commit02b3f1eb1acaf454e4c36337450ab5b47bee61a5,
+  tree89717818ed50ba137c1e91dd8df0251c2695aacb.37 CI regressions,4275collection,Ruff pass.
+  Same four shard names/all tests/gates preserved;8 whole files moved using actual
+  successful run46946150430 timings (system5638s vs334/446/401s). Projections are
+  NOT measured speedup. Linux pip caches only; no trigger/billing/runner changes.
+  Frontend277 evidence is RETAINED from matching tree3c31418, not fresh278 evidence.
+  No merge requested or authorized. Dedicated app worktree dec3-ci remains source-clean.
+- Phase K public official evidence sweep completed without provider calls/account
+  access/activation. Existing adapters cover all suitable candidates. Current GitHub
+  Models retirement, Cerebras trial-credit-only terms and HF Free absence of monthly
+  inference credits exclude those candidates under current policy. Public allowances
+  for Groq/Gemini/OpenRouter/Cloudflare never establish account nonbillable authority.
+  Source URLs/current caveats added to provider-configuration.md (not yet committed).
+- Permanent-host guide update prepared (not yet committed): current Alembic head,
+  explicit feature-stack integration dependency and physical image/key/service/
+  watchdog/identity acceptance. No runtime installation on development computer.
+- Independent knowledge slice in .worktrees/dec3-knowledge, branch
+  codex/reviewed-knowledge-context-20261203: selected accepted Library artifacts
+  resolve through existing service/RBAC into bounded frozen context reference data.
+  Implementation/tests in progress; not yet reviewed, committed or operational.
+
+### Confirmed next software gaps
+
+Complete178/179 reconciliation and one dependency-complete guest integration before
+claiming source reaches main. Root task dependencies/leases already exist; do not
+rebuild them. Separate admitted-development,validation,PR/CI limits and improvement
+eligibility composition still require implementation/acceptance; inference slots
+must not imply development slots. Persistent accepted-artifact reuse is underway;
+GitHub search/retrieval currently has contracts/pure normalizers but lacks native
+research dispatch/persistence/evaluation/import composition.
+
+Protected lifecycle: existing stop/unregister/absence and owned-storage primitives
+exist, but native execution fences require live original approval/lease and cannot
+serve post-expiry containment. A separate exact approved maintenance authority,
+durable intent/claim and restart inspection are needed; never weaken execution
+fences or let emergency stop disable necessary owned-VM containment. Pure lifecycle
+reducers and deterministic guest protocols do not establish deployed service or
+hardware containment. Real provisioning/enrollment/image/key/boot/watchdog/root
+service and Hyper-V acceptance remain unavailable on this development computer.
+
 ## CURRENT — authenticated source media execution context
 
 Primary checkout C:/Users/DDistefano/.codex/worktrees/jarvis-inference-metrics/jarvis-agent-ecosystem
@@ -227,6 +315,43 @@ ledger retained in stashbd365619ae01bab0864baf5239185c6120af3b49 and copied belo
 the older #179 ledger stash8e55e981d10ffb65dd7aef3084eb14ee9646b667 remains.
 Original user root is untouched. Origin/main last verified f22aed15213c73f4b1e74b4ced06d17bdbc93214.
 
+
+### Retained main checkpoint (historical)
+
+## Queued-worker integration validation complete
+
+#171 with parent60a5058/mainf22aed1 passes50 worker/local tests (session24169),
+including actual queued improvement/late-disable/replay/restart and expired-root
+progress; frontend typecheck/ESLint/274 Vitest/build (session40951); Ruff613 and
+diff checks. Independent integration review no findings. Only ledger resolved.
+Ready to commit/push existing approved branch, then require fresh exact-head CI.
+Both named ledger-only stashes remain retained; no source or authority changed.
+
+## Active queued-worker reconciliation
+
+Current worktree C:/Users/DDistefano/.codex/worktrees/jarvis-queued-development/jarvis-agent-ecosystem,
+branch codex/queued-development-worker-20261202, prior
+6b609867b98ae1a8fca41630325fc5b33bfa45ba, merging reconciled source-conflict
+parent60a50580288c9f9bd5e96d7ebafdbd1806dea303 with --no-commit. Source/main.py
+merged automatically; only ledger conflict resolved. Native queued proposal
+execution remains default-off and scoped by original exact admission/lease/budget.
+Next execute worker/local/expired-admission native regressions plus all frontend
+and static gates; independent integration review before merge commit/push.
+
+Original queued-ledger-only checkpoint is retained in named stash
+campaign-queued-ledger-before-parent-20261202 at
+b3e654151cea4bb7c19f54fa1a60bdc2e12f11c8. Resource ledger stash b2620df remains
+retained. No source was stashed. Do not replace the newest combined ledger with
+these older checkpoints.
+
+Current published reconciled heads: #16919e9651, #17060a5058, #174b4144cd,
+#1764ea5e77ca3dcbcfd1499c8a9e9b580ae11707871. All have completed local
+integration tests/reviews and require fresh exact-head CI. Source-conflict branch
+passed8 native/274frontend; inference metrics126 backend/277frontend. Main f22aed1
+contains validated #168 and its branch681b847 is preserved. No direct main edits,
+production promotion, provider activation or worker-limit changes occurred.
+
+## Conflict integration validation complete
 ## ACTIVE INTEGRATION — native source arbitration #170
 
 Primary inference-metrics checkout now branch codex/guest-execution-context-20261202
