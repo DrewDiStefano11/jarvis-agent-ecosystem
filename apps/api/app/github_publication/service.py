@@ -7,6 +7,7 @@ from pathlib import Path
 from app.agent_runtime.authorization import RuntimeActorContext
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, TaskRow
+from app.github_publication.capacity import PublicationSlots
 from app.github_publication.validation_consumer import require_guard
 from app.models import publication_lifecycle as contracts
 from app.models.publication_lifecycle import PublicationPlan
@@ -32,6 +33,7 @@ class PublicationService:
         broker=None,
         hosted_ci_guard=None,
         configuration_guard=None,
+        slots=None,
     ):
         self.native, self.target = native, target
         self.publisher_ids = tuple(publisher_ids)
@@ -44,6 +46,9 @@ class PublicationService:
             fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
         self.validation, self.broker, self.hosted_ci_guard = validation, broker, hosted_ci_guard
         self.configuration_guard = configuration_guard
+        self.slots = (
+            slots if slots is not None else PublicationSlots(lambda: native.repository.sessions())
+        )
         self.policy_digest = sha256(
             (
                 "".join(
