@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
-from contextlib import closing
+import stat
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from app.core.errors import DomainError
 from app.runtime_supervisor.backup import BACKUP_PREFIX, BACKUP_SUFFIX, _alembic_revision
 from app.runtime_supervisor.config import SupervisorConfig
 from app.runtime_supervisor.io import read_json, verified_runtime_home
@@ -18,17 +21,66 @@ STATUS_INVALID_MANIFEST = "invalid_manifest"
 STATUS_FILENAME_MISMATCH = "filename_mismatch"
 STATUS_SIZE_MISMATCH = "size_mismatch"
 STATUS_HASH_MISMATCH = "hash_mismatch"
+STATUS_BACKUP_CHANGED = "backup_changed"
+STATUS_SIDECAR_PRESENT = "sidecar_present"
 STATUS_UNREADABLE_SQLITE = "unreadable_sqlite"
 STATUS_INTEGRITY_CHECK_FAILED = "integrity_check_failed"
 STATUS_REVISION_MISMATCH = "revision_mismatch"
 
 
-def _compute_sha256(path: Path) -> str:
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Backup is no longer a regular file")
+    # Python 3.12 on Windows can report creation time in lstat.st_ctime and
+    # change time in fstat.st_ctime. Compare the explicit birth time there.
+    origin_ns = (
+        getattr(info, "st_birthtime_ns", info.st_ctime_ns) if os.name == "nt" else info.st_ctime_ns
+    )
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, origin_ns
+
+
+def _require_unchanged(path: Path, resolved: Path, identity: tuple[int, ...]) -> None:
+    if path.resolve(strict=True) != resolved or _file_identity(path.lstat()) != identity:
+        raise OSError("Backup file identity changed")
+
+
+def _compute_sha256(path: Path, identity: tuple[int, ...]) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
+        if _file_identity(os.fstat(stream.fileno())) != identity:
+            raise OSError("Opened backup file differs from the selected file")
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
+        if _file_identity(os.fstat(stream.fileno())) != identity:
+            raise OSError("Backup file changed while hashing")
     return digest.hexdigest()
+
+
+@contextmanager
+def _pin_backup(path: Path):
+    if os.name == "nt":
+        from app.source_mutation.native import pinned_file
+        from app.tool_execution.filesystem import windows_directory
+
+        with windows_directory(path.parent, internal=True), pinned_file(path, rename=False):
+            yield
+    else:
+        yield
+
+
+def _has_sidecars(path: Path) -> bool:
+    return any(
+        os.path.lexists(path.with_name(path.name + suffix))
+        for suffix in ("-wal", "-shm", "-journal")
+    )
+
+
+def _sidecar_result(result_base: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **result_base,
+        "status": STATUS_SIDECAR_PRESENT,
+        "detail": "Backup has SQLite sidecars and cannot be verified as a standalone artifact",
+    }
 
 
 def _is_safe_path(target: Path, allowed_directory: Path) -> bool:
@@ -40,19 +92,37 @@ def _is_safe_path(target: Path, allowed_directory: Path) -> bool:
             and not target.is_symlink()
             and not resolved_target.is_symlink()
         )
-    except OSError:
+    except (OSError, RuntimeError):
         return False
+
+
+def _directory_problem(config: SupervisorConfig) -> tuple[str, str] | None:
+    home, directory = config.runtime_home, config.backups_directory
+    if not home.exists():
+        return STATUS_MISSING_BACKUP, "Backup directory does not exist"
+    if not verified_runtime_home(home, config.repository):
+        return (
+            STATUS_UNAPPROVED_PATH,
+            "Runtime home is not verified for this repository installation",
+        )
+    if (
+        directory.is_symlink()
+        or directory.resolve() != home.resolve() / directory.name
+        or (directory.exists() and not directory.is_dir())
+    ):
+        return STATUS_UNAPPROVED_PATH, "Backup directory must be owned by this runtime home"
+    return None
 
 
 def verify_backup(config: SupervisorConfig, target: str | Path) -> dict[str, Any]:
     """Verify a single SQLite backup file and its manifest in a completely read-only manner."""
-    directory = config.backups_directory.resolve()
-
-    if not verified_runtime_home(config.runtime_home, config.repository):
+    directory = config.backups_directory
+    if problem := _directory_problem(config):
+        status, detail = problem
         return {
-            "status": STATUS_UNAPPROVED_PATH,
+            "status": status,
             "valid": False,
-            "detail": "Runtime home is not verified for this repository installation",
+            "detail": detail,
             "backupFile": str(target) if isinstance(target, str) else target.name,
         }
 
@@ -130,7 +200,41 @@ def verify_backup(config: SupervisorConfig, target: str | Path) -> dict[str, Any
             "recordedFilename": recorded_filename,
         }
 
-    actual_size = backup_path.stat().st_size
+    try:
+        resolved = backup_path.resolve(strict=True)
+        if resolved.parent != directory.resolve() or backup_path.is_symlink():
+            return {
+                **result_base,
+                "status": STATUS_UNAPPROVED_PATH,
+                "detail": "Backup path is no longer inside the verified backup directory",
+            }
+        if _has_sidecars(resolved):
+            return _sidecar_result(result_base)
+        with _pin_backup(resolved):
+            return _verify_backup_artifact(backup_path, resolved, manifest, result_base)
+    except DomainError:
+        return {
+            **result_base,
+            "status": STATUS_UNAPPROVED_PATH,
+            "detail": "Backup is not an ordinary file in the verified directory",
+        }
+    except (OSError, RuntimeError):
+        return {
+            **result_base,
+            "status": STATUS_BACKUP_CHANGED,
+            "detail": "Backup file could not be held stable through hash and SQLite verification",
+        }
+
+
+def _verify_backup_artifact(
+    backup_path: Path,
+    resolved: Path,
+    manifest: dict[str, Any],
+    result_base: dict[str, Any],
+) -> dict[str, Any]:
+    info = backup_path.lstat()
+    identity = _file_identity(info)
+    actual_size = info.st_size
     recorded_size = manifest.get("sizeBytes")
     if actual_size != recorded_size:
         return {
@@ -141,7 +245,8 @@ def verify_backup(config: SupervisorConfig, target: str | Path) -> dict[str, Any
             "recordedSizeBytes": recorded_size,
         }
 
-    actual_sha256 = _compute_sha256(backup_path)
+    actual_sha256 = _compute_sha256(resolved, identity)
+    _require_unchanged(backup_path, resolved, identity)
     recorded_sha256 = manifest.get("sha256")
     if actual_sha256 != recorded_sha256:
         return {
@@ -152,10 +257,16 @@ def verify_backup(config: SupervisorConfig, target: str | Path) -> dict[str, Any
             "recordedSha256": recorded_sha256,
         }
 
-    # Verify SQLite opens read-only and passes PRAGMA quick_check
-    uri_path = f"{backup_path.resolve().as_uri()}?mode=ro"
+    # Verify only the standalone artifact whose bytes matched the manifest.
+    # SQLite read-only mode alone can read WAL data and create shared-memory sidecars.
+    if _has_sidecars(resolved):
+        return _sidecar_result(result_base)
+    uri_path = f"{resolved.as_uri()}?mode=ro&immutable=1"
     try:
         with closing(sqlite3.connect(uri_path, uri=True, timeout=10)) as connection:
+            _require_unchanged(backup_path, resolved, identity)
+            if _has_sidecars(resolved):
+                return _sidecar_result(result_base)
             try:
                 check_row = connection.execute("PRAGMA quick_check").fetchone()
             except sqlite3.DatabaseError as exc:
@@ -188,6 +299,10 @@ def verify_backup(config: SupervisorConfig, target: str | Path) -> dict[str, Any
             "detail": f"Failed to open database file with SQLite read-only mode: {exc}",
         }
 
+    _require_unchanged(backup_path, resolved, identity)
+    if _has_sidecars(resolved):
+        return _sidecar_result(result_base)
+
     recorded_revision = manifest.get("alembicRevision")
     if recorded_revision != actual_revision:
         return {
@@ -212,12 +327,14 @@ def verify_backup(config: SupervisorConfig, target: str | Path) -> dict[str, Any
 
 def verify_latest_backup(config: SupervisorConfig) -> dict[str, Any]:
     """Verify the latest available SQLite backup in the supervisor backup directory."""
-    directory = config.backups_directory.resolve()
-    if not directory.exists():
+    directory = config.backups_directory
+    problem = _directory_problem(config)
+    if problem or not directory.exists():
+        status, detail = problem or (STATUS_MISSING_BACKUP, "Backup directory does not exist")
         return {
-            "status": STATUS_MISSING_BACKUP,
+            "status": status,
             "valid": False,
-            "detail": "Backup directory does not exist",
+            "detail": detail,
             "backupsChecked": 0,
         }
 
@@ -254,12 +371,14 @@ def verify_latest_backup(config: SupervisorConfig) -> dict[str, Any]:
 
 def verify_all_backups(config: SupervisorConfig) -> dict[str, Any]:
     """Verify all SQLite backup files found in the supervisor backup directory."""
-    directory = config.backups_directory.resolve()
-    if not directory.exists():
+    directory = config.backups_directory
+    problem = _directory_problem(config)
+    if problem or not directory.exists():
+        status, detail = problem or (STATUS_MISSING_BACKUP, "Backup directory does not exist")
         return {
-            "status": STATUS_MISSING_BACKUP,
+            "status": status,
             "valid": False,
-            "detail": "Backup directory does not exist",
+            "detail": detail,
             "results": [],
             "totalCount": 0,
             "validCount": 0,

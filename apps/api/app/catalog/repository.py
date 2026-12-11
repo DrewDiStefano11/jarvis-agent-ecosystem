@@ -177,6 +177,50 @@ class CatalogRepository:
                 revisions=revisions,
             )
 
+    def reviewed_skill_revisions(self, session):
+        # Project only the metadata needed for matching and provenance, never skill bodies.
+        query = (
+            select(
+                CatalogEntryRow.id,
+                CatalogEntryRow.stable_key,
+                CatalogRevisionRow.id.label("revision_id"),
+                CatalogSourceRow.repository,
+                CatalogSourceRow.commit,
+                CatalogRevisionRow.source_hash,
+                CatalogRevisionRow.normalized["capabilities"].label("capabilities"),
+            )
+            .join(CatalogRevisionRow, CatalogRevisionRow.id == CatalogEntryRow.current_revision_id)
+            .join(CatalogSourceRow, CatalogSourceRow.id == CatalogRevisionRow.source_id)
+            .where(
+                CatalogEntryRow.kind == "skill",
+                CatalogEntryRow.enabled,
+                CatalogEntryRow.duplicate_of.is_(None),
+                CatalogRevisionRow.entry_id == CatalogEntryRow.id,
+                CatalogRevisionRow.review_status == "approved",
+                CatalogSourceRow.license == "MIT",
+            )
+            .order_by(CatalogEntryRow.stable_key)
+            .limit(513)
+        )
+        rows = session.execute(query).all()
+        if len(rows) > 512:
+            raise DomainError(
+                "CATALOG_SKILL_EVIDENCE_LIMIT",
+                "Reviewed skill scan exceeds the bounded evidence limit.",
+                409,
+            )
+        if any(
+            not isinstance(row.capabilities, list)
+            or any(not isinstance(capability, str) for capability in row.capabilities)
+            for row in rows
+        ):
+            raise DomainError(
+                "CATALOG_SKILL_EVIDENCE_INVALID",
+                "Reviewed skill capability metadata is unavailable or invalid.",
+                409,
+            )
+        return rows
+
     def sources(self, offset=0, limit=50):
         with self.sessions() as session:
             return [

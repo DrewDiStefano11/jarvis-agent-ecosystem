@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     improvement_schedule_json: str = Field(
         "{}", alias="JARVIS_IMPROVEMENT_SCHEDULE_JSON", max_length=8192
     )
+    native_publication_watch_json: str = Field(
+        "{}", alias="JARVIS_GITHUB_OBSERVATION_WATCH_JSON", max_length=8192
+    )
 
     @property
     def improvement_schedule_policy(self):
@@ -35,6 +38,20 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_improvement_schedule(self):
         _ = self.improvement_schedule_policy
+        return self
+
+    @property
+    def native_publication_watch_policy(self):
+        from app.models.native_publication_watch import NativePublicationWatchPolicy
+
+        return NativePublicationWatchPolicy.model_validate_json(self.native_publication_watch_json)
+
+    @model_validator(mode="after")
+    def validate_native_publication_watch(self):
+        if self.native_publication_watch_policy.enabled and not self.remote_control_enabled:
+            raise ValueError(
+                "Native publication watch requires the configured independent operator"
+            )
         return self
 
     self_build_enabled: bool = Field(False, alias="JARVIS_SELF_BUILD_ENABLED")

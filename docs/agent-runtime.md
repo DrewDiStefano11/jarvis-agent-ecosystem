@@ -392,6 +392,30 @@ The in-memory reference repository supports deterministic filtering by:
 
 Ordering is stable by `(created_at, run_id)` and pagination uses bounded offset semantics.
 
+### Agent execution evidence
+
+`POST /api/agent-runtime/agents/{agent_id}/execution-evidence` accepts
+`{"task_ids": ["task-one", "task-two"]}` with the existing runtime actor header.
+It is read-only. Include one to four distinct, exact task IDs. Every task must
+pass the existing runtime read policy before the service queries any run, and
+the service rechecks that authority before returning. A single denial refuses
+the whole request.
+
+Counts use the agent assigned in each run's durable specification. The
+response reports run count, attempt counts by state and recorded failure
+category, and finished-attempt duration sample count and range. Durations run
+from the stored attempt start to finish and include waiting. Empty scopes have
+zero counts and null duration bounds. Failure categories are recorded runtime
+outcomes, including provider, resource and authorization conditions. They carry
+no agent quality score, inference latency, or utilization estimate.
+
+Evidence comes from retained runs and attempts. Requests exceeding 32 runs or
+256 attempts return `runtime_evidence_limit` without partial totals. A mismatch
+between the observed run's attempt count and the retained history returns
+`runtime_evidence_changed`. Results are a read of current durable records
+across the requested tasks. The endpoint does not expose failure messages, work
+output, lease identifiers, or trace bodies.
+
 ## Repository protocol
 
 The repository contract supports:

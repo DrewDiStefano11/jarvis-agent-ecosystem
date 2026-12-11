@@ -120,6 +120,63 @@ async def test_task_category_assignment_preserves_explicit_model_choices(
     assert provider.execute_calls == [expected]
 
 
+@pytest.mark.parametrize(
+    "declared,explicit,expected",
+    [(True, None, "reasoning-model"), (False, None, "chat-model"), (True, "pinned", "pinned")],
+)
+async def test_stage_assignment_respects_static_capability_and_exact_choice(
+    declared, explicit, expected
+):
+    capabilities = {ModelCapability.CHAT}
+    if declared:
+        capabilities.add(ModelCapability.REASONING)
+    provider = FakeProvider("configured", capabilities=frozenset(capabilities))
+    router = ModelRouter(
+        ProviderRegistry([provider]),
+        RetryExecutor(RetryPolicy(maximum_attempts=1)),
+        model_assignments={"configured": {"chat": "chat-model", "reasoning": "reasoning-model"}},
+    )
+    response = await router.execute(
+        request=ModelExecutionRequest(prompt="Bounded fixture", model=explicit),
+        requirements=RoutingRequirements(
+            required_capability=ModelCapability.CHAT,
+            assignment_capability=ModelCapability.REASONING,
+        ),
+        budget=TaskBudget(maximum_requests=1),
+    )
+    assert response.model == expected
+    assert provider.availability_calls == provider.execute_calls == [expected]
+
+
+async def test_unverified_stage_assignment_cannot_dispatch_or_fall_back_to_chat():
+    class FreeProvider(FakeProvider):
+        def free_eligible(self, model):
+            return model == "chat-model"
+
+    provider = FreeProvider(
+        "verified",
+        local=False,
+        capabilities=frozenset({ModelCapability.CHAT, ModelCapability.REASONING}),
+    )
+    router = ModelRouter(
+        ProviderRegistry([provider]),
+        RetryExecutor(RetryPolicy(maximum_attempts=1)),
+        model_assignments={"verified": {"chat": "chat-model", "reasoning": "ineligible"}},
+    )
+    with pytest.raises(QuotaExhaustedError):
+        await router.execute(
+            request=ModelExecutionRequest(prompt="Bounded fixture"),
+            requirements=RoutingRequirements(
+                allow_remote=True,
+                required_capability=ModelCapability.CHAT,
+                assignment_capability=ModelCapability.REASONING,
+            ),
+            budget=TaskBudget(maximum_requests=1),
+        )
+    assert provider.health_calls == 0
+    assert provider.availability_calls == provider.execute_calls == []
+
+
 def _response(
     provider: str,
     model: str,

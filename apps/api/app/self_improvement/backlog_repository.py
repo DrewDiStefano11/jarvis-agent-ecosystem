@@ -1,22 +1,23 @@
 """Append-only admission provenance linked to the native task lifecycle."""
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, exists, or_, select
 
 from app.core.errors import DomainError
-from app.db.models import SystemStateRow, TaskRow
+from app.db.models import AuditEventRow, SystemStateRow, TaskRow
 from app.models.improvement_backlog import (
     ImprovementBacklogEntry,
     ImprovementBacklogItem,
     ImprovementDevelopmentEvidence,
 )
 from app.models.self_improvement import Analysis
-from app.self_improvement.backlog_selection import SELECTABLE, scope_key
+from app.self_improvement.backlog_selection import SELECTABLE, material_evidence, scope_key
 from app.self_improvement.engine import digest
 from app.self_improvement.repository import ImprovementRecordRow
 
 ENTRY_KIND = "backlog_entry"
 TERMINAL_TASKS = ("completed", "cancelled", "failed")
 MAX_ACTIVE_BACKLOG = 512
+MAX_EXHAUSTED_HISTORY = 512
 
 
 def active_task_scope():
@@ -70,6 +71,57 @@ class ImprovementBacklogRepository:
         admitted = {ImprovementBacklogEntry.model_validate(row.payload).proposal_id for row in rows}
         _, scopes = ImprovementBacklogRepository.active_scopes_in_session(session)
         return admitted, scopes
+
+    def exhausted_evidence(self, scopes):
+        with self.sessions() as session:
+            return self.exhausted_evidence_in_session(session, scopes)
+
+    @staticmethod
+    def exhausted_evidence_in_session(session, scopes):
+        if not scopes:
+            return {}
+        # Cancellation can close a failed task, without undoing a native terminal attempt.
+        terminal_failure = exists(
+            select(AuditEventRow.id).where(
+                AuditEventRow.task_id == TaskRow.id,
+                AuditEventRow.new_state == "failed",
+                AuditEventRow.event_type.in_(("task.failed", "task.lease.expired")),
+                AuditEventRow.payload["payload"]["attemptNumber"].as_integer()
+                >= TaskRow.maximum_retries,
+            )
+        )
+        rows = session.execute(
+            select(ImprovementRecordRow, TaskRow.id)
+            .join(TaskRow, TaskRow.id == ImprovementRecordRow.payload["task_id"].as_string())
+            .where(
+                ImprovementRecordRow.kind == ENTRY_KIND,
+                ImprovementRecordRow.payload["scope_key"].as_string().in_(sorted(scopes)),
+                TaskRow.retry_count >= TaskRow.maximum_retries,
+                or_(
+                    TaskRow.status == "failed",
+                    and_(TaskRow.status == "cancelled", terminal_failure),
+                ),
+            )
+            .limit(MAX_EXHAUSTED_HISTORY + 1)
+        ).all()
+        if len(rows) > MAX_EXHAUSTED_HISTORY:
+            raise DomainError(
+                "IMPROVEMENT_BACKLOG_SCAN_LIMIT",
+                "Matching exhausted history exceeds its bound.",
+                409,
+            )
+        exhausted = {}
+        for row, task_id in rows:
+            entry = ImprovementBacklogEntry.model_validate(row.payload)
+            if (row.id, row.baseline_id, task_id) != (entry.id, entry.baseline_id, entry.task_id):
+                raise DomainError(
+                    "IMPROVEMENT_BACKLOG_LINEAGE_INVALID", "Admission evidence changed.", 409
+                )
+            analysis, proposal = ImprovementBacklogRepository.validate_lineage(session, entry)
+            exhausted.setdefault((entry.scope_key, entry.work_kind), set()).update(
+                material_evidence(analysis, proposal)
+            )
+        return exhausted
 
     @staticmethod
     def active_scopes_in_session(session):
@@ -188,7 +240,7 @@ class ImprovementBacklogRepository:
             raise DomainError(
                 "EMERGENCY_STOP_ACTIVE", "Emergency stop blocks improvement admission.", 423
             )
-        ImprovementBacklogRepository.validate_lineage(session, entry)
+        analysis, proposal = ImprovementBacklogRepository.validate_lineage(session, entry)
         active_count, active_scopes = ImprovementBacklogRepository.active_scopes_in_session(session)
         if (
             entry.scope_key in active_scopes
@@ -200,6 +252,15 @@ class ImprovementBacklogRepository:
         if active_count >= MAX_ACTIVE_BACKLOG:
             raise DomainError(
                 "IMPROVEMENT_BACKLOG_SCAN_LIMIT", "Active backlog admission bound reached.", 409
+            )
+        exhausted = ImprovementBacklogRepository.exhausted_evidence_in_session(
+            session, {entry.scope_key}
+        ).get((entry.scope_key, entry.work_kind))
+        if exhausted is not None and material_evidence(analysis, proposal) <= exhausted:
+            raise DomainError(
+                "IMPROVEMENT_EVIDENCE_ALREADY_EXHAUSTED",
+                "Retry-exhausted work already covered the cited evidence.",
+                409,
             )
         session.add(
             ImprovementRecordRow(

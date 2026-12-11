@@ -155,16 +155,26 @@ Eligibility is evaluated deterministically:
 
 1. establish requested-provider/fallback scope;
 2. apply capability, allowlist, denylist, and local/remote policy;
-3. require current nonbillable eligibility for Campaign D hosted providers before
-   health-checking survivors;
-4. resolve the model as routing `preferred_model`, request model, then provider default;
+3. resolve the model in order from routing `preferred_model`, an explicit request
+   model, the caller's configured stage assignment where declared, the required
+   capability assignment, the configured provider default, and the adapter default;
+4. require current nonbillable eligibility for that exact model for Campaign D
+   hosted providers before health-checking survivors;
 5. check exact model availability for every survivor; and
 6. prefer local survivors when requested and no provider was explicitly selected.
 
 Unknown availability remains eligible for legacy adapters because not all compatible services enumerate models.
 Campaign D hosted adapters require exact verified models and available durable capacity.
 Known unavailability removes the candidate. Each fallback uses its own default when neither
-routing nor request selected a model.
+routing nor request selects a model and it has no matching assignment.
+
+Native team capability classification uses a configured `structured_output`
+assignment. Task decomposition and independent critic requests use a configured
+`reasoning` assignment. Each applies only when the provider declares that
+capability and the operator has configured its assignment. Calls still require
+chat, preserve explicit model pins, and keep their existing request budgets and
+dispatch fences. A configured model that fails verification or availability checks
+does not silently switch to another model on the provider.
 
 Successful routing metadata contains only selected provider/model, locality, fallback count,
 attempted provider names, and normalized failure categories. It contains no prompt or output.

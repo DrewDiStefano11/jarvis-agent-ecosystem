@@ -11,6 +11,7 @@ from app.identity.service import IdentityService
 from app.model_providers.budget import TaskBudget
 from app.model_providers.contracts import (
     MessageRole,
+    ModelCapability,
     ModelExecutionRequest,
     ModelMessage,
     ModelOutputSchema,
@@ -86,7 +87,9 @@ class TeamSelectionService:
             task_id=task.id,
         )
 
-        requirements = planning_requirements(self.settings)
+        requirements = planning_requirements(
+            self.settings, assignment_capability=ModelCapability.STRUCTURED_OUTPUT
+        )
         budget = TaskBudget(maximum_requests=1, maximum_output_tokens=1024)
         options = {}
         if requirements.allow_remote:

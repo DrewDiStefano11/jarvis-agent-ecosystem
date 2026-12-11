@@ -21,6 +21,7 @@ class EventBroker:
         self.sequence = repository.sequence if repository else 0
         self.dispatcher_running = False
         self._dispatcher_task: asyncio.Task[None] | None = None
+        self._dispatcher_loop: asyncio.AbstractEventLoop | None = None
         self._dispatcher_stop = asyncio.Event()
         self._dispatch_lock = asyncio.Lock()
 
@@ -144,6 +145,10 @@ class EventBroker:
 
     async def _publish(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
         async with self._dispatch_lock:
+            if self.repository and not self.repository.outbox_publishable(
+                outbox_id or event.eventId
+            ):
+                return
             await self._publish_unlocked(event, outbox_id)
 
     async def _publish_unlocked(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
@@ -188,17 +193,22 @@ class EventBroker:
     async def start_dispatcher(self, poll_interval_ms: int) -> None:
         if self._dispatcher_task and not self._dispatcher_task.done():
             return
-        self._dispatcher_stop.clear()
+        loop = asyncio.get_running_loop()
+        if self._dispatcher_loop is not None and self._dispatcher_loop is not loop:
+            if self._dispatch_lock.locked():
+                raise RuntimeError("Previous outbox dispatch is still running")
+            self._dispatch_lock = asyncio.Lock()
+        self._dispatcher_loop = loop
+        stopped = asyncio.Event()
+        self._dispatcher_stop = stopped
         self.dispatcher_running = True
 
         async def run() -> None:
             try:
-                while not self._dispatcher_stop.is_set():
+                while not stopped.is_set():
                     await self.dispatch_pending()
                     try:
-                        await asyncio.wait_for(
-                            self._dispatcher_stop.wait(), poll_interval_ms / 1000
-                        )
+                        await asyncio.wait_for(stopped.wait(), poll_interval_ms / 1000)
                     except TimeoutError:
                         pass
             finally:

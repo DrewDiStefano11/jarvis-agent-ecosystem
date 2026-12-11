@@ -1,5 +1,9 @@
-from fastapi import APIRouter, Query, Request
+from typing import Annotated
 
+from fastapi import APIRouter, Depends, Query, Request
+
+from app.agent_runtime.authorization import RuntimeActorContext
+from app.agent_runtime.router import actor as runtime_actor
 from app.catalog.sources import acquire
 from app.catalog.taxonomy import NODES
 from app.identity.router import envelope
@@ -14,6 +18,8 @@ from app.models.catalog import (
     ImportReport,
     ImportRequest,
     ReviewRequest,
+    SkillDemand,
+    SkillDemandRequest,
 )
 from app.models.identity import IdentityResponse
 
@@ -50,6 +56,18 @@ def capabilities():
             CapabilityView(key=key, parent=key.rsplit(".", 1)[0] if "." in key else None)
             for key in sorted(NODES)
         ]
+    )
+
+
+@router.post("/skills/demand", response_model=IdentityResponse[list[SkillDemand]])
+def skill_demand(
+    body: SkillDemandRequest,
+    request: Request,
+    actor: Annotated[RuntimeActorContext, Depends(runtime_actor)],
+):
+    state = request.app.state
+    return envelope(
+        state.catalog_service.skill_demand(actor, body, state.coordinator_service.decomposition)
     )
 
 

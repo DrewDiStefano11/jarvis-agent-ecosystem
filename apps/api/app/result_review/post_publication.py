@@ -73,7 +73,42 @@ def capacity_status(app, *, database_ready):
         return unavailable
 
 
-def observe(app, actor, workspace_id, publication_id, request):
+def authorize_observation(app, session, actor, workspace_id, publication_id, request, publication):
+    reviews = app.state.native_publication_review_service
+    item = reviews.position(session, actor, workspace_id, publication_id)[0]
+    plan = item.publication.plan
+    allowed = app.state.identity_service.check_permission_resource_access(
+        actor.actor_id, "self_build.github.observe", "task", item.task_id, session=session
+    ).allowed
+    if not allowed:
+        fail("NATIVE_PUBLICATION_OBSERVATION_PERMISSION_DENIED", 403)
+    state = session.get(SystemStateRow, 1)
+    if state is None or state.emergency_stop:
+        fail("NATIVE_PUBLICATION_OBSERVATION_STOPPED", 423)
+    if item.publication.digest != request.expected_delivery_digest:
+        fail("NATIVE_PUBLICATION_OBSERVATION_DELIVERY_CHANGED")
+    if (
+        type(publication) is not PublicationService
+        or app.state.github_publication_service is not publication
+        or publication.broker is None
+    ):
+        fail()
+    # New read authority, never reuse of an expired execution approval.
+    require_guard(publication.configuration_guard, "NATIVE_PUBLICATION_OBSERVATION_PROFILE_CHANGED")
+    target = publication.target
+    target.branch(plan.branch)
+    if (
+        target.repository_id != plan.repository_id
+        or f"github.com/{target.owner}/{target.name}".casefold()
+        != plan.repository_identity.casefold()
+        or target.base_branch != plan.base_branch
+        or publication.publisher_ids != plan.publisher_ids
+    ):
+        fail("NATIVE_PUBLICATION_OBSERVATION_PROFILE_CHANGED")
+    return item
+
+
+def observe(app, actor, workspace_id, publication_id, request, *, authority_guard=None):
     request = ObserveNativePublication.model_validate_json(request.model_dump_json())
     reviews = app.state.native_publication_review_service
     publication = getattr(app.state, "github_publication_service", None)
@@ -82,39 +117,12 @@ def observe(app, actor, workspace_id, publication_id, request):
     def guard():
         if monotonic() >= deadline:
             fail("NATIVE_PUBLICATION_OBSERVATION_DEADLINE")
-        item = reviews.preview(actor, workspace_id, publication_id)
-        plan = item.publication.plan
         with reviews.sessions() as session:
-            allowed = app.state.identity_service.check_permission_resource_access(
-                actor.actor_id, "self_build.github.observe", "task", item.task_id, session=session
-            ).allowed
-            if not allowed:
-                fail("NATIVE_PUBLICATION_OBSERVATION_PERMISSION_DENIED", 403)
-            state = session.get(SystemStateRow, 1)
-            if state is None or state.emergency_stop:
-                fail("NATIVE_PUBLICATION_OBSERVATION_STOPPED", 423)
-        if item.publication.digest != request.expected_delivery_digest:
-            fail("NATIVE_PUBLICATION_OBSERVATION_DELIVERY_CHANGED")
-        if (
-            type(publication) is not PublicationService
-            or app.state.github_publication_service is not publication
-            or publication.broker is None
-        ):
-            fail()
-        # New read authority, never reuse of an expired execution approval.
-        require_guard(
-            publication.configuration_guard, "NATIVE_PUBLICATION_OBSERVATION_PROFILE_CHANGED"
-        )
-        target = publication.target
-        target.branch(plan.branch)
-        if (
-            target.repository_id != plan.repository_id
-            or f"github.com/{target.owner}/{target.name}".casefold()
-            != plan.repository_identity.casefold()
-            or target.base_branch != plan.base_branch
-            or publication.publisher_ids != plan.publisher_ids
-        ):
-            fail("NATIVE_PUBLICATION_OBSERVATION_PROFILE_CHANGED")
+            item = authorize_observation(
+                app, session, actor, workspace_id, publication_id, request, publication
+            )
+            if authority_guard is not None:
+                authority_guard(session, item)
         if monotonic() >= deadline:
             fail("NATIVE_PUBLICATION_OBSERVATION_DEADLINE")
         return item
@@ -135,6 +143,7 @@ def observe(app, actor, workspace_id, publication_id, request):
                 plan.approved_base_sha,
                 guard,
                 expected_branch=plan.branch,
+                expected_head=plan.commit_sha,
             )
         finally:
             # Collection is synchronous. The HTTP context has exited before
@@ -142,6 +151,10 @@ def observe(app, actor, workspace_id, publication_id, request):
             slots.finish(claim)
     except CapacityUnavailable:
         fail("NATIVE_PUBLICATION_OBSERVATION_CAPACITY_UNAVAILABLE", 503)
+    except DomainError as error:
+        if error.code == "GITHUB_PR_HEAD_CHANGED":
+            fail("NATIVE_PUBLICATION_OBSERVATION_HEAD_CHANGED")
+        raise
     guard()
     try:
         measured = PullRequestObservation.model_validate(measured)

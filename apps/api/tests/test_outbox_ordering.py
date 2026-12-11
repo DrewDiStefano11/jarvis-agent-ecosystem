@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -62,6 +63,50 @@ def outbox_statuses(app) -> dict[str, tuple[str, int]]:
         }
 
 
+def test_dispatcher_restarts_on_a_fresh_event_loop_without_replaying_outbox(tmp_path):
+    app = create_app(database_url=database_url(tmp_path / "dispatcher-restart.db"))
+    broker = app.state.broker
+    seen = []
+
+    async def run_cycle(event_id, sequence):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        publish = broker._publish_unlocked
+
+        async def controlled(event, outbox_id=None):
+            if event.eventId == event_id:
+                seen.append(event.eventId)
+                entered.set()
+                await release.wait()
+            await publish(event, outbox_id)
+
+        broker._publish_unlocked = controlled
+        add_outbox(app, event_id, "runtime-restart", sequence, created_at=datetime.now(UTC))
+        await broker.start_dispatcher(10_000)
+        await asyncio.wait_for(entered.wait(), 2)
+        contender = asyncio.create_task(broker.dispatch_pending())
+        await asyncio.sleep(0)
+        release.set()
+        try:
+            await contender
+            await asyncio.sleep(0)
+        finally:
+            await broker.stop_dispatcher()
+            broker._publish_unlocked = publish
+
+    try:
+        asyncio.run(run_cycle("before-restart", 1))
+        asyncio.run(run_cycle("after-restart", 2))
+        assert seen == ["before-restart", "after-restart"]
+        assert outbox_statuses(app) == {
+            "before-restart": ("published", 1),
+            "after-restart": ("published", 1),
+        }
+        assert not broker.dispatcher_running
+    finally:
+        app.state.engine.dispose()
+
+
 def test_pending_outbox_records_order_by_session_sequence_and_id(tmp_path) -> None:
     app = create_app(delay_ms=1, database_url=database_url(tmp_path / "outbox-order.db"))
     same = datetime(2026, 1, 1, tzinfo=UTC)
@@ -82,6 +127,33 @@ def test_pending_outbox_records_order_by_session_sequence_and_id(tmp_path) -> No
         if item[0] in {"z-seq-3", "m-seq-2"}
     ]
     assert second_ids == ["m-seq-2"]
+
+
+@pytest.mark.asyncio
+async def test_immediate_publish_skips_a_row_already_acknowledged_by_polling(tmp_path):
+    app = create_app(database_url=database_url(tmp_path / "outbox-interval.db"))
+    broker = app.state.broker
+    received = []
+
+    class Client:
+        async def send_json(self, payload):
+            if payload["eventType"] == "system.dispatch.poll-first":
+                received.append(payload["eventId"])
+
+    broker.clients.add(Client())
+    try:
+        async with broker._dispatch_lock:
+            polling = asyncio.create_task(broker.dispatch_pending())
+            await asyncio.sleep(0)
+            immediate = asyncio.create_task(broker.emit("system.dispatch.poll-first", {}))
+            await asyncio.sleep(0)
+        _, event = await asyncio.gather(polling, immediate)
+        assert received == [event.eventId]
+        with app.state.repository.session_factory() as session:
+            row = session.get(OutboxEventRow, event.eventId)
+            assert (row.status, row.publish_attempt_count) == ("published", 1)
+    finally:
+        app.state.engine.dispose()
 
 
 @pytest.mark.asyncio

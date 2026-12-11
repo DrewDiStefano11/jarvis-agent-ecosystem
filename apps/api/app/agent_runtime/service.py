@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import sleep
 from typing import Any
 from uuid import uuid4
@@ -31,6 +32,7 @@ from app.agent_runtime.errors import (
     RuntimeActorMismatchError,
     RuntimeParentUnavailableError,
     RuntimePermissionDeniedError,
+    RuntimePersistenceError,
     RuntimeReplayActorMismatchError,
     TerminalRunImmutableError,
     VersionConflictError,
@@ -43,12 +45,17 @@ from app.agent_runtime.repository import (
     validate_lineage_invariant,
 )
 from app.agent_runtime.transitions import TERMINAL_STATES
+from app.core.errors import DomainError
 from app.models.agent_runtime import (
     DEFAULT_LINEAGE_DEPTH_LIMIT,
     AbandonAgentRunCommand,
     AbandonAttemptCommand,
+    AgentAttemptDurationEvidence,
+    AgentExecutionEvidence,
+    AgentExecutionEvidenceQuery,
     AgentRunAttempt,
     AgentRunCheckpoint,
+    AgentRunQuery,
     AgentRunSnapshot,
     AgentRunSpecification,
     AgentRunState,
@@ -120,6 +127,9 @@ CommandHandler = (
     | AbandonAgentRunCommand
     | RequestRecoveryPlanCommand
 )
+
+MAX_EVIDENCE_RUNS = 32
+MAX_EVIDENCE_ATTEMPTS = 256
 
 
 def default_utc_clock() -> datetime:
@@ -278,6 +288,84 @@ class AgentRuntimeService:
     def attempts_authorized(self, run_id: str, actor: RuntimeActorContext):
         self.read_run_authorized(run_id, actor)
         return self.repository.load_attempt_history(run_id)
+
+    def execution_evidence_authorized(
+        self, agent_id: str, query: AgentExecutionEvidenceQuery, actor: RuntimeActorContext
+    ) -> AgentExecutionEvidence:
+        authorizer = self.authorizer
+        if not isinstance(authorizer, IdentityRuntimeAuthorizer):
+            raise RuntimePermissionDeniedError()
+
+        def authorize_scope() -> None:
+            for task_id in query.task_ids:
+                authorizer.authorize_task(actor, "read", task_id=task_id)
+
+        authorize_scope()
+        try:
+            return self._execution_evidence(agent_id, query.task_ids)
+        except ValueError:
+            raise RuntimePersistenceError() from None
+        finally:
+            authorize_scope()
+
+    def _execution_evidence(
+        self, agent_id: str, task_ids: tuple[str, ...]
+    ) -> AgentExecutionEvidence:
+        runs = []
+        for task_id in task_ids:
+            page = self.repository.query_runs(
+                AgentRunQuery(
+                    agent_id=agent_id, task_id=task_id, limit=MAX_EVIDENCE_RUNS - len(runs) + 1
+                )
+            )
+            if len(runs) + len(page.items) > MAX_EVIDENCE_RUNS or page.next_offset is not None:
+                raise DomainError("runtime_evidence_limit", "Too many retained runtime runs.", 409)
+            if any(
+                run.specification.agent_id != agent_id or run.specification.task_id != task_id
+                for run in page.items
+            ):
+                raise RuntimePersistenceError()
+            runs.extend(page.items)
+        if sum(run.attempt_count for run in runs) > MAX_EVIDENCE_ATTEMPTS:
+            raise DomainError("runtime_evidence_limit", "Too many retained runtime attempts.", 409)
+        attempts = []
+        for run in runs:
+            run_id = run.specification.run_id
+            history = self.repository.load_attempt_history(run_id, limit=run.attempt_count + 1)
+            if len(history) != run.attempt_count:
+                raise DomainError(
+                    "runtime_evidence_changed",
+                    "Runtime attempt evidence changed or is incomplete.",
+                    409,
+                )
+            if any(
+                attempt.run_id != run_id or attempt.attempt_number != number
+                for number, attempt in enumerate(history, start=1)
+            ):
+                raise RuntimePersistenceError()
+            attempts.extend(history)
+        durations = [
+            (attempt.finished_at - attempt.started_at) // timedelta(milliseconds=1)
+            for attempt in attempts
+            if attempt.finished_at is not None
+        ]
+        return AgentExecutionEvidence(
+            agent_id=agent_id,
+            task_ids=task_ids,
+            run_count=len(runs),
+            attempt_count=len(attempts),
+            attempts_by_state=Counter(attempt.state for attempt in attempts),
+            attempts_by_failure_category=Counter(
+                attempt.failure_category
+                for attempt in attempts
+                if attempt.failure_category is not None
+            ),
+            finished_attempt_duration=AgentAttemptDurationEvidence(
+                sample_count=len(durations),
+                minimum_ms=min(durations, default=None),
+                maximum_ms=max(durations, default=None),
+            ),
+        )
 
     def checkpoints_authorized(self, run_id: str, actor: RuntimeActorContext):
         self.read_run_authorized(run_id, actor)

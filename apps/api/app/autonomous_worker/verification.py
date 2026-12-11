@@ -393,6 +393,7 @@ class IndependentVerifier:
                                     self.worker.settings,
                                     requested_provider=request.provider_preference,
                                     preferred_model=request.model_name,
+                                    assignment_capability=ModelCapability.REASONING,
                                 ),
                                 budget=TaskBudget(
                                     maximum_requests=1,

@@ -314,7 +314,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             ensure_runtime_home(config.runtime_home, config.repository)
             payload = {"result": "created", "backup": create_backup(config)}
         elif args.command == "verify-backup":
-            ensure_runtime_home(config.runtime_home, config.repository)
             if args.verify_all:
                 payload = verify_all_backups(config)
             elif args.target:
