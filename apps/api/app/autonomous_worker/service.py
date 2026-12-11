@@ -1091,6 +1091,17 @@ class AutonomousWorkerService:
         )
         timeout = self.execution_timeout(snapshot)
         request_payload = request_payload.model_copy(update={"timeout_seconds": timeout})
+        dispatch_options = {}
+        if free_mode or assembly.executionBudget is not None:
+            dispatch_options = {
+                "before_dispatch": budget_dispatch
+                if assembly.executionBudget is not None
+                else before_dispatch,
+                "after_failure": after_failure,
+            }
+        elif assembly.reviewedArtifactReferences or assembly.researchReferences:
+            # Permission can change during provider eligibility or capacity waits.
+            dispatch_options["before_dispatch"] = budget_dispatch
         heartbeat = asyncio.create_task(
             self._lease_heartbeat(
                 snapshot.specification.task_id,
@@ -1104,16 +1115,7 @@ class AutonomousWorkerService:
                     request=request_payload,
                     requirements=requirements,
                     budget=budget,
-                    **(
-                        {
-                            "before_dispatch": budget_dispatch
-                            if assembly.executionBudget is not None
-                            else before_dispatch,
-                            "after_failure": after_failure,
-                        }
-                        if free_mode or assembly.executionBudget is not None
-                        else {}
-                    ),
+                    **dispatch_options,
                 )
         except TimeoutError as exc:
             raise AutonomousWorkerError("MODEL_EXECUTION_TIMEOUT") from exc
