@@ -139,6 +139,30 @@ def test_native_publication_observation_uses_the_authenticated_remote_gateway(
     assert status.headers["cache-control"] == "no-store"
 
 
+def test_native_ci_correction_uses_authenticated_gateway_and_default_off_watch(remote_http):
+    _, _, client, headers = remote_http
+    path = "/api/remote/results/native-publications/workspace-review/publication-review/correction"
+    proposal = {
+        "delivery_digest": "a" * 64,
+        "expected_observation_digest": "b" * 64,
+    }
+    approval = proposal | {"expected_proposal_digest": "c" * 64}
+    assert client.post(path, json=proposal).status_code == 401
+    assert client.post(path + "/approve", json=approval).status_code == 401
+    result = client.post(path, json=proposal, headers=headers)
+    assert result.status_code == 409
+    assert result.json()["error"]["code"] == "NATIVE_PUBLICATION_WATCH_UNAVAILABLE"
+    assert result.headers["cache-control"] == "no-store"
+    assert (
+        client.post(
+            path + "/approve",
+            json=approval | {"execution_authorized": True},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+
+
 def test_native_watch_lifespan_waits_for_its_own_inflight_read(tmp_path, monkeypatch):
     from datetime import UTC, datetime, timedelta
     from threading import Event

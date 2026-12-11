@@ -50,6 +50,19 @@ class NativePublicationWatchCheckCount(RuntimeContract):
     count: int = Field(strict=True, ge=1, le=2048)
 
 
+class NativePublicationWatchFailure(RuntimeContract):
+    evidence_digest: Digest
+    failed: int = Field(strict=True, ge=0, le=32)
+    timed_out: int = Field(strict=True, ge=0, le=32)
+    startup_failure: int = Field(strict=True, ge=0, le=32)
+
+    @model_validator(mode="after")
+    def bounded_failures(self):
+        if not 1 <= self.failed + self.timed_out + self.startup_failure <= 32:
+            raise ValueError("Correction evidence requires one to 32 exact failed checks")
+        return self
+
+
 class NativePublicationWatchReceipt(RuntimeContract):
     schema_version: Literal["1.0"] = "1.0"
     target: NativePublicationWatchTarget
@@ -67,4 +80,5 @@ class NativePublicationWatchReceipt(RuntimeContract):
     complete: bool
     protection_known: bool
     check_counts: tuple[NativePublicationWatchCheckCount, ...] = Field(max_length=10)
+    failure: NativePublicationWatchFailure | None = None
     execution_authorized: Literal[False] = False

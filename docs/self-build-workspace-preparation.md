@@ -20,3 +20,24 @@ a directory that appeared concurrently or replaced the original. Production
 preparation does not invoke this filesystem primitive; the dependent checkout
 capability must supply Git registration validation and preserve uncertain crash
 gaps for explicit operator recovery.
+
+## Windows checkout admission
+
+The application registers a checkout admission wrapper around the existing
+native creation service. Set `JARVIS_SELF_BUILD_GIT_CREATION_MAX_CONCURRENCY`
+to one through four per runtime database and restart the API. The default is
+one. Busy checkout capacity returns `SELF_BUILD_GIT_CREATION_CAPACITY_BUSY`
+(429) before persisting
+creation intent, recording its checkpoint, or starting a Git process. The
+original operator approval, live lease, source checks and recovery rules still
+govern the underlying operation.
+
+The slot covers the synchronous Windows checkout, owned Git process cleanup
+and durable acknowledgement. An unacknowledged process exit keeps its claim
+while the original API process lives. A transient database failure releasing a
+settled claim is retried on the next acquisition. Capacity never grants
+execution authority or recovers unfinished source effects.
+
+Historical reads and preparation retain their original admission behavior.
+Read-only Git inspection, protected integrity validation and native commit
+execution still require their own admission integration.

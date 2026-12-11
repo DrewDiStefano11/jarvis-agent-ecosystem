@@ -53,15 +53,17 @@ def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, mon
     from pydantic import SecretStr
 
     from app.core.errors import DomainError
-    from app.github_publication.service import PublicationService
+    from app.github_publication.observation_profile import ReadOnlyObservationProfile
     from app.github_publication.transport import GitHubRetry, RepositoryTarget
     from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+    from app.models.native_publication_correction import ApproveNativePublicationCorrection
     from app.models.native_publication_watch import (
         NativePublicationWatchPolicy,
         NativePublicationWatchTarget,
     )
     from app.remote_control.access import RemoteControlAccess
     from app.result_review import post_publication
+    from app.result_review.native_publication_correction import NativePublicationCorrectionService
     from app.result_review.native_publication_watch import NativePublicationWatcher
     from tests.test_agent_runtime_authorization import create_actor
     from tests.test_github_publication_readiness import HEAD, OLD, observation
@@ -73,11 +75,9 @@ def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, mon
     reviewer = access.authorizer.authenticate(operator)
     app.state.remote_control_service = SimpleNamespace(access=access)
     profile = RepositoryTarget(1, "owner", "repo", "main", "codex/")
-    app.state.github_publication_service = PublicationService(
-        app.state.self_build_native_commit_service,
+    app.state.github_observation_profile = ReadOnlyObservationProfile(
         target=profile,
         publisher_ids=(123,),
-        validation=None,
         broker=object(),
         configuration_guard=lambda: None,
     )
@@ -142,7 +142,18 @@ def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, mon
         calls.append((number, expected_branch))
         entered.set()
         assert release.wait(10)
-        return observation(observed_at=datetime.now(UTC))
+        return observation(
+            observed_at=clock[0],
+            checks=[
+                dict(
+                    evidence_id="check-1",
+                    context="backend",
+                    app_id=42,
+                    head_sha=HEAD,
+                    state="timed_out",
+                )
+            ],
+        )
 
     monkeypatch.setattr(post_publication, "collect_guarded", collect)
     watcher = new_watcher()
@@ -159,8 +170,97 @@ def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, mon
         (receipt,) = future.result(timeout=10)
     assert new_watcher().current(reviewer, target) == receipt
     assert receipt.execution_authorized is False
-    assert receipt.check_counts[0].state == "passed"
+    assert receipt.check_counts[0].state == "timed_out"
+    assert receipt.failure.timed_out == 1
     assert len(calls) == 1
+
+    from sqlalchemy import select
+
+    from app.db.models import IdempotencyRecordRow
+
+    with app.state.repository.session_factory.begin() as session:
+        finished = session.scalar(
+            select(IdempotencyRecordRow).where(
+                IdempotencyRecordRow.command_type == "github.observation.watch",
+                IdempotencyRecordRow.response_status == 200,
+            )
+        )
+        receipt_id = finished.id
+        original = finished.response_body
+        receipt_digest = finished.canonical_request_hash
+        finished.response_body = original | {"observation_digest": "0" * 64}
+    assert watcher.current(reviewer, target) is None
+    corrections = NativePublicationCorrectionService(watcher)
+    with app.state.repository.session_factory.begin() as session:
+        finished = session.get(IdempotencyRecordRow, receipt_id)
+        finished.response_body = {key: value for key, value in original.items() if key != "failure"}
+        finished.canonical_request_hash = "1" * 64
+    assert watcher.current(reviewer, target).failure is None
+    with pytest.raises(DomainError):
+        corrections.propose(reviewer, target, receipt.observation_digest)
+    with app.state.repository.session_factory.begin() as session:
+        finished = session.get(IdempotencyRecordRow, receipt_id)
+        finished.response_body = original
+        finished.canonical_request_hash = receipt_digest
+
+    with pytest.raises(DomainError) as wrong_observation:
+        corrections.propose(reviewer, target, "0" * 64)
+    assert wrong_observation.value.code == "NATIVE_PUBLICATION_CORRECTION_CONFLICT"
+    assert corrections.current(reviewer, target) is None
+    proposed = corrections.propose(reviewer, target, receipt.observation_digest)
+    assert proposed.approval is None
+    assert proposed.proposal.execution_authorized is False
+    assert "check-1" not in proposed.model_dump_json()
+    command = ApproveNativePublicationCorrection(
+        delivery_digest=target.delivery_digest,
+        expected_observation_digest=receipt.observation_digest,
+        expected_proposal_digest=proposed.proposal.proposal_digest,
+    )
+    with pytest.raises(DomainError):
+        corrections.approve(
+            reviewer, target, command.model_copy(update={"expected_proposal_digest": "0" * 64})
+        )
+    from app.db.models import AuditEventRow, OutboxEventRow, SystemStateRow
+
+    with app.state.repository.session_factory.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = True
+    with pytest.raises(DomainError) as stopped:
+        corrections.approve(reviewer, target, command)
+    assert stopped.value.code == "NATIVE_PUBLICATION_OBSERVATION_STOPPED"
+    with app.state.repository.session_factory.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = False
+
+    app.state.engine.dispose()
+    recovered = NativePublicationCorrectionService(new_watcher())
+    assert recovered.current(reviewer, target) == proposed
+    clock[0] += timedelta(minutes=1)
+    with pytest.raises(DomainError):
+        recovered.approve(reviewer, target, command)
+    clock[0] -= timedelta(minutes=1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(recovered.approve, reviewer, target, command) for _ in range(2)]
+        first_approval, replay = [attempt.result(timeout=10) for attempt in attempts]
+    assert first_approval == replay
+    assert first_approval.approval.execution_authorized is False
+    assert recovered.propose(reviewer, target, receipt.observation_digest) == first_approval
+    with pytest.raises(DomainError):
+        recovered.approve(
+            reviewer,
+            target,
+            command.model_copy(update={"expected_observation_digest": "b" * 64}),
+        )
+    from sqlalchemy import func
+
+    from app.result_review.native_publication_correction import APPROVED
+
+    with app.state.repository.session_factory() as session:
+        for row in (AuditEventRow, OutboxEventRow):
+            assert (
+                session.scalar(
+                    select(func.count()).select_from(row).where(row.event_type == APPROVED)
+                )
+                == 1
+            )
 
     def lose_result(*args, **kwargs):
         collect(*args, **kwargs)
@@ -172,6 +272,8 @@ def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, mon
     monkeypatch.setattr(post_publication, "collect_guarded", collect)
     assert new_watcher().tick() == () and len(calls) == 2
     assert new_watcher().current(reviewer, target) is None
+    assert recovered.current(reviewer, target) == first_approval
+    assert recovered.approve(reviewer, target, command) == first_approval
 
     clock[0] += timedelta(minutes=1)
 
@@ -195,7 +297,39 @@ def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, mon
     monkeypatch.setattr(post_publication, "collect_guarded", stop_after_response)
     assert watcher.tick() == () and len(calls) == 4
     assert watcher.current(reviewer, target) is None
+    with pytest.raises(DomainError):
+        recovered.approve(reviewer, target, command)
     assert watcher.tick() == () and len(calls) == 4
+
+
+@pytest.mark.parametrize(
+    "defect",
+    ("ambiguous", "base", "foreign_app", "unbound_app", "incomplete", "stale_head", "passing"),
+)
+def test_correction_evidence_requires_one_current_app_bound_failure(defect):
+    from app.models.github_publication import PullRequestObservation
+    from app.result_review.native_publication_watch import _failure
+    from tests.test_github_publication_readiness import HEAD, OLD, observation
+
+    payload = observation().model_dump(mode="json")
+    check = payload["checks"][0]
+    check["state"] = "failed"
+    assert _failure(PullRequestObservation.model_validate(payload)).failed == 1
+    if defect == "ambiguous":
+        payload["checks"].append(dict(check, evidence_id="second-identity"))
+    elif defect == "base":
+        payload["base_sha"] = HEAD
+    elif defect == "foreign_app":
+        check["app_id"] += 1
+    elif defect == "unbound_app":
+        payload["required_checks"][0]["app_id"] = None
+    elif defect == "incomplete":
+        payload["complete"] = False
+    elif defect == "stale_head":
+        check["head_sha"] = OLD
+    elif defect == "passing":
+        check["state"] = "passed"
+    assert _failure(PullRequestObservation.model_validate(payload)) is None
 
 
 def test_native_publication_review_is_not_a_generic_runtime_command(tmp_path):

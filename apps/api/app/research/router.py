@@ -19,7 +19,14 @@ from app.models.research_execution import (
     ResearchProgress,
     SearchEvaluations,
 )
+from app.models.research_import import (
+    ResearchImportApproval,
+    ResearchImportPlan,
+    ResearchImportReceipt,
+    ResearchImportSelection,
+)
 from app.remote_control.router import Actor as Operator
+from app.research.imports import RepositoryImport
 
 router = APIRouter(prefix="/api/research/github", tags=["native repository research"])
 
@@ -91,4 +98,27 @@ def find(body: RepositoryPin, request: Request, actor: Actor):
 def search(body: SearchEvaluations, request: Request, actor: Actor):
     return TypedApiResponse(
         data=request.app.state.repository_research_service.search_evaluations(actor, body)
+    )
+
+
+@router.post("/imports/preview", response_model=TypedApiResponse[ResearchImportPlan])
+def preview_import(body: ResearchImportSelection, request: Request, operator: Operator):
+    return TypedApiResponse(data=RepositoryImport(request.app).preview(operator, body))
+
+
+@router.post("/imports/approve", response_model=TypedApiResponse[ResearchImportReceipt])
+def approve_import(body: ResearchImportApproval, request: Request, operator: Operator):
+    return TypedApiResponse(data=RepositoryImport(request.app).approve(operator, body))
+
+
+@router.get("/imports/{approval_id}/bundle", response_class=Response)
+def import_bundle(approval_id: Hash, request: Request, operator: Operator):
+    return Response(
+        RepositoryImport(request.app).download(operator, approval_id),
+        media_type="application/zip",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="jarvis-source-{approval_id}.zip"',
+            "X-Content-Type-Options": "nosniff",
+        },
     )

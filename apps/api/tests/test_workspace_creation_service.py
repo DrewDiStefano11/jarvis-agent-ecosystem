@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 import pytest
 from alembic import command
@@ -14,6 +15,9 @@ from app.db.models import AuditEventRow, DevelopmentWorkspaceRow, OutboxEventRow
 from app.models.agent_runtime import BeginAttemptCommand, StartAttemptCommand
 from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
 from app.models.workspace_creation import ApproveWorkspaceCreation, CreateWorkspaceRequest
+from app.repositories.process_slots import CapacityUnavailable
+from app.self_build import checkout_driver
+from app.self_build.creation_admission import WorkspaceCreationSlots
 from app.self_build.creation_service import WorkspaceCreationService
 from app.self_build.policy import digest
 from app.source_mutation import history
@@ -1221,13 +1225,95 @@ def test_native_creation_checkpoint_crash_resumes_same_owned_effects(creation, m
     assert len(service.runtime.checkpoints_authorized("run-1", actor)) == 4
 
 
-def test_production_http_creation_requires_separate_operator_and_returns_native_ready(creation):
+def test_checkout_admission_refuses_before_effects_or_intent_and_preserves_authority(
+    creation, monkeypatch
+):
+    app, actor, _, producer, workspace_id, request, _ = creation
+    service = app.state.self_build_creation_service
+    assert service.preview(actor, workspace_id, request.inspection_id) == producer.preview(
+        actor, workspace_id, request.inspection_id
+    )
+    # This is an admission-only test. No platform process or file effect runs.
+    monkeypatch.setattr(checkout_driver, "supports_mutation", lambda: True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("busy checkout admission reached the native producer")
+
+    monkeypatch.setattr(WorkspaceCreationService, "create", forbidden)
+    checkpoints = service.runtime.checkpoints_authorized("run-1", actor)
+    competing = WorkspaceCreationSlots(service.repository.sessions, maximum=1)
+    with competing.hold():
+        with pytest.raises(DomainError) as invalid:
+            service.create(
+                actor, workspace_id, request.model_copy(update={"approval_id": "missing"})
+            )
+        assert invalid.value.code == "SELF_BUILD_APPROVAL_REQUIRED"
+        with pytest.raises(DomainError) as busy:
+            service.create(actor, workspace_id, request)
+        assert busy.value.code == "SELF_BUILD_GIT_CREATION_CAPACITY_BUSY"
+        assert busy.value.status_code == 429
+        assert service.slots.occupied(service.slots.clock()) == 1
+    assert service.slots.occupied(service.slots.clock()) == 0
+    assert service.runtime.checkpoints_authorized("run-1", actor) == checkpoints
+    with service.repository.sessions() as session:
+        assert session.get(DevelopmentWorkspaceRow, workspace_id).creation_json is None
+
+
+def test_checkout_capacity_quarantines_unacknowledged_process_exit(workspace, monkeypatch):
+    app, *_ = workspace
+    slots = app.state.self_build_creation_service.slots
+    with pytest.raises(TimeoutExpired), slots.hold():
+        raise TimeoutExpired("inert Git process", timeout=5)
+    future = slots.clock() + timedelta(hours=1)
+    monkeypatch.setattr(slots, "clock", lambda: future)
+    assert slots.occupied(future) == 1
+    with pytest.raises(DomainError) as busy, slots.hold():
+        pytest.fail("live API process custody was reclaimed after expiry")
+    assert busy.value.code == "SELF_BUILD_GIT_CREATION_CAPACITY_BUSY"
+
+
+def test_checkout_capacity_retries_settled_cleanup_and_does_not_mask_result(workspace, monkeypatch):
+    app, *_ = workspace
+    slots = app.state.self_build_creation_service.slots
+    observation_slots = app.state.github_observation_slots
+    observation = observation_slots.try_acquire(30)
+    assert observation is not None
+    observation_slots.start(observation, 30)
+
+    def unavailable(claim):
+        raise CapacityUnavailable
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(slots, "release_settled", unavailable)
+            with slots.hold():
+                assert slots.occupied(slots.clock()) == 1
+            assert slots.occupied(slots.clock()) == 1
+        with slots.hold():
+            assert slots.occupied(slots.clock()) == 1
+            assert observation_slots.occupied(observation_slots.clock()) == 1
+        assert slots.occupied(slots.clock()) == 0
+    finally:
+        observation_slots.release_settled(observation)
+
+
+def test_production_http_creation_requires_separate_operator_and_returns_native_ready(
+    creation, monkeypatch
+):
     from app.self_build.git_operator_router import router
 
     app, actor, _, _, workspace_id, request, _ = creation
     # Fixture enables remote access after create_app; production startup registers
     # this router only when remote_control_enabled is configured at startup.
     app.include_router(router)
+    slots = app.state.self_build_creation_service.slots
+    create = checkout_driver.CheckoutDriver.create
+
+    def admitted(driver, *args):
+        assert slots.occupied(slots.clock()) == 1
+        return create(driver, *args)
+
+    monkeypatch.setattr(checkout_driver.CheckoutDriver, "create", admitted)
     actor_headers = {"X-Jarvis-Actor-Id": actor.actor_id}
     with TestClient(app, base_url="https://testserver") as client:
         preview = client.post(
@@ -1263,9 +1349,11 @@ def test_production_http_creation_requires_separate_operator_and_returns_native_
         )
         assert result.status_code == 200, result.text
         assert result.json()["data"]["state"] == "ready"
-        observed = client.get(
-            f"/api/self-build/workspaces/{workspace_id}/creation", headers=actor_headers
-        )
+        assert slots.occupied(slots.clock()) == 0
+        with slots.hold():
+            observed = client.get(
+                f"/api/self-build/workspaces/{workspace_id}/creation", headers=actor_headers
+            )
         assert observed.status_code == 200 and observed.json()["data"] == result.json()["data"]
     schema = app.openapi()
     assert "WorkspaceCreationPlan" in schema["components"]["schemas"]
