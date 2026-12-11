@@ -916,3 +916,13 @@ recorded as reported. Both block a required check and call for investigation
 before any correction is proposed. Historical `failed` entries retain their
 original meaning. Observations are read-only and grant no execution or merge
 authority. Default unconfigured publication remains closed.
+
+Authorized post-delivery observation requests use their own durable process-bound slots.
+`JARVIS_GITHUB_OBSERVATION_MAX_CONCURRENCY` defaults to 1 and accepts 1 through
+16. A saturated stage returns `NATIVE_PUBLICATION_OBSERVATION_CAPACITY_BUSY`
+with HTTP 429 before GitHub I/O. A slot is released after synchronous I/O exits.
+After a failed database release, the next authorized request retries the fenced
+cleanup. Across restarts, an expired slot owned by a live process remains
+occupied until settled. `GET /api/system/status` reports slot occupancy as
+`githubObservationCapacity` when trusted observation is configured and the
+reservations can be read. The status measures slots and grants no provider rights.

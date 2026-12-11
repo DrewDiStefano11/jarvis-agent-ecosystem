@@ -463,8 +463,15 @@ def create_app(
     from app.result_review.native_publication_router import (
         router as native_publication_review_router,
     )
+    from app.result_review.post_publication import ObservationSlots
+    from app.result_review.post_publication import (
+        capacity_status as github_observation_capacity_status,
+    )
 
     app.state.native_publication_review_service = NativePublicationReviewService(app)
+    app.state.github_observation_slots = ObservationSlots(
+        session_factory, maximum=settings.github_observation_max_concurrency
+    )
     app.include_router(native_publication_review_router, prefix="/api/results/native-publications")
     if settings.remote_control_enabled:
         app.include_router(
@@ -875,6 +882,9 @@ def create_app(
                 maximumActiveTasks=settings.development_max_active_tasks
             ),
             hostResources=app.state.host_resources.current,
+            githubObservationCapacity=github_observation_capacity_status(
+                app, database_ready=database_reachable and schema_current
+            ),
             inferenceCapacity=app.state.model_router.capacity.snapshot()
             if database_reachable
             and schema_current

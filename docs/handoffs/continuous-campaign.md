@@ -2,6 +2,41 @@
 
 Latest publication/recovery checkpoint: [December 3 final handoff](2026-12-03-publication-checkpoint.md).
 
+## December 11 — capacity, research and benchmark integration
+
+The reviewed post-handoff branch combines four follow-ups with protected
+observation commit `45e6171d1e6a306f5b9a11303a6aa9e26374e226`.
+
+- Operator-triggered post-delivery GitHub reads reserve independent durable
+  slots through the existing idempotency store. System shows occupancy, the
+  configured limit and observation time. A release that loses its database
+  acknowledgement is retried with exact slot ownership. Independent review
+  identified the need for that recovery path.
+- Generic lease selection promotes eligible work waiting 15 minutes to oldest
+  first. Fresher work retains priority order. Dependencies and exact-task
+  eligibility remain authoritative. The negative control restored the
+  starvation failure before the integrated test passed.
+- Reused GitHub evaluation records now prove the exact pinned repository and
+  original audited evidence, including at cache completion and replay. Tests
+  exercise wrong-pin indexing, damaged upstream evidence and replay refusal.
+- The acceptance CLI compares two to eight complete compatible saved benchmark
+  artifacts offline. It reports per-role success counts and primary latency
+  while preserving the declared inference mode, exact model and source identity.
+  This is operator comparison. Router evidence ingestion remains outstanding.
+
+Integrated backend: 242 passed and one live-model case skipped in the lease,
+evaluation, research and triage suite. Native observation, slot recovery,
+inference capacity and remote HTTP: 54 passed. The initial new capacity
+fixture failed when it restarted the same app on a second event loop. The
+corrected fixture uses a single lifespan and checks HTTP saturation plus
+ownership recovery. Ruff lint/format, 4,640-test collection with complete shard
+coverage, frontend typecheck/ESLint/281 Vitest/build and diff checks passed.
+
+Upcoming independent worktrees continue exact model assignment, scoped skill
+evidence and backup recovery. Remaining Tier 1 gates include protected runner
+composition and stage capacity, background CI observation, actionable
+diagnosis and bounded repair linkage, followed by physical host validation.
+
 ## December 11 — PR #185 repair and exact-head observation
 
 - [PR #185](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/185)

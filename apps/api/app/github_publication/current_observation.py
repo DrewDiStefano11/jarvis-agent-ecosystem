@@ -9,9 +9,11 @@ from app.github_publication.journal import PublicationJournal
 from app.github_publication.service import fail
 from app.github_publication.transport import GitHubReader
 
+OBSERVATION_SECONDS = 30
+
 
 def collect_guarded(service, pr_number, approved_base_sha, guard, *, expected_branch=None):
-    deadline = monotonic() + 30
+    deadline = monotonic() + OBSERVATION_SECONDS
 
     class Reader(GitHubReader):
         def pull_request(self, number):

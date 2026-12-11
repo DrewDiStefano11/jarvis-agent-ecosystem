@@ -1,18 +1,23 @@
 """One fresh bounded operator metadata read after the original lease is released."""
 
 from datetime import UTC, datetime
+from threading import Lock
 from time import monotonic
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.errors import DomainError
 from app.db.models import SystemStateRow
-from app.github_publication.current_observation import collect_guarded
+from app.github_publication.current_observation import OBSERVATION_SECONDS, collect_guarded
 from app.github_publication.service import PublicationService
 from app.github_publication.validation_consumer import require_guard
 from app.models.github_publication import PullRequestObservation
 from app.models.native_publication_observation import (
+    GitHubObservationCapacityStatus,
     NativePublicationObservation,
     ObserveNativePublication,
 )
+from app.repositories.process_slots import CapacityUnavailable, DurableProcessSlots
 
 
 def fail(code="NATIVE_PUBLICATION_OBSERVATION_UNAVAILABLE", status=409):
@@ -21,11 +26,58 @@ def fail(code="NATIVE_PUBLICATION_OBSERVATION_UNAVAILABLE", status=409):
     )
 
 
+class ObservationSlots(DurableProcessSlots):
+    def __init__(self, sessions, *, maximum):
+        super().__init__(
+            sessions,
+            command="github.observation.capacity",
+            prefix="github-observation-slot-",
+            maximum=maximum,
+        )
+        self._settled = set()
+        self._cleanup_lock = Lock()
+
+    def reconcile(self):
+        with self._cleanup_lock:
+            for claim in tuple(self._settled):
+                self.release_settled(claim)
+                self._settled.remove(claim)
+
+    def finish(self, claim):
+        with self._cleanup_lock:
+            self._settled.add(claim)
+        self.reconcile()
+
+
+def capacity_status(app, *, database_ready):
+    slots = app.state.github_observation_slots
+    unavailable = GitHubObservationCapacityStatus(maximumConcurrentRequests=slots.maximum)
+    configured = getattr(app.state, "github_publication_service", None)
+    if (
+        not database_ready
+        or getattr(app.state, "remote_control_service", None) is None
+        or type(configured) is not PublicationService
+        or configured.broker is None
+    ):
+        return unavailable
+    observed = slots.clock()
+    try:
+        count = slots.occupied(observed)
+        return GitHubObservationCapacityStatus(
+            status="waiting" if count >= slots.maximum else "available",
+            maximumConcurrentRequests=slots.maximum,
+            occupiedSlots=count,
+            observedAt=observed,
+        )
+    except (CapacityUnavailable, SQLAlchemyError, ValueError, TypeError, KeyError, AttributeError):
+        return unavailable
+
+
 def observe(app, actor, workspace_id, publication_id, request):
     request = ObserveNativePublication.model_validate_json(request.model_dump_json())
     reviews = app.state.native_publication_review_service
     publication = getattr(app.state, "github_publication_service", None)
-    deadline = monotonic() + 30
+    deadline = monotonic() + OBSERVATION_SECONDS
 
     def guard():
         if monotonic() >= deadline:
@@ -69,13 +121,27 @@ def observe(app, actor, workspace_id, publication_id, request):
 
     item = guard()
     plan = item.publication.plan
-    measured = collect_guarded(
-        publication,
-        item.publication.pr_number,
-        plan.approved_base_sha,
-        guard,
-        expected_branch=plan.branch,
-    )
+    slots = app.state.github_observation_slots
+    try:
+        slots.reconcile()
+        claim = slots.try_acquire(OBSERVATION_SECONDS)
+        if claim is None:
+            fail("NATIVE_PUBLICATION_OBSERVATION_CAPACITY_BUSY", 429)
+        try:
+            slots.start(claim, OBSERVATION_SECONDS)
+            measured = collect_guarded(
+                publication,
+                item.publication.pr_number,
+                plan.approved_base_sha,
+                guard,
+                expected_branch=plan.branch,
+            )
+        finally:
+            # Collection is synchronous. The HTTP context has exited before
+            # releasing its slot, including on I/O failures.
+            slots.finish(claim)
+    except CapacityUnavailable:
+        fail("NATIVE_PUBLICATION_OBSERVATION_CAPACITY_UNAVAILABLE", 503)
     guard()
     try:
         measured = PullRequestObservation.model_validate(measured)
@@ -84,7 +150,7 @@ def observe(app, actor, workspace_id, publication_id, request):
             measured.repository_id != plan.repository_id
             or measured.pr_number != item.publication.pr_number
             or measured.approved_base_sha != plan.approved_base_sha
-            or not -5 <= age <= 30
+            or not -5 <= age <= OBSERVATION_SECONDS
         ):
             fail("NATIVE_PUBLICATION_OBSERVATION_INVALID")
     except (ValueError, TypeError, AttributeError):

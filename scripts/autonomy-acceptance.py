@@ -12,9 +12,10 @@ Subcommands:
   existing loopback provider architecture. Requires
   ``JARVIS_MODEL_EXECUTION_MODE=local_only``, an enabled local provider,
   and an installed model. Never downloads models or starts services.
+- ``compare-evaluations``: compare existing compatible model evaluation JSON
+  artifacts by case category. Emits JSON to stdout without running inference.
 
-All output goes to an ignored directory (default ``.local/``); evidence
-files are never committed.
+Evaluation commands write evidence files to an ignored directory by default.
 """
 
 from __future__ import annotations
@@ -42,6 +43,10 @@ from app.core.config import Settings
 from app.model_evaluation.cases import (
     all_cases,
     reference_scripts,
+)
+from app.model_evaluation.comparison import (
+    ComparisonError,
+    compare_evaluation_artifacts,
 )
 from app.model_evaluation.providers import (
     EvaluationUnavailableError,
@@ -190,6 +195,16 @@ def cmd_evaluate_local(args: argparse.Namespace) -> int:
     return 0 if report.cases and all(case.passed for case in report.cases) else 1
 
 
+def cmd_compare_evaluations(args: argparse.Namespace) -> int:
+    try:
+        report = compare_evaluation_artifacts(args.artifacts)
+    except ComparisonError as exc:
+        print(f"comparison unavailable: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
 def cmd_production(args):
     from app.autonomy.evidence import InferenceIdentity
     from app.autonomy.harness import AutonomyHarness
@@ -274,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
     local.add_argument("--allow-repair", action="store_true")
     local.add_argument("--timeout-seconds", type=float, default=120.0)
     local.set_defaults(func=cmd_evaluate_local)
+    compare = sub.add_parser(
+        "compare-evaluations", help="compare existing benchmark artifacts offline"
+    )
+    compare.add_argument("artifacts", nargs="+", type=Path, metavar="BENCHMARK_JSON")
+    compare.set_defaults(func=cmd_compare_evaluations)
     production = sub.add_parser(
         "production",
         help="Run production ports for an explicitly queued task; never grants authority",

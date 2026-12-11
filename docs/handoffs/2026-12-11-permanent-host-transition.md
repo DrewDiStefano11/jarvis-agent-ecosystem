@@ -40,7 +40,7 @@ must be the approved merged revision. This file records a preparation checkpoint
 | Gate | Required action and evidence |
 | --- | --- |
 | Offline controls | Run the installation revision's backend/frontend checks as needed and `scripts/permanent-host-acceptance.py` with no options, then `--fixture-controls`. Preserve each run's evidence. Record fixture outcomes separately from physical acceptance. |
-| Local model | On the permanent host, install or start owner-managed Ollama and run acceptance with `--discover --runtime-diagnostics`. Select the exact installed model, configure `local_only` per the [worker guide](../autonomous-worker.md), and run acceptance with `--local-model --provider ollama --model EXACT_INSTALLED_MODEL`. Compare pass/fail, latency, measured tokens and structured-output reliability for the same case suite and configuration. Record unavailable measurements explicitly. |
+| Local model | On the permanent host, install or start owner-managed Ollama and run acceptance with `--discover --runtime-diagnostics`. Select the exact installed model, configure `local_only` per the [worker guide](../autonomous-worker.md), and run acceptance with `--local-model --provider ollama --model EXACT_INSTALLED_MODEL`. Use [offline benchmark comparison](../autonomy-acceptance.md#compare-existing-benchmark-artifacts-offline) to compare compatible saved runs. Record separately measured tokens and unavailable measurements explicitly. |
 | Ordinary work | After owner approval, enable the worker with an existing scoped actor and stable instance ID. Start with explicitly queued, bounded planning goals. Check independent review, result provenance, retry bounds, zero idle inference, cancellation and the durable emergency stop. Revoke the worker's authority mid-task and verify the attempt cannot commit a result. Restart the API/worker with work in progress and compare original task, run, lease, checkpoint and effect IDs. |
 | Optional verified cloud | Enable separately only after current account/model-specific nonbillable evidence and exact bootstrap approval under [provider configuration](../provider-configuration.md). Exercise budget refusal and quota exhaustion through the guarded path. Keep the paid ceiling at zero. |
 | Protected validation | Complete the protected execution checklist below with an independently approved disposable workload. Require failed-before and passed-after evidence from distinct exact source snapshots and trusted receipts. |
@@ -83,6 +83,7 @@ must be the approved merged revision. This file records a preparation checkpoint
 
 - Begin with `JARVIS_AUTONOMOUS_WORKER_MAX_CONCURRENCY=1`,
   `JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY=1`,
+  `JARVIS_GITHUB_OBSERVATION_MAX_CONCURRENCY=1`,
   `JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS=1`, and scheduler `maximum_active_tasks=1`.
   Admit one approved disposable goal and at most one protected allocation at a
   time during initial acceptance. This operating procedure establishes only the

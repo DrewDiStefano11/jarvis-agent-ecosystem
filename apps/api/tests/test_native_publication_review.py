@@ -409,6 +409,7 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     from app.db.models import TaskLeaseRow
     from app.github_publication.service import PublicationService
     from app.github_publication.transport import RepositoryTarget
+    from app.model_providers.inference_capacity import InferenceCapacity
     from app.models.native_publication_observation import ObserveNativePublication
     from app.result_review import post_publication
     from tests.test_github_publication_readiness import observation
@@ -460,9 +461,23 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     target.state.identity_service.assign_permission(
         reviewer.actor_id, AssignPermissionRequest(effect="allow", **grant)
     )
+    slots = target.state.github_observation_slots
+    inference = InferenceCapacity(target.state.repository.session_factory, resources=lambda: True)
+    inference_claim = inference.try_acquire(30)
+    observation_claim = slots.try_acquire(30)
+    assert inference_claim is not None and observation_claim is not None
+    slots.start(observation_claim, 30)
     before_observe = target.state.agent_runtime_service.repository.load_run(plan.runtime_run_id)
     path = f"/api/results/native-publications/{context.workspace_id}/{publication_id}/observe"
     with TestClient(target, base_url="https://testserver") as client:
+        capacity = client.get("/api/system/status").json()["data"]["githubObservationCapacity"]
+        assert capacity["status"] == "waiting" and capacity["occupiedSlots"] == 1
+        busy = client.post(
+            path, headers={"Authorization": "Bearer " + token}, json=request.model_dump()
+        )
+        assert busy.status_code == 429 and not calls
+        assert busy.json()["error"]["code"] == "NATIVE_PUBLICATION_OBSERVATION_CAPACITY_BUSY"
+        slots.release(observation_claim)
         observed = client.post(
             path, headers={"Authorization": "Bearer " + token}, json=request.model_dump()
         )
@@ -470,6 +485,9 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     assert observed.json()["data"]["execution_authorized"] is False
     assert observed.json()["data"]["current_validation_claimed"] is False
     assert observed.json()["data"]["capacity_released"] is False
+    assert slots.occupied(slots.clock()) == 0
+    assert inference.snapshot().occupiedSlots == 1
+    inference.release(inference_claim)
     assert (
         target.state.agent_runtime_service.repository.load_run(plan.runtime_run_id)
         == before_observe
@@ -547,4 +565,5 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     with pytest.raises(DomainError) as caught:
         post_publication.observe(target, reviewer, context.workspace_id, publication_id, request)
     assert caught.value.code == "NATIVE_PUBLICATION_OBSERVATION_PERMISSION_DENIED"
+    assert slots.occupied(slots.clock()) == 0
     target.state.engine.dispose()
