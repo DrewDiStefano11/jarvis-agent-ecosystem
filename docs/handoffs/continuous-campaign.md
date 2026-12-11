@@ -31,13 +31,17 @@ improvement suite passed all 142 tests. The
 is the new hosted evidence target.
 
 [Draft #187](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/187)
-is published at `1a45d4b0ef43f529792cc1feb4632b23255a349b` on
+is published at `65728fbaa080277730b72bed99cd40181860d66f` on
 `codex/runtime-recovery-20261211`, with tree
-`f235c9ea64e2049a87eeca6e7bff3c356fcc3acd`. Its parent is draft #186 at
-`4f9a4da1b1ca8b7211b76aae2eae69d23e92820f`. Reconcile and revalidate dependent
-drafts in #185, #186, #187 order after each owner merge.
+`ca1525d11238e80e32da8bc80ae158be8568fd5a`. The approved reconciliation
+includes #186's repair and #185's authorization fixes. A final 148-test
+research, verifier and outbox batch passed, supplementing the 86-test outbox,
+persistence, runtime and remote HTTP batch. The reviewed source also defers
+transient SQLite contention on direct startup and manual outbox dispatch.
+Reconcile and revalidate dependent drafts in #185, #186, #187 order after each
+owner merge.
 
-The local `codex/operational-capacity-20261211` candidate extends #187 with
+The `codex/operational-capacity-20261211` candidate extends #187 with
 durable independent publication slots, task-safe publication backpressure,
 read-only GitHub profile startup, CI checkout provenance, structured review
 feedback and authenticated guest recovery evidence. The guest projection
