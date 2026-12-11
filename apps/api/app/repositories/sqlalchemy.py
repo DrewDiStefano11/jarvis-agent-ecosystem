@@ -943,12 +943,20 @@ class SqlAlchemyRepository:
 
     def mark_outbox(self, event_id: str, published: bool, error: str | None = None) -> None:
         with self.session_factory() as session, session.begin():
-            row = session.get(OutboxEventRow, event_id)
-            if row:
-                row.publish_attempt_count += 1
-                row.status = "published" if published else "failed"
-                row.published_at = datetime.now(UTC) if published else None
-                row.last_publish_error = error
+            session.execute(
+                update(OutboxEventRow)
+                .where(
+                    OutboxEventRow.id == event_id,
+                    OutboxEventRow.status.in_(("pending", "failed")),
+                    OutboxEventRow.publish_attempt_count < self.outbox_max_attempts,
+                )
+                .values(
+                    publish_attempt_count=OutboxEventRow.publish_attempt_count + 1,
+                    status="published" if published else "failed",
+                    published_at=datetime.now(UTC) if published else None,
+                    last_publish_error=error,
+                )
+            )
 
     def outbox_pending_count(self) -> int:
         with self.session_factory() as session:
