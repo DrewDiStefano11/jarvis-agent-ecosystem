@@ -62,6 +62,7 @@ def run_diagnostics(
     if deep:
         record(check_functions.check_system_status_contract(ctx))
     record(check_functions.check_database(ctx))
+    record(check_functions.check_host_resources(ctx))
     record(check_functions.check_emergency_stop(ctx))
     record(check_functions.check_frontend(ctx))
     record(check_functions.check_supervisor(ctx))

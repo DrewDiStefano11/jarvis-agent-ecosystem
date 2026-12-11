@@ -104,6 +104,129 @@ def transition(context, record, action, **claims):
     )
 
 
+def test_native_integrity_receipt_uses_real_pinned_source_and_refuses_tamper(context):
+    from datetime import UTC, datetime
+
+    from app.development_validation.evidence import (
+        ReceiptVerifier,
+        assess_receipts,
+        build_execution_plan,
+    )
+    from app.models.validation_journal import JournalOwner
+    from app.validation_runner.collector import NativeIntegrityCollector
+
+    c = context
+    reader = NativeValidationStateReader(c.native, lambda row, session: c.record.command_id)
+    state = reader.capture(c.actor, c.record.workspace_id, c.record.command_id)
+    plan = build_execution_plan(state)
+    with c.native.repository.sessions() as session:
+        row = c.native.repository.lookup(session, c.record.workspace_id)
+        owner = JournalOwner(
+            workspace_id=row.id,
+            task_id=row.task_id,
+            runtime_run_id=row.runtime_run_id,
+            attempt_id=c.record.plan.preparation.plan.proposal.lineage.attempt_id,
+            worker_id=row.worker_id,
+            approval_id="independent-validation-approval",
+            lease_fingerprint=row.lease_fingerprint,
+        )
+    calls = []
+
+    def key():
+        calls.append("key")
+        return b"h" * 32
+
+    collector = NativeIntegrityCollector(
+        reader=reader,
+        collector_id="native-host",
+        key_id="host-key",
+        key_provider=key,
+        authority_check=lambda: calls.append("guard"),
+    )
+    signed = collector.capture(
+        c.actor,
+        owner.workspace_id,
+        plan=plan,
+        owner=owner,
+        command_run_id="native-integrity",
+        started_at=datetime.now(UTC),
+    )
+    measurement = ReceiptVerifier({("native-host", "host-key"): b"h" * 32}).verify(signed)
+    assert measurement.command.gate == "repository_integrity" and measurement.outcome == "passed"
+    assert measurement.code_state_hash == plan.validation.code_state_hash
+    assert measurement.native_observation_digest and measurement.output_bytes == 0
+    assessment = assess_receipts(
+        state,
+        plan,
+        [signed],
+        ReceiptVerifier({("native-host", "host-key"): b"h" * 32}),
+        now=datetime.now(UTC),
+        expected_execution_plan_hash=plan.execution_plan_hash,
+    )
+    assert "repository_integrity" not in assessment.missing and not assessment.ready
+    assert (
+        measurement.resources.cpu_time_ms is None
+        and measurement.resources.peak_memory_bytes is None
+    )
+    assert calls.count("key") == 1
+    foreign = owner.model_copy(update={"worker_id": "foreign-worker"})
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=plan,
+            owner=foreign,
+            command_run_id="native-integrity-foreign",
+            started_at=datetime.now(UTC),
+        )
+    stale = build_execution_plan(state.model_copy(update={"head_sha": "f" * 40}))
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=stale,
+            owner=owner,
+            command_run_id="native-integrity-stale",
+            started_at=datetime.now(UTC),
+        )
+    assert calls.count("key") == 1
+
+    from app.db.models import SystemStateRow
+
+    def stop_during_key_read():
+        calls.append("key")
+        with c.native.repository.sessions.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+        return b"h" * 32
+
+    collector.key_provider = stop_during_key_read
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=plan,
+            owner=owner,
+            command_run_id="native-integrity-stopped",
+            started_at=datetime.now(UTC),
+        )
+    with c.native.repository.sessions.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = False
+    collector.key_provider = key
+    changed = c.target / "source.py"
+    original = changed.read_bytes()
+    changed.write_bytes(original + b"# foreign change\n")
+    with pytest.raises(DomainError):
+        collector.capture(
+            c.actor,
+            owner.workspace_id,
+            plan=plan,
+            owner=owner,
+            command_run_id="native-integrity-tamper",
+            started_at=datetime.now(UTC),
+        )
+    assert calls.count("key") == 2
+
+
 def test_forged_completed_cursor_cannot_create_final_checkpoint(context):
     c = context
     record = c.record
@@ -135,6 +258,72 @@ def test_forged_completed_cursor_cannot_create_final_checkpoint(context):
         == before
     )
     assert c.journal.read(c.actor, record.workspace_id, record.command_id).state == "committed"
+
+
+def test_native_source_capsule_uses_real_complete_inventory_and_preserves_authority(
+    context, monkeypatch
+):
+    from app.db.models import SystemStateRow
+    from app.development_validation.evidence import ReceiptVerifier
+    from app.models.validation_journal import JournalRequest
+    from app.validation_journal.service import ValidationJournalService
+    from app.validation_runner import source_transfer
+    from app.validation_runner.media import build_source_media, receive_source_media
+
+    c = context
+    reader = NativeValidationStateReader(c.native, lambda row, session: c.record.command_id)
+    service = ValidationJournalService(
+        c.app, state_reader=reader, receipt_verifier=ReceiptVerifier({})
+    )
+    operator = c.app.state.remote_control_service.access.authenticate(
+        "Bearer " + "x" * 48, secure_transport=True
+    )
+    plan = service.preview(c.actor, c.record.workspace_id)
+    approval = service.approve(operator, c.record.workspace_id, plan.execution_plan_hash)
+    request = JournalRequest(
+        expected_plan_hash=plan.execution_plan_hash,
+        approval_id=approval.approval_id,
+        worker_id=c.request.worker_id,
+        lease_token=c.request.lease_token,
+    )
+    snapshot = service.prepare(c.actor, c.record.workspace_id, request)
+    transfer = source_transfer.NativeValidationTransfer(journal_service=service, reader=reader)
+    capsule, payload = transfer.freeze(
+        c.actor, c.record.workspace_id, request, snapshot.intent.journal_id
+    )
+    assert capsule.execution_authorized is False and capsule.owner == snapshot.intent.owner
+    assert capsule.execution_plan == snapshot.intent.plan
+    assert (
+        capsule.journal_digest == snapshot.digest
+        and capsule.code_state_hash == plan.validation.code_state_hash
+    )
+    assert tuple(item.path for item in capsule.files) == tuple(
+        item.path for item in c.snapshot.current_inventory
+    )
+    records = source_transfer.receive_payload(capsule, payload, authority_check=lambda: None)
+    assert (
+        next(content for path, mode, content in records if path == "source.py")
+        == (c.target / "source.py").read_bytes()
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+    assert receive_source_media(capsule, medium, authority_check=lambda: None) == payload
+    original_freeze = source_transfer.freeze_payload
+
+    def stop_after_sealing(*args, **kwargs):
+        result = original_freeze(*args, **kwargs)
+        with service.repository.sessions.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+        return result
+
+    monkeypatch.setattr(source_transfer, "freeze_payload", stop_after_sealing)
+    with pytest.raises(DomainError):
+        transfer.freeze(c.actor, c.record.workspace_id, request, snapshot.intent.journal_id)
+    with service.repository.sessions.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = False
+    monkeypatch.setattr(source_transfer, "freeze_payload", original_freeze)
+    (c.target / "foreign.py").write_bytes(b"not part of native source\n")
+    with pytest.raises(DomainError):
+        transfer.freeze(c.actor, c.record.workspace_id, request, snapshot.intent.journal_id)
 
 
 def test_lost_final_ack_reuses_real_checkpoint_and_preserves_original_evidence(

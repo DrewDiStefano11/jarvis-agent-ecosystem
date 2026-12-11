@@ -850,6 +850,167 @@ class AgentRuntimeService:
             events.append(event)
         return self._commit(command, aggregate, events, domain_effects=domain_effects)
 
+    def finalize_native_publication_review(
+        self, command, *, authorize_review, authorize_commit, domain_effects
+    ):
+        """Reserved native review composition, never generic command dispatch.
+
+        The caller must validate source proof and current independent operator
+        rights before replay, and supply the same guard through authorize_commits
+        for durable replay/commit. Domain effects must return the bound receipt;
+        an absent/no-op callback cannot complete a paused run.
+        """
+        from app.models.native_publication_review import (
+            NativePublicationReviewItem,
+            NativePublicationReviewReceipt,
+            ReviewNativePublicationCommand,
+        )
+
+        if (
+            not isinstance(command, ReviewNativePublicationCommand)
+            or not callable(authorize_review)
+            or not callable(authorize_commit)
+            or not callable(domain_effects)
+        ):
+            raise TypeError("Native publication review requires trusted proof and domain effects")
+
+        def checked_proof(value):
+            if not isinstance(value, NativePublicationReviewItem):
+                raise TypeError("Native review authorization must return its bound proof")
+            value = NativePublicationReviewItem.model_validate_json(value.model_dump_json())
+            if (
+                value.task_id != value.publication.plan.task_id
+                or value.publication.plan.runtime_run_id != command.run_id
+                or value.publication.plan.workspace_id != command.workspace_id
+                or value.publication.operation_id != command.publication_id
+                or value.publication.digest != command.expected_publication_digest
+                or value.queue_id != command.expected_queue_id
+                or value.review_proof_digest != command.expected_review_proof_digest
+                or value.review_checkpoint_id != command.expected_checkpoint_id
+                or value.attempt_id != command.expected_attempt_id
+                or value.task_updated_at != command.expected_task_updated_at
+                or value.run_version != command.expected_run_version
+            ):
+                raise ValueError("Native review authorization returned a different proof")
+
+        checked_proof(authorize_review())
+        aggregate = self._load_current(command.run_id)
+        if existing := self._assert_idempotency(command.run_id, command.command_id, command):
+            return existing
+        snapshot = aggregate.snapshot
+        self._ensure_expected_version(snapshot, command.expected_run_version, command)
+        pause = snapshot.pause_reason
+        if (
+            snapshot.state != AgentRunState.PAUSED
+            or pause is None
+            or pause.code != "development_pull_request_review_required"
+            or pause.resume_state != AgentRunState.RUNNING
+            or snapshot.active_attempt_id != command.expected_attempt_id
+            or not any(
+                checkpoint.checkpoint_id == command.expected_checkpoint_id
+                and checkpoint.attempt_id == command.expected_attempt_id
+                and checkpoint.state_reference == "development:" + command.expected_queue_id[:40]
+                and checkpoint.integrity_digest == "sha256:" + command.expected_review_proof_digest
+                and checkpoint.resume_cursor == "native-review"
+                and checkpoint.metadata == pause.metadata
+                for checkpoint in aggregate.checkpoints
+            )
+            or pause.metadata.get("queueId") != command.expected_queue_id
+            or pause.metadata.get("publicationId") != command.publication_id
+            or pause.metadata.get("publicationDigest") != command.expected_publication_digest
+        ):
+            raise InvalidTransitionError(
+                "Run is not awaiting this native PR delivery review.", run_id=command.run_id
+            )
+        event_command = command.model_copy(
+            update={
+                "timestamp": max(
+                    self.utc_clock(), self.repository.list_events(command.run_id)[-1].timestamp
+                )
+            }
+        )
+        if command.decision == "accept":
+            steps = (
+                (
+                    AgentRuntimeEventType.RUN_RESUMED,
+                    {
+                        "target_state": AgentRunState.RUNNING,
+                        "detail": "Operator accepted native PR delivery",
+                    },
+                ),
+                (
+                    AgentRuntimeEventType.ATTEMPT_SUCCEEDED,
+                    {"detail": "Operator accepted native PR delivery"},
+                ),
+                (
+                    AgentRuntimeEventType.RUN_SUCCEEDED,
+                    {"detail": "Operator accepted native PR delivery"},
+                ),
+            )
+        else:
+            cancellation = CancellationRecord(
+                reason_code="operator_native_publication_review",
+                detail="Operator rejected native PR delivery",
+                requester_reference=command.actor_reference,
+                timestamp=event_command.timestamp,
+            )
+            steps = (
+                (
+                    AgentRuntimeEventType.CANCELLATION_REQUESTED,
+                    {"cancellation": cancellation.model_dump(mode="json")},
+                ),
+                (
+                    AgentRuntimeEventType.CANCELLATION_STARTED,
+                    {"detail": "Operator rejected native PR delivery"},
+                ),
+                (
+                    AgentRuntimeEventType.RUN_CANCELLED,
+                    {"detail": "Operator rejected native PR delivery"},
+                ),
+            )
+        current, events = aggregate, []
+        for event_type, payload in steps:
+            event = self._build_event(
+                command=event_command,
+                run_id=command.run_id,
+                attempt_id=current.snapshot.active_attempt_id,
+                event_type=event_type,
+                sequence_number=current.snapshot.event_sequence_number + 1,
+                run_version=current.snapshot.version + 1,
+                payload=payload,
+            )
+            current = apply_event(current, event)
+            events.append(event)
+
+        def checked_effects(session):
+            receipt = domain_effects(session)
+            if not isinstance(receipt, NativePublicationReviewReceipt):
+                raise TypeError("Native review effects must return their persisted bound receipt")
+            receipt = NativePublicationReviewReceipt.model_validate_json(receipt.model_dump_json())
+            if (
+                receipt.run_id != command.run_id
+                or receipt.task_id != snapshot.specification.task_id
+                or receipt.workspace_id != command.workspace_id
+                or receipt.publication_id != command.publication_id
+                or receipt.command_id != command.command_id
+                or receipt.command_hash
+                != stable_hash(command.model_dump(mode="json", exclude_none=False))
+                or receipt.actor_id != command.actor_reference
+                or receipt.decision != command.decision
+                or receipt.queue_id != command.expected_queue_id
+                or receipt.publication_digest != command.expected_publication_digest
+                or receipt.review_proof_digest != command.expected_review_proof_digest
+                or receipt.checkpoint_id != command.expected_checkpoint_id
+                or receipt.attempt_id != command.expected_attempt_id
+            ):
+                raise ValueError("Native review effects returned a different review receipt")
+
+        def checked_commit(session, snapshot):
+            checked_proof(authorize_commit(session, snapshot))
+
+        with self.repository.authorize_commits(checked_commit):
+            return self._commit(command, aggregate, events, domain_effects=checked_effects)
+
     def resume_run(self, command: ResumeAgentRunCommand) -> RuntimeCommandResult:
         aggregate = self._load_current(command.run_id)
         if existing := self._assert_idempotency(command.run_id, command.command_id, command):

@@ -528,13 +528,24 @@ async def test_local_native_configuration_refusal_releases_capacity(native):
 async def test_native_preflight_cancellation_and_timeout_remain_quarantined(
     native, monkeypatch, cancel
 ):
+    import time
+
     from pydantic import SecretStr
 
     from app.model_providers.errors import RequestTimeoutError
     from app.model_providers.openai_compatible import OpenAICompatibleProvider
 
     sessions, _ = native
-    gate = capacity(sessions)
+    gate = InferenceCapacity(sessions, resources=lambda: True, wait_seconds=5)
+    acquire = gate.try_acquire
+
+    def delayed_acquisition(seconds):
+        # Model realistic SQLite/thread scheduling separately from the short
+        # provider deadline. This test must reach preflight before exercising it.
+        time.sleep(0.1)
+        return acquire(seconds)
+
+    monkeypatch.setattr(gate, "try_acquire", delayed_acquisition)
     provider = OpenAICompatibleProvider(
         name="fixture",
         base_url="http://127.0.0.1:11434/v1",
@@ -555,11 +566,16 @@ async def test_native_preflight_cancellation_and_timeout_remain_quarantined(
             timeout_seconds=1 if cancel else 0.02,
         )
     )
-    await asyncio.wait_for(entered.wait(), 2)
-    if cancel:
-        task.cancel()
-    with pytest.raises(asyncio.CancelledError if cancel else RequestTimeoutError):
-        await task
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if cancel:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else RequestTimeoutError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert gate.snapshot().occupiedSlots == 1
 
 

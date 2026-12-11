@@ -413,6 +413,90 @@ class ValidationJournalService:
                 fail("VALIDATION_OWNER_MISMATCH", "Journal belongs to another workspace.")
             return snapshot
 
+    def dispatch_guest_command(
+        self,
+        actor,
+        workspace_id,
+        request,
+        journal_id,
+        *,
+        channel,
+        binding,
+        capsule,
+        key_id,
+        key_provider,
+        boundary_check,
+    ):
+        from app.validation_journal.guest_command import dispatch
+
+        return dispatch(
+            self,
+            actor,
+            workspace_id,
+            request,
+            journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id=key_id,
+            key_provider=key_provider,
+            boundary_check=boundary_check,
+        )
+
+    def receive_guest_observation(
+        self, actor, workspace_id, request, journal_id, *, channel, collector, binding, capsule
+    ):
+        from app.validation_journal.guest_evidence import prepare
+        from app.validation_runner.guest_channel import NativeGuestObservationChannel
+
+        if not isinstance(channel, NativeGuestObservationChannel):
+            fail("GUEST_CHANNEL_UNAVAILABLE", "Protected native result channel required.")
+        # Current native authority/checkpoint and original command before I/O.
+        expected, snapshot = prepare(
+            self, actor, workspace_id, request, journal_id, binding=binding
+        )
+        if snapshot.steps[-1].state == "measured":
+            # One-shot publisher may no longer exist after the receipt was saved.
+            # prepare verified its signature, exact started lineage and current
+            # authority and recovered the native checkpoint. Never read again.
+            measurement = snapshot.steps[-1].receipt.measurement
+            if (
+                measurement.native_observation_digest is None
+                or measurement.guest_binding_digest != digest(expected.model_dump(mode="json"))
+            ):
+                fail("GUEST_OBSERVATION_INVALID", "Recorded result lacks native guest provenance.")
+            return snapshot
+        observation = channel.receive(expected)
+        # The existing consumer repeats current source/lease/stop authorization
+        # after I/O, verifies the HMAC and owns receipt/checkpoint recovery.
+        return self.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            journal_id,
+            collector=collector,
+            binding=expected,
+            capsule=capsule,
+            observation=observation,
+        )
+
+    def consume_guest_observation(
+        self, actor, workspace_id, request, journal_id, *, collector, binding, capsule, observation
+    ):
+        from app.validation_journal.guest_evidence import consume
+
+        return consume(
+            self,
+            actor,
+            workspace_id,
+            request,
+            journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=observation,
+        )
+
     def advance(
         self,
         actor,

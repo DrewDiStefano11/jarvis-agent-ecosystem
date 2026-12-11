@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
@@ -27,6 +28,23 @@ from app.runtime_supervisor.ownership import process_identity
 
 API_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = API_ROOT.parents[1]
+
+
+@pytest.fixture(autouse=True)
+def diagnostic_resources(monkeypatch):
+    """Doctor contract tests must not depend on the CI host's current pressure."""
+    from app.models.host_resources import HostResourceStatus
+
+    monkeypatch.setattr(
+        "app.diagnostics.checks.sample_host_resources",
+        lambda _: HostResourceStatus(
+            status="available",
+            cpuPercent=10.0,
+            availableMemoryBytes=2 * 1024**3,
+            availableStorageBytes=5 * 1024**3,
+            blockers=(),
+        ),
+    )
 
 
 def build_repository(tmp_path: Path) -> Path:

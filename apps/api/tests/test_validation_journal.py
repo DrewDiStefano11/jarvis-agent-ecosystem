@@ -1,6 +1,6 @@
 """Native ownership, append-only journal and conservative crash recovery tests."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -9,12 +9,487 @@ from app.core.errors import DomainError
 from app.db.models import AuditEventRow, OutboxEventRow, SystemStateRow, TaskLeaseRow
 from app.development_validation.evidence import ReceiptVerifier
 from app.models.agent_runtime import BeginAttemptCommand, StartAttemptCommand
+from app.models.identity import AssignPermissionRequest
 from app.models.validation_journal import JournalRequest
 from app.validation_journal.service import ValidationJournalService
 from tests.agent_runtime_testkit import ts
 from tests.test_validation_evidence import KEY, receipt, state
 
 pytest_plugins = ["tests.test_self_build_workspaces"]
+
+
+@pytest.fixture(autouse=True)
+def native_validation_clock(monkeypatch, request):
+    from tests import agent_runtime_testkit, test_self_build_workspaces
+
+    # Persist original native run/event contracts at a coherent current test clock.
+    # Do not rewrite snapshots or weaken the append-only execution-ledger checks.
+    monkeypatch.setattr(
+        agent_runtime_testkit, "BASE_TIME", datetime.now(UTC) - timedelta(seconds=10)
+    )
+    seconds = getattr(request, "param", 3600)
+    if seconds != 3600:
+        make_spec = test_self_build_workspaces.make_spec
+
+        def specification(**kwargs):
+            return make_spec(**kwargs).model_copy(update={"deadline": ts(seconds)})
+
+        monkeypatch.setattr(test_self_build_workspaces, "make_spec", specification)
+
+
+@pytest.mark.parametrize("change", ["lease", "approval", "shorten", "renew"])
+def test_dispatched_guest_deadline_uses_original_native_expirations(
+    authenticated_guest_journal, monkeypatch, change
+):
+    from datetime import timedelta
+
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    now = datetime.now(UTC)
+    lease_end, approval_end = now + timedelta(seconds=30), now + timedelta(seconds=60)
+    if change == "approval":
+        approval_end = now + timedelta(seconds=10)
+    with app.state.repository.session_factory.begin() as session:
+        session.get(TaskLeaseRow, binding["owner"]["task_id"]).expires_at = lease_end
+        event = session.get(AuditEventRow, request.approval_id)
+        payload = dict(event.payload)
+        payload["payload"] = {**payload["payload"], "expiresAt": approval_end.isoformat()}
+        event.payload = payload
+    messages = []
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    monkeypatch.setattr(channel, "send", lambda command, **kwargs: messages.append(command))
+
+    def key():
+        if change in {"shorten", "renew"}:
+            with app.state.repository.session_factory.begin() as session:
+                session.get(TaskLeaseRow, binding["owner"]["task_id"]).expires_at = now + timedelta(
+                    seconds=2 if change == "shorten" else 90
+                )
+        return b"h" * 32
+
+    def dispatch():
+        return service.dispatch_guest_command(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id="host-command",
+            key_provider=key,
+            boundary_check=lambda checked: None,
+        )
+
+    if change == "shorten":
+        with pytest.raises(DomainError):
+            dispatch()
+        assert not messages
+    else:
+        command = dispatch()
+        assert command.execution_deadline == min(lease_end, approval_end)
+        assert command.expires_at <= command.execution_deadline
+        assert len(messages) == 1
+
+
+@pytest.mark.parametrize("native_validation_clock", [5, 90], indirect=True)
+def test_original_run_deadline_caps_or_refuses_guest_execution(
+    native_validation_clock, authenticated_guest_journal, monkeypatch
+):
+    from app.db.models import AgentRuntimeRunRow
+    from app.repositories.task_leases import _utc
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    messages = []
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    monkeypatch.setattr(channel, "send", lambda command, **kwargs: messages.append(command))
+    with app.state.repository.session_factory.begin() as session:
+        session.get(TaskLeaseRow, snapshot.intent.owner.task_id).expires_at = datetime.now(
+            UTC
+        ) + timedelta(seconds=200)
+        end = _utc(session.get(AgentRuntimeRunRow, snapshot.intent.owner.runtime_run_id).deadline)
+
+    def dispatch():
+        return service.dispatch_guest_command(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id="host-command",
+            key_provider=lambda: b"h" * 32,
+            boundary_check=lambda checked: None,
+        )
+
+    if end <= datetime.now(UTC):
+        with pytest.raises(DomainError):
+            dispatch()
+        assert not messages
+    else:
+        assert dispatch().execution_deadline == end
+        assert len(messages) == 1
+
+
+def test_corrupt_dispatch_binding_cannot_hide_a_claim(authenticated_guest_journal, monkeypatch):
+    from copy import deepcopy
+
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    calls = []
+    monkeypatch.setattr(channel, "send", lambda command, **kwargs: calls.append(command))
+    arguments = dict(
+        channel=channel,
+        binding=binding,
+        capsule=capsule,
+        key_id="host-command",
+        key_provider=lambda: b"h" * 32,
+        boundary_check=lambda checked: None,
+    )
+    service.dispatch_guest_command(
+        actor, workspace_id, request, snapshot.intent.journal_id, **arguments
+    )
+    with app.state.repository.session_factory.begin() as session:
+        row = session.scalar(
+            select(AuditEventRow).where(
+                AuditEventRow.event_type == "development_validation.guest_command_dispatch"
+            )
+        )
+        changed = deepcopy(row.payload)
+        changed["payload"]["command"]["binding"]["started_digest"] = "f" * 64
+        changed["payload"]["command"]["binding"]["command_run_id"] = "other-command"
+        row.payload = changed
+    restarted = ValidationJournalService(
+        app, state_reader=service.state_reader, receipt_verifier=service.verifier
+    )
+    with pytest.raises(DomainError):
+        restarted.dispatch_guest_command(
+            actor, workspace_id, request, snapshot.intent.journal_id, **arguments
+        )
+    assert len(calls) == 1
+
+
+def test_competing_guest_dispatchers_claim_once(authenticated_guest_journal, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    _, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    barrier, calls = Barrier(2), []
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+
+    def key():
+        barrier.wait(timeout=30)
+        return b"h" * 32
+
+    def send(command, *, authority_check):
+        authority_check()
+        calls.append(command)
+
+    monkeypatch.setattr(channel, "send", send)
+
+    def dispatch():
+        try:
+            service.dispatch_guest_command(
+                actor,
+                workspace_id,
+                request,
+                snapshot.intent.journal_id,
+                channel=channel,
+                binding=binding,
+                capsule=capsule,
+                key_id="host-command",
+                key_provider=key,
+                boundary_check=lambda checked: None,
+            )
+            return "sent"
+        except DomainError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(dispatch), pool.submit(dispatch)
+        assert sorted([first.result(timeout=60), second.result(timeout=60)]) == [
+            "GUEST_COMMAND_ALREADY_CLAIMED",
+            "sent",
+        ]
+    assert len(calls) == 1
+
+
+def test_guest_dispatch_rollback_does_not_publish_a_partial_claim(
+    authenticated_guest_journal, monkeypatch
+):
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    calls, emit = [], service._emit
+    monkeypatch.setattr(channel, "send", lambda command, **kwargs: calls.append(command))
+
+    def broken_emit(session, actor, task_id, kind, payload):
+        emit(session, actor, task_id, kind, payload)
+        if kind == "guest_command_dispatch":
+            raise RuntimeError("lost transaction")
+
+    monkeypatch.setattr(service, "_emit", broken_emit)
+    arguments = dict(
+        channel=channel,
+        binding=binding,
+        capsule=capsule,
+        key_id="host-command",
+        key_provider=lambda: b"h" * 32,
+        boundary_check=lambda checked: None,
+    )
+    with pytest.raises(RuntimeError, match="lost transaction"):
+        service.dispatch_guest_command(
+            actor, workspace_id, request, snapshot.intent.journal_id, **arguments
+        )
+    with app.state.repository.session_factory() as session:
+        assert (
+            session.scalar(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type == "development_validation.guest_command_dispatch"
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == "development_validation.guest_command_dispatch"
+                )
+            )
+            is None
+        )
+    assert not calls
+    monkeypatch.setattr(service, "_emit", emit)
+    service.dispatch_guest_command(
+        actor, workspace_id, request, snapshot.intent.journal_id, **arguments
+    )
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("attack", ["none", "send_failure", "stop_before", "stop_during"])
+def test_guest_command_dispatch_claim_survives_restart(
+    authenticated_guest_journal, monkeypatch, attack
+):
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    sent = []
+
+    def stop():
+        with app.state.repository.session_factory.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+
+    def send(message, *, authority_check):
+        if attack == "stop_during":
+            stop()
+        authority_check()
+        sent.append(message)
+        if attack == "send_failure":
+            raise OSError("uncertain send")
+
+    monkeypatch.setattr(channel, "send", send)
+
+    def dispatch(target):
+        return target.dispatch_guest_command(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id="host-command",
+            key_provider=lambda: b"h" * 32,
+            boundary_check=lambda checked: None,
+        )
+
+    if attack == "stop_before":
+        stop()
+    if attack == "none":
+        dispatch(service)
+    else:
+        with pytest.raises((DomainError, OSError)):
+            dispatch(service)
+    restarted = ValidationJournalService(
+        app, state_reader=service.state_reader, receipt_verifier=service.verifier
+    )
+    with pytest.raises(DomainError):
+        dispatch(restarted)
+    assert len(sent) == (1 if attack in {"none", "send_failure"} else 0)
+    with app.state.repository.session_factory() as session:
+        events = list(
+            session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type == "development_validation.guest_command_dispatch"
+                )
+            )
+        )
+        outbox = list(
+            session.scalars(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == "development_validation.guest_command_dispatch"
+                )
+            )
+        )
+        assert len(events) == len(outbox) == (0 if attack == "stop_before" else 1)
+
+
+@pytest.mark.parametrize("from_media", [False, True])
+def test_host_command_frame_to_guest_executor_to_native_receipt(
+    authenticated_guest_journal, monkeypatch, tmp_path, from_media
+):
+    import socket
+
+    from app.validation_runner import source_transfer
+    from app.validation_runner.catalog import describe_invocations
+    from app.validation_runner.guest_channel import encode_frame, receive_frame
+    from app.validation_runner.guest_command import (
+        NativeGuestCommandChannel,
+        execute_command,
+        execute_source_media_command,
+    )
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from app.validation_runner.media import build_source_media
+    from tests.guest_evidence_testkit import observations
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, collector = (
+        authenticated_guest_journal
+    )
+    plan, owner = snapshot.intent.plan, snapshot.intent.owner
+    selected = next(i for i in describe_invocations(plan) if i.gate == binding["gate"])
+    executor = object.__new__(ProtectedGuestExecutor)
+    executor.guard = lambda: None
+    executor.source = tmp_path / "operator-fixed-source"
+    measured = []
+    payload = source_transfer.freeze_payload(
+        capsule,
+        [(capsule.files[0].path, capsule.files[0].mode, b"value = 1\n")],
+        authority_check=lambda: None,
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+
+    def imported(root, expected_capsule, expected_payload, *, authority_check):
+        authority_check()
+        assert (
+            root == executor.source and expected_capsule == capsule and expected_payload == payload
+        )
+
+    monkeypatch.setattr(source_transfer, "ensure_linux_guest_source", imported)
+
+    def native_execute(*args, **kwargs):
+        assert args == (plan, capsule, owner, binding["command_run_id"], selected.gate)
+        assert kwargs["execution_deadline"] > datetime.now(UTC)
+        assert not measured
+        measured.append(True)
+        return {"observations": observations(owner, binding["command_run_id"], selected)}
+
+    monkeypatch.setattr(executor, "execute", native_execute)
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    result = []
+
+    def send(command, *, authority_check):
+        authority_check()
+        first, second = socket.socketpair()
+        with first, second:
+            second.sendall(encode_frame(command.model_dump(mode="json")))
+            second.shutdown(socket.SHUT_WR)
+            raw = receive_frame(first, authority_check=authority_check)
+        if from_media:
+            result.append(
+                execute_source_media_command(
+                    raw,
+                    medium,
+                    executor=executor,
+                    enrollment_id=binding["enrollment_id"],
+                    vm_id=binding["vm_id"],
+                    boot_id=binding["boot_id"],
+                    host_keys={("fixture-enrollment", "host-command"): b"h" * 32},
+                    authority_check=authority_check,
+                    binding_check=lambda checked: None,
+                    result_key_id="guest-key",
+                    result_key_provider=lambda: b"g" * 32,
+                )
+            )
+            return
+        result.append(
+            execute_command(
+                raw,
+                executor=executor,
+                binding=binding,
+                plan=plan,
+                capsule=capsule,
+                host_keys={("fixture-enrollment", "host-command"): b"h" * 32},
+                authority_check=authority_check,
+                binding_check=lambda checked: None,
+                result_key_id="guest-key",
+                result_key_provider=lambda: b"g" * 32,
+            )
+        )
+
+    monkeypatch.setattr(channel, "send", send)
+    service.dispatch_guest_command(
+        actor,
+        workspace_id,
+        request,
+        snapshot.intent.journal_id,
+        channel=channel,
+        binding=binding,
+        capsule=capsule,
+        key_id="host-command",
+        key_provider=lambda: b"h" * 32,
+        boundary_check=lambda checked: None,
+    )
+    assert (
+        service.read(actor, workspace_id, snapshot.intent.journal_id).steps[-1].state == "started"
+    )
+    final = service.consume_guest_observation(
+        actor,
+        workspace_id,
+        request,
+        snapshot.intent.journal_id,
+        collector=collector,
+        binding=binding,
+        capsule=capsule,
+        observation=result[0],
+    )
+    assert len(measured) == 1
+    assert final.steps[-1].state == "measured"
+    assert final.steps[-1].receipt.measurement.native_observation_digest
 
 
 @pytest.fixture
@@ -41,6 +516,7 @@ def native_delivery_bundle(journal):
         journal_digest=snapshot.digest,
         native_inventory_digest=digest([file.model_dump(mode="json")]),
         files=[file],
+        include_execution_plan=True,
     )
     registration = StorageRegistration(
         binding=HyperVBinding(
@@ -89,6 +565,84 @@ def test_native_delivery_durable_claim_blocks_restart_replay(native_delivery_bun
     assert effects.uncertain(intent)
     with pytest.raises(DomainError):
         effects.claim(intent)
+
+
+def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
+    native_delivery_bundle, monkeypatch
+):
+    from types import SimpleNamespace as NS
+
+    from app.self_build.native_validation_state import NativeValidationStateReader
+    from app.validation_runner import source_transfer
+
+    app, effects, registration, original, plan = native_delivery_bundle
+    service, actor, workspace_id, request = (
+        effects.service,
+        effects.actor,
+        effects.workspace_id,
+        effects.request,
+    )
+    initial = service.read(actor, workspace_id, effects.journal_id)
+    current = initial
+    command = plan.commands[0]
+    for kind in ("step_intent", "step_started"):
+        current = service.advance(
+            actor,
+            workspace_id,
+            request,
+            effects.journal_id,
+            expected_sequence=current.sequence,
+            kind=kind,
+            gate=command.gate,
+            command_run_id="started-before-transfer",
+        )
+    native = NS(app=app, preparation=NS(workspace=service.workspace))
+    reader = NativeValidationStateReader(native, lambda row, session: "original-native-command")
+    owner = initial.intent.owner
+    lineage = NS(
+        actor_id=actor.actor_id,
+        runtime_run_id=owner.runtime_run_id,
+        attempt_id=owner.attempt_id,
+        worker_id=owner.worker_id,
+    )
+    proposal = NS(lineage=lineage)
+    preparation = NS(plan=NS(proposal=proposal))
+    inventory = tuple(
+        NS(
+            path=file.path,
+            identity=NS(mode=file.mode, sha256=file.content_digest, byte_count=file.byte_count),
+        )
+        for file in original.files
+    )
+    history = NS(
+        current=NS(plan=NS(preparation=preparation)),
+        source_snapshot=NS(current_inventory=inventory),
+    )
+
+    def capture(actor, workspace, command, *, finalize=None):
+        return (
+            plan.code_state
+            if finalize is None
+            else finalize(plan.code_state, history, None, lambda: None)
+        )
+
+    monkeypatch.setattr(reader, "capture", capture)
+    service.state_reader = reader
+
+    # Only the native byte-inspection boundary is stubbed here; the separate
+    # disposable Git test covers it. Journal/delivery/checkpoints remain real.
+    def exported(root, capsule, checked_plan, **kwargs):
+        kwargs["authority_check"](root, capsule)
+        return b"frozen-native-payload"
+
+    monkeypatch.setattr(source_transfer, "export_snapshot", exported)
+    transfer = source_transfer.NativeValidationTransfer(journal_service=service, reader=reader)
+    capsule, payload = transfer.freeze(actor, workspace_id, request, effects.journal_id)
+    assert capsule.journal_digest == initial.digest and capsule == original
+    assert payload == b"frozen-native-payload"
+    intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+    effects.require_acknowledged(intent)
+    assert intent.capsule_digest == original.capsule_digest
 
 
 def test_native_delivery_real_checkpoint_and_outbox_unmeasured_observation(native_delivery_bundle):
@@ -401,6 +955,269 @@ def entries(app):
                 .order_by(AuditEventRow.sequence_number)
             )
         )
+
+
+@pytest.fixture
+def authenticated_guest_journal(journal):
+    from hashlib import sha256
+
+    from app.development_validation.planner import digest
+    from app.models.development_validation import FileChange
+    from app.models.validation_isolation import CapsuleFile
+    from app.validation_runner.catalog import describe_invocations
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+    from app.validation_runner.isolation import build_capsule
+    from tests.guest_evidence_testkit import observations
+
+    app, actor, operator, old_service, workspace_id, old_request = journal
+    file = CapsuleFile(
+        path="apps/api/app/example.py",
+        mode="100644",
+        content_digest=sha256(b"value = 1\n").hexdigest(),
+        byte_count=10,
+    )
+
+    def reader(row, session):
+        return old_service.state_reader(row, session).model_copy(
+            update={
+                "changes": (
+                    FileChange(
+                        path=file.path,
+                        before_hash=None,
+                        before_mode=None,
+                        after_hash=file.content_digest,
+                        after_mode=file.mode,
+                    ),
+                )
+            }
+        )
+
+    service = ValidationJournalService(
+        app, state_reader=reader, receipt_verifier=old_service.verifier
+    )
+    plan = service.preview(actor, workspace_id)
+    approval = service.approve(operator, workspace_id, plan.execution_plan_hash)
+    request = old_request.model_copy(
+        update={"expected_plan_hash": plan.execution_plan_hash, "approval_id": approval.approval_id}
+    )
+    snapshot = service.prepare(actor, workspace_id, request)
+    capsule = build_capsule(
+        plan,
+        owner=snapshot.intent.owner,
+        journal_digest=snapshot.digest,
+        native_inventory_digest=digest([file.model_dump(mode="json")]),
+        files=[file],
+        include_execution_plan=True,
+    )
+    selected = describe_invocations(plan)[0]
+    command_run = "authenticated-command"
+    for kind in ("step_intent", "step_started"):
+        snapshot = advance(
+            service,
+            actor,
+            workspace_id,
+            request,
+            snapshot,
+            kind,
+            gate=selected.gate,
+            command_run_id=command_run,
+        )
+    binding = dict(
+        enrollment_id="fixture-enrollment",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        boot_id="aaaaaaaa-1234-1234-1234-123456789abc",
+        owner=snapshot.intent.owner.model_dump(mode="json"),
+        journal_id=snapshot.intent.journal_id,
+        started_digest=snapshot.digest,
+        capsule_digest=capsule.capsule_digest,
+        execution_plan_hash=plan.execution_plan_hash,
+        command_run_id=command_run,
+        gate=selected.gate,
+        invocation_digest=selected.invocation_digest,
+    )
+    signed = seal_observations(
+        binding,
+        observations(snapshot.intent.owner, command_run, selected),
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="key-1",
+        key_provider=lambda: KEY,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    return app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector
+
+
+def test_authenticated_guest_result_recovers_after_native_checkpoint_ack_loss(
+    authenticated_guest_journal, monkeypatch
+):
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    acknowledge = service.acknowledge
+
+    def lost_ack(*args):
+        if args[-1].steps and args[-1].steps[-1].state == "measured":
+            raise RuntimeError("lost native acknowledgement")
+        return acknowledge(*args)
+
+    monkeypatch.setattr(service, "acknowledge", lost_ack)
+    with pytest.raises(RuntimeError, match="lost native acknowledgement"):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=signed,
+        )
+    stored = service.read(actor, workspace_id, snapshot.intent.journal_id)
+    assert stored.steps[-1].receipt.measurement.outcome == "passed"
+    count = len(entries(app))
+    restarted = ValidationJournalService(
+        app, state_reader=service.state_reader, receipt_verifier=service.verifier
+    )
+
+    def do_not_resign():
+        raise AssertionError("recovery must retain the original authenticated receipt")
+
+    collector.key_provider = do_not_resign
+    recovered = restarted.consume_guest_observation(
+        actor,
+        workspace_id,
+        request,
+        snapshot.intent.journal_id,
+        collector=collector,
+        binding=binding,
+        capsule=capsule,
+        observation=signed,
+    )
+    assert recovered == stored and len(entries(app)) == count
+    assert restarted._checkpoint(actor, recovered)[0] is not None
+
+
+@pytest.mark.parametrize("attack", ["signature", "started", "stop", "boundary"])
+def test_guest_result_refusal_retains_native_started_intent(authenticated_guest_journal, attack):
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    if attack == "signature":
+        signed = signed.model_copy(update={"authentication_tag": "0" * 64})
+    elif attack == "started":
+        binding = {**binding, "started_digest": "f" * 64}
+    elif attack == "stop":
+        with service.repository.sessions.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+    else:
+
+        def revoked(checked):
+            raise DomainError("GUEST_BOUNDARY_REVOKED", "Boundary enrollment was revoked.", 409)
+
+        collector.boundary_check = revoked
+    count = len(entries(app))
+    with pytest.raises(DomainError):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=signed,
+        )
+    assert len(entries(app)) == count
+    assert service.read(actor, workspace_id, snapshot.intent.journal_id) == snapshot
+    if attack == "signature":
+        recovered = service.reconcile(actor, workspace_id, request, snapshot.intent.journal_id)
+        assert recovered.steps[-1].state == "uncertain" and recovered.steps[-1].receipt is None
+
+
+def test_guest_recovery_rejects_a_second_native_execution_identity(authenticated_guest_journal):
+    from app.validation_runner.guest_evidence import seal_observations
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    measured = service.consume_guest_observation(
+        actor,
+        workspace_id,
+        request,
+        snapshot.intent.journal_id,
+        collector=collector,
+        binding=binding,
+        capsule=capsule,
+        observation=signed,
+    )
+    changed = signed.model_dump(mode="json")["observations"]
+    changed[0]["invocation_id"] = "f" * 32
+    changed[0]["pid"] += 1
+    other = seal_observations(
+        binding,
+        changed,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    )
+    count = len(entries(app))
+    with pytest.raises(DomainError):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=other,
+        )
+    assert service.read(actor, workspace_id, snapshot.intent.journal_id) == measured
+    assert len(entries(app)) == count
+
+
+@pytest.mark.parametrize("revocation", ["stop", "boundary"])
+def test_guest_result_rechecks_revocation_during_host_signing(
+    authenticated_guest_journal, revocation
+):
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    active = [True]
+
+    def boundary(checked):
+        if not active[0]:
+            raise DomainError("GUEST_BOUNDARY_REVOKED", "Boundary enrollment was revoked.", 409)
+
+    def key():
+        if revocation == "stop":
+            with service.repository.sessions.begin() as session:
+                session.get(SystemStateRow, 1).emergency_stop = True
+        else:
+            active[0] = False
+        return KEY
+
+    collector.boundary_check, collector.key_provider = boundary, key
+    count = len(entries(app))
+    with pytest.raises(DomainError):
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+            observation=signed,
+        )
+    assert len(entries(app)) == count
+    assert service.read(actor, workspace_id, snapshot.intent.journal_id) == snapshot
 
 
 def advance(service, actor, workspace_id, request, snapshot, kind, **fields):
@@ -1442,3 +2259,714 @@ def test_tampered_verdict_cannot_be_returned_as_durable_evidence(journal):
     with pytest.raises(DomainError) as failure:
         service.read_verdict(actor, workspace_id, final.intent.journal_id)
     assert failure.value.code == "VALIDATION_VERDICT_INVALID"
+
+
+@pytest.mark.parametrize("attack", ["none", "ack_loss", "tamper", "stop_before", "stop_during"])
+def test_guest_channel_to_authenticated_native_journal(
+    authenticated_guest_journal, monkeypatch, attack
+):
+    import socket
+
+    from app.validation_runner.guest_channel import (
+        NativeGuestObservationChannel,
+        encode_frame,
+        receive_frame,
+    )
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
+        authenticated_guest_journal
+    )
+    channel = NativeGuestObservationChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    calls = []
+
+    def stop():
+        with app.state.repository.session_factory.begin() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+
+    def receive(expected):
+        assert expected.model_dump(mode="json") == binding
+        assert not calls, "one-shot publisher cannot be read twice"
+        calls.append(True)
+        value = signed.model_dump(mode="json")
+        if attack == "tamper":
+            value["authentication_tag"] = "0" * 64
+        first, second = socket.socketpair()
+        with first, second:
+            second.sendall(encode_frame(value))
+            second.shutdown(socket.SHUT_WR)
+            value = receive_frame(first, authority_check=lambda: None)
+        if attack == "stop_during":
+            stop()
+        return value
+
+    monkeypatch.setattr(channel, "receive", receive)
+    if attack == "stop_before":
+        stop()
+
+    def consume():
+        return service.receive_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+        )
+
+    if attack in {"none", "ack_loss"}:
+        if attack == "ack_loss":
+            acknowledge = service.acknowledge
+
+            def lost_ack(*args):
+                if args[-1].steps and args[-1].steps[-1].state == "measured":
+                    raise RuntimeError("lost channel receipt acknowledgement")
+                return acknowledge(*args)
+
+            monkeypatch.setattr(service, "acknowledge", lost_ack)
+            with pytest.raises(RuntimeError, match="lost channel receipt"):
+                consume()
+            service = ValidationJournalService(
+                app, state_reader=service.state_reader, receipt_verifier=service.verifier
+            )
+        measured = consume()
+        assert measured.steps[-1].receipt.measurement.native_observation_digest
+        assert measured.steps[-1].state == "measured"
+        assert consume().steps[-1].receipt == measured.steps[-1].receipt
+        for field, changed in (
+            ("vm_id", "bbbbbbbb-1234-1234-1234-123456789abc"),
+            ("boot_id", "bbbbbbbb-1234-1234-1234-123456789abc"),
+            ("enrollment_id", "other-enrollment"),
+            ("capsule_digest", "b" * 64),
+            ("invocation_digest", "b" * 64),
+        ):
+            with pytest.raises(DomainError):
+                service.receive_guest_observation(
+                    actor,
+                    workspace_id,
+                    request,
+                    snapshot.intent.journal_id,
+                    channel=channel,
+                    collector=collector,
+                    binding={**binding, field: changed},
+                    capsule=capsule,
+                )
+        assert len(calls) == 1
+    else:
+        with pytest.raises(DomainError):
+            consume()
+        assert len(calls) == (0 if attack == "stop_before" else 1)
+
+
+@pytest.mark.parametrize("attack", ["none", "peer", "binding", "wildcard"])
+def test_native_hyperv_observation_channel_fixed_target(
+    authenticated_guest_journal, monkeypatch, attack
+):
+    import socket
+    from types import SimpleNamespace
+
+    from app.models.guest_observation import GuestCommandBinding
+    from app.validation_runner import guest_channel as wire
+
+    *_, binding, signed, _collector = authenticated_guest_journal
+    first, second = socket.socketpair()
+    target = (str(signed.binding.vm_id), wire.SERVICE_ID)
+    calls = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            first.close()
+
+        def settimeout(self, seconds):
+            first.settimeout(seconds)
+
+        def connect(self, address):
+            calls.append(address)
+
+        def getpeername(self):
+            return ("foreign", wire.SERVICE_ID) if attack == "peer" else target
+
+        def recv(self, size):
+            return first.recv(size)
+
+    with first, second:
+        value = signed.model_dump(mode="json")
+        if attack == "binding":
+            value["binding"]["boot_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+        second.sendall(wire.encode_frame(value))
+        second.shutdown(socket.SHUT_WR)
+        monkeypatch.setattr(wire, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(socket, "AF_HYPERV", 34, raising=False)
+        monkeypatch.setattr(socket, "HV_PROTOCOL_RAW", 1, raising=False)
+
+        def create(family, kind, protocol):
+            assert (family, kind, protocol) == (34, socket.SOCK_STREAM, 1)
+            return Connection()
+
+        monkeypatch.setattr(socket, "socket", create)
+        transport = wire.NativeGuestObservationChannel(
+            authority_check=lambda: None, boundary_check=lambda checked: None
+        )
+        if attack == "wildcard":
+            binding = GuestCommandBinding.model_validate(binding).model_copy(
+                update={"vm_id": "00000000-0000-0000-0000-000000000000"}
+            )
+        if attack == "none":
+            assert transport.receive(binding) == signed
+        else:
+            with pytest.raises(DomainError):
+                transport.receive(binding)
+        assert calls == ([] if attack == "wildcard" else [target])
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_native_guest_publishes_only_signed_observation_to_host(
+    authenticated_guest_journal, monkeypatch, foreign
+):
+    import socket
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_channel as wire
+
+    *_, signed, _collector = authenticated_guest_journal
+    first, second = socket.socketpair()
+    calls = []
+
+    class Listener:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def bind(self, address):
+            calls.append(address)
+
+        def listen(self, size):
+            assert size == 1
+
+        def settimeout(self, seconds):
+            assert 0 < seconds <= 0.1
+
+        def accept(self):
+            return first, (99 if foreign else 2, 3000)
+
+    with first, second:
+        monkeypatch.setattr(wire, "os", SimpleNamespace(geteuid=lambda: 0))
+        monkeypatch.setattr(wire, "sys", SimpleNamespace(platform="linux"))
+        for name, value in (
+            ("AF_VSOCK", 40),
+            ("VMADDR_CID_ANY", 0xFFFFFFFF),
+            ("VMADDR_CID_HOST", 2),
+        ):
+            monkeypatch.setattr(socket, name, value, raising=False)
+
+        def create(family, kind, protocol):
+            assert (family, kind, protocol) == (40, socket.SOCK_STREAM, 0)
+            return Listener()
+
+        monkeypatch.setattr(socket, "socket", create)
+        if foreign:
+            with pytest.raises(DomainError):
+                wire.publish_guest_observation(signed, authority_check=lambda: None)
+        else:
+            wire.publish_guest_observation(signed, authority_check=lambda: None)
+            assert wire.receive_frame(second, authority_check=lambda: None) == signed.model_dump(
+                mode="json"
+            )
+        assert calls == [(0xFFFFFFFF, wire.PORT)]
+
+
+@pytest.fixture
+def containment_bundle(native_delivery_bundle):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app.db.models import IdentityPermissionRow
+    from app.models.agent_runtime import (
+        ClaimAgentRunCommand,
+        CreateAgentRunCommand,
+        QueueAgentRunCommand,
+    )
+    from app.models.domain import Task
+    from app.models.identity import CreatePermissionRequest
+    from app.models.validation_cleanup import MaintenanceRequest, RegisteredValidationVm
+    from app.validation_journal.containment import MAINTENANCE_PERMISSION, OwnedVmContainmentService
+    from app.validation_runner.hyper_v import NativeHyperVAdapter, NativeHyperVTransport
+    from tests.agent_runtime_testkit import make_spec
+    from tests.test_agent_runtime_authorization import create_actor
+
+    app, delivery, registration, _, _ = native_delivery_bundle
+    now = datetime.now(UTC)
+    task = Task(
+        id="task-maintenance",
+        title="Stop owned validation VM",
+        description="Bounded maintenance only",
+        request="Stop the enrolled VM; no execution or cleanup",
+        createdBy="operator",
+        createdAt=now,
+        updatedAt=now,
+    )
+    with app.state.task_leases._write() as session:
+        app.state.repository._insert_created_task(session, task)
+    actor_id = create_actor(app, "maintenance-worker")
+    with app.state.repository.session_factory() as session:
+        permissions = list(
+            session.scalars(
+                select(IdentityPermissionRow).where(
+                    IdentityPermissionRow.stable_key.like("runtime.%")
+                )
+            )
+        )
+    for permission in permissions:
+        app.state.identity_service.assign_permission(
+            actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=task.id,
+            ),
+        )
+    runtime = app.state.agent_runtime_service
+    actor = runtime.authenticate_actor(actor_id)
+    operator = app.state.remote_control_service.access.authenticate(
+        "Bearer " + "x" * 48, secure_transport=True
+    )
+    permission = app.state.identity_service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key=MAINTENANCE_PERMISSION,
+            display_name="Stop original owned validation VM",
+            resource_type="task",
+            action="stop_owned_validation_vm",
+        ),
+    )
+    scope = dict(
+        permission_id=permission.id, resource_type="task", resource_id=registration.owner.task_id
+    )
+    grants = []
+    for principal in (actor, operator):
+        grants.append(
+            app.state.identity_service.assign_permission(
+                principal.actor_id, AssignPermissionRequest(effect="allow", **scope)
+            )
+        )
+    worker = app.state.task_leases.register_worker("maintenance", "maintenance", lease_seconds=600)
+    lease = app.state.task_leases.acquire_task(worker.id, task_id=task.id, lease_seconds=600)[1]
+    spec = make_spec(run_id="maintenance-run", task_id=task.id, agent_id=actor_id)
+    commands = (
+        CreateAgentRunCommand(
+            specification=spec,
+            command_id="maintenance-create",
+            expected_run_version=0,
+            timestamp=ts(0),
+        ),
+        QueueAgentRunCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-queue",
+            expected_run_version=1,
+            timestamp=ts(1),
+        ),
+        ClaimAgentRunCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-claim",
+            expected_run_version=2,
+            timestamp=ts(2),
+            executor_reference=worker.id,
+        ),
+        BeginAttemptCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-begin",
+            expected_run_version=3,
+            timestamp=ts(3),
+            executor_reference=worker.id,
+        ),
+    )
+    for command in commands:
+        result = runtime.handle_authorized(command, actor)
+    runtime.handle_authorized(
+        StartAttemptCommand(
+            run_id=spec.run_id,
+            command_id="maintenance-start",
+            expected_run_version=result.snapshot.version,
+            timestamp=ts(4),
+            attempt_id=result.snapshot.active_attempt_id,
+        ),
+        actor,
+    )
+    request = MaintenanceRequest(
+        task_id=task.id, run_id=spec.run_id, worker_id=worker.id, lease_token=lease.leaseToken
+    )
+    record = RegisteredValidationVm(registration=registration, journal_id=delivery.journal_id)
+    registry = {"enrolled-1": record}
+    calls, mode = [], {"failure": False, "state": "running", "script_digest": "b" * 64}
+
+    def factory(guard):
+        transport = NativeHyperVTransport(
+            executable=Path("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
+            executable_digest="a" * 64,
+            script=Path("C:/protected/control.ps1"),
+            script_digest=mode["script_digest"],
+            system_root=Path("C:/Windows"),
+            authority_check=guard,
+        )
+
+        def invoke(binding, operation, **kwargs):
+            guard(binding, operation)
+            calls.append(operation)
+            if operation == "stop":
+                if mode["failure"]:
+                    if mode["failure"] == "lost-ack":
+                        mode["state"] = "off"
+                    raise DomainError("HYPERV_EFFECT_UNCERTAIN", "Fixture native stop failed", 409)
+                mode["state"] = "off"
+            guard(binding, operation)
+            return dict(
+                vmId=str(binding.vm_id),
+                ownershipDigest=binding.ownership_digest,
+                hostMachineGuid=str(binding.host_machine_guid),
+                observedAt=datetime.now(UTC).isoformat(),
+                state=mode["state"],
+                memoryAssignedBytes=0,
+                memoryStartupBytes=2147483648,
+                cpuCount=1,
+                hostVmUptimeSeconds=0,
+                hostCpuUsagePercent=0,
+                connectedNetworkAdapters=0,
+                checkpointCount=0,
+                dynamicMemory=False,
+                automaticStart="nothing",
+            )
+
+        transport.invoke = invoke
+        return NativeHyperVAdapter(transport, authority_check=guard)
+
+    service = OwnedVmContainmentService(
+        app,
+        journal_service=delivery.service,
+        registration_lookup=lambda key, session: registry[key],
+        adapter_factory=factory,
+    )
+    return SimpleNamespace(
+        app=app,
+        service=service,
+        actor=actor,
+        operator=operator,
+        request=request,
+        record=record,
+        registry=registry,
+        calls=calls,
+        mode=mode,
+        scope=scope,
+    )
+
+
+def approve_containment(bundle):
+    plan = bundle.service.preview(bundle.actor, "enrolled-1", bundle.request)
+    approval = bundle.service.approve(
+        bundle.operator, bundle.actor, "enrolled-1", bundle.request, plan.plan_hash
+    )
+    return plan, approval
+
+
+def test_owned_containment_uses_distinct_preapproved_native_checkpoint_during_stop(
+    containment_bundle,
+):
+    b = containment_bundle
+    plan, approval = approve_containment(b)
+    intent = b.service.prepare(b.actor, b.request, approval.approval_id)
+    assert intent.kind == "intent"
+    with b.app.state.repository.session_factory.begin() as session:
+        session.get(TaskLeaseRow, b.record.registration.owner.task_id).expires_at = datetime.now(
+            UTC
+        ) - timedelta(seconds=1)
+        session.get(SystemStateRow, 1).emergency_stop = True
+    result = b.service.stop(b.actor, b.request, approval.approval_id)
+    assert result.kind == "observed" and result.observation.state == "off"
+    assert not result.capacity_released and not result.runtime_completion_acknowledged
+    assert b.calls == ["stop", "inspect"]
+    assert b.service.stop(b.actor, b.request, approval.approval_id) == result
+    with b.app.state.repository.session_factory() as session:
+        audits = list(
+            session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type == "development_validation.containment_entry"
+                )
+            )
+        )
+        outbox = list(
+            session.scalars(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == "development_validation.containment_entry"
+                )
+            )
+        )
+    assert len(audits) == len(outbox) == 3
+    assert b.request.lease_token not in str([r.payload for r in audits])
+    assert not hasattr(b.app.state, "owned_vm_containment")
+
+
+@pytest.mark.parametrize(
+    "loss", ["lease", "approval", "permission", "operator", "registry", "foreign-request"]
+)
+def test_owned_containment_refuses_expired_revoked_or_substituted_authority(
+    containment_bundle, monkeypatch, loss
+):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    if loss == "lease":
+        with b.app.state.repository.session_factory.begin() as session:
+            session.get(TaskLeaseRow, b.request.task_id).expires_at = datetime.now(UTC) - timedelta(
+                seconds=1
+            )
+    elif loss == "approval":
+        from app.validation_journal import containment
+
+        future = datetime.now(UTC) + timedelta(seconds=301)
+
+        class ExpiredClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return future
+
+        monkeypatch.setattr(containment, "datetime", ExpiredClock)
+    elif loss in {"permission", "operator"}:
+        principal = b.actor if loss == "permission" else b.operator
+        b.app.state.identity_service.assign_permission(
+            principal.actor_id, AssignPermissionRequest(effect="deny", **b.scope)
+        )
+    elif loss == "registry":
+        from uuid import UUID
+
+        registration = b.record.registration
+        foreign = registration.model_copy(
+            update={
+                "binding": registration.binding.model_copy(
+                    update={"vm_id": UUID("11111111-2222-3333-4444-555555555555")}
+                )
+            }
+        )
+        b.registry["enrolled-1"] = b.record.model_copy(update={"registration": foreign})
+    else:
+        b.request = b.request.model_copy(
+            update={"worker_id": b.record.registration.owner.worker_id}
+        )
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_uncertain_restart_inspects_without_stop_replay(containment_bundle):
+    from app.validation_journal.containment import OwnedVmContainmentService
+
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["failure"] = True
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop"]
+    reopened = OwnedVmContainmentService(
+        b.app,
+        journal_service=b.service.journal,
+        registration_lookup=b.service.registration_lookup,
+        adapter_factory=b.service.adapter_factory,
+    )
+    with pytest.raises(DomainError):
+        reopened.stop(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop"]
+    with pytest.raises(DomainError):
+        reopened.reconcile(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop", "inspect"]
+    b.mode["state"] = "off"
+    result = reopened.reconcile(b.actor, b.request, approval.approval_id)
+    assert result.kind == "reconciled" and not result.capacity_released
+    assert b.calls == ["stop", "inspect", "inspect"]
+
+
+def test_owned_containment_cannot_create_new_authority_or_checkpoint_after_stop(containment_bundle):
+    b = containment_bundle
+    plan, approval = approve_containment(b)
+    with b.app.state.repository.session_factory.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = True
+    with pytest.raises(DomainError):
+        b.service.prepare(b.actor, b.request, approval.approval_id)
+    with pytest.raises(DomainError):
+        b.service.approve(b.operator, b.actor, "enrolled-1", b.request, plan.plan_hash)
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_lost_stop_ack_reopens_real_application_without_resend(
+    containment_bundle,
+):
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from app.main import create_app
+    from app.remote_control.access import RemoteControlAccess
+    from app.validation_journal.containment import OwnedVmContainmentService
+
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["failure"] = "lost-ack"
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert b.mode["state"] == "off" and b.calls == ["stop"]
+    reopened = create_app(database_url=b.app.state.settings.database_url)
+    try:
+        reopened.state.remote_control_service = SimpleNamespace(
+            access=RemoteControlAccess(
+                reopened.state.identity_service, b.operator.actor_id, SecretStr("x" * 48)
+            )
+        )
+        journal = ValidationJournalService(
+            reopened,
+            state_reader=b.service.journal.state_reader,
+            receipt_verifier=b.service.journal.verifier,
+        )
+        service = OwnedVmContainmentService(
+            reopened,
+            journal_service=journal,
+            registration_lookup=b.service.registration_lookup,
+            adapter_factory=b.service.adapter_factory,
+        )
+        result = service.reconcile(b.actor, b.request, approval.approval_id)
+        assert result.kind == "reconciled" and result.observation.state == "off"
+        assert b.calls == ["stop", "inspect"]
+        assert not result.runtime_completion_acknowledged and not result.capacity_released
+    finally:
+        reopened.state.engine.dispose()
+
+
+def test_owned_containment_intent_ack_loss_cannot_gain_checkpoint_during_stop(
+    containment_bundle, monkeypatch
+):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    original = b.service.runtime.handle_authorized
+
+    def fail_checkpoint(*args, **kwargs):
+        raise DomainError("FIXTURE_CHECKPOINT_LOST", "Native ack unavailable", 409)
+
+    monkeypatch.setattr(b.service.runtime, "handle_authorized", fail_checkpoint)
+    with pytest.raises(DomainError):
+        b.service.prepare(b.actor, b.request, approval.approval_id)
+    monkeypatch.setattr(b.service.runtime, "handle_authorized", original)
+    with b.app.state.repository.session_factory.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = True
+    with pytest.raises(DomainError):
+        b.service.prepare(b.actor, b.request, approval.approval_id)
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_corrupt_effect_selector_cannot_hide_uncertain_claim(containment_bundle):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["failure"] = True
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    with b.app.state.repository.session_factory.begin() as session:
+        rows = list(
+            session.scalars(
+                select(AuditEventRow)
+                .where(AuditEventRow.event_type == "development_validation.containment_entry")
+                .order_by(AuditEventRow.sequence_number)
+            )
+        )
+        event = rows[-1]
+        payload = dict(event.payload)
+        event.payload = {
+            **payload,
+            "payload": {**payload["payload"], "effectId": "foreign-selector"},
+        }
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    with pytest.raises(DomainError):
+        b.service.reconcile(b.actor, b.request, approval.approval_id)
+    assert b.calls == ["stop"]
+
+
+def test_owned_containment_native_transport_policy_is_part_of_exact_approval(containment_bundle):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    b.mode["script_digest"] = "c" * 64
+    with pytest.raises(DomainError):
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert not b.calls
+
+
+def test_owned_containment_native_guard_rechecks_monotonic_bound_after_storage(
+    containment_bundle, monkeypatch
+):
+    from app.validation_journal import containment
+
+    b = containment_bundle
+    plan, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    with b.service.leases._write() as session:
+        b.service._append(plan, approval.approval_id, "claimed", b.actor, session)
+    clock = [0.0]
+    monkeypatch.setattr(containment, "monotonic", lambda: clock[0])
+    guard = b.service._native_guard(b.actor, b.request, approval.approval_id, plan)
+    original = b.service._acknowledged
+
+    def delayed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        clock[0] = 121.0
+        return result
+
+    monkeypatch.setattr(b.service, "_acknowledged", delayed)
+    with pytest.raises(DomainError):
+        guard(plan.source.registration.binding, "stop")
+    assert not b.calls
+
+
+def test_owned_containment_competing_native_claims_send_only_one_stop(containment_bundle):
+    from concurrent.futures import ThreadPoolExecutor
+
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+
+    def stop_once():
+        try:
+            return b.service.stop(b.actor, b.request, approval.approval_id)
+        except DomainError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stop_once(), range(2)))
+    assert b.calls.count("stop") == 1
+    assert any(not isinstance(result, str) and result.kind == "observed" for result in results)
+    assert all(
+        not isinstance(result, str) or result == "CONTAINMENT_RECONCILIATION_REQUIRED"
+        for result in results
+    )
+
+
+def test_owned_containment_missing_global_sequence_row_refuses_before_effect(containment_bundle):
+    b = containment_bundle
+    _, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    with b.app.state.repository.session_factory.begin() as session:
+        session.delete(session.get(SystemStateRow, 1))
+    with pytest.raises(DomainError) as error:
+        b.service.stop(b.actor, b.request, approval.approval_id)
+    assert error.value.code == "CONTAINMENT_RUNTIME_UNAVAILABLE"
+    assert not b.calls

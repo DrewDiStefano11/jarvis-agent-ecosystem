@@ -42,7 +42,7 @@ def metadata(plan, native_history, validation):
     return plan.task_title, body
 
 
-def advance_publication(service, actor, request, plan):
+def advance_publication(service, actor, request, plan, *, additional_guard=None):
     from app.self_build.commit_recovery_read import inspect_recovery
 
     journal = PublicationJournal(service)
@@ -50,7 +50,14 @@ def advance_publication(service, actor, request, plan):
         dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
     )
 
+    def extra_authority():
+        if additional_guard is not None:
+            from app.github_publication.validation_consumer import require_guard
+
+            require_guard(additional_guard, "GITHUB_ADDITIONAL_AUTHORITY_LOST")
+
     def pinned(preview, history, program, source_guard):
+        extra_authority()
         if (
             history.current.state != "checkpointed"
             or history.current.plan.plan_hash != plan.native_plan_hash
@@ -85,8 +92,10 @@ def advance_publication(service, actor, request, plan):
             snapshot = journal.acknowledge(actor, request, snapshot, source_guard)
 
         def require():
+            extra_authority()
             source_guard()
             service.require_effect(actor, request, plan)
+            extra_authority()
             if (
                 journal.read(actor, plan.workspace_id, operation_id) != snapshot
                 or journal.checkpoint(actor, snapshot)[0] is None

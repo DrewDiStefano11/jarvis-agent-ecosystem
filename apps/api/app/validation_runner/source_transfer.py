@@ -25,6 +25,124 @@ MAX_PAYLOAD = 134217728 + MAX_MANIFEST + len(MAGIC) + 4
 MAX_DIRECTORY_PINS = 128
 
 
+class NativeValidationTransfer:
+    """Compose real native inspection/journal authority into immutable source data.
+
+    No caller-selected root, command, inventory or launch callback. A capsule
+    grants no execution or external transmission authority; no instance is registered.
+    """
+
+    def __init__(self, *, journal_service, reader):
+        from app.self_build.native_validation_state import NativeValidationStateReader
+        from app.validation_journal.service import ValidationJournalService
+
+        if (
+            type(journal_service) is not ValidationJournalService
+            or type(reader) is not NativeValidationStateReader
+            or journal_service.state_reader is not reader
+            or journal_service.app is not reader.service.app
+            or journal_service.workspace is not reader.service.preparation.workspace
+        ):
+            raise ValueError("native source transfer requires the existing bound trusted services")
+        self.journal, self.reader = journal_service, reader
+
+    def freeze(self, actor, workspace_id, request, journal_id):
+        from app.core.errors import DomainError
+        from app.development_validation.planner import digest
+        from app.models.validation_isolation import CapsuleFile
+        from app.validation_runner.isolation import build_capsule
+
+        def refuse():
+            raise DomainError(
+                "NATIVE_TRANSFER_STATE_CHANGED",
+                "Original native validation source is required.",
+                409,
+            )
+
+        snapshot = self.journal.read(actor, workspace_id, journal_id)
+        snapshot = self.journal.acknowledge(actor, workspace_id, request, snapshot)
+        owner, plan = snapshot.intent.owner, snapshot.intent.plan
+        with self.journal.repository.sessions() as session:
+            origin = self.journal._entries(session, owner.task_id, journal_id)[0]
+            if origin.kind != "intent" or origin.intent != snapshot.intent:
+                refuse()
+            origin_digest = origin.entry_digest
+            row = self.journal.repository.lookup(session, workspace_id)
+            if row.actor_id != actor.actor_id or (
+                row.id,
+                row.task_id,
+                row.runtime_run_id,
+                row.worker_id,
+                row.lease_fingerprint,
+            ) != (
+                owner.workspace_id,
+                owner.task_id,
+                owner.runtime_run_id,
+                owner.worker_id,
+                owner.lease_fingerprint,
+            ):
+                refuse()
+            native_command = self.reader.command_for_workspace(row, session)
+            repository_id = row.repository_id
+            policy = self.journal.workspace.policies.get(repository_id).checked()
+        root = Path(policy.worktree_root) / workspace_id
+
+        def measured(state, history, preview, native_guard):
+            lineage = history.current.plan.preparation.plan.proposal.lineage
+            if state != plan.code_state or (
+                lineage.actor_id,
+                lineage.runtime_run_id,
+                lineage.attempt_id,
+                lineage.worker_id,
+            ) != (actor.actor_id, owner.runtime_run_id, owner.attempt_id, owner.worker_id):
+                refuse()
+            files = tuple(
+                CapsuleFile(
+                    path=item.path,
+                    mode=item.identity.mode,
+                    content_digest=item.identity.sha256,
+                    byte_count=item.identity.byte_count,
+                )
+                for item in history.source_snapshot.current_inventory
+            )
+            inventory = digest([item.model_dump(mode="json") for item in files])
+            capsule = build_capsule(
+                plan,
+                owner=owner,
+                journal_digest=origin_digest,
+                native_inventory_digest=inventory,
+                files=files,
+                include_execution_plan=True,
+            )
+
+            def guard(checked_root, checked_capsule):
+                if (
+                    checked_root != root
+                    or checked_capsule != capsule
+                    or (self.journal.workspace.policies.get(repository_id).checked() != policy)
+                ):
+                    refuse()
+                native_guard()
+
+            payload = export_snapshot(
+                root,
+                capsule,
+                plan,
+                owner=owner,
+                journal_digest=origin_digest,
+                native_inventory_digest=inventory,
+                authority_check=guard,
+            )
+            native_guard()
+            return capsule, payload
+
+        result = self.reader.capture(actor, workspace_id, native_command, finalize=measured)
+        # No data leaves this composer unless original validation approval,
+        # current source, lease/attempt/stop and native acknowledgement still hold.
+        self.journal.acknowledge(actor, workspace_id, request, snapshot)
+        return result
+
+
 def preflight_directory_pins(root, files):
     prefixes = {()}
     for item in files:
@@ -113,6 +231,42 @@ def receive_payload(capsule, payload, *, authority_check):
     return tuple(records)
 
 
+def capsule_from_payload(payload, expected_digest, *, authority_check):
+    """Read context only after a protected command supplied the expected hash.
+
+    Self-consistent media metadata is not authority. Callers must authenticate the
+    expected digest independently before using this bounded data decoder.
+    """
+    from app.validation_runner.guest_channel import _constant, _object
+
+    authority_check()
+    if type(expected_digest) is not str or len(expected_digest) != 64:
+        raise ValueError("CAPSULE_EXPECTED_DIGEST_REQUIRED")
+    if (
+        type(payload) is not bytes
+        or not len(MAGIC) + 4 <= len(payload) <= MAX_PAYLOAD
+        or not payload.startswith(MAGIC)
+    ):
+        raise ValueError("CAPSULE_PAYLOAD_INVALID")
+    start = len(MAGIC) + 4
+    size = unpack(">I", payload[len(MAGIC) : start])[0]
+    if not 1 <= size <= MAX_MANIFEST or start + size > len(payload):
+        raise ValueError("CAPSULE_MANIFEST_LIMIT")
+    try:
+        raw = json.loads(
+            payload[start : start + size].decode("ascii"),
+            object_pairs_hook=_object,
+            parse_constant=_constant,
+        )
+        capsule = SourceCapsule.model_validate(raw)
+    except (UnicodeError, TypeError, ValueError, RecursionError):
+        raise ValueError("CAPSULE_CONTEXT_INVALID") from None
+    if capsule.capsule_digest != expected_digest:
+        raise ValueError("CAPSULE_CONTEXT_BINDING_MISMATCH")
+    receive_payload(capsule, payload, authority_check=authority_check)
+    return capsule
+
+
 def export_snapshot(
     root, capsule, plan, *, owner, journal_digest, native_inventory_digest, authority_check
 ):
@@ -182,6 +336,98 @@ def export_snapshot(
         return payload
 
 
+def _open_guest_root(stack, root):
+    if sys.platform != "linux" or os.geteuid() != 0:
+        raise ValueError("CAPSULE_GUEST_IMPORT_UNAVAILABLE")
+    root = Path(root)
+    if not root.is_absolute() or root == Path("/") or ".." in root.parts:
+        raise ValueError("CAPSULE_ROOT_INVALID")
+    parent = None
+    for path in (*reversed(root.parents), root):
+        parent = open_directory(
+            stack, path, parent=parent, leaf=path.name if parent else None, internal=True
+        )
+        info = os.fstat(parent.fd)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("CAPSULE_GUEST_ROOT_UNPROTECTED")
+    return root, parent
+
+
+def _verify_guest_tree(root, capsule, *, owner_uid, authority_check):
+    """Read-only native primitive; root service wrapper always requires UID0."""
+    capsule = SourceCapsule.model_validate(capsule.model_dump(mode="json"))
+    preflight_directory_pins(root.path, capsule.files)
+    root_device = os.fstat(root.fd).st_dev
+
+    def protected(directory):
+        info = os.fstat(directory.fd)
+        if (
+            info.st_uid != owner_uid
+            or info.st_dev != root_device
+            or stat.S_IMODE(info.st_mode) != 0o555
+        ):
+            raise ValueError("CAPSULE_GUEST_ROOT_UNPROTECTED")
+
+    protected(root)
+    with ExitStack() as stack:
+        directories, children = {(): root}, {(): set()}
+        for item in capsule.files:
+            authority_check()
+            parts = tuple(item.path.split("/"))
+            for index in range(1, len(parts)):
+                prefix = parts[:index]
+                if prefix not in directories:
+                    directories[prefix] = open_directory(
+                        stack,
+                        root.path.joinpath(*prefix),
+                        parent=directories[prefix[:-1]],
+                        leaf=prefix[-1],
+                        internal=True,
+                    )
+                    protected(directories[prefix])
+                    children[prefix] = set()
+                    children[prefix[:-1]].add(prefix[-1])
+            with open_file(directories[parts[:-1]], parts[-1], os.O_RDONLY, internal=True) as fd:
+                info = os.fstat(fd)
+                if (
+                    info.st_uid != owner_uid
+                    or info.st_dev != root_device
+                    or stat.S_IMODE(info.st_mode) != (0o555 if item.mode == "100755" else 0o444)
+                    or sha256(read_bytes(fd, item.byte_count)).hexdigest() != item.content_digest
+                ):
+                    raise ValueError("CAPSULE_GUEST_IMPORT_MISMATCH")
+            children[parts[:-1]].add(parts[-1])
+        for prefix, directory in directories.items():
+            authority_check()
+            protected(directory)
+            if set(os.listdir(directory.fd)) != children[prefix]:
+                raise ValueError("CAPSULE_GUEST_UNEXPECTED_ENTRY")
+        authority_check()
+    return capsule.capsule_digest
+
+
+def verify_linux_guest_source(root, capsule, *, authority_check):
+    authority_check()
+    with ExitStack() as stack:
+        _, directory = _open_guest_root(stack, root)
+        return _verify_guest_tree(directory, capsule, owner_uid=0, authority_check=authority_check)
+
+
+def ensure_linux_guest_source(root, capsule, payload, *, authority_check):
+    """Import once into a provisioned empty root, otherwise reverify exact bytes."""
+    authority_check()
+    with ExitStack() as stack:
+        _, directory = _open_guest_root(stack, root)
+        empty = stat.S_IMODE(os.fstat(directory.fd).st_mode) == 0o700 and not os.listdir(
+            directory.fd
+        )
+        if not empty:
+            return _verify_guest_tree(
+                directory, capsule, owner_uid=0, authority_check=authority_check
+            )
+    return import_linux_guest(root, capsule, payload, authority_check=authority_check)
+
+
 def import_linux_guest(root, capsule, payload, *, authority_check):
     """Materialize into an empty root-owned private Linux guest directory.
 
@@ -200,14 +446,7 @@ def import_linux_guest(root, capsule, payload, *, authority_check):
         raise ValueError("CAPSULE_ROOT_INVALID")
     preflight_directory_pins(root, capsule.files)
     with ExitStack() as stack:
-        parent = None
-        for path in (*reversed(root.parents), root):
-            parent = open_directory(
-                stack, path, parent=parent, leaf=path.name if parent else None, internal=True
-            )
-            info = os.fstat(parent.fd)
-            if info.st_uid != 0 or info.st_mode & 0o022:
-                raise ValueError("CAPSULE_GUEST_ROOT_UNPROTECTED")
+        root, parent = _open_guest_root(stack, root)
         if stat.S_IMODE(os.fstat(parent.fd).st_mode) != 0o700 or os.listdir(parent.fd):
             raise ValueError("CAPSULE_GUEST_ROOT_NOT_EMPTY_PRIVATE")
         # Inspect the actual destination before creating even the first path.
@@ -257,24 +496,13 @@ def import_linux_guest(root, capsule, payload, *, authority_check):
                 os.fchmod(fd, 0o555 if mode == "100755" else 0o444)
                 os.fsync(fd)
             children[parts[:-1]].add(parts[-1])
-        # Reopen every file and measure the materialized inventory, modes and bytes.
-        for path, mode, content in records:
-            authority_check()
-            parts = tuple(path.split("/"))
-            with open_file(directories[parts[:-1]], parts[-1], os.O_RDONLY, internal=True) as fd:
-                info = os.fstat(fd)
-                if (
-                    info.st_uid != 0
-                    or info.st_dev != root_device
-                    or stat.S_IMODE(info.st_mode) != (0o555 if mode == "100755" else 0o444)
-                    or read_bytes(fd, len(content)) != content
-                ):
-                    raise ValueError("CAPSULE_GUEST_IMPORT_MISMATCH")
         for prefix, directory in reversed(tuple(directories.items())):
             authority_check()
             if set(os.listdir(directory.fd)) != children[prefix]:
                 raise ValueError("CAPSULE_GUEST_UNEXPECTED_ENTRY")
             os.fchmod(directory.fd, 0o555)
             os.fsync(directory.fd)
-        authority_check()
+    # Release creation pins before the independent read-back walk so the existing
+    # descriptor budget is not doubled. Root-owned read-only ancestry is re-pinned.
+    verify_linux_guest_source(root, capsule, authority_check=authority_check)
     return capsule.capsule_digest

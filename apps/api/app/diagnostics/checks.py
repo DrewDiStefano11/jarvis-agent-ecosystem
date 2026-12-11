@@ -27,6 +27,7 @@ from app.model_providers.contracts import HealthStatus, ProviderHealth
 from app.model_providers.errors import ErrorCategory
 from app.model_providers.factory import build_provider_registry
 from app.model_providers.registry import ProviderRegistry
+from app.services.host_resources import sample_host_resources
 
 HEALTH_ENDPOINT = "/api/health"
 SYSTEM_STATUS_ENDPOINT = "/api/system/status"
@@ -967,6 +968,53 @@ def _worker_remediation(reason_code: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def check_host_resources(ctx: DiagnosticsContext, *, sample=None) -> CheckResult:
+    """Reuse native admission measurements without creating paths or changing limits."""
+    directory = ctx.database_path.parent if ctx.database_path is not None else None
+    if directory is None and ctx.settings is not None:
+        directory = ctx.settings.data_directory
+        if not directory.is_absolute():
+            directory = ctx.repository / directory
+    if directory is None:
+        return CheckResult(
+            name="host_resources",
+            group="readiness",
+            status=CheckStatus.BLOCKED,
+            reason="resource measurement target is unavailable",
+            remediation="resolve database/data-directory configuration before activation",
+        )
+    observed = (sample or sample_host_resources)(directory)
+    if observed.status == "unavailable":
+        status = CheckStatus.BLOCKED
+        reason = "host resource measurement unavailable"
+    elif any(code in observed.blockers for code in ("storage_low", "memory_low")):
+        status = CheckStatus.BLOCKED
+        reason = "native admission resource limits: " + ", ".join(observed.blockers)
+    elif observed.status == "constrained":
+        status = CheckStatus.DEGRADED
+        reason = "native admission resource limits: " + ", ".join(observed.blockers)
+    else:
+        status = CheckStatus.HEALTHY
+        reason = "native CPU, memory and storage sample available; admission rechecks independently"
+    return CheckResult(
+        name="host_resources",
+        group="readiness",
+        status=status,
+        reason=reason,
+        remediation=None
+        if status == CheckStatus.HEALTHY
+        else (
+            "inspect measured pressure and owned retention before activation; "
+            "the doctor never deletes files or changes resource limits"
+        ),
+        identifiers={
+            "cpuPercent": observed.cpuPercent,
+            "availableMemoryBytes": observed.availableMemoryBytes,
+            "availableStorageBytes": observed.availableStorageBytes,
+        },
+    )
+
+
 def check_readiness(ctx: DiagnosticsContext, checks: dict[str, CheckResult]) -> CheckResult:
     """Explain why autonomous planning is blocked, using existing authority."""
 
@@ -997,6 +1045,9 @@ def check_readiness(ctx: DiagnosticsContext, checks: dict[str, CheckResult]) -> 
     database = checks.get("database")
     if database is not None and database.status == CheckStatus.BLOCKED:
         blockers.append("database not ready")
+    resources = checks.get("host_resources")
+    if resources is not None and resources.status == CheckStatus.BLOCKED:
+        blockers.append("host resource measurement unavailable or constrained")
     emergency = checks.get("emergency_stop")
     if emergency is not None and emergency.status == CheckStatus.BLOCKED:
         blockers.append("emergency stop active")

@@ -14,6 +14,853 @@ from app.validation_runner.catalog import (
 )
 
 
+def test_capsule_embeds_approved_plan_without_changing_legacy_payload(isolation_bundle):
+    from app.validation_runner.isolation import build_capsule
+
+    plan, owner, capsule, _ = isolation_bundle
+    legacy = capsule.model_dump(mode="json")
+    assert "execution_plan" not in legacy
+    enriched = build_capsule(
+        plan,
+        owner=owner,
+        journal_digest=capsule.journal_digest,
+        native_inventory_digest=capsule.inventory_digest,
+        files=capsule.files,
+        include_execution_plan=True,
+    )
+    assert enriched.execution_plan == plan
+    assert enriched.execution_plan_hash == capsule.execution_plan_hash
+    assert enriched.capsule_digest != capsule.capsule_digest
+    assert capsule.model_dump(mode="json") == legacy
+
+
+def test_media_context_reaches_existing_authenticated_executor(
+    isolation_bundle, tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner import guest_command as guest
+    from app.validation_runner import source_transfer as transfer
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from app.validation_runner.isolation import build_capsule
+    from app.validation_runner.media import build_source_media
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, legacy, content = isolation_bundle
+    capsule = build_capsule(
+        plan,
+        owner=owner,
+        journal_digest=legacy.journal_digest,
+        native_inventory_digest=legacy.inventory_digest,
+        files=legacy.files,
+        include_execution_plan=True,
+    )
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    command = guest.seal_command(
+        expected,
+        key_id="host",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+        execution_deadline=datetime.now(UTC) + timedelta(seconds=30),
+    )
+    payload = transfer.freeze_payload(
+        capsule,
+        [(capsule.files[0].path, capsule.files[0].mode, content)],
+        authority_check=lambda: None,
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+    executor = object.__new__(ProtectedGuestExecutor)
+    executor.source = tmp_path / "fixed-operator-source"
+    executor.guard = lambda: None
+    calls = []
+
+    def imported(root, actual_capsule, actual_payload, *, authority_check):
+        authority_check()
+        assert root == executor.source and actual_capsule == capsule and actual_payload == payload
+        calls.append("import")
+
+    def execute(*args, **kwargs):
+        assert calls == ["import"] and args[:2] == (plan, capsule)
+        assert kwargs["execution_deadline"] == command.execution_deadline
+        calls.append("execute")
+        return {"observations": observations(owner, expected["command_run_id"], selected)}
+
+    monkeypatch.setattr(transfer, "ensure_linux_guest_source", imported, raising=False)
+    executor.execute = execute
+    signed = guest.execute_source_media_command(
+        command,
+        medium,
+        executor=executor,
+        enrollment_id=expected["enrollment_id"],
+        vm_id=expected["vm_id"],
+        boot_id=expected["boot_id"],
+        host_keys={("fixture-enrollment", "host"): b"h" * 32},
+        authority_check=lambda: None,
+        binding_check=lambda checked: None,
+        result_key_id="guest",
+        result_key_provider=lambda: b"g" * 32,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="host",
+        key_id="host-receipt",
+        key_provider=lambda: b"r" * 32,
+        guest_keys={("fixture-enrollment", "guest"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    collector.authenticate(signed, binding=expected, plan=plan, capsule=capsule)
+    assert calls == ["import", "execute"]
+
+
+@pytest.mark.skipif(
+    __import__("sys").platform != "linux", reason="native Linux read-only source verification"
+)
+@pytest.mark.parametrize("attack", ["none", "extra", "mode", "content", "link"])
+def test_native_readonly_guest_source_reverification(isolation_bundle, tmp_path, attack):
+    import os
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner.source_transfer import _verify_guest_tree
+
+    _, _, capsule, content = isolation_bundle
+    source = tmp_path / "source"
+    file = source / capsule.files[0].path
+    file.parent.mkdir(parents=True)
+    file.write_bytes(content if attack != "content" else b"altered")
+    file.chmod(0o644 if attack == "mode" else 0o444)
+    if attack == "extra":
+        (source / "unexpected").write_bytes(b"extra")
+    if attack == "link":
+        file.unlink()
+        file.symlink_to(tmp_path / "outside")
+    directories = [source, *[path for path in source.rglob("*") if path.is_dir()]]
+    for directory in directories:
+        directory.chmod(0o555)
+    try:
+        with ExitStack() as stack:
+            root = open_directory(stack, source, internal=True)
+            if attack == "none":
+                assert (
+                    _verify_guest_tree(
+                        root, capsule, owner_uid=os.geteuid(), authority_check=lambda: None
+                    )
+                    == capsule.capsule_digest
+                )
+            else:
+                with pytest.raises((ValueError, DomainError, OSError)):
+                    _verify_guest_tree(
+                        root, capsule, owner_uid=os.geteuid(), authority_check=lambda: None
+                    )
+    finally:
+        for directory in directories:
+            directory.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "none",
+        "signature",
+        "enrollment",
+        "vm",
+        "boot",
+        "capsule",
+        "plan",
+        "source",
+        "trailing",
+        "legacy",
+    ],
+)
+def test_authenticated_guest_context_comes_from_fixed_media(isolation_bundle, attack):
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner import guest_command as guest
+    from app.validation_runner.isolation import build_capsule
+    from app.validation_runner.media import DATA_SECTOR, SECTOR, build_source_media
+    from app.validation_runner.source_transfer import freeze_payload
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, legacy, content = isolation_bundle
+    capsule = build_capsule(
+        plan,
+        owner=owner,
+        journal_digest=legacy.journal_digest,
+        native_inventory_digest=legacy.inventory_digest,
+        files=legacy.files,
+        include_execution_plan=attack != "legacy",
+    )
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    if attack in {"capsule", "plan"}:
+        expected["capsule_digest" if attack == "capsule" else "execution_plan_hash"] = "f" * 64
+    command = guest.seal_command(
+        expected,
+        key_id="host",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+        execution_deadline=datetime.now(UTC) + timedelta(seconds=30),
+    ).model_dump(mode="json")
+    if attack == "signature":
+        command["authentication_tag"] = "0" * 64
+    payload = freeze_payload(
+        capsule,
+        [(capsule.files[0].path, capsule.files[0].mode, content)],
+        authority_check=lambda: None,
+    )
+    medium = build_source_media(capsule, payload, authority_check=lambda: None)
+    if attack == "source":
+        damaged = bytearray(medium)
+        damaged[DATA_SECTOR * SECTOR + len(payload) - 1] ^= 1
+        medium = bytes(damaged)
+    if attack == "trailing":
+        medium += b"x"
+    identity = dict(
+        enrollment_id=expected["enrollment_id"],
+        vm_id=expected["vm_id"],
+        boot_id=expected["boot_id"],
+    )
+    if attack == "enrollment":
+        identity["enrollment_id"] = "other-enrollment"
+    if attack in {"vm", "boot"}:
+        identity[attack + "_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+    arguments = dict(
+        **identity,
+        host_keys={("fixture-enrollment", "host"): b"h" * 32},
+        authority_check=lambda: None,
+        binding_check=lambda checked: None,
+    )
+    if attack == "none":
+        checked, decoded, actual_payload = guest.receive_guest_execution_context(
+            command, medium, **arguments
+        )
+        assert checked.binding.capsule_digest == decoded.capsule_digest
+        assert decoded == capsule and decoded.execution_plan == plan and actual_payload == payload
+    else:
+        with pytest.raises((DomainError, ValueError)):
+            guest.receive_guest_execution_context(command, medium, **arguments)
+
+
+def test_guest_execution_deadline_caps_monotonic_budget_and_refuses_unknown(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    now = datetime.now(UTC)
+    monkeypatch.setattr(guest, "datetime", SimpleNamespace(now=lambda zone: now))
+    monkeypatch.setattr(guest, "monotonic", lambda: 100)
+    assert guest.execution_budget_deadline(now + timedelta(seconds=3), 900) == 103
+    assert guest.execution_budget_deadline(now + timedelta(seconds=30), 2) == 102
+    for value in (None, now, now - timedelta(seconds=1), now.replace(tzinfo=None)):
+        with pytest.raises(DomainError):
+            guest.execution_budget_deadline(value, 900)
+
+
+@pytest.mark.parametrize("delay", [2, 8])
+def test_native_guest_control_rechecks_expiry_after_authorization(tmp_path, monkeypatch, delay):
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    clock, calls = [100], []
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(guest, "monotonic", lambda: clock[0])
+
+    def command_guard(arguments):
+        calls.append("authorization")
+        clock[0] = 100 + delay
+
+    def no_image(*args):
+        raise AssertionError("kernel runtime must fit before touching executable image")
+
+    monkeypatch.setattr(guest, "pinned_image", no_image)
+
+    control = guest.NativeSystemdControl(
+        systemd_run=tmp_path / "run",
+        systemd_run_digest="a" * 64,
+        systemctl=tmp_path / "ctl",
+        systemctl_digest="b" * 64,
+        authority_check=lambda: None,
+        cleanup_authority_check=lambda _: None,
+        command_authority_check=command_guard,
+    )
+    with pytest.raises(DomainError):
+        # Second case is still live, but an old 10s RuntimeMaxSec would outlive it.
+        control.invoke(
+            "run",
+            ["--property=RuntimeMaxSec=" + ("1" if delay == 2 else "10")],
+            execution_deadline=101 if delay == 2 else 110,
+        )
+    assert calls == ["authorization"]
+
+
+def test_legacy_signed_command_cannot_execute_without_native_deadline(isolation_bundle):
+    from app.validation_runner.guest_command import execute_command, seal_command
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    expected = binding(plan, owner, capsule, describe_invocations(plan)[0])
+    command = seal_command(
+        expected, key_id="host", key_provider=lambda: b"h" * 32, authority_check=lambda: None
+    )
+    executor = object.__new__(ProtectedGuestExecutor)
+    with pytest.raises(DomainError):
+        execute_command(
+            command,
+            executor=executor,
+            binding=expected,
+            plan=plan,
+            capsule=capsule,
+            host_keys={("fixture-enrollment", "host"): b"h" * 32},
+            authority_check=lambda: None,
+            binding_check=lambda checked: None,
+            result_key_id="guest",
+            result_key_provider=lambda: b"g" * 32,
+        )
+
+
+def test_native_guest_control_keeps_expiry_guard_after_process_started(tmp_path, monkeypatch):
+    import io
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    clock, observations = [100], []
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(guest, "monotonic", lambda: clock[0])
+
+    @contextmanager
+    def image(*args):
+        yield "native-image-fixture"
+
+    @contextmanager
+    def process(argv, *, authority_check, **kwargs):
+        assert "--property=RuntimeMaxSec=9" in argv
+        authority_check()  # Physical launch fence while original9s fits remaining10s.
+
+        def poll():
+            clock[0] = 105
+            observations.append("poll")
+            return None if len(observations) == 1 else 0
+
+        yield SimpleNamespace(stdout=io.BytesIO(), stderr=io.BytesIO(), returncode=0, poll=poll)
+
+    monkeypatch.setattr(guest, "pinned_image", image)
+    monkeypatch.setattr(guest, "limited_process", process)
+    control = guest.NativeSystemdControl(
+        systemd_run=tmp_path / "run",
+        systemd_run_digest="a" * 64,
+        systemctl=tmp_path / "ctl",
+        systemctl_digest="b" * 64,
+        authority_check=lambda: None,
+        cleanup_authority_check=lambda _: None,
+        command_authority_check=lambda args: None,
+    )
+    assert control.invoke("run", ["--property=RuntimeMaxSec=9"], execution_deadline=110) == b""
+    assert len(observations) == 2
+
+
+@pytest.mark.parametrize("phase", ["source", "claim"])
+def test_guest_setup_expiry_prevents_first_unit(isolation_bundle, monkeypatch, phase):
+    from datetime import UTC, datetime, timedelta
+    from pathlib import PurePosixPath
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    plan, owner, capsule, _ = isolation_bundle
+    now, elapsed, calls = datetime.now(UTC), [0], []
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(guest, "monotonic", lambda: 100 + elapsed[0])
+    monkeypatch.setattr(
+        guest, "datetime", SimpleNamespace(now=lambda zone: now + timedelta(seconds=elapsed[0]))
+    )
+    executor = object.__new__(guest.ProtectedGuestExecutor)
+    executor.rootfs, executor.source, executor.spool = map(
+        PurePosixPath, ("/rootfs", "/source", "/spool")
+    )
+    executor.limits = SimpleNamespace(wall_seconds=30, output_bytes=65536)
+    executor.guard = lambda: None
+
+    def source(*args):
+        if phase == "source":
+            elapsed[0] = 2
+
+    def claim(*args, **kwargs):
+        if phase == "claim":
+            elapsed[0] = 2
+        kwargs["authority_check"]()
+
+    executor.source_check = source
+    monkeypatch.setattr(guest, "verify_linux_guest_source", lambda *args, **kwargs: None)
+    executor.claim = lambda *args: calls.append("authority")
+    executor._run = lambda *args: calls.append("launch")
+    monkeypatch.setattr(guest, "claim_execution_once", claim)
+    with pytest.raises(DomainError):
+        executor.execute(
+            plan,
+            capsule,
+            owner,
+            "command",
+            "backend_ruff",
+            execution_deadline=now + timedelta(seconds=1),
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "attack", ["none", "tag", "boot", "expired", "future", "key", "stop", "deadline"]
+)
+def test_original_host_command_signature_and_binding(isolation_bundle, attack):
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.guest_observation import GuestCommandBinding
+    from app.validation_runner.guest_command import authenticate_command, seal_command
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = GuestCommandBinding(**binding(plan, owner, capsule, selected))
+    now = datetime.now(UTC)
+    issued = now - timedelta(seconds=60) if attack == "expired" else now
+    if attack == "future":
+        issued += timedelta(seconds=60)
+    message = seal_command(
+        expected,
+        key_id="host-command",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+        now=issued,
+    ).model_dump(mode="json")
+    assert "execution_deadline" not in message  # Legacy signed history is byte-compatible.
+    if attack == "tag":
+        message["authentication_tag"] = "0" * 64
+    if attack == "boot":
+        message["binding"]["boot_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+    if attack == "deadline":
+        message["execution_deadline"] = (now + timedelta(seconds=60)).isoformat()
+
+    def guard():
+        if attack == "stop":
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "stop", 423)
+
+    arguments = dict(
+        binding=expected,
+        plan=plan,
+        capsule=capsule,
+        host_keys={
+            (expected.enrollment_id, "host-command"): b"x" * 32 if attack == "key" else b"h" * 32
+        },
+        authority_check=guard,
+        binding_check=lambda checked: None,
+        now=now,
+    )
+    if attack == "none":
+        assert authenticate_command(message, **arguments).binding == expected
+    else:
+        with pytest.raises(DomainError):
+            authenticate_command(message, **arguments)
+
+
+@pytest.mark.parametrize("attack", ["none", "peer", "wildcard", "stop"])
+def test_native_host_command_uses_fixed_concrete_vm(isolation_bundle, monkeypatch, attack):
+    import socket
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_command as native
+    from app.validation_runner.guest_channel import receive_frame
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    expected = binding(plan, owner, capsule, describe_invocations(plan)[0])
+    if attack == "wildcard":
+        expected["vm_id"] = "00000000-0000-0000-0000-000000000000"
+    command = native.seal_command(
+        expected, key_id="host", key_provider=lambda: b"h" * 32, authority_check=lambda: None
+    )
+    first, second = socket.socketpair()
+    calls = []
+    target = (expected["vm_id"], native.SERVICE_ID)
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            first.close()
+
+        def settimeout(self, seconds):
+            first.settimeout(seconds)
+
+        def connect(self, address):
+            calls.append(address)
+
+        def getpeername(self):
+            return ("foreign", native.SERVICE_ID) if attack == "peer" else target
+
+        def send(self, raw):
+            return first.send(raw)
+
+        def shutdown(self, how):
+            first.shutdown(how)
+
+    def guard():
+        if attack == "stop":
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "stop", 423)
+
+    with first, second:
+        monkeypatch.setattr(native, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(socket, "AF_HYPERV", 34, raising=False)
+        monkeypatch.setattr(socket, "HV_PROTOCOL_RAW", 1, raising=False)
+
+        def create(family, kind, protocol):
+            assert (family, kind, protocol) == (34, socket.SOCK_STREAM, 1)
+            return Connection()
+
+        monkeypatch.setattr(socket, "socket", create)
+        channel = native.NativeGuestCommandChannel(
+            authority_check=guard, boundary_check=lambda checked: None
+        )
+        if attack == "none":
+            channel.send(command, authority_check=lambda: None)
+            assert receive_frame(second, authority_check=lambda: None) == command.model_dump(
+                mode="json"
+            )
+        else:
+            with pytest.raises(DomainError):
+                channel.send(command, authority_check=lambda: None)
+        assert calls == ([] if attack in {"wildcard", "stop"} else [target])
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_root_guest_command_listener_accepts_host_only(isolation_bundle, monkeypatch, foreign):
+    import socket
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_command as native
+    from app.validation_runner.guest_channel import encode_frame
+    from tests.guest_evidence_testkit import binding
+
+    plan, owner, capsule, _ = isolation_bundle
+    command = native.seal_command(
+        binding(plan, owner, capsule, describe_invocations(plan)[0]),
+        key_id="host",
+        key_provider=lambda: b"h" * 32,
+        authority_check=lambda: None,
+    )
+    first, second = socket.socketpair()
+    addresses = []
+
+    class Listener:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def bind(self, address):
+            addresses.append(address)
+
+        def listen(self, backlog):
+            assert backlog == 1
+
+        def settimeout(self, timeout):
+            assert 0 < timeout <= 0.1
+
+        def accept(self):
+            return first, (99 if foreign else 2, 3000)
+
+    with first, second:
+        second.sendall(encode_frame(command.model_dump(mode="json")))
+        second.shutdown(socket.SHUT_WR)
+        monkeypatch.setattr(native, "os", SimpleNamespace(geteuid=lambda: 0))
+        monkeypatch.setattr(native, "sys", SimpleNamespace(platform="linux"))
+        for name, value in (
+            ("AF_VSOCK", 40),
+            ("VMADDR_CID_ANY", 0xFFFFFFFF),
+            ("VMADDR_CID_HOST", 2),
+        ):
+            monkeypatch.setattr(socket, name, value, raising=False)
+        monkeypatch.setattr(socket, "socket", lambda family, kind, protocol: Listener())
+        if foreign:
+            with pytest.raises(DomainError):
+                native.receive_guest_command(authority_check=lambda: None)
+        else:
+            assert native.receive_guest_command(authority_check=lambda: None) == command
+        assert addresses == [(0xFFFFFFFF, 19031)]
+
+
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "signature",
+        "unsigned_resource",
+        "boot",
+        "vm",
+        "owner",
+        "started",
+        "command",
+        "invocation_digest",
+        "missing",
+        "reordered",
+        "duplicate",
+        "populated",
+        "output",
+        "outcome",
+    ],
+)
+def test_authenticated_guest_observations_reject_tamper_and_wrong_lineage(isolation_bundle, attack):
+    from copy import deepcopy
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    changed = deepcopy(expected)
+    observed = list(observations(owner, expected["command_run_id"], selected))
+    if attack in {"boot", "vm"}:
+        changed[attack + "_id"] = "bbbbbbbb-1234-1234-1234-123456789abc"
+    elif attack == "owner":
+        changed["owner"]["lease_fingerprint"] = "f" * 64
+    elif attack in {"started", "invocation_digest"}:
+        changed["started_digest" if attack == "started" else attack] = "f" * 64
+    elif attack == "command":
+        changed["command_run_id"] = "foreign"
+    elif attack == "missing":
+        observed.pop()
+    elif attack == "reordered":
+        observed.reverse()
+    elif attack == "duplicate":
+        observed[1] = observed[0]
+    elif attack == "populated":
+        observed[0]["populated"] = 1
+    elif attack == "output":
+        observed[0]["output_bytes"] = selected.command.output_limit_bytes
+    signed = seal_observations(
+        changed,
+        observed,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    ).model_dump(mode="json")
+    if attack == "signature":
+        signed["authentication_tag"] = "0" * 64
+    elif attack == "unsigned_resource":
+        signed["observations"][0]["peak_memory_bytes"] += 1
+    elif attack == "outcome":
+        signed["outcome"] = "passed"
+
+    def no_host_key_read():
+        raise AssertionError("invalid observations must never reach receipt signing")
+
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=no_host_key_read,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    now = datetime.now(UTC)
+    with pytest.raises(DomainError, match="reconciliation"):
+        collector.capture(
+            signed,
+            binding=expected,
+            plan=plan,
+            capsule=capsule,
+            started_at=now - timedelta(seconds=1),
+            finished_at=now,
+        )
+
+
+@pytest.mark.parametrize(
+    "change,outcome",
+    [
+        ({"exit_code": 7, "native_result": "exit-code"}, "failed"),
+        ({"exit_code": None, "native_result": "signal"}, "unmeasured"),
+        ({"native_result": "exit-code"}, "unmeasured"),
+        ({"oom_kill": 1}, "unmeasured"),
+        ({"process_limit_events": 1}, "unmeasured"),
+        ({"peak_memory_bytes": 2147483649}, "failed"),
+        (
+            {"exit_code": None, "native_result": "oom-kill", "peak_memory_bytes": 2147483649},
+            "failed",
+        ),
+    ],
+)
+def test_authenticated_guest_outcome_uses_native_exit_and_resources(
+    isolation_bundle, change, outcome
+):
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    observed = list(observations(owner, expected["command_run_id"], selected))
+    observed[0].update(change)
+    signed = seal_observations(
+        expected,
+        observed,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=lambda: None,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=lambda: b"h" * 32,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    now = datetime.now(UTC)
+    result = collector.capture(
+        signed,
+        binding=expected,
+        plan=plan,
+        capsule=capsule,
+        started_at=now - timedelta(seconds=1),
+        finished_at=now,
+    )
+    assert result.measurement.outcome == outcome
+    if change.get("exit_code", 0) is None:
+        assert result.measurement.exit_code is None
+
+
+def test_native_guest_authenticated_path_requires_exact_original_command(isolation_bundle):
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector
+    from app.validation_runner.guest_systemd import ProtectedGuestExecutor
+    from tests.guest_evidence_testkit import binding, observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    expected = binding(plan, owner, capsule, selected)
+    executor = object.__new__(ProtectedGuestExecutor)
+    calls = []
+    executor.guard = lambda: calls.append("authority")
+
+    deadline = datetime.now(UTC) + timedelta(seconds=30)
+
+    def execute(*args, **kwargs):
+        assert kwargs["execution_deadline"] == deadline
+        calls.append("execute")
+        return {"observations": observations(owner, expected["command_run_id"], selected)}
+
+    executor.execute = execute
+    signed = executor.execute_authenticated(
+        plan,
+        capsule,
+        owner,
+        expected["command_run_id"],
+        selected.gate,
+        binding=expected,
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        binding_check=lambda checked: calls.append("binding"),
+        execution_deadline=deadline,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=lambda: b"h" * 32,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: None,
+        authority_check=lambda: None,
+    )
+    collector.authenticate(signed, binding=expected, plan=plan, capsule=capsule)
+    assert calls.count("execute") == 1
+    with pytest.raises(DomainError):
+        executor.execute_authenticated(
+            plan,
+            capsule,
+            owner,
+            "foreign",
+            selected.gate,
+            binding=expected,
+            key_id="guest-key",
+            key_provider=lambda: b"g" * 32,
+            binding_check=lambda checked: None,
+        )
+    assert calls.count("execute") == 1
+
+
+def test_authenticated_guest_measurement_consumes_exact_native_observations(isolation_bundle):
+    from datetime import UTC, datetime, timedelta
+
+    from app.development_validation.evidence import ReceiptVerifier
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+
+    plan, owner, capsule, _ = isolation_bundle
+    selected = describe_invocations(plan)[0]
+    binding = dict(
+        enrollment_id="fixture-enrollment",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        boot_id="aaaaaaaa-1234-1234-1234-123456789abc",
+        owner=owner.model_dump(mode="json"),
+        journal_id="journal-fixture",
+        started_digest="a" * 64,
+        capsule_digest=capsule.capsule_digest,
+        execution_plan_hash=plan.execution_plan_hash,
+        command_run_id="command-fixture",
+        gate=selected.gate,
+        invocation_digest=selected.invocation_digest,
+    )
+    from tests.guest_evidence_testkit import observations
+
+    guards = []
+
+    def guard():
+        guards.append(True)
+
+    signed = seal_observations(
+        binding,
+        observations(owner, binding["command_run_id"], selected),
+        key_id="guest-key",
+        key_provider=lambda: b"g" * 32,
+        authority_check=guard,
+    )
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="host-key",
+        key_provider=lambda: b"h" * 32,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda checked: guards.append(checked),
+        authority_check=guard,
+    )
+    started = datetime.now(UTC) - timedelta(seconds=1)
+    receipt = collector.capture(
+        signed,
+        binding=binding,
+        plan=plan,
+        capsule=capsule,
+        started_at=started,
+        finished_at=started + timedelta(seconds=1),
+    )
+    measurement = ReceiptVerifier({("fixture", "host-key"): b"h" * 32}).verify(receipt)
+    assert measurement.outcome == "passed" and measurement.exit_code == 0
+    assert measurement.resources.cpu_time_ms == len(selected.invocations) * 5
+    assert measurement.resources.peak_memory_bytes == 4096
+    assert measurement.output_bytes == len(selected.invocations) * 2
+    assert measurement.task_id == owner.task_id
+    assert len(guards) >= 6
+
+
 @pytest.fixture
 def isolation_bundle():
     from hashlib import sha256
@@ -1838,9 +2685,17 @@ def test_cleanup_acl_policy_deterministically_rejects_unsafe_descriptors(monkeyp
 
 @pytest.mark.parametrize("isolation_wall,command_wall", [(2, 30), (30, 2)])
 @pytest.mark.parametrize("isolation_output,command_output", [(7, 100), (100, 7)])
+@pytest.mark.parametrize("authority_seconds", [1, 30])
 def test_guest_execution_shares_stricter_limits_across_invocations(
-    isolation_bundle, monkeypatch, isolation_wall, command_wall, isolation_output, command_output
+    isolation_bundle,
+    monkeypatch,
+    isolation_wall,
+    command_wall,
+    isolation_output,
+    command_output,
+    authority_seconds,
 ):
+    from datetime import UTC, datetime, timedelta
     from pathlib import PurePosixPath
     from types import SimpleNamespace
 
@@ -1858,7 +2713,14 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
     monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(guest.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(guest, "describe_invocations", lambda _: (selected,))
+    monkeypatch.setattr(guest, "verify_linux_guest_source", lambda *args, **kwargs: None)
+    # Kernel/namespace fixture: concrete durable persistence has separate native
+    # Linux filesystem tests; never claim this fake root is an accepted guest.
+    claims = []
+    monkeypatch.setattr(guest, "claim_execution_once", lambda *args, **kwargs: claims.append(args))
     monkeypatch.setattr(guest, "monotonic", lambda: 100)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(guest, "datetime", SimpleNamespace(now=lambda zone: now))
     executor = guest.ProtectedGuestExecutor(
         None,
         rootfs="/rootfs",
@@ -1875,7 +2737,7 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
         ),
         authority_check=lambda: None,
         source_check=lambda *_: None,
-        claim_execution=lambda *_: None,
+        claim_execution=lambda *_: claims.append("native-authority"),
     )
     executor.rootfs, executor.source, executor.spool = map(
         PurePosixPath, ("/rootfs", "/source", "/spool")
@@ -1883,7 +2745,8 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
     calls = []
 
     def run(unit, invocation, selected_command, deadline, output):
-        assert deadline == 102
+        assert len(claims) == 2 and claims[1] == "native-authority"
+        assert deadline == 100 + min(2, authority_seconds)
         assert selected_command is command
         calls.append(invocation)
         # Combined stdout/stderr fits on the first invocation, but not the second.
@@ -1893,7 +2756,14 @@ def test_guest_execution_shares_stricter_limits_across_invocations(
 
     monkeypatch.setattr(executor, "_run", run)
     with pytest.raises(DomainError, match="Protected guest execution"):
-        executor.execute(plan, capsule, owner, "command", "backend_ruff")
+        executor.execute(
+            plan,
+            capsule,
+            owner,
+            "command",
+            "backend_ruff",
+            execution_deadline=now + timedelta(seconds=authority_seconds),
+        )
     assert calls == ["first", "second"]
 
 
@@ -1907,3 +2777,134 @@ def test_guest_output_budget_accepts_exact_combined_limit_then_refuses():
     with pytest.raises(DomainError):
         output.consume(b"x")
     assert output.remaining == 0
+
+
+def test_concrete_guest_claim_refuses_unsupported_host_before_io(
+    isolation_bundle, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from app.validation_runner import guest_systemd as guest
+
+    plan, owner, _, _ = isolation_bundle
+    monkeypatch.setattr(guest, "sys", SimpleNamespace(platform="win32"))
+    with pytest.raises(DomainError):
+        guest.claim_execution_once(
+            tmp_path, owner, "command", describe_invocations(plan)[0], authority_check=lambda: None
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(__import__("sys").platform != "linux", reason="native Linux directory fsync")
+@pytest.mark.parametrize("attack", ["none", "partial", "file_sync", "directory_sync", "stop"])
+def test_native_guest_claim_is_exclusive_and_durable(tmp_path, monkeypatch, attack):
+    import os
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner import guest_systemd as guest
+
+    calls, sync = [], os.fsync
+
+    def fsync(fd):
+        calls.append(fd)
+        if (attack == "file_sync" and len(calls) == 1) or (
+            attack == "directory_sync" and len(calls) == 2
+        ):
+            raise OSError("storage unavailable")
+        sync(fd)
+
+    def guard():
+        if attack == "stop" and calls:
+            raise DomainError("EMERGENCY_STOP_ACTIVE", "stop", 423)
+
+    monkeypatch.setattr(guest.os, "fsync", fsync)
+    name = ".jarvis-command-" + "a" * 64
+    if attack == "partial":
+        (tmp_path / name).write_bytes(b"partial")
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+        if attack == "none":
+            guest._persist_execution_claim(root, name, b"original command", guard)
+            assert (tmp_path / name).read_bytes() == b"original command"
+            assert len(calls) == 2 and calls[-1] == root.fd
+        else:
+            with pytest.raises(DomainError):
+                guest._persist_execution_claim(root, name, b"original command", guard)
+        # No successful retry after an earlier write, partial record or sync loss.
+        with pytest.raises(DomainError):
+            guest._persist_execution_claim(root, name, b"replacement command", lambda: None)
+    assert (tmp_path / name).exists()
+
+
+@pytest.mark.skipif(__import__("sys").platform != "linux", reason="native Linux directory fsync")
+def test_native_guest_claim_competing_threads_and_child_restart(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner.guest_systemd import _persist_execution_claim
+
+    name = ".jarvis-command-" + "b" * 64
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+
+        def claim():
+            try:
+                _persist_execution_claim(root, name, b"command", lambda: None)
+                return True
+            except DomainError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert sum(pool.map(lambda _: claim(), range(4))) == 1
+        assert (tmp_path / name).read_bytes() == b"command"
+
+    other = ".jarvis-command-" + "c" * 64
+    script = """import os, sys
+from contextlib import ExitStack
+from pathlib import Path
+from app.tool_execution.filesystem import open_directory
+from app.validation_runner.guest_systemd import _persist_execution_claim
+with ExitStack() as stack:
+    root = open_directory(stack, Path(sys.argv[1]), internal=True)
+    _persist_execution_claim(root, sys.argv[2], b"original", lambda: None)
+    os._exit(75)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), other],
+        env={**os.environ, "PYTHONPATH": os.getcwd()},
+        timeout=30,
+    )
+    assert result.returncode == 75
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+        with pytest.raises(DomainError):
+            _persist_execution_claim(root, other, b"replayed", lambda: None)
+    assert (tmp_path / other).read_bytes() == b"original"
+
+
+@pytest.mark.skipif(__import__("sys").platform != "linux", reason="native Linux directory fsync")
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_native_guest_claim_cannot_overwrite_linked_files(tmp_path, link):
+    import os
+    from contextlib import ExitStack
+
+    from app.tool_execution.filesystem import open_directory
+    from app.validation_runner.guest_systemd import _persist_execution_claim
+
+    target = tmp_path / "original"
+    target.write_bytes(b"untouched")
+    name = ".jarvis-command-" + "d" * 64
+    if link == "symbolic":
+        (tmp_path / name).symlink_to(target)
+    else:
+        os.link(target, tmp_path / name)
+    with ExitStack() as stack:
+        root = open_directory(stack, tmp_path, internal=True)
+        with pytest.raises(DomainError):
+            _persist_execution_claim(root, name, b"replacement", lambda: None)
+    assert target.read_bytes() == b"untouched"

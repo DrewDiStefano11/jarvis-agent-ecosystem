@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { useAppStore } from '../state/AppStore'
@@ -71,4 +71,31 @@ it('shows shared inference limits and held requests independently of worker slot
   expect(screen.getByRole('heading', { name: 'Inference slots' })).toBeVisible()
   expect(screen.getByText('2 / 2')).toBeVisible()
   expect(screen.getByText('Held slots include requests awaiting safe failure recovery.')).toBeVisible()
+})
+
+it('shows reserved development tasks from shared state with a separate admission limit', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'healthy', simulator: { state: 'idle' }, developmentCapacity: {
+      status: 'waiting', maximumActiveTasks: 1, admittedTasks: 1,
+      observedAt: '2026-12-03T15:00:00Z',
+    }, inferenceCapacity: { status: 'available', maximumConcurrentRequests: 4, occupiedSlots: 0, observedAt: null } },
+    connection: 'connected', refresh: vi.fn(), action: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  const panel = screen.getByRole('heading', { name: 'Development tasks' }).closest('section')!
+  expect(within(panel).getByText('1 / 1')).toBeVisible()
+  expect(within(panel).getByText('Waiting')).toBeVisible()
+  expect(screen.getByText('0 / 4')).toBeVisible()
+})
+
+it('does not invent a development task count when admission measurements are unavailable', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'healthy', simulator: { state: 'idle' }, developmentCapacity: {
+      status: 'unavailable', maximumActiveTasks: 1, admittedTasks: null, observedAt: null,
+    } }, connection: 'connected', refresh: vi.fn(), action: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  const panel = screen.getByRole('heading', { name: 'Development tasks' }).closest('section')!
+  expect(within(panel).getAllByText('Unavailable').length).toBeGreaterThan(0)
+  expect(within(panel).queryByText('0 / 1')).not.toBeInTheDocument()
 })

@@ -1,5 +1,20 @@
 # CI evidence checkpoint
 
+## December 3 follow-up — hosted result and deterministic fixture repair
+
+Exact CI184 head02b3f1e, run47134315676, passed all11jobs. Measured pytest seconds:
+runtime3856/autonomy1558/models2124/system3032; longest31.6% below recorded5638-second
+baseline, subject to runner/fixture variance. PR184 body now carries actual results.
+
+Integration185 head0023fdc run47143460304 passed9 independent jobs; system and its
+aggregate failed. Only failed case: inference-capacity preflight timeout variant.
+Log shows preflight-entry event never reached; test used50ms acquisition wait.
+Unmodified2cases pass locally1.03s. Forced100ms SQLite/thread acquisition reproduces
+the same entry failure in both variants. Test-specific5-second acquisition window
+now retains forced delay, actual20ms provider timeout/cancellation, quarantine and
+bounded cleanup. Full22inference-capacity tests pass5.46s. No production deadline,
+coverage, retry or quarantine policy changed. Hosted follow-up evidence still pending.
+
 ## December 3, 2026 — measured backend shard rebalance
 
 The successful [baseline run 46946150430](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/46946150430)
