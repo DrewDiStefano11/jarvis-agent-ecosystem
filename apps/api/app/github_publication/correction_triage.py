@@ -77,7 +77,15 @@ def classify(source_link, publisher_ids, *, now=None):
     for check in observed.checks:
         if check.head_sha != source_link.commit_sha:
             continue
-        if check.state in {"failed", "cancelled", "skipped", "unknown", "stale"}:
+        if check.state in {
+            "failed",
+            "timed_out",
+            "startup_failure",
+            "cancelled",
+            "skipped",
+            "unknown",
+            "stale",
+        }:
             failed.add(check.evidence_id)
         elif check.state in {"queued", "running"}:
             waiting.add(check.evidence_id)

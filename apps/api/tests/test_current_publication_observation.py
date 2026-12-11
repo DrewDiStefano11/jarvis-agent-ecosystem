@@ -67,3 +67,33 @@ def test_absent_credentials_refuse_before_reader_creation(monkeypatch):
     with pytest.raises(DomainError) as error:
         current.collect_guarded(NS(broker=None), 12, OLD, lambda: None)
     assert error.value.code == "GITHUB_CREDENTIAL_UNAVAILABLE"
+
+
+def test_completed_observation_retries_release_without_releasing_a_later_owner(
+    tmp_path, monkeypatch
+):
+    from app.main import create_app
+    from app.repositories.process_slots import CapacityUnavailable
+
+    app = create_app(database_url=f"sqlite:///{(tmp_path / 'observation-slots.db').as_posix()}")
+    slots = app.state.github_observation_slots
+    claim = slots.try_acquire(30)
+    slots.start(claim, 30)
+    release = slots.release_settled
+
+    def lost_ack(completed_claim):
+        release(completed_claim)
+        raise CapacityUnavailable
+
+    monkeypatch.setattr(slots, "release_settled", lost_ack)
+    with pytest.raises(CapacityUnavailable):
+        slots.finish(claim)
+
+    replacement = slots.try_acquire(30)
+    assert replacement[0] == claim[0] and replacement[1] != claim[1]
+    slots.start(replacement, 30)
+    monkeypatch.setattr(slots, "release_settled", release)
+    slots.reconcile()
+    assert slots.occupied(slots.clock()) == 1
+    slots.finish(replacement)
+    assert slots.occupied(slots.clock()) == 0

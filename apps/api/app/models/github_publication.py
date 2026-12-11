@@ -8,7 +8,16 @@ from pydantic import Field, field_validator, model_validator
 from app.models.self_build import Commit, Contract, Identifier
 
 CheckState = Literal[
-    "queued", "running", "passed", "failed", "cancelled", "skipped", "stale", "unknown"
+    "queued",
+    "running",
+    "passed",
+    "failed",
+    "timed_out",
+    "startup_failure",
+    "cancelled",
+    "skipped",
+    "stale",
+    "unknown",
 ]
 
 

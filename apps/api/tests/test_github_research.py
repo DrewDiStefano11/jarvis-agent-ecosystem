@@ -780,6 +780,77 @@ def test_exact_pinned_decision_cache_prevents_repeated_evidence_requests(native_
     assert len(transport.calls) == count
 
 
+def test_evaluation_cache_rejects_a_genuine_review_indexed_under_a_different_pin(native_research):
+    from app.core.errors import DomainError
+    from app.models.research_execution import ResearchScope
+    from app.research.execution import policy
+    from app.self_improvement.engine import digest
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    f = native_research
+    search, pin, _, evaluation = evaluated_fixture(f)
+    different_commit = pin.model_copy(update={"commit": "d" * 40})
+    key = digest(["github-public-evaluation", different_commit.model_dump(mode="json"), policy()])
+    with f.service.write() as session:
+        session.get(ImprovementRecordRow, evaluation.evaluation_id).baseline_id = key
+    calls = list(f.service.transport.calls)
+
+    with pytest.raises(DomainError) as caught:
+        f.service.find_evaluation(f.owner, different_commit)
+    assert caught.value.code == "RESEARCH_RECORD_INVALID"
+    with pytest.raises(DomainError) as caught:
+        f.service.preview(
+            f.owner,
+            f.authority,
+            ResearchScope(
+                command_id="mismatched-cache-pin",
+                operation="evidence",
+                search_record_id=search.record_id,
+                repository=different_commit,
+                files=("LICENSE",),
+            ),
+        )
+    assert caught.value.code == "RESEARCH_RECORD_INVALID"
+    assert f.service.transport.calls == calls
+    assert f.service.read(f.owner, evaluation.evaluation_id) == evaluation
+
+
+@pytest.mark.parametrize("already_acknowledged", [False, True])
+def test_cached_evaluation_rechecks_original_evidence_before_fill_or_replay(
+    native_research, already_acknowledged
+):
+    from app.core.errors import DomainError
+    from app.models.research_execution import ResearchScope
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    f = native_research
+    search, pin, evidence, evaluation = evaluated_fixture(f)
+    plan = f.service.preview(
+        f.owner,
+        f.authority,
+        ResearchScope(
+            command_id="cache-needs-live-proof",
+            operation="evidence",
+            search_record_id=search.record_id,
+            repository=pin,
+            files=("LICENSE",),
+        ),
+    )
+    grant = f.service.approve(f.operator, plan.plan_hash)
+    calls = list(f.service.transport.calls)
+    if already_acknowledged:
+        result = f.service.advance(f.owner, f.authority, plan.plan_hash, grant)
+        assert result.cached_evaluation_id == evaluation.evaluation_id
+    with f.service.write() as session:
+        row = session.get(ImprovementRecordRow, evidence.record_id)
+        row.payload = row.payload | {"complete": False}
+
+    with pytest.raises(DomainError) as caught:
+        f.service.advance(f.owner, f.authority, plan.plan_hash, grant)
+    assert caught.value.code == "RESEARCH_RECORD_INVALID"
+    assert f.service.transport.calls == calls
+
+
 @pytest.mark.parametrize("block", ["disabled", "stop", "expired", "revoked"])
 def test_no_request_after_current_authority_is_lost(native_research, block):
     from app.core.errors import DomainError

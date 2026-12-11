@@ -25,7 +25,9 @@ def triage(measured, now=NOW, publisher_ids=(10,)):
     )
 
 
-@pytest.mark.parametrize("state", ["failed", "cancelled", "skipped", "unknown", "stale"])
+@pytest.mark.parametrize(
+    "state", ["failed", "timed_out", "startup_failure", "cancelled", "skipped", "unknown", "stale"]
+)
 def test_check_failure_never_invents_a_product_correction_or_retry(state):
     value = triage(
         observation(

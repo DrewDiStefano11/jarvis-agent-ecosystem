@@ -88,6 +88,20 @@ it('shows reserved development tasks from shared state with a separate admission
   expect(screen.getByText('0 / 4')).toBeVisible()
 })
 
+it('shows GitHub observation occupancy independently of inference', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'healthy', simulator: { state: 'idle' },
+      githubObservationCapacity: { status: 'waiting', maximumConcurrentRequests: 3, occupiedSlots: 3, observedAt: '2026-12-11T14:00:00Z' },
+      inferenceCapacity: { status: 'available', maximumConcurrentRequests: 2, occupiedSlots: 0, observedAt: null },
+    }, connection: 'connected', refresh: vi.fn(), action: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  const panel = screen.getByRole('region', { name: 'GitHub observation' })
+  expect(within(panel).getByText('Waiting')).toBeVisible()
+  expect(within(panel).getByText('3 / 3')).toBeVisible()
+  expect(screen.getByText('0 / 2')).toBeVisible()
+})
+
 it('does not invent a development task count when admission measurements are unavailable', () => {
   vi.mocked(useAppStore).mockReturnValue({
     system: { status: 'healthy', simulator: { state: 'idle' }, developmentCapacity: {
