@@ -60,6 +60,18 @@ The guard fails if a newly added file has no assignment.
 
 ## Slow tests and hang policy
 
+Hosted pytest runner receipts include the repository/run/attempt identifiers,
+event revision, actual clean checkout revision and checkout tree digest when
+those measurements are available. Pull request workflows also record the
+candidate head separately from the merge checkout. The final runner receipt
+records the SHA-256 of the flushed progress file. Offline diagnosis verifies
+that digest before combining hosted source provenance with pytest evidence.
+Verify the resulting provenance against the
+authenticated workflow record before reusing a hosted result. Source evidence
+is omitted when the checkout evidence differs between start and finish, the
+working tree is dirty, or metadata is unavailable.
+[GitHub pull request workflow revisions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+
 Each shard prints verbose test IDs and the slowest 50 pytest phases. Evidence
 includes `pytest.log`, `progress.jsonl` (flushed before setup/call/teardown and
 after each phase), `timings.json` (file totals and slowest complete tests),

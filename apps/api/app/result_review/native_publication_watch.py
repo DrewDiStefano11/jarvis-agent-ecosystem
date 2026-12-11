@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.agent_runtime.errors import AgentRuntimeError
 from app.core.errors import DomainError
 from app.db.models import AgentPermissionAssignmentRow, IdempotencyRecordRow
+from app.github_publication.deployment import observation_profile
 from app.github_publication.transport import GitHubRetry
 from app.models.native_publication_observation import ObserveNativePublication
 from app.models.native_publication_watch import (
@@ -81,7 +82,7 @@ class NativePublicationWatcher:
         if (
             not self._live(policy, stopping)
             or self.app.state.remote_control_service is not remote
-            or self.app.state.github_publication_service is not publication
+            or observation_profile(self.app) is not publication
             or remote.access.actor_id != policy.operator_id
             or actor.actor_id != policy.operator_id
         ):
@@ -150,7 +151,7 @@ class NativePublicationWatcher:
         if not self._live(policy, stopping):
             return ()
         remote = getattr(self.app.state, "remote_control_service", None)
-        publication = getattr(self.app.state, "github_publication_service", None)
+        publication = observation_profile(self.app)
         if remote is None or remote.access.actor_id != policy.operator_id or publication is None:
             return ()
         try:
@@ -282,7 +283,7 @@ class NativePublicationWatcher:
         ):
             return None
         remote = getattr(self.app.state, "remote_control_service", None)
-        publication = getattr(self.app.state, "github_publication_service", None)
+        publication = observation_profile(self.app)
         if remote is None or publication is None:
             return None
         reviews = self.app.state.native_publication_review_service

@@ -8,12 +8,18 @@ Use the [Windows setup](../windows-host-setup.md) for installation commands and
 the [acceptance matrix](../permanent-host-acceptance.md) for host verdicts.
 
 The integration starts with [PR #185](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/185)
-at repaired head `cdb06a8100d3fada0e86452b8362069d84ca5a9b`. Verify the
+at reviewed head `cdb06a8100d3fada0e86452b8362069d84ca5a9b`. Its
 [required run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797378947)
-and independent review before owner merge. Dependent
+passed all eleven jobs. Independent review reproduced stale authority during
+local planner and critic dispatch and found a missing research checkpoint guard.
+The separately approved repair is `6aff23231504af4211c2cb72ee3a7cff8633272d`.
+Its combined local suite passed 149 tests. Require the
+[fresh hosted run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48813571496)
+and owner approval before merge. Dependent
 [draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)
-is published at `4f9a4da1b1ca8b7211b76aae2eae69d23e92820f`.
-Review its [exact-head run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48800854877),
+is published at `c4914ebffb11c86b8deefbd03607e7c7b4a604d9` with a SQLite
+outbox contention repair. Review its
+[repair run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48811959317),
 then retarget and reconcile it after the owner merges #185. The installed
 source must be the approved merged revision. This file records preparation.
 
@@ -54,6 +60,10 @@ source must be the approved merged revision. This file records preparation.
 
 After a disposable PR reaches the approved delivery transition, test one
 watch target through the [watch contract](../api-contracts.md#independent-native-pr-delivery-review).
+The stock runtime can also load a
+[read-only observation profile](../production-publication.md#read-only-profile-for-the-stock-supervisor)
+with a repository-restricted Windows credential. Use it for observation without
+giving that credential any publication authority.
 Bind it to the exact delivered digest, current independent operator and an
 explicit expiry. Start with a single watched PR and the default five-minute
 interval. Check an observed pending run, an exact-head failed run and its
@@ -100,6 +110,7 @@ remediation only after inspecting the evidence.
 - Begin with `JARVIS_AUTONOMOUS_WORKER_MAX_CONCURRENCY=1`,
   `JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY=1`,
   `JARVIS_GITHUB_OBSERVATION_MAX_CONCURRENCY=1`,
+  `JARVIS_GITHUB_PUBLICATION_MAX_CONCURRENCY=1`,
   `JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS=1`, and scheduler `maximum_active_tasks=1`.
   Admit one approved disposable goal and at most one protected allocation at a
   time during initial acceptance. This operating procedure establishes only the

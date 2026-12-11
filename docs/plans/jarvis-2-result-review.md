@@ -68,3 +68,24 @@ No fabricated completion percentages for pending results.
 - [ ] Required Ruff/pytest, frontend typecheck/ESLint/Vitest/build, migration and
   relevant CI gates; retain exact tested source and independent review. Publish a
   documented stacked draft PR; never merge automatically.
+
+## Structured feedback on a saved decision
+
+`GET /api/results/executions/{execution_id}/feedback` returns a review reference
+and up to 32 append-only classifications in supersession order. Use the existing
+local Origin and actor headers. The read requires current `results.read` on the
+original task. The review reference binds the execution, its request hash and
+its result hash to the saved review receipt and native command digest.
+
+To record feedback, `POST` to the same path with the returned `review` reference,
+a stable `commandId`, a supported `category` and `scope` of `task` or `workflow`.
+Both scopes retain the original task's access rules. A workflow classification
+marks a potentially reusable finding for later review without applying a change.
+To replace a classification, supply the exact last receipt ID as `supersedes`.
+Earlier classifications remain in the returned history. Replaying the same
+actor and command with identical fields returns the original receipt.
+
+New classifications require current `results.read` and `results.review`, a
+reviewer distinct from the producing identity, and an inactive emergency stop.
+The native audit and outbox carry identifiers only. Feedback makes no change to
+the saved decision, result, task status, model routing or execution authority.

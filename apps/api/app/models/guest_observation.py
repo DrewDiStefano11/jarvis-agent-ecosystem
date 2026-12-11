@@ -94,3 +94,24 @@ class SignedGuestObservation(Contract):
     binding: GuestCommandBinding
     observations: tuple[NativeInvocationObservation, ...] = Field(min_length=1, max_length=2)
     authentication_tag: Digest
+
+
+class GuestCommandRecoveryStatus(Contract):
+    workspace_id: Identifier
+    task_id: Identifier
+    journal_id: Identifier
+    command_run_id: Identifier
+    gate: Gate
+    state: Literal[
+        "no_dispatch_claim",
+        "dispatch_claimed",
+        "receipt_requires_reconciliation",
+        "terminal_receipt_pending_checkpoint",
+        "terminal_receipt_acknowledged",
+    ]
+    started_digest: Digest | None = None
+    claim_event_id: Identifier | None = None
+    guest_binding_digest: Digest | None = None
+    receipt_digest: Digest | None = None
+    receipt_checkpoint_id: Identifier | None = None
+    physical_capacity_released: Literal[False] = False

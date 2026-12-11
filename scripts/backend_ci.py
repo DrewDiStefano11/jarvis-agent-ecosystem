@@ -7,11 +7,13 @@ import io
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from hashlib import sha256
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,75 @@ OUTCOMES = ("passed", "skipped", "failed")
 MAX_PROGRESS_BYTES = 8 * 1024 * 1024
 MAX_PROGRESS_RECORDS = 80_000
 MAX_FAILURES_SHOWN = 32
+SOURCE_FIELDS = {
+    "repository_id",
+    "run_id",
+    "run_attempt",
+    "checkout_sha",
+    "checkout_tree_sha",
+    "event_sha",
+    "pr_head_sha",
+}
+
+
+def validate_hosted_source(value):
+    if not isinstance(value, dict) or set(value) != SOURCE_FIELDS:
+        raise ValueError("Invalid hosted source shape")
+    if any(
+        type(value[key]) is not int or not 1 <= value[key] < 10**18
+        for key in ("repository_id", "run_id", "run_attempt")
+    ):
+        raise ValueError("Invalid hosted run identity")
+    revisions = ["checkout_sha", "checkout_tree_sha", "event_sha"]
+    if value["pr_head_sha"] is not None:
+        revisions.append("pr_head_sha")
+    if any(
+        not isinstance(value[key], str) or not re.fullmatch(r"[a-f0-9]{40}", value[key])
+        for key in revisions
+    ):
+        raise ValueError("Invalid hosted source revision")
+    return value
+
+
+def capture_hosted_source(env):
+    """Capture the actual clean checkout separately from the event and PR revisions."""
+    if env.get("GITHUB_ACTIONS") != "true":
+        return None
+    git_env = dict(env, GIT_OPTIONAL_LOCKS="0")
+    try:
+        checkout, tree = subprocess.run(
+            ["git", "rev-parse", "HEAD", "HEAD^{tree}"],
+            cwd=ROOT,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.split()
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=ROOT,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        if status.stdout:
+            return None
+        return validate_hosted_source(
+            {
+                "repository_id": int(env["GITHUB_REPOSITORY_ID"]),
+                "run_id": int(env["GITHUB_RUN_ID"]),
+                "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),
+                "checkout_sha": checkout,
+                "checkout_tree_sha": tree,
+                "event_sha": env["GITHUB_SHA"],
+                "pr_head_sha": env.get("JARVIS_CI_PR_HEAD_SHA") or None,
+            }
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None
 
 
 def load_shards(api: Path = API, manifest: Path = MANIFEST) -> dict[str, list[str]]:
@@ -77,7 +148,12 @@ def wait_for_descendants(processes: list, timeout: float = 5) -> None:
 
 
 def run_command(
-    command: list[str], *, env: dict[str, str], log: Path, inactivity_timeout: float
+    command: list[str],
+    *,
+    env: dict[str, str],
+    log: Path,
+    inactivity_timeout: float,
+    source: dict | None = None,
 ) -> int:
     """Stream a durable log and stop inactive commands, including interpreter shutdown.
 
@@ -147,6 +223,18 @@ def run_command(
         f"COMMAND COMPLETE: {elapsed:.2f}s; exit={process.returncode}; timeout={timed_out}",
         flush=True,
     )
+    progress_sha256 = None
+    if source is not None:
+        if capture_hosted_source(env) == source:
+            try:
+                progress, _ = read_diagnostic_artifact(
+                    log.parent / "progress.jsonl", MAX_PROGRESS_BYTES
+                )
+                progress_sha256 = sha256(progress).hexdigest()
+            except (OSError, ValueError):
+                pass
+        if progress_sha256 is None:
+            source = None
     log.with_suffix(".json").write_text(
         json.dumps(
             {
@@ -157,6 +245,8 @@ def run_command(
                 "timeout_kind": "inactivity" if timed_out else None,
                 "inactivity_timeout_seconds": inactivity_timeout,
                 "last_output_elapsed": last_activity - started,
+                "source": source,
+                "progress_sha256": progress_sha256,
             },
             indent=2,
         )
@@ -289,6 +379,13 @@ def read_runner(artifacts: Path) -> tuple[dict, int]:
         or not nonnegative_seconds(outcome.get("elapsed"))
     ):
         raise ValueError("Invalid pytest runner outcome")
+    if outcome.get("source") is not None:
+        validate_hosted_source(outcome["source"])
+        progress_sha256 = outcome.get("progress_sha256")
+        if not isinstance(progress_sha256, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", progress_sha256
+        ):
+            raise ValueError("Hosted source requires a bound progress digest")
     return outcome, modified
 
 
@@ -387,6 +484,7 @@ class ShardProgress:
 def diagnose(artifacts: Path) -> dict:
     """Summarize bounded runner and flushed phase artifacts without editing them."""
     runner, runner_modified, progress_modified = None, None, None
+    progress_sha256 = None
     progress = ShardProgress()
     issues = []
     try:
@@ -399,6 +497,7 @@ def diagnose(artifacts: Path) -> dict:
         data, progress_modified = read_diagnostic_artifact(
             artifacts / "progress.jsonl", MAX_PROGRESS_BYTES
         )
+        progress_sha256 = sha256(data).hexdigest()
         for index, line in enumerate(io.BytesIO(data)):
             if (
                 index >= MAX_PROGRESS_RECORDS
@@ -427,6 +526,11 @@ def diagnose(artifacts: Path) -> dict:
             # They may be from separate attempts. Do not attribute either
             # attempt's status or phase evidence to the other.
             runner, progress = None, ShardProgress()
+    source = runner.get("source") if runner is not None else None
+    if source is not None and progress_sha256 != runner["progress_sha256"]:
+        issues.append("progress_binding_unverified")
+        source, progress = None, ShardProgress()
+
     timeout_location = None
     counts = None
     if runner is not None and runner["timed_out"]:
@@ -472,6 +576,7 @@ def diagnose(artifacts: Path) -> dict:
         "mode": mode,
         "shard": progress.shard,
         "runner_exitstatus": runner["exitstatus"] if runner is not None else None,
+        "source": source,
         "session_exitstatus": progress.exitstatus,
         "timeout_location": timeout_location,
         "last_active_test": progress.nodeid,
@@ -522,7 +627,11 @@ def main() -> int:
         (artifacts / "pytest.json").write_text("", encoding="utf-8")
         (artifacts / "progress.jsonl").write_text("", encoding="utf-8")
         return run_command(
-            command, env=env, log=artifacts / "pytest.log", inactivity_timeout=1500
+            command,
+            env=env,
+            log=artifacts / "pytest.log",
+            inactivity_timeout=1500,
+            source=capture_hosted_source(env),
         )
 
 

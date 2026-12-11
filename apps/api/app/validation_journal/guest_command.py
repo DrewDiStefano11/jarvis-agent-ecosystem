@@ -21,6 +21,14 @@ from app.validation_runner.guest_command import (
 from app.validation_runner.guest_evidence import _tag
 
 
+def recorded_signature_matches(command, signing_key):
+    """Check durable command identity without treating its lifetime as authority."""
+    return hmac.compare_digest(
+        _tag(DOMAIN, command.model_dump(mode="json", exclude={"authentication_tag"}), signing_key),
+        command.authentication_tag,
+    )
+
+
 def _native_deadline(service, request, expected, snapshot, session):
     # Read original native records; a message/quantity/model never grants time.
     lease = service.repository.leases._require_lease(
@@ -142,13 +150,8 @@ def dispatch(
                 # before reading identifiers; malformed lineage cannot hide one.
                 # A task's key rotation requires explicit reconciliation, not a
                 # permissive verification fallback or automatic claim reset.
-                if previous.key_id != key_id or not hmac.compare_digest(
-                    _tag(
-                        DOMAIN,
-                        previous.model_dump(mode="json", exclude={"authentication_tag"}),
-                        signing_key,
-                    ),
-                    previous.authentication_tag,
+                if previous.key_id != key_id or not recorded_signature_matches(
+                    previous, signing_key
                 ):
                     fail(
                         "GUEST_COMMAND_UNAVAILABLE", "Command dispatch history is unauthenticated."

@@ -2,6 +2,59 @@
 
 Latest publication/recovery checkpoint: [December 3 final handoff](2026-12-03-publication-checkpoint.md).
 
+## December 11 — repaired PR checks and operational follow-up
+
+[PR #185’s exact-head run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797378947)
+completed successfully with all eleven jobs. The models shard passed both
+transport regressions and finished with 1,691 passes and 15 skips. Main
+remained `160656c793516dd271e29b96f57904f0668359c7` at verification. GitHub
+reported #185 mergeable with an unstable rollup. The rollup still includes
+the superseded push run with ten cancellations and its failed aggregate.
+The separate PR run includes eleven successes. The independent review
+recommends holding that head. It reproduced two local dispatch paths using
+protected references after a live grant was revoked and found that recovering a
+missing research checkpoint required a current approval guard. Owner-approved
+repair `6aff23231504af4211c2cb72ee3a7cff8633272d` checks both boundaries.
+The combined backend suite passed 149 tests. The frontend source tree is
+unchanged from the original repaired head's validation. Require the
+[fresh PR run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48813571496)
+before owner merge.
+
+[Draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)
+advanced to `c4914ebffb11c86b8deefbd03607e7c7b4a604d9` with owner approval.
+Its previous [autonomy shard](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48800854877/job/150038332667)
+had 655 passes and one SQLite lock error during outbox teardown. The repair
+atomically acknowledges only an eligible row and leaves transient SQLite
+contention pending for a later poll. The local outbox, persistence, review and
+improvement suite passed all 142 tests. The
+[repair run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48811959317)
+is the new hosted evidence target.
+
+[Draft #187](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/187)
+is published at `1a45d4b0ef43f529792cc1feb4632b23255a349b` on
+`codex/runtime-recovery-20261211`, with tree
+`f235c9ea64e2049a87eeca6e7bff3c356fcc3acd`. Its parent is draft #186 at
+`4f9a4da1b1ca8b7211b76aae2eae69d23e92820f`. Reconcile and revalidate dependent
+drafts in #185, #186, #187 order after each owner merge.
+
+The local `codex/operational-capacity-20261211` candidate extends #187 with
+durable independent publication slots, task-safe publication backpressure,
+read-only GitHub profile startup, CI checkout provenance, structured review
+feedback and authenticated guest recovery evidence. The guest projection
+can distinguish measured and uncertain outcomes. Physical validation
+capacity release requires separately proved original VM boot and command
+termination, including a recovery strategy for legacy unresolved claims.
+
+Operational validation passed on the candidate source. The final native
+publication, deployment and CI runner suite passed 88 tests after independent
+review corrected blocked retry replay and required the flushed progress digest
+for hosted source attribution. Guest journal coverage passed 124 tests, the
+shared capacity batch passed 36, and the integrated feedback, CI and remote
+access batch passed 138. These focused batches have overlapping test coverage.
+Ruff and exact collection of 4,713 shard-assigned tests passed. Fresh frontend
+typecheck, ESLint, 281 Vitest tests and build passed. Retain the JUnit receipts
+under `.campaign-evidence/prehost-operational-20261211`.
+
 ## December 11 — successor work after draft #186
 
 [Draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)

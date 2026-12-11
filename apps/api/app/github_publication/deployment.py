@@ -3,9 +3,47 @@
 from inspect import iscoroutine
 
 from app.core.errors import DomainError
+from app.github_publication.capacity import PublicationSlots
 from app.github_publication.credentials import WindowsCredentialBroker
+from app.github_publication.observation_profile import (
+    GitHubObservationProfileSettings,
+    ReadOnlyObservationProfile,
+)
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.validation_consumer import PublicationValidationConsumer
+
+
+def configure_observation(
+    app, settings: GitHubObservationProfileSettings
+) -> ReadOnlyObservationProfile:
+    """Install the read-only profile without configuring any publishing state."""
+    remote = getattr(app.state, "remote_control_service", None)
+    if remote is None:
+        fail("GITHUB_OBSERVATION_OPERATOR_UNCONFIGURED", 503)
+
+    def current():
+        if (
+            getattr(app.state, "github_observation_profile", None) is not profile
+            or getattr(app.state, "remote_control_service", None) is not remote
+        ):
+            fail("NATIVE_PUBLICATION_OBSERVATION_PROFILE_CHANGED")
+
+    profile = ReadOnlyObservationProfile(
+        target=settings.repository_target(),
+        publisher_ids=settings.publisher_ids,
+        broker=WindowsCredentialBroker(settings.credential_target),
+        configuration_guard=current,
+    )
+    app.state.github_observation_profile = profile
+    return profile
+
+
+def observation_profile(app) -> ReadOnlyObservationProfile | PublicationService | None:
+    profile = getattr(app.state, "github_observation_profile", None)
+    if profile is not None:
+        return profile
+    # Retain explicitly composed publication profiles as observer inputs.
+    return getattr(app.state, "github_publication_service", None)
 
 
 class ConfiguredNativeConsumer:
@@ -78,6 +116,12 @@ def configure(
         service=validation_service, verified_boundary_guard=verified_boundary_guard
     )
     broker = WindowsCredentialBroker(credential_target) if credential_target is not None else None
+    slots = getattr(app.state, "github_publication_slots", None)
+    if slots is None:
+        maximum = getattr(
+            getattr(app.state, "settings", None), "github_publication_max_concurrency", 1
+        )
+        slots = PublicationSlots(lambda: native.repository.sessions(), maximum=maximum)
 
     def current():
         if getattr(app.state, "github_publication_service", None) is not result:
@@ -91,11 +135,13 @@ def configure(
         broker=broker,
         hosted_ci_guard=hosted_ci_guard,
         configuration_guard=current,
+        slots=slots,
     )
     app.state.native_commit_validation_consumer = (
         ConfiguredNativeConsumer(app, native_commit_validation_consumer, result)
         if native_commit_validation_consumer is not None
         else None
     )
+    app.state.github_publication_slots = slots
     app.state.github_publication_service = result
     return result
