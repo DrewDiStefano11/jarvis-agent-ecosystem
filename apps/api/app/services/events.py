@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
 
 from fastapi import WebSocket
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.models.context import ContextAssembly
 from app.models.domain import EventEnvelope, Task
 from app.models.goals import Goal
 from app.repositories.sqlalchemy import IdempotencyResult, SqlAlchemyRepository
+
+
+def _sqlite_writer_busy(exc: Exception) -> bool:
+    return (
+        isinstance(exc, OperationalError)
+        and isinstance(exc.orig, sqlite3.OperationalError)
+        and (getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF)
+        in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    )
 
 
 class EventBroker:
@@ -145,11 +156,15 @@ class EventBroker:
 
     async def _publish(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
         async with self._dispatch_lock:
-            if self.repository and not self.repository.outbox_publishable(
-                outbox_id or event.eventId
-            ):
-                return
-            await self._publish_unlocked(event, outbox_id)
+            try:
+                if self.repository and not self.repository.outbox_publishable(
+                    outbox_id or event.eventId
+                ):
+                    return
+                await self._publish_unlocked(event, outbox_id)
+            except OperationalError as exc:
+                if not _sqlite_writer_busy(exc):
+                    raise
 
     async def _publish_unlocked(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
         stale: list[WebSocket] = []
@@ -166,29 +181,40 @@ class EventBroker:
     async def dispatch_pending(self) -> None:
         if not self.repository:
             return
-        async with self._dispatch_lock:
-            blocked_sessions = self.repository.exhausted_outbox_sessions()
-            for _ in range(1000):
-                dispatched = False
-                records = self.repository.pending_outbox_records()
-                if not records:
-                    return
-                for outbox_id, raw in records:
-                    try:
-                        event = EventEnvelope.model_validate(raw)
-                        session_id = event.eventSessionId or "legacy"
-                        runtime_ordered = event.eventType.startswith("agent_runtime.")
-                        if runtime_ordered and session_id in blocked_sessions:
-                            continue
-                        await self._publish_unlocked(event, outbox_id)
-                        dispatched = True
-                    except Exception as exc:
-                        if str(raw.get("eventType") or "").startswith("agent_runtime."):
-                            session_id = str(raw.get("eventSessionId") or "legacy")
-                            blocked_sessions.add(session_id)
-                        self.repository.mark_outbox(outbox_id, False, str(exc)[:500])
-                if not dispatched:
-                    return
+        try:
+            async with self._dispatch_lock:
+                await self._dispatch_pending_unlocked()
+        except OperationalError as exc:
+            if not _sqlite_writer_busy(exc):
+                raise
+
+    async def _dispatch_pending_unlocked(self) -> None:
+        blocked_sessions = self.repository.exhausted_outbox_sessions()
+        for _ in range(1000):
+            dispatched = False
+            records = self.repository.pending_outbox_records()
+            if not records:
+                return
+            for outbox_id, raw in records:
+                try:
+                    event = EventEnvelope.model_validate(raw)
+                    session_id = event.eventSessionId or "legacy"
+                    runtime_ordered = event.eventType.startswith("agent_runtime.")
+                    if runtime_ordered and session_id in blocked_sessions:
+                        continue
+                    await self._publish_unlocked(event, outbox_id)
+                    dispatched = True
+                except OperationalError:
+                    # No acknowledgement committed. Keep this row pending and
+                    # stop the batch so its ordered followers cannot overtake it.
+                    raise
+                except Exception as exc:
+                    if str(raw.get("eventType") or "").startswith("agent_runtime."):
+                        session_id = str(raw.get("eventSessionId") or "legacy")
+                        blocked_sessions.add(session_id)
+                    self.repository.mark_outbox(outbox_id, False, str(exc)[:500])
+            if not dispatched:
+                return
 
     async def start_dispatcher(self, poll_interval_ms: int) -> None:
         if self._dispatcher_task and not self._dispatcher_task.done():
