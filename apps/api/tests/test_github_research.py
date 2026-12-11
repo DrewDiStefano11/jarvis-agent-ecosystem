@@ -426,6 +426,119 @@ def test_approved_pinned_source_flows_into_reviewed_untrusted_context(native_res
     assert refs[0].evidence_record_id == result.record_id
 
 
+def test_operator_approves_and_downloads_exact_pinned_source_bundle(native_research):
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from fastapi.testclient import TestClient
+
+    from app.core.errors import DomainError
+    from app.models.research_execution import EvaluateRepository
+    from app.models.research_import import ResearchImportApproval, ResearchImportSelection
+    from app.research.imports import RepositoryImport
+
+    f = native_research
+    fixture, fetch_permission, scope = source_reference_scope(f)
+    identity = f.app.state.identity_service
+    identity.assign_permission(
+        f.owner.actor_id,
+        AssignPermissionRequest(
+            permission_id=fetch_permission.id,
+            effect="allow",
+            resource_type="task",
+            resource_id="task-demo",
+        ),
+    )
+    _, _, source = execute_scope(f, scope)
+    evaluated = f.service.evaluate(
+        f.operator,
+        EvaluateRepository(
+            evidence_record_id=source.record_id,
+            decision="adapt",
+            license_status="compatible",
+            dependencies_reviewed=True,
+            security_reviewed=True,
+            reason="Reviewed the exact pinned implementation and its license.",
+        ),
+    )
+    selection = ResearchImportSelection(source_evaluation_ids=(evaluated.evaluation_id,))
+    imports = RepositoryImport(f.app)
+    count = len(fixture.calls)
+    with pytest.raises(DomainError) as caught:
+        imports.preview(f.operator, selection)
+    assert caught.value.code == "RESEARCH_IMPORT_DISABLED"
+    f.app.state.settings = f.app.state.settings.model_copy(
+        update={"research_github_import_enabled": True}
+    )
+    with pytest.raises(DomainError) as caught:
+        imports.preview(f.operator, selection)
+    assert caught.value.code == "RESEARCH_PERMISSION_DENIED"
+    acquire = identity.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="research.github.acquire",
+            display_name="Acquire exact pinned research files",
+            resource_type="task",
+            action="acquire",
+        ),
+    )
+    identity.assign_permission(
+        f.operator.actor_id,
+        AssignPermissionRequest(
+            permission_id=acquire.id,
+            effect="allow",
+            resource_type="task",
+            resource_id="task-demo",
+        ),
+    )
+    plan = imports.preview(f.operator, selection)
+    assert plan.repository == scope.repository
+    assert plan.license_evaluation_id == scope.evaluation_record_id
+    approval = ResearchImportApproval(
+        source_evaluation_ids=selection.source_evaluation_ids, expected_plan_hash=plan.plan_hash
+    )
+    with pytest.raises(DomainError) as caught:
+        imports.approve(f.operator, approval.model_copy(update={"expected_plan_hash": "b" * 64}))
+    assert caught.value.code == "RESEARCH_IMPORT_PLAN_CHANGED"
+    receipt = imports.approve(f.operator, approval)
+    assert imports.approve(f.operator, approval) == receipt
+    archive = imports.download(f.operator, receipt.approval_id)
+    assert receipt.archive_sha256 == sha256(archive).hexdigest()
+    client = TestClient(f.app, base_url="https://testserver")
+    url = f"/api/research/github/imports/{receipt.approval_id}/bundle"
+    assert client.get(url).status_code == 401
+    download = client.get(url, headers={"Authorization": "Bearer " + "x" * 48})
+    assert download.status_code == 200
+    assert download.content == archive
+    assert download.headers["content-type"] == "application/zip"
+    assert download.headers["content-disposition"].startswith("attachment;")
+    assert download.headers["cache-control"] == "no-store"
+    with ZipFile(BytesIO(archive)) as unpacked:
+        assert unpacked.namelist() == [
+            "JARVIS-IMPORT.json",
+            "source/LICENSE",
+            "source/src/example.py",
+        ]
+        manifest = json.loads(unpacked.read("JARVIS-IMPORT.json"))
+        assert manifest == plan.model_dump(mode="json")
+        assert unpacked.read("source/src/example.py") == fixture.code
+        assert unpacked.getinfo("source/src/example.py").external_attr >> 16 == 0o100644
+    identity.assign_permission(
+        f.operator.actor_id,
+        AssignPermissionRequest(
+            permission_id=acquire.id,
+            effect="deny",
+            resource_type="task",
+            resource_id="task-demo",
+        ),
+    )
+    with pytest.raises(DomainError) as caught:
+        imports.download(f.operator, receipt.approval_id)
+    assert caught.value.code == "RESEARCH_PERMISSION_DENIED"
+    assert len(fixture.calls) == count
+
+
 @pytest.mark.parametrize("mode", ["120000", "160000"])
 def test_source_reference_refuses_link_and_submodule_before_blob_fetch(native_research, mode):
     from app.core.errors import DomainError

@@ -5,6 +5,7 @@ from copy import deepcopy
 import pytest
 
 from app.self_improvement.adapters import ArtifactSource
+from app.self_improvement.ci_shard import CIShardSource
 from app.self_improvement.engine import analyze, create_baseline, digest
 
 SHA = "a" * 40
@@ -167,3 +168,202 @@ def test_cli_persists_ci_observations_and_rejects_wrong_commit(database, tmp_pat
     assert output.out == "" and "untrusted provider" not in output.err
     with sessions() as session:
         assert len(session.scalars(select(ImprovementRecordRow)).all()) == 1
+
+
+def shard_input():
+    export = {
+        "run": run_payload() | {"repositoryId": 789, "runAttempt": 2},
+        "source": {
+            "repository_id": 789,
+            "run_id": 123,
+            "run_attempt": 2,
+            "checkout_sha": "b" * 40,
+            "checkout_tree_sha": "c" * 40,
+            "event_sha": "b" * 40,
+            "pr_head_sha": SHA,
+        },
+        "shard": "models",
+        "jobId": 456,
+    }
+    export["run"]["jobs"][0]["name"] = "backend-tests-models"
+    diagnosis = {
+        "source": deepcopy(export["source"]),
+        "status": "test_failure",
+        "mode": "execution",
+        "shard": "models",
+        "collected": 3,
+        "runner_exitstatus": 1,
+        "session_exitstatus": 1,
+        "timeout_location": None,
+        "test_counts": {"failed": 2, "passed": 1, "skipped": 0},
+        "failure_count": 3,
+        "failures": [
+            {"phase": "setup", "nodeid": "private-setup"},
+            {"phase": "call", "nodeid": "private-call"},
+            {"phase": "teardown", "nodeid": "private-call"},
+        ],
+        "issues": [],
+        "last_active_test": "private-current",
+    }
+    return export, diagnosis
+
+
+def test_exact_shard_diagnosis_preserves_only_aggregate_nonpassing_evidence():
+    export, report = shard_input()
+    source, facts = CIShardSource(export, report).collect()
+    assert source.repo_sha == SHA and not source.complete
+    assert source.source_id == "ci-shard-789-123-2-456"
+    assert {fact.metric: fact.actual for fact in facts} == {
+        "ci_shard_failed_tests": 2,
+        "ci_shard_failed_phases": 3,
+        "ci_shard_setup_failures": 1,
+        "ci_shard_call_failures": 1,
+        "ci_shard_teardown_failures": 1,
+    }
+    alternate = deepcopy(report)
+    alternate["failures"][0]["nodeid"] = "different private test"
+    alternate["last_active_test"] = "another private label"
+    assert CIShardSource(export, alternate).collect() == (source, facts)
+    assert "private" not in source.model_dump_json()
+    assert all("private" not in fact.model_dump_json() for fact in facts)
+    result = analyze(
+        create_baseline(
+            repo_sha=SHA,
+            configuration_fingerprint=digest("config"),
+            safety_fingerprint=digest("safety"),
+            sources=(source,),
+            observations=facts,
+        )
+    )
+    assert result.proposals
+    assert {proposal.status for proposal in result.proposals} == {"needs_evidence"}
+    assert all(proposal.experiment is None for proposal in result.proposals)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("repository_id", 790),
+        ("run_id", 124),
+        ("run_attempt", 1),
+        ("checkout_sha", "1" * 40),
+        ("checkout_tree_sha", "2" * 40),
+        ("event_sha", "3" * 40),
+        ("pr_head_sha", "4" * 40),
+    ],
+)
+def test_shard_rejects_each_changed_source_identity(field, value):
+    export, report = shard_input()
+    report["source"][field] = value
+    with pytest.raises(ValueError):
+        CIShardSource(export, report).collect()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("repositoryId", 790), ("databaseId", 124), ("runAttempt", 3), ("headSha", "d" * 40)],
+)
+def test_matching_report_and_source_cannot_override_github_run_identity(field, value):
+    export, report = shard_input()
+    export["run"][field] = value
+    with pytest.raises(ValueError):
+        CIShardSource(export, report).collect()
+
+
+def test_non_pr_shard_requires_the_event_head_and_exact_named_job():
+    export, report = shard_input()
+    export["run"]["headSha"] = export["source"]["event_sha"]
+    export["source"]["pr_head_sha"] = report["source"]["pr_head_sha"] = None
+    assert CIShardSource(export, report).collect()[0].repo_sha == export["source"]["event_sha"]
+    for field, value in (("jobId", 999), ("shard", "system")):
+        with pytest.raises(ValueError):
+            CIShardSource(export | {field: value}, report).collect()
+    export["run"]["jobs"][0]["conclusion"] = "success"
+    with pytest.raises(ValueError):
+        CIShardSource(export, report).collect()
+
+
+def test_truncated_phase_list_does_not_produce_partial_phase_totals():
+    export, report = shard_input()
+    report.update(
+        collected=35,
+        test_counts={"failed": 33, "passed": 1, "skipped": 1},
+        failure_count=33,
+        failures=[{"nodeid": str(index), "phase": "setup"} for index in range(32)],
+    )
+    _, facts = CIShardSource(export, report).collect()
+    assert {fact.metric for fact in facts} == {"ci_shard_failed_tests", "ci_shard_failed_phases"}
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        ("incomplete", "ci_shard_incomplete"),
+        ("abnormal_exit", "ci_shard_abnormal_exit"),
+        ("runner_inactivity_timeout", "ci_shard_runner_inactivity_after_sessionfinish"),
+    ],
+)
+def test_partial_reports_produce_only_their_observed_evidence_marker(status, expected):
+    export, report = shard_input()
+    report.update(
+        status=status,
+        test_counts=None,
+        timeout_location="after_sessionfinish" if status == "runner_inactivity_timeout" else None,
+    )
+    _, facts = CIShardSource(export, report).collect()
+    assert [fact.metric for fact in facts] == [expected]
+    if status == "runner_inactivity_timeout":
+        with pytest.raises(ValueError):
+            CIShardSource(export, report | {"runner_exitstatus": None}).collect()
+
+
+def test_passing_shard_never_creates_success_observations():
+    export, report = shard_input()
+    report.update(
+        status="passed",
+        failure_count=0,
+        failures=[],
+        runner_exitstatus=0,
+        session_exitstatus=0,
+        test_counts={"failed": 0, "passed": 3, "skipped": 0},
+    )
+    source, facts = CIShardSource(export, report).collect()
+    assert facts == () and not source.complete
+
+
+def test_cli_imports_separate_shard_artifacts_and_requires_baseline_head(
+    database, tmp_path, capsys
+):
+    import json
+
+    from app.self_improvement.cli import main
+
+    _, _, url = database
+    export, report = shard_input()
+    export_path, report_path = tmp_path / "export.json", tmp_path / "diagnosis.json"
+    export_path.write_text(json.dumps(export), encoding="utf-8")
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    args = [
+        "--database-url",
+        url,
+        "analyze",
+        "--ci-shard",
+        str(export_path),
+        str(report_path),
+        "--repo-sha",
+        SHA,
+        "--configuration-fingerprint",
+        digest("config"),
+        "--safety-fingerprint",
+        digest("safety"),
+        "--json",
+    ]
+    assert main(args) == 0
+    captured = capsys.readouterr()
+    assert "private" not in captured.out and "private" not in captured.err
+    assert (
+        json.loads(captured.out)["baseline"]["sources"][0]["source_id"] == "ci-shard-789-123-2-456"
+    )
+    args[args.index(SHA)] = report["source"]["checkout_sha"]
+    assert main(args) == 2
+    assert capsys.readouterr().out == ""
