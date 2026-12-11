@@ -127,22 +127,27 @@ class SqlAlchemyAgentRuntimeRepository(AgentRuntimeRepository):
             raise RunNotFoundError(run_id=run_id)
         return x[1]
 
-    def load_attempt_history(self, run_id):
-        return self._contracts(run_id, AgentRuntimeAttemptRow, AgentRunAttempt, "attempt_number")
+    def load_attempt_history(self, run_id, *, limit=None):
+        return self._contracts(
+            run_id, AgentRuntimeAttemptRow, AgentRunAttempt, "attempt_number", limit=limit
+        )
 
     def list_checkpoints(self, run_id):
         return self._contracts(
             run_id, AgentRuntimeCheckpointRow, AgentRunCheckpoint, "checkpoint_sequence"
         )
 
-    def _contracts(self, run_id, row, cls, order):
+    def _contracts(self, run_id, row, cls, order, *, limit=None):
         with self.sessions() as s:
             if not s.get(AgentRuntimeRunRow, run_id):
                 raise RunNotFoundError(run_id=run_id)
             return [
                 load(x.contract_json, cls)
                 for x in s.scalars(
-                    select(row).where(row.run_id == run_id).order_by(getattr(row, order))
+                    select(row)
+                    .where(row.run_id == run_id)
+                    .order_by(getattr(row, order))
+                    .limit(limit)
                 ).all()
             ]
 

@@ -150,6 +150,34 @@ automatic cross-provider fallback. Code generation keeps its separately selected
 local or verified provider and exact native development approval; a mixed registry
 does not turn a local development router into a cloud router.
 
+### Public availability checked December 11, 2026
+
+Public documentation helps identify candidates. Enablement requires current
+account and exact-model evidence under the existing policy.
+
+- OpenRouter lists fixed `:free` variants that require no credit purchase.
+  Its Free plan lists 50 requests per day and the free variants have a 20 RPM
+  cap. Evaluate a verified fixed model using the existing adapter.
+  [OpenRouter free model policy](https://openrouter.ai/collections/free-models)
+- Cloudflare Workers Free includes 10,000 Neurons per day. Its current pricing
+  page lists models that require a paid billing method. Compare the exact model
+  and account plan before considering the existing adapter.
+  [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+- GitHub retired the Models inference API in July 2026. Hugging Face's current
+  Inference Providers table lists zero included credit for Free users. Cerebras
+  lists a one-time introductory credit on a pay-as-you-go service. These
+  options do not provide a continuing nonbillable account allowance.
+  [GitHub Models](https://docs.github.com/en/github-models)
+  [Hugging Face pricing](https://huggingface.co/docs/inference-providers/en/pricing)
+  [Cerebras pricing](https://www.cerebras.ai/pricing)
+
+On the permanent host, compare installed models first. If additional local
+candidates are needed, the Ollama catalog lists 4B variants of Qwen3 and Gemma 3.
+Compare exact installed variants using the same benchmark cases, then measure
+latency, memory and workload throughput on the host before assigning roles.
+[Qwen3 catalog](https://ollama.com/library/qwen3)
+[Gemma 3 catalog](https://ollama.com/library/gemma3)
+
 Team selection, decomposition, specialist execution and independent review share
 this routing policy. Cloud-capable dispatches recheck current native authority
 after awaited provider selection. Planning dispatch intents enter the native audit

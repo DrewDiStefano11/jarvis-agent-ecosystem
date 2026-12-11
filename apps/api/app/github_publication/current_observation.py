@@ -12,7 +12,9 @@ from app.github_publication.transport import GitHubReader
 OBSERVATION_SECONDS = 30
 
 
-def collect_guarded(service, pr_number, approved_base_sha, guard, *, expected_branch=None):
+def collect_guarded(
+    service, pr_number, approved_base_sha, guard, *, expected_branch=None, expected_head=None
+):
     deadline = monotonic() + OBSERVATION_SECONDS
 
     class Reader(GitHubReader):
@@ -20,6 +22,8 @@ def collect_guarded(service, pr_number, approved_base_sha, guard, *, expected_br
             value = super().pull_request(number)
             if expected_branch is not None and value["head"]["ref"] != expected_branch:
                 fail("GITHUB_PR_SCOPE_CHANGED")
+            if expected_head is not None and value["head"]["sha"] != expected_head:
+                fail("GITHUB_PR_HEAD_CHANGED")
             return value
 
         def _request(self, *args, **kwargs):

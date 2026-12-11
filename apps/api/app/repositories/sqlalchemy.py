@@ -958,6 +958,15 @@ class SqlAlchemyRepository:
                 )
             )
 
+    def outbox_publishable(self, event_id: str) -> bool:
+        with self.session_factory() as session:
+            row = session.get(OutboxEventRow, event_id)
+            return (
+                row is not None
+                and row.status in {"pending", "failed"}
+                and row.publish_attempt_count < self.outbox_max_attempts
+            )
+
     def outbox_pending_count(self) -> int:
         with self.session_factory() as session:
             return int(

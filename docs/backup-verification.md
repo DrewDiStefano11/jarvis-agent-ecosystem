@@ -18,9 +18,12 @@ When a backup is verified, the runtime supervisor performs the following sequent
 4. **Filename Pattern**: Confirms the filename follows the approved pattern (`jarvis-<timestamp>.sqlite3`).
 5. **Manifest Presence & Structural Validity**: Confirms the matching JSON manifest (`jarvis-<timestamp>.json`) exists, contains required schema fields (`kind`, `createdAt`, `backupFile`, `sizeBytes`, `sha256`), and identifies as `jarvis-sqlite-backup`.
 6. **Filename Consistency**: Validates that `backupFile` in the manifest matches the actual filename.
-7. **Size Matching**: Confirms the file size on disk matches `sizeBytes` recorded in the manifest.
+7. **Size and File Identity**: Confirms file size against `sizeBytes` and records
+   the file identity and modification metadata. Windows holds read-only pins to
+   guard the backup directory and file through reads. Verification refuses any
+   observed identity or metadata change between hashing and SQLite inspection.
 8. **SHA-256 Digest**: Computes a streaming SHA-256 hash of the backup file and validates it against the recorded `sha256` digest.
-9. **SQLite Read-Only Open**: Opens the backup database in read-only mode (`?mode=ro`).
+9. **Standalone SQLite Open**: Refuses backups with adjacent SQLite sidecars and opens the published file in immutable read-only mode (`?mode=ro&immutable=1`).
 10. **SQLite Integrity Check**: Executes `PRAGMA quick_check` against the SQLite database connection to verify database page structure and index integrity.
 11. **Alembic Revision Consistency**: Reads `alembic_version` from the backup database and compares it with `alembicRevision` stored in the manifest.
 
@@ -75,6 +78,8 @@ Verification returns structured status categories indicating success or specific
 | `filename_mismatch` | Actual filename does not match `backupFile` in the manifest. |
 | `size_mismatch` | Backup file size does not match `sizeBytes` recorded in the manifest. |
 | `hash_mismatch` | Computed SHA-256 digest does not match `sha256` recorded in the manifest. |
+| `backup_changed` | The backup could not be kept stable across verification, or file identity or metadata changed. |
+| `sidecar_present` | An adjacent SQLite WAL, shared-memory, or rollback journal prevents verification as a standalone artifact. |
 | `unreadable_sqlite` | SQLite driver cannot open the file or the file is not a valid SQLite database. |
 | `integrity_check_failed` | SQLite `PRAGMA quick_check` returned corruption or integrity error messages. |
 | `revision_mismatch` | Database Alembic revision does not match `alembicRevision` in the manifest. |
@@ -124,7 +129,7 @@ Multi-backup verification summary (`--all`):
 
 ## Security & Safety Guarantee
 
-- **Read-Only Operation**: Verification opens database connections exclusively with `mode=ro` (read-only SQLite URI). It never performs writes, updates, deletes, or schema migrations.
+- **Read-Only Operation**: Verification opens the artifact with `mode=ro&immutable=1` and checks for sidecars before and after inspection. It does not create a runtime home or SQLite sidecars. It never performs writes, updates, deletes, or schema migrations.
 - **Path Security**: All targets must reside strictly within `config.backups_directory`. Path traversal attempts (e.g., `../..`) and symlinks are rejected with `unapproved_path`.
 - **Runtime Home Ownership**: Refuses execution if `.jarvis-supervisor-runtime.json` does not match the active repository installation.
 

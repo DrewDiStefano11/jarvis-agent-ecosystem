@@ -415,7 +415,7 @@ class RepositoryResearchService:
         )
         return min(expires, lease_end, snapshot.specification.deadline or expires)
 
-    def checkpoint(self, actor, authority, plan, record_id):
+    def checkpoint(self, actor, authority, plan, record_id, approval_id):
         checkpoint_id = "research-" + record_id
         for saved in self.runtime.checkpoints_authorized(plan.owner.run_id, actor):
             if saved.checkpoint_id == checkpoint_id:
@@ -427,6 +427,10 @@ class RepositoryResearchService:
                     fail("RESEARCH_CHECKPOINT_INVALID")
                 return
         snapshot = self.runtime.read_run_authorized(plan.owner.run_id, actor)
+
+        def authorize_checkpoint(session):
+            self.approved(session, actor, authority, plan, approval_id)
+
         self.runtime.handle_authorized(
             RecordCheckpointCommand(
                 run_id=plan.owner.run_id,
@@ -447,6 +451,7 @@ class RepositoryResearchService:
                 worker_id=authority.worker_id,
                 lease_token=authority.lease_token.get_secret_value(),
             ),
+            commit_guard=authorize_checkpoint,
         )
 
     def recent_records(self, session, kinds, now):
@@ -597,7 +602,7 @@ class RepositoryResearchService:
                 fail("RESEARCH_SEQUENCE_INVALID")
         # Recover every persisted acknowledgement before advancing recovery position.
         for value in values:
-            self.checkpoint(actor, authority, plan, value.record_id)
+            self.checkpoint(actor, authority, plan, value.record_id, approval_id)
         if values and values[-1].complete:
             return values[-1]
         step = len(values)
@@ -642,7 +647,7 @@ class RepositoryResearchService:
                 record_id=intent_id,
             )
         self.leases.repository.refresh_event_cursor()
-        self.checkpoint(actor, authority, plan, intent_id)
+        self.checkpoint(actor, authority, plan, intent_id, approval_id)
 
         def guard():
             with self.sessions() as session:
@@ -774,7 +779,7 @@ class RepositoryResearchService:
                 record_id=identifier,
             )
         self.leases.repository.refresh_event_cursor()
-        self.checkpoint(actor, authority, plan, identifier)
+        self.checkpoint(actor, authority, plan, identifier, approval_id)
         return value
 
     def read_cached_evaluation(self, session, actor, identifier, repository, expected_policy):

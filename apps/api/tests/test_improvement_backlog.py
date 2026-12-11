@@ -7,6 +7,18 @@ from app.self_improvement.engine import analyze, digest
 from tests.test_self_improvement import baseline, source
 
 
+def exhaust_native_task(app, task_id):
+    leases = app.state.task_leases
+    worker = leases.register_worker("backlog-test", "exhausted-work-" + task_id)
+    retries = app.state.repository.get_task_durable(task_id).maxRetries
+    for _ in range(retries + 1):
+        _, lease = leases.acquire_task(worker.id, task_id=task_id)
+        failed = leases.fail_task(
+            task_id, worker.id, lease.leaseToken, {"code": "TEST_FAILURE"}, retryable=True
+        )
+    assert failed.status == "failed" and failed.retryCount == retries
+
+
 @pytest.fixture
 def backlog_app(tmp_path):
     from app.main import create_app
@@ -455,6 +467,56 @@ async def test_failed_task_with_retry_remaining_reserves_scope(
             await service.select(actor, later_request, "after-worker-failure")
         ).outcome == "blocked"
     assert len(service.backlog.entries()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bypass_projection", [False, True])
+@pytest.mark.parametrize("cancelled_after_exhaustion", [False, True])
+async def test_exhausted_findings_block_equivalent_captures_but_allow_new_evidence(
+    backlog_app, monkeypatch, bypass_projection, cancelled_after_exhaustion
+):
+    from app.models.improvement_backlog import SelectImprovementRequest
+    from app.self_improvement.backlog_service import ImprovementBacklogService
+    from app.self_improvement.candidate_repository import CandidateRepository
+    from app.self_improvement.repository import ImprovementRepository
+
+    app, actor, service, _, request, _ = backlog_app
+    selected = await service.select(actor, request, "original-work")
+    task_id = selected.entry.task_id
+    exhaust_native_task(app, task_id)
+    status = "failed"
+    if cancelled_after_exhaustion:
+        app.state.task_leases.cancel_task(task_id)
+        status = "cancelled"
+
+    sessions = app.state.repository.session_factory
+    records = ImprovementRepository(sessions)
+    fresh = records.save_analysis(analyze(baseline(values=(0.25, 1))))
+    repeated = records.save_analysis(
+        analyze(baseline(provenance=source(source_id="renamed-capture")))
+    )
+    assert ordered_candidates([fresh, repeated])[0].analysis.baseline.id == repeated.baseline.id
+    candidates = CandidateRepository(sessions).get_candidates()
+    assert [item.baseline_id for item in candidates] == [fresh.baseline.id]
+
+    reopened = ImprovementBacklogService(
+        app.state.repository, app.state.broker, app.state.identity_service
+    )
+    if bypass_projection:
+        monkeypatch.setattr(reopened.backlog, "exhausted_evidence", lambda scopes: {})
+    replay = await reopened.select(actor, request, "original-work")
+    assert replay.outcome == "replayed" and replay.entry == selected.entry
+    stale_request = SelectImprovementRequest(baseline_ids=(repeated.baseline.id,))
+    blocked = await reopened.select(actor, stale_request, "same-measurement")
+    assert blocked.outcome == "blocked" and blocked.blocked_proposals == 1
+    assert [entry.task_id for entry in reopened.backlog.entries()] == [task_id]
+
+    combined = SelectImprovementRequest(baseline_ids=(repeated.baseline.id, fresh.baseline.id))
+    renewed = await reopened.select(actor, combined, "materially-changed-measurement")
+    assert renewed.outcome == "selected" and renewed.blocked_proposals == 1
+    assert renewed.entry.baseline_id == fresh.baseline.id
+    assert renewed.entry.task_id != task_id
+    assert app.state.repository.get_task_durable(task_id).status == status
 
 
 def test_backlog_selection_openapi_advertises_both_success_envelopes(backlog_app):

@@ -158,5 +158,7 @@ evaluated native public-repository records from the same project, as untrusted
 current original-source RBAC without rereading evidence. Both research references
 and accepted `reviewedArtifactReferences` are reauthorized by the shared frozen
 context access service before worker planning and provider dispatch, including
-restart. Revocation after assembly freeze therefore prevents model I/O.
+restart. For referenced context, planner and independent critic requests check
+current permissions after provider eligibility and capacity waits, immediately
+before model dispatch in both local-only and verified free execution.
 See [native metadata research](research-retrieval.md#native-public-repository-metadata-research).

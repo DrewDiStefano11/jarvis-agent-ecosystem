@@ -38,6 +38,8 @@ class RoutingRequirements(BaseModel):
 
     requested_provider: str | None = Field(default=None, min_length=1, max_length=120)
     required_capability: ModelCapability | None = None
+    # A trusted caller may select an existing assignment without changing eligibility policy.
+    assignment_capability: ModelCapability | None = None
     preferred_model: str | None = Field(default=None, min_length=1, max_length=200)
     prefer_local: bool = True
     allow_remote: bool = False
@@ -63,6 +65,7 @@ def planning_requirements(
     *,
     requested_provider: str | None = None,
     preferred_model: str | None = None,
+    assignment_capability: ModelCapability | None = None,
 ) -> RoutingRequirements:
     """Routing only; provider admission and native execution fences remain mandatory."""
     from app.core.config import Settings
@@ -72,6 +75,7 @@ def planning_requirements(
         requested_provider=requested_provider,
         preferred_model=preferred_model,
         required_capability=ModelCapability.CHAT,
+        assignment_capability=assignment_capability,
         prefer_local=not hosted or settings.model_prefer_local,
         allow_remote=hosted,
         allow_fallback=False,
@@ -111,9 +115,16 @@ class ModelRouter:
     def effective_model(self, provider, request, requirements):
         capability = requirements.required_capability or request.required_capability
         assignments = self.model_assignments.get(provider.name, {})
+        stage_assignment = requirements.assignment_capability
+        assigned_model = (
+            assignments.get(stage_assignment.value)
+            if stage_assignment is not None and stage_assignment in provider.capabilities
+            else None
+        )
         return (
             requirements.preferred_model
             or request.model
+            or assigned_model
             or assignments.get(capability.value if capability else "")
             or assignments.get("")
             or provider.default_model

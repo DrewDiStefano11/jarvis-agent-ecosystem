@@ -1412,6 +1412,33 @@ class AgentRunQueryResult(RuntimeContract):
     total_count: int = Field(ge=0)
 
 
+class AgentExecutionEvidenceQuery(RuntimeContract):
+    task_ids: tuple[TaskId, ...] = Field(min_length=1, max_length=4)
+
+    @field_validator("task_ids")
+    @classmethod
+    def _validate_task_scope(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("task_ids must contain distinct exact task IDs")
+        return value
+
+
+class AgentAttemptDurationEvidence(RuntimeContract):
+    sample_count: int = Field(ge=0)
+    minimum_ms: int | None = Field(default=None, ge=0)
+    maximum_ms: int | None = Field(default=None, ge=0)
+
+
+class AgentExecutionEvidence(RuntimeContract):
+    agent_id: AgentId
+    task_ids: tuple[TaskId, ...]
+    run_count: int = Field(ge=0)
+    attempt_count: int = Field(ge=0)
+    attempts_by_state: dict[AttemptState, int]
+    attempts_by_failure_category: dict[FailureClassification, int]
+    finished_attempt_duration: AgentAttemptDurationEvidence
+
+
 class LineageEntry(RuntimeContract):
     run_id: RunId
     exists: bool

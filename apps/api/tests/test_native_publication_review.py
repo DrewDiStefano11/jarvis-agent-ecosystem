@@ -44,6 +44,160 @@ def test_native_observation_request_cannot_carry_remote_evidence_or_execution_au
         ObserveNativePublication(expected_delivery_digest="a" * 64, observation={"passed": True})
 
 
+def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+    from threading import Event
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from app.core.errors import DomainError
+    from app.github_publication.service import PublicationService
+    from app.github_publication.transport import GitHubRetry, RepositoryTarget
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+    from app.models.native_publication_watch import (
+        NativePublicationWatchPolicy,
+        NativePublicationWatchTarget,
+    )
+    from app.remote_control.access import RemoteControlAccess
+    from app.result_review import post_publication
+    from app.result_review.native_publication_watch import NativePublicationWatcher
+    from tests.test_agent_runtime_authorization import create_actor
+    from tests.test_github_publication_readiness import HEAD, OLD, observation
+
+    app = create_app(database_url="sqlite:///" + (tmp_path / "watch.db").as_posix())
+    operator = create_actor(app, "watch-operator")
+    identity = app.state.identity_service
+    access = RemoteControlAccess(identity, operator, SecretStr("r" * 48))
+    reviewer = access.authorizer.authenticate(operator)
+    app.state.remote_control_service = SimpleNamespace(access=access)
+    profile = RepositoryTarget(1, "owner", "repo", "main", "codex/")
+    app.state.github_publication_service = PublicationService(
+        app.state.self_build_native_commit_service,
+        target=profile,
+        publisher_ids=(123,),
+        validation=None,
+        broker=object(),
+        configuration_guard=lambda: None,
+    )
+    target = NativePublicationWatchTarget(
+        workspace_id="workspace-watch", publication_id="publication-watch", delivery_digest="a" * 64
+    )
+    plan = SimpleNamespace(
+        repository_id=1,
+        repository_identity="github.com/owner/repo",
+        base_branch="main",
+        branch="codex/candidate",
+        publisher_ids=(123,),
+        approved_base_sha=OLD,
+        commit_sha=HEAD,
+    )
+    item = SimpleNamespace(
+        task_id="task-demo",
+        publication=SimpleNamespace(digest=target.delivery_digest, plan=plan, pr_number=12),
+    )
+
+    def frozen_position(session, actor, workspace_id, publication_id):
+        assert actor == reviewer
+        assert (workspace_id, publication_id) == (target.workspace_id, target.publication_id)
+        return (item,)
+
+    monkeypatch.setattr(app.state.native_publication_review_service, "position", frozen_position)
+    grants = {}
+    for action in ("observe", "watch"):
+        permission = identity.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key=f"self_build.github.{action}",
+                display_name=f"{action} native PR metadata",
+                resource_type="task",
+                action=action,
+            ),
+        )
+        grants[action] = dict(
+            permission_id=permission.id, resource_type="task", resource_id=item.task_id
+        )
+    identity.assign_permission(
+        operator, AssignPermissionRequest(effect="allow", **grants["observe"])
+    )
+    clock = [datetime.now(UTC)]
+    policy = NativePublicationWatchPolicy(
+        enabled=True,
+        operator_id=operator,
+        targets=(target,),
+        interval_seconds=60,
+        expires_at=clock[0] + timedelta(minutes=10),
+    )
+
+    def new_watcher():
+        return NativePublicationWatcher(app, policy, clock=lambda: clock[0])
+
+    calls = []
+    entered, release = Event(), Event()
+
+    def collect(profile, number, base, guard, *, expected_branch, expected_head=None):
+        guard()
+        assert expected_head in (None, HEAD)
+        calls.append((number, expected_branch))
+        entered.set()
+        assert release.wait(10)
+        return observation(observed_at=datetime.now(UTC))
+
+    monkeypatch.setattr(post_publication, "collect_guarded", collect)
+    watcher = new_watcher()
+    assert watcher.tick() == () and not calls
+    identity.assign_permission(operator, AssignPermissionRequest(effect="allow", **grants["watch"]))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(watcher.tick)
+        try:
+            assert entered.wait(10)
+            assert new_watcher().tick() == ()
+            assert watcher.current(reviewer, target) is None
+        finally:
+            release.set()
+        (receipt,) = future.result(timeout=10)
+    assert new_watcher().current(reviewer, target) == receipt
+    assert receipt.execution_authorized is False
+    assert receipt.check_counts[0].state == "passed"
+    assert len(calls) == 1
+
+    def lose_result(*args, **kwargs):
+        collect(*args, **kwargs)
+        raise DomainError("GITHUB_TRANSPORT_UNAVAILABLE", "Lost response", 503)
+
+    clock[0] += timedelta(minutes=1)
+    monkeypatch.setattr(post_publication, "collect_guarded", lose_result)
+    assert watcher.tick() == () and len(calls) == 2
+    monkeypatch.setattr(post_publication, "collect_guarded", collect)
+    assert new_watcher().tick() == () and len(calls) == 2
+    assert new_watcher().current(reviewer, target) is None
+
+    clock[0] += timedelta(minutes=1)
+
+    def rate_limited(*args, **kwargs):
+        collect(*args, **kwargs)
+        raise GitHubRetry(180)
+
+    monkeypatch.setattr(post_publication, "collect_guarded", rate_limited)
+    assert watcher.tick() == () and len(calls) == 3
+    clock[0] += timedelta(minutes=1)
+    monkeypatch.setattr(post_publication, "collect_guarded", collect)
+    assert new_watcher().tick() == () and len(calls) == 3
+
+    clock[0] += timedelta(minutes=2)
+
+    def stop_after_response(*args, **kwargs):
+        measured = collect(*args, **kwargs)
+        clock[0] = policy.expires_at
+        return measured
+
+    monkeypatch.setattr(post_publication, "collect_guarded", stop_after_response)
+    assert watcher.tick() == () and len(calls) == 4
+    assert watcher.current(reviewer, target) is None
+    assert watcher.tick() == () and len(calls) == 4
+
+
 def test_native_publication_review_is_not_a_generic_runtime_command(tmp_path):
     app = create_app(database_url="sqlite:///" + (tmp_path / "review-runtime.db").as_posix())
     command = review_command()
@@ -431,8 +585,9 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     request = ObserveNativePublication(expected_delivery_digest=item.publication.digest)
     calls = []
 
-    def collect(profile, number, base, guard, *, expected_branch):
+    def collect(profile, number, base, guard, *, expected_branch, expected_head):
         guard()
+        assert expected_head == plan.commit_sha
         calls.append((profile, number, expected_branch))
         return observation(
             repository_id=plan.repository_id,
@@ -521,8 +676,15 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     drift = "f" * 40 if plan.commit_sha != "f" * 40 else "e" * 40
     for defect in ("stale", "wrong_pr", "head_sha", "head_sha_after_collection", "profile", "stop"):
 
-        def invalid(profile, number, base, guard, *, expected_branch, defect=defect):
-            measured = collect(profile, number, base, guard, expected_branch=expected_branch)
+        def invalid(profile, number, base, guard, *, expected_branch, expected_head, defect=defect):
+            measured = collect(
+                profile,
+                number,
+                base,
+                guard,
+                expected_branch=expected_branch,
+                expected_head=expected_head,
+            )
             return measured.model_copy(
                 update={
                     "stale": {"observed_at": datetime.now(UTC) - timedelta(minutes=2)},
@@ -554,7 +716,117 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     with target.state.repository.session_factory.begin() as session:
         session.get(SystemStateRow, 1).emergency_stop = False
 
-    def revoked(profile, number, base, guard, *, expected_branch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from app.models.native_publication_watch import (
+        NativePublicationWatchPolicy,
+        NativePublicationWatchTarget,
+    )
+    from app.result_review.native_publication_watch import NativePublicationWatcher
+
+    watch_target = NativePublicationWatchTarget(
+        workspace_id=context.workspace_id,
+        publication_id=publication_id,
+        delivery_digest=item.publication.digest,
+    )
+    clock = [datetime.now(UTC)]
+    policy = NativePublicationWatchPolicy(
+        enabled=True,
+        operator_id=reviewer.actor_id,
+        targets=(watch_target,),
+        interval_seconds=60,
+        expires_at=clock[0] + timedelta(hours=1),
+    )
+
+    def new_watcher():
+        return NativePublicationWatcher(target, policy, clock=lambda: clock[0])
+
+    watcher = new_watcher()
+    calls_before_watch = len(calls)
+    monkeypatch.setattr(post_publication, "collect_guarded", collect)
+    assert NativePublicationWatcher(target, NativePublicationWatchPolicy()).tick() == ()
+    assert watcher.tick(stopping=lambda: True) == ()
+    assert watcher.tick() == ()
+    watch_permission = target.state.identity_service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="self_build.github.watch",
+            display_name="Watch native PR metadata",
+            resource_type="task",
+            action="watch",
+        ),
+    )
+    watch_grant = dict(
+        permission_id=watch_permission.id, resource_type="task", resource_id=item.task_id
+    )
+    target.state.identity_service.assign_permission(
+        reviewer.actor_id,
+        AssignPermissionRequest(effect="allow", permission_id=watch_permission.id),
+    )
+    assert watcher.tick() == ()  # A general allow does not authorize this watch.
+    assert len(calls) == calls_before_watch
+    target.state.identity_service.assign_permission(
+        reviewer.actor_id, AssignPermissionRequest(effect="allow", **watch_grant)
+    )
+    entered, release = Event(), Event()
+
+    def slow_collection(*args, **kwargs):
+        measured = collect(*args, **kwargs)
+        entered.set()
+        assert release.wait(10)
+        return measured
+
+    monkeypatch.setattr(post_publication, "collect_guarded", slow_collection)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        in_flight = pool.submit(watcher.tick)
+        try:
+            assert entered.wait(10)
+            assert new_watcher().tick() == ()
+            assert watcher.current(reviewer, watch_target) is None
+        finally:
+            release.set()
+        (receipt,) = in_flight.result(timeout=10)
+    assert receipt.execution_authorized is False
+    assert receipt.delivered_commit_sha == plan.commit_sha
+    assert receipt.target == watch_target
+    assert new_watcher().current(reviewer, watch_target) == receipt
+    assert new_watcher().tick() == ()
+    assert len(calls) == calls_before_watch + 1
+
+    def lost_ack(*args, **kwargs):
+        collect(*args, **kwargs)
+        raise DomainError("GITHUB_TRANSPORT_UNAVAILABLE", "Fixture lost result", 503)
+
+    clock[0] += timedelta(minutes=1)
+    monkeypatch.setattr(post_publication, "collect_guarded", lost_ack)
+    assert watcher.tick() == ()
+    assert len(calls) == calls_before_watch + 2
+    monkeypatch.setattr(post_publication, "collect_guarded", collect)
+    assert new_watcher().tick() == ()
+    assert new_watcher().current(reviewer, watch_target) is None
+    assert len(calls) == calls_before_watch + 2
+
+    observe = post_publication.observe
+
+    def revoke_after_collection(*args, **kwargs):
+        measured = observe(*args, **kwargs)
+        target.state.identity_service.assign_permission(
+            reviewer.actor_id, AssignPermissionRequest(effect="deny", **watch_grant)
+        )
+        return measured
+
+    clock[0] += timedelta(minutes=1)
+    monkeypatch.setattr(post_publication, "observe", revoke_after_collection)
+    assert watcher.tick() == ()
+    assert watcher.current(reviewer, watch_target) is None
+    assert len(calls) == calls_before_watch + 3
+    monkeypatch.setattr(post_publication, "observe", observe)
+    clock[0] = policy.expires_at
+    assert watcher.tick() == ()
+    assert len(calls) == calls_before_watch + 3
+
+    def revoked(profile, number, base, guard, *, expected_branch, expected_head):
         target.state.identity_service.assign_permission(
             reviewer.actor_id, AssignPermissionRequest(effect="deny", **grant)
         )

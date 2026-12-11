@@ -108,7 +108,9 @@ class AgentRuntimeRepository(ExecutionLedgerAppender, Protocol):
 
     def list_events(self, run_id: RunId) -> list[RuntimeEventEnvelope]: ...
 
-    def load_attempt_history(self, run_id: RunId) -> list[AgentRunAttempt]: ...
+    def load_attempt_history(
+        self, run_id: RunId, *, limit: int | None = None
+    ) -> list[AgentRunAttempt]: ...
 
     def list_checkpoints(self, run_id: RunId) -> list[AgentRunCheckpoint]: ...
 
@@ -270,9 +272,11 @@ class InMemoryAgentRuntimeRepository(AgentRuntimeRepository):
                 raise RunNotFoundError(run_id=run_id)
             return [item.model_copy(deep=True) for item in events]
 
-    def load_attempt_history(self, run_id: RunId) -> list[AgentRunAttempt]:
+    def load_attempt_history(
+        self, run_id: RunId, *, limit: int | None = None
+    ) -> list[AgentRunAttempt]:
         aggregate = self._replay(run_id)
-        return [item.model_copy(deep=True) for item in aggregate.attempts]
+        return [item.model_copy(deep=True) for item in aggregate.attempts[:limit]]
 
     def list_checkpoints(self, run_id: RunId) -> list[AgentRunCheckpoint]:
         aggregate = self._replay(run_id)
