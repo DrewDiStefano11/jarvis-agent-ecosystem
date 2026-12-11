@@ -609,6 +609,44 @@ def test_native_search_needs_independent_exact_approval(native_research):
         f.service.approve(f.owner, plan.plan_hash)
 
 
+def test_missing_research_checkpoint_needs_current_exact_approval(native_research, monkeypatch):
+    from app.core.errors import DomainError
+    from app.models.agent_runtime import RecordCheckpointCommand
+    from app.models.research_execution import ResearchScope
+
+    f = native_research
+    transport = OfficialFixture()
+    f.service.transport = transport
+    plan = f.service.preview(
+        f.owner, f.authority, ResearchScope(command_id="checkpoint-recovery", operation="bootstrap")
+    )
+    approval = f.service.approve(f.operator, plan.plan_hash)
+    handle = f.service.runtime.handle_authorized
+    attempted = []
+
+    def lose_result_ack(command, *args, **kwargs):
+        if isinstance(command, RecordCheckpointCommand):
+            attempted.append(command.checkpoint_id)
+            if len(attempted) == 2:
+                raise RuntimeError("interruption before durable result checkpoint")
+        return handle(command, *args, **kwargs)
+
+    monkeypatch.setattr(f.service.runtime, "handle_authorized", lose_result_ack)
+    with pytest.raises(RuntimeError, match="interruption"):
+        f.service.advance(f.owner, f.authority, plan.plan_hash, approval)
+    monkeypatch.setattr(f.service.runtime, "handle_authorized", handle)
+    with pytest.raises(DomainError) as rejected:
+        f.service.advance(f.owner, f.authority, plan.plan_hash, "missing-approval")
+    assert rejected.value.code == "RESEARCH_APPROVAL_REQUIRED"
+    checkpoints = f.service.runtime.checkpoints_authorized(plan.owner.run_id, f.owner)
+    assert [item.checkpoint_id for item in checkpoints] == attempted[:1]
+
+    recovered = f.service.advance(f.owner, f.authority, plan.plan_hash, approval)
+    assert attempted[-1] == "research-" + recovered.record_id
+    assert recovered.complete
+    assert transport.calls == ["/rate_limit"]
+
+
 def evaluated_fixture(f, *, decision="reuse", readme="Bounded example reference."):
     from app.models.research_execution import EvaluateRepository, RepositoryPin, ResearchScope
 
@@ -891,26 +929,71 @@ def test_repository_instructions_cannot_grant_authority(native_research):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("revoke_before_planning", [False, True])
+@pytest.mark.parametrize("revoke_when", [None, "before_planning", "worker_health", "critic_health"])
 async def test_research_reference_flows_through_native_planning_and_accepted_library(
     native_research,
-    revoke_before_planning,
+    revoke_when,
 ):
     from fastapi.testclient import TestClient
 
+    from app.core.errors import DomainError
+    from app.model_providers.registry import ProviderRegistry
+    from app.model_providers.retry import RetryExecutor, RetryPolicy
+    from app.model_providers.router import ModelRouter
     from tests.test_autonomous_worker import (
         VALID_RESULT,
-        FakeRouter,
         configure_worker,
         queue_autonomous_runtime,
     )
     from tests.test_context_integration import context_body
+    from tests.test_independent_verification import SEMANTIC
+    from tests.test_model_router import FakeProvider
     from tests.test_result_review import decision_body, grant_task_worker, prepare_reviewer
 
     f = native_research
     _, _, _, evaluation = evaluated_fixture(f)
     f.app.state.repository_research_service = f.service
-    router = FakeRouter([json.dumps(VALID_RESULT | {"requiresHumanReview": True})])
+    requests = []
+
+    def revoke_research_read():
+        with f.service.sessions() as session:
+            permission = session.scalar(
+                select(IdentityPermissionRow).where(
+                    IdentityPermissionRow.stable_key == "research.github.read"
+                )
+            )
+        f.app.state.identity_service.assign_permission(
+            f.owner.actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="deny",
+                resource_type="task",
+                resource_id="task-demo",
+            ),
+        )
+
+    class RevokingLocalProvider(FakeProvider):
+        async def health_check(self):
+            result = await super().health_check()
+            if (revoke_when, self.health_calls) in {("worker_health", 1), ("critic_health", 2)}:
+                revoke_research_read()
+            return result
+
+        async def execute(self, request):
+            requests.append(request)
+            result = await super().execute(request)
+            return result.model_copy(
+                update={
+                    "content": json.dumps(
+                        VALID_RESULT | {"requiresHumanReview": revoke_when != "critic_health"}
+                    )
+                }
+            )
+
+    provider = RevokingLocalProvider("local-fake", model="fixture-model")
+    router = ModelRouter(
+        ProviderRegistry([provider]), RetryExecutor(RetryPolicy(maximum_attempts=1))
+    )
     with TestClient(f.app) as client:
         task = client.post(
             "/api/tasks",
@@ -935,6 +1018,7 @@ async def test_research_reference_flows_through_native_planning_and_accepted_lib
             assembly_id=response.json()["data"]["id"],
             run_id="research-consumer-plan",
             task_id=task["id"],
+            verification_criteria=(SEMANTIC,) if revoke_when == "critic_health" else (),
         )
         worker = f.app.state.task_leases.register_worker(
             "phase-2c-test-worker",
@@ -942,34 +1026,25 @@ async def test_research_reference_flows_through_native_planning_and_accepted_lib
             60,
             {"kind": "autonomous_planning_review"},
         )
-        if revoke_before_planning:
-            from app.core.errors import DomainError
-
-            with f.service.sessions() as session:
-                permission = session.scalar(
-                    select(IdentityPermissionRow).where(
-                        IdentityPermissionRow.stable_key == "research.github.read"
-                    )
-                )
-            f.app.state.identity_service.assign_permission(
-                f.owner.actor_id,
-                AssignPermissionRequest(
-                    permission_id=permission.id,
-                    effect="deny",
-                    resource_type="task",
-                    resource_id="task-demo",
-                ),
-            )
+        if revoke_when is not None:
+            if revoke_when == "before_planning":
+                revoke_research_read()
             with pytest.raises(DomainError) as denied:
                 await f.app.state.autonomous_worker_service.run_once(worker.id, task_id=task["id"])
             assert denied.value.code == "RESEARCH_PERMISSION_DENIED"
-            assert router.plan_requests == []
+            assert len(requests) == (1 if revoke_when == "critic_health" else 0)
+            expected_health_checks = {
+                "before_planning": 0,
+                "worker_health": 1,
+                "critic_health": 2,
+            }[revoke_when]
+            assert provider.health_calls == expected_health_checks
             return
         execution = await f.app.state.autonomous_worker_service.run_once(
             worker.id, task_id=task["id"]
         )
         assert execution.stage == "human_review_required"
-        prompt = "\n".join(message.content for message in router.plan_requests[-1].messages)
+        prompt = "\n".join(message.content for message in requests[-1].messages)
         assert "Bounded example reference" in prompt and "external_content" in prompt
         origin = {"Origin": f.app.state.settings.web_origin}
         reviewer = prepare_reviewer(client, origin)
