@@ -293,6 +293,11 @@ class IndependentVerifier:
         if semantic:
             assembly = self.worker.executions.load_context_assembly(execution.contextAssemblyId)
             self.worker._validate_assembly(snapshot, assembly)
+            guard_dispatch = (
+                self.worker.settings.model_execution_mode == "free_only"
+                or assembly.reviewedArtifactReferences
+                or assembly.researchReferences
+            )
             context = assembly.modelRequest.model_dump(mode="json") if assembly.modelRequest else {}
             payload = {
                 "criteria": [c.model_dump(mode="json") for c in semantic],
@@ -400,7 +405,7 @@ class IndependentVerifier:
                                 ),
                                 **(
                                     {"before_dispatch": before_reviewer_dispatch}
-                                    if self.worker.settings.model_execution_mode == "free_only"
+                                    if guard_dispatch
                                     else {}
                                 ),
                             )
