@@ -878,8 +878,10 @@ handoff intentionally stops renewal; no replacement lease or effect is inferred.
 
 ### Independent native PR delivery review
 
-`GET/POST /api/results/native-publications/{workspace_id}/{publication_id}/review`
-uses the existing configured authenticated independent operator. Current
+`GET/POST /api/remote/results/native-publications/{workspace_id}/{publication_id}/review`
+uses the existing configured authenticated independent operator through the
+remote HTTPS gateway. The existing `/api/results/native-publications` paths
+retain their authentication requirements. Current
 `results.read`, `results.review` and native runtime/source read rights are checked
 before replay and under the native commit fence. `ReviewNativePublicationCommand`
 binds the original run/attempt/version, task timestamp, queue ID, frozen C digest,
@@ -897,15 +899,20 @@ capacity release is invented. Receipt flags `automatic_merge_allowed`,
 `current_validation_claimed` and `physical_capacity_released` remain false.
 
 
-POST /api/results/native-publications/{workspace_id}/{publication_id}/observe
-accepts only expected_delivery_digest. It requires the configured independent
+`POST /api/remote/results/native-publications/{workspace_id}/{publication_id}/observe`
+accepts only `expected_delivery_digest`. It requires the configured independent
 operator, current native review/source read permissions and distinct task-scoped
 self_build.github.observe. It verifies acknowledged queue/C/review lineage and
-current repository/broker/profile scope, then performs one bounded30-second
-GET-only collection with permission/stop/profile guards before and after I/O.
+current repository/broker/profile scope, then collects read-only REST and GraphQL
+metadata. Permission, stop, profile and a 30-second result deadline are checked
+before and after network operations. Transport timeouts apply per operation.
 It works after lease release and accepted/rejected result finalization without
 restoring execution authority or reusing an expired execution approval. Output
-contains fresh bounded PR metadata and the frozen delivered commit; stale/wrong
-PR/repository/base scope refuses. It does not persist observations into the
-execution journal, claim current B validation, release capacity, authorize merge
-or start a background watcher. Default unconfigured publication remains closed.
+contains fresh bounded PR metadata and the frozen delivered commit. Both head
+readings must equal the delivered commit. Compare observed and approved base
+SHAs to detect base drift, and use the collection completeness and check fields
+to assess CI. A GitHub check conclusion of `timed_out` or `startup_failure` is
+recorded as reported. Both block a required check and call for investigation
+before any correction is proposed. Historical `failed` entries retain their
+original meaning. Observations are read-only and grant no execution or merge
+authority. Default unconfigured publication remains closed.

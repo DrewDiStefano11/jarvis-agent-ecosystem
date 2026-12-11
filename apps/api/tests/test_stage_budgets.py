@@ -246,7 +246,10 @@ def test_large_context_is_rejected_before_any_dispatch_or_context_commit(client)
 
 @pytest.mark.parametrize("kind", ["chatgpt", "codex"])
 @pytest.mark.asyncio
-async def test_direct_worker_rejects_unbounded_native_transports_before_dispatch(client, kind):
+async def test_direct_worker_rejects_unbounded_native_transports_before_dispatch(
+    client, kind, monkeypatch
+):
+    from app.agent_runtime.authorization import RuntimeActorContext
     from app.model_providers.contracts import MessageRole, ModelExecutionRequest, ModelMessage
     from app.model_providers.subscription import ChatGPTPlanProvider, CodexProvider
 
@@ -280,12 +283,11 @@ async def test_direct_worker_rejects_unbounded_native_transports_before_dispatch
     async def forbidden_transport(**kwargs):
         pytest.fail("Unbounded provider reached physical transport routing")
 
-    import asyncio
-
-    executor = SimpleNamespace(
-        execution_timeout=lambda _: 30,
-        _lease_heartbeat=lambda *args: asyncio.sleep(10),
-        _assert_live_policy=lambda *args: None,
+    assert not assembly.reviewedArtifactReferences
+    assert not assembly.researchReferences
+    executor = AutonomousWorkerService(
+        task_leases=None,
+        runtime=None,
         executions=SimpleNamespace(
             get=lambda _: SimpleNamespace(requestCount=0),
             load_context_assembly=lambda _: assembly,
@@ -302,12 +304,19 @@ async def test_direct_worker_rejects_unbounded_native_transports_before_dispatch
             verified_cloud_execution_allowed=True,
         ),
     )
+    monkeypatch.setattr(executor, "_assert_live_policy", lambda *args: None)
     transport = ModelExecutionRequest(
         messages=[ModelMessage(role=MessageRole.USER, content="Test")], max_output_tokens=1536
     )
     with pytest.raises(AutonomousWorkerError) as error:
-        await AutonomousWorkerService._provider_call(
-            executor, snapshot, None, "worker", "lease", "execution", transport, 1
+        await executor._provider_call(
+            snapshot,
+            RuntimeActorContext(actor_id="fixture-actor", stable_key="fixture-actor"),
+            "worker",
+            "lease",
+            "execution",
+            transport,
+            1,
         )
     assert error.value.code == "BOUNDED_PROVIDER_REQUIRED"
 

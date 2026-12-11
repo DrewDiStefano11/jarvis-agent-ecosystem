@@ -500,14 +500,18 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
 
     from app.db.models import SystemStateRow
 
-    for defect in ("stale", "wrong_pr", "profile", "stop"):
+    drift = "f" * 40 if plan.commit_sha != "f" * 40 else "e" * 40
+    for defect in ("stale", "wrong_pr", "head_sha", "head_sha_after_collection", "profile", "stop"):
 
         def invalid(profile, number, base, guard, *, expected_branch, defect=defect):
             measured = collect(profile, number, base, guard, expected_branch=expected_branch)
             return measured.model_copy(
-                update={"observed_at": datetime.now(UTC) - timedelta(minutes=2)}
-                if defect == "stale"
-                else {"pr_number": number + 1}
+                update={
+                    "stale": {"observed_at": datetime.now(UTC) - timedelta(minutes=2)},
+                    "wrong_pr": {"pr_number": number + 1},
+                    "head_sha": {"head_sha": drift},
+                    "head_sha_after_collection": {"head_sha_after_collection": drift},
+                }[defect]
             )
 
         monkeypatch.setattr(post_publication, "collect_guarded", invalid)
@@ -520,11 +524,13 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
             with target.state.repository.session_factory.begin() as session:
                 session.get(SystemStateRow, 1).emergency_stop = True
         count = len(calls)
-        with pytest.raises(DomainError):
+        with pytest.raises(DomainError) as caught:
             post_publication.observe(
                 target, reviewer, context.workspace_id, publication_id, request
             )
-        assert len(calls) == count + (1 if defect in {"stale", "wrong_pr"} else 0)
+        if defect in {"head_sha", "head_sha_after_collection"}:
+            assert caught.value.code == "NATIVE_PUBLICATION_OBSERVATION_HEAD_CHANGED"
+        assert len(calls) == count + (1 if defect not in {"profile", "stop"} else 0)
         publisher.target = original_profile
     assert target.state.repository.get_task_durable(item.task_id).status == "completed"
     with target.state.repository.session_factory.begin() as session:

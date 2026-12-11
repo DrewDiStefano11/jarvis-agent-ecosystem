@@ -19,7 +19,7 @@ from app.models.native_publication_review import (
 from app.models.self_build import Identifier
 from app.remote_control.router import actor as authenticated_operator
 
-router = APIRouter(prefix="/api/results/native-publications", tags=["native PR delivery review"])
+router = APIRouter(tags=["native PR delivery review"])
 
 
 def configured_operator(request: Request):

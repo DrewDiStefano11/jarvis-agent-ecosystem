@@ -1,0 +1,116 @@
+# Permanent-host transition
+
+The [campaign ledger](continuous-campaign.md) tracks the integration branch,
+required PR order, exact tested revisions, and remaining software work. The
+[December 3 checkpoint](2026-12-03-publication-checkpoint.md) records retained
+evidence for native development, protected validation, publication and recovery.
+Use the [Windows setup](../windows-host-setup.md) for installation commands and
+the [acceptance matrix](../permanent-host-acceptance.md) for host verdicts.
+
+The integration starts with [PR #185](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/185)
+at repaired head `cdb06a8100d3fada0e86452b8362069d84ca5a9b`. Verify the
+[required run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797378947)
+and independent review before owner merge. Review and integrate the dependent
+post-handoff observation and capacity branch separately. The installed source
+must be the approved merged revision. This file records a preparation checkpoint.
+
+## Select the revision and preserve data
+
+1. Confirm the approved merge sequence against current remote main and verify
+   required CI and independent review on each exact candidate head. Record the
+   resulting full installation SHA and its expected Alembic head. Install from
+   that SHA in a separate local directory using Git, Python 3.12, Node 22 and
+   pnpm 11. Install the API environment, install locked frontend dependencies,
+   and build the web bundle using the Windows setup procedure.
+2. For an existing installation, preserve the deployed SHA, effective safe
+   configuration and a verified SQLite backup before updates. Restore the backup
+   into a disposable database, check integrity and Alembic compatibility, and
+   rehearse the migration there before touching the active database. Stop the
+   supervisor before migrating the active database. Store credentials separately
+   and re-enter Windows user-bound provider credentials on the permanent host.
+3. Start with the defaults from `.env.example`. Keep API, UI and any model
+   endpoint loopback-only. Keep worker, tool, research, publication, cloud,
+   remote access and startup activation disabled until their gates below pass.
+   Run `jarvis.ps1 doctor`, check `alembic current` against `alembic heads`, then
+   run `jarvis.ps1 start` and `jarvis.ps1 status`. Confirm health and database
+   persistence across a clean stop/start before proceeding.
+
+## Activate in stages
+
+| Gate | Required action and evidence |
+| --- | --- |
+| Offline controls | Run the installation revision's backend/frontend checks as needed and `scripts/permanent-host-acceptance.py` with no options, then `--fixture-controls`. Preserve each run's evidence. Record fixture outcomes separately from physical acceptance. |
+| Local model | On the permanent host, install or start owner-managed Ollama and run acceptance with `--discover --runtime-diagnostics`. Select the exact installed model, configure `local_only` per the [worker guide](../autonomous-worker.md), and run acceptance with `--local-model --provider ollama --model EXACT_INSTALLED_MODEL`. Compare pass/fail, latency, measured tokens and structured-output reliability for the same case suite and configuration. Record unavailable measurements explicitly. |
+| Ordinary work | After owner approval, enable the worker with an existing scoped actor and stable instance ID. Start with explicitly queued, bounded planning goals. Check independent review, result provenance, retry bounds, zero idle inference, cancellation and the durable emergency stop. Revoke the worker's authority mid-task and verify the attempt cannot commit a result. Restart the API/worker with work in progress and compare original task, run, lease, checkpoint and effect IDs. |
+| Optional verified cloud | Enable separately only after current account/model-specific nonbillable evidence and exact bootstrap approval under [provider configuration](../provider-configuration.md). Exercise budget refusal and quota exhaustion through the guarded path. Keep the paid ceiling at zero. |
+| Protected validation | Complete the protected execution checklist below with an independently approved disposable workload. Require failed-before and passed-after evidence from distinct exact source snapshots and trusted receipts. |
+| Development and publication | In an approved disposable repository and tightly scoped workspace, choose a one-file deterministic defect with a focused regression. Observe the failure in the protected guest, approve the exact correction plan, and independently review the measured correction and native commit. Use the [publication procedure](../production-publication.md) to verify an actual authorized feature ref and draft PR. Interrupt acknowledgement and verify that recovery inspects the same branch/PR and does not duplicate the effect. Bound the review and subsequent GitHub observation under current independent authority. |
+| CI observation and corrections | Observe checks on the actual published commit and compare current PR head, required check identity, conclusion and observation time. Keep a failed run and its focused reproducer as evidence. Proceed with a correction only when the reviewed source revision supports the applicable linkage and the operator approves its exact source and scope. Require fresh regression evidence, independent review and exact-head CI after an authorized update. Record automatic diagnosis, advance-head correction and background monitoring separately wherever unresolved. |
+| Research and improvement | Use individually approved, pinned GitHub metadata and source-reference reads. Review provenance, license, maintenance and dependency cost in the existing evaluation/Library path. Keep external content untrusted. Begin the [scheduler](../guarded-improvement-scheduler.md) with `auto_admit=false` and a scoped actor. Compare a measured baseline with a reviewed, validated result before recording improvement. Test a repeated capture, policy revocation and restart. Enable one bounded advisory admission only after that observation passes. |
+| Extended operation | Run the workload and recovery checks below before raising concurrency or claiming sustained availability. Separately approve and test current-user logon startup. For remote operation, use the dedicated [browser setup](../remote-browser-operation.md) and test separately from a second authorized device on a private network. |
+
+## Protected execution on the permanent host
+
+- Begin with the read-only Hyper-V probe in the Windows setup procedure. Require
+  supported Windows/Hyper-V and Python socket support, correct host and VM
+  identity, and an independently approved marked storage root. Owner approval
+  governs Windows feature, firmware, service, permission and reboot changes.
+- Prepare and hash an approved offline Linux image with pinned dependency and
+  systemd binaries, a restricted test account and a root-protected service. Keep
+  guest networking disconnected, host mounts and device redirection absent, and
+  CPU, memory, disk, process and output caps fixed for the acceptance workload.
+- Follow [guest evidence](../guest-validation-evidence.md), the [signed original
+  command protocol](../protected-guest-command.md), [native source capsules](../native-source-capsules.md),
+  and [isolated delivery](../native-isolated-delivery.md). Compose the original
+  approval/lease, authenticated source capsule and immutable image, protected
+  claim and fixed command delivery, and the fixed guest observation channel.
+  Independently verify exact source, VM, enrollment, boot, invocation and receipt
+  bindings in the journal. Include the separate host-native repository integrity
+  gate. Complete trusted service and host watchdog composition before activation.
+- Provision distinct protected host-command, guest-observation and host-receipt
+  keys for their respective service identities and stores. The documented host
+  receipt credential target is `Jarvis.ValidationCollector.v1`. Keep keys and
+  ownership data out of candidate environments, version control and chat. The
+  publication broker uses an approved repository-restricted credential under the
+  configured publisher user identity and an independent authorized reviewer.
+- Verify stale/malformed/foreign evidence refusal, cancellation and disconnection,
+  emergency stop, original-claim reconciliation and owned guest cleanup. Recheck
+  actual containment, secret exclusion, denied network access and CPU/memory/disk
+  limits. An ambiguous guest command or remote write requires native reconciliation
+  from its original intent before any further effect.
+
+## Capacity, stability and recovery
+
+- Begin with `JARVIS_AUTONOMOUS_WORKER_MAX_CONCURRENCY=1`,
+  `JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY=1`,
+  `JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS=1`, and scheduler `maximum_active_tasks=1`.
+  Admit one approved disposable goal and at most one protected allocation at a
+  time during initial acceptance. This operating procedure establishes only the
+  initial measurement workload. Consult the reviewed code and runbook for the
+  stage-specific limits that exist at the approved revision.
+- Capture CPU, available memory, storage headroom, queue depth/wait, admission
+  deferrals, measured provider requests/tokens/latency, guest build/test time,
+  validation and publication occupancy, and backup/log growth. Take idle,
+  single-goal and sustained-workload readings on the permanent host. Record
+  transient pressure and minimum headroom. Increase one supported limit at a
+  time only after measuring repeatable improvement and safe resource margins.
+- Run an initial bounded 24-hour soak. Record task outcomes, quota/refusal and
+  emergency-stop behavior, released slots and any duplicate effects. Demonstrate
+  worker and supervisor interruption, orderly restart and, once approved, real
+  logon after reboot. Record sleep/power behavior. Extend the observation window
+  before declaring the installation suitable for unattended use.
+- On an operational failure, use `jarvis.ps1 status --json`, `doctor --json`,
+  and supervisor logs. Keep emergency stop active while investigating uncertain
+  effects and reconcile via the existing native journal using original IDs and
+  current authorization. Verify backup hashes with `verify-backup`, then test a
+  disposable restore. Before any rollback, stop the runtime and preserve the
+  current database and sidecars. The operator chooses an approved source and
+  backup pair with compatible migrations. See [supervisor recovery](../runtime-supervisor.md)
+  and [backup verification](../backup-verification.md).
+
+Diagnosis, offline tests, scripted model cases, backup creation and read-only
+backup verification are repeatable through existing scripts. Host enrollment,
+keys, authority, promotion, live validation and destructive recovery require the
+operator. Preserve the exact source/configuration/safety identities, timestamps,
+original task and effect IDs, commands, exit results and evidence hashes. Record
+each live gate as PASS, FAIL, BLOCKED or NOT TESTED in the acceptance matrix.

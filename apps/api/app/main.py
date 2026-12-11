@@ -465,7 +465,11 @@ def create_app(
     )
 
     app.state.native_publication_review_service = NativePublicationReviewService(app)
-    app.include_router(native_publication_review_router)
+    app.include_router(native_publication_review_router, prefix="/api/results/native-publications")
+    if settings.remote_control_enabled:
+        app.include_router(
+            native_publication_review_router, prefix="/api/remote/results/native-publications"
+        )
     app.state.development_baseline_service = DevelopmentBaselineService(app)
     app.state.development_lineage_service = DevelopmentLineageService(app)
     app.state.development_review_service = DevelopmentReviewService(app)

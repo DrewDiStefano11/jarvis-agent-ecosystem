@@ -150,6 +150,17 @@ def test_final_head_drift_is_never_ready():
     assert "head_changed_during_collection" in assess(observed(final=final)).blockers
 
 
+@pytest.mark.parametrize("conclusion", ["timed_out", "startup_failure"])
+def test_latest_attempt_preserves_provider_reported_nonpassing_reason(conclusion):
+    latest = {**CHECK, "id": 2, "conclusion": conclusion}
+    observation = observed(checks=[latest, CHECK])
+    assert len(observation.checks) == 1
+    assert observation.checks[0].state == conclusion
+    readiness = assess(observation)
+    assert not readiness.ready_for_manual_merge
+    assert f"required_check_{conclusion}:backend" in readiness.blockers
+
+
 def test_live_base_drift_blocks_even_when_pr_metadata_has_approved_base():
     assert "base_advanced" in assess(observed(live_base=HEAD)).blockers
 

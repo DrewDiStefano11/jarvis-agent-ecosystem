@@ -102,6 +102,37 @@ def test_explicit_default_https_port_accepts_supported_client_host(remote_http, 
         assert duplicate.status_code == 403
 
 
+def test_native_publication_observation_uses_the_authenticated_remote_gateway(
+    remote_http, monkeypatch
+):
+    from app.core.errors import DomainError
+    from app.result_review import post_publication
+
+    app, operator, client, headers = remote_http
+    path = "/api/remote/results/native-publications/workspace-review/publication-review/observe"
+    delivered = {"expected_delivery_digest": "a" * 64}
+    observed = []
+
+    def scoped_observation(target, actor, workspace_id, publication_id, request):
+        assert target is app
+        observed.append((actor.actor_id, workspace_id, publication_id, request.model_dump()))
+        raise DomainError("NATIVE_PUBLICATION_OBSERVATION_UNAVAILABLE", "No receipt", 409)
+
+    monkeypatch.setattr(post_publication, "observe", scoped_observation)
+    assert client.post(path, json=delivered).status_code == 401
+    origin = client.post(path, headers=headers | {"Origin": "https://other.test"}, json=delivered)
+    assert origin.json()["error"]["code"] == "REMOTE_ORIGIN_REJECTED"
+    outside_gateway = client.post(path.replace("/remote", "", 1), headers=headers, json=delivered)
+    assert outside_gateway.json()["error"]["code"] == "REMOTE_ROUTE_UNAVAILABLE"
+    assert not observed
+
+    response = client.post(path, headers=headers, json=delivered)
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "NATIVE_PUBLICATION_OBSERVATION_UNAVAILABLE"
+    assert observed == [(operator.actor_id, "workspace-review", "publication-review", delivered)]
+    assert response.headers["cache-control"] == "no-store"
+
+
 def test_https_authority_normalization_preserves_host_and_nondefault_port():
     assert normalize_authority("REMOTE.test:443") == normalize_authority("remote.test")
     assert normalize_authority("[::1]:443") == normalize_authority("[::1]")

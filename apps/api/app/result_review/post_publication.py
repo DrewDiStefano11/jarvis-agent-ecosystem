@@ -89,6 +89,11 @@ def observe(app, actor, workspace_id, publication_id, request):
             fail("NATIVE_PUBLICATION_OBSERVATION_INVALID")
     except (ValueError, TypeError, AttributeError):
         fail("NATIVE_PUBLICATION_OBSERVATION_INVALID")
+    if (
+        measured.head_sha != plan.commit_sha
+        or measured.head_sha_after_collection != plan.commit_sha
+    ):
+        fail("NATIVE_PUBLICATION_OBSERVATION_HEAD_CHANGED")
     return NativePublicationObservation(
         workspace_id=workspace_id,
         publication_id=publication_id,
