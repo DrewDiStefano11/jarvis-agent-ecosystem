@@ -1099,7 +1099,17 @@ def test_pnpm_requires_readonly_dependencies_without_install(mounted):
     assert args[-2:] == ["/opt/jarvis/pnpm/bin/pnpm.mjs", "test"]
 
 
-@pytest.mark.parametrize("unsafe", ["/etc", "../secret", "apps/api/app", "apps/web/src"])
+@pytest.mark.parametrize(
+    "unsafe",
+    [
+        "/etc",
+        "../secret",
+        "apps/api/app",
+        "apps/web/src",
+        "apps/web/node_modules/.vite-temp",
+        "apps/web/node_modules/.vite",
+    ],
+)
 def test_guest_unit_refuses_writable_source_or_escape(isolation_bundle, unsafe):
     from app.validation_runner.guest_systemd import unit_arguments
 
