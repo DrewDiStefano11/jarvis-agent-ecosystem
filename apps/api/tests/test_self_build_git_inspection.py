@@ -21,7 +21,13 @@ pytest_plugins = ["tests.test_self_build_workspaces"]
 
 
 @pytest.fixture
-def git_workspace(workspace, request):
+def native_approval_window():
+    # Normal tests use each contract's production default.
+    return {}
+
+
+@pytest.fixture
+def git_workspace(workspace, request, native_approval_window):
     app, actor, workspace_service, reservation_request, _, policy = workspace
     root = Path(policy["primary_root"])
     executable = str(native_git_executable())
@@ -71,7 +77,10 @@ def git_workspace(workspace, request):
     intent = WorkspaceIntent(repository_id="jarvis", runtime_run_id="run-1", base_sha=head)
     plan = workspace_service.preview(actor, intent)
     approval = workspace_service.approve(
-        operator, ApproveWorkspaceRequest(**intent.model_dump(), expected_plan_hash=plan.plan_hash)
+        operator,
+        ApproveWorkspaceRequest(
+            **intent.model_dump(), expected_plan_hash=plan.plan_hash, **native_approval_window
+        ),
     )
     request = reservation_request.model_copy(
         update={
@@ -86,7 +95,9 @@ def git_workspace(workspace, request):
     inspection_approval = service.approve(
         operator,
         ApproveRepositoryInspection(
-            workspace_id=reservation.workspace_id, expected_plan_hash=inspection_plan.plan_hash
+            workspace_id=reservation.workspace_id,
+            expected_plan_hash=inspection_plan.plan_hash,
+            **native_approval_window,
         ),
     )
     inspect_request = InspectRepositoryRequest(

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from uuid import uuid4
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, bindparam, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -31,6 +32,117 @@ from app.db.models import (
 )
 from app.models.identity import AuthorizationDecision
 from app.services.unit_of_work import UnitOfWork
+
+# Reuse SQL expressions only. Each call binds its own actor, permission and
+# evaluation time and reads current assignments through the caller's session.
+_PERMISSION_BY_KEY = select(IdentityPermissionRow).where(
+    IdentityPermissionRow.stable_key == bindparam("key"),
+    IdentityPermissionRow.is_enabled,
+)
+
+_PERMISSION_BY_ACTION = select(IdentityPermissionRow).where(
+    IdentityPermissionRow.resource_type == bindparam("kind"),
+    IdentityPermissionRow.action == bindparam("action"),
+    IdentityPermissionRow.is_enabled,
+)
+
+_DIRECT_GRANTS = (
+    select(AgentPermissionAssignmentRow)
+    .where(
+        AgentPermissionAssignmentRow.agent_id == bindparam("actor"),
+        AgentPermissionAssignmentRow.permission_id == bindparam("permission"),
+        AgentPermissionAssignmentRow.revoked_at.is_(None),
+        AgentPermissionAssignmentRow.starts_at <= bindparam("at"),
+        or_(
+            AgentPermissionAssignmentRow.expires_at.is_(None),
+            AgentPermissionAssignmentRow.expires_at > bindparam("at"),
+        ),
+    )
+    .order_by(AgentPermissionAssignmentRow.id)
+)
+
+_ROLE_GRANTS = (
+    select(RolePermissionRow, AgentRoleAssignmentRow)
+    .join(
+        AgentRoleAssignmentRow,
+        AgentRoleAssignmentRow.role_id == RolePermissionRow.role_id,
+    )
+    .join(IdentityRoleRow)
+    .where(
+        AgentRoleAssignmentRow.agent_id == bindparam("actor"),
+        RolePermissionRow.permission_id == bindparam("permission"),
+        IdentityRoleRow.is_enabled,
+        AgentRoleAssignmentRow.revoked_at.is_(None),
+        AgentRoleAssignmentRow.starts_at <= bindparam("at"),
+        or_(
+            AgentRoleAssignmentRow.expires_at.is_(None),
+            AgentRoleAssignmentRow.expires_at > bindparam("at"),
+        ),
+    )
+    .order_by(AgentRoleAssignmentRow.role_id, AgentRoleAssignmentRow.id)
+)
+
+_ACTIVE_ROLES = (
+    select(AgentRoleAssignmentRow)
+    .join(IdentityRoleRow)
+    .where(
+        AgentRoleAssignmentRow.agent_id == bindparam("actor"),
+        IdentityRoleRow.is_enabled,
+        AgentRoleAssignmentRow.revoked_at.is_(None),
+        AgentRoleAssignmentRow.starts_at <= bindparam("at"),
+        or_(
+            AgentRoleAssignmentRow.expires_at.is_(None),
+            AgentRoleAssignmentRow.expires_at > bindparam("at"),
+        ),
+    )
+)
+
+_ACTIVE_TEAMS = (
+    select(TeamMembershipRow.team_id)
+    .join(IdentityTeamRow)
+    .where(
+        TeamMembershipRow.agent_id == bindparam("actor"),
+        IdentityTeamRow.lifecycle_state == "active",
+        TeamMembershipRow.revoked_at.is_(None),
+        TeamMembershipRow.starts_at <= bindparam("at"),
+        or_(
+            TeamMembershipRow.expires_at.is_(None),
+            TeamMembershipRow.expires_at > bindparam("at"),
+        ),
+    )
+)
+
+
+def _policy_query(null_ids: tuple[bool, ...]):
+    # Only SQL structure is shared. Match the same typed subject pairs,
+    # including SQL IS NULL for unscoped rules. Never cache an access decision.
+    row = ResourceAccessPolicyRow
+    subjects = or_(
+        *[
+            and_(
+                row.subject_type == bindparam(f"type_{index}"),
+                row.subject_id.is_(None) if missing else row.subject_id == bindparam(f"id_{index}"),
+            )
+            for index, missing in enumerate(null_ids)
+        ]
+    )
+    return (
+        select(row)
+        .where(
+            row.resource_type == bindparam("kind"),
+            row.resource_id == bindparam("resource"),
+            row.action == bindparam("action"),
+            row.revoked_at.is_(None),
+            row.starts_at <= bindparam("at"),
+            or_(row.expires_at.is_(None), row.expires_at > bindparam("at")),
+            subjects,
+        )
+        .order_by(row.id)
+    )
+
+
+_common_policy_query = lru_cache(maxsize=16)(_policy_query)
+
 
 TRANSITIONS = {
     "provisioned": {"active", "retired"},
@@ -608,12 +720,7 @@ class IdentityService:
                         reason_code="actor_inactive",
                         **base,
                     )
-                permission = s.scalar(
-                    select(IdentityPermissionRow).where(
-                        IdentityPermissionRow.stable_key == permission_key,
-                        IdentityPermissionRow.is_enabled,
-                    )
-                )
+                permission = s.scalar(_PERMISSION_BY_KEY, {"key": permission_key})
                 if not permission:
                     return AuthorizationDecision(
                         allowed=False,
@@ -632,20 +739,8 @@ class IdentityService:
                         reason_code="resource_type_mismatch",
                         **base,
                     )
-                active = and_(
-                    AgentPermissionAssignmentRow.agent_id == actor_id,
-                    AgentPermissionAssignmentRow.permission_id == permission.id,
-                    AgentPermissionAssignmentRow.revoked_at.is_(None),
-                    AgentPermissionAssignmentRow.starts_at <= t,
-                    or_(
-                        AgentPermissionAssignmentRow.expires_at.is_(None),
-                        AgentPermissionAssignmentRow.expires_at > t,
-                    ),
-                )
                 direct_rows = s.scalars(
-                    select(AgentPermissionAssignmentRow)
-                    .where(active)
-                    .order_by(AgentPermissionAssignmentRow.id)
+                    _DIRECT_GRANTS, {"actor": actor_id, "at": t, "permission": permission.id}
                 )
                 for a in direct_rows:
                     applicable = (a.resource_type is None or a.resource_type == resource_type) and (
@@ -654,24 +749,7 @@ class IdentityService:
                     if applicable:
                         (denials if a.effect == "deny" else grants).append(f"direct:{a.id}")
                 role_rows = s.execute(
-                    select(RolePermissionRow, AgentRoleAssignmentRow)
-                    .join(
-                        AgentRoleAssignmentRow,
-                        AgentRoleAssignmentRow.role_id == RolePermissionRow.role_id,
-                    )
-                    .join(IdentityRoleRow)
-                    .where(
-                        AgentRoleAssignmentRow.agent_id == actor_id,
-                        RolePermissionRow.permission_id == permission.id,
-                        IdentityRoleRow.is_enabled,
-                        AgentRoleAssignmentRow.revoked_at.is_(None),
-                        AgentRoleAssignmentRow.starts_at <= t,
-                        or_(
-                            AgentRoleAssignmentRow.expires_at.is_(None),
-                            AgentRoleAssignmentRow.expires_at > t,
-                        ),
-                    )
-                    .order_by(AgentRoleAssignmentRow.role_id, AgentRoleAssignmentRow.id)
+                    _ROLE_GRANTS, {"actor": actor_id, "at": t, "permission": permission.id}
                 ).all()
                 for rp, assignment in role_rows:
                     if not self._role_scope_matches(assignment, resource_type, resource_id):
@@ -958,12 +1036,7 @@ class IdentityService:
 
         try:
             with nullcontext(session) if session is not None else self.sessions() as s:
-                permission = s.scalar(
-                    select(IdentityPermissionRow).where(
-                        IdentityPermissionRow.stable_key == permission_key,
-                        IdentityPermissionRow.is_enabled,
-                    )
-                )
+                permission = s.scalar(_PERMISSION_BY_KEY, {"key": permission_key})
                 if not permission:
                     return AuthorizationDecision(
                         allowed=False,
@@ -1016,13 +1089,7 @@ class IdentityService:
 
         with nullcontext(session) if session is not None else self.sessions() as s:
             actor = s.get(IdentityAgentRow, actor_id)
-            permission = s.scalar(
-                select(IdentityPermissionRow).where(
-                    IdentityPermissionRow.resource_type == resource_type,
-                    IdentityPermissionRow.action == action,
-                    IdentityPermissionRow.is_enabled,
-                )
-            )
+            permission = s.scalar(_PERMISSION_BY_ACTION, {"kind": resource_type, "action": action})
             permission_key = permission.stable_key if permission else f"{resource_type}.{action}"
             base = self.check_permission(
                 actor_id, permission_key, resource_type, resource_id, session=s
@@ -1037,69 +1104,24 @@ class IdentityService:
                 rank = s.get(IdentityRankRow, actor.rank_id)
                 if rank and rank.is_enabled:
                     subject_pairs.add(("rank", actor.rank_id))
-            active_roles = s.scalars(
-                select(AgentRoleAssignmentRow)
-                .join(IdentityRoleRow)
-                .where(
-                    AgentRoleAssignmentRow.agent_id == actor_id,
-                    IdentityRoleRow.is_enabled,
-                    AgentRoleAssignmentRow.revoked_at.is_(None),
-                    AgentRoleAssignmentRow.starts_at <= t,
-                    or_(
-                        AgentRoleAssignmentRow.expires_at.is_(None),
-                        AgentRoleAssignmentRow.expires_at > t,
-                    ),
-                )
-            )
+            active_roles = s.scalars(_ACTIVE_ROLES, {"actor": actor_id, "at": t})
             subject_pairs.update(
                 ("role", assignment.role_id)
                 for assignment in active_roles
                 if self._role_scope_matches(assignment, resource_type, resource_id)
             )
-            active_teams = s.scalars(
-                select(TeamMembershipRow.team_id)
-                .join(IdentityTeamRow)
-                .where(
-                    TeamMembershipRow.agent_id == actor_id,
-                    IdentityTeamRow.lifecycle_state == "active",
-                    TeamMembershipRow.revoked_at.is_(None),
-                    TeamMembershipRow.starts_at <= t,
-                    or_(
-                        TeamMembershipRow.expires_at.is_(None),
-                        TeamMembershipRow.expires_at > t,
-                    ),
-                )
-            )
+            active_teams = s.scalars(_ACTIVE_TEAMS, {"actor": actor_id, "at": t})
             subject_pairs.update(("team", team_id) for team_id in active_teams)
-            subject_predicate = or_(
-                *[
-                    and_(
-                        ResourceAccessPolicyRow.subject_type == subject_type,
-                        ResourceAccessPolicyRow.subject_id.is_(None)
-                        if subject_id is None
-                        else ResourceAccessPolicyRow.subject_id == subject_id,
-                    )
-                    for subject_type, subject_id in sorted(subject_pairs)
-                ]
-            )
-            policies = list(
-                s.scalars(
-                    select(ResourceAccessPolicyRow)
-                    .where(
-                        ResourceAccessPolicyRow.resource_type == resource_type,
-                        ResourceAccessPolicyRow.resource_id == resource_id,
-                        ResourceAccessPolicyRow.action == action,
-                        ResourceAccessPolicyRow.revoked_at.is_(None),
-                        ResourceAccessPolicyRow.starts_at <= t,
-                        or_(
-                            ResourceAccessPolicyRow.expires_at.is_(None),
-                            ResourceAccessPolicyRow.expires_at > t,
-                        ),
-                        subject_predicate,
-                    )
-                    .order_by(ResourceAccessPolicyRow.id)
-                )
-            )
+            subjects = sorted(subject_pairs)
+            params = {"kind": resource_type, "resource": resource_id, "action": action, "at": t}
+            for index, (subject_type, subject_id) in enumerate(subjects):
+                params[f"type_{index}"] = subject_type
+                if subject_id is not None:
+                    params[f"id_{index}"] = subject_id
+            shape = tuple(value is None for _, value in subjects)
+            # Large one-off policy sets must not occupy the common shape cache.
+            query = _common_policy_query if len(shape) <= 32 else _policy_query
+            policies = list(s.scalars(query(shape), params))
             denies = [
                 f"policy:{p.id}"
                 for p in policies

@@ -52,12 +52,17 @@ async def paused(tmp_path, request):
         output.update(fixture_output)
     router = FakeRouter([json.dumps(output)])
     app, client, worker_actor, worker = worker_fixture(
-        tmp_path, router=router, run_id="run-operator-review"
+        tmp_path, router=router, run_id="run-operator-review", manual_lease_recovery=True
     )
-    execution = await app.state.autonomous_worker_service.run_once(worker.id)
-    assert execution.stage == "human_review_required"
-    origin = {"Origin": app.state.settings.web_origin}
     try:
+        # Keep unrelated periodic SQLite writers out of this single-worker fixture.
+        # Request middleware and explicit transactional outbox dispatch still run.
+        assert client.portal is not None
+        client.portal.call(app.state.broker.stop_dispatcher)
+        client.portal.call(app.state.office_recovery_task.cancel)
+        execution = await app.state.autonomous_worker_service.run_once(worker.id)
+        assert execution.stage == "human_review_required"
+        origin = {"Origin": app.state.settings.web_origin}
         yield app, client, worker_actor, router, execution, origin
     finally:
         client.__exit__(None, None, None)

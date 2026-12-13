@@ -28,6 +28,7 @@ KEY = b"fixture-collector-key-32-bytes-minimum"
     "module",
     [
         "validation_runner/guest_command.py",
+        "validation_runner/guest_systemd.py",
         "validation_journal/guest_command.py",
         "validation_runner/media.py",
     ],
