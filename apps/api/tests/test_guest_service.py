@@ -291,22 +291,46 @@ def test_cold_boot_reads_only_enrolled_optical_bytes(isolation_bundle, monkeypat
     )
 
 
-@pytest.mark.parametrize("name", ["backend_ruff", "backend_tests"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "backend_ruff",
+        "backend_tests",
+        "migrations",
+        "frontend_typecheck",
+        "frontend_lint",
+        "frontend_tests",
+        "frontend_build",
+    ],
+)
 def test_protected_backend_profile_rechecks_exact_unit(isolation_bundle, name, monkeypatch):
     from pathlib import PurePosixPath as Path
 
+    from app.development_validation.evidence import build_execution_plan
+    from app.development_validation.planner import digest
     from app.models.guest_observation import GuestCommandBinding
+    from app.models.validation_isolation import CapsuleFile
     from app.validation_runner import guest_backend as backend
     from app.validation_runner.guest_systemd import invocation_unit, unit_arguments
     from app.validation_runner.isolation import build_capsule
 
     plan, owner, old, _ = isolation_bundle
+    plan = build_execution_plan(plan.code_state, boundary="publication")
+    frontend = name.startswith("frontend_")
+    files = list(old.files)
+    if frontend:
+        files += [
+            CapsuleFile(
+                path="apps/web/" + path, mode="100644", content_digest=pin * 64, byte_count=12
+            )
+            for path, pin in (("package.json", "1"), ("pnpm-lock.yaml", "2"))
+        ]
     capsule = build_capsule(
         plan,
         owner=owner,
         journal_digest=old.journal_digest,
-        native_inventory_digest=old.inventory_digest,
-        files=old.files,
+        native_inventory_digest=digest([f.model_dump(mode="json") for f in files]),
+        files=files,
         include_execution_plan=True,
     )
     selected = next(i for i in describe_invocations(plan) if i.gate == name)
@@ -343,8 +367,72 @@ def test_protected_backend_profile_rechecks_exact_unit(isolation_bundle, name, m
 
     monkeypatch.setattr(guest_systemd, "Path", Path)
     monkeypatch.setattr(backend, "Path", Path)
-    gate = backend._BackendGate(profile, expected, guard, lambda b, u: cleaned.append((b, u)))
+
+    def cleanup(b, u):
+        cleaned.append((b, u))
+
+    if frontend or name == "migrations":
+        with pytest.raises(DomainError):
+            backend._BackendGate(profile, expected, guard, cleanup)
+        profile = backend.PublicationProfile(
+            **profile.model_dump(),
+            pnpm_sha256="f" * 64,
+            package_sha256="1" * 64,
+            lockfile_sha256="2" * 64,
+        )
+        with pytest.raises(DomainError):
+            backend.serve_backend_once(
+                profile, authority_check=guard, binding_check=guard, cleanup_authority_check=cleanup
+            )
+    if frontend:
+        wrong = profile.model_copy(update={"package_sha256": "3" * 64})
+        with pytest.raises(DomainError):
+            backend._BackendGate(wrong, expected, guard, cleanup).source(
+                Path(backend.SOURCE), capsule, plan
+            )
+    if name == "frontend_build":
+        shadow = [
+            *files,
+            CapsuleFile(
+                path="apps/web/public/assets/office/extra.txt",
+                mode="100644",
+                content_digest="4" * 64,
+                byte_count=1,
+            ),
+        ]
+        masked = build_capsule(
+            plan,
+            owner=owner,
+            journal_digest=old.journal_digest,
+            native_inventory_digest=digest([f.model_dump(mode="json") for f in shadow]),
+            files=shadow,
+            include_execution_plan=True,
+        )
+        bound = GuestCommandBinding.model_validate(binding(plan, owner, masked, selected))
+        with pytest.raises(DomainError):
+            backend._BackendGate(profile, bound, guard, cleanup).source(
+                Path(backend.SOURCE), masked, plan
+            )
+    gate = backend._BackendGate(profile, expected, guard, cleanup)
     executor = gate.executor()
+    expected_program = backend.PNPM if frontend else backend.PYTHON
+    assert executor.programs == (
+        {"pnpm": (backend.PNPM, "f" * 64)} if frontend else {"python": (backend.PYTHON, "e" * 64)}
+    )
+    deps = backend.MODULES if frontend else ()
+    if name == "frontend_build":
+        deps += (("/srv/jarvis/office", "/workspace/apps/web/public/assets/office"),)
+    assert executor.dependencies == deps
+    assert executor.output_paths == {
+        "frontend_typecheck": ("apps/web/node_modules/.tmp",),
+        "frontend_build": (
+            "apps/web/node_modules/.tmp",
+            "apps/web/node_modules/.vite-temp",
+            "apps/web/dist",
+        ),
+        "frontend_tests": ("apps/web/node_modules/.vite-temp", "apps/web/node_modules/.vite"),
+        "migrations": (".local",),
+    }.get(name, ())
     with pytest.raises(DomainError):
         executor.claim(owner, expected.command_run_id, selected)
     executor.source_check(Path(backend.SOURCE), capsule, plan)
@@ -357,7 +445,9 @@ def test_protected_backend_profile_rechecks_exact_unit(isolation_bundle, name, m
             unit_arguments(
                 unit,
                 inv,
-                executable=backend.PYTHON,
+                executable=expected_program,
+                output_paths=executor.output_paths,
+                dependencies=executor.dependencies,
                 rootfs=backend.ROOT,
                 source=backend.SOURCE,
                 stdout=f"{backend.SPOOL}/{unit}/stdout",
@@ -370,11 +460,19 @@ def test_protected_backend_profile_rechecks_exact_unit(isolation_bundle, name, m
             )
         )
         executor.control.command_guard(args)
+        if name == "frontend_build":
+            assert any(
+                "/srv/jarvis/office:/workspace/apps/web/public/assets/office" in a for a in args
+            )
+            with pytest.raises(DomainError):
+                executor.control.command_guard(
+                    tuple(a.replace("/srv/jarvis/office", "/etc") for a in args)
+                )
         for bad in (
             args + ("--extra",),
             tuple(a.replace("PrivateNetwork=yes", "PrivateNetwork=no") for a in args),
             tuple(a.replace("RuntimeMaxSec=9", "RuntimeMaxSec=61") for a in args),
-            tuple(a.replace(backend.PYTHON, "/bin/sh") for a in args),
+            tuple(a.replace(expected_program, "/bin/sh") for a in args),
         ):
             with pytest.raises(DomainError):
                 executor.control.command_guard(bad)

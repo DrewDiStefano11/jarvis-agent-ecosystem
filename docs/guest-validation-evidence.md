@@ -361,6 +361,27 @@ Parsing the source still requires the signed gate command. The systemd adapter
 checks the exact catalog invocation, paths, output pipes, environment and
 resource limits before launch. Stop authority is limited to the assigned units.
 
+### Protected publication image
+
+The backend-only entry point rejects a publication profile. The separate
+`guest_backend.serve_publication_once` entry point accepts a protected
+`PublicationProfile` and runs exactly one signed catalog gate. The image must
+pin the pnpm executable at `/opt/jarvis/pnpm/bin/pnpm.mjs`, package manifest,
+and lockfile in addition to the backend profile. Provision root-owned,
+read-only dependencies at `/srv/jarvis/modules` and verified artwork from
+`scripts/office-assets.json` at `/srv/jarvis/office`. Include both trees in
+the independently verified image. Only the build mounts artwork. Reject a
+candidate containing files under that mount. No network install is available.
+
+The frontend writes TypeScript and Vite caches to per-invocation temporary
+mounts beneath node_modules. The build also receives temporary dist storage.
+The migration check uses temporary .local storage and a disposable database.
+Repository integrity stays host-native. Browser checks remain unsupported by
+this profile. Missing pins, unsupported commands and unverified image contents
+block deployment. Unit tests check argument construction and refusal paths.
+Physical image, nested mount, cold boot and live resource acceptance remain
+required before production execution.
+
 ### Startup and maintenance ordering
 
 The pinned start script and stop service must share the same protected

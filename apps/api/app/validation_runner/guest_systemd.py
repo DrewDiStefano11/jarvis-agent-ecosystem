@@ -295,6 +295,9 @@ def accounting_units(owner, command_run_id, selected, limits):
     return files
 
 
+OFFICE_ASSETS = ("/srv/jarvis/office", "/workspace/apps/web/public/assets/office")
+
+
 def unit_arguments(
     unit,
     invocation,
@@ -342,21 +345,36 @@ def unit_arguments(
         from app.models.development_validation import checked_path
 
         checked_path(relative)
+        if relative in {"apps/web/node_modules/.vite-temp", "apps/web/node_modules/.vite"}:
+            if invocation.program != "pnpm" or invocation.arguments not in (("test",), ("build",)):
+                refuse()
+            if relative.endswith("/.vite") and invocation.arguments != ("test",):
+                refuse()
         if relative not in {
             ".local",
             ".pytest_cache",
             "apps/api/.pytest_cache",
             "apps/web/dist",
             "apps/web/node_modules/.tmp",
+            "apps/web/node_modules/.vite-temp",
+            "apps/web/node_modules/.vite",
         } or not ignored_output(relative + "/__jarvis_output__"):
             refuse()
         writable.append("/workspace/" + relative)
     readonly = [source + ":/workspace"]
+    # The build can read preverified artwork only from the fixed image location.
+    artwork = (
+        invocation.program == "pnpm"
+        and invocation.arguments == ("build",)
+        and len(dependencies) == 2
+        and dependencies[1] == OFFICE_ASSETS
+    )
     for source_path, destination in dependencies:
         guest_path(source_path)
         guest_path(destination)
-        # Only the prebuilt dependency subtree may cover the approved source tree.
-        if destination != "/workspace/apps/web/node_modules":
+        if destination != "/workspace/apps/web/node_modules" and not (
+            artwork and len(readonly) == 2 and (source_path, destination) == OFFICE_ASSETS
+        ):
             refuse()
         readonly.append(source_path + ":" + destination)
     quota = max(1, disk_bytes // (len(writable) + 1))
@@ -423,7 +441,7 @@ def unit_arguments(
     if invocation.program == "pnpm":
         # The sealed image supplies dependencies. pnpm 11 otherwise runs an
         # implicit install in the immutable source directory before scripts.
-        if len(readonly) != 2:
+        if len(readonly) != (3 if artwork else 2):
             refuse()
         env["pnpm_config_verify_deps_before_run"] = "false"
         env["pnpm_config_offline"] = "true"
