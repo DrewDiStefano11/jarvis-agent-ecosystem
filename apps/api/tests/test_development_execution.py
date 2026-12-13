@@ -744,7 +744,7 @@ async def test_development_commit_preparation_binds_real_mutation_and_recovers_l
             restarted.state.engine.dispose()
 
 
-async def approved_worker_preparation(development):
+async def approved_worker_preparation(development, native_approval_window):
 
     from app.models.git_commit import CommitMetadata, CommitPerson
     from app.models.git_commit_authorization import (
@@ -784,7 +784,9 @@ async def approved_worker_preparation(development):
         approval = service.mutations.approve(
             operator,
             ApproveSourceMutation(
-                editing_record_id=iteration.editing_record_id, expected_plan_hash=plan.plan_hash
+                **native_approval_window,
+                editing_record_id=iteration.editing_record_id,
+                expected_plan_hash=plan.plan_hash,
             ),
         )
         mutation = ApplySourceMutation(
@@ -829,6 +831,7 @@ async def approved_worker_preparation(development):
         approved_inspection = prep.approve_inspection(
             operator,
             ApproveCommitInspection(
+                **native_approval_window,
                 **selection.model_dump(),
                 workspace_id=context.workspace_id,
                 expected_plan_hash=inspection.plan_hash,
@@ -843,6 +846,7 @@ async def approved_worker_preparation(development):
         approved = prep.approve(
             operator,
             ApproveNativeCommitPreparation(
+                **native_approval_window,
                 **preview.model_dump(),
                 workspace_id=context.workspace_id,
                 expected_plan_hash=proposed.plan_hash,
@@ -874,11 +878,17 @@ async def approved_worker_preparation(development):
         )
 
 
-# Two real native Git/B-journal cycles measured about 600 seconds on Windows.
-@pytest.mark.timeout(900)
+# Two real native Git/B-journal cycles took 623 to 639 s on hosted Windows and
+# crossed 900 s on slower runners. Keep the guard below the 1500 s CI watchdog.
+# The workspace and inspection permissions start during fixture setup. Preserve
+# the short original lease and all revocation checks throughout the longer test.
+@pytest.mark.parametrize(
+    "native_approval_window", [{"valid_for_seconds": 1500}], ids=["publication"]
+)
+@pytest.mark.timeout(1350)
 @pytest.mark.asyncio
 async def test_approved_worker_commits_and_publishes_once_with_real_validation_journal(
-    development, monkeypatch
+    development, monkeypatch, native_approval_window
 ):
     from datetime import UTC, datetime
     from types import SimpleNamespace as NS
@@ -906,7 +916,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
     from tests.test_validation_evidence import KEY as BKEY
     from tests.test_validation_evidence import receipt
 
-    c = NS(**await approved_worker_preparation(development))
+    c = NS(**await approved_worker_preparation(development, native_approval_window))
     app, actor, operator, authority, workspace = (
         c.app,
         c.actor,
@@ -1386,7 +1396,13 @@ async def test_native_monitor_preserves_original_lease_and_waits_for_gate_settle
         service.monitor_interval_seconds = 0.03
         app.state.settings.autonomous_worker_lease_seconds = 15
         entered, revoked, release, settled = Event(), Event(), Event(), Event()
-        short_expiry = datetime.now(UTC) + timedelta(seconds=0.8)
+        # Only renewal must outlive a deliberately short lease. In the stop
+        # cases an unrelated lease expiry would end the gate before it can
+        # observe revocation within the three-second assertion window.
+        lease_seconds = (
+            0.8 if mode == "renew" else app.state.settings.autonomous_worker_lease_seconds
+        )
+        short_expiry = datetime.now(UTC) + timedelta(seconds=lease_seconds)
         with service.dispatches.repository.leases._write() as session:
             session.get(TaskLeaseRow, root.plan.task_id).expires_at = short_expiry
 

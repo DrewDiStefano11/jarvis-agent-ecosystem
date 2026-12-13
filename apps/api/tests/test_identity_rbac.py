@@ -544,6 +544,67 @@ def test_hierarchy_rejects_self_and_multihop_cycle(service):
     assert service.descendants(a.id) == [b.id, c.id]
 
 
+def test_repeated_permission_queries_rebind_scope_time_and_revocation(service):
+    owner = agent(service, "agent.owner")
+    other = agent(service, "agent.other")
+    for actor in (owner, other):
+        service.transition(actor.id, "active")
+    for action in ("enter", "leave"):
+        service.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key=f"door.{action}",
+                display_name=action,
+                resource_type="door",
+                action=action,
+            ),
+        )
+    start = datetime.now(UTC) - timedelta(minutes=1)
+    end = start + timedelta(hours=1)
+    from app.db.models import IdentityPermissionRow
+
+    with service.sessions() as session:
+        permission_id = session.scalar(
+            select(IdentityPermissionRow.id).where(IdentityPermissionRow.stable_key == "door.enter")
+        )
+    service.assign_permission(
+        owner.id,
+        AssignPermissionRequest(
+            permission_id=permission_id,
+            effect="allow",
+            resource_type="door",
+            resource_id="red",
+            starts_at=start,
+            expires_at=end,
+        ),
+    )
+    with service.sessions.begin() as session:
+
+        def allowed(actor, permission="door.enter", resource="red"):
+            return service.check_permission_resource_access(
+                actor.id, permission, "door", resource, session=session
+            ).allowed
+
+        assert allowed(owner)
+        assert not allowed(other)
+        assert not allowed(owner, "door.leave")
+        assert not allowed(owner, resource="blue")
+        assert not service.check_permission(
+            owner.id, "door.enter", "door", "red", at=end, session=session
+        ).allowed
+        assert service.check_permission(
+            owner.id, "door.enter", "door", "red", at=start, session=session
+        ).allowed
+        row = session.scalars(
+            select(AgentPermissionAssignmentRow).where(
+                AgentPermissionAssignmentRow.agent_id == owner.id
+            )
+        ).one()
+        row.revoked_at = datetime.now(UTC)
+        session.flush()
+        assert not allowed(owner)
+
+
 def test_blocked_resource_policy_overrides_grant(service):
     actor = agent(service, "agent.office")
     service.transition(actor.id, "active")
