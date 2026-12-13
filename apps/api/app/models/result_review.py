@@ -1,11 +1,11 @@
 """Operator decisions bind immutable model evidence to native runtime position."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
-from app.models.agent_runtime import RuntimeCommand, RuntimeContract
+from app.models.agent_runtime import AgentId, CommandId, RuntimeCommand, RuntimeContract, TaskId
 from app.models.autonomous_worker import ModelExecutionResult
 
 
@@ -70,3 +70,54 @@ class ReviewedArtifact(RuntimeContract):
     createdAt: datetime
     resultHash: str
     review: ResultReviewReceipt
+
+
+FeedbackDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+FeedbackReference = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")]
+
+
+class ResultFeedbackTarget(RuntimeContract):
+    taskId: TaskId
+    executionId: FeedbackReference
+    executionRequestHash: FeedbackDigest
+    reviewId: FeedbackReference
+    resultHash: FeedbackDigest
+    reviewDigest: FeedbackDigest
+    decision: Literal["accept", "request_changes", "reject"]
+
+
+class RecordResultFeedback(RuntimeContract):
+    commandId: CommandId
+    review: ResultFeedbackTarget
+    category: Literal[
+        "user_preference",
+        "task_correction",
+        "workflow_improvement",
+        "implementation_defect",
+        "incorrect_assumption",
+        "inadequate_research",
+        "model_selection",
+        "missing_skill",
+        "task_decomposition",
+        "operational_issue",
+    ]
+    scope: Literal["task", "workflow"]
+    supersedes: FeedbackDigest | None = None
+
+
+class ResultFeedbackReceipt(RecordResultFeedback):
+    id: FeedbackDigest
+    actorId: AgentId
+    recordedAt: datetime
+
+    @field_validator("recordedAt")
+    @classmethod
+    def timestamp_has_timezone(cls, value):
+        if value.utcoffset() is None:
+            raise ValueError("Feedback timestamp requires a timezone")
+        return value
+
+
+class ResultFeedbackHistory(RuntimeContract):
+    review: ResultFeedbackTarget
+    entries: tuple[ResultFeedbackReceipt, ...] = Field(max_length=32)

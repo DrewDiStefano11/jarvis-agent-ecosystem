@@ -123,6 +123,35 @@ cd apps/api
 python -m pytest tests/test_model_evaluation.py -q
 ```
 
+### Compare existing benchmark artifacts offline
+
+Select two to eight JSON artifacts from `evaluate` or `evaluate-local`. Use
+separate output directories when gathering the source artifacts. Comparison
+prints JSON to standard output and does not use a provider or start a model.
+
+```bash
+python scripts/autonomy-acceptance.py compare-evaluations \
+  .local/model-a/model-evaluation-local.json \
+  .local/model-b/model-evaluation-local.json
+```
+
+Use the same checkout and options for all source runs. Artifacts must declare
+the same full source revision, evidence version, inference mode, repetition
+count, repair policy, and execution bounds. Each must cover the current full
+case suite with all primary repetitions recorded. An incompatible input, a
+duplicate run or a file above 1 MiB exits with status 2 and produces no
+comparison. Fixture and installed-local runs require separate comparisons.
+
+The report preserves exact declared provider/model names and run times. Each
+role reports passed cases out of total cases and the median and maximum of
+the per-case maximum primary-call latencies, including failed calls. These
+latencies exclude repair calls. Token totals are omitted because this artifact
+format does not convey per-category coverage. A successfully generated
+comparison can include failed cases. Existing JSON files are operator-supplied
+evidence and carry no signed provenance. Compare installed-local timings
+collected on equivalent hosts and under equivalent load. Fixture results
+describe the scripted controls, and neither mode changes production routing.
+
 ## How results are scored
 
 ### Acceptance

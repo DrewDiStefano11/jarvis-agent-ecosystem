@@ -102,6 +102,117 @@ def test_explicit_default_https_port_accepts_supported_client_host(remote_http, 
         assert duplicate.status_code == 403
 
 
+def test_native_publication_observation_uses_the_authenticated_remote_gateway(
+    remote_http, monkeypatch
+):
+    from app.core.errors import DomainError
+    from app.result_review import post_publication
+
+    app, operator, client, headers = remote_http
+    path = "/api/remote/results/native-publications/workspace-review/publication-review/observe"
+    delivered = {"expected_delivery_digest": "a" * 64}
+    observed = []
+
+    def scoped_observation(target, actor, workspace_id, publication_id, request):
+        assert target is app
+        observed.append((actor.actor_id, workspace_id, publication_id, request.model_dump()))
+        raise DomainError("NATIVE_PUBLICATION_OBSERVATION_UNAVAILABLE", "No receipt", 409)
+
+    monkeypatch.setattr(post_publication, "observe", scoped_observation)
+    assert client.post(path, json=delivered).status_code == 401
+    origin = client.post(path, headers=headers | {"Origin": "https://other.test"}, json=delivered)
+    assert origin.json()["error"]["code"] == "REMOTE_ORIGIN_REJECTED"
+    outside_gateway = client.post(path.replace("/remote", "", 1), headers=headers, json=delivered)
+    assert outside_gateway.json()["error"]["code"] == "REMOTE_ROUTE_UNAVAILABLE"
+    assert not observed
+
+    response = client.post(path, headers=headers, json=delivered)
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "NATIVE_PUBLICATION_OBSERVATION_UNAVAILABLE"
+    assert observed == [(operator.actor_id, "workspace-review", "publication-review", delivered)]
+    assert response.headers["cache-control"] == "no-store"
+    watch_path = path.removesuffix("/observe") + "/watch"
+    query = {"delivery_digest": delivered["expected_delivery_digest"]}
+    assert client.get(watch_path, params=query).status_code == 401
+    status = client.get(watch_path, params=query, headers=headers)
+    assert status.status_code == 200 and status.json()["data"] is None
+    assert status.headers["cache-control"] == "no-store"
+
+
+def test_native_ci_correction_uses_authenticated_gateway_and_default_off_watch(remote_http):
+    _, _, client, headers = remote_http
+    path = "/api/remote/results/native-publications/workspace-review/publication-review/correction"
+    proposal = {
+        "delivery_digest": "a" * 64,
+        "expected_observation_digest": "b" * 64,
+    }
+    approval = proposal | {"expected_proposal_digest": "c" * 64}
+    assert client.post(path, json=proposal).status_code == 401
+    assert client.post(path + "/approve", json=approval).status_code == 401
+    result = client.post(path, json=proposal, headers=headers)
+    assert result.status_code == 409
+    assert result.json()["error"]["code"] == "NATIVE_PUBLICATION_WATCH_UNAVAILABLE"
+    assert result.headers["cache-control"] == "no-store"
+    assert (
+        client.post(
+            path + "/approve",
+            json=approval | {"execution_authorized": True},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+
+
+def test_native_watch_lifespan_waits_for_its_own_inflight_read(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from threading import Event
+    from time import monotonic, sleep
+
+    from app.models.native_publication_watch import (
+        NativePublicationWatchPolicy,
+        NativePublicationWatchTarget,
+    )
+
+    app = create_app(database_url=f"sqlite:///{(tmp_path / 'watch-lifecycle.db').as_posix()}")
+    assert not app.state.settings.native_publication_watch_policy.enabled
+    watch_policy = NativePublicationWatchPolicy(
+        enabled=True,
+        operator_id="fixture-operator",
+        targets=(
+            NativePublicationWatchTarget(
+                workspace_id="fixture-workspace",
+                publication_id="fixture-publication",
+                delivery_digest="a" * 64,
+            ),
+        ),
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    # Exercise only lifespan coordination while the native observer is scripted.
+    app.state.settings = app.state.settings.model_copy(
+        update={"native_publication_watch_json": watch_policy.model_dump_json()}
+    )
+    entered = Event()
+    settled = Event()
+
+    def restrained_tick(*, stopping):
+        entered.set()
+        deadline = monotonic() + 5
+        while not stopping() and monotonic() < deadline:
+            sleep(0.01)
+        assert stopping()
+        settled.set()
+
+    monkeypatch.setattr(app.state.native_publication_watcher, "tick", restrained_tick)
+    with TestClient(app):
+        assert entered.wait(3)
+        assert not settled.is_set()
+        assert app.state.improvement_schedule_task is None
+        task = app.state.native_publication_watch_task
+        assert task is not None and not task.done()
+    assert settled.is_set()
+    assert task.cancelled()
+
+
 def test_https_authority_normalization_preserves_host_and_nondefault_port():
     assert normalize_authority("REMOTE.test:443") == normalize_authority("remote.test")
     assert normalize_authority("[::1]:443") == normalize_authority("[::1]")

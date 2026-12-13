@@ -92,6 +92,55 @@ async def test_one_admission_per_window_and_restart_replays(schedule_app):
 
 
 @pytest.mark.asyncio
+async def test_new_schedule_window_does_not_repeat_exhausted_runtime_findings(schedule_app):
+    from app.self_improvement.engine import digest
+    from app.self_improvement.schedule import ImprovementScheduler
+    from tests.test_improvement_backlog import exhaust_native_task
+    from tests.test_self_improvement import baseline, source
+
+    app, _, scheduler, policy, _, _ = schedule_app
+    now = datetime(2026, 10, 27, 12, tzinfo=UTC)
+
+    class Window:
+        def __init__(self, start, end):
+            self.start, self.end = start, end
+
+        def collect(self):
+            measured = baseline(
+                values=(0.25, 1) if self.end >= now + timedelta(hours=2) else (0, 1),
+                provenance=source(
+                    source_type="runtime_history",
+                    source_id="durable-runtime",
+                    repo_sha="unknown",
+                    configuration_digest=digest([self.start.isoformat(), self.end.isoformat()]),
+                    complete=False,
+                ),
+            )
+            return measured.sources[0], measured.observations
+
+    scheduler.source_factory = Window
+    selected = await scheduler.tick(now)
+    assert selected.outcome == "selected"
+    exhaust_native_task(app, selected.task_id)
+
+    reopened = ImprovementScheduler(
+        app.state.repository,
+        app.state.broker,
+        app.state.identity_service,
+        policy,
+        source_factory=Window,
+        resources=lambda: True,
+    )
+    repeated = await reopened.tick(now + timedelta(hours=1))
+    assert repeated.baseline_id != selected.baseline_id
+    assert repeated.outcome == "blocked" and repeated.task_id is None
+    assert len(reopened.backlog.backlog.entries()) == 1
+    renewed = await reopened.tick(now + timedelta(hours=2))
+    assert renewed.outcome == "selected" and renewed.task_id != selected.task_id
+    assert len(reopened.backlog.backlog.entries()) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("gate", ["resource", "stop", "deny"])
 async def test_controls_fail_closed_before_capture(schedule_app, gate):
     from app.core.errors import DomainError
@@ -861,7 +910,11 @@ raise AssertionError('no crash')
             now.isoformat(),
         ],
         cwd=Path.cwd(),
-        env={**os.environ, "PYTHONPATH": str(Path.cwd())},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path.cwd()),
+            "JARVIS_DATABASE_URL": app.state.settings.database_url,
+        },
         capture_output=True,
         text=True,
         timeout=30,

@@ -34,6 +34,34 @@ CI proposals remain `needs_evidence` and request bounded cause/provenance eviden
 before choosing an implementation. They cannot establish a comparable experiment
 or authorize a change merely because a later CI run is green.
 
+### Import offline shard diagnoses
+
+Supply the saved diagnosis separately from the run export that identifies it.
+
+```powershell
+python scripts/jarvis_self_improve.py analyze --ci-shard run-export.json shard-diagnosis.json --repo-sha <exported-head-sha> --configuration-fingerprint <digest> --safety-fingerprint <digest> --json
+```
+
+The run export file has four keys. Put the existing GitHub run and jobs
+projection under `run`, adding the numeric `repositoryId` and `runAttempt` from
+the exact exported run attempt. Set `shard` to `runtime`, `autonomy`, `models`,
+`system` or `check`, and `jobId` to that workflow job's numeric ID. Populate
+`source` from the independently retained checkout and event evidence. It
+contains `repository_id`, `run_id`, `run_attempt`, `checkout_sha`,
+`checkout_tree_sha`, `event_sha`, and nullable `pr_head_sha`. The diagnosis
+must match that exact source. The default checkout must match the event SHA.
+For a pull request, the exported run and baseline head match the PR head even
+when GitHub used a different merge commit for the checkout.
+
+Complete failing executions supply failed-test and failed-phase totals. Setup,
+call and teardown breakdowns require the complete list of reported failures.
+Recorded runner inactivity and incomplete or abnormal runs remain distinct
+observations requiring more evidence. Passing, skipped and collection-only
+reports add no success measurement. Only fixed aggregate counts, diagnosis
+categories and exact run/source provenance enter the durable evidence. Keep the
+original files to independently verify attribution. A diagnosis remains
+`needs_evidence` and grants no repair or execution authority.
+
 `app.models.self_improvement` defines bounded frozen contracts. The independent
 `app.self_improvement` package uses the #64 acceptance/model-evaluation artifacts,
 #66 qualification profiles, #65 Runtime Doctor JSON, and existing durable task,

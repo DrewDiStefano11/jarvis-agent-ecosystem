@@ -1,9 +1,9 @@
 """Catalog content is data; none of these fields confer runtime authority."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.models.identity import IdentityModel
 
@@ -132,6 +132,42 @@ class CatalogSourceView(IdentityModel):
 class CapabilityView(IdentityModel):
     key: str
     parent: str | None
+
+
+class SkillDemandRequest(IdentityModel):
+    task_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")]] = Field(
+        min_length=2, max_length=8
+    )
+
+    @field_validator("task_ids")
+    @classmethod
+    def distinct_tasks(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("Select distinct task IDs")
+        return value
+
+
+class SkillPlanEvidence(IdentityModel):
+    task_id: str
+    decomposition_id: str
+    version: int
+
+
+class SkillReference(IdentityModel):
+    entry_id: str
+    stable_key: str
+    revision_id: str
+    source_repository: str
+    source_commit: str
+    source_hash: str
+    trust_status: Literal["external_untrusted"] = "external_untrusted"
+
+
+class SkillDemand(IdentityModel):
+    capability: str
+    plan_evidence: list[SkillPlanEvidence]
+    candidates: list[SkillReference]
+    candidates_truncated: bool
 
 
 class CatalogAuditSummaryCounts(IdentityModel):

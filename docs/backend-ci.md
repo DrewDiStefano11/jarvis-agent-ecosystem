@@ -60,6 +60,18 @@ The guard fails if a newly added file has no assignment.
 
 ## Slow tests and hang policy
 
+Hosted pytest runner receipts include the repository/run/attempt identifiers,
+event revision, actual clean checkout revision and checkout tree digest when
+those measurements are available. Pull request workflows also record the
+candidate head separately from the merge checkout. The final runner receipt
+records the SHA-256 of the flushed progress file. Offline diagnosis verifies
+that digest before combining hosted source provenance with pytest evidence.
+Verify the resulting provenance against the
+authenticated workflow record before reusing a hosted result. Source evidence
+is omitted when the checkout evidence differs between start and finish, the
+working tree is dirty, or metadata is unavailable.
+[GitHub pull request workflow revisions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+
 Each shard prints verbose test IDs and the slowest 50 pytest phases. Evidence
 includes `pytest.log`, `progress.jsonl` (flushed before setup/call/teardown and
 after each phase), `timings.json` (file totals and slowest complete tests),
@@ -67,6 +79,26 @@ after each phase), `timings.json` (file totals and slowest complete tests),
 phase record and the stack dump in `pytest.log`. A `sessionfinish` record followed
 by a command timeout distinguishes interpreter/process shutdown from an active
 test. Successful runs report setup + call + teardown totals per file.
+
+### Diagnose saved shard evidence
+
+```powershell
+python scripts/backend_ci.py diagnose --artifacts PATH_TO_ONE_SHARD
+```
+
+Use artifacts from the same invocation. The command reads only `pytest.json` and
+`progress.jsonl` and emits one JSON object. It counts reported failures and lists
+up to 32 failing setup, call, or teardown phases with their test IDs. It labels
+runner inactivity only when the command outcome explicitly records it, and indicates
+when inactivity occurred after `sessionfinish`. A hard pytest exit without a
+session record leaves incomplete evidence. The report does not infer an individual
+test timeout, a fixture defect, or a product defect from the available phase data.
+
+Per-test pass, skip, and fail counts require a consistent completed test execution.
+The plugin records xfail outcomes as skips. Collection reports no executed tests,
+and incomplete, inconsistent, or abnormal results carry no passing counts. The
+command exits with 0 only for a complete passing execution and with 1 for other
+diagnoses. It does not run tests, inspect raw logs, or modify the artifacts.
 
 CI uses `pytest-timeout`'s portable thread method with a conservative **300-second
 whole-test bound**, including fixtures. It dumps all thread stacks and exits the

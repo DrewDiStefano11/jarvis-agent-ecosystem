@@ -21,9 +21,18 @@ class Settings(BaseSettings):
     )
 
     research_github_enabled: bool = Field(False, alias="JARVIS_RESEARCH_GITHUB_ENABLED")
+    research_github_import_enabled: bool = Field(
+        False, alias="JARVIS_RESEARCH_GITHUB_IMPORT_ENABLED"
+    )
 
     improvement_schedule_json: str = Field(
         "{}", alias="JARVIS_IMPROVEMENT_SCHEDULE_JSON", max_length=8192
+    )
+    native_publication_watch_json: str = Field(
+        "{}", alias="JARVIS_GITHUB_OBSERVATION_WATCH_JSON", max_length=8192
+    )
+    github_observation_profile_json: str = Field(
+        "", alias="JARVIS_GITHUB_OBSERVATION_PROFILE_JSON", max_length=8192
     )
 
     @property
@@ -37,6 +46,30 @@ class Settings(BaseSettings):
         _ = self.improvement_schedule_policy
         return self
 
+    @property
+    def native_publication_watch_policy(self):
+        from app.models.native_publication_watch import NativePublicationWatchPolicy
+
+        return NativePublicationWatchPolicy.model_validate_json(self.native_publication_watch_json)
+
+    @model_validator(mode="after")
+    def validate_native_publication_watch(self):
+        watch = self.native_publication_watch_policy
+        observation = self.github_observation_profile
+        if (watch.enabled or observation is not None) and not self.remote_control_enabled:
+            raise ValueError("GitHub observation requires the configured independent operator")
+        return self
+
+    @property
+    def github_observation_profile(self):
+        if not self.github_observation_profile_json:
+            return None
+        from app.github_publication.observation_profile import GitHubObservationProfileSettings
+
+        return GitHubObservationProfileSettings.model_validate_json(
+            self.github_observation_profile_json
+        )
+
     self_build_enabled: bool = Field(False, alias="JARVIS_SELF_BUILD_ENABLED")
     self_build_repositories_json: str = Field(
         "{}", alias="JARVIS_SELF_BUILD_REPOSITORIES_JSON", max_length=32768
@@ -46,6 +79,9 @@ class Settings(BaseSettings):
         "", alias="JARVIS_SELF_BUILD_GIT_EXECUTABLE", max_length=1000
     )
     self_build_git_sha256: str = Field("", alias="JARVIS_SELF_BUILD_GIT_SHA256", max_length=64)
+    self_build_git_creation_max_concurrency: int = Field(
+        1, alias="JARVIS_SELF_BUILD_GIT_CREATION_MAX_CONCURRENCY", ge=1, le=4
+    )
 
     app_env: str = Field("development", alias="APP_ENV")
     database_url: str = Field("sqlite:///./data/jarvis.db", alias="JARVIS_DATABASE_URL")
@@ -186,6 +222,12 @@ class Settings(BaseSettings):
     )
     model_inference_wait_seconds: float = Field(
         30, alias="JARVIS_MODEL_INFERENCE_WAIT_SECONDS", ge=1, le=300, allow_inf_nan=False
+    )
+    github_observation_max_concurrency: int = Field(
+        1, alias="JARVIS_GITHUB_OBSERVATION_MAX_CONCURRENCY", ge=1, le=16
+    )
+    github_publication_max_concurrency: int = Field(
+        1, alias="JARVIS_GITHUB_PUBLICATION_MAX_CONCURRENCY", ge=1, le=16
     )
     model_execution_mode: Literal["disabled", "local_only", "free_only"] = Field(
         "disabled", alias="JARVIS_MODEL_EXECUTION_MODE"

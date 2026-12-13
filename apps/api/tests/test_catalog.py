@@ -358,6 +358,45 @@ def test_real_upstream_agent_and_skill_fixtures(app):
     assert not skill.enabled and skill.review_status == "unreviewed"
 
 
+@pytest.mark.parametrize("capabilities", [None, "software.backend", ["software.backend", None]])
+def test_reviewed_skill_metadata_rejects_malformed_legacy_capabilities(app, capabilities):
+    service = app.state.catalog_service
+    imported = snapshot().model_copy(
+        update={
+            "definitions": [
+                RawDefinition(
+                    kind="skill",
+                    path="plugins/backend/skills/assess/SKILL.md",
+                    text="---\nname: assess\ndescription: Assess a service.\n---\nFixture.",
+                )
+            ]
+        }
+    )
+    service.import_snapshot(imported, False)
+    item = service.repository.page("skill").items[0]
+    with service.repository.write() as session:
+        previous = session.get(CatalogRevisionRow, item.revision_id)
+        entry = session.get(CatalogEntryRow, item.id)
+        revision = CatalogRevisionRow(
+            id="catalog-legacy-skill-revision",
+            entry_id=entry.id,
+            source_id=previous.source_id,
+            source_path=previous.source_path,
+            source_hash=previous.source_hash,
+            parser_version="legacy",
+            normalized={"capabilities": capabilities},
+            original_definition=previous.original_definition,
+            review_status="approved",
+        )
+        session.add(revision)
+        entry.current_revision_id = revision.id
+        entry.enabled = True
+    with service.repository.sessions() as session, pytest.raises(DomainError) as failure:
+        service.repository.reviewed_skill_revisions(session)
+    assert failure.value.code == "CATALOG_SKILL_EVIDENCE_INVALID"
+    assert failure.value.status_code == 409
+
+
 def test_same_pin_cannot_change_manifest_or_bytes(app):
     service = app.state.catalog_service
     service.import_snapshot(snapshot(), False)

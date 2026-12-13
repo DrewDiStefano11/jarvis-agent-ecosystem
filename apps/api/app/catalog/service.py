@@ -5,9 +5,10 @@ import json
 import yaml
 from sqlalchemy import select
 
+from app.agent_runtime.authorization import IdentityRuntimeAuthorizer
 from app.catalog.normalize import PARSER_VERSION, digest, normalize
 from app.catalog.repository import CatalogRepository
-from app.catalog.taxonomy import CAPABILITIES
+from app.catalog.taxonomy import CAPABILITIES, satisfies
 from app.core.errors import DomainError
 from app.db.models import (
     AgentCapabilityAssignmentRow,
@@ -19,7 +20,13 @@ from app.db.models import (
     SystemStateRow,
 )
 from app.identity.service import IdentityService, now, uid
-from app.models.catalog import ImportReport, SourceSnapshot
+from app.models.catalog import (
+    ImportReport,
+    SkillDemand,
+    SkillPlanEvidence,
+    SkillReference,
+    SourceSnapshot,
+)
 from app.models.identity import CreateAgentRequest
 
 
@@ -27,6 +34,73 @@ class CatalogService:
     def __init__(self, sessions):
         self.repository = CatalogRepository(sessions)
         self.identity = IdentityService(sessions)
+
+    def skill_demand(self, actor, request, decomposition):
+        authorize = IdentityRuntimeAuthorizer(self.identity).authorize_task
+
+        with self.repository.sessions() as session:
+            for task_id in request.task_ids:
+                authorize(actor, "read", task_id=task_id, session=session)
+
+        records, evidence = {}, {}
+        for task_id in sorted(request.task_ids):
+            record = decomposition.current(task_id, actor_id=actor.actor_id)
+            if record is None or record.status != "ready":
+                continue
+            if record.taskId != task_id or any(
+                node.parentTaskId != task_id for node in record.subtasks
+            ):
+                raise DomainError(
+                    "CATALOG_SKILL_EVIDENCE_INVALID", "Plan task identity changed.", 409
+                )
+            reference = SkillPlanEvidence(
+                task_id=task_id, decomposition_id=record.id, version=record.version
+            )
+            records[task_id] = record
+            for capability in {
+                cap for node in record.subtasks for cap in node.requiredCapabilities
+            }:
+                evidence.setdefault(capability, []).append(reference)
+
+        repeated = {cap: plans for cap, plans in evidence.items() if len(plans) >= 2}
+        with self.repository.sessions() as session:
+            for task_id in request.task_ids:
+                authorize(actor, "read", task_id=task_id, session=session)
+            skills = self.repository.reviewed_skill_revisions(session) if repeated else []
+
+        # Recheck the exact contributing plans and their frozen sources after collection.
+        source_tasks = {reference.task_id for plans in repeated.values() for reference in plans}
+        for task_id in sorted(source_tasks):
+            if decomposition.current(task_id, actor_id=actor.actor_id) != records[task_id]:
+                raise DomainError(
+                    "CATALOG_SKILL_EVIDENCE_CHANGED",
+                    "A contributing plan changed while gathering skill evidence.",
+                    409,
+                )
+
+        demand = []
+        for capability, plans in sorted(repeated.items()):
+            matches = [
+                SkillReference(
+                    entry_id=row.id,
+                    stable_key=row.stable_key,
+                    revision_id=row.revision_id,
+                    source_repository=row.repository,
+                    source_commit=row.commit,
+                    source_hash=row.source_hash,
+                )
+                for row in skills
+                if any(satisfies(offered, capability) for offered in row.capabilities)
+            ]
+            demand.append(
+                SkillDemand(
+                    capability=capability,
+                    plan_evidence=plans,
+                    candidates=matches[:5],
+                    candidates_truncated=len(matches) > 5,
+                )
+            )
+        return demand
 
     def import_snapshot(self, snapshot: SourceSnapshot, dry_run=True):
         snapshot = SourceSnapshot.model_validate(snapshot.model_dump())

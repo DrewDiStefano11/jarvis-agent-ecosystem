@@ -41,11 +41,24 @@ class CandidateRepository:
             admitted, scopes = ImprovementBacklogRepository.admission_state_in_session(
                 session, [analysis.baseline.id for analysis in analyses]
             )
+            candidates = ordered_candidates(analyses)
+            exhausted = ImprovementBacklogRepository.exhausted_evidence_in_session(
+                session,
+                {
+                    candidate.scope_key
+                    for candidate in candidates
+                    if candidate.scope_key not in scopes and candidate.proposal.id not in admitted
+                },
+            )
             result = []
             seen = set(scopes)
-            for candidate in ordered_candidates(analyses):
+            for candidate in candidates:
                 proposal = candidate.proposal
-                if proposal.id in admitted or candidate.scope_key in seen:
+                if (
+                    proposal.id in admitted
+                    or candidate.scope_key in seen
+                    or candidate.repeats_exhausted_evidence(exhausted)
+                ):
                     continue
                 seen.add(candidate.scope_key)
                 result.append(

@@ -232,6 +232,25 @@ def import_optical_source(
     The host must still enforce the overall VM deadline independently. Blocking
     kernel device I/O cannot be safely bounded by a Python timestamp alone.
     """
+    with pinned_optical_bytes(
+        device,
+        image_digest=image_digest,
+        image_byte_count=image_byte_count,
+        device_number=device_number,
+        authority_check=authority_check,
+        wall_seconds=wall_seconds,
+    ) as (medium, guard):
+        payload = receive_source_media(capsule, medium, authority_check=guard)
+        from app.validation_runner.source_transfer import import_linux_guest
+
+        return import_linux_guest(root, capsule, payload, authority_check=guard)
+
+
+@contextmanager
+def pinned_optical_bytes(
+    device, *, image_digest, image_byte_count, device_number, authority_check, wall_seconds=120
+):
+    """Read only a registered device. Never mount or parse unauthenticated content."""
     if sys.platform != "linux" or os.geteuid() != 0:
         refuse()
     if (
@@ -282,10 +301,9 @@ def import_optical_source(
         medium = b"".join(chunks)
         if count != image_byte_count or sha256(medium).hexdigest() != image_digest:
             refuse()
-        payload = receive_source_media(capsule, medium, authority_check=guard)
-        from app.validation_runner.source_transfer import import_linux_guest
-
-        return import_linux_guest(root, capsule, payload, authority_check=guard)
+        guard()
+        yield medium, guard
+        guard()
 
 
 class NativeMediaDelivery:

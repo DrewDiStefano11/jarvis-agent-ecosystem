@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.db.session import create_database_engine, create_session_factory
 from app.models.self_improvement import CandidateAttestation
 from app.self_improvement.adapters import ArtifactSource
+from app.self_improvement.ci_shard import CIShardSource
 from app.self_improvement.runtime import RuntimeHistorySource
 from app.self_improvement.service import ImprovementService
 
@@ -38,6 +39,14 @@ def main(argv=None):
     analyze_parser.add_argument(
         "--evidence", action="append", default=[], metavar="KIND:ALIAS:PATH"
     )
+    analyze_parser.add_argument(
+        "--ci-shard",
+        action="append",
+        nargs=2,
+        default=[],
+        metavar=("RUN_EXPORT_JSON", "DIAGNOSIS_JSON"),
+        help="Import exact operator-bound offline GitHub shard evidence",
+    )
     analyze_parser.add_argument("--repo-sha", required=True)
     analyze_parser.add_argument("--configuration-fingerprint", required=True)
     analyze_parser.add_argument("--safety-fingerprint", required=True)
@@ -62,12 +71,14 @@ def main(argv=None):
     service = ImprovementService(create_session_factory(engine))
     try:
         if args.command == "analyze":
-            if len(args.evidence) > 64:
+            if len(args.evidence) + len(args.ci_shard) > 64:
                 raise ValueError("too many evidence sources")
             sources = []
             for spec in args.evidence:
                 kind, alias, path = spec.split(":", 2)
                 sources.append(ArtifactSource(kind, alias, read_json(path)))
+            for export, diagnosis in args.ci_shard:
+                sources.append(CIShardSource(read_json(export), read_json(diagnosis)))
             if args.runtime_start or args.runtime_end:
                 if not args.runtime_start or not args.runtime_end:
                     raise ValueError("supply both runtime window bounds")
@@ -120,7 +131,15 @@ def main(argv=None):
                 else f"Decision: {result.decision}\n" + "\n".join(result.reasons)
             )
         return 0
-    except (ValueError, ValidationError, OSError, KeyError, TypeError, SQLAlchemyError):
+    except (
+        ValueError,
+        ValidationError,
+        OSError,
+        KeyError,
+        TypeError,
+        RecursionError,
+        SQLAlchemyError,
+    ):
         # Never echo an untrusted artifact, provider output or validation input.
         print(
             "Invalid or insufficient evidence; check bounded input and provenance contracts.",

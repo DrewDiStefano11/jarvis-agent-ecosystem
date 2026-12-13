@@ -7,6 +7,10 @@ from app.core.errors import DomainError
 from app.models.autonomous_worker import ModelExecutionResult
 from app.models.domain import TypedApiResponse
 from app.models.result_review import (
+    FeedbackReference,
+    RecordResultFeedback,
+    ResultFeedbackHistory,
+    ResultFeedbackReceipt,
     ResultReviewer,
     ResultReviewerSetup,
     ResultReviewItem,
@@ -74,6 +78,26 @@ def decide(execution_id: str, body: ReviewResultCommand, request: Request):
         raise DomainError("RESULT_REVIEW_CONFLICT", "Review execution does not match the URL.", 409)
     return TypedApiResponse(
         data=request.app.state.result_review_service.decide(actor(request), body)
+    )
+
+
+@router.get(
+    "/executions/{execution_id}/feedback", response_model=TypedApiResponse[ResultFeedbackHistory]
+)
+def feedback_history(execution_id: FeedbackReference, request: Request):
+    return TypedApiResponse(
+        data=request.app.state.result_review_service.feedback_history(actor(request), execution_id)
+    )
+
+
+@router.post(
+    "/executions/{execution_id}/feedback", response_model=TypedApiResponse[ResultFeedbackReceipt]
+)
+def record_feedback(execution_id: FeedbackReference, body: RecordResultFeedback, request: Request):
+    return TypedApiResponse(
+        data=request.app.state.result_review_service.record_feedback(
+            actor(request), execution_id, body
+        )
     )
 
 

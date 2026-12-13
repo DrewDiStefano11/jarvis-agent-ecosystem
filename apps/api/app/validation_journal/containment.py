@@ -42,6 +42,7 @@ from app.models.validation_cleanup import (
     RegisteredValidationVm,
 )
 from app.repositories.task_leases import _utc
+from app.validation_journal.guest_interlock import STOP_RESERVE_SECONDS
 from app.validation_journal.reducer import ZERO_DIGEST, fold
 from app.validation_journal.service import ValidationJournalService
 from app.validation_runner.hyper_v import NativeHyperVAdapter, NativeHyperVTransport
@@ -72,6 +73,7 @@ def policy_digest():
     root = Path(__file__).resolve().parents[1]
     names = (
         "validation_journal/containment.py",
+        "validation_journal/guest_interlock.py",
         "models/validation_cleanup.py",
         "validation_runner/hyper_v.py",
         "validation_journal/reducer.py",
@@ -493,20 +495,28 @@ class OwnedVmContainmentService:
             refuse("CONTAINMENT_CHECKPOINT_REQUIRED")
         return plan, history
 
-    def _native_guard(self, actor, request, approval_id, plan):
+    def _native_guard(
+        self, actor, request, approval_id, plan, *, verify_only=False, monitoring=False
+    ):
         remaining = (plan.deadline - datetime.now(UTC)).total_seconds()
-        end = monotonic() + min(remaining, 120)
+        # Monitoring has no stop permission. Bound it by the original
+        # maintenance deadline, preserving time for three native calls.
+        end = monotonic() + (
+            min(remaining, 300) - STOP_RESERVE_SECONDS if monitoring else min(remaining, 120)
+        )
 
         def guard(binding, operation):
             if (
                 binding != plan.source.registration.binding
-                or operation not in {"stop", "inspect"}
+                or operation
+                not in ({"inspect"} if verify_only or monitoring else {"stop", "inspect"})
                 or monotonic() >= end
             ):
                 refuse()
             with self.leases._write() as session:
                 current, history = self._acknowledged(actor, request, approval_id, session)
-                if current != plan or history[-1].kind not in {"claimed", "uncertain"}:
+                allowed = {"observed", "reconciled"} if verify_only else {"claimed", "uncertain"}
+                if current != plan or history[-1].kind not in allowed:
                     refuse()
             # Storage/authorization may block: never carry an old monotonic
             # permit past its bound into the native process boundary.
@@ -575,6 +585,64 @@ class OwnedVmContainmentService:
         except Exception:
             pass  # The durable claim already means uncertain; never erase it.
 
+    def _close_boot(self, adapter, plan, approval_id, *, reconciling=False):
+        from app.validation_journal.guest_boot import GuestBootClaim
+        from app.validation_journal.guest_interlock import close_start
+
+        # The stop claim serializes against boot admission under the global
+        # sequence lock. No new boot can be admitted after this point.
+        with self.leases._write() as session:
+            rows = list(
+                session.scalars(
+                    select(AuditEventRow)
+                    .where(
+                        AuditEventRow.task_id == plan.source.registration.owner.task_id,
+                        AuditEventRow.event_type == "development_validation.guest_boot_claim",
+                    )
+                    .limit(513)
+                )
+            )
+            if len(rows) > 512:
+                refuse()
+            claims = [
+                GuestBootClaim.model_validate(row.payload["payload"]["claim"]) for row in rows
+            ]
+        owned = [c for c in claims if c.stop_approval_id == approval_id]
+        if not owned:
+            return
+        binding = plan.source.registration.binding
+        if (
+            len(owned) != 1
+            or owned[0].vm_id != binding.vm_id
+            or owned[0].plan_hash != plan.execution_plan_hash
+        ):
+            refuse()
+        remaining = min(300, (plan.deadline - datetime.now(UTC)).total_seconds())
+        close_start(
+            adapter,
+            binding,
+            digest(owned[0].model_dump(mode="json")),
+            monitor_until=monotonic() + remaining - STOP_RESERVE_SECONDS,
+            reconciling=reconciling,
+        )
+
+    @checked
+    def verify_off(self, actor, request, approval_id):
+        with self.leases._write() as session:
+            plan, history = self._acknowledged(actor, request, approval_id, session)
+            if history[-1].kind not in {"observed", "reconciled"}:
+                refuse()
+        guard = self._native_guard(actor, request, approval_id, plan, verify_only=True)
+        observed = self._adapter(guard, plan.native_policy_digest).inspect(
+            plan.source.registration.binding
+        )
+        if (
+            observed.state != "off"
+            or not 0 <= (datetime.now(UTC) - observed.observed_at).total_seconds() <= 60
+        ):
+            refuse("CONTAINMENT_OBSERVATION_INVALID")
+        return observed
+
     @checked
     def stop(self, actor, request, approval_id):
         with self.leases._write() as session:
@@ -586,6 +654,9 @@ class OwnedVmContainmentService:
             self._append(plan, approval_id, "claimed", actor, session)
         self.leases.repository.refresh_event_cursor()
         try:
+            monitor = self._native_guard(actor, request, approval_id, plan, monitoring=True)
+            self._close_boot(self._adapter(monitor, plan.native_policy_digest), plan, approval_id)
+            # Only this original claimant may issue the single native stop.
             guard = self._native_guard(actor, request, approval_id, plan)
             result = self._adapter(guard, plan.native_policy_digest).stop(
                 plan.source.registration.binding
@@ -604,7 +675,7 @@ class OwnedVmContainmentService:
             if history[-1].kind not in {"claimed", "uncertain"}:
                 refuse("CONTAINMENT_RECONCILIATION_REQUIRED")
         guard = self._native_guard(actor, request, approval_id, plan)
-        result = self._adapter(guard, plan.native_policy_digest).inspect(
-            plan.source.registration.binding
-        )
+        adapter = self._adapter(guard, plan.native_policy_digest)
+        self._close_boot(adapter, plan, approval_id, reconciling=True)
+        result = adapter.inspect(plan.source.registration.binding)
         return self._finish(actor, request, approval_id, plan, result, "reconciled")

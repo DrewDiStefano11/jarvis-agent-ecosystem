@@ -81,13 +81,7 @@ class NativeHyperVTransport:
             self.media_guard(binding, operation, media)
         elif media is not None:
             refuse("HYPERV_OPERATION_UNAVAILABLE")
-        argv = [
-            str(self.executable),
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            str(self.script),
+        args = [
             "-Operation",
             operation,
             "-VmId",
@@ -98,7 +92,7 @@ class NativeHyperVTransport:
             str(binding.host_machine_guid),
         ]
         if media_effect:
-            argv.extend(
+            args.extend(
                 [
                     "-MediaPath",
                     str(media[0]),
@@ -108,6 +102,30 @@ class NativeHyperVTransport:
                     str(media[2]),
                 ]
             )
+
+        def guard():
+            self.guard(binding, operation)
+            if media_effect:
+                self.media_guard(binding, operation, media)
+
+        return self._pinned_powershell(self.script, self.script_digest, args, guard, timeout=30)
+
+    def _pinned_powershell(self, script, script_digest, args, guard, *, timeout):
+        if os.name != "nt" or script not in {
+            self.script,
+            self.script.parent / "start-enrolled-guest.ps1",
+        }:
+            refuse("HYPERV_NATIVE_CONFIGURATION_INVALID")
+        guard()
+        argv = [
+            str(self.executable),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(script),
+            *args,
+        ]
         # No inherited authentication, arbitrary PATH, profile or module search.
         env = {
             "SystemRoot": str(self.system_root),
@@ -134,15 +152,9 @@ class NativeHyperVTransport:
         try:
             # Both image and script (including ancestors) stay pinned through exit.
             with (
-                pinned_image(self.script, self.script_digest),
+                pinned_image(script, script_digest),
                 pinned_image(self.executable, self.executable_digest) as launch,
             ):
-
-                def guard():
-                    self.guard(binding, operation)
-                    if media_effect:
-                        self.media_guard(binding, operation, media)
-
                 with limited_process(
                     argv,
                     cwd=str(self.system_root / "System32"),
@@ -156,7 +168,7 @@ class NativeHyperVTransport:
                     ]
                     for thread in threads:
                         thread.start()
-                    deadline = monotonic() + 30
+                    deadline = monotonic() + timeout
                     while process.poll() is None:
                         guard()
                         if error.is_set() or monotonic() > deadline:

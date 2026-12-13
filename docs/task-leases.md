@@ -5,13 +5,15 @@ Task leases give one registered local worker exclusive, time-bounded ownership o
 ## Lifecycle
 
 1. A worker registers a stable instance ID and heartbeat duration.
-2. Acquisition first reclaims expired leases, then selects the highest-priority eligible task using urgent-to-low priority, FIFO creation time, and task ID as a deterministic tie-breaker. Tasks with incomplete `requires` dependencies are skipped. An optional exact task selector applies the same eligibility and locking rules and is used by an explicitly queued autonomous runtime run.
+2. Acquisition first reclaims expired leases, then checks task eligibility. Tasks with incomplete `requires` dependencies are skipped. An optional exact task selector applies the same eligibility and locking rules and is used by an explicitly queued autonomous runtime run.
 3. The acquisition transaction moves the task to `in_progress`, creates an immutable attempt, creates the unique active lease, appends an audit record, advances the event-session sequence, and inserts an outbox envelope.
 4. The worker renews before `expiresAt`. Renewal may attach a validated workflow checkpoint belonging to the leased root task.
 5. The matching worker ID and lease token may complete, fail, release, or pause the attempt for human review. Review pause moves the task to `under_review`, closes the attempt, and revokes the active lease.
 6. Draining or stopping a worker releases its leases. Task cancellation revokes its lease. Simulator reset revokes leases on deterministic demo tasks inside the reset transaction.
 
 Lease tokens are bearer capabilities. API responses return the token to the owning worker, but events and audits contain only a short SHA-256 fingerprint. A mismatched, expired, released, cancelled, reset, or superseded token receives `TASK_LEASE_LOST` and must stop processing.
+
+When a worker asks for the next available task, eligible tasks created at least 15 minutes ago take precedence and run in creation order. Fresher tasks retain urgent-to-low priority and FIFO order within each priority. Task ID breaks equal creation-time ties. Age is calculated from durable creation time, so it survives restarts and retries. The threshold sets claim order. Actual wait time depends on worker availability and earlier eligible work.
 
 Emergency stop blocks new acquisitions and terminal worker commits. Renewal and release remain available so a paused owner can retain or relinquish ownership safely.
 

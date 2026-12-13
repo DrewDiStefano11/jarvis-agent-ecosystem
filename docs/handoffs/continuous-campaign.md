@@ -2,6 +2,243 @@
 
 Latest publication/recovery checkpoint: [December 3 final handoff](2026-12-03-publication-checkpoint.md).
 
+## December 11 — repaired PR checks and operational follow-up
+
+[PR #185’s exact-head run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797378947)
+completed successfully with all eleven jobs. The models shard passed both
+transport regressions and finished with 1,691 passes and 15 skips. Main
+remained `160656c793516dd271e29b96f57904f0668359c7` at verification. GitHub
+reported #185 mergeable with an unstable rollup. The rollup still includes
+the superseded push run with ten cancellations and its failed aggregate.
+The separate PR run includes eleven successes. The independent review
+recommends holding that head. It reproduced two local dispatch paths using
+protected references after a live grant was revoked and found that recovering a
+missing research checkpoint required a current approval guard. Owner-approved
+repair `6aff23231504af4211c2cb72ee3a7cff8633272d` checks both boundaries.
+The combined backend suite passed 149 tests. The frontend source tree is
+unchanged from the original repaired head's validation. Require the
+[fresh PR run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48813571496)
+before owner merge.
+
+[Draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)
+advanced to `c4914ebffb11c86b8deefbd03607e7c7b4a604d9` with owner approval.
+Its previous [autonomy shard](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48800854877/job/150038332667)
+had 655 passes and one SQLite lock error during outbox teardown. The repair
+atomically acknowledges only an eligible row and leaves transient SQLite
+contention pending for a later poll. The local outbox, persistence, review and
+improvement suite passed all 142 tests. The
+[repair run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48811959317)
+recorded that intermediate head. The owner-approved #185 reconciliation
+advanced #186 to `7eaf9181d5a8dd885436c415d2e5e3817cc4ec3a`. Its 60-test
+research and outbox regression passed. GitHub verified the new #185 base and
+reported `MERGEABLE`. Follow the
+[current reconciliation run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48816112991).
+
+[Draft #187](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/187)
+is published at `65728fbaa080277730b72bed99cd40181860d66f` on
+`codex/runtime-recovery-20261211`, with tree
+`ca1525d11238e80e32da8bc80ae158be8568fd5a`. The approved reconciliation
+includes #186's repair and #185's authorization fixes. A final 148-test
+research, verifier and outbox batch passed, supplementing the 86-test outbox,
+persistence, runtime and remote HTTP batch. The reviewed source also defers
+transient SQLite contention on direct startup and manual outbox dispatch.
+Identical Git tree hashes confirm that reconciling the final #186 tip into #187
+adds no file changes.
+Reconcile and revalidate dependent drafts in #185, #186, #187 order after each
+owner merge.
+
+[Draft #188](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/188)
+was published with owner approval at `fdbeadd7e2974bee87995a7feae8dc7635e334dd`.
+Its [hosted PR run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48814556649)
+is the exact-head follow-up to the [#187 reconciliation run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48814260436).
+The operational branch extends #187 with
+durable independent publication slots, task-safe publication backpressure,
+read-only GitHub profile startup, CI checkout provenance, structured review
+feedback and authenticated guest recovery evidence. The guest projection
+can distinguish measured and uncertain outcomes. Physical validation
+capacity release requires separately proved original VM boot and command
+termination, including a recovery strategy for legacy unresolved claims.
+
+Operational validation passed on the candidate source. The final native
+publication, deployment and CI runner suite passed 88 tests after independent
+review corrected blocked retry replay and required the flushed progress digest
+for hosted source attribution. Guest journal coverage passed 124 tests, the
+shared capacity batch passed 36, and the integrated feedback, CI and remote
+access batch passed 138. These focused batches have overlapping test coverage.
+Ruff and exact collection of 4,713 shard-assigned tests passed. Fresh frontend
+typecheck, ESLint, 281 Vitest tests and build passed. Retain the JUnit receipts
+under `.campaign-evidence/prehost-operational-20261211`.
+
+The exact #188 checkout also passed the deterministic host fixture controls.
+The wrapper exited 2 by design, with all six physical-host verdicts recorded as
+`NOT TESTED`. Its report is under
+`.campaign-evidence/prehost-acceptance-20261211/operational-fdbeadd/20261211T153331Z-551584c47951`.
+
+## December 11 — CI correction, checkout admission and pinned source acquisition
+
+The `codex/autonomous-ci-correction-20261211` follow-up is based on #188. It
+uses a digest-bound, exact-head required-check failure to record one
+investigation for the original delivery. After an independent operator
+approves the investigation, a linked correction task can stage one exact
+protected destination plan. A separate native approval commits the
+investigation-to-admission binding in the native transaction. An earlier
+ordinary admission cannot acquire that binding by replay.
+
+Offline shard diagnosis can enter the existing self-improvement evaluation
+using independently retained run, attempt and checkout identity. The Windows
+workspace creation endpoint has a distinct durable limit and admits before
+starting Git or recording a creation intent. The research bundle exports
+separately approved pinned files with their exact bytes, checksums and license.
+
+The correction fixtures exercise a real native destination approval transaction
+with simulated historical delivery and provider evidence. Current scope
+includes scoped admission. Protected guest failed-before and passed-after
+validation, automatic correction of the original PR through a fresh
+publication approval, full repository cloning and extraction, and live
+permanent-host execution still require completion. Git inspection, integrity
+and commit retain their existing controls. No host activation or merge was
+performed in this campaign.
+
+The integrated native correction cases passed 3 tests. The combined watch,
+remote access and self-improvement batch passed 147 tests with one long review
+integration case deselected. Exact backend shard assignment collected 4,753
+tests. Six focused checkout and source-acquisition tests passed on the combined
+tree. Ruff passed, and the frontend tree matching #188 retains its 281 Vitest
+passes, typecheck, ESLint and build evidence.
+
+## December 11 — successor work after draft #186
+
+[Draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)
+was published with owner approval at `4f9a4da1b1ca8b7211b76aae2eae69d23e92820f`
+on `codex/post-handoff-observation-20261203`. Its tree is
+`175eb5e072d2680afa0e33411a3f6dcb6ddb6771`, and its base is the
+`codex/campaign-integration-20261203` head at `cdb06a8100d3fada0e86452b8362069d84ca5a9b`.
+[Its exact-head run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48800854877)
+had six independent successes and four backend shards in progress at the last
+checkpoint. The repaired #185 run had also completed the system shard. Both
+PRs still require the full hosted result and independent review before merge.
+Review #185 against main first. After owner merge, reconcile and retarget #186
+to current main and verify its exact CI and reviews again.
+
+The [permanent-host fixture acceptance](2026-12-11-permanent-host-transition.md)
+passed all twelve deterministic control scenarios on #186 source. It exited 2
+with all six host criteria untested, as expected. Evidence is in the local
+`.campaign-evidence/prehost-acceptance-20261211/20261211T142815Z-8c547e7ae051`
+directory of the original checkout. An initial fixture invocation using the
+temporary sandbox evidence path exited 1. Its transient logs were unavailable
+after exit, so that invocation supplies no diagnosis.
+
+The successor branch `codex/runtime-recovery-20261211` starts from the #186
+head. Read-only backup verification rejects SQLite sidecars and redirected
+backup storage. Outbox event-loop restart recovers durable events with fresh
+synchronization primitives. Bounded CI diagnosis reads completed phase
+evidence without treating all-skipped, collection-only, timeout or partial
+artifacts as passing executions. Post-delivery GitHub reads stop before
+fetching checks when the initial head differs. Existing profiles can select
+task-appropriate model assignments. Task-scoped skill demand and agent
+execution evidence use current authorization and existing retained records.
+Scheduled CI watch defaults off. A future operator can select up to eight exact
+delivery digests with a bounded expiry and task grants. Current-window receipts
+survive restart, provider cooldowns persist, and uncertain reads never resend
+in the same window. The same API lifespan owns automation and shutdown.
+Manual and scheduled improvement intake now skip retry-exhausted evidence
+recaptures while allowing materially new findings.
+
+Four integrated backend batches passed 603 tests with no skips (native 64,
+recovery/operations 237, improvement 171, and intelligence 131). Ruff passed
+and 4,681 tests collected under complete shard assignment. The frontend tree
+`5625aeaf0adfb09a38ce16ea2ee8f479596d0895` and the asset verification script
+match #186, so the 281 frontend tests, typecheck, lint and build are retained
+evidence. The native test exercises durable watch claims and review against
+actual local Git with scripted GitHub. Isolated negative controls reproduced
+the previous event-loop lock, duplicate delivery and backup replacement bugs.
+The local evidence directory is `.campaign-evidence/prehost-successor-20261211`.
+
+The [provider compatibility notes](../provider-configuration.md#public-availability-checked-december-11-2026)
+record current official public terms for the shortlisted services and local
+model candidates. Existing working adapters remain the supported path for
+verified account and exact-model evidence.
+
+## December 11 — capacity, research and benchmark integration
+
+The reviewed post-handoff branch combines four follow-ups with protected
+observation commit `45e6171d1e6a306f5b9a11303a6aa9e26374e226`.
+
+- Operator-triggered post-delivery GitHub reads reserve independent durable
+  slots through the existing idempotency store. System shows occupancy, the
+  configured limit and observation time. A release that loses its database
+  acknowledgement is retried with exact slot ownership. Independent review
+  identified the need for that recovery path.
+- Generic lease selection promotes eligible work waiting 15 minutes to oldest
+  first. Fresher work retains priority order. Dependencies and exact-task
+  eligibility remain authoritative. The negative control restored the
+  starvation failure before the integrated test passed.
+- Reused GitHub evaluation records now prove the exact pinned repository and
+  original audited evidence, including at cache completion and replay. Tests
+  exercise wrong-pin indexing, damaged upstream evidence and replay refusal.
+- The acceptance CLI compares two to eight complete compatible saved benchmark
+  artifacts offline. It reports per-role success counts and primary latency
+  while preserving the declared inference mode, exact model and source identity.
+  This is operator comparison. Router evidence ingestion remains outstanding.
+
+The integrated backend run had 242 passes and one live-model case skipped in the lease,
+evaluation, research and triage suite. Native observation, slot recovery,
+inference capacity and remote HTTP run passed 54 cases. The initial new capacity
+fixture failed when it restarted the same app on a second event loop. The
+corrected fixture uses a single lifespan and checks HTTP saturation plus
+ownership recovery. Ruff lint/format, 4,640-test collection with complete shard
+coverage, frontend typecheck/ESLint/281 Vitest/build and diff checks passed.
+
+Upcoming independent worktrees continue exact model assignment, scoped skill
+evidence and backup recovery. Remaining Tier 1 gates include protected runner
+composition and stage capacity, background CI observation, actionable
+diagnosis and bounded repair linkage, followed by physical host validation.
+
+## December 11 — PR #185 repair and exact-head observation
+
+- [PR #185](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/185)
+  advanced with owner approval to `cdb06a8100d3fada0e86452b8362069d84ca5a9b`
+  on `codex/campaign-integration-20261203`. Local repair branch
+  `codex/pr185-repair-20261211` uses the same head and tree
+  `f22920a7562fda41000c8a05ef3b7cf452e2f3aa`. Its parents are the published
+  December 3 head `2b58465447a86bb05b04b156513552bb36c67807` and verified main
+  `160656c793516dd271e29b96f57904f0668359c7`. Main includes #178 and #184.
+  #179 merged into the inference branch and its source head
+  `e3c7bec2cba06e53b8fb1c71f22798f38032396f` was already in #185.
+- [Old-head CI](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/47168720874)
+  confirmed two models failures, 1,689 passes and 15 skips. The worker double
+  lacked the frozen-context authorization method. The repair uses that method
+  on the real service and retains refusal before model accounting or transport.
+  On the reconciled tree, 62 backend cases passed, Ruff passed, and all 4,620
+  backend cases collected with full shard coverage. Typecheck, ESLint, 280
+  Vitest cases and build passed on identical frontend tree
+  `feb503b760645b1494d29657409f8b4cff9a52d5`.
+- GitHub reported the new head mergeable. [Exact-head PR CI](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797378947)
+  started. The duplicate [push run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797368374)
+  was canceled during checkout in the models job. Review exact-head required
+  check and independent review evidence before the owner considers merging #185.
+- Separate branch `codex/post-handoff-observation-20261203` advances unpublished
+  `c10567b614d02f81208f2a98c283060863cf089c` onto the #185 repair. Native PR
+  review and metadata observation have authenticated remote HTTPS routes.
+  Observation refuses if either head read differs from the delivered SHA.
+  Required-check timeouts and startup failures remain distinguishable and
+  nonpassing. Independent static review found and drove the gateway fix.
+  Integrated tests passed 149 cases, including local native Git and fixture
+  publication and review. The sandboxed attempt could not register the fixture
+  worktree. The same native test passed with a disposable Git root and approved
+  runner access. This is local integration evidence.
+- Work queue in priority order. Check #185 CI at engineering checkpoints and
+  diagnose actual failures. Integrate and review the queue fairness, benchmark
+  comparison and research cache workstreams. Advance independent protected
+  validation/PR/CI capacity and durable CI supervision with current authority.
+  Then connect measured improvement outcomes, skill and agent evidence, and
+  authorized cross-project reuse. The existing Library and ledgers remain the
+  source of record.
+
+The [permanent-host transition](2026-12-11-permanent-host-transition.md) records
+the software and physical acceptance gates. The original dirty root index,
+historical branches, worktrees and stashes were preserved.
+
 ## December 3 - bounded local prior-decision search
 
 Isolated `codex/native-research-memory-search-20261203` from 943d1b9 adds

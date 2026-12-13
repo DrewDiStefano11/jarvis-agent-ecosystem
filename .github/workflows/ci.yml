@@ -3,6 +3,8 @@ on: [push, pull_request, workflow_dispatch]
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
+env:
+  JARVIS_CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 jobs:
   backend-static:
     runs-on: windows-latest

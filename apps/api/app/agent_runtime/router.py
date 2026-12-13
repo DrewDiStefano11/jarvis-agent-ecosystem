@@ -11,6 +11,9 @@ from app.agent_runtime.service import AgentRuntimeService
 from app.models.agent_runtime import (
     AbandonAgentRunCommand,
     AbandonAttemptCommand,
+    AgentExecutionEvidence,
+    AgentExecutionEvidenceQuery,
+    AgentId,
     AgentRunAttempt,
     AgentRunCheckpoint,
     AgentRunQuery,
@@ -124,6 +127,19 @@ def attempts(
     runtime_actor: Annotated[RuntimeActorContext, Depends(actor)],
 ) -> TypedApiResponse[list[AgentRunAttempt]]:
     return enveloped(list(service(request).attempts_authorized(run_id, runtime_actor)))
+
+
+@router.post(
+    "/agents/{agent_id}/execution-evidence",
+    response_model=TypedApiResponse[AgentExecutionEvidence],
+)
+def execution_evidence(
+    agent_id: AgentId,
+    body: AgentExecutionEvidenceQuery,
+    request: Request,
+    runtime_actor: Annotated[RuntimeActorContext, Depends(actor)],
+) -> TypedApiResponse[AgentExecutionEvidence]:
+    return enveloped(service(request).execution_evidence_authorized(agent_id, body, runtime_actor))
 
 
 @router.get("/runs/{run_id}/checkpoints", response_model=TypedApiResponse[list[AgentRunCheckpoint]])

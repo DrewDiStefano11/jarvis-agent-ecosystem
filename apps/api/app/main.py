@@ -9,6 +9,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Annotated
 from uuid import uuid4
 
@@ -42,6 +43,7 @@ from app.db.session import create_database_engine, create_session_factory
 from app.development_agent.coordination import development_capacity_status
 from app.development_agent.router import operator_router as development_operator_router
 from app.development_agent.router import router as development_review_router
+from app.github_publication.capacity import publication_capacity_status
 from app.github_publication.router import operator_router as publication_operator_router
 from app.github_publication.router import router as publication_router
 from app.goals.repository import GoalRepository
@@ -98,7 +100,7 @@ from app.self_build.commit_execution import NativeCommitService
 from app.self_build.commit_router import operator_router as commit_operator_router
 from app.self_build.commit_router import router as commit_router
 from app.self_build.commit_service import CommitPreparationService
-from app.self_build.creation_service import WorkspaceCreationService
+from app.self_build.creation_admission import AdmittedWorkspaceCreationService
 from app.self_build.git_operator_router import router as git_operator_router
 from app.self_build.git_service import GitInspectionService
 from app.self_build.native_commit_router import operator_router as native_commit_operator_router
@@ -159,6 +161,8 @@ async def _lifespan(app: FastAPI):
     lease_recovery_task = None
     office_recovery_task = None
     improvement_schedule_task = None
+    publication_watch_task = None
+    publication_watch_stop = Event()
     startup_completed = False
 
     async def recover_expired_task_leases() -> None:
@@ -188,20 +192,34 @@ async def _lifespan(app: FastAPI):
                     "Office reconciliation will retry after a database error."
                 )
 
-    async def schedule_improvements() -> None:
+    async def run_scheduled_work(tick, warning_message) -> None:
         while True:
             # One cycle per bounded tick; time-window identity and native claims
             # arbitrate duplicate processes and recover unfinished captures.
             try:
                 reachable, current = repository.health_probe(DATABASE_REVISION)
                 if reachable and current:
-                    await app.state.improvement_scheduler.tick()
+                    await tick()
             except (DomainError, ValueError, OSError, SQLAlchemyError, RuntimeError):
                 # No exception content: source evidence can contain sensitive data.
-                logging.getLogger(__name__).warning(
-                    "Scheduled improvement deferred; inspect operator policy and native state."
-                )
+                logging.getLogger(__name__).warning(warning_message)
             await asyncio.sleep(60)
+
+    async def tick_publication_watch() -> None:
+        pending = asyncio.create_task(
+            asyncio.to_thread(
+                app.state.native_publication_watcher.tick, stopping=publication_watch_stop.is_set
+            )
+        )
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            publication_watch_stop.set()
+            try:
+                await pending
+            except (DomainError, ValueError, OSError, SQLAlchemyError, RuntimeError):
+                logging.getLogger(__name__).warning("Scheduled publication observation stopped.")
+            raise
 
     try:
         repository.record_process_lifecycle(starting=True)
@@ -219,17 +237,37 @@ async def _lifespan(app: FastAPI):
         app.state.lease_recovery_task = lease_recovery_task
         app.state.office_recovery_task = office_recovery_task
         if settings.improvement_schedule_policy.enabled:
-            improvement_schedule_task = asyncio.create_task(schedule_improvements())
+            improvement_schedule_task = asyncio.create_task(
+                run_scheduled_work(
+                    app.state.improvement_scheduler.tick,
+                    "Scheduled improvement deferred. Inspect operator policy and native state.",
+                )
+            )
         app.state.improvement_schedule_task = improvement_schedule_task
+        if settings.native_publication_watch_policy.enabled:
+            publication_watch_task = asyncio.create_task(
+                run_scheduled_work(
+                    tick_publication_watch,
+                    "Scheduled publication observation deferred. Inspect operator policy and native state.",
+                )
+            )
+        app.state.native_publication_watch_task = publication_watch_task
         if restored_workflow_state == "recovery_required" and settings.simulator_auto_resume:
             await simulator.resume()
         startup_completed = True
         yield
     finally:
+        publication_watch_stop.set()
         if improvement_schedule_task:
             improvement_schedule_task.cancel()
             try:
                 await improvement_schedule_task
+            except asyncio.CancelledError:
+                pass
+        if publication_watch_task:
+            publication_watch_task.cancel()
+            try:
+                await publication_watch_task
             except asyncio.CancelledError:
                 pass
         if office_recovery_task:
@@ -444,7 +482,7 @@ def create_app(
     app.state.autonomous_worker_service.tool_executor = app.state.tool_execution_service
     app.state.self_build_workspace_service = WorkspaceService(app)
     app.state.self_build_git_service = GitInspectionService(app)
-    app.state.self_build_creation_service = WorkspaceCreationService(app)
+    app.state.self_build_creation_service = AdmittedWorkspaceCreationService(app)
     app.state.self_build_commit_service = CommitPreparationService(app)
     from app.development_agent.baselines import DevelopmentBaselineService
     from app.development_agent.config import DevelopmentProviderSettings, build_development_router
@@ -463,9 +501,28 @@ def create_app(
     from app.result_review.native_publication_router import (
         router as native_publication_review_router,
     )
+    from app.result_review.native_publication_watch import NativePublicationWatcher
+    from app.result_review.post_publication import ObservationSlots
+    from app.result_review.post_publication import (
+        capacity_status as github_observation_capacity_status,
+    )
 
     app.state.native_publication_review_service = NativePublicationReviewService(app)
-    app.include_router(native_publication_review_router)
+    app.state.github_observation_slots = ObservationSlots(
+        session_factory, maximum=settings.github_observation_max_concurrency
+    )
+    if observation := settings.github_observation_profile:
+        from app.github_publication.deployment import configure_observation
+
+        configure_observation(app, observation)
+    app.state.native_publication_watcher = NativePublicationWatcher(
+        app, settings.native_publication_watch_policy
+    )
+    app.include_router(native_publication_review_router, prefix="/api/results/native-publications")
+    if settings.remote_control_enabled:
+        app.include_router(
+            native_publication_review_router, prefix="/api/remote/results/native-publications"
+        )
     app.state.development_baseline_service = DevelopmentBaselineService(app)
     app.state.development_lineage_service = DevelopmentLineageService(app)
     app.state.development_review_service = DevelopmentReviewService(app)
@@ -871,6 +928,12 @@ def create_app(
                 maximumActiveTasks=settings.development_max_active_tasks
             ),
             hostResources=app.state.host_resources.current,
+            githubObservationCapacity=github_observation_capacity_status(
+                app, database_ready=database_reachable and schema_current
+            ),
+            githubPublicationCapacity=publication_capacity_status(
+                app, database_ready=database_reachable and schema_current
+            ),
             inferenceCapacity=app.state.model_router.capacity.snapshot()
             if database_reachable
             and schema_current

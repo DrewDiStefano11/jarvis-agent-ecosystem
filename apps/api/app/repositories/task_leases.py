@@ -27,6 +27,7 @@ from app.repositories.sqlalchemy import SqlAlchemyRepository
 
 ELIGIBLE_TASK_STATES = ("queued", "retrying")
 TERMINAL_TASK_STATES = ("completed", "cancelled")
+QUEUE_AGING_THRESHOLD = timedelta(minutes=15)
 
 
 def _utc(value: datetime) -> datetime:
@@ -355,9 +356,10 @@ class TaskLeaseRepository:
                 task_query = task_query.where(~different_worker)
             if task_id is not None:
                 task_query = task_query.where(TaskRow.id == task_id)
-            task = session.scalar(
-                task_query.order_by(
+            else:
+                task_query = task_query.order_by(
                     case(
+                        (TaskRow.created_at <= now - QUEUE_AGING_THRESHOLD, 0),
                         (TaskRow.priority == "urgent", 1),
                         (TaskRow.priority == "high", 2),
                         (TaskRow.priority == "medium", 3),
@@ -366,8 +368,8 @@ class TaskLeaseRepository:
                     ),
                     TaskRow.created_at,
                     TaskRow.id,
-                ).limit(1)
-            )
+                )
+            task = session.scalar(task_query.limit(1))
             if task is None:
                 return None
             previous = task.status
