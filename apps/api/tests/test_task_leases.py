@@ -473,6 +473,44 @@ def test_exact_task_selector_preserves_eligibility_and_has_one_race_winner(
         assert generic[0].id == other_id
 
 
+def test_aged_eligible_work_survives_restart_and_precedes_fresh_priority(
+    tmp_path: Path,
+) -> None:
+    url = database_url(tmp_path / "queue-age.db")
+    app = create_app(delay_ms=1, database_url=url)
+    with TestClient(app) as client:
+        prepare_empty_queue(app)
+        dependency = create_task(client, "Incomplete dependency")
+        blocked = create_task(client, "Oldest work blocked on a dependency", "low")
+        oldest = create_task(client, "Older eligible low priority", "low")
+        older = create_task(client, "Later eligible high priority", "high")
+        fresh_low = create_task(client, "Fresh low priority", "low")
+        urgent_first = create_task(client, "First fresh urgent work", "urgent")
+        urgent_second = create_task(client, "Second fresh urgent work", "urgent")
+        worker = register_worker(client, "worker-aging")
+        repository = app.state.repository
+        repository.tasks[dependency].status = "paused"
+        repository.tasks[blocked].dependencies = [
+            TaskDependency(taskId=dependency, type="requires")
+        ]
+        now = datetime.now(UTC)
+        repository.tasks[blocked].createdAt = now - timedelta(hours=3)
+        repository.tasks[oldest].createdAt = now - timedelta(hours=2)
+        repository.tasks[older].createdAt = now - timedelta(hours=1)
+        repository.persist()
+
+    restarted_app = create_app(delay_ms=1, database_url=url)
+    with TestClient(restarted_app) as client:
+        leases = restarted_app.state.task_leases
+        assert leases.acquire_task(worker["id"], task_id=blocked) is None
+        for expected in (oldest, older, urgent_first, urgent_second, fresh_low):
+            work = acquire(client, worker["id"])
+            assert work is not None
+            assert work["task"]["id"] == expected
+            leases.complete_task(expected, worker["id"], work["lease"]["leaseToken"], "done")
+        assert acquire(client, worker["id"]) is None
+
+
 def test_retry_limit_and_invalid_lease_states(tmp_path: Path) -> None:
     app = create_app(delay_ms=1, database_url=database_url(tmp_path / "retry.db"))
     with TestClient(app) as client:

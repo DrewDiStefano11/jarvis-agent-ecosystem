@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.db.models import OutboxEventRow
 from app.main import create_app
@@ -60,6 +63,41 @@ def outbox_statuses(app) -> dict[str, tuple[str, int]]:
                 select(OutboxEventRow).where(OutboxEventRow.event_type == "agent_runtime.test")
             )
         }
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_recovers_from_busy_outbox_acknowledgement(tmp_path, monkeypatch):
+    app = create_app(delay_ms=1, database_url=database_url(tmp_path / "busy-outbox.db"))
+    repo = app.state.repository
+    broker = app.state.broker
+    add_outbox(app, "busy-event", "runtime-a", 1, created_at=datetime.now(UTC))
+    mark = repo.mark_outbox
+    done = asyncio.Event()
+    attempts = []
+
+    def mark_with_contention(event_id, published, error=None):
+        if event_id == "busy-event":
+            attempts.append(published)
+            if len(attempts) == 1:
+                busy = sqlite3.OperationalError("database is locked")
+                busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise OperationalError("UPDATE outbox_events", {}, busy)
+            assert outbox_statuses(app)[event_id] == ("pending", 0)
+        mark(event_id, published, error)
+        if event_id == "busy-event":
+            done.set()
+
+    monkeypatch.setattr(repo, "mark_outbox", mark_with_contention)
+    await broker.start_dispatcher(1)
+    try:
+        await asyncio.wait_for(done.wait(), timeout=2)
+    finally:
+        await broker.stop_dispatcher()
+
+    assert attempts == [True, True]
+    assert outbox_statuses(app)["busy-event"] == ("published", 1)
+    mark("busy-event", False, "stale duplicate acknowledgement")
+    assert outbox_statuses(app)["busy-event"] == ("published", 1)
 
 
 def test_pending_outbox_records_order_by_session_sequence_and_id(tmp_path) -> None:

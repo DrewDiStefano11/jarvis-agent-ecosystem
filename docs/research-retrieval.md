@@ -143,7 +143,12 @@ An independent operator evaluates completed pinned evidence as `reuse`, `adapt`,
 `independent` or `reject`; reuse/adapt requires available license evidence plus
 explicit compatible-license, dependency and security decisions. The durable cache
 is bound to repository identity, commit and current policy. Both rejection and
-reuse are consulted before repeating evidence requests. All decisions retain
+reuse are consulted before repeating evidence requests. Cache hits must match the
+audited canonical decision and its complete original evidence and research plan.
+The service rechecks this proof before using or replaying a hit under the
+approved plan, and rejects a readable corrupt hit without treating it as a miss
+or sending another request. Existing decisions retain their record IDs and
+remain readable through the authorized history endpoints. All decisions retain
 `import_authorized=false`. Clone, import, dependency installation, arbitrary
 retrieval, source execution and provider activation remain unavailable.
 

@@ -33,6 +33,17 @@ def review_command(**updates):
     )
 
 
+def test_native_observation_request_cannot_carry_remote_evidence_or_execution_authority():
+    from pydantic import ValidationError
+
+    from app.models.native_publication_observation import ObserveNativePublication
+
+    request = ObserveNativePublication(expected_delivery_digest="a" * 64)
+    assert request.model_dump() == {"expected_delivery_digest": "a" * 64}
+    with pytest.raises(ValidationError):
+        ObserveNativePublication(expected_delivery_digest="a" * 64, observation={"passed": True})
+
+
 def test_native_publication_review_is_not_a_generic_runtime_command(tmp_path):
     app = create_app(database_url="sqlite:///" + (tmp_path / "review-runtime.db").as_posix())
     command = review_command()
@@ -392,3 +403,167 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
             target.state.agent_runtime_service.repository.load_run(command.run_id).state == "paused"
         )
         target.state.engine.dispose()
+
+    # Fresh CI metadata is separately authorized after the original lease has
+    # gone, both before and after native result acceptance. No execution resumes.
+    from app.db.models import TaskLeaseRow
+    from app.github_publication.service import PublicationService
+    from app.github_publication.transport import RepositoryTarget
+    from app.model_providers.inference_capacity import InferenceCapacity
+    from app.models.native_publication_observation import ObserveNativePublication
+    from app.result_review import post_publication
+    from tests.test_github_publication_readiness import observation
+
+    target, reviewer = clone("post-handoff-observation")
+    plan = item.publication.plan
+    owner_name, repo_name = plan.repository_identity.removeprefix("github.com/").split("/")
+    publisher = PublicationService(
+        target.state.self_build_native_commit_service,
+        target=RepositoryTarget(
+            plan.repository_id, owner_name, repo_name, plan.base_branch, "codex/"
+        ),
+        publisher_ids=plan.publisher_ids,
+        validation=None,
+        broker=object(),
+        configuration_guard=lambda: None,
+    )
+    target.state.github_publication_service = publisher
+    request = ObserveNativePublication(expected_delivery_digest=item.publication.digest)
+    calls = []
+
+    def collect(profile, number, base, guard, *, expected_branch):
+        guard()
+        calls.append((profile, number, expected_branch))
+        return observation(
+            repository_id=plan.repository_id,
+            pr_number=number,
+            head_sha=plan.commit_sha,
+            head_sha_after_collection=plan.commit_sha,
+            base_sha=base,
+            approved_base_sha=base,
+            observed_at=datetime.now(UTC),
+        )
+
+    monkeypatch.setattr(post_publication, "collect_guarded", collect)
+    with pytest.raises(DomainError) as caught:
+        post_publication.observe(target, reviewer, context.workspace_id, publication_id, request)
+    assert caught.value.code == "NATIVE_PUBLICATION_OBSERVATION_PERMISSION_DENIED" and not calls
+    permission = target.state.identity_service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="self_build.github.observe",
+            display_name="Observe native PR metadata",
+            resource_type="task",
+            action="observe",
+        ),
+    )
+    grant = dict(permission_id=permission.id, resource_type="task", resource_id=item.task_id)
+    target.state.identity_service.assign_permission(
+        reviewer.actor_id, AssignPermissionRequest(effect="allow", **grant)
+    )
+    slots = target.state.github_observation_slots
+    inference = InferenceCapacity(target.state.repository.session_factory, resources=lambda: True)
+    inference_claim = inference.try_acquire(30)
+    observation_claim = slots.try_acquire(30)
+    assert inference_claim is not None and observation_claim is not None
+    slots.start(observation_claim, 30)
+    before_observe = target.state.agent_runtime_service.repository.load_run(plan.runtime_run_id)
+    path = f"/api/results/native-publications/{context.workspace_id}/{publication_id}/observe"
+    with TestClient(target, base_url="https://testserver") as client:
+        capacity = client.get("/api/system/status").json()["data"]["githubObservationCapacity"]
+        assert capacity["status"] == "waiting" and capacity["occupiedSlots"] == 1
+        busy = client.post(
+            path, headers={"Authorization": "Bearer " + token}, json=request.model_dump()
+        )
+        assert busy.status_code == 429 and not calls
+        assert busy.json()["error"]["code"] == "NATIVE_PUBLICATION_OBSERVATION_CAPACITY_BUSY"
+        slots.release(observation_claim)
+        observed = client.post(
+            path, headers={"Authorization": "Bearer " + token}, json=request.model_dump()
+        )
+    assert observed.status_code == 200, observed.text
+    assert observed.json()["data"]["execution_authorized"] is False
+    assert observed.json()["data"]["current_validation_claimed"] is False
+    assert observed.json()["data"]["capacity_released"] is False
+    assert slots.occupied(slots.clock()) == 0
+    assert inference.snapshot().occupiedSlots == 1
+    inference.release(inference_claim)
+    assert (
+        target.state.agent_runtime_service.repository.load_run(plan.runtime_run_id)
+        == before_observe
+    )
+    with target.state.repository.session_factory() as session:
+        assert not session.scalar(select(func.count()).select_from(TaskLeaseRow))
+    with pytest.raises(DomainError):
+        post_publication.observe(
+            target,
+            reviewer,
+            context.workspace_id,
+            publication_id,
+            request.model_copy(update={"expected_delivery_digest": "0" * 64}),
+        )
+    assert len(calls) == 1
+    target.state.native_publication_review_service.decide(
+        reviewer, command_from_item(item, reviewer)
+    )
+    assert (
+        post_publication.observe(
+            target, reviewer, context.workspace_id, publication_id, request
+        ).observation.pr_number
+        == item.publication.pr_number
+    )
+    assert len(calls) == 2
+
+    from datetime import timedelta
+
+    from app.db.models import SystemStateRow
+
+    drift = "f" * 40 if plan.commit_sha != "f" * 40 else "e" * 40
+    for defect in ("stale", "wrong_pr", "head_sha", "head_sha_after_collection", "profile", "stop"):
+
+        def invalid(profile, number, base, guard, *, expected_branch, defect=defect):
+            measured = collect(profile, number, base, guard, expected_branch=expected_branch)
+            return measured.model_copy(
+                update={
+                    "stale": {"observed_at": datetime.now(UTC) - timedelta(minutes=2)},
+                    "wrong_pr": {"pr_number": number + 1},
+                    "head_sha": {"head_sha": drift},
+                    "head_sha_after_collection": {"head_sha_after_collection": drift},
+                }[defect]
+            )
+
+        monkeypatch.setattr(post_publication, "collect_guarded", invalid)
+        original_profile = publisher.target
+        if defect == "profile":
+            from dataclasses import replace
+
+            publisher.target = replace(original_profile, repository_id=plan.repository_id + 1)
+        elif defect == "stop":
+            with target.state.repository.session_factory.begin() as session:
+                session.get(SystemStateRow, 1).emergency_stop = True
+        count = len(calls)
+        with pytest.raises(DomainError) as caught:
+            post_publication.observe(
+                target, reviewer, context.workspace_id, publication_id, request
+            )
+        if defect in {"head_sha", "head_sha_after_collection"}:
+            assert caught.value.code == "NATIVE_PUBLICATION_OBSERVATION_HEAD_CHANGED"
+        assert len(calls) == count + (1 if defect not in {"profile", "stop"} else 0)
+        publisher.target = original_profile
+    assert target.state.repository.get_task_durable(item.task_id).status == "completed"
+    with target.state.repository.session_factory.begin() as session:
+        session.get(SystemStateRow, 1).emergency_stop = False
+
+    def revoked(profile, number, base, guard, *, expected_branch):
+        target.state.identity_service.assign_permission(
+            reviewer.actor_id, AssignPermissionRequest(effect="deny", **grant)
+        )
+        guard()
+        pytest.fail("Revoked metadata authority reached a response")
+
+    monkeypatch.setattr(post_publication, "collect_guarded", revoked)
+    with pytest.raises(DomainError) as caught:
+        post_publication.observe(target, reviewer, context.workspace_id, publication_id, request)
+    assert caught.value.code == "NATIVE_PUBLICATION_OBSERVATION_PERMISSION_DENIED"
+    assert slots.occupied(slots.clock()) == 0
+    target.state.engine.dispose()

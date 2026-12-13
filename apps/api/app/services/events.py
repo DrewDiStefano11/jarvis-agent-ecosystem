@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
 
 from fastapi import WebSocket
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.models.context import ContextAssembly
 from app.models.domain import EventEnvelope, Task
 from app.models.goals import Goal
 from app.repositories.sqlalchemy import IdempotencyResult, SqlAlchemyRepository
+
+
+def _sqlite_writer_busy(exc: Exception) -> bool:
+    return (
+        isinstance(exc, OperationalError)
+        and isinstance(exc.orig, sqlite3.OperationalError)
+        and (getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF)
+        in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    )
 
 
 class EventBroker:
@@ -144,7 +155,11 @@ class EventBroker:
 
     async def _publish(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
         async with self._dispatch_lock:
-            await self._publish_unlocked(event, outbox_id)
+            try:
+                await self._publish_unlocked(event, outbox_id)
+            except OperationalError as exc:
+                if not _sqlite_writer_busy(exc):
+                    raise
 
     async def _publish_unlocked(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
         stale: list[WebSocket] = []
@@ -178,6 +193,8 @@ class EventBroker:
                         await self._publish_unlocked(event, outbox_id)
                         dispatched = True
                     except Exception as exc:
+                        if _sqlite_writer_busy(exc):
+                            raise
                         if str(raw.get("eventType") or "").startswith("agent_runtime."):
                             session_id = str(raw.get("eventSessionId") or "legacy")
                             blocked_sessions.add(session_id)
@@ -194,7 +211,11 @@ class EventBroker:
         async def run() -> None:
             try:
                 while not self._dispatcher_stop.is_set():
-                    await self.dispatch_pending()
+                    try:
+                        await self.dispatch_pending()
+                    except OperationalError as exc:
+                        if not _sqlite_writer_busy(exc):
+                            raise
                     try:
                         await asyncio.wait_for(
                             self._dispatcher_stop.wait(), poll_interval_ms / 1000

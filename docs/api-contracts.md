@@ -878,8 +878,10 @@ handoff intentionally stops renewal; no replacement lease or effect is inferred.
 
 ### Independent native PR delivery review
 
-`GET/POST /api/results/native-publications/{workspace_id}/{publication_id}/review`
-uses the existing configured authenticated independent operator. Current
+`GET/POST /api/remote/results/native-publications/{workspace_id}/{publication_id}/review`
+uses the existing configured authenticated independent operator through the
+remote HTTPS gateway. The existing `/api/results/native-publications` paths
+retain their authentication requirements. Current
 `results.read`, `results.review` and native runtime/source read rights are checked
 before replay and under the native commit fence. `ReviewNativePublicationCommand`
 binds the original run/attempt/version, task timestamp, queue ID, frozen C digest,
@@ -895,3 +897,32 @@ One immutable native audit/outbox receipt and runtime command identity own atomi
 replay/restart. No ModelExecution, Library artifact, merge, execution or physical
 capacity release is invented. Receipt flags `automatic_merge_allowed`,
 `current_validation_claimed` and `physical_capacity_released` remain false.
+
+
+`POST /api/remote/results/native-publications/{workspace_id}/{publication_id}/observe`
+accepts only `expected_delivery_digest`. It requires the configured independent
+operator, current native review/source read permissions and distinct task-scoped
+self_build.github.observe. It verifies acknowledged queue/C/review lineage and
+current repository/broker/profile scope, then collects read-only REST and GraphQL
+metadata. Permission, stop, profile and a 30-second result deadline are checked
+before and after network operations. Transport timeouts apply per operation.
+It works after lease release and accepted/rejected result finalization without
+restoring execution authority or reusing an expired execution approval. Output
+contains fresh bounded PR metadata and the frozen delivered commit. Both head
+readings must equal the delivered commit. Compare observed and approved base
+SHAs to detect base drift, and use the collection completeness and check fields
+to assess CI. A GitHub check conclusion of `timed_out` or `startup_failure` is
+recorded as reported. Both block a required check and call for investigation
+before any correction is proposed. Historical `failed` entries retain their
+original meaning. Observations are read-only and grant no execution or merge
+authority. Default unconfigured publication remains closed.
+
+Authorized post-delivery observation requests use their own durable process-bound slots.
+`JARVIS_GITHUB_OBSERVATION_MAX_CONCURRENCY` defaults to 1 and accepts 1 through
+16. A saturated stage returns `NATIVE_PUBLICATION_OBSERVATION_CAPACITY_BUSY`
+with HTTP 429 before GitHub I/O. A slot is released after synchronous I/O exits.
+After a failed database release, the next authorized request retries the fenced
+cleanup. Across restarts, an expired slot owned by a live process remains
+occupied until settled. `GET /api/system/status` reports slot occupancy as
+`githubObservationCapacity` when trusted observation is configured and the
+reservations can be read. The status measures slots and grants no provider rights.

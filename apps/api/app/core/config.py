@@ -187,6 +187,9 @@ class Settings(BaseSettings):
     model_inference_wait_seconds: float = Field(
         30, alias="JARVIS_MODEL_INFERENCE_WAIT_SECONDS", ge=1, le=300, allow_inf_nan=False
     )
+    github_observation_max_concurrency: int = Field(
+        1, alias="JARVIS_GITHUB_OBSERVATION_MAX_CONCURRENCY", ge=1, le=16
+    )
     model_execution_mode: Literal["disabled", "local_only", "free_only"] = Field(
         "disabled", alias="JARVIS_MODEL_EXECUTION_MODE"
     )

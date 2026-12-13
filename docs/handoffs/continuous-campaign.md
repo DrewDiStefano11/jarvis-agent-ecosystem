@@ -2,6 +2,86 @@
 
 Latest publication/recovery checkpoint: [December 3 final handoff](2026-12-03-publication-checkpoint.md).
 
+## December 11 — capacity, research and benchmark integration
+
+The reviewed post-handoff branch combines four follow-ups with protected
+observation commit `45e6171d1e6a306f5b9a11303a6aa9e26374e226`.
+
+- Operator-triggered post-delivery GitHub reads reserve independent durable
+  slots through the existing idempotency store. System shows occupancy, the
+  configured limit and observation time. A release that loses its database
+  acknowledgement is retried with exact slot ownership. Independent review
+  identified the need for that recovery path.
+- Generic lease selection promotes eligible work waiting 15 minutes to oldest
+  first. Fresher work retains priority order. Dependencies and exact-task
+  eligibility remain authoritative. The negative control restored the
+  starvation failure before the integrated test passed.
+- Reused GitHub evaluation records now prove the exact pinned repository and
+  original audited evidence, including at cache completion and replay. Tests
+  exercise wrong-pin indexing, damaged upstream evidence and replay refusal.
+- The acceptance CLI compares two to eight complete compatible saved benchmark
+  artifacts offline. It reports per-role success counts and primary latency
+  while preserving the declared inference mode, exact model and source identity.
+  This is operator comparison. Router evidence ingestion remains outstanding.
+
+Integrated backend: 242 passed and one live-model case skipped in the lease,
+evaluation, research and triage suite. Native observation, slot recovery,
+inference capacity and remote HTTP: 54 passed. The initial new capacity
+fixture failed when it restarted the same app on a second event loop. The
+corrected fixture uses a single lifespan and checks HTTP saturation plus
+ownership recovery. Ruff lint/format, 4,640-test collection with complete shard
+coverage, frontend typecheck/ESLint/281 Vitest/build and diff checks passed.
+
+Upcoming independent worktrees continue exact model assignment, scoped skill
+evidence and backup recovery. Remaining Tier 1 gates include protected runner
+composition and stage capacity, background CI observation, actionable
+diagnosis and bounded repair linkage, followed by physical host validation.
+
+## December 11 — PR #185 repair and exact-head observation
+
+- [PR #185](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/185)
+  advanced with owner approval to `cdb06a8100d3fada0e86452b8362069d84ca5a9b`
+  on `codex/campaign-integration-20261203`. Local repair branch
+  `codex/pr185-repair-20261211` uses the same head and tree
+  `f22920a7562fda41000c8a05ef3b7cf452e2f3aa`. Its parents are the published
+  December 3 head `2b58465447a86bb05b04b156513552bb36c67807` and verified main
+  `160656c793516dd271e29b96f57904f0668359c7`. Main includes #178 and #184.
+  #179 merged into the inference branch and its source head
+  `e3c7bec2cba06e53b8fb1c71f22798f38032396f` was already in #185.
+- [Old-head CI](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/47168720874)
+  confirmed two models failures, 1,689 passes and 15 skips. The worker double
+  lacked the frozen-context authorization method. The repair uses that method
+  on the real service and retains refusal before model accounting or transport.
+  On the reconciled tree, 62 backend cases passed, Ruff passed, and all 4,620
+  backend cases collected with full shard coverage. Typecheck, ESLint, 280
+  Vitest cases and build passed on identical frontend tree
+  `feb503b760645b1494d29657409f8b4cff9a52d5`.
+- GitHub reported the new head mergeable. [Exact-head PR CI](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797378947)
+  started. The duplicate [push run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797368374)
+  was canceled during checkout in the models job. Review exact-head required
+  check and independent review evidence before the owner considers merging #185.
+- Separate branch `codex/post-handoff-observation-20261203` advances unpublished
+  `c10567b614d02f81208f2a98c283060863cf089c` onto the #185 repair. Native PR
+  review and metadata observation have authenticated remote HTTPS routes.
+  Observation refuses if either head read differs from the delivered SHA.
+  Required-check timeouts and startup failures remain distinguishable and
+  nonpassing. Independent static review found and drove the gateway fix.
+  Integrated tests passed 149 cases, including local native Git and fixture
+  publication and review. The sandboxed attempt could not register the fixture
+  worktree. The same native test passed with a disposable Git root and approved
+  runner access. This is local integration evidence.
+- Work queue in priority order. Check #185 CI at engineering checkpoints and
+  diagnose actual failures. Integrate and review the queue fairness, benchmark
+  comparison and research cache workstreams. Advance independent protected
+  validation/PR/CI capacity and durable CI supervision with current authority.
+  Then connect measured improvement outcomes, skill and agent evidence, and
+  authorized cross-project reuse. The existing Library and ledgers remain the
+  source of record.
+
+The [permanent-host transition](2026-12-11-permanent-host-transition.md) records
+the software and physical acceptance gates. The original dirty root index,
+historical branches, worktrees and stashes were preserved.
+
 ## December 3 - bounded local prior-decision search
 
 Isolated `codex/native-research-memory-search-20261203` from 943d1b9 adds
