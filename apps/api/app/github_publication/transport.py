@@ -10,6 +10,7 @@ import httpx
 
 from app.core.errors import DomainError
 from app.github_publication.credentials import CredentialBroker
+from app.github_publication.reviewer_app import ReviewerApp
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,8 @@ class RepositoryTarget:
         "repository-integrity",
         "runtime-browser",
     )
+
+    reviewer_app: ReviewerApp | None = None
 
     def __post_init__(self):
         if (
