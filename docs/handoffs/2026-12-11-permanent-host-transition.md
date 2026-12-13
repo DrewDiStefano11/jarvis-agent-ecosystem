@@ -17,11 +17,41 @@ Its combined local suite passed 149 tests. Require the
 [fresh hosted run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48813571496)
 and owner approval before merge. Dependent
 [draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)
-is published at `c4914ebffb11c86b8deefbd03607e7c7b4a604d9` with a SQLite
-outbox contention repair. Review its
-[repair run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48811959317),
+is reconciled at `7eaf9181d5a8dd885436c415d2e5e3817cc4ec3a` against the
+reviewed #185 head, with the SQLite outbox contention repair included.
+GitHub confirmed `MERGEABLE` after reconciliation. Review its
+[current run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48816112991),
 then retarget and reconcile it after the owner merges #185. The installed
 source must be the approved merged revision. This file records preparation.
+
+The reviewed stack continues through [#187](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/187)
+and [#188](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/188)
+in that order. Preserve their [runtime run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48814260436)
+and [operational run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48814556649)
+as historical exact-head evidence before reconciling each draft.
+
+The final correction and acquisition draft follows #188. Merge and retarget
+one PR at a time. For each candidate, confirm that its source and base revisions
+are the ones reviewed, that all required jobs passed on the current candidate,
+and that the owner accepted the independent review. Reconcile the next draft
+against the new main before relying on its previous CI.
+
+## Outstanding readiness gates
+
+- The fixture verdict covers twelve deterministic controls. The physical
+  acceptance matrix still has six untested criteria. There is no sustained
+  permanent-host operation, live model, external GitHub or protected guest run
+  in the acceptance evidence.
+- The correction flow reaches a protected native admission. A complete run
+  still needs actual isolated failed-before and passed-after results,
+  independent result review and an authorized update to the original PR.
+- Retained external evidence supports a bounded acquisition bundle. Full
+  cloning, automatic extraction and downstream use in a protected validation
+  run remain open.
+- Separate limits govern worker admission, inference, checkout creation,
+  publication and CI observation. Guest capacity release still needs proof
+  tied to the original boot and stopped command. Independent Git integrity,
+  commit, review and maintenance throughput still need host measurement.
 
 ## Select the revision and preserve data
 
@@ -75,6 +105,31 @@ authenticated, locally stored shard artifacts to distinguish test phases and
 confirmed runner inactivity. Choose fixture, product or infrastructure
 remediation only after inspecting the evidence.
 
+## Exercise the CI correction and acquisition path
+
+Use the [CI correction workflow](../development-publication-corrections.md) on
+an approved disposable PR. Start from a confirmed failure of an exact-head
+required check. Record the investigation and approve its digest while the
+observation is fresh. Create the linked correction task and a clean, separately
+approved checkout at the delivered commit. Stage the exact native admission
+plan, then submit its separate operator approval. Verify that the audit log
+links the protected delivery, investigation, stage and native admission.
+
+Exercise source execution, isolated validation and publication separately
+using their current approvals. Confirm a focused failed-before result, the
+applied correction, an independent review and the exact-head passed-after
+result. The CI admission route does not send an update to the original PR.
+Confirm that a stale head, unconfirmed check, repeated approval or missing
+authorization cannot start a duplicate repair. Import verified offline shard
+evidence with the [improvement CLI](../self-improvement.md) and compare the
+saved baseline before considering scheduler admission.
+
+For external reuse, approve a [pinned source bundle](../research-retrieval.md#import-a-selected-source-bundle)
+and verify the downloaded SHA-256 before inspecting the files and original
+license in a disposable workspace. Subsequent adaptation uses the protected
+source-plan workflow. Full Git cloning and automatic extraction need separate
+implementation and live acceptance.
+
 ## Protected execution on the permanent host
 
 - Begin with the read-only Hyper-V probe in the Windows setup procedure. Require
@@ -111,6 +166,7 @@ remediation only after inspecting the evidence.
   `JARVIS_MODEL_INFERENCE_MAX_CONCURRENCY=1`,
   `JARVIS_GITHUB_OBSERVATION_MAX_CONCURRENCY=1`,
   `JARVIS_GITHUB_PUBLICATION_MAX_CONCURRENCY=1`,
+  `JARVIS_SELF_BUILD_GIT_CREATION_MAX_CONCURRENCY=1`,
   `JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS=1`, and scheduler `maximum_active_tasks=1`.
   Admit one approved disposable goal and at most one protected allocation at a
   time during initial acceptance. This operating procedure establishes only the

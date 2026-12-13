@@ -100,7 +100,7 @@ from app.self_build.commit_execution import NativeCommitService
 from app.self_build.commit_router import operator_router as commit_operator_router
 from app.self_build.commit_router import router as commit_router
 from app.self_build.commit_service import CommitPreparationService
-from app.self_build.creation_service import WorkspaceCreationService
+from app.self_build.creation_admission import AdmittedWorkspaceCreationService
 from app.self_build.git_operator_router import router as git_operator_router
 from app.self_build.git_service import GitInspectionService
 from app.self_build.native_commit_router import operator_router as native_commit_operator_router
@@ -482,7 +482,7 @@ def create_app(
     app.state.autonomous_worker_service.tool_executor = app.state.tool_execution_service
     app.state.self_build_workspace_service = WorkspaceService(app)
     app.state.self_build_git_service = GitInspectionService(app)
-    app.state.self_build_creation_service = WorkspaceCreationService(app)
+    app.state.self_build_creation_service = AdmittedWorkspaceCreationService(app)
     app.state.self_build_commit_service = CommitPreparationService(app)
     from app.development_agent.baselines import DevelopmentBaselineService
     from app.development_agent.config import DevelopmentProviderSettings, build_development_router

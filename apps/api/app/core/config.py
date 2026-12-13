@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     )
 
     research_github_enabled: bool = Field(False, alias="JARVIS_RESEARCH_GITHUB_ENABLED")
+    research_github_import_enabled: bool = Field(
+        False, alias="JARVIS_RESEARCH_GITHUB_IMPORT_ENABLED"
+    )
 
     improvement_schedule_json: str = Field(
         "{}", alias="JARVIS_IMPROVEMENT_SCHEDULE_JSON", max_length=8192
@@ -76,6 +79,9 @@ class Settings(BaseSettings):
         "", alias="JARVIS_SELF_BUILD_GIT_EXECUTABLE", max_length=1000
     )
     self_build_git_sha256: str = Field("", alias="JARVIS_SELF_BUILD_GIT_SHA256", max_length=64)
+    self_build_git_creation_max_concurrency: int = Field(
+        1, alias="JARVIS_SELF_BUILD_GIT_CREATION_MAX_CONCURRENCY", ge=1, le=4
+    )
 
     app_env: str = Field("development", alias="APP_ENV")
     database_url: str = Field("sqlite:///./data/jarvis.db", alias="JARVIS_DATABASE_URL")

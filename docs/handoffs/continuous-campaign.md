@@ -28,7 +28,11 @@ atomically acknowledges only an eligible row and leaves transient SQLite
 contention pending for a later poll. The local outbox, persistence, review and
 improvement suite passed all 142 tests. The
 [repair run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48811959317)
-is the new hosted evidence target.
+recorded that intermediate head. The owner-approved #185 reconciliation
+advanced #186 to `7eaf9181d5a8dd885436c415d2e5e3817cc4ec3a`. Its 60-test
+research and outbox regression passed. GitHub verified the new #185 base and
+reported `MERGEABLE`. Follow the
+[current reconciliation run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48816112991).
 
 [Draft #187](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/187)
 is published at `65728fbaa080277730b72bed99cd40181860d66f` on
@@ -38,10 +42,16 @@ includes #186's repair and #185's authorization fixes. A final 148-test
 research, verifier and outbox batch passed, supplementing the 86-test outbox,
 persistence, runtime and remote HTTP batch. The reviewed source also defers
 transient SQLite contention on direct startup and manual outbox dispatch.
+Identical Git tree hashes confirm that reconciling the final #186 tip into #187
+adds no file changes.
 Reconcile and revalidate dependent drafts in #185, #186, #187 order after each
 owner merge.
 
-The `codex/operational-capacity-20261211` candidate extends #187 with
+[Draft #188](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/188)
+was published with owner approval at `fdbeadd7e2974bee87995a7feae8dc7635e334dd`.
+Its [hosted PR run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48814556649)
+is the exact-head follow-up to the [#187 reconciliation run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48814260436).
+The operational branch extends #187 with
 durable independent publication slots, task-safe publication backpressure,
 read-only GitHub profile startup, CI checkout provenance, structured review
 feedback and authenticated guest recovery evidence. The guest projection
@@ -58,6 +68,43 @@ access batch passed 138. These focused batches have overlapping test coverage.
 Ruff and exact collection of 4,713 shard-assigned tests passed. Fresh frontend
 typecheck, ESLint, 281 Vitest tests and build passed. Retain the JUnit receipts
 under `.campaign-evidence/prehost-operational-20261211`.
+
+The exact #188 checkout also passed the deterministic host fixture controls.
+The wrapper exited 2 by design, with all six physical-host verdicts recorded as
+`NOT TESTED`. Its report is under
+`.campaign-evidence/prehost-acceptance-20261211/operational-fdbeadd/20261211T153331Z-551584c47951`.
+
+## December 11 — CI correction, checkout admission and pinned source acquisition
+
+The `codex/autonomous-ci-correction-20261211` follow-up is based on #188. It
+uses a digest-bound, exact-head required-check failure to record one
+investigation for the original delivery. After an independent operator
+approves the investigation, a linked correction task can stage one exact
+protected destination plan. A separate native approval commits the
+investigation-to-admission binding in the native transaction. An earlier
+ordinary admission cannot acquire that binding by replay.
+
+Offline shard diagnosis can enter the existing self-improvement evaluation
+using independently retained run, attempt and checkout identity. The Windows
+workspace creation endpoint has a distinct durable limit and admits before
+starting Git or recording a creation intent. The research bundle exports
+separately approved pinned files with their exact bytes, checksums and license.
+
+The correction fixtures exercise a real native destination approval transaction
+with simulated historical delivery and provider evidence. Current scope
+includes scoped admission. Protected guest failed-before and passed-after
+validation, automatic correction of the original PR through a fresh
+publication approval, full repository cloning and extraction, and live
+permanent-host execution still require completion. Git inspection, integrity
+and commit retain their existing controls. No host activation or merge was
+performed in this campaign.
+
+The integrated native correction cases passed 3 tests. The combined watch,
+remote access and self-improvement batch passed 147 tests with one long review
+integration case deselected. Exact backend shard assignment collected 4,753
+tests. Six focused checkout and source-acquisition tests passed on the combined
+tree. Ruff passed, and the frontend tree matching #188 retains its 281 Vitest
+passes, typecheck, ESLint and build evidence.
 
 ## December 11 — successor work after draft #186
 

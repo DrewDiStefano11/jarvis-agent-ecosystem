@@ -2,7 +2,13 @@
 
 from fastapi import APIRouter, Request
 
+from app.development_agent.ci_correction import CiCorrectionAdmissionService
 from app.models.development_baseline import BaselineSummary
+from app.models.development_ci_correction import (
+    ApproveStagedCiCorrectionAdmission,
+    CiCorrectionAdmissionStage,
+    StageCiCorrectionAdmission,
+)
 from app.models.development_dispatch import (
     AdmissionPlan,
     DevelopmentAdmission,
@@ -59,6 +65,31 @@ def approve(
     return TypedApiResponse(
         data=request.app.state.development_review_service.approve(principal, workspace_id, body)
     )
+
+
+@operator_router.post(
+    "/{workspace_id}/admission/ci-correction/stage",
+    response_model=TypedApiResponse[CiCorrectionAdmissionStage],
+)
+def stage_ci_correction(
+    workspace_id: str, body: StageCiCorrectionAdmission, request: Request, principal: Operator
+):
+    service = CiCorrectionAdmissionService(request.app)
+    return TypedApiResponse(data=service.stage(principal, workspace_id, body))
+
+
+@operator_router.post(
+    "/{workspace_id}/admission/ci-correction/approve",
+    response_model=TypedApiResponse[DevelopmentAdmission],
+)
+def approve_ci_correction(
+    workspace_id: str,
+    body: ApproveStagedCiCorrectionAdmission,
+    request: Request,
+    principal: Operator,
+):
+    service = CiCorrectionAdmissionService(request.app)
+    return TypedApiResponse(data=service.approve(principal, workspace_id, body))
 
 
 @router.post(

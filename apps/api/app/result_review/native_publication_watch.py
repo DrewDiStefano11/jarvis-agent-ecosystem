@@ -17,6 +17,7 @@ from app.models.native_publication_observation import ObserveNativePublication
 from app.models.native_publication_watch import (
     MAXIMUM_WATCH_LIFETIME,
     NativePublicationWatchCheckCount,
+    NativePublicationWatchFailure,
     NativePublicationWatchPolicy,
     NativePublicationWatchReceipt,
     NativePublicationWatchTarget,
@@ -39,6 +40,10 @@ def _key(target):
     return "watch-" + digest(target.model_dump(mode="json"))
 
 
+def _receipt_digest(body):
+    return digest({"schema": "native-publication-watch-receipt/1", "receipt": body})
+
+
 def _row(session, key):
     if session.bind is None or session.bind.dialect.name != "sqlite":
         _unavailable()
@@ -59,6 +64,39 @@ def _explicit_task_grant(session, decision, task_id):
             if grant is not None and grant.resource_type == "task" and grant.resource_id == task_id:
                 return True
     return False
+
+
+def _failure(observation):
+    if (
+        not observation.complete
+        or not observation.protection_known
+        or observation.policy_blockers
+        or observation.state != "open"
+        or observation.base_sha != observation.approved_base_sha
+    ):
+        return None
+    latest = {}
+    for check in observation.checks:
+        if check.head_sha == observation.head_sha and check.app_id is not None:
+            latest.setdefault((check.context, check.app_id), []).append(check)
+    failed = []
+    counts = Counter()
+    for requirement in observation.required_checks:
+        candidates = latest.get((requirement.context, requirement.app_id), ())
+        if len(candidates) != 1:
+            return None
+        check = candidates[0]
+        if check.state in ("failed", "timed_out", "startup_failure"):
+            failed.append((check.evidence_id, check.app_id, check.state))
+            counts[check.state] += 1
+    if 1 <= len(failed) <= 32:
+        return NativePublicationWatchFailure(
+            evidence_digest=digest(sorted(failed)),
+            failed=counts["failed"],
+            timed_out=counts["timed_out"],
+            startup_failure=counts["startup_failure"],
+        )
+    return None
 
 
 class NativePublicationWatcher:
@@ -264,54 +302,68 @@ class NativePublicationWatcher:
                     NativePublicationWatchCheckCount(state=state, count=count)
                     for state, count in sorted(counts.items())
                 ),
+                failure=_failure(observation),
             )
             current = current_claim(session)
             self._watch_authority(session, item, actor, remote, publication, policy, stopping)
             current.response_body = receipt.model_dump(mode="json")
+            current.canonical_request_hash = _receipt_digest(current.response_body)
             current.response_status = 200
         return receipt
 
-    def current(
-        self, actor, target: NativePublicationWatchTarget
-    ) -> NativePublicationWatchReceipt | None:
-        """Read only the current window's scope-checked receipt."""
+    def authorized_source(self, session, actor, target):
         policy = self.policy
         if (
             not self._live(policy)
             or target not in policy.targets
             or actor.actor_id != policy.operator_id
         ):
-            return None
+            _unavailable()
         remote = getattr(self.app.state, "remote_control_service", None)
         publication = observation_profile(self.app)
         if remote is None or publication is None:
+            _unavailable()
+        return self._source(session, target, actor, remote, publication, policy)
+
+    def current_receipt(self, session, target, item):
+        row = _row(session, _key(target))
+        now = self.clock()
+        if (
+            row is None
+            or row.response_status != 200
+            or not isinstance(row.response_body, dict)
+            or row.expiration_at is None
+            or aware(row.expiration_at) <= now
+        ):
             return None
+        if "failure" in row.response_body and row.canonical_request_hash != _receipt_digest(
+            row.response_body
+        ):
+            return None
+        receipt = NativePublicationWatchReceipt.model_validate(row.response_body)
+        plan = item.publication.plan
+        if (
+            receipt.target != target
+            or receipt.operator_id != self.policy.operator_id
+            or receipt.window_started_at > now
+            or receipt.window_started_at != aware(row.created_at)
+            or receipt.window_ends_at != aware(row.expiration_at)
+            or receipt.repository_id != plan.repository_id
+            or receipt.pr_number != item.publication.pr_number
+            or receipt.delivered_commit_sha != plan.commit_sha
+            or receipt.approved_base_sha != plan.approved_base_sha
+        ):
+            return None
+        return receipt
+
+    def current(
+        self, actor, target: NativePublicationWatchTarget
+    ) -> NativePublicationWatchReceipt | None:
+        """Read only the current window's scope-checked receipt."""
         reviews = self.app.state.native_publication_review_service
         try:
             with reviews.sessions() as session:
-                item = self._source(session, target, actor, remote, publication, policy)
-                row = _row(session, _key(target))
-                if (
-                    row is None
-                    or row.response_status != 200
-                    or row.expiration_at is None
-                    or aware(row.expiration_at) <= self.clock()
-                ):
-                    return None
-                receipt = NativePublicationWatchReceipt.model_validate(row.response_body)
-                plan = item.publication.plan
-                if (
-                    receipt.target != target
-                    or receipt.operator_id != actor.actor_id
-                    or receipt.window_started_at > self.clock()
-                    or receipt.window_started_at != aware(row.created_at)
-                    or receipt.window_ends_at != aware(row.expiration_at)
-                    or receipt.repository_id != plan.repository_id
-                    or receipt.pr_number != item.publication.pr_number
-                    or receipt.delivered_commit_sha != plan.commit_sha
-                    or receipt.approved_base_sha != plan.approved_base_sha
-                ):
-                    return None
-                return receipt
+                item = self.authorized_source(session, actor, target)
+                return self.current_receipt(session, target, item)
         except (AgentRuntimeError, DomainError, SQLAlchemyError, ValueError):
             return None
