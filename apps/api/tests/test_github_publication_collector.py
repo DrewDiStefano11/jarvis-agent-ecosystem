@@ -58,6 +58,7 @@ def client(
     graph=None,
     classic=None,
     live_base=OLD,
+    target=TARGET,
     reviewer_permission="write",
     protected=True,
 ):
@@ -120,7 +121,7 @@ def client(
             pytest.fail(f"unexpected path: {path}")
         return httpx.Response(200, json=payload)
 
-    return GitHubReader(TARGET, Broker(), transport=httpx.MockTransport(handle))
+    return GitHubReader(target, Broker(), transport=httpx.MockTransport(handle))
 
 
 def observed(*, publisher_ids=(10,), **changes):
@@ -384,3 +385,64 @@ def test_ruleset_only_requires_complete_classic_absence(path, value):
     result = assess(observed(protection="absent", rules=[dict(type="deletion")], classic=payload))
     assert "protection_unknown" in result.blockers
     assert not result.ready_for_manual_merge
+
+
+def test_app_approval_requires_authenticated_identity_and_exact_fresh_proof(tmp_path, monkeypatch):
+    import base64
+    import time
+    from dataclasses import replace
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    from app.github_publication.reviewer_app import ReviewerApp
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    modulus = base64.b64encode(key.public_key().public_numbers().n.to_bytes(256, "big")).decode()
+    path = tmp_path / "review.proof"
+    app = ReviewerApp(32, 55, 10, 22, "jarvis", modulus, path)
+    target = replace(TARGET, reviewer_app=app)
+    bot = dict(id=22, login="jarvis[bot]", type="Bot")
+    review = dict(REVIEW, user=bot)
+    now = 1798761600
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def sign(issued=now, installed=1):
+        msg = f"jarvis-review-v1:32:55:10:22:jarvis:1:operator/repository:main:12:{OLD}:{HEAD}:1:{issued}:{installed}"
+        signature = key.sign(msg.encode(), padding.PKCS1v15(), hashes.SHA256())
+        path.write_text(f"{issued}:{installed}:" + base64.b64encode(signature).decode())
+
+    def ready(*, approvals=None, profile=target, **kwargs):
+        return assess(
+            observed(target=profile, reviews=approvals or [review], **kwargs)
+        ).ready_for_manual_merge
+
+    assert not ready()
+    sign()
+    assert ready()
+    assert not ready(profile=TARGET)
+    assert not ready(publisher_ids=(10, 22))
+    assert not ready(approvals=[dict(review, commit_id=OLD)])
+    assert not ready(approvals=[dict(review, id=2)])
+    assert not ready(approvals=[dict(review, state="DISMISSED")])
+    assert not ready(
+        approvals=[
+            review,
+            dict(review, id=2, state="CHANGES_REQUESTED", submitted_at="2026-10-14T00:00:00Z"),
+        ]
+    )
+    assert not ready(checks=[dict(CHECK, conclusion="failure")])
+    assert not ready(live_base=HEAD)
+    for changes in (dict(login="other[bot]"), dict(type="User"), dict(id=99)):
+        assert not ready(approvals=[dict(review, user=dict(bot, **changes))])
+    for changes in (dict(app_id=42), dict(installation_id=56), dict(owner_id=12)):
+        assert not ready(profile=replace(target, reviewer_app=replace(app, **changes)))
+    for issued, installed in ((now - 61, 1), (now + 1, 1), (now, now)):
+        sign(issued, installed)
+        assert not ready()
+    for data in ("x" * 2049, f"{now}:1:AAAA", "bad", f"{now}:1:!"):
+        path.write_text(data)
+        assert not ready()
+    sign()
+    monkeypatch.setitem(PR, "user", bot)
+    assert not ready()

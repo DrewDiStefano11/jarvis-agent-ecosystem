@@ -62,7 +62,7 @@ skipped, stale, unknown and failed results cannot satisfy a required check.
 Reviews and GraphQL review threads retain original source association. PR-author
 and configured publisher identities cannot count as independent approvals. The
 collector independently checks current repository write/admin/maintain permission
-for each reviewer; outsiders and unavailable permission evidence cannot count. Old
+for each human reviewer. Bots require the separate App proof described below. Old
 approvals never count for new source. An unresolved old finding or outstanding
 change request remains visible. A later comment cannot erase a change request.
 
@@ -114,3 +114,32 @@ shapes receive the same sanitized envelope. Reset-derived retry delays share the
 one-day maximum with `Retry-After`; oversized numeric resets cannot indefinitely
 postpone a durable observation. All 99 focused collector/transport/readiness
 tests and backend Ruff checks passed for these changes.
+
+## Optional protected GitHub App reviewer
+
+Only native host composition can supply a frozen ReviewerApp on RepositoryTarget
+or pass it to configure_observation. Leave it unset until an administrator has
+independently pinned the App, installation, owner, bot numeric ID, slug, RSA
+public modulus and local proof file. Keep that file in an administrator-owned,
+non-reparse directory with read-only access for the observer. No API request,
+model output, review body, user-editable proof key or repository file can
+configure this trust. Rotate the public pin when rotating the App key.
+
+The separate protected signer checks authenticated /app and repository installation,
+exact selected repository inventory, unsuspended status, stable bot and account
+identities and exact permissions (read checks, contents, metadata and statuses,
+write pull requests). It uses a reduced read-only token to check an existing
+approval on the live PR, then revokes the token. It must never sign a supplied
+verdict. The signing process holds the App key outside the publisher, API,
+model, workspace and guest. Never use this credential as an observer or publisher.
+
+The proof file is ASCII issued:installed:signature with Unix seconds and standard
+base64 RSA PKCS1v15 SHA256 signature over the colon-delimited ASCII fields
+jarvis-review-v1, app ID, installation ID, owner ID, bot ID, slug, repository ID,
+owner/name, base ref, PR number, base SHA, head SHA, review ID, issued, installed.
+It expires after 60 seconds. Regenerate before a fresh observation. Fail closed
+on clock skew, absent proof, key mismatch, prior-installation approval, or changed
+scope. A proof only confirms eligibility for one GitHub approval. The existing
+review order, independent author and publisher exclusions, exact head, live
+base, unresolved findings, checks, GitHub merge policy and native authorization
+still apply. It cannot create an approval, authorize execution or perform a merge.

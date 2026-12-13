@@ -1,5 +1,6 @@
 """Trusted host composition only; not an API, model tool or credential installer."""
 
+from dataclasses import replace
 from inspect import iscoroutine
 
 from app.core.errors import DomainError
@@ -15,7 +16,7 @@ from app.github_publication.validation_consumer import PublicationValidationCons
 
 
 def configure_observation(
-    app, settings: GitHubObservationProfileSettings
+    app, settings: GitHubObservationProfileSettings, *, reviewer_app=None
 ) -> ReadOnlyObservationProfile:
     """Install the read-only profile without configuring any publishing state."""
     remote = getattr(app.state, "remote_control_service", None)
@@ -30,7 +31,7 @@ def configure_observation(
             fail("NATIVE_PUBLICATION_OBSERVATION_PROFILE_CHANGED")
 
     profile = ReadOnlyObservationProfile(
-        target=settings.repository_target(),
+        target=replace(settings.repository_target(), reviewer_app=reviewer_app),
         publisher_ids=settings.publisher_ids,
         broker=WindowsCredentialBroker(settings.credential_target),
         configuration_guard=current,

@@ -194,17 +194,27 @@ def collect(reader: GitHubReader, number: int, approved_base_sha: str, *, publis
         reviews = []
         reviewer_permissions = {}
         excluded = set(publisher_ids) | {initial["user"]["id"]}
+        app = reader.target.reviewer_app
         for item in reader.reviews(number):
             if item["state"] == "PENDING":
                 # An unsubmitted review has no authoritative timestamp or verdict.
                 continue
             reviewer_id = item["user"]["id"]
-            if reviewer_id not in excluded and reviewer_id not in reviewer_permissions:
+            login = item["user"].get("login")
+            if reviewer_id in excluded:
+                independent = False
+            elif app is not None and (reviewer_id == app.bot_id or login.casefold() == app.login):
+                independent = app.confirms(reader.target, number, approved_base_sha, head, item)
+            elif item["user"].get("type") == "Bot" or login.casefold().endswith("[bot]"):
+                independent = False
+            elif reviewer_id not in reviewer_permissions:
                 if len(reviewer_permissions) >= 256:
                     raise ValueError
-                reviewer_permissions[reviewer_id] = reader.eligible_reviewer(
-                    item["user"]["login"], reviewer_id
+                independent = reviewer_permissions[reviewer_id] = reader.eligible_reviewer(
+                    login, reviewer_id
                 )
+            else:
+                independent = reviewer_permissions[reviewer_id]
             reviews.append(
                 dict(
                     evidence_id=f"review-{item['id']}",
@@ -212,8 +222,7 @@ def collect(reader: GitHubReader, number: int, approved_base_sha: str, *, publis
                     head_sha=item["commit_id"],
                     state=REVIEW_STATES[item["state"]],
                     submitted_at=item["submitted_at"],
-                    independent=reviewer_id not in excluded
-                    and reviewer_permissions.get(reviewer_id, False),
+                    independent=independent,
                 )
             )
         thread_head, threads = reader.review_threads(number)
