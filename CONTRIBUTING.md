@@ -34,7 +34,8 @@ Changes must remain focused and auditable:
 
 ## Validation Expectations
 
-Pull requests must pass the following validation classes prior to review:
+Use the following validation classes to assess each change. Record applicable
+results and any retained evidence under the merge policy below.
 
 - **Formatting:** Backend and frontend formatters must pass.
 - **Lint/Static Checks:** Static analysis, type checking, and linting must pass cleanly.
@@ -63,14 +64,37 @@ Elevated scrutiny is required for changes touching the following domains. Any mo
 
 ## Merge Policy
 
-Merging is heavily restricted. The following criteria must be met:
+Drew may authorize a merge after independent review and either a successful
+hosted run or equivalent local validation. A full hosted rerun is optional when
+the local evidence covers the relevant risks. Keep CI jobs enabled and follow
+all enforced branch rules. This policy supersedes older handoff instructions
+that require every hosted job to finish before a merge.
 
-- Green CI is required but not sufficient for a merge.
-- There must be no unresolved review findings or open comment threads.
-- The actual diff and exact file contents must be manually inspected and validated.
-- Branch mergeability without conflicts must be confirmed.
-- The head SHA must be re-verified immediately before the final merge action.
-- Only Drew may authorize merging unless repository policy changes explicitly.
+1. Record the PR, base SHA, head SHA and candidate tree. Inspect the actual
+   diff and changed files against the proposed base. Document the affected
+   validation classes from the section above.
+2. Record the commands, environment, outcomes and evidence locations. For the
+   local path, reproduce each reported failure with a focused test, exercise
+   affected behavior and its negative cases, and verify relevant integration
+   boundaries. Reuse passing results when their source, dependencies, test
+   configuration and relevant environment match. Explain the equivalence and
+   any gaps. Run additional checks where the change invalidates prior results.
+3. Distinguish assertion failures, setup errors, timeouts, skips and missing
+   results. A timeout leaves the unfinished behavior unverified. Inspect where
+   it stopped and supply equivalent evidence for that behavior. A longer
+   timeout alone proves nothing. Preserve failed logs and never report a
+   partial or skipped run as passing.
+4. An independent reviewer must inspect the change and evidence, including
+   fixes and any remaining coverage gaps. Record the review and its scope.
+   Resolve open threads and findings. Unresolved functional or security
+   defects, missing critical coverage and conflicts block the merge.
+5. Recheck the actual base, head and mergeability immediately before merging
+   through the PR. Reconcile changed bases in dependency order and repeat
+   affected validation and review. Preserve the feature branch.
+
+Only Drew may authorize merging. This policy grants no automatic merge,
+deployment, production execution or spending authority. It does not change
+runtime approval, containment, emergency stop, resource or security controls.
 
 ## Backend CI shards
 
