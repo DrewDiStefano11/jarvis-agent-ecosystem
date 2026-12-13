@@ -203,3 +203,14 @@ policy. It also requires real exact-head CI and independent review. Source
 dependency baseline test failures are documented in the native milestone; they
 now pass after A's exact published fixture repair, without runtime changes or a
 duplicate long full-suite run. No main push or automatic merge is allowed.
+
+## Ruleset-only base branches
+
+A classic protection 404 is insufficient evidence of absence. If GitHub marks
+the exact approved base as protected and returns active branch rules, the
+observer can confirm the absence of classic rules through a bounded GraphQL
+read. It requires the same repository ID, branch and revision, an administrative
+viewer, a null matching rule and a complete empty classic rule inventory.
+This check needs read access only. Denials, partial responses, mismatches and
+missing evidence block readiness. Active rules, operator checks and independent
+review remain mandatory. No merge permission is granted by the observer.

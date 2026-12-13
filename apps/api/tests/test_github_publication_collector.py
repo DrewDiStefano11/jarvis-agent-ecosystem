@@ -56,6 +56,7 @@ def client(
     rules=None,
     final=None,
     graph=None,
+    classic=None,
     live_base=OLD,
     reviewer_permission="write",
     protected=True,
@@ -91,6 +92,10 @@ def client(
             payload = dict(permission=reviewer_permission, user=dict(id=11, login="reviewer"))
         elif path == "/graphql":
             variables = json.loads(request.content)["variables"]
+            if "ref" in variables:
+                assert variables == dict(owner="operator", name="repository", ref="refs/heads/main")
+                assert classic is not None
+                return httpx.Response(200, json=classic)
             assert variables["owner"] == "operator" and variables["number"] == 12
             payload = (
                 graph
@@ -317,3 +322,65 @@ def test_distinct_publisher_approval_cannot_count_as_independent_review():
     assert not observation.reviews[0].independent
     assert "independent_review_missing" in assess(observation).blockers
     assert assess(observed(publisher_ids=(10, 12))).ready_for_manual_merge
+
+
+def classic_absence():
+    return dict(
+        data=dict(
+            repository=dict(
+                databaseId=1,
+                viewerPermission="ADMIN",
+                ref=dict(name="main", target=dict(oid=OLD), branchProtectionRule=None),
+                branchProtectionRules=dict(totalCount=0, nodes=[]),
+            )
+        )
+    )
+
+
+def test_ruleset_only_protection_still_enforces_operator_and_repository_checks():
+    rules = [
+        dict(
+            type="required_status_checks",
+            parameters=dict(required_status_checks=[dict(context="frontend", integration_id=42)]),
+        )
+    ]
+    result = assess(
+        observed(protection="absent", rules=rules, classic=classic_absence(), checks=[], reviews=[])
+    )
+    assert "protection_unknown" not in result.blockers
+    assert "required_check_unconfirmed:backend" in result.blockers
+    assert "required_check_unconfirmed:frontend" in result.blockers
+    assert "independent_review_missing" in result.blockers
+    for protection, base in (("denied", OLD), ("absent", HEAD)):
+        assert (
+            "protection_unknown"
+            in assess(observed(protection=protection, rules=rules, live_base=base)).blockers
+        )
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("errors", [{"message": "partial"}]),
+        ("data.repository.databaseId", True),
+        ("data.repository.databaseId", 2),
+        ("data.repository.viewerPermission", "READ"),
+        ("data.repository.ref.name", "other"),
+        ("data.repository.ref.target.oid", HEAD),
+        ("data.repository.ref.branchProtectionRule", {"id": "legacy"}),
+        ("data.repository.branchProtectionRules.totalCount", False),
+        ("data.repository.branchProtectionRules.totalCount", 1),
+        ("data.repository.branchProtectionRules.nodes", [{"id": "legacy"}]),
+        ("data.repository.ref", None),
+    ],
+)
+def test_ruleset_only_requires_complete_classic_absence(path, value):
+    payload = classic_absence()
+    obj = payload
+    *parents, leaf = path.split(".")
+    for key in parents:
+        obj = obj[key]
+    obj[leaf] = value
+    result = assess(observed(protection="absent", rules=[dict(type="deletion")], classic=payload))
+    assert "protection_unknown" in result.blockers
+    assert not result.ready_for_manual_merge
