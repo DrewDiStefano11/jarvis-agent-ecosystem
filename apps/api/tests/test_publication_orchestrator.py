@@ -114,6 +114,8 @@ def test_blocked_known_pr_advances_only_when_retry_is_due(monkeypatch, retry_due
         assert not seen
 
 
+# Real Git checkpoint and restart can exceed the default during setup alone.
+@pytest.mark.timeout(1350)
 def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeypatch):
     c = context
 
@@ -379,3 +381,28 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
     assert linked.source_edit_plan_hash == finished.plan.applied_source.editing_plan_hash
     assert linked.historical_only is True
     assert linked.mutation_authority is linked.validation_authority is False
+
+    # Reopen the journals via the trusted deployment boundary with no credential broker.
+    from app.github_publication.deployment import configure
+    from app.models.development_publication import PublicationSourceReference
+
+    configure(c.app, target=target, publisher_ids=(42,))
+    reference = PublicationSourceReference(
+        publication_operation_id=observed_snapshot.operation_id,
+        expected_head_sha=plan.commit_sha,
+        observation_digest=linked.observation_digest,
+    )
+    reader = c.app.state.development_publication_source_reader
+    anchor = reader.read(c.actor, plan.workspace_id, reference)
+    assert anchor.link_hash == linked.link_hash
+    parent_state = state.model_copy(update={"head_sha": plan.parent_sha})
+    assert anchor.parent_code_state_hash == digest(parent_state.model_dump(mode="json"))
+    assert anchor.native_checkpoint_integrity == linked.native_checkpoint_integrity.removeprefix(
+        "sha256:"
+    )
+    assert (
+        anchor.historical_only and not anchor.mutation_authority and not anchor.validation_authority
+    )
+    with pytest.raises(DomainError):
+        reader.read(operator, plan.workspace_id, reference)
+    assert posts == {"git": 1, "pr": 1}

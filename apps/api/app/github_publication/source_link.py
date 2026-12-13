@@ -102,3 +102,68 @@ def read_source_link(
         validation_authority=False,
     )
     return PublicationSourceLink(**payload, link_hash=digest(payload))
+
+
+class DeploymentSourceReader:
+    """Resolve historical references only for the current deployment and execution owner."""
+
+    def __init__(self, app, service):
+        self.app = app
+        self.service = service
+
+    def current(self):
+        if (
+            getattr(self.app.state, "github_publication_service", None) is not self.service
+            or getattr(self.app.state, "development_publication_source_reader", None) is not self
+            or getattr(self.app.state, "self_build_native_commit_service", None)
+            is not self.service.native
+        ):
+            fail("GITHUB_PUBLICATION_PROFILE_CHANGED")
+
+    def read(self, execution_actor, workspace_id, reference):
+        from app.models.development_publication import PublicationSourceAnchor
+
+        self.current()
+        operation = reference.publication_operation_id
+        journal = PublicationJournal(self.service)
+        snapshot = journal.read(execution_actor, workspace_id, operation)
+        if execution_actor.actor_id != snapshot.plan.actor_id:
+            fail("GITHUB_CORRECTION_OWNER_REQUIRED", 403)
+        self.service.configured(snapshot.plan)
+        link = read_source_link(
+            self.service,
+            execution_actor,
+            workspace_id,
+            operation,
+            reference.expected_head_sha,
+            reference.observation_digest,
+        )
+        # The independent journal reads can straddle a new observation or profile change.
+        if (
+            link.publication_digest != snapshot.digest
+            or link.workspace_id != workspace_id
+            or link.publication_operation_id != operation
+            or link.observation_digest != reference.observation_digest
+            or link.commit_sha != reference.expected_head_sha
+            or journal.read(execution_actor, workspace_id, operation).digest != snapshot.digest
+        ):
+            fail("GITHUB_CORRECTION_SOURCE_LINK_CHANGED")
+        self.service.configured(snapshot.plan)
+        self.current()
+        return PublicationSourceAnchor(
+            reference=reference,
+            task_id=link.task_id,
+            workspace_id=link.workspace_id,
+            source_edit_record_id=link.source_edit_record_id,
+            source_edit_plan_hash=link.source_edit_plan_hash,
+            mutation_operation_id=link.mutation_operation_id,
+            mutation_checkpoint_id=link.mutation_checkpoint_id,
+            parent_code_state_hash=link.original_code_state_hash,
+            commit_sha=link.commit_sha,
+            tree_sha=link.tree_sha,
+            parent_sha=link.parent_sha,
+            native_checkpoint_id=link.native_checkpoint_id,
+            native_checkpoint_integrity=link.native_checkpoint_integrity.removeprefix("sha256:"),
+            link_hash=link.link_hash,
+            observed_at=link.observation.observed_at,
+        )

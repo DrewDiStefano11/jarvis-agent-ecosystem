@@ -10,6 +10,7 @@ from app.github_publication.observation_profile import (
     ReadOnlyObservationProfile,
 )
 from app.github_publication.service import PublicationService, fail
+from app.github_publication.source_link import DeploymentSourceReader
 from app.github_publication.validation_consumer import PublicationValidationConsumer
 
 
@@ -144,4 +145,5 @@ def configure(
     )
     app.state.github_publication_slots = slots
     app.state.github_publication_service = result
+    app.state.development_publication_source_reader = DeploymentSourceReader(app, result)
     return result
