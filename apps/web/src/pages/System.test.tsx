@@ -92,6 +92,7 @@ it('shows GitHub observation occupancy independently of inference', () => {
   vi.mocked(useAppStore).mockReturnValue({
     system: { status: 'healthy', simulator: { state: 'idle' },
       githubObservationCapacity: { status: 'waiting', maximumConcurrentRequests: 3, occupiedSlots: 3, observedAt: '2026-12-11T14:00:00Z' },
+      githubPublicationCapacity: { status: 'available', maximumConcurrentRequests: 1, occupiedSlots: 0, observedAt: '2026-12-11T14:00:01Z' },
       inferenceCapacity: { status: 'available', maximumConcurrentRequests: 2, occupiedSlots: 0, observedAt: null },
     }, connection: 'connected', refresh: vi.fn(), action: vi.fn(),
   } as unknown as ReturnType<typeof useAppStore>)
@@ -99,6 +100,8 @@ it('shows GitHub observation occupancy independently of inference', () => {
   const panel = screen.getByRole('region', { name: 'GitHub observation' })
   expect(within(panel).getByText('Waiting')).toBeVisible()
   expect(within(panel).getByText('3 / 3')).toBeVisible()
+  const publication = screen.getByRole('region', { name: 'GitHub publication' })
+  expect(within(publication).getByText('0 / 1')).toBeVisible()
   expect(screen.getByText('0 / 2')).toBeVisible()
 })
 

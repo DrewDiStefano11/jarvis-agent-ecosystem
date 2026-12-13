@@ -45,6 +45,28 @@ its authority/command guards must be backed by protected durable native state.
 This slice does not substitute a callback returning true for that deployment
 requirement, and does not install a production service composition.
 
+## Read retained recovery evidence
+
+Trusted host tooling can call `ValidationJournalService.guest_recovery_status`
+for one workspace, journal and command-run ID with the protected historical
+command key map. The projection checks current workspace/task/runtime read
+permission, then authenticates the original one-shot dispatch claim and its
+started checkpoint. If a result exists, it independently verifies the receipt
+and reports whether the exact result checkpoint was acknowledged. It marks
+unknown exits for reconciliation. Missing historical keys, duplicate claims
+and mismatched lineage refuse. The read issues no command or acknowledgement
+and works after the original lease expires.
+
+A future active-command capacity gate must acquire the slot atomically with
+the original dispatch claim, account for legacy unresolved claims, and release
+only against the exact stopped invocation evidence. The signed-result path
+can link the receipt to that claim's enrollment, VM, boot and execution
+binding. Stop-only maintenance currently proves that the registered VM is off.
+Capacity release would also need durable proof that the observed stop
+terminated the specific claimed boot and command. A claimed dispatch, send
+return, slot timer, lease expiry, supervisor crash or uncertain journal state
+does not establish that fact. The read projection never releases capacity.
+
 ## Permanent-host acceptance still required
 
 Before any separate activation approval, verify the real Windows/Python Hyper-V

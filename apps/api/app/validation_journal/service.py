@@ -21,6 +21,7 @@ from app.development_validation.evidence import assess_receipts, build_execution
 from app.development_validation.planner import digest
 from app.development_validation.repair import build_repair_evidence
 from app.models.agent_runtime import AgentRunAttempt, RecordCheckpointCommand
+from app.models.guest_observation import GuestCommandRecoveryStatus
 from app.models.validation_journal import (
     JournalApproval,
     JournalEntry,
@@ -441,6 +442,15 @@ class ValidationJournalService:
             key_id=key_id,
             key_provider=key_provider,
             boundary_check=boundary_check,
+        )
+
+    def guest_recovery_status(
+        self, actor, workspace_id, journal_id, command_run_id, *, command_keys
+    ) -> GuestCommandRecoveryStatus:
+        from app.validation_journal.guest_recovery import read_recovery_status
+
+        return read_recovery_status(
+            self, actor, workspace_id, journal_id, command_run_id, command_keys=command_keys
         )
 
     def receive_guest_observation(

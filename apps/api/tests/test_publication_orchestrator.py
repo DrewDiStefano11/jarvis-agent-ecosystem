@@ -1,13 +1,18 @@
 """Assembled native/SQLite/provider integration; fixture authority is not B evidence."""
 
+from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from types import SimpleNamespace as NS
 
 import httpx
+import pytest
 
 from app.agent_runtime.authorization import RuntimeActorContext
+from app.core.errors import DomainError
 from app.development_validation.evidence import build_execution_plan
 from app.github_publication import orchestrator
 from app.github_publication.git_https import GitHubPushHTTPS
+from app.github_publication.journal import PublicationJournal
 from app.github_publication.publisher_api import GitHubPublisherAPI
 from app.github_publication.service import PublicationService
 from app.github_publication.transport import RepositoryTarget
@@ -20,6 +25,93 @@ from tests.test_github_git_https import Broker
 from tests.test_github_git_protocol import packet, synthetic_advertisement
 
 pytest_plugins = ["tests.test_git_commit_completion"]
+
+
+@pytest.mark.parametrize("retry_due", [False, True])
+def test_blocked_known_pr_advances_only_when_retry_is_due(monkeypatch, retry_due):
+    from app.github_publication.lifecycle import fold
+    from app.self_build import commit_recovery_read
+    from tests.test_publication_lifecycle import entry, history
+
+    entries = history()
+    clock = entries[-1].timestamp + timedelta(minutes=2)
+    retry_at = clock + timedelta(seconds=-60 if retry_due else 60)
+    entries.append(
+        entry(
+            "blocked",
+            entries[-1],
+            error_code="GITHUB_RETRY_REQUIRED",
+            retry_not_before=retry_at.isoformat().replace("+00:00", "Z"),
+        )
+    )
+    blocked = fold(entries)
+    plan = blocked.plan
+    seen = []
+
+    class Journal:
+        def read(self, *args):
+            return fold(entries)
+
+        def acknowledge(self, actor, request, snapshot, guard):
+            return snapshot
+
+        def checkpoint(self, *args):
+            return ("checkpoint",)
+
+        def append(self, actor, request, operation_id, expected_plan, kind, guard, *, expected):
+            assert expected == fold(entries)
+            assert expected_plan == plan and kind == "resumed"
+            entries.append(
+                entry(
+                    kind,
+                    entries[-1],
+                    timestamp=clock.isoformat().replace("+00:00", "Z"),
+                )
+            )
+            return fold(entries)
+
+    class Provider:
+        async def base_head(self):
+            seen.append("base")
+            return plan.approved_base_sha
+
+    @contextmanager
+    def hold(scope):
+        assert scope == digest({"repository": plan.repository_id, "branch": plan.branch})
+        seen.append("admit")
+        yield
+
+    def inspect(*args, finalize, **kwargs):
+        current = NS(
+            state="checkpointed",
+            plan=NS(plan_hash=plan.native_plan_hash, snapshot_digest=plan.source_snapshot_digest),
+        )
+        return finalize(None, NS(current=current), NS(commit_sha=plan.commit_sha), lambda: None)
+
+    monkeypatch.setattr(commit_recovery_read, "inspect_recovery", inspect)
+    monkeypatch.setattr(orchestrator, "PublicationJournal", lambda _: Journal())
+    monkeypatch.setattr(orchestrator, "datetime", NS(now=lambda zone: clock))
+    monkeypatch.setattr(orchestrator, "GitHubPublisherAPI", lambda *args, **kw: Provider())
+    monkeypatch.setattr(orchestrator, "GitHubPushHTTPS", lambda *args, **kw: object())
+    service = NS(
+        native=NS(repository=NS(sessions=lambda: nullcontext(None))),
+        slots=NS(hold=hold),
+        target=None,
+        broker=None,
+        publisher_ids=plan.publisher_ids,
+        live=lambda *args: None,
+        require_effect=lambda *args: None,
+    )
+    recovered = orchestrator.advance_publication(
+        service, object(), NS(command_id="test"), plan, before_effect=lambda: seen.append("debit")
+    )
+    if retry_due:
+        assert recovered.state == "review_pending" and recovered.pr_number == blocked.pr_number
+        assert recovered.sequence == blocked.sequence + 1 and recovered.retry_not_before is None
+        assert seen == ["admit", "debit", "base"]
+    else:
+        assert recovered == blocked
+        assert not seen
 
 
 def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeypatch):
@@ -106,9 +198,11 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
         lease_token=c.request.lease_token,
     )
     branch, remote, prs, posts = plan.branch, [None], [], {"git": 0, "pr": 0}
+    calls, attempts = [], []
 
     def provider(request):
         path = request.url.path
+        calls.append(path)
         if path == "/repos/example/jarvis":
             return httpx.Response(200, json={"id": 123, "full_name": "example/jarvis"})
         if path == "/user":
@@ -134,6 +228,7 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
                 headers={"content-type": "application/x-git-receive-pack-advertisement"},
             )
         if path.endswith("/git-receive-pack"):
+            assert service.slots.occupied(service.slots.clock()) == 1
             posts["git"] += 1
             remote[0] = plan.commit_sha
             return httpx.Response(
@@ -148,6 +243,7 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
         if path == "/repos/example/jarvis/pulls" and request.method == "POST":
             import json
 
+            assert service.slots.occupied(service.slots.clock()) == 1
             posts["pr"] += 1
             body = json.loads(request.content)
             prs.append(
@@ -186,18 +282,41 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
         "metadata",
         lambda *args: ("Fixture publication", "No real validation evidence."),
     )
-    uncertain = orchestrator.advance_publication(service, c.actor, request, plan)
+
+    def advance():
+        return orchestrator.advance_publication(
+            service, c.actor, request, plan, before_effect=lambda: attempts.append(True)
+        )
+
+    with service.slots.hold("b" * 64):
+        with pytest.raises(DomainError) as busy:
+            advance()
+        assert busy.value.code == "GITHUB_PUBLICATION_CAPACITY_BUSY"
+    assert not attempts and not calls
+    operation_id = "publication-" + digest(
+        dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
+    )
+    with pytest.raises(DomainError) as missing:
+        PublicationJournal(service).read(c.actor, plan.workspace_id, operation_id)
+    assert missing.value.code == "GITHUB_PUBLICATION_NOT_FOUND"
+
+    uncertain = advance()
     assert uncertain.state == "blocked"
     assert uncertain.error_code == "GITHUB_TRANSPORT_UNAVAILABLE"
     assert posts == {"git": 1, "pr": 1}
 
-    recovered = orchestrator.advance_publication(service, c.actor, request, plan)
+    recovered = advance()
     assert recovered.state == "pr_created"
     assert recovered.pr_number == 7
     assert posts == {"git": 1, "pr": 1}
+    assert attempts == [True, True]
+
+    with service.slots.hold("b" * 64):
+        previous_calls = calls.copy()
+        assert advance() == recovered
+        assert calls == previous_calls and attempts == [True, True]
 
     # A consumes a protected historical reference, never caller-supplied source.
-    from app.github_publication.journal import PublicationJournal
     from app.github_publication.source_link import read_source_link
     from app.self_build.commit_recovery_read import inspect_recovery
     from tests.test_github_publication_readiness import observation

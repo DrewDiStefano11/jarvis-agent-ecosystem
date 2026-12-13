@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select
 
+from app.agent_runtime.errors import RuntimePermissionDeniedError
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, OutboxEventRow, SystemStateRow, TaskLeaseRow
 from app.development_validation.evidence import ReceiptVerifier
@@ -1053,12 +1054,42 @@ def authenticated_guest_journal(journal):
     return app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector
 
 
+@pytest.mark.parametrize("measured_exit", [True, False])
 def test_authenticated_guest_result_recovers_after_native_checkpoint_ack_loss(
-    authenticated_guest_journal, monkeypatch
+    authenticated_guest_journal, monkeypatch, measured_exit
 ):
     app, actor, service, workspace_id, request, snapshot, capsule, binding, signed, collector = (
         authenticated_guest_journal
     )
+    command_keys = {("fixture-enrollment", "host-command"): b"h" * 32}
+    journal_id = snapshot.intent.journal_id
+    command_run_id = binding["command_run_id"]
+
+    def status(target=service, *, keys=command_keys):
+        return target.guest_recovery_status(
+            actor, workspace_id, journal_id, command_run_id, command_keys=keys
+        )
+
+    initial = status()
+    assert initial.state == "no_dispatch_claim" and initial.started_digest == snapshot.digest
+    _record_recovery_claim(
+        service, actor, workspace_id, request, snapshot, capsule, binding, monkeypatch
+    )
+    claimed = status()
+    assert claimed.state == "dispatch_claimed" and claimed.claim_event_id
+    assert not claimed.physical_capacity_released
+    if not measured_exit:
+        from app.validation_runner.guest_evidence import seal_observations
+
+        observed = list(signed.observations)
+        observed[0] = observed[0].model_copy(update={"exit_code": None, "native_result": "signal"})
+        signed = seal_observations(
+            binding,
+            observed,
+            key_id="guest-key",
+            key_provider=lambda: b"g" * 32,
+            authority_check=lambda: None,
+        )
     acknowledge = service.acknowledge
 
     def lost_ack(*args):
@@ -1079,11 +1110,24 @@ def test_authenticated_guest_result_recovers_after_native_checkpoint_ack_loss(
             observation=signed,
         )
     stored = service.read(actor, workspace_id, snapshot.intent.journal_id)
-    assert stored.steps[-1].receipt.measurement.outcome == "passed"
+    assert stored.steps[-1].receipt.measurement.outcome == (
+        "passed" if measured_exit else "unmeasured"
+    )
     count = len(entries(app))
     restarted = ValidationJournalService(
         app, state_reader=service.state_reader, receipt_verifier=service.verifier
     )
+    pending = status(restarted)
+    assert pending.state == (
+        "terminal_receipt_pending_checkpoint"
+        if measured_exit
+        else "receipt_requires_reconciliation"
+    )
+    assert pending.claim_event_id == claimed.claim_event_id
+    assert pending.guest_binding_digest == claimed.guest_binding_digest
+    assert pending.receipt_digest and pending.receipt_checkpoint_id is None
+    assert not pending.physical_capacity_released
+    assert len(entries(app)) == count
 
     def do_not_resign():
         raise AssertionError("recovery must retain the original authenticated receipt")
@@ -1101,6 +1145,121 @@ def test_authenticated_guest_result_recovers_after_native_checkpoint_ack_loss(
     )
     assert recovered == stored and len(entries(app)) == count
     assert restarted._checkpoint(actor, recovered)[0] is not None
+    settled = status(restarted)
+    assert settled.state == (
+        "terminal_receipt_acknowledged" if measured_exit else "receipt_requires_reconciliation"
+    )
+    assert settled.receipt_digest == pending.receipt_digest and settled.receipt_checkpoint_id
+    assert not settled.physical_capacity_released
+    with service.repository.sessions.begin() as session:
+        session.get(TaskLeaseRow, snapshot.intent.owner.task_id).expires_at = datetime.now(UTC)
+        session.get(SystemStateRow, 1).emergency_stop = True
+    assert status(restarted) == settled
+
+
+def _record_recovery_claim(
+    service, actor, workspace_id, request, snapshot, capsule, binding, patch
+):
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    channel = NativeGuestCommandChannel(
+        authority_check=lambda: None, boundary_check=lambda checked: None
+    )
+    patch.setattr(channel, "send", lambda *args, **kwargs: None)
+    return service.dispatch_guest_command(
+        actor,
+        workspace_id,
+        request,
+        snapshot.intent.journal_id,
+        channel=channel,
+        binding=binding,
+        capsule=capsule,
+        key_id="host-command",
+        key_provider=lambda: b"h" * 32,
+        boundary_check=lambda checked: None,
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid", ["forged", "duplicate", "missing_key", "other_boot", "suspended"]
+)
+def test_guest_recovery_status_rejects_untrusted_claim_or_late_read_revocation(
+    authenticated_guest_journal, monkeypatch, invalid
+):
+    (
+        app,
+        actor,
+        service,
+        workspace_id,
+        request,
+        snapshot,
+        capsule,
+        binding,
+        observation,
+        collector,
+    ) = authenticated_guest_journal
+    signed = _record_recovery_claim(
+        service, actor, workspace_id, request, snapshot, capsule, binding, monkeypatch
+    )
+    journal_id, command_run_id = snapshot.intent.journal_id, binding["command_run_id"]
+    task_id = snapshot.intent.owner.task_id
+    keys = {("fixture-enrollment", "host-command"): b"h" * 32}
+    if invalid in {"forged", "duplicate"}:
+        if invalid == "forged":
+            signed = signed.model_copy(update={"authentication_tag": "f" * 64})
+        with service.repository.leases._write() as session:
+            service._emit(
+                session,
+                actor,
+                task_id,
+                "guest_command_dispatch",
+                {"command": signed.model_dump(mode="json"), "state": "claimed"},
+            )
+    elif invalid == "missing_key":
+        keys.clear()
+    elif invalid == "other_boot":
+        from app.validation_runner.guest_evidence import seal_observations
+
+        different_boot = {**binding, "boot_id": "bbbbbbbb-1234-1234-1234-123456789abc"}
+        observation = seal_observations(
+            different_boot,
+            observation.observations,
+            key_id="guest-key",
+            key_provider=lambda: b"g" * 32,
+            authority_check=lambda: None,
+        )
+        service.consume_guest_observation(
+            actor,
+            workspace_id,
+            request,
+            journal_id,
+            collector=collector,
+            binding=different_boot,
+            capsule=capsule,
+            observation=observation,
+        )
+    else:
+        from app.validation_journal import guest_recovery
+
+        original = guest_recovery.recorded_signature_matches
+
+        def verify_then_suspend(*args):
+            verified = original(*args)
+            # After the first journal and task checks, revoke read authority
+            # before the snapshot is returned.
+            app.state.identity_service.transition(actor.actor_id, "suspended")
+            return verified
+
+        monkeypatch.setattr(guest_recovery, "recorded_signature_matches", verify_then_suspend)
+    with pytest.raises(
+        RuntimePermissionDeniedError if invalid == "suspended" else DomainError
+    ) as error:
+        service.guest_recovery_status(
+            actor, workspace_id, journal_id, command_run_id, command_keys=keys
+        )
+    assert error.value.code == (
+        "runtime_permission_denied" if invalid == "suspended" else "GUEST_RECOVERY_EVIDENCE_INVALID"
+    )
 
 
 @pytest.mark.parametrize("attack", ["signature", "started", "stop", "boundary"])

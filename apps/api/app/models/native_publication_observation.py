@@ -1,20 +1,14 @@
 """Fresh operator metadata reads never reauthorize source execution."""
 
-from datetime import datetime
 from typing import Literal
 
-from pydantic import Field
-
 from app.models.agent_runtime import RuntimeContract
-from app.models.github_publication import PullRequestObservation
+from app.models.github_publication import GitHubRequestCapacityStatus, PullRequestObservation
 from app.models.self_build import Commit, Digest, Identifier
 
 
-class GitHubObservationCapacityStatus(RuntimeContract):
-    status: Literal["available", "waiting", "unavailable"] = "unavailable"
-    maximumConcurrentRequests: int = Field(default=1, strict=True, ge=1, le=16)
-    occupiedSlots: int | None = Field(default=None, strict=True, ge=0, le=16)
-    observedAt: datetime | None = None
+class GitHubObservationCapacityStatus(GitHubRequestCapacityStatus):
+    """Observed capacity of operator and scheduled post-delivery reads."""
 
 
 class ObserveNativePublication(RuntimeContract):

@@ -128,6 +128,191 @@ def accept_knowledge(paused):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["accept", "request_changes", "reject"])
+async def test_structured_feedback_preserves_exact_review_and_supersedes_after_restart(
+    paused, decision
+):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    app, client, _, router, execution, origin = paused
+    headers = prepare_reviewer(client, origin)
+    review_path = f"/api/results/executions/{execution.executionId}/review"
+    feedback_path = f"/api/results/executions/{execution.executionId}/feedback"
+    item = client.get("/api/results/reviews", headers=headers).json()["data"][0]
+    assert client.get(feedback_path, headers=headers).status_code == 409
+    original = client.post(
+        review_path,
+        headers=headers,
+        json=decision_body(item, headers["X-Jarvis-Actor-Id"], decision),
+    )
+    assert original.status_code == 200, original.text
+    original_receipt = original.json()["data"]
+    history = client.get(feedback_path, headers=headers)
+    assert history.status_code == 200, history.text
+    assert history.headers["Cache-Control"] == "no-store"
+    target = history.json()["data"]["review"]
+    assert target["reviewId"] == original_receipt["id"] and target["decision"] == decision
+    assert target["executionId"] == execution.executionId and target["taskId"] == execution.taskId
+    assert target["executionRequestHash"] == execution.executionRequestHash
+    assert target["resultHash"] == original_receipt["resultHash"]
+    assert history.json()["data"]["entries"] == []
+
+    body = {
+        "commandId": "feedback-first",
+        "review": target,
+        "category": "incorrect_assumption",
+        "scope": "task",
+    }
+    mismatched = body | {"review": target | {"reviewDigest": "f" * 64}}
+    assert client.post(feedback_path, headers=headers, json=mismatched).status_code == 409
+    wrong_request = body | {"review": target | {"executionRequestHash": "f" * 64}}
+    assert client.post(feedback_path, headers=headers, json=wrong_request).status_code == 409
+    recorded = client.post(feedback_path, headers=headers, json=body)
+    assert recorded.status_code == 200, recorded.text
+    first = recorded.json()["data"]
+    assert first["review"] == target and first["supersedes"] is None
+    before = app.state.repository.get_task_durable(execution.taskId)
+
+    restarted = create_app(database_url=app.state.settings.database_url)
+    try:
+        with TestClient(restarted) as reopened:
+            exact = reopened.post(feedback_path, headers=headers, json=body)
+            assert exact.status_code == 200 and exact.json()["data"] == first
+            changed = reopened.post(
+                feedback_path, headers=headers, json=body | {"category": "user_preference"}
+            )
+            assert changed.status_code == 409
+            proposed = body | {
+                "commandId": "feedback-next",
+                "category": "workflow_improvement",
+                "scope": "workflow",
+                "supersedes": "f" * 64,
+            }
+            assert reopened.post(feedback_path, headers=headers, json=proposed).status_code == 409
+            updated = reopened.post(
+                feedback_path, headers=headers, json=proposed | {"supersedes": first["id"]}
+            )
+            assert updated.status_code == 200, updated.text
+            second = updated.json()["data"]
+            assert second["supersedes"] == first["id"] and second["scope"] == "workflow"
+            reread = reopened.get(feedback_path, headers=headers)
+            assert reread.json()["data"] == {"review": target, "entries": [first, second]}
+            assert reopened.post(feedback_path, headers=headers, json=body).json()["data"] == first
+        assert restarted.state.repository.get_task_durable(execution.taskId) == before
+        with restarted.state.repository.session_factory() as session:
+            assert session.get(ResultReviewRow, original_receipt["id"]).payload == original_receipt
+            audit = session.scalars(
+                select(AuditEventRow).where(AuditEventRow.event_type == "result.feedback_recorded")
+            ).all()
+            outbox = session.scalars(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == "result.feedback_recorded"
+                )
+            ).all()
+            assert len(audit) == len(outbox) == 2
+            assert {(row.payload["payload"]["feedbackId"], row.actor) for row in audit} == {
+                (item["id"], headers["X-Jarvis-Actor-Id"]) for item in (first, second)
+            }
+            assert all(
+                set(row.envelope["payload"]) == {"reviewId", "executionId", "feedbackId"}
+                for row in outbox
+            )
+    finally:
+        restarted.state.engine.dispose()
+    assert len(router.plan_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_structured_feedback_fences_operator_task_and_emergency_stop(paused):
+    from app.autonomous_worker.provisioning import _find_permission
+
+    app, client, worker_actor, _, execution, origin = paused
+    headers, _, _ = accept_knowledge(paused)
+    actor_id = headers["X-Jarvis-Actor-Id"]
+    path = f"/api/results/executions/{execution.executionId}/feedback"
+    target = client.get(path, headers=headers).json()["data"]["review"]
+    body = {
+        "commandId": "feedback-local",
+        "review": target,
+        "category": "missing_skill",
+        "scope": "task",
+    }
+    assert client.get(path, headers=origin).status_code == 403
+    assert (
+        client.post(path, headers=headers, json=body | {"comment": "unbounded"}).status_code == 422
+    )
+    for key in ("results.read", "results.review"):
+        permission = _find_permission(app.state.identity_service, key)
+        app.state.identity_service.assign_permission(
+            worker_actor,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=execution.taskId,
+            ),
+        )
+    producer = headers | {"X-Jarvis-Actor-Id": worker_actor}
+    assert client.post(path, headers=producer, json=body).status_code == 403
+
+    app.state.repository.emergency_stop = True
+    app.state.repository.persist()
+    assert client.post(path, headers=headers, json=body).status_code == 423
+    assert client.get(path, headers=headers).json()["data"]["entries"] == []
+    app.state.repository.emergency_stop = False
+    app.state.repository.persist()
+    assert client.post(path, headers=headers, json=body).status_code == 200
+    permission = _find_permission(app.state.identity_service, "results.read")
+    app.state.identity_service.assign_permission(
+        actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="deny",
+            resource_type="task",
+            resource_id=execution.taskId,
+        ),
+    )
+    assert client.get(path, headers=headers).status_code == 403
+    assert client.post(path, headers=headers, json=body).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_structured_feedback_enforces_history_bound_and_refuses_corruption(
+    paused, monkeypatch
+):
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    app, client, _, _, execution, _ = paused
+    headers, _, _ = accept_knowledge(paused)
+    path = f"/api/results/executions/{execution.executionId}/feedback"
+    target = client.get(path, headers=headers).json()["data"]["review"]
+    body = {
+        "commandId": "feedback-first",
+        "review": target,
+        "category": "inadequate_research",
+        "scope": "task",
+    }
+    recorded = client.post(path, headers=headers, json=body)
+    assert recorded.status_code == 200, recorded.text
+    receipt = recorded.json()["data"]
+    monkeypatch.setattr("app.result_review.service.MAX_REVIEW_FEEDBACK", 1)
+    attempted = body | {
+        "commandId": "feedback-replacement",
+        "category": "missing_skill",
+        "supersedes": receipt["id"],
+    }
+    assert client.post(path, headers=headers, json=attempted).status_code == 409
+    assert client.post(path, headers=headers, json=body).json()["data"] == receipt
+    with app.state.repository.session_factory.begin() as session:
+        row = session.get(ImprovementRecordRow, receipt["id"])
+        row.payload = row.payload | {"scope": "workflow"}
+    assert client.get(path, headers=headers).status_code == 409
+    assert client.post(path, headers=headers, json=body).status_code == 409
+
+
+@pytest.mark.asyncio
 async def test_reviewed_knowledge_context_preserves_provenance_and_frozen_restart(paused):
     from fastapi.testclient import TestClient
 

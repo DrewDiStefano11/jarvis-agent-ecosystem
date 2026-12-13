@@ -43,6 +43,7 @@ from app.db.session import create_database_engine, create_session_factory
 from app.development_agent.coordination import development_capacity_status
 from app.development_agent.router import operator_router as development_operator_router
 from app.development_agent.router import router as development_review_router
+from app.github_publication.capacity import publication_capacity_status
 from app.github_publication.router import operator_router as publication_operator_router
 from app.github_publication.router import router as publication_router
 from app.goals.repository import GoalRepository
@@ -510,6 +511,10 @@ def create_app(
     app.state.github_observation_slots = ObservationSlots(
         session_factory, maximum=settings.github_observation_max_concurrency
     )
+    if observation := settings.github_observation_profile:
+        from app.github_publication.deployment import configure_observation
+
+        configure_observation(app, observation)
     app.state.native_publication_watcher = NativePublicationWatcher(
         app, settings.native_publication_watch_policy
     )
@@ -924,6 +929,9 @@ def create_app(
             ),
             hostResources=app.state.host_resources.current,
             githubObservationCapacity=github_observation_capacity_status(
+                app, database_ready=database_reachable and schema_current
+            ),
+            githubPublicationCapacity=publication_capacity_status(
                 app, database_ready=database_reachable and schema_current
             ),
             inferenceCapacity=app.state.model_router.capacity.snapshot()

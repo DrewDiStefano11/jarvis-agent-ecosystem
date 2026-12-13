@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from app.models.agent_runtime import RuntimeContract
 from app.models.self_build import Commit, Contract, Identifier
 
 CheckState = Literal[
@@ -19,6 +20,13 @@ CheckState = Literal[
     "stale",
     "unknown",
 ]
+
+
+class GitHubRequestCapacityStatus(RuntimeContract):
+    status: Literal["available", "waiting", "unavailable"] = "unavailable"
+    maximumConcurrentRequests: int = Field(default=1, strict=True, ge=1, le=16)
+    occupiedSlots: int | None = Field(default=None, strict=True, ge=0, le=16)
+    observedAt: datetime | None = None
 
 
 class RequiredCheck(Contract):

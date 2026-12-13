@@ -813,14 +813,13 @@ def advance_queued(service, actor, workspace_id, authority, dispatch_id):
             if error.code != "GITHUB_PUBLICATION_NOT_FOUND":
                 raise
         queued_guard(service, actor, authority, value)
-        configured.require_effect(actor, execution, plan)
-        reserve_attempt(service, actor, authority, value)
         result = advance_publication(
             configured,
             actor,
             execution,
             plan,
             additional_guard=lambda: queued_guard(service, actor, authority, value),
+            before_effect=lambda: reserve_attempt(service, actor, authority, value),
         )
         if result.pr_number is not None:
             return review_handoff(service, actor, authority, value, result)

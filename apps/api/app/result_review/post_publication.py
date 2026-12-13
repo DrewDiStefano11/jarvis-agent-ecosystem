@@ -9,6 +9,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.errors import DomainError
 from app.db.models import SystemStateRow
 from app.github_publication.current_observation import OBSERVATION_SECONDS, collect_guarded
+from app.github_publication.deployment import observation_profile
+from app.github_publication.observation_profile import ReadOnlyObservationProfile
 from app.github_publication.service import PublicationService
 from app.github_publication.validation_consumer import require_guard
 from app.models.github_publication import PullRequestObservation
@@ -52,11 +54,11 @@ class ObservationSlots(DurableProcessSlots):
 def capacity_status(app, *, database_ready):
     slots = app.state.github_observation_slots
     unavailable = GitHubObservationCapacityStatus(maximumConcurrentRequests=slots.maximum)
-    configured = getattr(app.state, "github_publication_service", None)
+    configured = observation_profile(app)
     if (
         not database_ready
         or getattr(app.state, "remote_control_service", None) is None
-        or type(configured) is not PublicationService
+        or type(configured) not in (PublicationService, ReadOnlyObservationProfile)
         or configured.broker is None
     ):
         return unavailable
@@ -88,8 +90,8 @@ def authorize_observation(app, session, actor, workspace_id, publication_id, req
     if item.publication.digest != request.expected_delivery_digest:
         fail("NATIVE_PUBLICATION_OBSERVATION_DELIVERY_CHANGED")
     if (
-        type(publication) is not PublicationService
-        or app.state.github_publication_service is not publication
+        type(publication) not in (PublicationService, ReadOnlyObservationProfile)
+        or observation_profile(app) is not publication
         or publication.broker is None
     ):
         fail()
@@ -111,7 +113,7 @@ def authorize_observation(app, session, actor, workspace_id, publication_id, req
 def observe(app, actor, workspace_id, publication_id, request, *, authority_guard=None):
     request = ObserveNativePublication.model_validate_json(request.model_dump_json())
     reviews = app.state.native_publication_review_service
-    publication = getattr(app.state, "github_publication_service", None)
+    publication = observation_profile(app)
     deadline = monotonic() + OBSERVATION_SECONDS
 
     def guard():

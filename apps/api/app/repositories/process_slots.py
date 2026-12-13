@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from secrets import token_hex
@@ -76,6 +77,7 @@ class DurableProcessSlots:
                 or body.get("phase") not in {"reserved", "started", "settled", "released"}
                 or body.get("slot") != index
                 or len(row.canonical_request_hash) != 64
+                or ("scope" in body and not self._valid_scope(body["scope"]))
             ):
                 self._refuse()
             if body["phase"] == "started" and (
@@ -112,13 +114,22 @@ class DurableProcessSlots:
         ):
             self._refuse()
 
-    def try_acquire(self, seconds):
+    @staticmethod
+    def _valid_scope(scope):
+        return isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) is not None
+
+    def try_acquire(self, seconds, *, scope=None):
         self._seconds(seconds)
+        if scope is not None and not self._valid_scope(scope):
+            self._refuse()
         now = self.clock()
         with self._write() as session:
             self._state(session)
             rows = self._rows(session)
-            if sum(self._held(row, now) for row in rows) >= self.maximum:
+            held = [row for row in rows if self._held(row, now)]
+            if len(held) >= self.maximum or (
+                scope is not None and any(row.response_body.get("scope") == scope for row in held)
+            ):
                 return None
             by_key = {row.idempotency_key: row for row in rows}
             for index in range(self.maximum):
@@ -132,6 +143,8 @@ class DurableProcessSlots:
                     row.canonical_request_hash = token
                     row.response_status = 0
                     row.response_body = {"phase": "reserved", "slot": index}
+                    if scope is not None:
+                        row.response_body = {**row.response_body, "scope": scope}
                     row.created_at = now
                     row.expiration_at = now + timedelta(seconds=seconds + GRACE_SECONDS)
                     return key, token

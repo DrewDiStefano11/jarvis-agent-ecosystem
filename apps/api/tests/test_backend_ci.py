@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import psutil
@@ -361,6 +362,91 @@ def test_diagnose_collection_only_cannot_prove_execution(tmp_path, monkeypatch):
     assert report["status"] == "collection_only"
     assert report["collected"] == 25
     assert report["test_counts"] is None
+
+
+def test_hosted_source_keeps_the_checked_out_tree_and_pr_head_distinct(monkeypatch):
+    from types import SimpleNamespace
+
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY_ID": "123",
+        "GITHUB_RUN_ID": "456",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_SHA": "a" * 40,
+        "JARVIS_CI_PR_HEAD_SHA": "b" * 40,
+    }
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5
+        stdout = f"{'a' * 40}\n{'c' * 40}\n" if command[1] == "rev-parse" else ""
+        return SimpleNamespace(stdout=stdout)
+
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    source = ci.capture_hosted_source(env)
+    assert source == {
+        "repository_id": 123,
+        "run_id": 456,
+        "run_attempt": 2,
+        "checkout_sha": "a" * 40,
+        "checkout_tree_sha": "c" * 40,
+        "event_sha": "a" * 40,
+        "pr_head_sha": "b" * 40,
+    }
+    assert ci.capture_hosted_source(env | {"GITHUB_RUN_ID": "bad"}) is None
+    assert ci.capture_hosted_source({}) is None
+
+    def dirty(command, **kwargs):
+        return (
+            SimpleNamespace(stdout=" M scripts/backend_ci.py\n")
+            if command[1] == "status"
+            else run(command, **kwargs)
+        )
+
+    monkeypatch.setattr(ci.subprocess, "run", dirty)
+    assert ci.capture_hosted_source(env) is None
+
+
+def test_hosted_runner_source_is_bound_to_the_flushed_progress_artifact(tmp_path, monkeypatch):
+    source = {
+        "repository_id": 123,
+        "run_id": 456,
+        "run_attempt": 2,
+        "checkout_sha": "a" * 40,
+        "checkout_tree_sha": "c" * 40,
+        "event_sha": "a" * 40,
+        "pr_head_sha": "b" * 40,
+    }
+    monkeypatch.setattr(ci, "capture_hosted_source", lambda _: source)
+    plugin, _, _ = evidence(tmp_path, monkeypatch)
+    plugin.record(phase="collected", count=1)
+    record_diagnostic_test(plugin, "test_complete", "passed", "passed", "passed")
+    plugin.pytest_sessionfinish(None, 0)
+    progress = tmp_path / "progress.jsonl"
+    original = progress.read_bytes()
+    assert (
+        ci.run_command(
+            [sys.executable, "-m", "pytest", "--version"],
+            env=dict(os.environ),
+            log=tmp_path / "pytest.log",
+            inactivity_timeout=10,
+            source=source,
+        )
+        == 0
+    )
+    receipt = json.loads((tmp_path / "pytest.json").read_text(encoding="utf-8"))
+    assert receipt["source"] == source
+    assert receipt["progress_sha256"] == sha256(original).hexdigest()
+    assert ci.diagnose(tmp_path)["source"] == source
+
+    # Simulate a structurally valid stale progress file with compatible mtimes
+    # and the same elapsed values and outcomes.
+    saved = progress.stat()
+    progress.write_bytes(original.replace(b"test_complete", b"test_other"))
+    os.utime(progress, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    report = ci.diagnose(tmp_path)
+    assert report["status"] == "incomplete"
+    assert report["source"] is None and report["test_counts"] is None
+    assert report["issues"] == ["progress_binding_unverified"]
 
 
 def test_diagnose_never_calls_an_all_skipped_shard_passing(tmp_path, monkeypatch):

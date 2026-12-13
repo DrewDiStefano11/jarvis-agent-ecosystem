@@ -1,10 +1,12 @@
 """Review saved planning output using the existing durable control plane."""
 
+import re
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import select
+from pydantic import ValidationError
+from sqlalchemy import select, text
 from sqlalchemy.orm import aliased
 
 from app.agent_runtime.transitions import TERMINAL_STATES
@@ -12,8 +14,10 @@ from app.autonomous_worker.repository import ModelExecutionRepository
 from app.context.assembler import deterministic_hash
 from app.core.errors import DomainError
 from app.db.models import (
+    AgentRuntimeProcessedCommandRow,
     AgentRuntimeRunRow,
     ArtifactRow,
+    AuditEventRow,
     ContextAssemblyRow,
     IdentityAgentRow,
     ModelExecutionRow,
@@ -24,7 +28,7 @@ from app.db.models import (
     TaskLeaseRow,
     TaskRow,
 )
-from app.models.agent_runtime import AgentRunState, canonical_json
+from app.models.agent_runtime import AgentRunState, canonical_json, stable_hash
 from app.models.autonomous_worker import PlanningReviewResult
 from app.models.context import (
     ContextSource,
@@ -34,9 +38,22 @@ from app.models.context import (
     TrustLevel,
 )
 from app.models.domain import Artifact, CreateTaskRequest, Task
-from app.models.result_review import ResultReviewItem, ResultReviewReceipt, ReviewedArtifact
+from app.models.result_review import (
+    RecordResultFeedback,
+    ResultFeedbackHistory,
+    ResultFeedbackReceipt,
+    ResultFeedbackTarget,
+    ResultReviewItem,
+    ResultReviewReceipt,
+    ReviewedArtifact,
+)
 from app.repositories.sqlalchemy import SqlAlchemyRepository
+from app.self_improvement.repository import ImprovementRecordRow
 from app.services.task_creation import prepare_task_creation
+
+FEEDBACK_KIND = "result_feedback"
+FEEDBACK_EVENT = "result.feedback_recorded"
+MAX_REVIEW_FEEDBACK = 32
 
 
 def conflict(message):
@@ -421,6 +438,210 @@ class ResultReviewService:
             receipt = ResultReviewReceipt.model_validate(row.payload)
             self.authorize(actor_id, receipt.taskId, session=session)
             return receipt
+
+    def _feedback_target(self, session, actor_id, execution_id, *, review=False):
+        row = session.get(ModelExecutionRow, execution_id)
+        if row is None:
+            raise DomainError("MODEL_EXECUTION_NOT_FOUND", "Saved result was not found.", 404)
+        self.authorize(actor_id, row.task_id, review=review, session=session)
+        if review and actor_id == row.target_agent_id:
+            raise DomainError(
+                "RESULT_REVIEW_PERMISSION_DENIED", "Feedback requires an independent reviewer.", 403
+            )
+        saved = session.scalar(
+            select(ResultReviewRow).where(ResultReviewRow.execution_id == execution_id)
+        )
+        if saved is None:
+            conflict("Feedback requires a saved review decision.")
+        try:
+            receipt = ResultReviewReceipt.model_validate(saved.payload)
+        except ValidationError:
+            conflict("Saved review receipt integrity failed.")
+        execution = ModelExecutionRepository._contract(row)
+        processed = session.get(
+            AgentRuntimeProcessedCommandRow, (row.runtime_run_id, saved.command_id)
+        )
+        if (
+            not isinstance(execution.result, PlanningReviewResult)
+            or receipt.id != saved.id
+            or receipt.taskId != row.task_id
+            or receipt.executionId != execution_id
+            or receipt.actorId != saved.actor_id
+            or receipt.commandId != saved.command_id
+            or receipt.decision != saved.decision
+            or receipt.reviewedAt != utc(saved.created_at)
+            or receipt.resultHash != row.result_hash
+            or receipt.resultHash != saved.result_hash
+            or re.fullmatch(r"[a-f0-9]{64}", execution.executionRequestHash) is None
+            or processed is None
+            or processed.command_type != "review_result"
+            or processed.verified_actor_id != saved.actor_id
+            or re.fullmatch(r"[a-f0-9]{64}", processed.command_hash) is None
+        ):
+            conflict("Saved review receipt or command integrity failed.")
+        events = session.scalars(
+            select(AuditEventRow)
+            .where(
+                AuditEventRow.task_id == receipt.taskId,
+                AuditEventRow.event_type == "result.reviewed",
+                AuditEventRow.payload["payload"]["reviewId"].as_string() == receipt.id,
+            )
+            .limit(2)
+        ).all()
+        if (
+            len(events) != 1
+            or events[0].actor != receipt.actorId
+            or events[0].payload.get("payload")
+            != {
+                "reviewId": receipt.id,
+                "executionId": receipt.executionId,
+                "resultHash": receipt.resultHash,
+                "decision": receipt.decision,
+                "artifactId": receipt.artifactId,
+                "correctionTaskId": receipt.correctionTaskId,
+            }
+        ):
+            conflict("Saved review audit evidence changed.")
+        return ResultFeedbackTarget(
+            taskId=receipt.taskId,
+            executionId=receipt.executionId,
+            executionRequestHash=execution.executionRequestHash,
+            reviewId=receipt.id,
+            resultHash=receipt.resultHash,
+            reviewDigest=stable_hash([receipt.model_dump(mode="json"), processed.command_hash]),
+            decision=receipt.decision,
+        )
+
+    @staticmethod
+    def _feedback_id(receipt):
+        return stable_hash(["result-feedback-v1", receipt.model_dump(mode="json", exclude={"id"})])
+
+    @staticmethod
+    def _feedback_bucket(review):
+        return stable_hash(["result-feedback-review-v1", review.reviewId])
+
+    @staticmethod
+    def _feedback_pointer(receipt):
+        return {
+            "reviewId": receipt.review.reviewId,
+            "executionId": receipt.review.executionId,
+            "feedbackId": receipt.id,
+        }
+
+    def _feedback_history(self, session, target):
+        rows = session.scalars(
+            select(ImprovementRecordRow)
+            .where(
+                ImprovementRecordRow.kind == FEEDBACK_KIND,
+                ImprovementRecordRow.baseline_id == self._feedback_bucket(target),
+            )
+            .limit(MAX_REVIEW_FEEDBACK + 1)
+        ).all()
+        events = session.scalars(
+            select(AuditEventRow)
+            .where(
+                AuditEventRow.task_id == target.taskId,
+                AuditEventRow.event_type == FEEDBACK_EVENT,
+                AuditEventRow.payload["payload"]["reviewId"].as_string() == target.reviewId,
+            )
+            .limit(MAX_REVIEW_FEEDBACK + 1)
+        ).all()
+        if len(rows) != len(events) or len(rows) > MAX_REVIEW_FEEDBACK:
+            conflict("Feedback history is incomplete or exceeds its bound.")
+        records, successors, commands = {}, {}, set()
+        for row in rows:
+            try:
+                receipt = ResultFeedbackReceipt.model_validate(row.payload)
+            except ValidationError:
+                conflict("Feedback record integrity failed.")
+            if (
+                receipt.review != target
+                or row.id != receipt.id
+                or self._feedback_id(receipt) != receipt.id
+                or utc(row.created_at) != utc(receipt.recordedAt)
+                or receipt.supersedes in successors
+                or (receipt.actorId, receipt.commandId) in commands
+            ):
+                conflict("Feedback history integrity failed.")
+            records[receipt.id] = receipt
+            successors[receipt.supersedes] = receipt
+            commands.add((receipt.actorId, receipt.commandId))
+        verified = set()
+        for event in events:
+            identity = event.payload.get("payload", {}).get("feedbackId")
+            if not isinstance(identity, str) or identity in verified or identity not in records:
+                conflict("Feedback audit evidence changed.")
+            receipt = records[identity]
+            if event.actor != receipt.actorId or event.payload["payload"] != self._feedback_pointer(
+                receipt
+            ):
+                conflict("Feedback audit evidence changed.")
+            verified.add(identity)
+        history, predecessor = [], None
+        while predecessor in successors and len(history) < len(records):
+            current = successors[predecessor]
+            history.append(current)
+            predecessor = current.id
+        if len(history) != len(records):
+            conflict("Feedback history has disconnected supersession.")
+        return tuple(history)
+
+    def feedback_history(self, actor_id, execution_id):
+        with self.sessions() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                session.execute(text("BEGIN"))
+            target = self._feedback_target(session, actor_id, execution_id)
+            return ResultFeedbackHistory(
+                review=target, entries=self._feedback_history(session, target)
+            )
+
+    def record_feedback(self, actor_id, execution_id, command: RecordResultFeedback):
+        with self.task_leases._write() as session:
+            state = session.scalar(
+                select(SystemStateRow).where(SystemStateRow.id == 1).with_for_update()
+            )
+            review = self._feedback_target(session, actor_id, execution_id, review=True)
+            if command.review != review:
+                conflict("Feedback review or result changed. Refresh the exact review.")
+            history = self._feedback_history(session, review)
+            for saved in history:
+                if (saved.actorId, saved.commandId) == (actor_id, command.commandId):
+                    if saved.model_dump(include=set(RecordResultFeedback.model_fields)) != (
+                        command.model_dump()
+                    ):
+                        conflict("Feedback command ID was used for different evidence.")
+                    return saved
+            if state is None or state.emergency_stop:
+                raise DomainError("EMERGENCY_STOP_ACTIVE", "Emergency stop blocks feedback.", 423)
+            current = history[-1].id if history else None
+            if command.supersedes != current:
+                conflict("Feedback supersession requires the exact current receipt.")
+            if len(history) >= MAX_REVIEW_FEEDBACK:
+                conflict("Feedback history reached its bound.")
+            feedback = ResultFeedbackReceipt(
+                **command.model_dump(), id="0" * 64, actorId=actor_id, recordedAt=datetime.now(UTC)
+            )
+            feedback = feedback.model_copy(update={"id": self._feedback_id(feedback)})
+            session.add(
+                ImprovementRecordRow(
+                    id=feedback.id,
+                    kind=FEEDBACK_KIND,
+                    baseline_id=self._feedback_bucket(review),
+                    created_at=feedback.recordedAt,
+                    payload=feedback.model_dump(mode="json"),
+                )
+            )
+            self.task_leases._add_event(
+                session,
+                FEEDBACK_EVENT,
+                "Operator recorded structured result feedback",
+                task_id=review.taskId,
+                actor_identity_id=actor_id,
+                payload=self._feedback_pointer(feedback),
+                source="result-review",
+            )
+        self.task_leases.repository.refresh_event_cursor()
+        return feedback
 
     def artifact_content(self, actor_id, artifact_id):
         with self.sessions() as session:

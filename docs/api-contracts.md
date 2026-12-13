@@ -927,6 +927,9 @@ cleanup. Across restarts, an expired slot owned by a live process remains
 occupied until settled. `GET /api/system/status` reports slot occupancy as
 `githubObservationCapacity` when trusted observation is configured and the
 reservations can be read. The status measures slots and grants no provider rights.
+The independent `githubPublicationCapacity` field measures active branch and
+draft PR operations under the trusted publishing profile. Reading the count
+neither resolves credentials nor authorizes publication.
 
 An optional trusted `JARVIS_GITHUB_OBSERVATION_WATCH_JSON` policy enables
 background observation through the existing API scheduling lifecycle. It

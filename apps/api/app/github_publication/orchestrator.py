@@ -42,7 +42,9 @@ def metadata(plan, native_history, validation):
     return plan.task_title, body
 
 
-def advance_publication(service, actor, request, plan, *, additional_guard=None):
+def advance_publication(
+    service, actor, request, plan, *, additional_guard=None, before_effect=None
+):
     from app.self_build.commit_recovery_read import inspect_recovery
 
     journal = PublicationJournal(service)
@@ -67,15 +69,19 @@ def advance_publication(service, actor, request, plan, *, additional_guard=None)
             fail("GITHUB_NATIVE_COMMIT_CHANGED")
         with service.native.repository.sessions() as session:
             service.live(actor, request, plan, session)
-        try:
-            snapshot = journal.read(actor, plan.workspace_id, operation_id)
-        except DomainError as error:
-            if error.code != "GITHUB_PUBLICATION_NOT_FOUND":
-                raise
-            snapshot = journal.append(actor, request, operation_id, plan, "prepared", source_guard)
-        if snapshot.plan != plan:
-            fail("GITHUB_PUBLICATION_PLAN_CHANGED")
-        snapshot = journal.acknowledge(actor, request, snapshot, source_guard)
+
+        def read_current():
+            try:
+                current = journal.read(actor, plan.workspace_id, operation_id)
+            except DomainError as error:
+                if error.code != "GITHUB_PUBLICATION_NOT_FOUND":
+                    raise
+                return None
+            if current.plan != plan:
+                fail("GITHUB_PUBLICATION_PLAN_CHANGED")
+            return current
+
+        snapshot = read_current()
 
         def transition(kind, **evidence):
             nonlocal snapshot
@@ -101,6 +107,23 @@ def advance_publication(service, actor, request, plan, *, additional_guard=None)
                 or journal.checkpoint(actor, snapshot)[0] is None
             ):
                 fail("GITHUB_PUBLICATION_PROGRESS_CONFLICT")
+
+        def replay_without_io():
+            nonlocal snapshot
+            if snapshot is None or not (
+                snapshot.state == "completed"
+                or (snapshot.pr_number is not None and snapshot.state != "blocked")
+                or (
+                    snapshot.state == "blocked"
+                    and snapshot.retry_not_before is not None
+                    and datetime.now(UTC) < snapshot.retry_not_before
+                )
+            ):
+                return False
+            snapshot = journal.acknowledge(actor, request, snapshot, source_guard)
+            if snapshot.state != "completed":
+                require()
+            return True
 
         class Fence:
             def check(self, operation, request_digest):
@@ -144,8 +167,6 @@ def advance_publication(service, actor, request, plan, *, additional_guard=None)
                 ):
                     return
                 transition("resumed")
-            if snapshot.state == "completed":
-                return
             require()
             fence = Fence()
             api = GitHubPublisherAPI(
@@ -182,18 +203,38 @@ def advance_publication(service, actor, request, plan, *, additional_guard=None)
                 value = await api.ensure_draft(plan.branch, plan.commit_sha, marker, title, body)
                 transition("pr_created", pr_number=value["number"], pr_url=value["html_url"])
 
-        try:
-            asyncio.run(work())
-        except DomainError as error:
-            if snapshot.state not in {"blocked", "completed"}:
-                deadline = (
-                    (datetime.now(UTC) + timedelta(seconds=error.retry_after_seconds))
-                    .isoformat()
-                    .replace("+00:00", "Z")
-                    if isinstance(error, GitHubRetry)
-                    else None
+        if replay_without_io():
+            return snapshot
+        scope = digest(dict(repository=plan.repository_id, branch=plan.branch))
+        with service.slots.hold(scope):
+            # Another process may have completed the same scope while the
+            # original snapshot was being inspected.
+            snapshot = read_current()
+            if replay_without_io():
+                return snapshot
+            extra_authority()
+            source_guard()
+            service.require_effect(actor, request, plan)
+            extra_authority()
+            if before_effect is not None:
+                before_effect()
+            if snapshot is None:
+                snapshot = journal.append(
+                    actor, request, operation_id, plan, "prepared", source_guard
                 )
-                transition("blocked", error_code=error.code, retry_not_before=deadline)
+            snapshot = journal.acknowledge(actor, request, snapshot, source_guard)
+            try:
+                asyncio.run(work())
+            except DomainError as error:
+                if snapshot.state not in {"blocked", "completed"}:
+                    deadline = (
+                        (datetime.now(UTC) + timedelta(seconds=error.retry_after_seconds))
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                        if isinstance(error, GitHubRetry)
+                        else None
+                    )
+                    transition("blocked", error_code=error.code, retry_not_before=deadline)
         return snapshot
 
     return inspect_recovery(
