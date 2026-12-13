@@ -185,3 +185,12 @@ checkpoints and application restart. Native registration and Hyper-V transport
 observations/effects are deterministic doubles. Real key/enrollment protection,
 service deployment, host configuration, Hyper-V stop/containment and owned storage
 cleanup still require permanent-host acceptance. No live VM was controlled.
+
+### Linux service identity
+
+Each transient guest unit keeps its full journal unit name. The dynamic login
+uses the prefix `jv-` followed by the lowercase unpadded Base32 encoding of the
+same 128 bits. The resulting 29 ASCII bytes fit [systemd's strict login format](https://systemd.io/USER_NAMES/).
+The existing-account check, unit creation and telemetry comparison use that
+same login. A mismatch or a static account prevents acceptance. This mapping
+does not enroll a guest or grant execution.

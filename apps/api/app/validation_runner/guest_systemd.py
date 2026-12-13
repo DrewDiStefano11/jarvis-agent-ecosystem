@@ -6,6 +6,7 @@ module is not deployed or registered and emits no authenticated host receipts.
 It is never an alternative to the required Hyper-V VM/acceptance boundary.
 """
 
+import base64
 import json
 import os
 import re
@@ -238,6 +239,15 @@ class NativeSystemdControl:
         self.invoke("ctl", ["stop", unit], maintenance_unit=unit)
 
 
+def unit_user(unit: str) -> str:
+    """Keep all 128 identity bits within systemd's strict 31-byte login limit."""
+    if not UNIT.fullmatch(unit):
+        refuse()
+    token = unit.removeprefix("jarvis-validation-").removesuffix(".service")
+    encoded = base64.b32encode(bytes.fromhex(token)).decode("ascii").rstrip("=")
+    return "jv-" + encoded.lower()
+
+
 def unit_arguments(
     unit,
     invocation,
@@ -305,7 +315,7 @@ def unit_arguments(
     quota = max(1, disk_bytes // (len(writable) + 1))
     temporary = [f"{path}:rw,nosuid,nodev,mode=1777,size={quota}" for path in ("/tmp", *writable)]
     properties = {
-        "User": unit.removesuffix(".service"),
+        "User": unit_user(unit),
         "DynamicUser": "yes",
         "NoNewPrivileges": "yes",
         "CapabilityBoundingSet": "",
@@ -684,7 +694,7 @@ class ProtectedGuestExecutor:
         import pwd
 
         try:
-            pwd.getpwnam(unit.removesuffix(".service"))
+            pwd.getpwnam(unit_user(unit))
         except KeyError:
             pass
         else:
@@ -796,7 +806,7 @@ class ProtectedGuestExecutor:
                             )
                         ) or data["RootDirectory"] != str(self.rootfs):
                             refuse()
-                        if data["User"] != unit.removesuffix(".service"):
+                        if data["User"] != unit_user(unit):
                             refuse()
                         if (
                             not re.fullmatch("[a-f0-9]{32}", data["InvocationID"])
