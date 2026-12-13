@@ -965,6 +965,20 @@ def test_optical_source_media_fixed_filesystem_and_integrity(isolation_bundle, d
         receive_source_media(capsule, bytes(data), authority_check=lambda: None)
 
 
+def test_guest_unit_user_preserves_all_identity_bits():
+    import base64
+    import re
+
+    from app.validation_runner.guest_systemd import unit_user
+
+    for token in ("0" * 32, "f" * 32, "0" * 31 + "1", "1" + "0" * 31):
+        user = unit_user(f"jarvis-validation-{token}.service")
+        assert re.fullmatch("jv-[a-z2-7]{26}", user)
+        assert base64.b32decode(user[3:].upper() + "======").hex() == token
+    with pytest.raises(DomainError):
+        unit_user("jarvis-validation-" + "a" * 31 + ".service")
+
+
 def test_guest_unit_fixed_profile_contains_no_host_channels(isolation_bundle):
     from app.validation_runner.guest_systemd import unit_arguments
 
@@ -987,6 +1001,9 @@ def test_guest_unit_fixed_profile_contains_no_host_channels(isolation_bundle):
         disk_bytes=1073741824,
         output_paths=("apps/web/dist",),
     )
+    (user,) = [arg.split("=", 2)[2] for arg in args if arg.startswith("--property=User=")]
+    assert len(user) <= 31
+    assert "--unit=jarvis-validation-" + "a" * 32 + ".service" in args
     for property in (
         "DynamicUser=yes",
         "NoNewPrivileges=yes",
