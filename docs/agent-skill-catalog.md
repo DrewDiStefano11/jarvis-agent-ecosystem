@@ -124,6 +124,25 @@ normal planning context. Existing context token budgets, redaction, scope checks
 and system safety policy still apply. Capabilities are descriptive; existing
 task/project authorization checks remain required for actual execution.
 
+### Discover repeated planned skill demand
+
+`POST /api/catalog/skills/demand` is a local read-only endpoint. Send two to
+eight distinct `task_ids` with the same actor header used for runtime reads.
+Every selected task requires current runtime read authority, and each plan's
+frozen source permissions still apply. The service rechecks contributing plans
+and their frozen sources after collecting the catalog candidates. The endpoint
+reports capabilities required by at least two distinct current ready
+decompositions, with exact task, decomposition and version references.
+Repetition within one graph only counts once.
+
+For each capability, the response includes up to five matching enabled,
+canonical skills whose current revision was approved and comes from an
+MIT-licensed source. It sorts candidates by stable key, reports further
+matches with `candidates_truncated`, and rejects a reviewed-skill scan above
+512 entries or with malformed capability metadata. Candidate metadata includes
+the exact source revision and source hash. Skill bodies and tool requests are
+absent from the result. These records show planned demand and review status.
+
 ## Explicit operator workflow
 
 Run with the repository backend virtual environment after the normal Jarvis

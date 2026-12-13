@@ -14,8 +14,10 @@ from app.models.autonomous_worker import AutonomousWorkerStatus
 from app.models.constraints import MAX_CORRELATION_ID_LENGTH
 from app.models.context import ContextAssemblerStatus
 from app.models.development_capacity import DevelopmentCapacityStatus
+from app.models.github_publication import GitHubRequestCapacityStatus
 from app.models.host_resources import HostResourceStatus
 from app.models.inference_capacity import InferenceCapacityStatus
+from app.models.native_publication_observation import GitHubObservationCapacityStatus
 from app.models.team_selection import TeamSelectionRecord
 
 AgentStatus = Literal[
@@ -243,6 +245,12 @@ class SystemStatus(ContractModel):
     )
     hostResources: HostResourceStatus = Field(default_factory=HostResourceStatus)
     inferenceCapacity: InferenceCapacityStatus = Field(default_factory=InferenceCapacityStatus)
+    githubObservationCapacity: GitHubObservationCapacityStatus = Field(
+        default_factory=GitHubObservationCapacityStatus
+    )
+    githubPublicationCapacity: GitHubRequestCapacityStatus = Field(
+        default_factory=GitHubRequestCapacityStatus
+    )
     status: str = "healthy"
     environment: str = "development"
     apiSchemaVersion: str = "1.0"

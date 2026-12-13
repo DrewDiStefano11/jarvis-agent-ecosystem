@@ -192,6 +192,178 @@ def test_deterministic_dag_and_ready_nodes():
     assert ready_keys(graph.subtasks, frozenset({"research"})) == ["finance", "prototype"]
 
 
+def test_scoped_skill_demand_uses_live_read_authority_and_exact_reviewed_revisions(
+    app, monkeypatch
+):
+    from app.catalog.normalize import digest
+    from app.db.models import ContextAssemblyRow, IdentityPermissionRow
+    from app.models.catalog import RawDefinition, ReviewRequest
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+    from tests.test_agent_runtime_authorization import create_actor
+
+    required = ["software.backend"]
+    output = proposal([node("first", caps=required), node("second", caps=required)])
+    first, first_assembly, _ = setup(app, output, required, auto=True)
+    second, second_assembly, router = setup(app, output, required, auto=True)
+    app.state.coordinator_service.decomposition.router = router
+    actor_id = create_actor(app, "skill-demand-reader")
+    identity = app.state.identity_service
+    with identity.sessions() as session:
+        permission = session.scalar(
+            select(IdentityPermissionRow).where(IdentityPermissionRow.stable_key == "runtime.read")
+        )
+        permission_id = permission.id if permission else None
+    if permission_id is None:
+        permission_id = identity.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key="runtime.read",
+                display_name="Runtime read",
+                resource_type="task",
+                action="read",
+            ),
+        ).id
+
+    def grant(task_id, effect):
+        identity.assign_permission(
+            actor_id,
+            AssignPermissionRequest(
+                permission_id=permission_id,
+                effect=effect,
+                resource_type="task",
+                resource_id=task_id,
+            ),
+        )
+
+    approved = RawDefinition(
+        kind="skill",
+        path="plugins/backend-development/skills/api-patterns/SKILL.md",
+        text="---\nname: api-patterns\ndescription: API patterns\ntags: [software.backend]\n---\nFixture skill body.",
+    )
+    unreviewed = RawDefinition(
+        kind="skill",
+        path="plugins/backend-development/skills/service-patterns/SKILL.md",
+        text="---\nname: service-patterns\ndescription: Service patterns\ntags: [software.backend]\n---\nUnreviewed.",
+    )
+    imported = snapshot().model_copy(update={"definitions": [approved, unreviewed]})
+    catalog = app.state.catalog_service
+    catalog.import_snapshot(imported, False)
+    skill = next(
+        row for row in catalog.repository.page("skill").items if row.source_path == approved.path
+    )
+    catalog.review(
+        skill.id,
+        ReviewRequest(
+            revision_id=skill.revision_id, approved=True, reason="Reviewed exact fixture"
+        ),
+    )
+    grant(first, "allow")
+    calls = list(router.all_requests)
+    path = "/api/catalog/skills/demand"
+    headers = {"X-Jarvis-Actor-Id": actor_id}
+    scope = {"task_ids": [first, second]}
+    with TestClient(app) as client:
+        assert client.post(path, json=scope).status_code == 401
+        assert client.post(path, headers=headers, json=scope).status_code == 403
+        assert (
+            client.post(path, headers=headers, json={"task_ids": [first, first]}).status_code == 422
+        )
+        grant(second, "allow")
+        response = client.post(path, headers=headers, json=scope)
+        assert response.status_code == 200, response.text
+        expected = response.json()["data"]
+        assert "Fixture skill body" not in response.text
+
+    assert len(expected) == 1 and expected[0]["capability"] == required[0]
+    assert expected[0]["plan_evidence"] == [
+        {
+            "task_id": task_id,
+            "decomposition_id": service(app).current(task_id).id,
+            "version": 1,
+        }
+        for task_id in sorted((first, second))
+    ]
+    assert expected[0]["candidates"] == [
+        {
+            "entry_id": skill.id,
+            "stable_key": skill.stable_key,
+            "revision_id": skill.revision_id,
+            "source_repository": skill.source_repository,
+            "source_commit": skill.source_commit,
+            "source_hash": digest(approved.text),
+            "trust_status": "external_untrusted",
+        }
+    ]
+    assert not expected[0]["candidates_truncated"] and router.all_requests == calls
+
+    restarted = create_app(database_url=app.state.settings.database_url)
+    restarted.state.coordinator_service.decomposition.router = router
+    try:
+        with TestClient(restarted) as client:
+            assert client.post(path, headers=headers, json=scope).json()["data"] == expected
+            catalog = restarted.state.catalog_service
+            catalog.import_snapshot(imported.model_copy(update={"commit": "b" * 40}), False)
+            current = client.post(path, headers=headers, json=scope).json()["data"][0]
+            assert current["plan_evidence"] == expected[0]["plan_evidence"]
+            assert not current["candidates"]
+
+            source_reader = restarted.state.identity_service
+            result_permission = source_reader.create_definition(
+                "permission",
+                CreatePermissionRequest(
+                    stable_key="results.read",
+                    display_name="Result read",
+                    resource_type="task",
+                    action="read_result",
+                ),
+            )
+            earliest, later = sorted((first, second))
+            source_scope = {
+                "permission_id": result_permission.id,
+                "resource_type": "task",
+                "resource_id": later,
+            }
+            source_reader.assign_permission(
+                actor_id, AssignPermissionRequest(effect="allow", **source_scope)
+            )
+            # Seed the frozen reference shape without running or copying a result.
+            assembly_ids = {first: first_assembly, second: second_assembly}
+            with source_reader.sessions.begin() as session:
+                row = session.get(ContextAssemblyRow, assembly_ids[earliest])
+                row.payload = row.payload | {
+                    "reviewedArtifactReferences": [
+                        {
+                            "artifactId": "fixture-artifact",
+                            "sourceTaskId": later,
+                            "reviewId": "fixture-review",
+                            "executionId": "fixture-execution",
+                            "resultHash": "f" * 64,
+                        }
+                    ]
+                }
+            assert client.post(path, headers=headers, json=scope).status_code == 200
+            decomposition = restarted.state.coordinator_service.decomposition
+            original_current = decomposition.current
+
+            def revoke_first_sources_after_later_read(task_id, *, actor_id=None):
+                record = original_current(task_id, actor_id=actor_id)
+                if task_id == later:
+                    source_reader.assign_permission(
+                        actor_id, AssignPermissionRequest(effect="deny", **source_scope)
+                    )
+                return record
+
+            with monkeypatch.context() as patch:
+                patch.setattr(decomposition, "current", revoke_first_sources_after_later_read)
+                revoked = client.post(path, headers=headers, json=scope)
+            assert revoked.status_code == 403, revoked.text
+            assert revoked.json()["error"]["code"] == "RESULT_REVIEW_PERMISSION_DENIED"
+            grant(second, "deny")
+            assert client.post(path, headers=headers, json=scope).status_code == 403
+    finally:
+        restarted.state.engine.dispose()
+
+
 def test_simple_automatic_replay_restart_and_zero_authority(app):
     with app.state.repository.session_factory() as session:
         before = [

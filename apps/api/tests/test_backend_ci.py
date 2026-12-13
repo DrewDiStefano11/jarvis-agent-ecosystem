@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import psutil
@@ -241,6 +242,247 @@ def test_duration_summary_includes_setup_call_and_teardown(tmp_path, monkeypatch
     summary = json.loads((tmp_path / "timings.json").read_text())
     assert summary["files"] == {"tests/test_runtime.py": 6}
     assert summary["slowest_tests"] == [["tests/test_runtime.py::test_example", 6]]
+
+
+def diagnostic_outcome(tmp_path, *, exitstatus=0, timed_out=False, collection=False):
+    command = [sys.executable, "-m", "pytest", "tests", "--private-fixture-value=omit-me"]
+    if collection:
+        command.append("--collect-only")
+    (tmp_path / "pytest.json").write_text(
+        json.dumps(
+            {
+                "command": command,
+                "exitstatus": exitstatus,
+                "elapsed": 30,
+                "timed_out": timed_out,
+                "timeout_kind": "inactivity" if timed_out else None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def record_diagnostic_test(plugin, name, setup, call, teardown):
+    nodeid = f"tests/test_runtime.py::{name}"
+    plugin.pytest_runtest_logstart(nodeid, None)
+    for phase, outcome in zip(ci.PHASES, (setup, call, teardown), strict=True):
+        if outcome is not None:
+            plugin.record(phase=phase, nodeid=nodeid, outcome=outcome, duration=0)
+
+
+def test_diagnose_reports_failed_phases_and_distinguishes_skips(tmp_path, monkeypatch):
+    plugin, _, _ = evidence(tmp_path, monkeypatch)
+    plugin.record(phase="collected", count=5)
+    record_diagnostic_test(plugin, "test_fixture", "failed", None, "passed")
+    record_diagnostic_test(plugin, "test_assertion", "passed", "failed", "failed")
+    record_diagnostic_test(plugin, "test_setup_skip", "skipped", None, "passed")
+    record_diagnostic_test(plugin, "test_call_skip", "passed", "skipped", "passed")
+    record_diagnostic_test(plugin, "test_complete", "passed", "passed", "passed")
+    plugin.pytest_sessionfinish(None, 1)
+    diagnostic_outcome(tmp_path, exitstatus=1)
+    report = ci.diagnose(tmp_path)
+    assert report["status"] == "test_failure"
+    assert report["test_counts"] == {"passed": 1, "skipped": 2, "failed": 2}
+    assert report["failure_count"] == 3
+    assert report["failures"] == [
+        {"nodeid": "tests/test_runtime.py::test_fixture", "phase": "setup"},
+        {"nodeid": "tests/test_runtime.py::test_assertion", "phase": "call"},
+        {"nodeid": "tests/test_runtime.py::test_assertion", "phase": "teardown"},
+    ]
+    assert "omit-me" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("after_finish", [True, False])
+def test_diagnose_inactivity_with_or_without_sessionfinish(tmp_path, monkeypatch, after_finish):
+    plugin, _, namespace = evidence(tmp_path, monkeypatch)
+    plugin.record(phase="collected", count=1)
+    if after_finish:
+        record_diagnostic_test(plugin, "test_complete", "passed", "passed", "passed")
+        plugin.pytest_sessionfinish(None, 0)
+    else:
+        item = namespace(nodeid="tests/test_runtime.py::test_hung_setup")
+        plugin.pytest_runtest_logstart(item.nodeid, None)
+        plugin.pytest_runtest_setup(item)
+    diagnostic_outcome(tmp_path, exitstatus=-1, timed_out=True)
+    report = ci.diagnose(tmp_path)
+    assert report["status"] == "runner_inactivity_timeout"
+    assert report["timeout_location"] == ("after_sessionfinish" if after_finish else "setup")
+    assert report["test_counts"] is None
+    assert report["last_active_test"] == (None if after_finish else item.nodeid)
+
+
+@pytest.mark.parametrize(
+    ("defect", "status"),
+    [
+        ("partial_line", "incomplete"),
+        ("no_outcome", "incomplete"),
+        ("no_finish", "incomplete"),
+        ("omitted_execution", "incomplete"),
+        ("stale_outcome", "incomplete"),
+        ("oversize", "incomplete"),
+        ("startup_error", "abnormal_exit"),
+        ("plain_124", "abnormal_exit"),
+    ],
+)
+def test_diagnose_does_not_promote_partial_or_mismatched_evidence(
+    tmp_path, monkeypatch, defect, status
+):
+    plugin, _, _ = evidence(tmp_path, monkeypatch)
+    plugin.record(phase="collected", count=2 if defect == "omitted_execution" else 1)
+    record_diagnostic_test(plugin, "test_complete", "passed", "passed", "passed")
+    if defect != "no_finish":
+        plugin.pytest_sessionfinish(None, 0)
+    if defect == "partial_line":
+        with (tmp_path / "progress.jsonl").open("ab") as progress:
+            progress.write(b'{"phase":')
+    if defect == "oversize":
+        monkeypatch.setattr(ci, "MAX_PROGRESS_BYTES", 10)
+    if defect != "no_outcome":
+        diagnostic_outcome(
+            tmp_path, exitstatus={"startup_error": 4, "plain_124": 124}.get(defect, 0)
+        )
+    if defect == "stale_outcome":
+        timestamp = (tmp_path / "progress.jsonl").stat().st_mtime - 20
+        os.utime(tmp_path / "pytest.json", (timestamp, timestamp))
+    report = ci.diagnose(tmp_path)
+    assert report["status"] == status
+    assert report["test_counts"] is None
+    assert report["timeout_location"] is None
+    if defect == "stale_outcome":
+        assert report["issues"] == ["artifacts_inconsistent"]
+
+
+def test_diagnose_collection_only_cannot_prove_execution(tmp_path, monkeypatch):
+    plugin, _, _ = evidence(tmp_path, monkeypatch)
+    plugin.shard = "check"
+    plugin.record(phase="collected", count=25)
+    plugin.pytest_sessionfinish(None, 0)
+    diagnostic_outcome(tmp_path, collection=True)
+    report = ci.diagnose(tmp_path)
+    assert report["status"] == "collection_only"
+    assert report["collected"] == 25
+    assert report["test_counts"] is None
+
+
+def test_hosted_source_keeps_the_checked_out_tree_and_pr_head_distinct(monkeypatch):
+    from types import SimpleNamespace
+
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY_ID": "123",
+        "GITHUB_RUN_ID": "456",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_SHA": "a" * 40,
+        "JARVIS_CI_PR_HEAD_SHA": "b" * 40,
+    }
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5
+        stdout = f"{'a' * 40}\n{'c' * 40}\n" if command[1] == "rev-parse" else ""
+        return SimpleNamespace(stdout=stdout)
+
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    source = ci.capture_hosted_source(env)
+    assert source == {
+        "repository_id": 123,
+        "run_id": 456,
+        "run_attempt": 2,
+        "checkout_sha": "a" * 40,
+        "checkout_tree_sha": "c" * 40,
+        "event_sha": "a" * 40,
+        "pr_head_sha": "b" * 40,
+    }
+    assert ci.capture_hosted_source(env | {"GITHUB_RUN_ID": "bad"}) is None
+    assert ci.capture_hosted_source({}) is None
+
+    def dirty(command, **kwargs):
+        return (
+            SimpleNamespace(stdout=" M scripts/backend_ci.py\n")
+            if command[1] == "status"
+            else run(command, **kwargs)
+        )
+
+    monkeypatch.setattr(ci.subprocess, "run", dirty)
+    assert ci.capture_hosted_source(env) is None
+
+
+def test_hosted_runner_source_is_bound_to_the_flushed_progress_artifact(tmp_path, monkeypatch):
+    source = {
+        "repository_id": 123,
+        "run_id": 456,
+        "run_attempt": 2,
+        "checkout_sha": "a" * 40,
+        "checkout_tree_sha": "c" * 40,
+        "event_sha": "a" * 40,
+        "pr_head_sha": "b" * 40,
+    }
+    monkeypatch.setattr(ci, "capture_hosted_source", lambda _: source)
+    plugin, _, _ = evidence(tmp_path, monkeypatch)
+    plugin.record(phase="collected", count=1)
+    record_diagnostic_test(plugin, "test_complete", "passed", "passed", "passed")
+    plugin.pytest_sessionfinish(None, 0)
+    progress = tmp_path / "progress.jsonl"
+    original = progress.read_bytes()
+    assert (
+        ci.run_command(
+            [sys.executable, "-m", "pytest", "--version"],
+            env=dict(os.environ),
+            log=tmp_path / "pytest.log",
+            inactivity_timeout=10,
+            source=source,
+        )
+        == 0
+    )
+    receipt = json.loads((tmp_path / "pytest.json").read_text(encoding="utf-8"))
+    assert receipt["source"] == source
+    assert receipt["progress_sha256"] == sha256(original).hexdigest()
+    assert ci.diagnose(tmp_path)["source"] == source
+
+    # Simulate a structurally valid stale progress file with compatible mtimes
+    # and the same elapsed values and outcomes.
+    saved = progress.stat()
+    progress.write_bytes(original.replace(b"test_complete", b"test_other"))
+    os.utime(progress, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    report = ci.diagnose(tmp_path)
+    assert report["status"] == "incomplete"
+    assert report["source"] is None and report["test_counts"] is None
+    assert report["issues"] == ["progress_binding_unverified"]
+
+
+def test_diagnose_never_calls_an_all_skipped_shard_passing(tmp_path, monkeypatch):
+    plugin, _, _ = evidence(tmp_path, monkeypatch)
+    plugin.record(phase="collected", count=1)
+    record_diagnostic_test(plugin, "test_unavailable", "skipped", None, "passed")
+    plugin.pytest_sessionfinish(None, 0)
+    diagnostic_outcome(tmp_path)
+    report = ci.diagnose(tmp_path)
+    assert report["status"] == "all_skipped"
+    assert report["test_counts"] == {"passed": 0, "skipped": 1, "failed": 0}
+
+
+def test_diagnose_cli_is_read_only_and_passes_only_complete_execution(
+    tmp_path, monkeypatch, capsys
+):
+    def run(directory):
+        monkeypatch.setattr(
+            sys, "argv", ["backend_ci.py", "diagnose", "--artifacts", str(directory)]
+        )
+        return ci.main(), json.loads(capsys.readouterr().out)
+
+    missing = tmp_path / "missing"
+    exitstatus, report = run(missing)
+    assert exitstatus == 1 and report["status"] == "incomplete"
+    assert not missing.exists()
+    plugin, _, _ = evidence(tmp_path, monkeypatch)
+    plugin.record(phase="collected", count=1)
+    record_diagnostic_test(plugin, "test_complete", "passed", "passed", "passed")
+    plugin.pytest_sessionfinish(None, 0)
+    diagnostic_outcome(tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    exitstatus, report = run(tmp_path)
+    assert exitstatus == 0 and report["status"] == "passed"
+    assert report["test_counts"] == {"passed": 1, "skipped": 0, "failed": 0}
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
 @pytest.mark.parametrize(

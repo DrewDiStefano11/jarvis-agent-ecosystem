@@ -29,6 +29,10 @@ clients. Clients must treat malformed envelopes or sequence gaps as a reason to
 request a fresh snapshot and perform HTTP resynchronization.
 
 Immediate publication and background outbox polling share a dispatch boundary so one committed row is not concurrently republished. Corrupted envelopes consume attempts against their durable row identity and stop at the configured ceiling.
+Immediate delivery also rechecks the durable row under that boundary when
+background polling obtains it first.
+After a completed API lifespan, a new event loop creates fresh dispatcher
+synchronization primitives and reads the durable pending sequence from SQLite.
 
 Frontend duplicate detection is scoped to `eventSessionId`. A session change resets the stored sequence before evaluating the new event, so a new session's sequence-zero snapshot and subsequent low-numbered events are accepted.
 

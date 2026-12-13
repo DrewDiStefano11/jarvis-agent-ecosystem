@@ -12,8 +12,8 @@ from app.models.github_publication import PullRequestObservation
 CONCLUSIONS = {
     "success": "passed",
     "failure": "failed",
-    "timed_out": "failed",
-    "startup_failure": "failed",
+    "timed_out": "timed_out",
+    "startup_failure": "startup_failure",
     "action_required": "failed",
     "cancelled": "cancelled",
     "skipped": "skipped",

@@ -4,6 +4,7 @@ Reuses native approvals/leases, append-only audit, transactional outbox and runt
 checkpoints. No public importer, VM startup or passing execution receipt exists.
 """
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -248,6 +249,279 @@ class NativeDeliveryJournal:
                 fail(
                     "DELIVERY_CHECKPOINT_REQUIRED", "Persisted native intent needs acknowledgment."
                 )
+
+    @contextmanager
+    def _started_scope(self, intent, capsule):
+        """Hold the original native lock while checking the exact guest gate."""
+        from app.validation_runner.catalog import describe_invocations
+
+        intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
+        if intent.operation != "attach_media" or intent.capsule_digest != capsule.capsule_digest:
+            fail("DELIVERY_ATTACHMENT_REQUIRED", "Original source attachment required.")
+        detach_fields = intent.model_dump(mode="json", exclude={"effect_id"})
+        detach_fields["operation"] = "detach_media"
+        detach = NativeDeliveryIntent(
+            effect_id="delivery-" + digest(detach_fields)[:40], **detach_fields
+        )
+        with self.service.repository.leases._write() as session:
+            _, snapshot = self._fence(session, intent)
+            history = self._history(session, intent)
+            if (
+                not history
+                or history[-1].kind not in {"observed", "reconciled"}
+                or self._checkpoint(intent, history[-1])[0] is None
+                or self._history(session, detach)
+                or not snapshot.steps
+                or snapshot.steps[-1].state != "started"
+                or self.service._checkpoint(self.actor, snapshot)[0] is None
+            ):
+                fail(
+                    "DELIVERY_ATTACHMENT_REQUIRED",
+                    "A current acknowledged attachment and started gate are required.",
+                )
+            origin = self.service._entries(session, snapshot.intent.owner.task_id, self.journal_id)[
+                0
+            ]
+            if (
+                intent.registration.journal_digest != origin.entry_digest
+                or capsule.journal_digest != origin.entry_digest
+                or capsule.execution_plan != snapshot.intent.plan
+            ):
+                fail("DELIVERY_JOURNAL_CHANGED", "Original validation source changed.")
+            step = snapshot.steps[-1]
+            selected = next(
+                (
+                    item
+                    for item in describe_invocations(snapshot.intent.plan)
+                    if item.gate == step.gate
+                ),
+                None,
+            )
+            if selected is None or selected.gate == "repository_integrity":
+                fail("GUEST_COMMAND_UNAVAILABLE", "Guest gate required.")
+            verify_capsule(
+                capsule,
+                snapshot.intent.plan,
+                owner=snapshot.intent.owner,
+                journal_digest=origin.entry_digest,
+                native_inventory_digest=capsule.inventory_digest,
+            )
+            yield session, snapshot, step, selected
+
+    def preboot_files(
+        self,
+        intent,
+        capsule,
+        *,
+        provisioning,
+        enrollment_id,
+        command_key_id,
+        observation_key_id,
+        authority_check,
+    ):
+        """Return assignment bytes and slice definitions only. Never write or enroll keys."""
+        import json
+
+        from pydantic import TypeAdapter
+
+        from app.models.validation_execution import Identifier
+        from app.validation_runner.guest_systemd import accounting_units
+        from app.validation_runner.isolation import provisioning_digest
+
+        authority_check()
+        intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
+        binding = intent.registration.binding
+        if (
+            provisioning_digest(provisioning) != binding.provisioning_digest
+            or provisioning.backend != "hyper_v_vm"
+            or not binding.vm_id.int
+            or command_key_id == observation_key_id
+        ):
+            fail("GUEST_BOOT_UNAVAILABLE", "Original single-VM provisioning required.")
+        names = TypeAdapter(Identifier)
+        with self._started_scope(intent, capsule) as (_, snapshot, step, selected):
+            original = self._assignment_fields(
+                intent, snapshot, step, selected, names.validate_python(enrollment_id)
+            )
+            original["owner"] = original["owner"].model_dump(mode="json")
+            original["vm_id"] = str(binding.vm_id)
+            payload = dict(
+                preboot_binding=original,
+                provisioning_digest=binding.provisioning_digest,
+                image_digest=intent.image_digest,
+                image_byte_count=intent.image_byte_count,
+                command_key_id=names.validate_python(command_key_id),
+                observation_key_id=names.validate_python(observation_key_id),
+            )
+            raw = json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("ascii")
+            if len(raw) > 16384:
+                fail("GUEST_BOOT_UNAVAILABLE", "Oversized assignment.")
+            units = accounting_units(
+                snapshot.intent.owner, step.command_run_id, selected, provisioning.limits
+            )
+        authority_check()
+        return raw, units
+
+    def _assignment_fields(self, intent, snapshot, step, selected, enrollment_id):
+        return dict(
+            enrollment_id=enrollment_id,
+            vm_id=intent.registration.binding.vm_id,
+            owner=snapshot.intent.owner,
+            journal_id=self.journal_id,
+            started_digest=snapshot.digest,
+            capsule_digest=intent.capsule_digest,
+            execution_plan_hash=intent.execution_plan_hash,
+            command_run_id=step.command_run_id,
+            gate=step.gate,
+            invocation_digest=selected.invocation_digest,
+        )
+
+    def started_guest_binding(self, intent, capsule, *, enrollment_id, boot_id, boundary_check):
+        """Bind an acknowledged step to a separately authenticated live boot."""
+        from app.models.guest_observation import GuestCommandBinding
+        from app.validation_runner.guest_command import verify_binding
+
+        intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
+        with self._started_scope(intent, capsule) as (_, snapshot, step, selected):
+            binding = GuestCommandBinding(
+                boot_id=boot_id,
+                **self._assignment_fields(intent, snapshot, step, selected, enrollment_id),
+            )
+            if not binding.boot_id.int or not binding.vm_id.int:
+                fail("GUEST_COMMAND_UNAVAILABLE", "Concrete VM and boot identity required.")
+            verify_binding(binding, snapshot.intent.plan, capsule)
+            boundary_check(binding)
+            return binding
+
+    def exchange_started_gate(
+        self,
+        intent,
+        capsule,
+        *,
+        boot_fence,
+        boot_claim,
+        cutoff,
+        boot_key_provider,
+        boundary_check,
+        authority_check,
+        command_key_id,
+        command_key_provider,
+        observation_key_id,
+        collector,
+    ):
+        """Protected controller only. A failed exchange needs containment/reconciliation."""
+        from app.validation_journal.guest_boot import GuestBootFence
+        from app.validation_journal.guest_cutoff import CutoffClient
+        from app.validation_runner.guest_boot_proof import authenticate_boot
+        from app.validation_runner.guest_channel import NativeGuestObservationChannel
+        from app.validation_runner.guest_command import NativeGuestCommandChannel
+        from app.validation_runner.guest_evidence import GuestEvidenceCollector
+
+        if (
+            type(cutoff) is not CutoffClient
+            or type(boot_fence) is not GuestBootFence
+            or boot_fence.delivery is not self
+        ):
+            fail("GUEST_BOOT_UNAVAILABLE", "Original protected boot fence required.")
+
+        def live():
+            authority_check()
+            cutoff.check(boot_claim)
+
+        def current_boot():
+            live()
+            boot_fence.require_current(intent, capsule, boot_claim)
+            return boot_claim.deadline
+
+        current_boot()
+        enrollment_id = boot_claim.enrollment_id
+        if (
+            type(collector) is not GuestEvidenceCollector
+            or set(collector.keys) != {(enrollment_id, observation_key_id)}
+            or len({command_key_id, observation_key_id, collector.key_id}) != 3
+        ):
+            fail("GUEST_COMMAND_UNAVAILABLE", "Independent enrolled keys required.")
+        proof_key = boot_key_provider()
+        if (
+            type(proof_key) is not bytes
+            or len(proof_key) != 32
+            or not any(proof_key)
+            or proof_key
+            in (
+                command_key_provider(),
+                collector.keys[(enrollment_id, observation_key_id)],
+                collector.key_provider(),
+            )
+        ):
+            fail("GUEST_BOOT_UNAVAILABLE", "Distinct boot credentials required.")
+        proven = authenticate_boot(proof_key, boot_claim, live)
+        binding = self.started_guest_binding(
+            intent,
+            capsule,
+            enrollment_id=enrollment_id,
+            boot_id=proven.boot_id,
+            boundary_check=boundary_check,
+        )
+        if proven != binding:
+            fail("GUEST_BOOT_UNAVAILABLE", "Boot assignment differs from approved journal.")
+
+        def boundary(current):
+            if current != binding:
+                fail("GUEST_COMMAND_UNAVAILABLE", "Guest assignment changed.")
+            # This also runs inside the dispatch write lock. Never wait for
+            # a peer which must acquire that same lock here. The transport
+            # checks the independent cutoff before and throughout I/O.
+            authority_check()
+            boundary_check(current)
+
+        def key():
+            boundary(binding)
+            secret = command_key_provider()
+            observation = collector.keys[(binding.enrollment_id, observation_key_id)]
+            receipt = collector.key_provider()
+            if (
+                any(
+                    type(k) is not bytes or len(k) != 32 or not any(k)
+                    for k in (secret, observation)
+                )
+                or type(receipt) is not bytes
+                or not 32 <= len(receipt) <= 64
+                or not any(receipt)
+                or len({secret, observation, receipt, proof_key}) != 4
+                or boot_key_provider() != proof_key
+            ):
+                fail("GUEST_COMMAND_UNAVAILABLE", "Independent protected credentials required.")
+            boundary(binding)
+            return secret
+
+        context = (self.actor, self.workspace_id, self.request, self.journal_id)
+        command = self.service.dispatch_guest_command(
+            *context,
+            channel=NativeGuestCommandChannel(authority_check=live, boundary_check=boundary),
+            binding=binding,
+            capsule=capsule,
+            key_id=command_key_id,
+            key_provider=key,
+            boundary_check=boundary,
+            current_boot=current_boot,
+        )
+        boundary(binding)
+        if command.execution_deadline is None or command.binding != binding:
+            fail("GUEST_COMMAND_UNAVAILABLE", "Dispatch identity or deadline changed.")
+        channel = NativeGuestObservationChannel(
+            authority_check=live,
+            boundary_check=boundary,
+            execution_deadline=command.execution_deadline,
+        )
+        return self.service.receive_guest_observation(
+            *context,
+            channel=channel,
+            collector=collector,
+            binding=binding,
+            capsule=capsule,
+        )
 
     def claim(self, intent):
         self.require_acknowledged(intent)

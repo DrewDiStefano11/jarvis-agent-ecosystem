@@ -44,3 +44,42 @@ def observations(owner, command_run_id, selected):
         )
         for index in range(len(selected.invocations))
     )
+
+
+def frame_pair():
+    import os
+    import secrets
+    import socket
+
+    if os.name != "nt":
+        return socket.socketpair()
+    # The Windows socketpair fallback can block in accept after a failed
+    # nonblocking connect. Use real loopback streams with exclusive binds.
+    for attempt in range(16):
+        with socket.socket() as listener:
+            listener.settimeout(3)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            # Port zero can repeat the same pair in TIME_WAIT. Only after
+            # that collision, sample dynamic ports and skip unavailable ones.
+            port = 0 if not attempt else 49152 + secrets.randbelow(16384)
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError as exc:
+                if port and exc.winerror in (10013, 10048) and attempt < 15:
+                    continue
+                raise
+            listener.listen(1)
+            client = socket.socket()
+            try:
+                client.settimeout(3)
+                client.connect(listener.getsockname())
+                peer, address = listener.accept()
+                if address != client.getsockname():
+                    peer.close()
+                    raise AssertionError("Unexpected loopback peer")
+                peer.settimeout(3)
+                return peer, client
+            except BaseException as exc:
+                client.close()
+                if not isinstance(exc, OSError) or exc.winerror != 10048 or attempt == 15:
+                    raise

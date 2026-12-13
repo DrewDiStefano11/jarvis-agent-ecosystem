@@ -65,6 +65,12 @@ def policy():
     )
 
 
+def evaluation_cache_key(repository, policy_fingerprint):
+    return digest(
+        ["github-public-evaluation", repository.model_dump(mode="json"), policy_fingerprint]
+    )
+
+
 class RepositoryResearchService:
     def __init__(self, app, *, transport=None):
         self.app = app
@@ -308,7 +314,8 @@ class RepositoryResearchService:
                     )
                 ):
                     fail("RESEARCH_DISCOVERY_BINDING_REQUIRED")
-                cached = self.cached_evaluation(session, actor, scope.repository)
+                evaluation = self.cached_evaluation(session, actor, scope.repository)
+                cached = evaluation.evaluation_id if evaluation else None
             elif scope.operation == "search":
                 rows = session.scalars(
                     select(ImprovementRecordRow)
@@ -570,6 +577,14 @@ class RepositoryResearchService:
     def advance(self, actor, authority, plan_hash, approval_id):
         with self.sessions() as session:
             plan = self.plan(session, plan_hash, actor)
+            if plan.scope.operation == "evidence" and plan.cached_record_id:
+                self.read_cached_evaluation(
+                    session,
+                    actor,
+                    plan.cached_record_id,
+                    plan.scope.repository,
+                    plan.policy_fingerprint,
+                )
             completed = session.scalars(
                 select(ImprovementRecordRow)
                 .where(
@@ -642,12 +657,14 @@ class RepositoryResearchService:
         cached_evaluation = None
         response_digest = None
         if plan.cached_record_id:
-            with self.sessions() as session:
-                cached = self.load(session, plan.cached_record_id, actor)
-                if cached.kind == "research_evaluation":
-                    cached_evaluation = cached.id
-                    facts = {"cached_evaluation_id": cached.id}
-                else:
+            if plan.scope.operation == "evidence":
+                cached_evaluation = plan.cached_record_id
+                facts = {"cached_evaluation_id": cached_evaluation}
+            else:
+                with self.sessions() as session:
+                    cached = self.load(
+                        session, plan.cached_record_id, actor, kind="research_result"
+                    )
                     facts = ResearchProgress.model_validate(cached.payload).facts
             complete = True
         elif request_path is None:
@@ -744,6 +761,14 @@ class RepositoryResearchService:
         value = ResearchProgress(record_id=identifier, **body)
         with self.write() as session:
             self.approved(session, actor, authority, plan, approval_id)
+            if cached_evaluation is not None:
+                self.read_cached_evaluation(
+                    session,
+                    actor,
+                    cached_evaluation,
+                    plan.scope.repository,
+                    plan.policy_fingerprint,
+                )
             self.save(
                 session,
                 actor,
@@ -757,8 +782,49 @@ class RepositoryResearchService:
         self.checkpoint(actor, authority, plan, identifier, approval_id)
         return value
 
+    def read_cached_evaluation(self, session, actor, identifier, repository, expected_policy):
+        row = self.load(session, identifier, actor, kind="research_evaluation")
+        try:
+            value = RepositoryEvaluation.model_validate(row.payload)
+        except ValidationError:
+            fail("RESEARCH_RECORD_INVALID")
+        if (
+            row.baseline_id != evaluation_cache_key(repository, expected_policy)
+            or value.repository != repository
+            or value.evaluation_id != identifier
+            or digest(value.model_dump(mode="json", exclude={"evaluation_id"})) != identifier
+        ):
+            fail("RESEARCH_RECORD_INVALID")
+
+        evidence_row = self.load(session, value.evidence_record_id, actor, kind="research_result")
+        try:
+            evidence = ResearchProgress.model_validate(evidence_row.payload)
+        except ValidationError:
+            fail("RESEARCH_RECORD_INVALID")
+        plan = self.plan(session, evidence.plan_hash, actor)
+        evidence_body = {
+            name: item for name, item in evidence_row.payload.items() if name != "record_id"
+        }
+        if (
+            plan.policy_fingerprint != expected_policy
+            or plan.scope.repository != repository
+            or plan.scope.operation != "evidence"
+            or evidence.operation != "evidence"
+            or evidence.task_id != value.task_id
+            or plan.owner.task_id != value.task_id
+            or not evidence.complete
+            or evidence.cached_evaluation_id is not None
+            or evidence.step + 1 != github_records.steps(plan)
+            or evidence.record_id != evidence_row.id
+            or digest(["research-result-v1", evidence.plan_hash, evidence.step, evidence_body])
+            != evidence_row.id
+        ):
+            fail("RESEARCH_RECORD_INVALID")
+        return value
+
     def cached_evaluation(self, session, actor, repository):
-        key = digest(["github-public-evaluation", repository.model_dump(mode="json"), policy()])
+        expected_policy = policy()
+        key = evaluation_cache_key(repository, expected_policy)
         for offset in range(0, 256, 64):
             rows = session.scalars(
                 select(ImprovementRecordRow)
@@ -772,12 +838,12 @@ class RepositoryResearchService:
             ).all()
             for row in rows:
                 try:
-                    self.load(session, row.id, actor)
+                    return self.read_cached_evaluation(
+                        session, actor, row.id, repository, expected_policy
+                    )
                 except DomainError as error:
                     if error.code != "RESEARCH_PERMISSION_DENIED":
                         raise
-                else:
-                    return row.id
             if len(rows) < 64:
                 return None
         fail("RESEARCH_CACHE_HISTORY_LIMIT")
@@ -820,9 +886,7 @@ class RepositoryResearchService:
                 else None
             )
             if previous:
-                return RepositoryEvaluation.model_validate(
-                    self.load(session, previous, operator).payload
-                )
+                return previous
             body = {
                 "task_id": result.task_id,
                 "repository": plan.scope.repository.model_dump(mode="json"),
@@ -832,13 +896,7 @@ class RepositoryResearchService:
                 **request.model_dump(mode="json"),
                 "import_authorized": False,
             }
-            key = digest(
-                [
-                    "github-public-evaluation",
-                    plan.scope.repository.model_dump(mode="json"),
-                    policy(),
-                ]
-            )
+            key = evaluation_cache_key(plan.scope.repository, plan.policy_fingerprint)
             if result.operation == "source":
                 key = digest(["github-public-source-evaluation", plan.plan_hash, result.record_id])
             value = RepositoryEvaluation(evaluation_id="0" * 64, **body)
@@ -875,14 +933,7 @@ class RepositoryResearchService:
 
     def find_evaluation(self, actor, repository):
         with self.sessions() as session:
-            identifier = self.cached_evaluation(session, actor, repository)
-            return (
-                None
-                if identifier is None
-                else RepositoryEvaluation.model_validate(
-                    self.load(session, identifier, actor).payload
-                )
-            )
+            return self.cached_evaluation(session, actor, repository)
 
     def search_evaluations(self, actor, request):
         request = SearchEvaluations.model_validate_json(request.model_dump_json())

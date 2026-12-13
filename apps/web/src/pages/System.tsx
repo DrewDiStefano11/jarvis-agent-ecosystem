@@ -18,6 +18,8 @@ export function System() {
   const host = system?.hostResources
   const inference = worker?.inferenceMetrics
   const slots = system?.inferenceCapacity
+  const observation = system?.githubObservationCapacity
+  const publication = system?.githubPublicationCapacity
   const development = system?.developmentCapacity
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
   const demoDisabled = busy || !system || system.emergencyStop || stale
@@ -72,6 +74,23 @@ export function System() {
         <HealthRow label="Admission" value={slots?.status ?? unknown}/>
         <HealthRow label="Held / configured" value={slots?.occupiedSlots == null ? unknown : `${slots.occupiedSlots} / ${slots.maximumConcurrentRequests}`}/>
       </dl></section>
+      {observation && <section className="system-health-panel" aria-labelledby="system-observation-title">
+        <h2 id="system-observation-title">GitHub observation</h2>
+        <p>Operator reads of check and review metadata after PR delivery.</p>
+        <dl>
+          <HealthRow label="Admission" value={observation.status === 'available' ? 'Available' : observation.status === 'waiting' ? 'Waiting' : unknown}/>
+          <HealthRow label="Held / configured" value={observation.occupiedSlots == null ? unknown : `${observation.occupiedSlots} / ${observation.maximumConcurrentRequests}`}/>
+          <HealthRow label="Observed" value={date(observation.observedAt)}/>
+        </dl>
+      </section>}
+      {publication && <section className="system-health-panel" aria-labelledby="system-publication-title">
+        <h2 id="system-publication-title">GitHub publication</h2>
+        <dl>
+          <HealthRow label="Admission" value={publication.status === 'available' ? 'Available' : publication.status === 'waiting' ? 'Waiting' : unknown}/>
+          <HealthRow label="Held / configured" value={publication.occupiedSlots == null ? unknown : `${publication.occupiedSlots} / ${publication.maximumConcurrentRequests}`}/>
+          <HealthRow label="Observed" value={date(publication.observedAt)}/>
+        </dl>
+      </section>}
       <section className="system-health-panel" aria-labelledby="system-inference-title"><h2 id="system-inference-title">Native inference</h2><p>Planning and review records updated in the last 24 hours.</p><dl>
         <HealthRow label="Recorded requests" value={inference?.recordedRequestCount ?? unknown}/>
         <HealthRow label="Recorded input tokens" value={inference?.recordedInputTokens ?? unknown}/>

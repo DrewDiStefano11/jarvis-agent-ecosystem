@@ -143,7 +143,12 @@ An independent operator evaluates completed pinned evidence as `reuse`, `adapt`,
 `independent` or `reject`; reuse/adapt requires available license evidence plus
 explicit compatible-license, dependency and security decisions. The durable cache
 is bound to repository identity, commit and current policy. Both rejection and
-reuse are consulted before repeating evidence requests. All decisions retain
+reuse are consulted before repeating evidence requests. Cache hits must match the
+audited canonical decision and its complete original evidence and research plan.
+The service rechecks this proof before using or replaying a hit under the
+approved plan, and rejects a readable corrupt hit without treating it as a miss
+or sending another request. Existing decisions retain their record IDs and
+remain readable through the authorized history endpoints. All decisions retain
 `import_authorized=false`. Clone, import, dependency installation, arbitrary
 retrieval, source execution and provider activation remain unavailable.
 
@@ -202,4 +207,29 @@ Independent exact-plan approval, fixed GitHub endpoints, observed quotas and dur
 intent/checkpoints remain mandatory. Symlinks, submodules, oversized/binary content
 and changed pins refuse; sensitive content is withheld after hashing. Evaluated
 source patterns enter existing untrusted research context with no import, install
-or execution authority. No filesystem clone or external code execution is added.
+or execution authority.
+
+### Import a selected source bundle
+
+The separately enabled `JARVIS_RESEARCH_GITHUB_IMPORT_ENABLED` setting defaults to
+false. An independent native operator with current `research.github.acquire`,
+`research.github.read`, `runtime.read` and remote control permission can preview
+one to four source evaluation IDs through `POST /api/research/github/imports/preview`.
+Each evaluation must describe a checked, compatible regular file from the same
+task, repository ID, commit and original license evaluation. The plan displays
+the exact source paths, sizes, Git blob IDs and SHA-256 digests, including LICENSE.
+
+`POST /api/research/github/imports/approve` requires the same IDs and the
+displayed `expected_plan_hash`. Approval creates an immutable audited receipt
+and the SHA-256 of the exact bundle. Repeating the same approval returns the same
+receipt. The approving operator can download it at
+`GET /api/research/github/imports/{approval_id}/bundle` with current permission.
+Jarvis verifies the original evidence and stored ZIP hash again before returning
+the attachment. Emergency stop blocks the operation.
+
+The ZIP contains `JARVIS-IMPORT.json` and regular, non-executable file entries
+under `source/` with the original LICENSE. Save and inspect it in a disposable
+workspace. The endpoint makes no GitHub requests and writes no files into the
+development workspace. The protected source-plan workflow still controls any
+adaptation, validation or publication. Full repository cloning, automatic ZIP
+extraction and starting imported programs remain outside this operation.

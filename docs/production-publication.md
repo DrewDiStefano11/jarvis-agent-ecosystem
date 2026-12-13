@@ -61,6 +61,23 @@ remain false; the reader does not dispatch, approve or publish a correction.
 
 ## Durable phases
 
+`JARVIS_GITHUB_PUBLICATION_MAX_CONCURRENCY` caps active branch and draft PR
+work independently from inference and post-delivery GitHub metadata reads.
+The default is one, with a configurable range of one to sixteen. One
+active advancement owns a process-bound reservation for its repository and
+branch, including lost-acknowledgement reconciliation. Other authorized
+branches can progress when a separate slot is available.
+
+Saturation returns `GITHUB_PUBLICATION_CAPACITY_BUSY` before a queued
+publication spends a native attempt or persists a new effect intent. No
+credential or transport call occurs while waiting. The worker can defer a
+busy selection and poll other work under its original lease and deadline.
+The publication slot stays owned until I/O and local settlement finish.
+An expired timer cannot reclaim a slot while that exact process remains
+alive. After the owner has settled, any transient release failure is
+reconciled on the next acquisition. Acknowledged draft replay, historical
+reads and post-delivery observation do not consume publication capacity.
+
 The operator-facing state contract provides `preparing`, `committing`, `pushing`,
 `pr_created`, `validation_pending`, `review_pending`, `blocked` and `completed`.
 Native status establishes the actual commit position. Publication snapshots are
@@ -92,6 +109,36 @@ foreign state, authority changes and incomplete validation produce truthful
 blocked/pending results. No new source plan is inferred from a changed remote.
 
 ## Observation and evidence
+
+### Read-only profile for the stock supervisor
+
+Leave `JARVIS_GITHUB_OBSERVATION_PROFILE_JSON` empty unless the owner approves
+post-delivery GitHub reads for the permanent host. Configure the existing
+independent [remote HTTPS operator](remote-operation.md) first. The read-only
+profile takes the numeric repository ID, owner and name, approved base, allowed
+feature branch prefix, exact ordered publisher user IDs, and a Windows generic
+credential target under `Jarvis/GitHub/`. The base and prefix must satisfy the
+existing repository scope rules. For example, this fictional setting describes
+one repository and one publisher.
+
+```dotenv
+JARVIS_GITHUB_OBSERVATION_PROFILE_JSON='{"repository_id":123,"owner":"example","name":"repository","base_branch":"main","branch_prefix":"codex/","publisher_ids":[42],"credential_target":"Jarvis/GitHub/observation"}'
+```
+
+Store the GitHub credential in Windows Credential Manager under that target
+for the user running the supervisor. Limit its permissions to the reads the
+collector requires. Application settings contain the target name only. The
+broker resolves the credential when the authenticated, current task scope
+authorizes a metadata request. Composing the profile does not request the
+credential or contact GitHub. The post-delivery watch checks its own opt-in,
+operator and target grants before polling. See the [API contracts](api-contracts.md)
+for manual observation and watch receipt routes.
+
+The setting composes a separate observer. The publication APIs still require
+their trusted publication configuration and protected validation. The observer
+installs no approval, validation, push, PR modification, or hosted-CI authority.
+
+### Publication evidence
 
 One explicit observation request uses the existing bounded read-only collector
 for actual checks, protection rules, reviews and findings. It verifies the head

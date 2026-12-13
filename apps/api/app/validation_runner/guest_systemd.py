@@ -39,7 +39,7 @@ SHOW_FIELDS = (
     "ExecMainStatus",
     "ExecMainStartTimestampMonotonic",
     "ExecMainExitTimestampMonotonic",
-    "ControlGroup",
+    "Slice",
     "Result",
     "DynamicUser",
     "NoNewPrivileges",
@@ -248,6 +248,53 @@ def unit_user(unit: str) -> str:
     return "jv-" + encoded.lower()
 
 
+def unit_slice(unit: str) -> str:
+    """Top-level, invocation-specific accounting retained after service exit."""
+    if not UNIT.fullmatch(unit):
+        refuse()
+    return "jv" + unit.removeprefix("jarvis-validation-").removesuffix(".service") + ".slice"
+
+
+DEFAULT_RESERVE = 1073741824
+
+
+def invocation_unit(owner, command_run_id, selected, index):
+    token = digest(
+        [owner.model_dump(mode="json"), command_run_id, selected.invocation_digest, index]
+    )[:32]
+    return "jarvis-validation-" + token + ".service"
+
+
+def accounting_units(owner, command_run_id, selected, limits):
+    """Generate only root-owned configuration for the trusted service image."""
+    from app.models.validation_isolation import IsolationLimits
+
+    limits = IsolationLimits.model_validate(limits.model_dump(mode="json"))
+    if limits.concurrency != 1 or not selected.invocations:
+        refuse()
+    memory = min(selected.command.memory_limit_bytes, limits.memory_bytes - DEFAULT_RESERVE)
+    files = {}
+    for index in range(len(selected.invocations)):
+        name = unit_slice(invocation_unit(owner, command_run_id, selected, index))
+        if name in files:
+            refuse()
+        files[name] = (
+            "[Unit]\nDescription=Jarvis single invocation accounting\n"
+            "[Slice]\nCPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n"
+            f"CPUQuota={limits.cpu_count * 100}%\nMemoryMax={memory}\nTasksMax={limits.process_count}\n"
+        ).encode("ascii")
+    required = " ".join(sorted(files))
+    files["jarvis-validation.service.d/10-assignment.conf"] = (
+        f"[Unit]\nRequires={required}\nAfter={required}\n"
+        "[Service]\nRestart=no\n"
+        "LoadCredential=assignment.json:/etc/jarvis-validation/assignment.json\n"
+        "LoadCredential=command.key:/etc/jarvis-validation/command.key\n"
+        "LoadCredential=observation.key:/etc/jarvis-validation/observation.key\n"
+        "LoadCredential=boot.key:/etc/jarvis-validation/boot.key\n"
+    ).encode("ascii")
+    return files
+
+
 def unit_arguments(
     unit,
     invocation,
@@ -313,7 +360,9 @@ def unit_arguments(
             refuse()
         readonly.append(source_path + ":" + destination)
     quota = max(1, disk_bytes // (len(writable) + 1))
-    temporary = [f"{path}:rw,nosuid,nodev,mode=1777,size={quota}" for path in ("/tmp", *writable)]
+    temporary = [
+        f"{path}:rw,nosuid,nodev,mode=1777,size={quota}" for path in ("/scratch", *writable)
+    ]
     properties = {
         "User": unit_user(unit),
         "DynamicUser": "yes",
@@ -353,6 +402,8 @@ def unit_arguments(
         "TimeoutStopSec": "1",
     }
     args = [
+        "--slice=" + unit_slice(unit),
+        "--property=InaccessiblePaths=/tmp /var/tmp",
         "--no-block",
         "--remain-after-exit",
         "--service-type=exec",
@@ -363,12 +414,19 @@ def unit_arguments(
     args += ["--property=" + key + "=" + value for key, value in properties.items()]
     env = {
         "PATH": "/opt/jarvis/bin:/usr/bin:/bin",
-        "HOME": "/tmp",
-        "TMPDIR": "/tmp",
+        "HOME": "/scratch",
+        "TMPDIR": "/scratch",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
         **dict(invocation.environment),
     }
+    if invocation.program == "pnpm":
+        # The sealed image supplies dependencies. pnpm 11 otherwise runs an
+        # implicit install in the immutable source directory before scripts.
+        if len(readonly) != 2:
+            refuse()
+        env["pnpm_config_verify_deps_before_run"] = "false"
+        env["pnpm_config_offline"] = "true"
     args += ["--setenv=" + key + "=" + value for key, value in env.items()]
     # systemd expands percent specifiers separately from environment expansion.
     # Doubling them preserves literal catalog arguments containing percent signs.
@@ -379,13 +437,15 @@ def kernel_cgroup_metrics(unit, *, memory_bytes, process_count, cpu_count):
     """Read native cgroup-v2 state outside the candidate namespace, through FDs."""
     if not UNIT.fullmatch(unit):
         refuse()
-    root = Path("/sys/fs/cgroup/system.slice") / unit
+    root = Path("/sys/fs/cgroup") / unit_slice(unit)
     with ExitStack() as stack:
         parent = None
         for path in (*reversed(root.parents), root):
             parent = open_directory(
                 stack, path, parent=parent, leaf=path.name if parent else None, internal=True
             )
+
+        identity = os.fstat(parent.fd)
 
         def read(name):
             with open_file(parent, name, os.O_RDONLY, internal=True) as fd:
@@ -418,7 +478,7 @@ def kernel_cgroup_metrics(unit, *, memory_bytes, process_count, cpu_count):
         events = pairs(read("cgroup.events"))
         memory_events = pairs(read("memory.events"))
         pid_events = pairs(read("pids.events"))
-        return {
+        return (identity.st_dev, identity.st_ino), {
             "cpu_time_ms": number(str(cpu["usage_usec"])) // 1000,
             "peak_memory_bytes": number(read("memory.peak")),
             "populated": events["populated"],
@@ -530,6 +590,30 @@ def execution_budget_deadline(execution_deadline, maximum_seconds):
         refuse()
 
 
+def verify_frontend_inputs(capsule, pins):
+    """Compare the authenticated source inventory to independent image build pins."""
+    names = ("apps/web/package.json", "apps/web/pnpm-lock.yaml")
+    files = {item.path: item.content_digest for item in capsule.files}
+    if (
+        not isinstance(pins, tuple)
+        or len(pins) != 2
+        or any(not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{64}", pin) for pin in pins)
+        or tuple(files.get(name) for name in names) != pins
+        or any(
+            prefix + config in files
+            for prefix in ("", "apps/", "apps/web/")
+            for config in (
+                ".npmrc",
+                "pnpm-workspace.yaml",
+                "pnpm-workspace.yml",
+                ".pnpmfile.cjs",
+                ".pnpmfile.mjs",
+            )
+        )
+    ):
+        refuse()
+
+
 class ProtectedGuestExecutor:
     def __init__(
         self,
@@ -545,13 +629,15 @@ class ProtectedGuestExecutor:
         claim_execution,
         output_paths=(),
         dependencies=(),
-        reserve_guest_memory_bytes=1073741824,
+        frontend_inputs=None,
+        reserve_guest_memory_bytes=DEFAULT_RESERVE,
     ):
         self.control = control
         self.rootfs, self.source, self.spool = map(Path, (rootfs, source_root, spool_root))
         self.programs, self.limits = programs, limits
         self.guard, self.source_check, self.claim = authority_check, source_check, claim_execution
         self.output_paths, self.dependencies = output_paths, dependencies
+        self.frontend_inputs = frontend_inputs
         from app.models.validation_isolation import IsolationLimits
 
         self.limits = IsolationLimits.model_validate(limits.model_dump(mode="json"))
@@ -635,6 +721,8 @@ class ProtectedGuestExecutor:
         selected = next((item for item in groups if item.gate == gate), None)
         if selected is None or gate == "repository_integrity":
             refuse()  # Host-native source integrity needs its separate trusted gate.
+        if gate.startswith("frontend_"):
+            verify_frontend_inputs(capsule, self.frontend_inputs)
         maximum = min(self.limits.wall_seconds, selected.command.timeout_seconds)
         deadline = execution_budget_deadline(execution_deadline, maximum)
 
@@ -658,18 +746,7 @@ class ProtectedGuestExecutor:
         output = _OutputBudget(min(self.limits.output_bytes, selected.command.output_limit_bytes))
         for index, invocation in enumerate(selected.invocations):
             execution_guard()
-            unit = (
-                "jarvis-validation-"
-                + digest(
-                    [
-                        owner.model_dump(mode="json"),
-                        command_run_id,
-                        selected.invocation_digest,
-                        index,
-                    ]
-                )[:32]
-                + ".service"
-            )
+            unit = invocation_unit(owner, command_run_id, selected, index)
             observations.append(self._run(unit, invocation, selected.command, deadline, output))
         verify_linux_guest_source(self.source, capsule, authority_check=execution_guard)
         self.source_check(self.source, capsule, plan)
@@ -765,6 +842,19 @@ class ProtectedGuestExecutor:
             )
             if self.control.show(unit)["LoadState"] != "not-found":
                 refuse()
+
+            def read_accounting():
+                return kernel_cgroup_metrics(
+                    unit,
+                    memory_bytes=min(command.memory_limit_bytes, self.command_memory),
+                    process_count=self.limits.process_count,
+                    cpu_count=self.limits.cpu_count,
+                )
+
+            # Only a fresh, preprovisioned slice may own this invocation.
+            original, baseline = read_accounting()
+            if any(baseline.values()):
+                refuse()
             launched = False
             try:
                 self.guard()
@@ -786,13 +876,13 @@ class ProtectedGuestExecutor:
                             hashes[pipes.index(fd)].update(content)
                     data = self.control.show(unit)
                     if data["ExecMainExitTimestampMonotonic"] not in {"", "0"}:
-                        metrics = kernel_cgroup_metrics(
-                            unit,
-                            memory_bytes=min(command.memory_limit_bytes, self.command_memory),
-                            process_count=self.limits.process_count,
-                            cpu_count=self.limits.cpu_count,
-                        )
-                        if metrics["populated"] != 0:
+                        final, metrics = read_accounting()
+                        if (
+                            data["Slice"] != unit_slice(unit)
+                            or original != final
+                            or metrics["populated"] != 0
+                            or metrics["peak_memory_bytes"] <= 0
+                        ):
                             refuse()
                         if any(
                             data[key] != "yes"
@@ -814,8 +904,8 @@ class ProtectedGuestExecutor:
                             or int(data["ExecMainPID"]) <= 0
                         ):
                             refuse()
-                        # RemainAfterExit preserves manager and kernel counters;
-                        # stop happens only after measuring. Never inspect stdout.
+                        # The service cgroup may already be gone. The owned slice
+                        # retains the kernel counters independently of stdout.
                         self.control.stop(unit)
                         launched = False
                         # Manager-held FIFO writers close when the unit is freed.

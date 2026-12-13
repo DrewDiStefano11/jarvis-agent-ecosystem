@@ -25,6 +25,35 @@ class BacklogCandidate:
             else "gather_evidence"
         )
 
+    def repeats_exhausted_evidence(self, exhausted):
+        findings = exhausted.get((self.scope_key, self.work_kind))
+        return findings is not None and material_evidence(self.analysis, self.proposal) <= findings
+
+
+def material_evidence(analysis: Analysis, proposal: Proposal) -> set[str]:
+    """Identify cited findings independently of capture labels and collection windows."""
+    sources = {
+        (source.source_type, source.source_id, source.digest): source
+        for source in analysis.baseline.sources
+    }
+    cited = set(proposal.evidence_ids)
+    findings = set()
+    for item in analysis.baseline.observations:
+        if item.id not in cited:
+            continue
+        source = sources[item.source_type, item.source_id, item.evidence_digest]
+        measurement = item.model_dump(
+            mode="json", exclude={"id", "source_id", "evidence_digest", "timestamp"}
+        )
+        contract = source.model_dump(
+            mode="json", exclude={"source_id", "digest", "case_ids", "complete"}
+        )
+        if source.source_type == "runtime_history":
+            # Runtime collection config hashes its bounded window, not execution policy.
+            contract.pop("configuration_digest", None)
+        findings.add(digest(["improvement-material-evidence-v1", contract, measurement]))
+    return findings
+
 
 def scope_key(analysis: Analysis, proposal: Proposal) -> str:
     """Match active work across new captures without treating new evidence as approval."""

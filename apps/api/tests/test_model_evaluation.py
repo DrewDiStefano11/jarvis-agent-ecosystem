@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +17,11 @@ from app.model_evaluation.cases import (
     all_cases,
     case_by_id,
     reference_scripts,
+)
+from app.model_evaluation.comparison import (
+    MAX_ARTIFACT_BYTES,
+    ComparisonError,
+    compare_evaluation_artifacts,
 )
 from app.model_evaluation.providers import (
     EvalProvider,
@@ -247,14 +255,7 @@ async def test_installed_local_model_evaluation_when_available() -> None:
 def test_local_evaluation_cli_exit_matches_durable_case_results(
     tmp_path, monkeypatch, passing, expected
 ):
-    import importlib.util
-    import json
-    from pathlib import Path
-
-    script = Path(__file__).resolve().parents[3] / "scripts/autonomy-acceptance.py"
-    spec = importlib.util.spec_from_file_location("autonomy_cli_exit", script)
-    cli = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli)
+    cli = _load_cli()
     cases = all_cases()
     scripts = (
         reference_scripts(repetitions=1)
@@ -273,6 +274,121 @@ def test_local_evaluation_cli_exit_matches_durable_case_results(
     assert all(case["passed"] for case in evidence["cases"]) is passing
     assert evidence["inference"]["mode"] == "fixture"
     assert code == expected
+
+
+def _load_cli():
+    script = Path(__file__).resolve().parents[3] / "scripts/autonomy-acceptance.py"
+    spec = importlib.util.spec_from_file_location("autonomy_cli_exit", script)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli
+
+
+@pytest.fixture
+def benchmark_artifacts(tmp_path):
+    async def benchmark(name, scripts):
+        return await run_evaluation(ScriptedFixtureProvider(scripts, model_name=name), all_cases())
+
+    start = datetime(2026, 12, 11, tzinfo=UTC)
+    anchor = asyncio.run(benchmark("fixture-1", reference_scripts()))
+    scripts = reference_scripts()
+    scripts["capability-basic"] = ["{broken json"]
+    candidate = asyncio.run(benchmark("fixture-2", scripts))
+    return (
+        write_evaluation_json(
+            tmp_path / "baseline.json",
+            to_evidence(anchor, repo_sha="a" * 40, started_at=start, ended_at=start + timedelta(1)),
+        ),
+        write_evaluation_json(
+            tmp_path / "candidate.json",
+            to_evidence(
+                candidate, repo_sha="a" * 40, started_at=start, ended_at=start + timedelta(days=2)
+            ),
+        ),
+    )
+
+
+def test_comparison_cli_uses_case_verdicts_without_loading_providers(
+    benchmark_artifacts, monkeypatch, capsys
+):
+    cli = _load_cli()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("comparison reached live evaluation settings, Git or inference")
+
+    for name in ("Settings", "repo_sha", "build_local_provider", "run_evaluation"):
+        monkeypatch.setattr(cli, name, forbidden)
+    baseline, candidate = benchmark_artifacts
+    payload = json.loads(candidate.read_bytes())
+    payload["roles"] = {"capability_inference": {"passed": 1000}}
+    payload["metrics"]["case_pass_rate"] = 1.0
+    candidate.write_text(json.dumps(payload), encoding="utf-8")
+    assert cli.main(["compare-evaluations", str(baseline), str(candidate)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["benchmark_source_revision"] == "a" * 40
+    assert report["evaluation_schema_version"] == "1.0"
+    assert report["inference_mode"] == "fixture"
+    first, second = report["runs"]
+    assert first["provider"] == "fixture"
+    assert (first["model"], second["model"]) == ("fixture-1", "fixture-2")
+    role = EvaluationRole.CAPABILITY_INFERENCE.value
+    assert first["categories"][role]["passed_cases"] == first["categories"][role]["case_count"]
+    assert (
+        second["categories"][role]["passed_cases"] == second["categories"][role]["case_count"] - 1
+    )
+    assert set(first["categories"]) == {role.value for role in EvaluationRole}
+    for run, path in zip(report["runs"], benchmark_artifacts, strict=True):
+        expected_max = max(
+            case.latency_ms_max for case in read_evaluation_json(path).cases if case.role == role
+        )
+        assert run["categories"][role]["max_primary_latency_ms"] == expected_max
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("mode", "incompatible inference mode"),
+        ("revision", "incompatible inference mode, revision"),
+        ("bounds", "incompatible inference mode, revision or execution bounds"),
+        ("cases", "case set or category is incomplete"),
+        ("attempts", "attempt evidence is incomplete"),
+        ("latency", "invalid benchmark latency"),
+        ("schema", "unsupported evaluation schema version"),
+    ],
+)
+def test_comparison_refuses_incomparable_artifacts(benchmark_artifacts, kind, message):
+    baseline, candidate = benchmark_artifacts
+    payload = json.loads(candidate.read_bytes())
+    if kind == "mode":
+        payload["inference"]["mode"] = "installed_local"
+    elif kind == "revision":
+        payload["repo_sha"] = "b" * 40
+    elif kind == "bounds":
+        payload["bounds"]["per_call_timeout_seconds"] = 5
+    elif kind == "cases":
+        payload["cases"][-1] = payload["cases"][0]
+    elif kind == "attempts":
+        payload["cases"][0]["failure_codes"] = []
+    elif kind == "latency":
+        payload["cases"][0]["latency_ms_max"] = -1
+    else:
+        payload["schema_version"] = "99.0"
+    candidate.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ComparisonError, match=f"artifact 2: .*{message}"):
+        compare_evaluation_artifacts([baseline, candidate])
+
+
+def test_comparison_rejects_duplicate_or_oversized_artifacts(benchmark_artifacts, capsys):
+    baseline, candidate = benchmark_artifacts
+    with pytest.raises(ComparisonError, match="duplicated benchmark run"):
+        compare_evaluation_artifacts([baseline, baseline])
+    with pytest.raises(ComparisonError, match="select 2 to 8"):
+        compare_evaluation_artifacts([baseline] * 9)
+    candidate.write_bytes(b" " * (MAX_ARTIFACT_BYTES + 1))
+    assert _load_cli().main(["compare-evaluations", str(baseline), str(candidate)]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "artifact 2: file exceeds" in captured.err
 
 
 @pytest.mark.parametrize("field", ["model", "provider", "task_id", "correlation_id"])

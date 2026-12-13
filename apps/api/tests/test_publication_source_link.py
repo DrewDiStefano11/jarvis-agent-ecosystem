@@ -105,6 +105,56 @@ def test_source_link_requires_exact_native_and_mutation_provenance(monkeypatch, 
     assert linked.historical_only and not linked.mutation_authority
     assert not linked.validation_authority
 
+    from app.github_publication.deployment import configure
+    from app.models.development_publication import PublicationSourceReference
+    from tests.test_github_git_protocol import TARGET
+
+    app = NS(state=NS(self_build_native_commit_service=object()))
+    deployed = configure(app, target=TARGET, publisher_ids=(42,))
+    reader = app.state.development_publication_source_reader
+    reference = PublicationSourceReference(
+        publication_operation_id=snapshot.operation_id,
+        expected_head_sha=plan.commit_sha,
+        observation_digest=linked.observation_digest,
+    )
+    actor = NS(actor_id=plan.actor_id)
+    checked = []
+    monkeypatch.setattr(deployed, "configured", checked.append)
+    anchor = reader.read(actor, plan.workspace_id, reference)
+    assert checked and all(item == plan for item in checked)
+    assert anchor.native_checkpoint_integrity == "d" * 64
+    assert anchor.link_hash == linked.link_hash
+    assert anchor.parent_code_state_hash == linked.original_code_state_hash
+    assert anchor.observed_at == snapshot.observation.observed_at
+    assert (
+        anchor.historical_only and not anchor.mutation_authority and not anchor.validation_authority
+    )
+    with pytest.raises(DomainError) as denied:
+        reader.read(NS(actor_id="other-owner"), plan.workspace_id, reference)
+    assert denied.value.code == "GITHUB_CORRECTION_OWNER_REQUIRED"
+    with pytest.raises(DomainError):
+        reader.read(
+            actor, plan.workspace_id, reference.model_copy(update={"observation_digest": "e" * 64})
+        )
+    with monkeypatch.context() as changed:
+        snapshots = iter((snapshot, snapshot, snapshot.model_copy(update={"digest": "e" * 64})))
+        journal = source_link.PublicationJournal(deployed)
+        journal.read = lambda *args: next(snapshots)
+        changed.setattr(source_link, "PublicationJournal", lambda service: journal)
+        with pytest.raises(DomainError) as raced:
+            reader.read(actor, plan.workspace_id, reference)
+        assert raced.value.code == "GITHUB_CORRECTION_SOURCE_LINK_CHANGED"
+    with monkeypatch.context() as revoked:
+        revoked.setattr(
+            deployed, "configured", lambda plan: configure(app, target=TARGET, publisher_ids=(42,))
+        )
+        with pytest.raises(DomainError) as interrupted:
+            reader.read(actor, plan.workspace_id, reference)
+        assert interrupted.value.code == "GITHUB_PUBLICATION_PROFILE_CHANGED"
+    with pytest.raises(DomainError) as replaced:
+        reader.read(actor, plan.workspace_id, reference)
+    assert replaced.value.code == "GITHUB_PUBLICATION_PROFILE_CHANGED"
+
 
 @pytest.mark.parametrize(
     "tamper", ["head", "digest", "repository", "pr", "incomplete", "checkpoint"]

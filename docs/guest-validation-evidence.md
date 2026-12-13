@@ -194,3 +194,185 @@ same 128 bits. The resulting 29 ASCII bytes fit [systemd's strict login format](
 The existing-account check, unit creation and telemetry comparison use that
 same login. A mismatch or a static account prevents acceptance. This mapping
 does not enroll a guest or grant execution.
+
+### Single-command Linux service boundary
+
+`guest_service.serve_once` reads the fixed read-only credential mount at
+`/run/credentials/jarvis-validation.service` as root. Every ancestor must be
+root-owned and protected from group and other writes. The files must be regular,
+single-link, root-owned and mode 0400. The service requires the following inputs.
+
+- `assignment.json` holds a single original `GuestCommandBinding` in `binding`
+  and distinct `command_key_id` and `observation_key_id` fields. For a cold
+  boot, `preboot_binding` contains the same fields except `boot_id`. Only
+  the protected loader may fill that field from the current Linux kernel.
+  Mixed forms and a boot ID in the preboot record are refused.
+- `command.key`, `observation.key` and `boot.key` each contain 32 independent random bytes
+  provisioned by the trusted enrollment service. Never include any key in
+  source media, candidate roots, diagnostics, environment or logs.
+
+The binding must match the running kernel boot ID and the separately verified
+host journal. The service receives one authenticated command, uses the existing
+source-media executor, and publishes one signed observation. A lost response
+requires reconciliation. Repeated invocation cannot replace the execution claim.
+Credential provisioning, live host authority, the independently protected
+collector, deployment and physical acceptance are still required. No listener
+is registered at application startup.
+
+### Offline frontend units
+
+The fixed pnpm profile requires one read-only dependency mount at
+`/workspace/apps/web/node_modules`. The operator must pin the dependency image
+and its lockfile before authorization. The guest sets
+`pnpm_config_verify_deps_before_run=false` to prevent pnpm 11 from implicitly
+running an install on the immutable worktree. It also sets
+`pnpm_config_offline=true`. The existing network namespace, read-only source
+and output allowlist remain unchanged. Backend commands do not depend on pnpm.
+Publication still requires all mandatory gates.
+
+### Resource accounting and temporary writes
+
+The protected bootstrap must provision a fresh top-level slice named
+`jv<32 lowercase invocation hex digits>.slice` with CPU, task and memory
+accounting enabled and the same limits as its single transient unit. Retain
+the slice until the collector finishes. The executor checks its initial
+counters, device and inode, the manager's slice assignment and the final
+kernel counters. Missing or replaced accounting requires reconciliation.
+Ordinary service cgroups may disappear before exit status is collected.
+
+The root image includes an empty `/scratch` directory. The unit allocates a
+size-limited private tmpfs there, sets HOME and TMPDIR accordingly, and denies
+access to /tmp and /var/tmp. Each approved output mount consumes its own
+share of the same scratch budget. The fixed frontend profile requires exact
+package.json and pnpm-lock.yaml digests from the separately approved image
+profile in that order. Unrecognized workspace overrides are refused.
+
+### Deriving the protected guest assignment
+
+`NativeDeliveryJournal.started_guest_binding` requires the original acknowledged
+attachment observation or reconciliation, the exact embedded plan and capsule,
+the current started step and the validation checkpoint. A corresponding detach
+intent disqualifies the attachment. The VM comes from the original storage
+registration. Only the protected controller may supply the enrollment and boot
+identity and must verify them against the live guest. Revalidate on dispatch
+and receipt. The resulting assignment cannot start a VM or authorize a command.
+
+### Protected command and result exchange
+
+`NativeDeliveryJournal.exchange_started_gate` composes one previously started
+guest gate. The protected host controller must provide live authority and boot
+verification, an independently enrolled command key and a collector scoped to
+one guest observation key. The method verifies key separation, derives the
+binding from the acknowledged attachment, claims and sends once, then calls
+the existing authenticated result consumer. No startup registration is added.
+
+The result listener may become available only after the guest finishes work.
+The host may reconnect only on an explicit connection refusal before a socket
+has connected, within the original signed deadline. Each connection and frame
+share a five-second cap. Authority and boot checks continue during the wait.
+A partial frame, a lost send, expiry or revocation never causes a second
+dispatch. Recover the original journal state and apply the independently
+authorized containment procedure on uncertainty. A timeout does not free
+capacity or establish a test outcome.
+
+### Offline enrollment and media custody
+
+The protected operator configuration supplies the original registry directory
+and the independently recorded SHA-256 of `controller-enrollment-v1.json`.
+`pinned_offline_vm` holds the administrator-owned, protected record and its
+15 original files read-only during the session. It checks the provisioning
+receipt, host and VM identity, management script and stopped VM observation.
+The enrollment describes the offline baseline only. The recorded child disk
+digest is a baseline measurement. A boot controller must independently verify
+the selected disk chain and boot image immediately before each authorized start.
+
+`enrolled_source_session` also holds the original allocation and the source
+ISO through attachment and confirmed stopped-VM detachment. It requires the
+native delivery journal and current approval checks. A failure retains the
+durable effect history for reconciliation. Neither the registration nor a
+result permits deleting storage or releasing quarantined capacity.
+
+### One protected boot
+
+The controller derives the preboot assignment and accounting units from an
+acknowledged attachment and the original started journal step. The registered
+provisioning digest fixes the limits. The drop-in belongs in the separately
+reviewed systemd image. It does not supply an executable, secrets or authority.
+
+Before startup, a distinct maintenance actor needs an approved and checkpointed
+stop intent. A transactional audit and outbox claim binds the gate, attachment,
+VM, activation and maintenance approval. Its deadline reserves 155 seconds of
+the original stop window. Lost acknowledgments require reconciliation.
+
+The protected launcher must give two distinct processes the two ends of a
+private Windows message pipe, with no spare copies. The maintenance process
+runs `watch_boot` using independently opened database sessions. It checks the
+same claim, stops on loss of the controller or authority, and enforces both
+wall and monotonic deadlines. The controller checks fresh responses before
+startup and throughout I/O. Both use the same durable stop claim. An uncertain
+stop keeps capacity quarantined.
+
+The start script requires separate protected activation and a pinned service
+disk. It refuses the diagnostic child. After the command socket is listening,
+the root service answers one authenticated host challenge over Hyper-V port
+19033. The nonce and full binding must verify before command dispatch.
+This proves possession of the boot credential and binds the reported kernel
+ID to this exchange. Separate image, firmware, isolation and authority checks
+remain mandatory. No launcher, keys, activation or deployment are installed by
+importing these modules.
+
+### Protected launcher
+
+Only the isolated protected host process may call
+`guest_launcher.run_protected_gate` from an enrolled source session.
+The caller supplies a deployment-owned module function that opens the original
+maintenance assignment from protected storage in a new Windows process. It
+must construct its own engine, sessions, authorization checks and native VM
+adapter. The launcher sends the non-secret boot claim to that process at
+creation. Do not pass a session, lease token, credential, application object,
+model value or serialized request through the pipe.
+
+The parent waits for a fresh response before allowing a start. Closing the
+pipe asks the watchdog to complete its original approved stop. If the parent
+dies, pipe EOF has the same effect. If the watchdog dies, the controller uses
+the same single-claim stop service. An observed or reconciled stop is read back.
+A claimed or uncertain stop cannot be retried. The controller never kills the
+watchdog on a join timeout. A transport or watchdog failure requires
+reconciliation even if the measurement was already committed.
+
+The launcher returns only the re-read, signed measurement of the same started
+gate. A measured failure remains a failure. Deployment must still provide
+independently protected maintenance storage, the activation record, a guest
+service image, and physical acceptance before invoking the launcher.
+
+### Backend guest service
+
+The protected guest entry point is `guest_backend.serve_backend_once`.
+It requires an isolated root Python process and a protected backend profile.
+The registered provisioning digest, read-only credential assignment and
+kernel boot ID must agree. Supply the deployment's authorization and independent
+cleanup checks. This service handles only `backend_ruff` and `backend_tests`.
+
+Provision separate root-owned directories under `/srv/jarvis` for `root`,
+`source` and `spool`. Keep credentials and the service outside that root.
+The service reads the registered block device at `/dev/sr0` without mounting
+it. The preboot record fixes the source image byte count and SHA-256 digest.
+Parsing the source still requires the signed gate command. The systemd adapter
+checks the exact catalog invocation, paths, output pipes, environment and
+resource limits before launch. Stop authority is limited to the assigned units.
+
+### Startup and maintenance ordering
+
+The pinned start script and stop service must share the same protected
+directory and native policy. Both compete to create the same exclusive file
+for the durable boot claim. Maintenance can close admission before startup.
+The launcher retains its handle until Hyper-V reports Running. An interrupted
+start leaves an unresolved marker. An Off sample cannot settle that marker.
+The original stop may contain a late Running transition. Unresolved claims
+require protected reconciliation and cannot be retried or deleted.
+
+The controller checks the live VM again under inspect-only maintenance
+authority after reading the durable stop result. A stale Off observation
+cannot authorize completion. Synthetic interleavings do not establish
+physical acceptance. Verify controller loss during startup on the enrolled
+machine before enabling deployment.

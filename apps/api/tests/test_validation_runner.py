@@ -12,6 +12,7 @@ from app.validation_runner.catalog import (
     describe_invocations,
     verify_invocations,
 )
+from tests.guest_evidence_testkit import frame_pair
 
 
 def test_capsule_embeds_approved_plan_without_changing_legacy_payload(isolation_bundle):
@@ -34,8 +35,9 @@ def test_capsule_embeds_approved_plan_without_changing_legacy_payload(isolation_
     assert capsule.model_dump(mode="json") == legacy
 
 
+@pytest.mark.parametrize("via_service", [False, True])
 def test_media_context_reaches_existing_authenticated_executor(
-    isolation_bundle, tmp_path, monkeypatch
+    isolation_bundle, tmp_path, monkeypatch, via_service
 ):
     from datetime import UTC, datetime, timedelta
 
@@ -89,19 +91,39 @@ def test_media_context_reaches_existing_authenticated_executor(
 
     monkeypatch.setattr(transfer, "ensure_linux_guest_source", imported, raising=False)
     executor.execute = execute
-    signed = guest.execute_source_media_command(
-        command,
-        medium,
-        executor=executor,
-        enrollment_id=expected["enrollment_id"],
-        vm_id=expected["vm_id"],
-        boot_id=expected["boot_id"],
-        host_keys={("fixture-enrollment", "host"): b"h" * 32},
-        authority_check=lambda: None,
-        binding_check=lambda checked: None,
-        result_key_id="guest",
-        result_key_provider=lambda: b"g" * 32,
-    )
+    if via_service:
+        import json
+
+        from app.validation_runner import guest_service as service
+
+        metadata = dict(binding=expected, command_key_id="host", observation_key_id="guest")
+        enrolled = service._decode(
+            json.dumps(metadata).encode(), b"h" * 32, b"g" * 32, expected["boot_id"], b"p" * 32
+        )
+        published = []
+        monkeypatch.setattr(service, "_load", lambda: enrolled)
+        monkeypatch.setattr(service, "receive_guest_command", lambda **kw: command)
+        monkeypatch.setattr(
+            service, "publish_guest_observation", lambda value, **kw: published.append(value)
+        )
+        service.serve_once(
+            medium, executor=executor, authority_check=lambda: None, binding_check=lambda b: None
+        )
+        (signed,) = published
+    else:
+        signed = guest.execute_source_media_command(
+            command,
+            medium,
+            executor=executor,
+            enrollment_id=expected["enrollment_id"],
+            vm_id=expected["vm_id"],
+            boot_id=expected["boot_id"],
+            host_keys={("fixture-enrollment", "host"): b"h" * 32},
+            authority_check=lambda: None,
+            binding_check=lambda checked: None,
+            result_key_id="guest",
+            result_key_provider=lambda: b"g" * 32,
+        )
     collector = GuestEvidenceCollector(
         collector_id="host",
         key_id="host-receipt",
@@ -486,7 +508,7 @@ def test_native_host_command_uses_fixed_concrete_vm(isolation_bundle, monkeypatc
     command = native.seal_command(
         expected, key_id="host", key_provider=lambda: b"h" * 32, authority_check=lambda: None
     )
-    first, second = socket.socketpair()
+    first, second = frame_pair()
     calls = []
     target = (expected["vm_id"], native.SERVICE_ID)
 
@@ -556,7 +578,7 @@ def test_root_guest_command_listener_accepts_host_only(isolation_bundle, monkeyp
         key_provider=lambda: b"h" * 32,
         authority_check=lambda: None,
     )
-    first, second = socket.socketpair()
+    first, second = frame_pair()
     addresses = []
 
     class Listener:
@@ -1004,6 +1026,15 @@ def test_guest_unit_fixed_profile_contains_no_host_channels(isolation_bundle):
     (user,) = [arg.split("=", 2)[2] for arg in args if arg.startswith("--property=User=")]
     assert len(user) <= 31
     assert "--unit=jarvis-validation-" + "a" * 32 + ".service" in args
+    assert "--slice=jv" + "a" * 32 + ".slice" in args
+    assert "--property=InaccessiblePaths=/tmp /var/tmp" in args
+    assert "--setenv=TMPDIR=/scratch" in args
+    assert "--setenv=HOME=/scratch" in args
+    (temporary,) = [a for a in args if a.startswith("--property=TemporaryFileSystem=")]
+    assert temporary.removeprefix("--property=TemporaryFileSystem=") == (
+        "/scratch:rw,nosuid,nodev,mode=1777,size=536870912 "
+        "/workspace/apps/web/dist:rw,nosuid,nodev,mode=1777,size=536870912"
+    )
     for property in (
         "DynamicUser=yes",
         "NoNewPrivileges=yes",
@@ -1021,8 +1052,51 @@ def test_guest_unit_fixed_profile_contains_no_host_channels(isolation_bundle):
     ):
         assert "--property=" + property in args
     assert "--expand-environment=no" in args and "--no-block" in args
+    assert not any(arg.startswith("--setenv=pnpm_config_") for arg in args)
     assert args[-len(invocation.arguments) :] == list(invocation.arguments)
     assert not any("AF_VSOCK" in arg or "--shell" in arg for arg in args)
+
+
+@pytest.mark.parametrize("mounted", [True, False])
+def test_pnpm_requires_readonly_dependencies_without_install(mounted):
+    from app.models.validation_runner import InvocationDescription
+    from app.validation_runner.guest_systemd import unit_arguments
+
+    invocation = InvocationDescription(
+        program="pnpm", working_directory="apps/web", arguments=("test",)
+    )
+
+    def build():
+        return unit_arguments(
+            "jarvis-validation-" + "b" * 32 + ".service",
+            invocation,
+            executable="/opt/jarvis/pnpm/bin/pnpm.mjs",
+            rootfs="/srv/jarvis/rootfs",
+            source="/srv/jarvis/source",
+            stdout="/srv/jarvis/spool/stdout",
+            stderr="/srv/jarvis/spool/stderr",
+            memory_bytes=536870912,
+            process_count=32,
+            cpu_count=1,
+            timeout_seconds=30,
+            disk_bytes=67108864,
+            dependencies=(("/srv/modules", "/workspace/apps/web/node_modules"),) if mounted else (),
+        )
+
+    if not mounted:
+        with pytest.raises(DomainError):
+            build()
+        return
+    args = build()
+    assert "--setenv=pnpm_config_verify_deps_before_run=false" in args
+    assert "--setenv=pnpm_config_offline=true" in args
+    assert "--property=ProtectSystem=strict" in args
+    assert "--property=PrivateNetwork=yes" in args
+    assert (
+        "--property=BindReadOnlyPaths=/srv/jarvis/source:/workspace /srv/modules:/workspace/apps/web/node_modules"
+        in args
+    )
+    assert args[-2:] == ["/opt/jarvis/pnpm/bin/pnpm.mjs", "test"]
 
 
 @pytest.mark.parametrize("unsafe", ["/etc", "../secret", "apps/api/app", "apps/web/src"])
@@ -2925,3 +2999,113 @@ def test_native_guest_claim_cannot_overwrite_linked_files(tmp_path, link):
         with pytest.raises(DomainError):
             _persist_execution_claim(root, name, b"replacement", lambda: None)
     assert target.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("mismatch", ["none", "absent", "lock", "manifest", "extra"])
+def test_guest_frontend_inputs_bound_to_protected_image(mismatch):
+    from types import SimpleNamespace
+
+    from app.validation_runner.guest_systemd import verify_frontend_inputs
+
+    def file(name, digest):
+        return SimpleNamespace(path="apps/web/" + name, content_digest=digest)
+
+    files = [file("package.json", "a" * 64), file("pnpm-lock.yaml", "b" * 64)]
+    if mismatch == "absent":
+        files.pop()
+    if mismatch == "extra":
+        files.append(file("pnpm-workspace.yaml", "c" * 64))
+    pins = (
+        ("c" if mismatch == "manifest" else "a") * 64,
+        ("d" if mismatch == "lock" else "b") * 64,
+    )
+    capsule = SimpleNamespace(files=files)
+    if mismatch == "none":
+        verify_frontend_inputs(capsule, pins)
+        with pytest.raises(DomainError):
+            verify_frontend_inputs(capsule, None)
+    else:
+        with pytest.raises(DomainError):
+            verify_frontend_inputs(capsule, pins)
+
+
+@pytest.mark.parametrize(
+    "bad", ["../../etc", "system.slice", "jarvis-validation-" + "0" * 31 + ".service"]
+)
+def test_guest_slice_rejects_foreign_identity(bad):
+    from app.validation_runner.guest_systemd import unit_slice
+
+    with pytest.raises(DomainError):
+        unit_slice(bad)
+
+
+def test_enrolled_guest_powershell_prestart_boundaries():
+    """Evaluate only the inspected read-only preflight with synthetic Hyper-V objects."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    if os.name != "nt":
+        pytest.skip("Windows PowerShell only")
+    script = Path(__file__).resolve().parents[3] / "scripts/start-enrolled-guest.ps1"
+    executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    text = script.read_text()
+    assert text.count("Start-VM -VM $vm ") == 1
+    assert text.index("[IO.FileMode]::CreateNew") < text.index("Start-VM -VM $vm ")
+    check = (
+        "function Assert-Current {"
+        + text.split("function Assert-Current {", 1)[1].split("\n}\ntry {", 1)[0]
+        + "\n}"
+    )
+    assert "Start-VM" not in check
+    code = (
+        r"""
+$ErrorActionPreference='Stop'
+$PSModuleAutoLoadingPreference='None'
+function Get-VM { $item }
+function Get-VMFirmware { $fw }
+function Get-VMHardDiskDrive { @{Path=$osDisk} }
+function Get-VMDvdDrive { @{Path=$source} }
+function Get-VMNetworkAdapter { if ($case -eq 'network'){1} }
+function Get-VMIntegrationService { }
+function Get-VMComPort { }
+function Get-VMSnapshot { }
+function Get-VHD { $disk }
+$VmId=[Guid]::NewGuid()
+$OwnerDigest='a'*64
+$osDisk='C:\fixed\service.vhdx'
+$source='C:\fixed\source.iso'
+$base='C:\fixed\base.vhdx'
+$enrolled=@{vmName='fixed';memoryBytes=4GB;cpuCount=2;diskBytes=32GB}
+"""
+        + check
+        + r"""
+foreach($case in 'pass','network','owner','disk','firmware','order','running','capacity','expiry'){
+ $DeadlineMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+120000
+ $item=@{Name='fixed';Notes="jarvis-validation-v1:$OwnerDigest";State='Off';Generation=2;AutomaticStartAction='Nothing';AutomaticStopAction='TurnOff';CheckpointType='Disabled';AutomaticCheckpointsEnabled=$false;DynamicMemoryEnabled=$false;MemoryStartup=4GB;ProcessorCount=2}
+ $fw=@{SecureBoot='On';SecureBootTemplate='MicrosoftUEFICertificateAuthority';BootOrder=@(@{Device=@{Path=$osDisk}})}
+ $disk=@{VhdType='Differencing';ParentPath=$base;Attached=$false;Size=32GB}
+ switch($case){
+  'owner' {$item.Notes='foreign'}
+  'disk' {$disk.ParentPath='other'}
+  'firmware' {$fw.SecureBoot='Off'}
+  'order' {$fw.BootOrder[0].Device.Path=$source}
+  'running' {$item.State='Running'}
+  'capacity' {$item.MemoryStartup=8GB}
+  'expiry' {$DeadlineMs=0}
+ }
+ $ok=$false
+ try{$r=Assert-Current;$ok=($r.Name -eq 'fixed')}catch{if($case -eq 'pass'){throw}}
+ if($ok -ne ($case -eq 'pass')){throw "unexpected $case"}
+}
+'passed'
+"""
+    )
+    result = subprocess.run(
+        [str(executable), "-NoProfile", "-NonInteractive", "-Command", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert result.stdout.strip() == "passed"
