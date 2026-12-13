@@ -2,6 +2,59 @@
 
 Latest publication/recovery checkpoint: [December 3 final handoff](2026-12-03-publication-checkpoint.md).
 
+## December 11 — successor work after draft #186
+
+[Draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)
+was published with owner approval at `4f9a4da1b1ca8b7211b76aae2eae69d23e92820f`
+on `codex/post-handoff-observation-20261203`. Its tree is
+`175eb5e072d2680afa0e33411a3f6dcb6ddb6771`, and its base is the
+`codex/campaign-integration-20261203` head at `cdb06a8100d3fada0e86452b8362069d84ca5a9b`.
+[Its exact-head run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48800854877)
+had six independent successes and four backend shards in progress at the last
+checkpoint. The repaired #185 run had also completed the system shard. Both
+PRs still require the full hosted result and independent review before merge.
+Review #185 against main first. After owner merge, reconcile and retarget #186
+to current main and verify its exact CI and reviews again.
+
+The [permanent-host fixture acceptance](2026-12-11-permanent-host-transition.md)
+passed all twelve deterministic control scenarios on #186 source. It exited 2
+with all six host criteria untested, as expected. Evidence is in the local
+`.campaign-evidence/prehost-acceptance-20261211/20261211T142815Z-8c547e7ae051`
+directory of the original checkout. An initial fixture invocation using the
+temporary sandbox evidence path exited 1. Its transient logs were unavailable
+after exit, so that invocation supplies no diagnosis.
+
+The successor branch `codex/runtime-recovery-20261211` starts from the #186
+head. Read-only backup verification rejects SQLite sidecars and redirected
+backup storage. Outbox event-loop restart recovers durable events with fresh
+synchronization primitives. Bounded CI diagnosis reads completed phase
+evidence without treating all-skipped, collection-only, timeout or partial
+artifacts as passing executions. Post-delivery GitHub reads stop before
+fetching checks when the initial head differs. Existing profiles can select
+task-appropriate model assignments. Task-scoped skill demand and agent
+execution evidence use current authorization and existing retained records.
+Scheduled CI watch defaults off. A future operator can select up to eight exact
+delivery digests with a bounded expiry and task grants. Current-window receipts
+survive restart, provider cooldowns persist, and uncertain reads never resend
+in the same window. The same API lifespan owns automation and shutdown.
+Manual and scheduled improvement intake now skip retry-exhausted evidence
+recaptures while allowing materially new findings.
+
+Four integrated backend batches passed 603 tests with no skips (native 64,
+recovery/operations 237, improvement 171, and intelligence 131). Ruff passed
+and 4,681 tests collected under complete shard assignment. The frontend tree
+`5625aeaf0adfb09a38ce16ea2ee8f479596d0895` and the asset verification script
+match #186, so the 281 frontend tests, typecheck, lint and build are retained
+evidence. The native test exercises durable watch claims and review against
+actual local Git with scripted GitHub. Isolated negative controls reproduced
+the previous event-loop lock, duplicate delivery and backup replacement bugs.
+The local evidence directory is `.campaign-evidence/prehost-successor-20261211`.
+
+The [provider compatibility notes](../provider-configuration.md#public-availability-checked-december-11-2026)
+record current official public terms for the shortlisted services and local
+model candidates. Existing working adapters remain the supported path for
+verified account and exact-model evidence.
+
 ## December 11 — capacity, research and benchmark integration
 
 The reviewed post-handoff branch combines four follow-ups with protected
@@ -24,9 +77,9 @@ observation commit `45e6171d1e6a306f5b9a11303a6aa9e26374e226`.
   while preserving the declared inference mode, exact model and source identity.
   This is operator comparison. Router evidence ingestion remains outstanding.
 
-Integrated backend: 242 passed and one live-model case skipped in the lease,
+The integrated backend run had 242 passes and one live-model case skipped in the lease,
 evaluation, research and triage suite. Native observation, slot recovery,
-inference capacity and remote HTTP: 54 passed. The initial new capacity
+inference capacity and remote HTTP run passed 54 cases. The initial new capacity
 fixture failed when it restarted the same app on a second event loop. The
 corrected fixture uses a single lifespan and checks HTTP saturation plus
 ownership recovery. Ruff lint/format, 4,640-test collection with complete shard

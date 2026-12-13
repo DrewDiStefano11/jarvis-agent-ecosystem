@@ -9,6 +9,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Annotated
 from uuid import uuid4
 
@@ -159,6 +160,8 @@ async def _lifespan(app: FastAPI):
     lease_recovery_task = None
     office_recovery_task = None
     improvement_schedule_task = None
+    publication_watch_task = None
+    publication_watch_stop = Event()
     startup_completed = False
 
     async def recover_expired_task_leases() -> None:
@@ -188,20 +191,34 @@ async def _lifespan(app: FastAPI):
                     "Office reconciliation will retry after a database error."
                 )
 
-    async def schedule_improvements() -> None:
+    async def run_scheduled_work(tick, warning_message) -> None:
         while True:
             # One cycle per bounded tick; time-window identity and native claims
             # arbitrate duplicate processes and recover unfinished captures.
             try:
                 reachable, current = repository.health_probe(DATABASE_REVISION)
                 if reachable and current:
-                    await app.state.improvement_scheduler.tick()
+                    await tick()
             except (DomainError, ValueError, OSError, SQLAlchemyError, RuntimeError):
                 # No exception content: source evidence can contain sensitive data.
-                logging.getLogger(__name__).warning(
-                    "Scheduled improvement deferred; inspect operator policy and native state."
-                )
+                logging.getLogger(__name__).warning(warning_message)
             await asyncio.sleep(60)
+
+    async def tick_publication_watch() -> None:
+        pending = asyncio.create_task(
+            asyncio.to_thread(
+                app.state.native_publication_watcher.tick, stopping=publication_watch_stop.is_set
+            )
+        )
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            publication_watch_stop.set()
+            try:
+                await pending
+            except (DomainError, ValueError, OSError, SQLAlchemyError, RuntimeError):
+                logging.getLogger(__name__).warning("Scheduled publication observation stopped.")
+            raise
 
     try:
         repository.record_process_lifecycle(starting=True)
@@ -219,17 +236,37 @@ async def _lifespan(app: FastAPI):
         app.state.lease_recovery_task = lease_recovery_task
         app.state.office_recovery_task = office_recovery_task
         if settings.improvement_schedule_policy.enabled:
-            improvement_schedule_task = asyncio.create_task(schedule_improvements())
+            improvement_schedule_task = asyncio.create_task(
+                run_scheduled_work(
+                    app.state.improvement_scheduler.tick,
+                    "Scheduled improvement deferred. Inspect operator policy and native state.",
+                )
+            )
         app.state.improvement_schedule_task = improvement_schedule_task
+        if settings.native_publication_watch_policy.enabled:
+            publication_watch_task = asyncio.create_task(
+                run_scheduled_work(
+                    tick_publication_watch,
+                    "Scheduled publication observation deferred. Inspect operator policy and native state.",
+                )
+            )
+        app.state.native_publication_watch_task = publication_watch_task
         if restored_workflow_state == "recovery_required" and settings.simulator_auto_resume:
             await simulator.resume()
         startup_completed = True
         yield
     finally:
+        publication_watch_stop.set()
         if improvement_schedule_task:
             improvement_schedule_task.cancel()
             try:
                 await improvement_schedule_task
+            except asyncio.CancelledError:
+                pass
+        if publication_watch_task:
+            publication_watch_task.cancel()
+            try:
+                await publication_watch_task
             except asyncio.CancelledError:
                 pass
         if office_recovery_task:
@@ -463,6 +500,7 @@ def create_app(
     from app.result_review.native_publication_router import (
         router as native_publication_review_router,
     )
+    from app.result_review.native_publication_watch import NativePublicationWatcher
     from app.result_review.post_publication import ObservationSlots
     from app.result_review.post_publication import (
         capacity_status as github_observation_capacity_status,
@@ -471,6 +509,9 @@ def create_app(
     app.state.native_publication_review_service = NativePublicationReviewService(app)
     app.state.github_observation_slots = ObservationSlots(
         session_factory, maximum=settings.github_observation_max_concurrency
+    )
+    app.state.native_publication_watcher = NativePublicationWatcher(
+        app, settings.native_publication_watch_policy
     )
     app.include_router(native_publication_review_router, prefix="/api/results/native-publications")
     if settings.remote_control_enabled:

@@ -113,6 +113,11 @@ async def test_specialist_critic_and_synthesis_retain_native_checkpoints(app, pr
     assert all(policy.allow_remote is (mode != "local") for _, policy in observed)
     assert all(policy.prefer_local is (mode != "cloud") for _, policy in observed)
     assert all(not policy.allow_fallback for _, policy in observed)
+    assert all(
+        policy.assignment_capability
+        == (ModelCapability.REASONING if name == "independent_node_verdict" else None)
+        for name, policy in observed
+    )
 
 
 @pytest.mark.parametrize("mode", ["local", "cloud", "hybrid"])
@@ -140,6 +145,91 @@ async def test_team_assignment_uses_the_same_explicit_routing_policy(app, mode):
     assert required == ["research.market"]
     assert len(observed) == 1 and observed[0].allow_remote is (mode != "local")
     assert observed[0].prefer_local is (mode != "cloud")
+
+
+async def test_stage_assignments_bind_native_planning_intents_to_dispatched_models(app):
+    import json
+
+    from sqlalchemy import select
+
+    from app.db.models import AuditEventRow
+    from app.model_providers.contracts import ModelExecutionResponse
+    from app.model_providers.registry import ProviderRegistry
+    from app.model_providers.retry import RetryExecutor, RetryPolicy
+    from app.model_providers.router import ModelRouter
+    from app.team_selection.service import TeamSelectionService
+    from tests.test_task_decomposition import proposal
+
+    task_id, assembly_id, _ = setup(app)
+    observed = []
+    contents = {
+        "required_capabilities": {
+            "required": ["research.market"],
+            "optional": [],
+            "reasoning_summary": "Fixture capabilities",
+        },
+        "task_decomposition": proposal(),
+    }
+
+    class FreeProvider(FakeProvider):
+        def free_eligible(self, model):
+            observed.append(model)
+            return model in {"structured-fixture", "reasoning-fixture", "chat-fixture"}
+
+        async def execute(self, request):
+            self.execute_calls.append(request.model)
+            return ModelExecutionResponse(
+                provider=self.name,
+                model=request.model,
+                latency_ms=1,
+                input_tokens=1,
+                output_tokens=1,
+                total_tokens=2,
+                content=json.dumps(contents[request.output_schema.name]),
+            )
+
+    provider = FreeProvider(
+        "groq",
+        local=False,
+        capabilities=frozenset(
+            {ModelCapability.CHAT, ModelCapability.STRUCTURED_OUTPUT, ModelCapability.REASONING}
+        ),
+    )
+    router = ModelRouter(
+        ProviderRegistry([provider]),
+        RetryExecutor(RetryPolicy(maximum_attempts=1)),
+        model_assignments={
+            "groq": {
+                "chat": "chat-fixture",
+                "structured_output": "structured-fixture",
+                "reasoning": "reasoning-fixture",
+            }
+        },
+    )
+    settings = hosted_settings()
+    repository, identity = app.state.repository, app.state.identity_service
+    team = TeamSelectionService(repository, identity, router, settings=settings)
+    required, _, _ = await team._infer_capabilities(repository.get_task_durable(task_id))
+    assert required == ["research.market"]
+    decomposition = DecompositionService(repository, identity, router, settings=settings)
+    outcome = await decomposition.prepare(task_id, assembly_id)
+    assert outcome.status == "ready" and outcome.model == "reasoning-fixture"
+    expected_models = ["structured-fixture", "reasoning-fixture"]
+    assert provider.availability_calls == provider.execute_calls == expected_models
+    assert observed == ["structured-fixture"] * 2 + ["reasoning-fixture"] * 2
+    with repository.session_factory() as session:
+        intents = session.scalars(
+            select(AuditEventRow)
+            .where(
+                AuditEventRow.event_type == "planning_model.dispatch_intent",
+                AuditEventRow.task_id == task_id,
+            )
+            .order_by(AuditEventRow.sequence_number)
+        )
+        assert [
+            (intent.payload["payload"]["stage"], intent.payload["payload"]["model"])
+            for intent in intents
+        ] == [("team_selection", "structured-fixture"), ("decomposition", "reasoning-fixture")]
 
 
 @pytest.mark.parametrize("capability", [ModelCapability.CHAT, ModelCapability.CODE_GENERATION])

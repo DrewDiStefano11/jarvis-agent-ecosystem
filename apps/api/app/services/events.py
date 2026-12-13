@@ -32,6 +32,7 @@ class EventBroker:
         self.sequence = repository.sequence if repository else 0
         self.dispatcher_running = False
         self._dispatcher_task: asyncio.Task[None] | None = None
+        self._dispatcher_loop: asyncio.AbstractEventLoop | None = None
         self._dispatcher_stop = asyncio.Event()
         self._dispatch_lock = asyncio.Lock()
 
@@ -156,6 +157,10 @@ class EventBroker:
     async def _publish(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
         async with self._dispatch_lock:
             try:
+                if self.repository and not self.repository.outbox_publishable(
+                    outbox_id or event.eventId
+                ):
+                    return
                 await self._publish_unlocked(event, outbox_id)
             except OperationalError as exc:
                 if not _sqlite_writer_busy(exc):
@@ -176,50 +181,60 @@ class EventBroker:
     async def dispatch_pending(self) -> None:
         if not self.repository:
             return
-        async with self._dispatch_lock:
-            blocked_sessions = self.repository.exhausted_outbox_sessions()
-            for _ in range(1000):
-                dispatched = False
-                records = self.repository.pending_outbox_records()
-                if not records:
-                    return
-                for outbox_id, raw in records:
-                    try:
-                        event = EventEnvelope.model_validate(raw)
-                        session_id = event.eventSessionId or "legacy"
-                        runtime_ordered = event.eventType.startswith("agent_runtime.")
-                        if runtime_ordered and session_id in blocked_sessions:
-                            continue
-                        await self._publish_unlocked(event, outbox_id)
-                        dispatched = True
-                    except Exception as exc:
-                        if _sqlite_writer_busy(exc):
-                            raise
-                        if str(raw.get("eventType") or "").startswith("agent_runtime."):
-                            session_id = str(raw.get("eventSessionId") or "legacy")
-                            blocked_sessions.add(session_id)
-                        self.repository.mark_outbox(outbox_id, False, str(exc)[:500])
-                if not dispatched:
-                    return
+        try:
+            async with self._dispatch_lock:
+                await self._dispatch_pending_unlocked()
+        except OperationalError as exc:
+            if not _sqlite_writer_busy(exc):
+                raise
+
+    async def _dispatch_pending_unlocked(self) -> None:
+        blocked_sessions = self.repository.exhausted_outbox_sessions()
+        for _ in range(1000):
+            dispatched = False
+            records = self.repository.pending_outbox_records()
+            if not records:
+                return
+            for outbox_id, raw in records:
+                try:
+                    event = EventEnvelope.model_validate(raw)
+                    session_id = event.eventSessionId or "legacy"
+                    runtime_ordered = event.eventType.startswith("agent_runtime.")
+                    if runtime_ordered and session_id in blocked_sessions:
+                        continue
+                    await self._publish_unlocked(event, outbox_id)
+                    dispatched = True
+                except OperationalError:
+                    # No acknowledgement committed. Keep this row pending and
+                    # stop the batch so its ordered followers cannot overtake it.
+                    raise
+                except Exception as exc:
+                    if str(raw.get("eventType") or "").startswith("agent_runtime."):
+                        session_id = str(raw.get("eventSessionId") or "legacy")
+                        blocked_sessions.add(session_id)
+                    self.repository.mark_outbox(outbox_id, False, str(exc)[:500])
+            if not dispatched:
+                return
 
     async def start_dispatcher(self, poll_interval_ms: int) -> None:
         if self._dispatcher_task and not self._dispatcher_task.done():
             return
-        self._dispatcher_stop.clear()
+        loop = asyncio.get_running_loop()
+        if self._dispatcher_loop is not None and self._dispatcher_loop is not loop:
+            if self._dispatch_lock.locked():
+                raise RuntimeError("Previous outbox dispatch is still running")
+            self._dispatch_lock = asyncio.Lock()
+        self._dispatcher_loop = loop
+        stopped = asyncio.Event()
+        self._dispatcher_stop = stopped
         self.dispatcher_running = True
 
         async def run() -> None:
             try:
-                while not self._dispatcher_stop.is_set():
+                while not stopped.is_set():
+                    await self.dispatch_pending()
                     try:
-                        await self.dispatch_pending()
-                    except OperationalError as exc:
-                        if not _sqlite_writer_busy(exc):
-                            raise
-                    try:
-                        await asyncio.wait_for(
-                            self._dispatcher_stop.wait(), poll_interval_ms / 1000
-                        )
+                        await asyncio.wait_for(stopped.wait(), poll_interval_ms / 1000)
                     except TimeoutError:
                         pass
             finally:

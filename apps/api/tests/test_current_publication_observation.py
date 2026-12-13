@@ -59,6 +59,35 @@ def test_guarded_collection_refuses_changed_branch_inside_allowed_namespace(monk
         provider.close()
 
 
+def test_pinned_collection_stops_before_reading_checks_for_a_different_head(monkeypatch):
+    provider = client()
+    requests = []
+
+    class FixtureReader(GitHubReader):
+        def __init__(self, target, broker):
+            super().__init__(target, broker, transport=provider._client._transport)
+
+        def _request(self, method, path, **kwargs):
+            requests.append(path)
+            return super()._request(method, path, **kwargs)
+
+    monkeypatch.setattr(current, "GitHubReader", FixtureReader)
+    try:
+        with pytest.raises(DomainError) as error:
+            current.collect_guarded(
+                NS(target=TARGET, broker=Broker(), publisher_ids=(10,)),
+                12,
+                OLD,
+                lambda: None,
+                expected_branch=PR["head"]["ref"],
+                expected_head=OLD,
+            )
+        assert error.value.code == "GITHUB_PR_HEAD_CHANGED"
+        assert len(requests) == 2 and requests[-1].endswith("/pulls/12")
+    finally:
+        provider.close()
+
+
 def test_absent_credentials_refuse_before_reader_creation(monkeypatch):
     def forbidden(*args):
         pytest.fail("missing broker must never create network client")

@@ -10,9 +10,12 @@ the [acceptance matrix](../permanent-host-acceptance.md) for host verdicts.
 The integration starts with [PR #185](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/185)
 at repaired head `cdb06a8100d3fada0e86452b8362069d84ca5a9b`. Verify the
 [required run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48797378947)
-and independent review before owner merge. Review and integrate the dependent
-post-handoff observation and capacity branch separately. The installed source
-must be the approved merged revision. This file records a preparation checkpoint.
+and independent review before owner merge. Dependent
+[draft #186](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/186)
+is published at `4f9a4da1b1ca8b7211b76aae2eae69d23e92820f`.
+Review its [exact-head run](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/48800854877),
+then retarget and reconcile it after the owner merges #185. The installed
+source must be the approved merged revision. This file records preparation.
 
 ## Select the revision and preserve data
 
@@ -48,6 +51,19 @@ must be the approved merged revision. This file records a preparation checkpoint
 | CI observation and corrections | Observe checks on the actual published commit and compare current PR head, required check identity, conclusion and observation time. Keep a failed run and its focused reproducer as evidence. Proceed with a correction only when the reviewed source revision supports the applicable linkage and the operator approves its exact source and scope. Require fresh regression evidence, independent review and exact-head CI after an authorized update. Record automatic diagnosis, advance-head correction and background monitoring separately wherever unresolved. |
 | Research and improvement | Use individually approved, pinned GitHub metadata and source-reference reads. Review provenance, license, maintenance and dependency cost in the existing evaluation/Library path. Keep external content untrusted. Begin the [scheduler](../guarded-improvement-scheduler.md) with `auto_admit=false` and a scoped actor. Compare a measured baseline with a reviewed, validated result before recording improvement. Test a repeated capture, policy revocation and restart. Enable one bounded advisory admission only after that observation passes. |
 | Extended operation | Run the workload and recovery checks below before raising concurrency or claiming sustained availability. Separately approve and test current-user logon startup. For remote operation, use the dedicated [browser setup](../remote-browser-operation.md) and test separately from a second authorized device on a private network. |
+
+After a disposable PR reaches the approved delivery transition, test one
+watch target through the [watch contract](../api-contracts.md#independent-native-pr-delivery-review).
+Bind it to the exact delivered digest, current independent operator and an
+explicit expiry. Start with a single watched PR and the default five-minute
+interval. Check an observed pending run, an exact-head failed run and its
+correction evidence. Temporarily stop the API after a durable claim, then
+confirm the same watch interval starts no second request. Preserve the
+post-delivery receipt and the provider run's exact head. Use
+[`backend_ci.py diagnose`](../backend-ci.md#slow-tests-and-hang-policy) on
+authenticated, locally stored shard artifacts to distinguish test phases and
+confirmed runner inactivity. Choose fixture, product or infrastructure
+remediation only after inspecting the evidence.
 
 ## Protected execution on the permanent host
 

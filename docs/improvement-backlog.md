@@ -51,9 +51,16 @@ experiment digest, work classification and deterministic entry/task identifiers.
 
 A proposal is admitted once per baseline. Semantic scope suppresses active duplicates
 across later captures, including protected tasks under review and failed tasks
-with operator retries remaining. Completed, cancelled or retry-exhausted failed
-work can be reconsidered only through a new baseline/proposal. A blocked
-high-priority candidate does not starve independent lower-priority work.
+with operator retries remaining. Retry-exhausted failed admissions continue to
+cover the material findings they cited for the same recorded semantic scope and
+work kind. Recapturing, renaming or selecting a subset of already exhausted
+findings cannot admit another equivalent task. Cancelling after a recorded
+terminal lease failure or expiry preserves that exhausted evidence. A changed
+measurement, new finding or transition from gathering evidence to preparing a
+frozen experiment can qualify under the same admission rules. Completed or
+cancelled work without documented exhaustion can be
+reconsidered through a new baseline and proposal. A blocked high-priority
+candidate does not starve lower-priority work with new evidence.
 Failed tasks cannot bypass native retry limits through pause/resume; the explicit
 retry action is their recovery path when allowance remains.
 Active work identity uses defect category, stage, role, model, provider, metric
@@ -61,13 +68,20 @@ and inference mode, rather than capture aliases or evidence-set membership.
 Renaming or adding equivalent captures cannot create duplicate protected work.
 Legacy entry hashes remain immutable provenance; admission derives the current
 semantic identity from their persisted analyses inside the native transaction.
+Exhaustion checks use persisted evidence and the recorded current-format scope
+key. They do not rewrite legacy scope keys, compare capture timestamps or treat
+an unrelated observation outside the proposal as new evidence. Advisory
+discovery and both manual and scheduled selection use this rule. Admission
+rechecks it inside the write transaction, while a committed idempotent request
+still replays its original receipt.
 Concurrent selectors use the native SQLite write fence. The entry, queued task,
 audit, outbox and actor-scoped idempotency receipt commit together. Retrying after
 acknowledgement loss returns the original entry without creating a second task.
 
 Scans accept at most eight analyses/2,048 proposals, 2,048 admission records in the
 requested baselines and 512 active entries. Admission rechecks active capacity
-inside the write fence so competing selectors cannot exceed it. Overflow or missing linked tasks fails
+inside the write fence so competing selectors cannot exceed it. Exhaustion
+checks scan up to 512 matching historical entries. Overflow or missing linked tasks fails
 closed; pages contain at most 100 entries. SQLite admission is supported; no new
 migration or dependency is needed.
 

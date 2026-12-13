@@ -909,7 +909,8 @@ before and after network operations. Transport timeouts apply per operation.
 It works after lease release and accepted/rejected result finalization without
 restoring execution authority or reusing an expired execution approval. Output
 contains fresh bounded PR metadata and the frozen delivered commit. Both head
-readings must equal the delivered commit. Compare observed and approved base
+readings must equal the delivered commit. An initial mismatch refuses before
+fetching check or review metadata. Compare observed and approved base
 SHAs to detect base drift, and use the collection completeness and check fields
 to assess CI. A GitHub check conclusion of `timed_out` or `startup_failure` is
 recorded as reported. Both block a required check and call for investigation
@@ -926,3 +927,25 @@ cleanup. Across restarts, an expired slot owned by a live process remains
 occupied until settled. `GET /api/system/status` reports slot occupancy as
 `githubObservationCapacity` when trusted observation is configured and the
 reservations can be read. The status measures slots and grants no provider rights.
+
+An optional trusted `JARVIS_GITHUB_OBSERVATION_WATCH_JSON` policy enables
+background observation through the existing API scheduling lifecycle. It
+defaults to an empty, disabled policy. Enabled policy requires `operator_id`,
+UTC `expires_at` no more than seven days from startup, and one to eight exact
+`targets` with `workspace_id`, `publication_id` and `delivery_digest`.
+`interval_seconds` accepts 60 through 86,400 and defaults to 300. The selected
+operator must match the configured remote operator and retain direct
+`self_build.github.watch` permission on each source task in addition to
+the existing review and observation authority. Trusted publication
+configuration must already be available.
+
+The watch stores one current-window receipt per exact target. A durable
+reservation prevents another request in that window after restart or an
+uncertain acknowledgement. A provider rate response pauses scheduled reads
+for the repository until the persisted retry deadline. The receipt contains exact repository, PR, head,
+base, timestamp, completeness and check counts. The read endpoint is
+`GET /api/remote/results/native-publications/{workspace_id}/{publication_id}/watch?delivery_digest=...`.
+The existing gateway, live source checks and the active watch policy govern
+that read. A missing current receipt returns an empty data value. A receipt
+provides observation evidence and requires independent authorization for any
+subsequent correction.

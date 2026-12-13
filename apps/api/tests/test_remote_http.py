@@ -131,6 +131,62 @@ def test_native_publication_observation_uses_the_authenticated_remote_gateway(
     assert response.json()["error"]["code"] == "NATIVE_PUBLICATION_OBSERVATION_UNAVAILABLE"
     assert observed == [(operator.actor_id, "workspace-review", "publication-review", delivered)]
     assert response.headers["cache-control"] == "no-store"
+    watch_path = path.removesuffix("/observe") + "/watch"
+    query = {"delivery_digest": delivered["expected_delivery_digest"]}
+    assert client.get(watch_path, params=query).status_code == 401
+    status = client.get(watch_path, params=query, headers=headers)
+    assert status.status_code == 200 and status.json()["data"] is None
+    assert status.headers["cache-control"] == "no-store"
+
+
+def test_native_watch_lifespan_waits_for_its_own_inflight_read(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from threading import Event
+    from time import monotonic, sleep
+
+    from app.models.native_publication_watch import (
+        NativePublicationWatchPolicy,
+        NativePublicationWatchTarget,
+    )
+
+    app = create_app(database_url=f"sqlite:///{(tmp_path / 'watch-lifecycle.db').as_posix()}")
+    assert not app.state.settings.native_publication_watch_policy.enabled
+    watch_policy = NativePublicationWatchPolicy(
+        enabled=True,
+        operator_id="fixture-operator",
+        targets=(
+            NativePublicationWatchTarget(
+                workspace_id="fixture-workspace",
+                publication_id="fixture-publication",
+                delivery_digest="a" * 64,
+            ),
+        ),
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    # Exercise only lifespan coordination while the native observer is scripted.
+    app.state.settings = app.state.settings.model_copy(
+        update={"native_publication_watch_json": watch_policy.model_dump_json()}
+    )
+    entered = Event()
+    settled = Event()
+
+    def restrained_tick(*, stopping):
+        entered.set()
+        deadline = monotonic() + 5
+        while not stopping() and monotonic() < deadline:
+            sleep(0.01)
+        assert stopping()
+        settled.set()
+
+    monkeypatch.setattr(app.state.native_publication_watcher, "tick", restrained_tick)
+    with TestClient(app):
+        assert entered.wait(3)
+        assert not settled.is_set()
+        assert app.state.improvement_schedule_task is None
+        task = app.state.native_publication_watch_task
+        assert task is not None and not task.done()
+    assert settled.is_set()
+    assert task.cancelled()
 
 
 def test_https_authority_normalization_preserves_host_and_nondefault_port():

@@ -61,10 +61,21 @@ class ImprovementBacklogService:
         try:
             candidates = ordered_candidates(self.backlog.analyses(request.baseline_ids))
             admitted, active = self.backlog.admission_state(request.baseline_ids)
+            exhausted = self.backlog.exhausted_evidence(
+                {
+                    candidate.scope_key
+                    for candidate in candidates
+                    if candidate.scope_key not in active and candidate.proposal.id not in admitted
+                }
+            )
             blocked = 0
             for candidate in candidates:
                 proposal, analysis = candidate.proposal, candidate.analysis
-                if proposal.id in admitted or candidate.scope_key in active:
+                if (
+                    proposal.id in admitted
+                    or candidate.scope_key in active
+                    or candidate.repeats_exhausted_evidence(exhausted)
+                ):
                     blocked += 1
                     continue
                 entry_id = digest(
@@ -146,10 +157,11 @@ class ImprovementBacklogService:
                         ),
                     )
                 except DomainError as error:
-                    if error.code != "IMPROVEMENT_WORK_ALREADY_ADMITTED":
+                    if error.code == "IMPROVEMENT_WORK_ALREADY_ADMITTED":
+                        active.add(candidate.scope_key)
+                    elif error.code != "IMPROVEMENT_EVIDENCE_ALREADY_EXHAUSTED":
                         raise
                     blocked += 1
-                    active.add(candidate.scope_key)
                     continue
                 return result
             result = ImprovementBacklogSelection(

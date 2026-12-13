@@ -13,6 +13,7 @@ from app.decomposition.repository import DecompositionRepository, task_input
 from app.model_providers.budget import TaskBudget
 from app.model_providers.contracts import (
     MessageRole,
+    ModelCapability,
     ModelExecutionRequest,
     ModelMessage,
     ModelOutputSchema,
@@ -384,7 +385,9 @@ class DecompositionService:
             else 4096
         )
         budget = TaskBudget(maximum_requests=2, maximum_output_tokens=2 * maximum_output)
-        requirements = planning_requirements(self.settings)
+        requirements = planning_requirements(
+            self.settings, assignment_capability=ModelCapability.REASONING
+        )
         if requirements.allow_remote:
             # Each logical repair gets exactly one physical dispatch, with no retry.
             budget = TaskBudget(maximum_requests=1, maximum_output_tokens=maximum_output)

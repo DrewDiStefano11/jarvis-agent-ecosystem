@@ -11,11 +11,20 @@ from app.main import create_app
 from app.models.agent_runtime import (
     AgentRunState,
     CreateAgentRunCommand,
+    FailureClassification,
     QueueAgentRunCommand,
     RecordCheckpointCommand,
 )
 from app.models.identity import AssignPermissionRequest, CreateAgentRequest, CreatePermissionRequest
-from tests.agent_runtime_testkit import make_spec, prepare_running_run, ts
+from tests.agent_runtime_testkit import (
+    complete_attempt,
+    create_run,
+    fail_attempt,
+    make_spec,
+    prepare_running_run,
+    ts,
+)
+from tests.test_agent_runtime_authorization import create_actor, ensure_permissions, grant
 from tests.test_persistence import database_url
 
 RUNTIME_PERMISSION_KEYS = (
@@ -158,6 +167,114 @@ def test_runtime_api_persists_events_audit_outbox_and_restarts(tmp_path) -> None
             ][0]["command_id"]
             == "cmd-create-sql"
         )
+
+
+def test_execution_evidence_keeps_exact_task_scope_and_survives_restart(tmp_path, monkeypatch):
+    url = database_url(tmp_path / "runtime-evidence.db")
+    path = "/api/agent-runtime/agents/agent-1/execution-evidence"
+    app = create_app(delay_ms=1, database_url=url)
+    with TestClient(app) as client:
+        permissions = ensure_permissions(app)
+        actor = create_actor(app, "runtime-evidence-reader")
+        grant(app, actor, permissions, "runtime.read", task_id="task-1")
+        grant(app, actor, permissions, "runtime.read", task_id="task-empty")
+        headers = {"X-Jarvis-Actor-Id": actor}
+        service = app.state.agent_runtime_service
+        completed = prepare_running_run(service, run_id="run-evidence-completed")
+        complete_attempt(
+            service, "run-evidence-completed", expected_run_version=completed.snapshot.version
+        )
+        failed = prepare_running_run(service, run_id="run-evidence-failed")
+        fail_attempt(
+            service,
+            "run-evidence-failed",
+            expected_run_version=failed.snapshot.version,
+            second=8,
+            detail="Suppressed provider detail",
+            category=FailureClassification.PROVIDER,
+        )
+        prepare_running_run(service, run_id="run-evidence-inflight")
+        create_run(
+            service,
+            specification=make_spec(run_id="run-evidence-other-task", task_id="task-hidden"),
+        )
+        create_run(
+            service,
+            specification=make_spec(run_id="run-evidence-other-agent", agent_id="agent-other"),
+        )
+
+        def unexpected_query(*args, **kwargs):
+            raise AssertionError("Evidence enumeration preceded authorization of every task.")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service.repository, "query_runs", unexpected_query)
+            denied = client.post(
+                path, json={"task_ids": ["task-1", "task-hidden"]}, headers=headers
+            )
+            assert denied.status_code == 403
+            assert denied.json()["error"]["code"] == "runtime_permission_denied"
+            assert "data" not in denied.json()
+            invalid = client.post(path, json={"task_ids": ["task-1", "task-1"]}, headers=headers)
+            assert invalid.status_code == 422
+
+        scope = {"task_ids": ["task-1", "task-empty"]}
+        response = client.post(path, json=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        evidence = response.json()["data"]
+        assert evidence == {
+            "agent_id": "agent-1",
+            **scope,
+            "run_count": 3,
+            "attempt_count": 3,
+            "attempts_by_state": {"succeeded": 1, "failed": 1, "running": 1},
+            "attempts_by_failure_category": {"provider": 1},
+            "finished_attempt_duration": {
+                "sample_count": 2,
+                "minimum_ms": 2000,
+                "maximum_ms": 5000,
+            },
+        }
+
+        empty = client.post(path, json={"task_ids": ["task-empty"]}, headers=headers)
+        assert empty.status_code == 200
+        assert empty.json()["data"] == {
+            "agent_id": "agent-1",
+            "task_ids": ["task-empty"],
+            "run_count": 0,
+            "attempt_count": 0,
+            "attempts_by_state": {},
+            "attempts_by_failure_category": {},
+            "finished_attempt_duration": {
+                "sample_count": 0,
+                "minimum_ms": None,
+                "maximum_ms": None,
+            },
+        }
+        with monkeypatch.context() as patch:
+            patch.setattr("app.agent_runtime.service.MAX_EVIDENCE_RUNS", 2)
+            overflow = client.post(path, json=scope, headers=headers)
+            assert overflow.status_code == 409
+            assert overflow.json()["error"]["code"] == "runtime_evidence_limit"
+            assert "data" not in overflow.json()
+
+    restarted_app = create_app(delay_ms=1, database_url=url)
+    with TestClient(restarted_app) as restarted:
+        response = restarted.post(path, json=scope, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["data"] == evidence
+        repository = restarted_app.state.agent_runtime_repository
+        query_runs = repository.query_runs
+
+        def suspended_reader(query):
+            page = query_runs(query)
+            restarted_app.state.identity_service.transition(actor, "suspended")
+            return page
+
+        monkeypatch.setattr(repository, "query_runs", suspended_reader)
+        suspended = restarted.post(path, json={"task_ids": ["task-1"]}, headers=headers)
+        assert suspended.status_code == 403
+        assert suspended.json()["error"]["code"] == "runtime_permission_denied"
+        assert "data" not in suspended.json()
 
 
 def test_runtime_sql_concurrent_identical_command_replays_once(tmp_path) -> None:

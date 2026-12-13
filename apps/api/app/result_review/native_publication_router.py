@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.agent_runtime.authorization import RuntimeActorContext
 from app.core.errors import DomainError
@@ -16,7 +16,11 @@ from app.models.native_publication_review import (
     NativePublicationReviewReceipt,
     ReviewNativePublicationCommand,
 )
-from app.models.self_build import Identifier
+from app.models.native_publication_watch import (
+    NativePublicationWatchReceipt,
+    NativePublicationWatchTarget,
+)
+from app.models.self_build import Digest, Identifier
 from app.remote_control.router import actor as authenticated_operator
 
 router = APIRouter(tags=["native PR delivery review"])
@@ -47,6 +51,25 @@ def observe(
     from app.result_review.post_publication import observe as collect
 
     return TypedApiResponse(data=collect(request.app, actor, workspace_id, publication_id, body))
+
+
+@router.get(
+    "/{workspace_id}/{publication_id}/watch",
+    response_model=TypedApiResponse[NativePublicationWatchReceipt | None],
+)
+def watch_receipt(
+    workspace_id: Identifier,
+    publication_id: Identifier,
+    delivery_digest: Annotated[Digest, Query()],
+    request: Request,
+    actor: Operator,
+):
+    target = NativePublicationWatchTarget(
+        workspace_id=workspace_id, publication_id=publication_id, delivery_digest=delivery_digest
+    )
+    return TypedApiResponse(
+        data=request.app.state.native_publication_watcher.current(actor, target)
+    )
 
 
 @router.get(

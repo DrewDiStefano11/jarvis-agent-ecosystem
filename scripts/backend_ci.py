@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import math
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 API = ROOT / "apps" / "api"
 MANIFEST = ROOT / "scripts" / "backend_ci_shards.json"
 SHARDS = ("runtime", "autonomy", "models", "system")
+PHASES = ("setup", "call", "teardown")
+OUTCOMES = ("passed", "skipped", "failed")
+MAX_PROGRESS_BYTES = 8 * 1024 * 1024
+MAX_PROGRESS_RECORDS = 80_000
+MAX_FAILURES_SHOWN = 32
 
 
 def load_shards(api: Path = API, manifest: Path = MANIFEST) -> dict[str, list[str]]:
@@ -239,11 +247,256 @@ def verify_coverage(artifacts: Path) -> int:
     return 0
 
 
+def read_diagnostic_artifact(path: Path, maximum: int) -> tuple[bytes, int]:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Expected a regular artifact file")
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        data = source.read(maximum + 1)
+        after = os.fstat(source.fileno())
+    if (
+        len(data) > maximum
+        or before.st_size != len(data)
+        or before.st_mtime_ns != after.st_mtime_ns
+        or after.st_size != before.st_size
+    ):
+        raise ValueError("Artifact exceeds its bound or changed while reading")
+    return data, after.st_mtime_ns
+
+
+def nonnegative_seconds(value) -> bool:
+    return (
+        type(value) in (int, float)
+        and 0 <= value <= sys.float_info.max
+        and math.isfinite(value)
+    )
+
+
+def read_runner(artifacts: Path) -> tuple[dict, int]:
+    data, modified = read_diagnostic_artifact(artifacts / "pytest.json", 65_536)
+    outcome = json.loads(data)
+    if not isinstance(outcome, dict):
+        raise TypeError("Expected a runner outcome object")
+    command = outcome.get("command")
+    timed_out = outcome.get("timed_out")
+    if (
+        not isinstance(command, list)
+        or command[1:3] != ["-m", "pytest"]
+        or not all(isinstance(arg, str) for arg in command)
+        or type(outcome.get("exitstatus")) is not int
+        or type(timed_out) is not bool
+        or outcome.get("timeout_kind") != ("inactivity" if timed_out else None)
+        or not nonnegative_seconds(outcome.get("elapsed"))
+    ):
+        raise ValueError("Invalid pytest runner outcome")
+    return outcome, modified
+
+
+class ShardProgress:
+    def __init__(self) -> None:
+        self.shard = None
+        self.elapsed = 0
+        self.collected = None
+        self.exitstatus = None
+        self.nodeid = None
+        self.pending = None
+        self.reports: dict[str, str] = {}
+        self.seen: set[str] = set()
+        self.counts = dict.fromkeys(OUTCOMES, 0)
+        self.failures: list[dict[str, str]] = []
+        self.failure_count = 0
+
+    def record(self, record) -> None:
+        if not isinstance(record, dict) or self.exitstatus is not None:
+            raise ValueError("Invalid progress record")
+        shard, elapsed, phase = (
+            record.get(key) for key in ("shard", "elapsed", "phase")
+        )
+        if (
+            shard not in (*SHARDS, "check")
+            or (self.shard is not None and shard != self.shard)
+            or not nonnegative_seconds(elapsed)
+            or elapsed < self.elapsed
+        ):
+            raise ValueError("Inconsistent progress sequence")
+        self.shard, self.elapsed = shard, elapsed
+        if phase == "collected":
+            count = record.get("count")
+            if self.collected is not None or type(count) is not int or count < 0:
+                raise ValueError("Invalid collection count")
+            self.collected = count
+            return
+        if phase == "sessionfinish":
+            exitstatus = record.get("exitstatus")
+            if type(exitstatus) is not int or not 0 <= exitstatus <= 5:
+                raise ValueError("Invalid pytest session status")
+            self.exitstatus = exitstatus
+            return
+        nodeid = record.get("nodeid")
+        if (
+            self.shard == "check"
+            or self.collected is None
+            or not isinstance(nodeid, str)
+            or not 1 <= len(nodeid) <= 4096
+        ):
+            raise ValueError("Invalid test identity")
+        if phase == "start":
+            if (
+                self.nodeid is not None
+                or nodeid in self.seen
+                or len(self.seen) >= self.collected
+            ):
+                raise ValueError("Unexpected test start")
+            self.seen.add(nodeid)
+            self.nodeid = nodeid
+            self.reports.clear()
+            return
+        setup = self.reports.get("setup")
+        expected = (
+            "setup"
+            if setup is None
+            else "call"
+            if setup == "passed" and "call" not in self.reports
+            else "teardown"
+        )
+        if nodeid != self.nodeid or self.pending not in (None, expected):
+            raise ValueError("Unexpected test phase")
+        if phase == expected + "_start" and self.pending is None:
+            self.pending = expected
+            return
+        outcome = record.get("outcome")
+        if phase != expected or outcome not in OUTCOMES:
+            raise ValueError("Unexpected phase report")
+        self.pending = None
+        self.reports[phase] = outcome
+        if outcome == "failed":
+            self.failure_count += 1
+            if len(self.failures) < MAX_FAILURES_SHOWN:
+                self.failures.append({"nodeid": nodeid, "phase": phase})
+        if phase == "teardown":
+            # These are per-test phase outcomes, rather than pytest's terminal
+            # totals. The plugin does not distinguish an xfail from a skip.
+            values = self.reports.values()
+            result = next(
+                outcome for outcome in reversed(OUTCOMES) if outcome in values
+            )
+            self.counts[result] += 1
+            self.nodeid = None
+
+
+def diagnose(artifacts: Path) -> dict:
+    """Summarize bounded runner and flushed phase artifacts without editing them."""
+    runner, runner_modified, progress_modified = None, None, None
+    progress = ShardProgress()
+    issues = []
+    try:
+        runner, runner_modified = read_runner(artifacts)
+    except FileNotFoundError:
+        issues.append("runner_artifact_missing")
+    except (OSError, TypeError, ValueError, RecursionError):
+        issues.append("runner_artifact_invalid")
+    try:
+        data, progress_modified = read_diagnostic_artifact(
+            artifacts / "progress.jsonl", MAX_PROGRESS_BYTES
+        )
+        for index, line in enumerate(io.BytesIO(data)):
+            if (
+                index >= MAX_PROGRESS_RECORDS
+                or len(line) > 16_384
+                or not line.endswith(b"\n")
+            ):
+                raise ValueError("Invalid progress record length")
+            progress.record(json.loads(line))
+    except FileNotFoundError:
+        issues.append("progress_artifact_missing")
+    except (OSError, ValueError, RecursionError):
+        issues.append("progress_artifact_invalid")
+
+    mode = None
+    if runner is not None:
+        mode = "collection" if "--collect-only" in runner["command"] else "execution"
+        if progress_modified is not None and (
+            progress_modified > runner_modified
+            or progress.elapsed > runner["elapsed"]
+            or (
+                progress.shard is not None
+                and (progress.shard == "check") != (mode == "collection")
+            )
+        ):
+            issues.append("artifacts_inconsistent")
+            # They may be from separate attempts. Do not attribute either
+            # attempt's status or phase evidence to the other.
+            runner, progress = None, ShardProgress()
+    timeout_location = None
+    counts = None
+    if runner is not None and runner["timed_out"]:
+        status = "runner_inactivity_timeout"
+        timeout_location = (
+            "unknown"
+            if issues
+            else "after_sessionfinish"
+            if progress.exitstatus is not None
+            else progress.pending or "before_sessionfinish"
+        )
+    elif issues or runner is None:
+        status = "incomplete"
+    elif runner["exitstatus"] not in (0, 1) or (
+        progress.exitstatus is not None and runner["exitstatus"] != progress.exitstatus
+    ):
+        status = "abnormal_exit"
+    elif (
+        progress.exitstatus is None
+        or progress.collected is None
+        or progress.nodeid is not None
+    ):
+        status = "incomplete"
+    elif mode == "collection":
+        status = "collection_only" if progress.exitstatus == 0 else "abnormal_exit"
+    elif (
+        not progress.collected
+        or sum(progress.counts.values()) != progress.collected
+        or bool(progress.counts["failed"]) != bool(progress.exitstatus)
+    ):
+        status = "incomplete"
+    else:
+        counts = progress.counts
+        if counts["failed"]:
+            status = "test_failure"
+        elif not counts["passed"]:
+            status = "all_skipped"
+        else:
+            status = "passed"
+
+    return {
+        "status": status,
+        "mode": mode,
+        "shard": progress.shard,
+        "runner_exitstatus": runner["exitstatus"] if runner is not None else None,
+        "session_exitstatus": progress.exitstatus,
+        "timeout_location": timeout_location,
+        "last_active_test": progress.nodeid,
+        "last_active_phase": progress.pending,
+        "collected": progress.collected,
+        "test_counts": counts,
+        "failure_count": progress.failure_count,
+        "failures": progress.failures,
+        "issues": issues,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("shard", choices=(*SHARDS, "check", "migrations", "verify"))
+    parser.add_argument(
+        "shard", choices=(*SHARDS, "check", "migrations", "verify", "diagnose")
+    )
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
+    if args.shard == "diagnose":
+        if args.artifacts is None:
+            parser.error("diagnose requires --artifacts")
+        report = diagnose(args.artifacts)
+        print(json.dumps(report, ensure_ascii=True))
+        return 0 if report["status"] == "passed" else 1
     artifacts = (
         args.artifacts or ROOT / ".local" / "backend-ci" / args.shard
     ).resolve()
@@ -264,6 +517,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix=f"jarvis-ci-{args.shard}-") as directory:
         command = pytest_command(files, artifacts, collect=args.shard == "check")
         command.append(f"--basetemp={Path(directory) / 'pytest'}")
+        # A reused directory must not mix a previous invocation's completed
+        # evidence with a failure before this invocation starts recording.
+        (artifacts / "pytest.json").write_text("", encoding="utf-8")
+        (artifacts / "progress.jsonl").write_text("", encoding="utf-8")
         return run_command(
             command, env=env, log=artifacts / "pytest.log", inactivity_timeout=1500
         )
