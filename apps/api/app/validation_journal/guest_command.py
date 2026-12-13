@@ -77,6 +77,7 @@ def dispatch(
     key_id,
     key_provider,
     boundary_check,
+    current_boot=None,
 ):
     if type(channel) is not NativeGuestCommandChannel:
         fail("GUEST_COMMAND_UNAVAILABLE", "Protected native command channel required.")
@@ -91,7 +92,12 @@ def dispatch(
     with service.repository.sessions() as session:
         execution_deadline = _native_deadline(service, request, expected, snapshot, session)
 
+    if current_boot is not None:
+        execution_deadline = min(execution_deadline, current_boot())
+
     def guard():
+        if current_boot is not None and current_boot() < execution_deadline:
+            fail("GUEST_BOOT_UNAVAILABLE", "Boot authority shortened.")
         current, checked = prepare(
             service, actor, workspace_id, request, journal_id, binding=expected
         )

@@ -8,7 +8,8 @@ import json
 import os
 import socket
 import sys
-from time import monotonic
+from datetime import UTC, datetime
+from time import monotonic, sleep
 from uuid import UUID
 
 from app.core.errors import DomainError
@@ -121,7 +122,8 @@ def _send(connection, payload, deadline, guard):
 class NativeGuestObservationChannel:
     """Host read only; exact VM from protected binding, fixed result service."""
 
-    def __init__(self, *, authority_check, boundary_check):
+    def __init__(self, *, authority_check, boundary_check, execution_deadline=None):
+        self.execution_deadline = execution_deadline
         self.guard, self.boundary = authority_check, boundary_check
         if not callable(self.guard) or not callable(self.boundary):
             refuse()
@@ -155,23 +157,52 @@ class NativeGuestObservationChannel:
                 self.guard()
                 self.boundary(binding)
 
-            deadline = _deadline(5)
+            target = (str(binding.vm_id), SERVICE_ID)
+            return self._receive_once(target, binding, guard)
+        except (OSError, ValueError, TypeError):
+            refuse()
+
+    def _receive_once(self, target, binding, guard):
+        # Guest only listens once work finishes. Retry a refused connection
+        # before any exchange, never a frame, partial read or uncertain connect.
+        end = self.execution_deadline
+        if end is not None:
+            if not isinstance(end, datetime) or end.tzinfo is None:
+                refuse()
+            seconds = (end - datetime.now(UTC)).total_seconds()
+            if not 0 < seconds <= 3600:
+                refuse()
+            limit = monotonic() + seconds
+        else:
+            limit = _deadline(5)
+
+        def current():
+            guard()
+            if end is not None and datetime.now(UTC) >= end:
+                refuse()
+
+        while True:
+            _remaining(limit, current)
             with socket.socket(
                 socket.AF_HYPERV, socket.SOCK_STREAM, socket.HV_PROTOCOL_RAW
             ) as connection:
-                connection.settimeout(_remaining(deadline, guard))
-                target = (str(binding.vm_id), SERVICE_ID)
-                connection.connect(target)
-                if tuple(connection.getpeername()) != target:
-                    refuse()
-                value = _receive(connection, deadline, guard)
-                observed = SignedGuestObservation.model_validate(value)
-                if observed.binding != binding:
-                    refuse()
-                _remaining(deadline, guard)
-                return observed
-        except (OSError, ValueError, TypeError):
-            refuse()
+                deadline = min(limit, _deadline(5))
+                connection.settimeout(_remaining(deadline, current))
+                try:
+                    connection.connect(target)
+                except ConnectionRefusedError:
+                    if end is None:
+                        refuse()
+                else:
+                    if tuple(connection.getpeername()) != target:
+                        refuse()
+                    value = _receive(connection, deadline, current)
+                    observed = SignedGuestObservation.model_validate(value)
+                    if observed.binding != binding:
+                        refuse()
+                    _remaining(deadline, current)
+                    return observed
+            sleep(min(0.25, _remaining(limit, current)))
 
 
 def publish_guest_observation(observation, *, authority_check):
