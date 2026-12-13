@@ -1,0 +1,394 @@
+"""Native PR result review must never become generic complete-paused-run authority."""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from tests.agent_runtime_testkit import prepare_running_run, ts
+
+
+def review_command(**updates):
+    from app.models.native_publication_review import ReviewNativePublicationCommand
+
+    return ReviewNativePublicationCommand.model_validate(
+        dict(
+            command_type="review_native_publication",
+            run_id="run-1",
+            command_id="native-review-once",
+            expected_run_version=6,
+            timestamp=ts(12),
+            actor_reference="operator-1",
+            workspace_id="workspace-review",
+            publication_id="publication-review",
+            expected_queue_id="a" * 64,
+            expected_publication_digest="b" * 64,
+            expected_review_proof_digest="c" * 64,
+            expected_checkpoint_id="checkpoint-native-review",
+            expected_attempt_id="attempt-1",
+            expected_task_updated_at=ts(10),
+            decision="accept",
+            reason="Reviewed the exact frozen native PR delivery.",
+        )
+        | updates
+    )
+
+
+def test_native_publication_review_is_not_a_generic_runtime_command(tmp_path):
+    app = create_app(database_url="sqlite:///" + (tmp_path / "review-runtime.db").as_posix())
+    command = review_command()
+    with pytest.raises(TypeError, match="Unsupported command"):
+        app.state.agent_runtime_service.handle(command)
+    from tests.test_agent_runtime_authorization import create_actor
+
+    actor_id = create_actor(app, "native-review-runtime-actor")
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/agent-runtime/commands",
+            json=command.model_copy(update={"actor_reference": actor_id}).model_dump(mode="json"),
+            headers={"X-Jarvis-Actor-Id": actor_id},
+        )
+        assert response.status_code == 422, response.text
+
+
+def test_native_publication_review_requires_effects_before_any_runtime_change(tmp_path):
+    app = create_app(database_url="sqlite:///" + (tmp_path / "review-effects.db").as_posix())
+    runtime = app.state.agent_runtime_service
+    prepare_running_run(runtime)
+    before = runtime.repository.load_run("run-1")
+    with pytest.raises((TypeError, ValueError)):
+        runtime.finalize_native_publication_review(
+            review_command(),
+            authorize_review=lambda: None,
+            authorize_commit=lambda session, snapshot: None,
+            domain_effects=None,
+        )
+    assert runtime.repository.load_run("run-1") == before
+
+
+def test_native_publication_review_runs_proof_guard_before_runtime_replay_lookup(
+    tmp_path, monkeypatch
+):
+    from app.core.errors import DomainError
+
+    app = create_app(database_url="sqlite:///" + (tmp_path / "review-proof.db").as_posix())
+    runtime = app.state.agent_runtime_service
+
+    def forbidden_lookup(*args):
+        raise AssertionError("No runtime replay lookup before native proof authorization")
+
+    monkeypatch.setattr(runtime, "_assert_idempotency", forbidden_lookup)
+
+    def denied():
+        raise DomainError("NATIVE_PUBLICATION_REVIEW_PERMISSION_DENIED", "Denied", 403)
+
+    with pytest.raises(DomainError):
+        runtime.finalize_native_publication_review(
+            review_command(),
+            authorize_review=denied,
+            authorize_commit=lambda session, snapshot: None,
+            domain_effects=lambda session: None,
+        )
+
+
+pytest_plugins = ["tests.test_development_agent", "tests.test_development_provider"]
+
+
+def command_from_item(item, actor, **changes):
+    from datetime import UTC, datetime
+
+    from app.models.native_publication_review import ReviewNativePublicationCommand
+
+    return ReviewNativePublicationCommand(
+        run_id=item.publication.plan.runtime_run_id,
+        command_id="native-pr-review-accept",
+        expected_run_version=item.run_version,
+        timestamp=datetime.now(UTC),
+        actor_reference=actor.actor_id,
+        workspace_id=item.publication.plan.workspace_id,
+        publication_id=item.publication.operation_id,
+        expected_queue_id=item.queue_id,
+        expected_publication_digest=item.publication.digest,
+        expected_review_proof_digest=item.review_proof_digest,
+        expected_checkpoint_id=item.review_checkpoint_id,
+        expected_attempt_id=item.attempt_id,
+        expected_task_updated_at=item.task_updated_at,
+        decision="accept",
+        reason="Reviewed the exact native PR delivery without merge or current CI claims.",
+    ).model_copy(update=changes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("mock_transport_execution")
+async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusals(
+    development, monkeypatch, tmp_path
+):
+    import sqlite3
+    from copy import deepcopy
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+    from sqlalchemy import func, select
+
+    from app.autonomous_worker.provisioning import _find_permission
+    from app.core.errors import DomainError
+    from app.db.models import (
+        AgentRuntimeCheckpointRow,
+        ArtifactRow,
+        AuditEventRow,
+        ModelExecutionRow,
+        OutboxEventRow,
+        TaskRow,
+    )
+    from app.development_agent.coordination import development_capacity_status
+    from app.development_agent.native_queue import QUEUED
+    from app.github_publication.lifecycle import fold
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+    from app.remote_control.access import RemoteControlAccess
+    from tests.test_development_execution import prepare_native_pr_handoff_boundary
+
+    await prepare_native_pr_handoff_boundary(development, monkeypatch)
+    app, owner, operator, authority, _, _, _, context = development
+    native = app.state.self_build_native_commit_service
+    with native.repository.leases._write() as session:
+        row = native.repository.lookup(session, context.workspace_id)
+        publication_id = session.get(TaskRow, row.task_id).result.removeprefix("publication:")
+        publication = fold(
+            app.state.native_publication_review_service.journal.entries(
+                session, row, publication_id
+            )
+        )
+        # Exact expired approval is immutable provenance only, never reactivated.
+        event = native.preparation.git.event(
+            session,
+            row,
+            operator,
+            "github.publication.approved",
+            {
+                "plan": publication.plan.model_dump(mode="json"),
+                "expiresAt": (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+            },
+        )
+        event.id = "publication-boundary-fixture"
+    for key in ("results.read", "results.review", "runtime.read"):
+        permission = _find_permission(app.state.identity_service, key)
+        if permission is None:
+            permission = app.state.identity_service.create_definition(
+                "permission",
+                CreatePermissionRequest(
+                    stable_key=key, display_name=key, resource_type="task", action=key
+                ),
+            )
+        if not app.state.identity_service.check_permission_resource_access(
+            operator.actor_id, key, "task", publication.plan.task_id
+        ).allowed:
+            app.state.identity_service.assign_permission(
+                operator.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permission.id,
+                    effect="allow",
+                    resource_type="task",
+                    resource_id=publication.plan.task_id,
+                ),
+            )
+
+    token = "r" * 48
+
+    def configured(target):
+        target.state.remote_control_service = SimpleNamespace(
+            access=RemoteControlAccess(
+                target.state.identity_service, operator.actor_id, SecretStr(token)
+            )
+        )
+        return target.state.agent_runtime_service.authenticate_actor(operator.actor_id)
+
+    configured(app)
+    item = app.state.native_publication_review_service.preview(
+        operator, context.workspace_id, publication_id
+    )
+    seed = tmp_path / "native-paused-seed.db"
+    with (
+        sqlite3.connect(app.state.settings.database_url.removeprefix("sqlite:///")) as source,
+        sqlite3.connect(seed) as target,
+    ):
+        source.backup(target)
+
+    def clone(name):
+        destination = tmp_path / (name + ".db")
+        with sqlite3.connect(seed) as source, sqlite3.connect(destination) as target:
+            source.backup(target)
+        reopened = create_app(database_url="sqlite:///" + destination.as_posix())
+        return reopened, configured(reopened)
+
+    def counts(target):
+        with target.state.repository.session_factory() as session:
+            return tuple(
+                session.scalar(select(func.count()).select_from(model))
+                for model in (ModelExecutionRow, ArtifactRow)
+            )
+
+    target, reviewer = clone("accepted")
+    service = target.state.native_publication_review_service
+    command = command_from_item(item, reviewer)
+    before = counts(target)
+    original_commit = target.state.agent_runtime_service.repository.commit_command
+
+    def lose_ack(**kwargs):
+        result = original_commit(**kwargs)
+        if kwargs["processed_command"].command_type == "review_native_publication":
+            raise RuntimeError("lost review commit acknowledgement")
+        return result
+
+    monkeypatch.setattr(target.state.agent_runtime_service.repository, "commit_command", lose_ack)
+    with pytest.raises(RuntimeError, match="lost review commit acknowledgement"):
+        service.decide(reviewer, command)
+    target.state.engine.dispose()
+    restarted = create_app(database_url=target.state.settings.database_url)
+    reviewer = configured(restarted)
+    path = f"/api/results/native-publications/{context.workspace_id}/{publication_id}/review"
+    with TestClient(restarted, base_url="https://testserver") as client:
+        response = client.post(
+            path, headers={"Authorization": "Bearer " + token}, json=command.model_dump(mode="json")
+        )
+        assert response.status_code == 200, response.text
+        receipt = response.json()["data"]
+        assert (
+            receipt["automatic_merge_allowed"] is False
+            and receipt["current_validation_claimed"] is False
+        )
+        assert receipt["physical_capacity_released"] is False
+        assert (
+            client.post(
+                path,
+                headers={"Authorization": "Bearer " + token},
+                json=command.model_dump(mode="json"),
+            ).json()["data"]
+            == receipt
+        )
+    assert counts(restarted) == before
+    assert restarted.state.repository.get_task_durable(item.task_id).status == "completed"
+    assert (
+        restarted.state.agent_runtime_service.repository.load_run(command.run_id).state
+        == "succeeded"
+    )
+    assert (
+        development_capacity_status(restarted.state.repository.session_factory, 1).admittedTasks
+        == 0
+    )
+    with restarted.state.repository.session_factory() as session:
+        assert (
+            len(
+                session.scalars(
+                    select(AuditEventRow).where(
+                        AuditEventRow.event_type == "publication.result_reviewed"
+                    )
+                ).all()
+            )
+            == 1
+        )
+        assert (
+            len(
+                session.scalars(
+                    select(OutboxEventRow).where(
+                        OutboxEventRow.event_type == "publication.result_reviewed"
+                    )
+                ).all()
+            )
+            == 1
+        )
+    with pytest.raises(DomainError):
+        restarted.state.native_publication_review_service.decide(
+            reviewer, command.model_copy(update={"reason": "Different command must not replay"})
+        )
+    permission = _find_permission(restarted.state.identity_service, "results.review")
+    restarted.state.identity_service.assign_permission(
+        reviewer.actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="deny",
+            resource_type="task",
+            resource_id=item.task_id,
+        ),
+    )
+    with pytest.raises(DomainError):
+        restarted.state.native_publication_review_service.decide(reviewer, command)
+    restarted.state.engine.dispose()
+
+    target, reviewer = clone("rejected")
+    rejected = target.state.native_publication_review_service.decide(
+        reviewer, command_from_item(item, reviewer, decision="reject")
+    )
+    assert rejected.decision == "reject"
+    assert target.state.repository.get_task_durable(item.task_id).status == "cancelled"
+    assert (
+        target.state.agent_runtime_service.repository.load_run(command.run_id).state == "cancelled"
+    )
+    target.state.engine.dispose()
+
+    for defect in ("stale", "queue", "publication", "checkpoint", "scope", "stop", "noop"):
+        target, reviewer = clone("refuse-" + defect)
+        service = target.state.native_publication_review_service
+        current_command = command_from_item(item, reviewer)
+        if defect == "stale":
+            current_command = current_command.model_copy(
+                update={"expected_publication_digest": "0" * 64}
+            )
+        elif defect == "noop":
+            with pytest.raises(TypeError):
+                target.state.agent_runtime_service.finalize_native_publication_review(
+                    current_command,
+                    authorize_review=lambda service=service, reviewer=reviewer, current_command=current_command: (
+                        service.preflight(reviewer, current_command)
+                    ),
+                    authorize_commit=lambda session, snapshot, service=service, reviewer=reviewer, current_command=current_command: (
+                        service.position(
+                            session, reviewer, context.workspace_id, publication_id, current_command
+                        )[0]
+                    ),
+                    domain_effects=lambda session: None,
+                )
+            assert (
+                target.state.agent_runtime_service.repository.load_run(command.run_id).state
+                == "paused"
+            )
+            target.state.engine.dispose()
+            continue
+        else:
+            with target.state.repository.session_factory.begin() as session:
+                if defect == "queue":
+                    event = session.scalar(
+                        select(AuditEventRow).where(AuditEventRow.event_type == QUEUED)
+                    )
+                    payload = deepcopy(event.payload)
+                    payload["payload"]["selection"]["editing_plan_hash"] = "0" * 64
+                    event.payload = payload
+                elif defect == "publication":
+                    event = session.scalar(
+                        select(AuditEventRow)
+                        .where(AuditEventRow.event_type == "github.publication.entry")
+                        .order_by(AuditEventRow.sequence_number.desc())
+                    )
+                    payload = deepcopy(event.payload)
+                    payload["payload"]["entry"]["pr_number"] = 999
+                    event.payload = payload
+                elif defect == "checkpoint":
+                    stored = session.scalar(
+                        select(AgentRuntimeCheckpointRow).where(
+                            AgentRuntimeCheckpointRow.checkpoint_id == item.review_checkpoint_id
+                        )
+                    )
+                    session.delete(stored)
+                elif defect == "scope":
+                    row = session.get(TaskRow, item.task_id)
+                    row.original_request = "Changed source task after publication"
+                else:
+                    from app.db.models import SystemStateRow
+
+                    session.get(SystemStateRow, 1).emergency_stop = True
+        with pytest.raises(DomainError):
+            service.decide(reviewer, current_command)
+        assert target.state.repository.get_task_durable(item.task_id).status == "under_review"
+        assert (
+            target.state.agent_runtime_service.repository.load_run(command.run_id).state == "paused"
+        )
+        target.state.engine.dispose()

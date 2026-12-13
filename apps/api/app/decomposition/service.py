@@ -104,11 +104,14 @@ def assign(proposal, task, workforce):
 
 
 class DecompositionService:
-    def __init__(self, repository, identity_service, model_router, *, settings=None):
+    def __init__(
+        self, repository, identity_service, model_router, *, settings=None, context_access=None
+    ):
         self.tasks = repository
         self.identities = identity_service
         self.router = model_router
         self.settings = settings
+        self.context_access = context_access
         self.repository = DecompositionRepository(repository.session_factory)
 
     def _team(self, task, session=None):
@@ -195,12 +198,15 @@ class DecompositionService:
             "providers": providers,
         }
 
-    def current(self, task_id):
+    def current(self, task_id, *, actor_id=None):
         task = self.tasks.get_task_durable(task_id)
         record = self.repository.current(task_id)
         if record is None:
             return None
         assembly = self._context(task_id, record.contextAssemblyId)
+        from app.context.access import authorize_frozen_context
+
+        authorize_frozen_context(self.context_access, actor_id, assembly)
         if record.inputFingerprint != fingerprint(self._input(task, assembly, self._team(task))):
             record.status = "needs_redecomposition"
             record.issues = [
@@ -211,7 +217,7 @@ class DecompositionService:
             ]
         return record
 
-    async def prepare(self, task_id, assembly_id=None):
+    async def prepare(self, task_id, assembly_id=None, *, actor_id=None):
         from app.goal_planning.guards import require_unbound_goal_work
 
         require_unbound_goal_work(self.repository, task_id)
@@ -220,6 +226,9 @@ class DecompositionService:
         if assembly_id is None and old:
             assembly_id = old.contextAssemblyId
         assembly = self._context(task_id, assembly_id)
+        from app.context.access import authorize_frozen_context
+
+        authorize_frozen_context(self.context_access, actor_id, assembly)
         workforce = self._team(task)
         inputs = self._input(task, assembly, workforce)
         digest = fingerprint(inputs)
@@ -230,6 +239,7 @@ class DecompositionService:
                     "EMERGENCY_STOP_ACTIVE", "Emergency stop blocks decomposition.", 423
                 )
             current_context = self._context(task.id, assembly_id, session)
+            authorize_frozen_context(self.context_access, actor_id, current_context)
             if self._input(task, current_context, self._team(task, session)) != inputs:
                 raise DomainError(
                     "DECOMPOSITION_INPUT_CHANGED", "Grounded planning inputs changed.", 409
@@ -405,9 +415,26 @@ class DecompositionService:
                 )
 
             options["before_dispatch"] = before_dispatch
+
+        async def authorize_dispatch(provider_name, model):
+            if validate_live is not None:
+                with self.tasks.session_factory() as session:
+                    validate_live(session)
+            if requirements.allow_remote:
+                await before_dispatch(provider_name, model)
+
+        if (
+            requirements.allow_remote
+            or assembly.reviewedArtifactReferences
+            or assembly.researchReferences
+        ):
+            options["before_dispatch"] = authorize_dispatch
         for attempt in range(2):
             record.requestCount += 1
             try:
+                if validate_live is not None:
+                    with self.tasks.session_factory() as session:
+                        validate_live(session)
                 response = await self.router.execute(
                     request=ModelExecutionRequest(
                         messages=messages,

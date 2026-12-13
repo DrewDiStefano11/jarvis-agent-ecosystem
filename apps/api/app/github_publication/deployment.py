@@ -21,9 +21,9 @@ class ConfiguredNativeConsumer:
         ):
             fail("GIT_COMMIT_VALIDATION_PROFILE_CHANGED")
 
-    def require_commit(self, actor, workspace_id, request):
+    def _checked(self, callback, actor, workspace_id, request):
         self.current()
-        result = self.delegate.require_commit(actor, workspace_id, request)
+        result = callback(actor, workspace_id, request)
         try:
             self.current()
         except DomainError:
@@ -31,6 +31,27 @@ class ConfiguredNativeConsumer:
                 result.close()
             raise
         return result
+
+    def require_commit(self, actor, workspace_id, request):
+        return self._checked(self.delegate.require_commit, actor, workspace_id, request)
+
+    def execution_gate(self, actor, workspace_id, request):
+        self.current()
+        factory = getattr(self.delegate, "execution_gate", None)
+        if not callable(factory):
+            return self
+        gate = self._checked(factory, actor, workspace_id, request)
+        if not callable(getattr(gate, "require_commit", None)):
+            if iscoroutine(gate):
+                gate.close()
+            fail("GIT_COMMIT_VALIDATION_UNAVAILABLE")
+        owner = self
+
+        class Gate:
+            def require_commit(self, actor, workspace_id, request):
+                return owner._checked(gate.require_commit, actor, workspace_id, request)
+
+        return Gate()
 
 
 def configure(

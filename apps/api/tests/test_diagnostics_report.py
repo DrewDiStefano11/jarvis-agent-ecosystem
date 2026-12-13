@@ -39,6 +39,7 @@ from tests.diagnostics_fixtures import (
     base_environment,
     build_repository,
     build_seeded_database,
+    diagnostic_resources,  # noqa: F401
     write_supervisor_state,
 )
 

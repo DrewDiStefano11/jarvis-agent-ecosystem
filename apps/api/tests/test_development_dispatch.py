@@ -40,6 +40,200 @@ def admit(development, **changes):
     return service, root
 
 
+def _capacity_peer(app, seed, *, ordinal=1):
+    """Coherent stored peers for native arbitration; no execution authority grant."""
+    from copy import deepcopy
+
+    from app.db.models import DevelopmentWorkspaceRow
+
+    task_id, workspace_id = f"capacity-peer-{ordinal}", f"capacity-workspace-{ordinal}"
+    with app.state.repository.session_factory.begin() as session:
+        task = session.get(TaskRow, seed.plan.task_id)
+        session.add(
+            TaskRow(
+                **{
+                    **{c.name: deepcopy(getattr(task, c.name)) for c in TaskRow.__table__.columns},
+                    "id": task_id,
+                }
+            )
+        )
+        session.flush()
+        owner = session.get(DevelopmentWorkspaceRow, seed.plan.workspace_id)
+        session.add(
+            DevelopmentWorkspaceRow(
+                **{
+                    **{
+                        c.name: deepcopy(getattr(owner, c.name))
+                        for c in DevelopmentWorkspaceRow.__table__.columns
+                    },
+                    "id": workspace_id,
+                    "task_id": task_id,
+                    "repository_id": f"peer-repo-{ordinal}",
+                    "repository_identity": f"peer-repository-{ordinal}",
+                }
+            )
+        )
+        session.flush()
+        plan = seed.plan.model_copy(update={"task_id": task_id, "workspace_id": workspace_id})
+        plan = plan.model_copy(
+            update={"plan_hash": digest(plan.model_dump(mode="json", exclude={"plan_hash"}))}
+        )
+        payload = seed.model_copy(update={"plan": plan}).model_dump(mode="json")
+        session.add(
+            DevelopmentAdmissionRow(
+                task_id=task_id, payload=payload, integrity_digest=digest(payload)
+            )
+        )
+    return task_id
+
+
+def test_separate_development_capacity_preserves_durable_owners_and_recovery(development):
+    from app.db.models import DevelopmentWorkspaceRow
+    from app.development_agent.coordination import require_independent_scope
+    from app.models.development_agent import ContextSelection
+
+    app, actor, operator, authority, _, _, _, context = development
+    service, root = admit(development)
+    app.state.settings.autonomous_worker_max_concurrency = 4
+    app.state.settings.model_inference_max_concurrency = 4
+    app.state.model_router.capacity.maximum = 4
+    assert app.state.model_router.capacity.snapshot().maximumConcurrentRequests == 4
+
+    def observed():
+        from app.development_agent.coordination import development_capacity_status
+
+        return development_capacity_status(app.state.repository.session_factory, 1)
+
+    assert observed().admittedTasks == 1 and observed().status == "waiting"
+    contender = root.plan.model_copy(
+        update={
+            "task_id": "new-independent-task",
+            "selection": ContextSelection(paths=("independent.py",)),
+        }
+    )
+
+    def check(plan, ceiling):
+        with app.state.repository.session_factory() as session:
+            return require_independent_scope(
+                session,
+                session.get(DevelopmentWorkspaceRow, context.workspace_id),
+                plan,
+                maximum_active_tasks=ceiling,
+            )
+
+    with pytest.raises(DomainError) as error:
+        check(contender, 1)
+    assert error.value.code == "DEVELOPMENT_TASK_CAPACITY_BUSY"
+    check(contender, 2)
+    peer_id = _capacity_peer(app, root)
+    assert observed().admittedTasks == 2
+    app.state.settings.development_max_active_tasks = 1
+    assert (
+        service.admit(
+            operator,
+            actor,
+            context.workspace_id,
+            authority,
+            context.selection,
+            root.plan.limits,
+            root.plan.plan_hash,
+        )
+        == root
+    )
+    with pytest.raises(DomainError):
+        check(contender, 2)
+    assert observed().admittedTasks == 2
+    check(contender, 3)
+    app.state.repository.reload()
+    with app.state.repository.session_factory.begin() as session:
+        task = session.get(TaskRow, peer_id)
+        task.status, task.retry_count, task.maximum_retries = "failed", 0, 2
+    with pytest.raises(DomainError):
+        check(contender, 2)
+    with app.state.repository.session_factory.begin() as session:
+        task = session.get(TaskRow, peer_id)
+        task.retry_count = task.maximum_retries
+    check(contender, 2)
+    assert observed().admittedTasks == 1
+    with app.state.repository.session_factory.begin() as session:
+        session.get(TaskRow, root.plan.task_id).status = "completed"
+    check(contender, 1)
+    assert observed().admittedTasks == 0 and observed().status == "available"
+
+
+def test_development_capacity_rechecks_stale_preview_under_native_write_fence(
+    development, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from app.development_agent import dispatch
+    from app.models.development_dispatch import DevelopmentAdmission
+
+    app, actor, operator, authority, _, _, _, context = development
+    service, policy = DevelopmentDispatchService(app), limits()
+    plan = service.preview(actor, context.workspace_id, authority, context.selection, policy)
+    _capacity_peer(
+        app,
+        DevelopmentAdmission(
+            plan=plan,
+            approval_id="fixture-peer",
+            approved_by=operator.actor_id,
+            admitted_at=datetime.now(UTC),
+        ),
+    )
+    entered, original = [], dispatch.require_independent_scope
+
+    def guarded(session, *args, **kwargs):
+        entered.append(session.connection().connection.driver_connection.in_transaction)
+        return original(session, *args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "require_independent_scope", guarded)
+    with pytest.raises(DomainError) as error:
+        service.admit(
+            operator,
+            actor,
+            context.workspace_id,
+            authority,
+            context.selection,
+            policy,
+            plan.plan_hash,
+        )
+    assert error.value.code == "DEVELOPMENT_TASK_CAPACITY_BUSY"
+    assert entered == [True]
+    with app.state.repository.session_factory() as session:
+        assert session.get(DevelopmentAdmissionRow, plan.task_id) is None
+    app.state.settings.development_max_active_tasks = 2
+    admitted = service.admit(
+        operator, actor, context.workspace_id, authority, context.selection, policy, plan.plan_hash
+    )
+    assert admitted.plan == plan
+    assert entered == [True, True]
+
+
+def test_development_task_capacity_configuration_is_separate_and_bounded(monkeypatch):
+    from app.core.config import Settings
+
+    monkeypatch.delenv("JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS", raising=False)
+    assert Settings(_env_file=None).development_max_active_tasks == 1
+    for valid in (1, 4):
+        monkeypatch.setenv("JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS", str(valid))
+        assert Settings(_env_file=None).development_max_active_tasks == valid
+        assert (
+            Settings(
+                _env_file=None, JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS=valid
+            ).development_max_active_tasks
+            == valid
+        )
+    for invalid in (0, 5, True, 1.5):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS=invalid)
+        from app.development_agent.coordination import require_independent_scope
+
+        with pytest.raises(DomainError) as error:
+            require_independent_scope(None, None, None, maximum_active_tasks=invalid)
+        assert error.value.code == "DEVELOPMENT_TASK_CAPACITY_INVALID"
+
+
 def test_native_scope_arbitration_survives_restart_and_preserves_retryable_owner(development):
     from app.db.models import DevelopmentWorkspaceRow
     from app.development_agent.coordination import require_independent_scope
@@ -57,6 +251,7 @@ def test_native_scope_arbitration_survives_restart_and_preserves_retryable_owner
             session,
             workspace,
             contender.model_copy(update={"selection": ContextSelection(paths=("independent.py",))}),
+            maximum_active_tasks=2,
         )
         # The current task retains its own scope across replay/correction.
         require_independent_scope(session, workspace, root.plan)
@@ -95,7 +290,10 @@ def test_native_subsystem_scope_blocks_disjoint_files_of_another_improvement(dev
     )
     with app.state.repository.session_factory() as session, pytest.raises(DomainError) as error:
         require_independent_scope(
-            session, session.get(DevelopmentWorkspaceRow, context.workspace_id), contender
+            session,
+            session.get(DevelopmentWorkspaceRow, context.workspace_id),
+            contender,
+            maximum_active_tasks=4,
         )
     assert error.value.code == "DEVELOPMENT_SUBSYSTEM_BUSY"
 
@@ -117,6 +315,11 @@ def test_corrupt_active_scope_cannot_disappear_through_workspace_lookup(developm
             session, session.get(DevelopmentWorkspaceRow, context.workspace_id), contender
         )
     assert error.value.code == "DEVELOPMENT_COORDINATION_INVALID"
+    from app.development_agent.coordination import development_capacity_status
+
+    observed = development_capacity_status(app.state.repository.session_factory, 4)
+    assert observed.status == "unavailable" and observed.admittedTasks is None
+    assert observed.observedAt is None
 
 
 @pytest.mark.parametrize(

@@ -54,16 +54,22 @@ class ProductionTeamSelector:
 class ProductionDecomposer:
     provenance = STAGE_PROVENANCE[StageKind.DECOMPOSE]
 
-    def __init__(self, app, task_id, assembly_id):
+    def __init__(self, app, task_id, assembly_id, *, actor_id=None):
         self.app, self.task_id, self.assembly_id = app, task_id, assembly_id
+        self.actor_id = actor_id
 
     def decompose(self, *, objective_key, team, required_capabilities=()):
         service = DecompositionService(
-            self.app.state.repository, self.app.state.identity_service, self.app.state.model_router
+            self.app.state.repository,
+            self.app.state.identity_service,
+            self.app.state.model_router,
+            context_access=self.app.state.frozen_context_access,
         )
-        record = service.current(self.task_id)
+        record = service.current(self.task_id, actor_id=self.actor_id)
         if record is None:
-            record = asyncio.run(service.prepare(self.task_id, self.assembly_id))
+            record = asyncio.run(
+                service.prepare(self.task_id, self.assembly_id, actor_id=self.actor_id)
+            )
         if record.status != "ready":
             raise DomainError(
                 "COORDINATION_STALE_PLAN", "Production acceptance requires a ready graph.", 409

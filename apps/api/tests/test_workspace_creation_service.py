@@ -829,7 +829,7 @@ def test_source_mutation_renewed_grant_retains_original_reference_and_audits_cur
 
 
 @pytest.fixture
-def creation(git_workspace):
+def creation(git_workspace, native_approval_window):
     app, actor, operator, git, reservation, inspect_request, root, _ = git_workspace
     observed = git.inspect(actor, reservation.workspace_id, inspect_request)
     runtime = app.state.agent_runtime_service
@@ -877,6 +877,7 @@ def creation(git_workspace):
         ApproveWorkspaceCreation(
             workspace_id=reservation.workspace_id,
             inspection_id=observed.inspection_id,
+            **native_approval_window,
             expected_plan_hash=plan.plan_hash,
         ),
     )

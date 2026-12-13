@@ -41,7 +41,10 @@ def test_shared_loopback_retains_local_peer_and_office_reconciliation(browser_ht
 
     from app.runtime_supervisor.remote_listener import ListenerSurface
 
-    app, actor, _, _ = browser_http
+    app, actor, remote, _ = browser_http
+    # Count only the identity middleware call, independent of the 500 ms recovery tick.
+    assert remote.portal is not None
+    remote.portal.call(app.state.office_recovery_task.cancel)
     reconciled = []
     monkeypatch.setattr(app.state.office_service, "reconcile", lambda: reconciled.append(True))
     local = TestClient(

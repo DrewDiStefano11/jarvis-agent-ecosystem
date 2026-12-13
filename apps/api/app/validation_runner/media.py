@@ -109,7 +109,7 @@ def build_source_media(capsule, payload, *, authority_check):
     return medium
 
 
-def receive_source_media(capsule, medium, *, authority_check):
+def source_payload_from_media(medium, *, authority_check):
     authority_check()
     if type(medium) is not bytes or not DATA_SECTOR * SECTOR < len(medium) <= MAX_MEDIUM:
         raise ValueError("SOURCE_MEDIA_INVALID")
@@ -125,6 +125,12 @@ def receive_source_media(capsule, medium, *, authority_check):
     ):
         raise ValueError("SOURCE_MEDIA_STRUCTURE_INVALID")
     payload = medium[DATA_SECTOR * SECTOR : end]
+    authority_check()
+    return payload
+
+
+def receive_source_media(capsule, medium, *, authority_check):
+    payload = source_payload_from_media(medium, authority_check=authority_check)
     receive_payload(capsule, payload, authority_check=authority_check)
     authority_check()
     return payload

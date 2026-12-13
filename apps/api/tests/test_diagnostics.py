@@ -27,6 +27,7 @@ from tests.diagnostics_fixtures import (
     base_environment,
     build_repository,
     build_seeded_database,
+    diagnostic_resources,  # noqa: F401
     marked_workspace,
     migrate_database,
     office_payload,
@@ -96,6 +97,40 @@ def status_of(report, name: str) -> CheckStatus:
     result = report.check(name)
     assert result is not None, f"check {name!r} missing from report"
     return result.status
+
+
+@pytest.mark.parametrize(
+    ("state", "blockers", "expected"),
+    [
+        ("available", (), CheckStatus.HEALTHY),
+        ("constrained", ("cpu_busy",), CheckStatus.DEGRADED),
+        ("constrained", ("storage_low",), CheckStatus.BLOCKED),
+        ("constrained", ("memory_low",), CheckStatus.BLOCKED),
+        ("unavailable", ("measurement_unavailable",), CheckStatus.BLOCKED),
+    ],
+)
+def test_startup_resource_check_reuses_native_sample_without_setup(
+    repository, seeded_database, tmp_path, state, blockers, expected
+):
+    from app.diagnostics.context import build_context
+    from app.models.host_resources import HostResourceStatus
+
+    context = build_context(
+        repository,
+        environ=base_environment(tmp_path, repository, seeded_database),
+        http_probe=ScriptedProbe(),
+    )
+    calls = []
+
+    def sample(directory):
+        calls.append(directory)
+        return HostResourceStatus(status=state, blockers=blockers)
+
+    result = doctor_checks.check_host_resources(context, sample=sample)
+    assert result.status == expected
+    assert calls == [seeded_database.parent]
+    assert "capacity" not in result.identifiers
+    assert not (repository / "data").exists()
 
 
 def run(

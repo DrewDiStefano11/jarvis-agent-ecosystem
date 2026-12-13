@@ -126,3 +126,86 @@ error path, keeping worker slots alive while authority is stopped. A candidate
 whose independent workspace-creation approval expired is skipped without dispatch
 or lease renewal, so later eligible native work can progress. Other authority
 failures remain fenced errors.
+
+
+## Separate admitted development-task capacity
+
+`JARVIS_DEVELOPMENT_MAX_ACTIVE_TASKS` is an operator-configured integer from 1 to
+4, default 1. It bounds durable admitted development tasks globally across
+repositories, independently of planning workers and inference requests. Increasing
+inference or worker concurrency does not increase this limit, grant development
+approval or activate execution. Keep the default until separate capacity and host
+acceptance requirements are met; no automatic scaling is implemented.
+
+Preview is advisory. Native admission repeats the capacity and source/subsystem
+conflict checks under its existing SQLite `BEGIN IMMEDIATE` transaction before
+persisting an admission. Active ownership is derived from existing task/admission
+rows, survives restart, and includes failed tasks with retries remaining. Completed,
+cancelled and retry-exhausted tasks release their task slot. A lower ceiling blocks
+new admissions but preserves exact replay/correction of already admitted tasks.
+Malformed ownership fails closed, and disjoint repositories still share the global
+ceiling. At higher limits, conflicting paths/subsystems remain serialized.
+
+`DEVELOPMENT_TASK_CAPACITY_BUSY` explains a refused new admission. This is an
+admitted-task ceiling, not validation capacity, PR/CI backlog coordination or
+adaptive resource allocation. System displays the configured limit and validated
+durable reservation count through the existing shared application state. Missing,
+corrupt or unreachable records report unavailable counts rather than zero. This
+read-only observation never grants task, source or execution authority.
+
+
+## Approved development commit preparation
+
+The existing development API adds
+`POST /api/development/workspaces/{workspace_id}/iterations/{dispatch_id}/commit-preparation`.
+It accepts the original `authority`, `mutation` request and an existing
+`PrepareNativeCommitRequest` as `preparation`. The executor must be enabled, and
+its original admission, exact dispatch/editing binding, complete changed-file
+selection, workspace ownership, native actor/worker/lease and emergency-stop
+checks remain current. Partial or foreign selection/identity is refused as
+`DEVELOPMENT_COMMIT_LINEAGE_INVALID`.
+
+Before this transition, an independent configured operator must approve the exact
+commit inspection plan and then the exact measured preparation plan through the
+existing commit-preparation APIs. Commit metadata, branch/selection hashes and
+approval IDs do not grant authority themselves. The composer never creates these
+approvals or infers them from model output, a successful mutation or stage labels.
+
+The transition calls the existing applied-source binder. Its preparation audit
+record/outbox event and acknowledged native checkpoint own the recovery position.
+Retry the same preparation command and exact approved plan after a lost response;
+restart reuses that durable intent/checkpoint without another proposal request,
+source mutation, Git index change or reference update. Revoked or expired authority
+still blocks advancement and requires explicit operator recovery.
+
+The response is `AppliedCommitPreparation`, with `git_commit_created: false`.
+This is source measurement and checkpointed preparation, not a Git commit,
+independent candidate-review verdict, protected test pass, PR publication or merge.
+Existing protected-validation consumers and separate publication approvals remain
+required before those effects. Autonomous execution remains disabled by default.
+
+
+Explicit native worker continuation uses the typed preview/queue routes documented
+in `api-contracts.md`. Queueing is a separate independent operator choice of exact
+persisted native requests; no latest-approval search or model-selected authority
+exists. With genuinely verified B evidence and configured native publication
+boundaries, the existing development worker advances actual native commit and
+feature push/draft PR journals. Unconfigured host/guest/credential boundaries
+remain closed. Draft PR handoff pauses the task for human review and retains its
+original admission; manual review/merge remains separate.
+
+Post-PR limitation: existing hosted-CI observation still requires live native
+execution authority. After review pause releases the original task lease, fresh
+operator recovery authority is required for further native observation or release;
+this change supplies neither stale-lease bypass nor automatic admission release.
+The task exposes its exact native `publication:` reference and the checkpoint
+retains the exact PR number/publication digest. A bounded recovery confirms an
+already requested native review pause without minting a lease or effect authority.
+
+Native PR delivery can now be independently accepted or rejected through the
+[native review contract](api-contracts.md#independent-native-pr-delivery-review).
+Acceptance closes only the delivered task/runtime after exact acknowledged native
+queue/C/review proof and current operator permissions; rejection cancels them.
+Physical VM capacity, branch merge and current CI/B validity remain separately
+controlled. Exact command replay revalidates original source proof and current
+rights, including after a committed acknowledgement is lost and the app restarts.

@@ -4,6 +4,14 @@ This procedure is for the separate permanent computer. Development evidence is i
 [the integration handoff](handoffs/final-integration-20261105.md). It does not
 establish live model quality, protected execution or 24/7 host acceptance.
 
+The current software recovery position and exact candidate revisions are in
+[the campaign checkpoint](handoffs/continuous-campaign.md). Before selecting an
+installation revision, require the completed guest stack to reach main through a
+reviewed integration PR. PRs #172, #173, #175, #177 and #180–#183 were merged into
+feature parents; their closed status does not establish deployment availability.
+Shared inference capacity (#178) and scheduled refill (#179) also require reviewed
+integration. Do not deploy a historical parent merely because its tests passed.
+
 ## Install a reviewed revision with safe defaults
 
 Install Git, Python 3.12, Node 22 and pnpm 11. Use a local disk and an ordinary
@@ -41,6 +49,7 @@ share. The supervisor resolves the default database relative to `apps/api`.
 Push-Location apps/api
 & ./.venv/Scripts/python.exe -m alembic upgrade head
 & ./.venv/Scripts/python.exe -m alembic current
+& ./.venv/Scripts/python.exe -m alembic heads
 Pop-Location
 & ./scripts/jarvis.ps1 doctor
 & ./scripts/jarvis.ps1 start
@@ -50,7 +59,9 @@ Pop-Location
 & ./scripts/jarvis.ps1 stop
 ```
 
-Alembic head is `20261102_groq`. Investigate doctor failures before starting.
+The recovered December 3 software has Alembic head `20261202_followups`. Require
+`current` to agree with `heads` for the exact reviewed installation revision.
+Investigate doctor failures before starting.
 Management, dashboard and persistence must work without Ollama or cloud inference.
 Do not start multiple installations on the same ports. Never replace a populated
 runtime database with a fixture database.
@@ -117,6 +128,16 @@ NOT TESTED from observed evidence.
   explicitly approved disposable VM must precede generated-code execution. Prove
   filesystem/process/network/resource boundaries, secret exclusion, stale receipt
   refusal and interrupted recovery. Worktrees/subprocesses do not prove containment.
+  Follow [guest evidence and enrollment](guest-validation-evidence.md) and the
+  [signed original command protocol](protected-guest-command.md) after integrating
+  their source. Pin the protected image, dependencies, systemd binaries and policy
+  fingerprints. Provision distinct host-command and guest-result keys through
+  trusted local interfaces; record enrollment, VM and fresh boot identities.
+  The approved task, plan, source, capsule and invocation identities must survive
+  media import, execution, signed observation and native journal recovery.
+  Service registration, key protection and host watchdog/VM-stop composition must
+  pass physical acceptance before enabling generated-code execution. An API
+  health check or successful pure protocol test cannot satisfy those conditions.
 - Remote access: keep disabled until separately authorized. Follow the dedicated
   TLS/browser guides with trusted certificates and private-network routing. Test
   from a second device, including wrong Host/Origin, CSRF, expired/revoked sessions,

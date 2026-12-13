@@ -153,6 +153,11 @@ class FakeProvider:
 
 
 class FakeRegistry:
+    def get(self, name: str) -> FakeProvider:
+        if name != FakeProvider.name:
+            raise KeyError(name)
+        return FakeProvider()
+
     def list(self) -> list[FakeProvider]:
         return [FakeProvider()]
 
@@ -172,7 +177,9 @@ class FakeRouter:
         # Backward compatibility for existing tests that assume requests == plan_requests
         return self.plan_requests
 
-    async def execute(self, *, request, requirements, budget, pricing=None):
+    async def execute(self, *, request, requirements, budget, pricing=None, before_dispatch=None):
+        if before_dispatch is not None:
+            await before_dispatch(FakeProvider.name, FakeProvider.model)
         self.all_requests.append(request)
 
         is_capabilities = False

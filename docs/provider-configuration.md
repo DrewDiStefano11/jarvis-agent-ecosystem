@@ -1,5 +1,38 @@
 # Hosted provider configuration
 
+## Public candidate evidence — December 3, 2026
+
+This is public documentation research, not verified account allowance or activation
+authority. No provider calls, account access, subscriptions or credit consumption
+were used. Existing fixed adapters cover Ollama, Groq, Gemini, OpenRouter and
+Cloudflare; a new adapter is not required merely to list another candidate.
+
+| Candidate | Public evidence | Required decision before activation |
+| --- | --- | --- |
+| Ollama local | [FAQ](https://docs.ollama.com/faq): local prompts remain local; `OLLAMA_NO_CLOUD=1` disables cloud features after restart. Context depends on installed model and configuration. | Accept exact local model/license, installed identity, available RAM/VRAM and measured quality/latency on the permanent host. |
+| Groq | [Limits](https://console.groq.com/docs/rate-limits): Free plan and model-specific RPM/RPD/TPM/TPD. Public GPT-OSS 120B/20B examples currently list 30 RPM, 1,000 RPD, 8,000 TPM and 200,000 TPD. Organization-specific console limits prevail. | Existing native one-request bootstrap, current account/key/model evidence and four independent durable quota windows remain mandatory. |
+| Gemini | [Pricing](https://ai.google.dev/gemini-api/docs/pricing) offers selected free models; free-tier content may be used to improve products. [Rate limits](https://ai.google.dev/gemini-api/docs/rate-limits) vary by project/model and must be read in AI Studio. | Verify exact eligible model, project limits, privacy consent and no automatic paid use. Account acceptance composition remains incomplete. |
+| OpenRouter | [Free variants](https://openrouter.ai/collections/free-models): `:free` variants currently allow 20 RPM and 50 RPD without qualifying credit purchases; failed attempts count. Higher public allowances requiring purchased credits are excluded. | Pin the exact approved model and provider route; verify account privacy, quotas and billing restrictions. Random free routing does not grant authority. |
+| Cloudflare Workers AI | [Pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/): Free allowance of 10,000 neurons/day, resetting at 00:00 UTC. Paid accounts can bill excess; some models require paid billing or prepaid credits. | Verify Free account and exact free-eligible model, conservative neuron accounting and refusal at exhaustion. |
+| Cerebras | [Official FAQ](https://inference-docs.cerebras.ai/support/rate-limits) says no permanently free tier; trial credits require a verified payment method and expire. | Excluded under the no-credit-consumption rule. Do not add an adapter for trial use. |
+| Hugging Face Inference Providers | [Pricing](https://huggingface.co/docs/inference-providers/main/pricing) currently lists no monthly inference credits for Free users. Free CPU Spaces are a separate product. | Excluded as a new zero-cost hosted inference candidate; do not infer entitlement from a free account. |
+| GitHub Models | [Official documentation](https://docs.github.com/en/github-models) states retirement on July 30, 2026, including inference and catalog access. | Unavailable; do not implement a retired integration or substitute paid product authority. |
+
+Public limits can change and do not establish current remaining quota. For all
+hosted models, account access, monthly restrictions, context/output allowance,
+structured-output reliability, coding/reasoning success, latency and availability
+remain unverified or unmeasured here. Leave performance metrics unknown until
+actual authorized acceptance. Do not convert provider benchmarks into Jarvis results.
+
+Privacy also requires exact-route review: [Groq data policy](https://console.groq.com/docs/your-data),
+[OpenRouter collection/provider settings](https://openrouter.ai/docs/guides/privacy/data-collection)
+and [Cloudflare data usage](https://developers.cloudflare.com/workers-ai/platform/data-usage/)
+describe differing defaults and feature/legal exceptions. Public research never
+replaces the native nonbillable evidence, task privacy requirements or separate
+owner activation approval described below. All external inference remains disabled.
+
+## Configure a disabled profile
+
 Open **AI providers** in the local dashboard. Choose **Configure and select model
 operator** to create or reuse a narrowly scoped configuration identity. Existing
 denials and inactive identities remain in force. Select the planning worker again

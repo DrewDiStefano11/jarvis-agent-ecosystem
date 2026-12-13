@@ -44,7 +44,11 @@ def install_coordinator_router(app, coordinator, *, script=None, mutate=None):
             super().__init__()
             self.coordinator_calls = []
 
-        async def execute(self, *, request, requirements, budget, pricing=None):
+        async def execute(
+            self, *, request, requirements, budget, pricing=None, before_dispatch=None
+        ):
+            if before_dispatch is not None:
+                await before_dispatch("local-fake", "fixture-model")
             if request.output_schema.name not in {"SpecialistResult", "SynthesisResult"}:
                 return await super().execute(
                     request=request, requirements=requirements, budget=budget
@@ -880,7 +884,7 @@ async def test_full_coordinator_execution_synthesis_and_completion_are_idempoten
     coordinator.task_leases = app.state.task_leases
     record, fence = claim_fixture(app, prepared)[3:]
 
-    async def specialist(_record, planned):
+    async def specialist(_record, planned, *, actor_id=None):
         return SpecialistResult(
             subtaskId=planned.id,
             summary=f"done:{planned.key}",
@@ -927,7 +931,7 @@ async def test_worker_reconciles_completion_after_lost_ack(app, prepared, monkey
     coordinator.task_leases = app.state.task_leases
     record, fence = claim_fixture(app, prepared)[3:]
 
-    async def specialist(_record, planned):
+    async def specialist(_record, planned, *, actor_id=None):
         return SpecialistResult(
             subtaskId=planned.id,
             summary=f"done:{planned.key}",
@@ -1088,7 +1092,7 @@ async def test_same_lease_concurrent_dispatch_has_one_model_call(app, prepared):
     entered, release = asyncio.Event(), asyncio.Event()
     calls = []
 
-    async def specialist(_record, planned):
+    async def specialist(_record, planned, *, actor_id=None):
         calls.append(planned.id)
         entered.set()
         await release.wait()
@@ -1545,3 +1549,66 @@ async def test_final_completion_revalidates_authority_and_checkpoint(app, prepar
     assert all(node.status == "succeeded" for node in record.nodes)
     assert app.state.repository.get_task_durable(graph.taskId).status != "completed"
     assert len(router.coordinator_calls) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_coordinator_rechecks_original_frozen_source_before_local_dispatch(
+    app, prepared, revoke
+):
+    from app.db.models import ContextAssemblyRow
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+
+    coordinator, actor, graph, record, fence = claim_fixture(app, prepared)
+    router = install_coordinator_router(app, coordinator)
+    coordinator.context_access = app.state.frozen_context_access
+    coordinator.decomposition.context_access = app.state.frozen_context_access
+    identity = app.state.identity_service
+    permission = identity.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="research.github.read",
+            display_name="Research reference reader",
+            resource_type="task",
+            action="research.github.read",
+        ),
+    )
+    identity.assign_permission(
+        actor.actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="allow",
+            resource_type="task",
+            resource_id=graph.taskId,
+        ),
+    )
+    with app.state.repository.session_factory.begin() as session:
+        row = session.get(ContextAssemblyRow, graph.contextAssemblyId)
+        row.payload = row.payload | {
+            "researchReferences": [
+                {
+                    "evaluation_id": "a" * 64,
+                    "evidence_record_id": "b" * 64,
+                    "source_task_id": graph.taskId,
+                    "content_hash": "c" * 64,
+                }
+            ]
+        }
+    if revoke:
+        identity.assign_permission(
+            actor.actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="deny",
+                resource_type="task",
+                resource_id=graph.taskId,
+            ),
+        )
+    result = await coordinator.run_once(record.id, fence, actor)
+    if revoke:
+        assert result.status == "blocked"
+        assert router.coordinator_calls == []
+        assert "RESEARCH_PERMISSION_DENIED" in result.model_dump_json()
+    else:
+        assert len(router.coordinator_calls) == 1
+        assert result.status != "blocked"

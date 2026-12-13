@@ -128,3 +128,94 @@ def test_wrapped_boolean_or_async_consumer_still_cannot_grant_native_effects():
                 app.state.native_commit_validation_consumer, object(), "workspace", object()
             )
         assert error.value.code == "GIT_COMMIT_VALIDATION_UNAVAILABLE"
+
+
+def test_configured_consumer_forwards_scoped_factory_and_preserves_plain_fallback():
+    app = NS(state=NS(self_build_native_commit_service=object()))
+    args, calls = (object(), "workspace", object()), []
+
+    class Scoped(FixtureConsumer):
+        def execution_gate(self, *values):
+            assert values == args
+            calls.append("factory")
+            return NS(require_commit=lambda *values: calls.append(("scoped", values)))
+
+        def require_commit(self, *values):
+            pytest.fail("Scoped factory must survive upfront publication composition")
+
+    profile(app, native_commit_validation_consumer=Scoped())
+    captured = app.state.native_commit_validation_consumer
+    gate = captured.execution_gate(*args)
+    require_validation(gate, *args)
+    require_validation(gate, *args)
+    assert calls == ["factory", ("scoped", args), ("scoped", args)]
+    plain = FixtureConsumer()
+    profile(app, native_commit_validation_consumer=plain)
+    captured = app.state.native_commit_validation_consumer
+    assert captured.execution_gate(*args) is captured
+    require_validation(captured, *args)
+    require_validation(captured, *args)
+    assert plain.calls == 2
+
+
+@pytest.mark.parametrize(
+    "boundary", ["before_factory", "during_factory", "before_gate", "during_gate"]
+)
+def test_scoped_factory_and_every_gate_call_recheck_current_profile(boundary):
+    app = NS(state=NS(self_build_native_commit_service=object()))
+    calls = []
+
+    class Scoped(FixtureConsumer):
+        def execution_gate(self, *args):
+            calls.append("factory")
+            if boundary == "during_factory":
+                profile(app)
+
+            def check(*args):
+                calls.append("gate")
+                if boundary == "during_gate":
+                    profile(app)
+
+            return NS(require_commit=check)
+
+    profile(app, native_commit_validation_consumer=Scoped())
+    captured = app.state.native_commit_validation_consumer
+    args = object(), "workspace", object()
+    if boundary == "before_factory":
+        profile(app)
+    if boundary in {"before_factory", "during_factory"}:
+        with pytest.raises(DomainError) as error:
+            captured.execution_gate(*args)
+        assert error.value.code == "GIT_COMMIT_VALIDATION_PROFILE_CHANGED"
+        assert calls == ([] if boundary == "before_factory" else ["factory"])
+    else:
+        gate = captured.execution_gate(*args)
+        if boundary == "before_gate":
+            require_validation(gate, *args)
+            profile(app)
+        with pytest.raises(DomainError) as error:
+            require_validation(gate, *args)
+        assert error.value.code == "GIT_COMMIT_VALIDATION_PROFILE_CHANGED"
+        assert calls.count("gate") == 1
+
+
+@pytest.mark.parametrize("returned", [True, None, "async"])
+def test_scoped_factory_cannot_return_an_unaccepted_gate(returned):
+    app = NS(state=NS(self_build_native_commit_service=object()))
+    values = []
+
+    async def unused():
+        pytest.fail("Async factory result must not execute")
+
+    class Scoped(FixtureConsumer):
+        def execution_gate(self, *args):
+            value = unused() if returned == "async" else returned
+            values.append(value)
+            return value
+
+    profile(app, native_commit_validation_consumer=Scoped())
+    with pytest.raises(DomainError) as error:
+        app.state.native_commit_validation_consumer.execution_gate(object(), "workspace", object())
+    assert error.value.code == "GIT_COMMIT_VALIDATION_UNAVAILABLE"
+    if returned == "async":
+        assert values[0].cr_frame is None

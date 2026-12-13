@@ -51,3 +51,9 @@ Deterministic tests cover URL safety, normalization/deduplication, result bounds
 local/remote policy, control characters, immutable structural contracts, stable
 identities, snapshot digests, tampering, JSON round trips and evidence/trust-tag
 separation. No fixture provider is exposed as a product capability.
+
+The native GitHub metadata executor now composes this pure normalization contract
+with bounded public discovery, durable approved intents and pinned evaluation.
+See [native public repository metadata research](research-retrieval.md#native-public-repository-metadata-research)
+for its distinct disabled-by-default authority and acceptance limits. The general
+`SearchProvider` protocol still does not authorize arbitrary providers or queries.
