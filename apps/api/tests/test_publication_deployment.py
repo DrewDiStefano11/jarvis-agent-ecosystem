@@ -292,6 +292,7 @@ def test_stock_observer_startup_only_exposes_scoped_metadata(tmp_path, monkeypat
     read_profile = configure_observation(
         app, GitHubObservationProfileSettings.model_validate(observation_settings())
     )
+    assert getattr(app.state, "development_publication_source_reader", None) is None
     observed = remote.post(path, headers=headers, json=request)
     assert observed.status_code == 200, observed.text
     assert observed.json()["data"]["execution_authorized"] is False
