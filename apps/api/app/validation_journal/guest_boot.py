@@ -1,0 +1,347 @@
+"""Durable claim before a single protected VM boot. No generic VM operation."""
+
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from sqlalchemy import select
+
+from app.db.models import AuditEventRow
+from app.models.development_validation import Contract, Digest
+from app.models.native_delivery import NativeDeliveryIntent
+from app.models.validation_execution import Identifier
+from app.validation_journal.containment import OwnedVmContainmentService
+from app.validation_journal.guest_command import _native_deadline
+from app.validation_journal.guest_interlock import SETTLEMENT_SECONDS, STOP_RESERVE_SECONDS
+from app.validation_journal.native_delivery import NativeDeliveryJournal
+from app.validation_journal.service import fail
+
+
+class GuestBootClaim(Contract):
+    journal_id: Identifier
+    started_digest: Digest
+    attachment_id: Identifier
+    registration_id: Identifier
+    enrollment_id: Identifier
+    vm_id: UUID
+    command_run_id: Identifier
+    capsule_digest: Digest
+    plan_hash: Digest
+    stop_approval_id: Identifier
+    activation_digest: Digest
+    deadline: datetime
+
+    @property
+    def owner_key(self):
+        return self.journal_id, self.started_digest
+
+
+def refuse():
+    fail(
+        "GUEST_BOOT_UNAVAILABLE",
+        "A new guest boot requires an unclaimed gate and preapproved containment.",
+    )
+
+
+class GuestBootFence:
+    """Bound only by protected deployment, never a request, VM or model."""
+
+    def __init__(
+        self,
+        delivery,
+        containment,
+        *,
+        maintenance_actor,
+        maintenance_request,
+        stop_approval_id,
+        registration_id,
+        enrollment_id,
+        activation_digest,
+        authority_check,
+    ):
+        if (
+            type(delivery) is not NativeDeliveryJournal
+            or type(containment) is not OwnedVmContainmentService
+            or containment.journal is not delivery.service
+            or not callable(authority_check)
+        ):
+            refuse()
+        self.delivery, self.containment = delivery, containment
+        self.actor, self.request = maintenance_actor, maintenance_request
+        self.approval, self.registration = stop_approval_id, registration_id
+        self.enrollment, self.activation = enrollment_id, activation_digest
+        self.guard = authority_check
+
+    def _check(self, intent, capsule, existing):
+        self.guard()
+        delivery = self.delivery
+        intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
+        with delivery._started_scope(intent, capsule) as (session, snapshot, step, selected):
+            stop = self.containment._approved(self.actor, self.request, self.approval, session)
+            if (
+                stop.registration_id != self.registration
+                or stop.source.registration != intent.registration
+                or stop.source.journal_id != delivery.journal_id
+                or stop.execution_plan_hash != intent.execution_plan_hash
+            ):
+                refuse()
+            history = self.containment._history(stop, self.approval, session)
+            if (
+                len(history) != 1
+                or history[0].kind != "intent"
+                or self.containment._checkpoint(self.actor, stop, history[0])[0] is None
+            ):
+                refuse()
+            # Never spend the entire maintenance window on execution.
+            deadline = min(
+                stop.deadline - timedelta(seconds=STOP_RESERVE_SECONDS + SETTLEMENT_SECONDS),
+                self._deadline(snapshot, selected, session),
+            )
+            if existing is not None:
+                if existing.deadline > deadline:
+                    refuse()
+                deadline = existing.deadline
+            claim = GuestBootClaim(
+                journal_id=delivery.journal_id,
+                started_digest=snapshot.digest,
+                attachment_id=intent.effect_id,
+                registration_id=self.registration,
+                enrollment_id=self.enrollment,
+                vm_id=intent.registration.binding.vm_id,
+                command_run_id=step.command_run_id,
+                capsule_digest=intent.capsule_digest,
+                plan_hash=intent.execution_plan_hash,
+                stop_approval_id=self.approval,
+                activation_digest=self.activation,
+                deadline=deadline,
+            )
+            if (
+                not claim.vm_id.int
+                or datetime.now(UTC) >= deadline
+                or (existing is not None and claim != existing)
+            ):
+                refuse()
+            rows = list(
+                session.scalars(
+                    select(AuditEventRow)
+                    .where(
+                        AuditEventRow.task_id == snapshot.intent.owner.task_id,
+                        AuditEventRow.event_type == "development_validation.guest_boot_claim",
+                    )
+                    .limit(513)
+                )
+            )
+            if len(rows) > 512:
+                refuse()
+            seen = []
+            for row in rows:
+                previous = GuestBootClaim.model_validate(row.payload["payload"]["claim"])
+                if (
+                    previous.owner_key == claim.owner_key
+                    or previous.attachment_id == claim.attachment_id
+                    or previous.stop_approval_id == claim.stop_approval_id
+                    or previous.command_run_id == claim.command_run_id
+                ):
+                    seen.append(previous)
+            self.guard()
+            if existing is None:
+                if seen or len(rows) >= 512:
+                    refuse()
+                delivery.service._emit(
+                    session,
+                    delivery.actor,
+                    snapshot.intent.owner.task_id,
+                    "guest_boot_claim",
+                    {"claim": claim.model_dump(mode="json")},
+                )
+            elif seen != [claim]:
+                refuse()
+        return claim
+
+    def _deadline(self, snapshot, selected, session):
+        from types import SimpleNamespace
+
+        scope = SimpleNamespace(owner=snapshot.intent.owner, gate=selected.gate)
+        return _native_deadline(
+            self.delivery.service, self.delivery.request, scope, snapshot, session
+        )
+
+    def claim(self, intent, capsule):
+        claim = self._check(intent, capsule, None)
+        self.delivery.service.repository.leases.repository.refresh_event_cursor()
+        self.require_current(intent, capsule, claim)
+        return claim
+
+    def require_current(self, intent, capsule, claim):
+        if type(claim) is not GuestBootClaim:
+            refuse()
+        self._check(intent, capsule, claim)
+        self.guard()
+
+    @contextmanager
+    def running_gate(
+        self,
+        delivery,
+        intent,
+        capsule,
+        *,
+        registry_root,
+        enrollment_digest,
+        start_script_digest,
+        claim,
+        cutoff,
+    ):
+        """Only inside an enrolled, pinned source session with a separate live cutoff."""
+        import os
+        from pathlib import Path
+
+        from app.development_validation.planner import digest
+        from app.validation_journal.guest_cutoff import CutoffClient
+        from app.validation_runner.guest_registry import pinned_offline_vm
+        from app.validation_runner.hyper_v import NativeHyperVAdapter, NativeHyperVTransport
+        from app.validation_runner.media import NativeMediaDelivery, pinned_source_media
+
+        if (
+            os.name != "nt"
+            or type(delivery) is not NativeMediaDelivery
+            or delivery.effects is not self.delivery
+            or type(delivery.adapter) is not NativeHyperVAdapter
+            or type(delivery.adapter.transport) is not NativeHyperVTransport
+            or type(cutoff) is not CutoffClient
+        ):
+            refuse()
+        binding = intent.registration.binding
+        transport = delivery.adapter.transport
+        if (
+            transport.script.parent != Path(registry_root)
+            or self.containment._configuration(delivery.adapter)
+            != self.containment._native_policy()
+        ):
+            refuse()
+        source = delivery.root / intent.registration.allocation_name / "source.iso"
+        script = Path(registry_root) / "start-enrolled-guest.ps1"
+        if not source.is_absolute() or str(source).startswith("\\\\") or ".." in source.parts:
+            refuse()
+        with (
+            pinned_source_media(
+                delivery.root,
+                intent.registration,
+                capsule,
+                capsule.execution_plan,
+                image_digest=intent.image_digest,
+                image_byte_count=intent.image_byte_count,
+                authority_check=delivery.guard,
+            ) as pinned,
+            pinned_offline_vm(
+                registry_root,
+                enrollment_digest,
+                intent.registration,
+                delivery.adapter,
+                authority_check=self.guard,
+            ) as enrolled,
+        ):
+            if pinned != source or enrolled != self.enrollment:
+                refuse()
+            identity = digest(claim.model_dump(mode="json"))
+
+            def guard():
+                self.require_current(intent, capsule, claim)
+                cutoff.check(claim)
+                if datetime.now(UTC) >= claim.deadline:
+                    refuse()
+
+            guard()
+            args = [
+                "-ActivationDigest",
+                claim.activation_digest,
+                "-EnrollmentDigest",
+                enrollment_digest,
+                "-ClaimDigest",
+                identity,
+                "-SourceDigest",
+                intent.image_digest,
+                "-OwnerDigest",
+                binding.ownership_digest,
+                "-SourcePath",
+                str(source),
+                "-VmId",
+                str(binding.vm_id),
+                "-HostGuid",
+                str(binding.host_machine_guid),
+                "-DeadlineMs",
+                str(int(claim.deadline.timestamp() * 1000)),
+            ]
+            try:
+                result = transport._pinned_powershell(
+                    script, start_script_digest, args, guard, timeout=180
+                )
+                if result != {
+                    "vmId": str(binding.vm_id),
+                    "claimDigest": identity,
+                    "state": "running",
+                    "commandOutcome": "unmeasured",
+                }:
+                    refuse()
+                guard()
+                if delivery.adapter.inspect(binding).state != "running":
+                    refuse()
+                guard()
+                yield claim
+            finally:
+                # Maintenance has independent authority, surviving execution revocation.
+                try:
+                    cutoff.pipe.close()
+                    monitor = getattr(cutoff, "monitor", None)
+                    if monitor is not None:
+                        monitor.join(20)
+                finally:
+                    # Re-read the original durable observation, or perform the
+                    # one approved stop if the peer died before claiming it.
+                    self.stop_owned(binding)
+
+    def stop_owned(self, binding):
+        stopped = self.containment.stop(self.actor, self.request, self.approval)
+        if (
+            stopped.observation is None
+            or stopped.observation.binding != binding
+            or stopped.observation.state != "off"
+            or self.containment.verify_off(self.actor, self.request, self.approval).binding
+            != binding
+        ):
+            refuse()
+
+    def measured(self, intent, claim):
+        journal = self.delivery
+        service = journal.service
+        self.guard()
+        with service.repository.leases._write() as session:
+            _, snapshot = journal._fence(session, intent)
+            history = service._entries(
+                session, intent.registration.owner.task_id, journal.journal_id
+            )
+            if (
+                snapshot.intent.owner != intent.registration.owner
+                or snapshot.intent.plan.execution_plan_hash != claim.plan_hash
+                or claim.journal_id != journal.journal_id
+                or claim.attachment_id != intent.effect_id
+                or claim.capsule_digest != intent.capsule_digest
+                or claim.vm_id != intent.registration.binding.vm_id
+                or len(history) < 2
+                or history[-2].kind != "step_started"
+                or history[-2].entry_digest != claim.started_digest
+                or history[-2].command_run_id != claim.command_run_id
+                or not snapshot.steps
+            ):
+                refuse()
+            step = snapshot.steps[-1]
+            if (
+                step.command_run_id != claim.command_run_id
+                or step.state != "measured"
+                or step.receipt is None
+                or step.receipt.measurement.native_observation_digest is None
+                or step.receipt.measurement.guest_binding_digest is None
+            ):
+                refuse()
+            service.verifier.verify(step.receipt)
+        self.guard()
+        return snapshot

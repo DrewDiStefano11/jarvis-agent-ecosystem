@@ -427,6 +427,7 @@ class ValidationJournalService:
         key_id,
         key_provider,
         boundary_check,
+        current_boot=None,
     ):
         from app.validation_journal.guest_command import dispatch
 
@@ -442,6 +443,7 @@ class ValidationJournalService:
             key_id=key_id,
             key_provider=key_provider,
             boundary_check=boundary_check,
+            current_boot=current_boot,
         )
 
     def guest_recovery_status(

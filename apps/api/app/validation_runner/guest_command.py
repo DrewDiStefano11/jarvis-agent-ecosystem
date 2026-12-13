@@ -314,7 +314,7 @@ class NativeGuestCommandChannel:
             refuse()
 
 
-def receive_guest_command(*, authority_check):
+def receive_guest_command(*, authority_check, ready=None):
     """Root service receives one host frame; authentication precedes execution."""
     if sys.platform != "linux" or os.geteuid() != 0 or not hasattr(socket, "AF_VSOCK"):
         refuse()
@@ -324,6 +324,9 @@ def receive_guest_command(*, authority_check):
         with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM, 0) as listener:
             listener.bind((socket.VMADDR_CID_ANY, PORT))
             listener.listen(1)
+            if ready is not None:
+                ready()
+                deadline = _deadline(5)
             while True:
                 listener.settimeout(min(0.1, _remaining(deadline, authority_check)))
                 try:

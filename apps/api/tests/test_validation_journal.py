@@ -14,6 +14,7 @@ from app.models.identity import AssignPermissionRequest
 from app.models.validation_journal import JournalRequest
 from app.validation_journal.service import ValidationJournalService
 from tests.agent_runtime_testkit import ts
+from tests.guest_evidence_testkit import frame_pair
 from tests.test_validation_evidence import KEY, receipt, state
 
 pytest_plugins = ["tests.test_self_build_workspaces"]
@@ -425,7 +426,7 @@ def test_host_command_frame_to_guest_executor_to_native_receipt(
 
     def send(command, *, authority_check):
         authority_check()
-        first, second = socket.socketpair()
+        first, second = frame_pair()
         with first, second:
             second.sendall(encode_frame(command.model_dump(mode="json")))
             second.shutdown(socket.SHUT_WR)
@@ -493,6 +494,26 @@ def test_host_command_frame_to_guest_executor_to_native_receipt(
     assert final.steps[-1].receipt.measurement.native_observation_digest
 
 
+def delivery_profile():
+    from app.models.validation_isolation import IsolationProvisioning
+
+    return IsolationProvisioning(
+        backend="hyper_v_vm",
+        image_digest="a" * 64,
+        dependency_digest="b" * 64,
+        collector_identity="collector",
+        existing_image_license_confirmed=True,
+        limits=dict(
+            memory_bytes=2147483648,
+            cpu_count=1,
+            disk_bytes=1073741824,
+            process_count=16,
+            wall_seconds=60,
+            output_bytes=1024,
+        ),
+    )
+
+
 @pytest.fixture
 def native_delivery_bundle(journal):
     from app.development_validation.planner import digest
@@ -525,7 +546,7 @@ def native_delivery_bundle(journal):
             host_machine_guid="aaaaaaaa-1234-1234-1234-123456789abc",
             vm_id="12345678-1234-1234-1234-123456789abc",
             ownership_digest="c" * 64,
-            provisioning_digest="d" * 64,
+            provisioning_digest=digest(delivery_profile().model_dump(mode="json")),
             capsule_digest=capsule.capsule_digest,
         ),
         owner=snapshot.intent.owner,
@@ -2451,7 +2472,7 @@ def test_guest_channel_to_authenticated_native_journal(
         value = signed.model_dump(mode="json")
         if attack == "tamper":
             value["authentication_tag"] = "0" * 64
-        first, second = socket.socketpair()
+        first, second = frame_pair()
         with first, second:
             second.sendall(encode_frame(value))
             second.shutdown(socket.SHUT_WR)
@@ -2531,7 +2552,7 @@ def test_native_hyperv_observation_channel_fixed_target(
     from app.validation_runner import guest_channel as wire
 
     *_, binding, signed, _collector = authenticated_guest_journal
-    first, second = socket.socketpair()
+    first, second = frame_pair()
     target = (str(signed.binding.vm_id), wire.SERVICE_ID)
     calls = []
 
@@ -2594,7 +2615,7 @@ def test_native_guest_publishes_only_signed_observation_to_host(
     from app.validation_runner import guest_channel as wire
 
     *_, signed, _collector = authenticated_guest_journal
-    first, second = socket.socketpair()
+    first, second = frame_pair()
     calls = []
 
     class Listener:
@@ -3129,3 +3150,682 @@ def test_owned_containment_missing_global_sequence_row_refuses_before_effect(con
         b.service.stop(b.actor, b.request, approval.approval_id)
     assert error.value.code == "CONTAINMENT_RUNTIME_UNAVAILABLE"
     assert not b.calls
+
+
+def test_guest_assignment_requires_observed_media_and_live_original_step(native_delivery_bundle):
+    _, effects, registration, capsule, plan = native_delivery_bundle
+    intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+    checked = []
+
+    def bind():
+        return effects.started_guest_binding(
+            intent,
+            capsule,
+            enrollment_id="fixture-test",
+            boot_id="77777777-1234-4234-8234-123456789abc",
+            boundary_check=checked.append,
+        )
+
+    def refused():
+        with pytest.raises(DomainError, match="acknowledged attachment"):
+            bind()
+
+    refused()
+    effects.claim(intent)
+    refused()
+    effects.complete(intent, delivery_observation(intent))
+    refused()
+    current = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
+    for kind in ("step_intent", "step_started"):
+        current = effects.service.advance(
+            effects.actor,
+            effects.workspace_id,
+            effects.request,
+            effects.journal_id,
+            expected_sequence=current.sequence,
+            kind=kind,
+            gate=plan.commands[0].gate,
+            command_run_id="first-guest-assignment",
+        )
+    assert checked == []
+    binding = bind()
+    assert checked == [binding]
+    assert binding.vm_id == registration.binding.vm_id
+    assert binding.started_digest == current.digest
+    assert binding.command_run_id == "first-guest-assignment"
+    from app.validation_runner.catalog import describe_invocations
+    from app.validation_runner.guest_service import _decode
+    from app.validation_runner.guest_systemd import invocation_unit, unit_slice
+
+    def prepare_files(profile):
+        return effects.preboot_files(
+            intent,
+            capsule,
+            provisioning=profile,
+            enrollment_id="fixture-test",
+            command_key_id="command",
+            observation_key_id="result",
+            authority_check=lambda: None,
+        )
+
+    profile = delivery_profile()
+    with pytest.raises(DomainError):
+        prepare_files(profile.model_copy(update={"image_digest": "c" * 64}))
+    raw, units = prepare_files(profile)
+    assigned = _decode(raw, b"a" * 32, b"b" * 32, str(binding.boot_id), b"c" * 32)
+    assert assigned.assignment.binding == binding
+    assert assigned.assignment.provisioning_digest == registration.binding.provisioning_digest
+    selected = next(item for item in describe_invocations(plan) if item.gate == binding.gate)
+    assert len(units) == len(selected.invocations) + 1
+    dropin = units["jarvis-validation.service.d/10-assignment.conf"]
+    assert dropin.count(b"LoadCredential=") == 4 and b"Restart=no" in dropin
+    for index in range(len(selected.invocations)):
+        name = unit_slice(invocation_unit(binding.owner, binding.command_run_id, selected, index))
+        assert name.encode() in dropin
+        assert b"TasksMax=16\n" in units[name] and b"CPUQuota=100%\n" in units[name]
+        assert (
+            f"MemoryMax={min(selected.command.memory_limit_bytes, 1073741824)}\n".encode()
+            in units[name]
+        )
+    effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+    refused()
+    assert checked == [binding]
+
+
+@pytest.mark.parametrize("case", ["pass", "lost", "shared", "stop"])
+def test_protected_controller_single_dispatch(
+    native_delivery_bundle, containment_bundle, monkeypatch, case
+):
+    from app.validation_runner.catalog import describe_invocations
+    from app.validation_runner.guest_channel import NativeGuestObservationChannel
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+    from app.validation_runner.guest_evidence import GuestEvidenceCollector, seal_observations
+    from tests.guest_evidence_testkit import observations
+
+    _, effects, registration, capsule, plan = native_delivery_bundle
+    intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+    effects.claim(intent)
+    effects.complete(intent, delivery_observation(intent))
+    current = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
+    selected = describe_invocations(plan)[0]
+    for kind in ("step_intent", "step_started"):
+        current = effects.service.advance(
+            effects.actor,
+            effects.workspace_id,
+            effects.request,
+            effects.journal_id,
+            expected_sequence=current.sequence,
+            kind=kind,
+            gate=selected.gate,
+            command_run_id="exchange-command",
+        )
+    from app.validation_journal.guest_boot import GuestBootFence
+
+    b = containment_bundle
+    stop, approval = approve_containment(b)
+    b.service.prepare(b.actor, b.request, approval.approval_id)
+    fence = GuestBootFence(
+        effects,
+        b.service,
+        maintenance_actor=b.actor,
+        maintenance_request=b.request,
+        stop_approval_id=approval.approval_id,
+        registration_id="enrolled-1",
+        enrollment_id="fixture-enrollment",
+        activation_digest="b" * 64,
+        authority_check=lambda: None,
+    )
+    claim = fence.claim(intent, capsule)
+    sent = []
+    reads = []
+
+    def send(self, command, *, authority_check):
+        authority_check()
+        assert command.execution_deadline <= claim.deadline < stop.deadline
+        sent.append(command)
+
+    def receive(self, binding):
+        assert sent[0].binding == binding and self.execution_deadline == sent[0].execution_deadline
+        reads.append(binding)
+        if case == "lost":
+            raise OSError("uncertain")
+        return seal_observations(
+            binding,
+            observations(binding.owner, binding.command_run_id, selected),
+            key_id="guest-key",
+            key_provider=lambda: b"g" * 32,
+            authority_check=lambda: None,
+        )
+
+    monkeypatch.setattr(NativeGuestCommandChannel, "send", send)
+    monkeypatch.setattr(NativeGuestObservationChannel, "receive", receive)
+
+    def guard():
+        if case == "stop" and sent:
+            raise PermissionError("stopped")
+
+    collector = GuestEvidenceCollector(
+        collector_id="fixture",
+        key_id="key-1",
+        key_provider=lambda: KEY,
+        guest_keys={("fixture-enrollment", "guest-key"): b"g" * 32},
+        boundary_check=lambda b: None,
+        authority_check=guard,
+    )
+
+    from app.validation_journal.guest_cutoff import CutoffClient
+
+    cutoff = object.__new__(CutoffClient)
+    cutoff.check = lambda c: None
+
+    from app.validation_runner import guest_boot_proof
+
+    def confirm(secret, active, check):
+        check()
+        return effects.started_guest_binding(
+            intent,
+            capsule,
+            enrollment_id=active.enrollment_id,
+            boot_id="77777777-1234-4234-8234-123456789abc",
+            boundary_check=lambda b: None,
+        )
+
+    monkeypatch.setattr(guest_boot_proof, "authenticate_boot", confirm)
+
+    def exchange():
+        return effects.exchange_started_gate(
+            intent,
+            capsule,
+            cutoff=cutoff,
+            boot_fence=fence,
+            boot_claim=claim,
+            boot_key_provider=lambda: b"p" * 32,
+            boundary_check=lambda b: None,
+            authority_check=guard,
+            command_key_id="host-command",
+            command_key_provider=lambda: b"g" * 32 if case == "shared" else b"h" * 32,
+            observation_key_id="guest-key",
+            collector=collector,
+        )
+
+    if case == "pass":
+        result = exchange()
+        assert result.steps[-1].state == "measured"
+        assert result.steps[-1].receipt.measurement.native_observation_digest
+        assert fence.measured(intent, claim) == result
+        with pytest.raises(DomainError):
+            fence.measured(intent, claim.model_copy(update={"started_digest": "9" * 64}))
+    else:
+        with pytest.raises({"shared": DomainError, "lost": OSError, "stop": PermissionError}[case]):
+            exchange()
+        state = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
+        assert state.steps[-1].state == "started"
+    if case in {"pass", "lost"}:
+        with pytest.raises(DomainError):
+            exchange()
+    assert len(sent) == int(case != "shared")
+    assert len(reads) == int(case in {"pass", "lost"})
+
+
+@pytest.mark.parametrize(
+    "case", ["restart", "stop_claimed", "no_checkpoint", "lost_ack", "changed_profile"]
+)
+def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
+    case, containment_bundle, native_delivery_bundle, monkeypatch
+):
+    from app.validation_journal.guest_boot import GuestBootFence
+
+    _, delivery, registration, capsule, plan = native_delivery_bundle
+    b = containment_bundle
+    intent = delivery.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+    delivery.claim(intent)
+    delivery.complete(intent, delivery_observation(intent))
+    current = delivery.service.read(delivery.actor, delivery.workspace_id, delivery.journal_id)
+    for kind in ("step_intent", "step_started"):
+        current = delivery.service.advance(
+            delivery.actor,
+            delivery.workspace_id,
+            delivery.request,
+            delivery.journal_id,
+            expected_sequence=current.sequence,
+            kind=kind,
+            gate=plan.commands[0].gate,
+            command_run_id="guest-boot-command",
+        )
+    stop, approval = approve_containment(b)
+    if case != "no_checkpoint":
+        b.service.prepare(b.actor, b.request, approval.approval_id)
+
+    def fence():
+        return GuestBootFence(
+            delivery,
+            b.service,
+            maintenance_actor=b.actor,
+            maintenance_request=b.request,
+            stop_approval_id=approval.approval_id,
+            registration_id="enrolled-1",
+            enrollment_id="guest-test",
+            activation_digest="b" * 64,
+            authority_check=lambda: None,
+        )
+
+    if case == "no_checkpoint":
+        with pytest.raises(DomainError):
+            fence().claim(intent, capsule)
+        return
+    if case == "lost_ack":
+        f = fence()
+
+        def lost(*args):
+            raise OSError("claim response lost")
+
+        monkeypatch.setattr(f, "require_current", lost)
+        with pytest.raises(OSError):
+            f.claim(intent, capsule)
+    else:
+        claim = fence().claim(intent, capsule)
+        assert claim.vm_id == registration.binding.vm_id and claim.started_digest == current.digest
+        assert claim.deadline < stop.deadline
+        if case == "stop_claimed":
+            closed = []
+            monkeypatch.setattr(
+                "app.validation_journal.guest_interlock.close_start",
+                lambda adapter, binding, identity, **kw: closed.append(identity),
+            )
+            b.service.stop(b.actor, b.request, approval.approval_id)
+            assert len(closed) == 1
+            b.service.verify_off(b.actor, b.request, approval.approval_id)
+            b.mode["state"] = "running"
+            with pytest.raises(DomainError):
+                b.service.verify_off(b.actor, b.request, approval.approval_id)
+            with pytest.raises(DomainError):
+                fence().require_current(intent, capsule, claim)
+        elif case == "changed_profile":
+            different = fence()
+            different.activation = "c" * 64
+            with pytest.raises(DomainError):
+                different.require_current(intent, capsule, claim)
+    with pytest.raises(DomainError):
+        fence().claim(intent, capsule)
+    with b.app.state.repository.session_factory() as session:
+        events = list(
+            session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type == "development_validation.guest_boot_claim"
+                )
+            )
+        )
+        assert len(events) == 1
+        assert (
+            session.scalar(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == events[0].event_type,
+                    OutboxEventRow.sequence_number == events[0].sequence_number,
+                )
+            )
+            is not None
+        )
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows-native boot path")
+@pytest.mark.parametrize(
+    "case", ["ok", "revoked", "expired", "lost", "stale", "wrong_owner", "unarmed", "bad_stop"]
+)
+def test_guarded_virtual_machine_start_lifetime(tmp_path, monkeypatch, case):
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from types import SimpleNamespace as NS
+    from uuid import uuid4
+
+    from app.development_validation.planner import digest
+    from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence
+    from app.validation_runner import guest_registry, media
+    from app.validation_runner.hyper_v import NativeHyperVAdapter, NativeHyperVTransport
+
+    log = []
+    fence = object.__new__(GuestBootFence)
+    fence.delivery = object()
+    fence.actor = fence.request = fence.approval = None
+    fence.enrollment = "enrollment"
+    fence.guard = lambda: None
+    vm = uuid4()
+    binding = NS(vm_id=vm, host_machine_guid=uuid4(), ownership_digest="a" * 64)
+    claim = GuestBootClaim(
+        journal_id="journal",
+        started_digest="1" * 64,
+        attachment_id="attachment",
+        registration_id="registration",
+        enrollment_id="enrollment",
+        vm_id=vm,
+        command_run_id="gate",
+        capsule_digest="2" * 64,
+        plan_hash="3" * 64,
+        stop_approval_id="approval",
+        activation_digest="4" * 64,
+        deadline=datetime.now(UTC) + timedelta(seconds=-1 if case == "expired" else 60),
+    )
+
+    def stop(*args):
+        log.append("stop")
+        return NS(observation=NS(binding=binding, state="running" if case == "bad_stop" else "off"))
+
+    fence.containment = NS(
+        stop=stop,
+        verify_off=lambda *a: NS(binding=binding),
+        _configuration=lambda adapter: "fixture",
+        _native_policy=lambda: "fixture",
+    )
+    fence.claim = lambda *a: claim
+    fence.require_current = lambda *a: None
+    from app.validation_journal.guest_boot import refuse
+    from app.validation_journal.guest_cutoff import CutoffClient
+
+    cutoff = object.__new__(CutoffClient)
+    cutoff.check = lambda c: refuse() if case == "unarmed" else None
+    cutoff.pipe = NS(close=lambda: None)
+    intent = NS(
+        registration=NS(binding=binding, allocation_name="owned"),
+        image_digest="5" * 64,
+        image_byte_count=12,
+    )
+    monkeypatch.setattr(
+        media,
+        "pinned_source_media",
+        lambda *a, **kw: nullcontext(tmp_path / "owned" / "source.iso"),
+    )
+    monkeypatch.setattr(
+        guest_registry,
+        "pinned_offline_vm",
+        lambda *a, **kw: nullcontext("other" if case == "wrong_owner" else fence.enrollment),
+    )
+
+    def start(script, script_digest, args, guard, timeout):
+        guard()
+        assert script == tmp_path / "start-enrolled-guest.ps1"
+        assert args[args.index("-SourcePath") + 1] == str(tmp_path / "owned" / "source.iso")
+        log.append("start")
+        if case == "lost":
+            raise OSError
+        return dict(
+            vmId=str(vm),
+            claimDigest=digest(claim.model_dump(mode="json")),
+            state="running",
+            commandOutcome="unmeasured",
+        )
+
+    transport = object.__new__(NativeHyperVTransport)
+    transport.script = tmp_path / "control.ps1"
+    transport._pinned_powershell = start
+    adapter = NativeHyperVAdapter(transport, authority_check=lambda *a: None)
+    adapter.inspect = lambda b: NS(state="off" if case == "stale" else "running")
+    delivery = media.NativeMediaDelivery(
+        adapter, root=tmp_path, authority_check=lambda *a: None, durable_effect=fence.delivery
+    )
+
+    def run():
+        with fence.running_gate(
+            delivery,
+            intent,
+            NS(execution_plan=None),
+            registry_root=tmp_path,
+            enrollment_digest="6" * 64,
+            start_script_digest="7" * 64,
+            claim=claim,
+            cutoff=cutoff,
+        ) as active:
+            assert active == claim
+            log.append("entered")
+            if case == "revoked":
+                raise PermissionError
+
+    if case == "ok":
+        run()
+    else:
+        with pytest.raises({"revoked": PermissionError, "lost": OSError}.get(case, DomainError)):
+            run()
+    if case in {"expired", "wrong_owner", "unarmed"}:
+        assert log == []
+    elif case in {"stale", "lost"}:
+        assert log == ["start", "stop"]
+    else:
+        assert log == ["start", "entered", "stop"]
+
+
+def _watch_test_boot(pipe, raw, stopped, revoke, ready):
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence
+    from app.validation_journal.guest_cutoff import watch_boot
+
+    claim = GuestBootClaim.model_validate_json(raw)
+    fence = object.__new__(GuestBootFence)
+
+    def current(*args):
+        ready.set()
+        if revoke.is_set():
+            raise PermissionError
+
+    fence.require_current = current
+    fence.stop_owned = lambda binding: stopped.set() if binding == claim.vm_id else None
+    intent = NS(registration=NS(binding=claim.vm_id))
+    try:
+        watch_boot(pipe, fence, intent, None, claim)
+    except (PermissionError, DomainError):
+        pass
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Private Windows message pipe")
+@pytest.mark.parametrize("case", ["disconnect", "revoked", "wrong", "dead"])
+def test_independent_boot_cutoff(case):
+    import multiprocessing
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from app.validation_journal.guest_boot import GuestBootClaim
+    from app.validation_journal.guest_cutoff import CutoffClient
+
+    claim = GuestBootClaim(
+        journal_id="journal",
+        started_digest="1" * 64,
+        attachment_id="attach",
+        registration_id="registration",
+        enrollment_id="enrollment",
+        vm_id=uuid4(),
+        command_run_id="gate",
+        capsule_digest="2" * 64,
+        plan_hash="3" * 64,
+        stop_approval_id="stop",
+        activation_digest="4" * 64,
+        deadline=datetime.now(UTC) + timedelta(seconds=45),
+    )
+    ctx = multiprocessing.get_context("spawn")
+    sender, receiver = ctx.Pipe()
+    stopped, revoke, ready = ctx.Event(), ctx.Event(), ctx.Event()
+    process = ctx.Process(
+        target=_watch_test_boot, args=(receiver, claim.model_dump_json(), stopped, revoke, ready)
+    )
+    process.start()
+    receiver.close()
+    try:
+        assert ready.wait(20)
+        client = CutoffClient(sender, process.pid, claim)
+        client.check(claim)
+        with pytest.raises(DomainError):
+            client.check(claim.model_copy(update={"vm_id": uuid4()}))
+        if case == "disconnect":
+            sender.close()
+        elif case == "revoked":
+            revoke.set()
+        elif case == "wrong":
+            sender.send_bytes(b"x" * 48)
+        else:
+            process.terminate()
+            process.join(5)
+            with pytest.raises((DomainError, EOFError, OSError)):
+                client.check(claim)
+            return
+        assert stopped.wait(5)
+        process.join(5)
+        assert process.exitcode == 0
+    finally:
+        sender.close()
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+
+
+def _reopen_launcher_fixture(claim):
+    """Spawn fixture. Never touches a real database, VM, or credential."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal.guest_boot import GuestBootFence
+
+    fence = object.__new__(GuestBootFence)
+    fence.require_current = lambda *a: None
+
+    def stop(binding):
+        if claim.journal_id == "fail" or binding != claim.vm_id:
+            raise PermissionError
+
+    fence.stop_owned = stop
+    return nullcontext((fence, NS(registration=NS(binding=claim.vm_id)), None))
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Private Windows message pipe")
+@pytest.mark.parametrize("case", ["ok", "fail", "mismatch", "lost", "untrusted"])
+def test_protected_single_gate_launcher(monkeypatch, case):
+    from contextlib import contextmanager
+    from datetime import timedelta
+    from types import SimpleNamespace as NS
+    from uuid import uuid4
+
+    from app.validation_journal import guest_launcher as launcher
+    from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence
+    from app.validation_runner.media import NativeMediaDelivery
+
+    events = []
+    claim = GuestBootClaim(
+        journal_id=case,
+        started_digest="1" * 64,
+        attachment_id="attach",
+        registration_id="registration",
+        enrollment_id="enrollment",
+        vm_id=uuid4(),
+        command_run_id="gate",
+        capsule_digest="2" * 64,
+        plan_hash="3" * 64,
+        stop_approval_id="stop",
+        activation_digest="4" * 64,
+        deadline=datetime.now(UTC) + timedelta(seconds=60),
+    )
+    fence = object.__new__(GuestBootFence)
+    media = object.__new__(NativeMediaDelivery)
+    result = object()
+    fence.guard = lambda: None
+    fence.claim = lambda *a: claim
+
+    @contextmanager
+    def run(*a, cutoff, **kw):
+        events.append("start")
+        cutoff.check(claim)
+        try:
+            yield claim
+        finally:
+            cutoff.pipe.close()
+            cutoff.monitor.join(10)
+            events.append("stopped" if cutoff.monitor.exitcode == 0 else "unknown")
+
+    def exchange(*a, cutoff, boot_claim, **kw):
+        assert boot_claim == claim
+        cutoff.check(boot_claim)
+        events.append("exchange")
+        if case == "lost":
+            raise OSError
+        return result
+
+    def measured(*a):
+        events.append("verified")
+        return object() if case == "mismatch" else result
+
+    fence.running_gate = run
+    fence.measured = measured
+    fence.delivery = media.effects = NS(exchange_started_gate=exchange)
+    monkeypatch.setattr(launcher, "sys", NS(flags=NS(isolated=case != "untrusted")))
+
+    def execute():
+        return launcher.run_protected_gate(
+            fence,
+            media,
+            None,
+            None,
+            registry_root=None,
+            enrollment_digest=None,
+            start_script_digest=None,
+            reopen_maintenance=_reopen_launcher_fixture,
+            boot_key_provider=None,
+            command_key_id=None,
+            command_key_provider=None,
+            observation_key_id=None,
+            boundary_check=None,
+            collector=None,
+        )
+
+    if case == "ok":
+        assert execute() is result
+    else:
+        with pytest.raises(OSError if case == "lost" else DomainError):
+            execute()
+    if case == "untrusted":
+        assert not events
+    else:
+        assert events == ["start", "exchange", "unknown" if case == "fail" else "stopped"] + (
+            ["verified"] if case in {"ok", "mismatch"} else []
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["stop_first", "start_finished", "parent_lost", "ambiguous", "reconcile"]
+)
+def test_stop_closes_one_start_before_settlement(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal import guest_interlock as interlock
+
+    identity = "e" * 64
+    marker = tmp_path / f"start-{identity}.claim"
+    seen = []
+    states = iter(["off", "other", "running"])
+
+    def inspect(binding):
+        seen.append(next(states))
+        return NS(state=seen[-1])
+
+    adapter = NS(
+        transport=NS(script=tmp_path / "control.ps1"), guard=lambda *_: None, inspect=inspect
+    )
+    if case == "start_finished":
+        marker.write_bytes(b"running:" + identity.encode("ascii"))
+    elif case != "stop_first":
+        marker.write_bytes(b"\x00")
+    monkeypatch.setattr(interlock, "sleep", lambda _: None)
+    if case in ("ambiguous", "reconcile"):
+        clock = iter((0, 300))
+        monkeypatch.setattr(interlock, "monotonic", lambda: next(clock))
+        with pytest.raises(DomainError, match="unresolved start"):
+            interlock.close_start(
+                adapter,
+                None,
+                identity,
+                monitor_until=interlock.SETTLEMENT_SECONDS,
+                reconciling=case == "reconcile",
+            )
+        assert seen == ([] if case == "reconcile" else ["off"])
+        return
+    # The original 18 s bound lost a late Running transition.
+    clock = iter((0, 19, 32))
+    monkeypatch.setattr(interlock, "monotonic", lambda: next(clock))
+    interlock.close_start(adapter, None, identity, monitor_until=interlock.SETTLEMENT_SECONDS)
+    assert seen == (["off", "other", "running"] if case == "parent_lost" else [])
+    with pytest.raises(FileExistsError):
+        marker.open("xb")
