@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
+    "lucide-react": "^1.91.0",
     "react": "latest",
     "react-dom": "latest",
     "react-markdown": "10.1.0",

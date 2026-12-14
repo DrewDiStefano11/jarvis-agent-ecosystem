@@ -2,27 +2,38 @@ import { NavLink } from 'react-router-dom'
 import { NavIcon } from './NavIcon'
 
 export const navigationGroups = [
-  { label: 'Operations', links: [
-    { to: '/', label: 'Home', icon: 'overview', mobile: true },
-    { to: '/inbox', label: 'Inbox', icon: 'approvals', mobile: true },
-    { to: '/mission-control', label: 'Overview', icon: 'distribution', mobile: false },
-    { to: '/tasks', label: 'Tasks', icon: 'tasks', mobile: true },
-    { to: '/agents', label: 'Agents', icon: 'agents', mobile: false },
-    { to: '/approvals', label: 'Approvals', icon: 'approvals', mobile: false },
-    { to: '/runtime', label: 'Planning', icon: 'planning', mobile: true },
-  ] },
-  { label: 'Workspace', links: [
-    { to: '/projects', label: 'Projects', icon: 'folder', mobile: false },
-    { to: '/library', label: 'Library', icon: 'tasks', mobile: false },
-    { to: '/lab', label: 'Business Lab', icon: 'lab', mobile: false },
-    { to: '/office', label: 'Office', icon: 'office', mobile: false },
-  ] },
-  { label: 'Observe', links: [
-    { to: '/audit', label: 'Activity', icon: 'activity', mobile: false },
-    { to: '/system', label: 'System', icon: 'system', mobile: false },
-    { to: '/models', label: 'AI providers', icon: 'provider', mobile: false },
-  ] },
+  {
+    label: 'Workspace',
+    links: [
+      { to: '/', label: 'Home', icon: 'overview', mobile: true },
+      { to: '/projects', label: 'Projects', icon: 'folder', mobile: true },
+      { to: '/tasks', label: 'Tasks', icon: 'tasks', mobile: true },
+      { to: '/inbox', label: 'Inbox', icon: 'inbox', mobile: true },
+      { to: '/mission-control', label: 'Overview', icon: 'distribution', mobile: false },
+      { to: '/approvals', label: 'Approvals', icon: 'approvals', mobile: false },
+    ],
+  },
+  {
+    label: 'Intelligence',
+    links: [
+      { to: '/agents', label: 'Agents', icon: 'agents', mobile: false },
+      { to: '/memory', label: 'Memory', icon: 'memory', mobile: false },
+      { to: '/library', label: 'Library', icon: 'library', mobile: false },
+      { to: '/audit', label: 'Activity', icon: 'activity', mobile: false },
+      { to: '/lab', label: 'Business Lab', icon: 'lab', mobile: false },
+    ],
+  },
+  {
+    label: 'Infrastructure',
+    links: [
+      { to: '/models', label: 'AI providers', icon: 'provider', mobile: false },
+      { to: '/system', label: 'System', icon: 'system', mobile: false },
+      { to: '/runtime', label: 'Planning', icon: 'planning', mobile: true },
+      { to: '/office', label: 'Office', icon: 'office', mobile: false },
+    ],
+  },
 ] as const
+
 export const navigationLinks = navigationGroups.flatMap(group => [...group.links])
 
 export function ShellNavigation({ collapsed, pending, pins }: { collapsed: boolean; pending: number; pins: string[] }) {
@@ -33,10 +44,31 @@ export function ShellNavigation({ collapsed, pending, pins }: { collapsed: boole
       links: group.links.filter(link => !pins.includes(link.to)),
     })),
   ].filter(group => group.links.length)
-  return <nav aria-label="Primary">{groups.map(group => <div className="nav-group" key={group.label}>
-    <span className="nav-group-label">{group.label}</span>
-    {group.links.map(({ to, label, icon }) => <NavLink key={to} to={to} end={to === '/'} title={collapsed ? label : undefined} aria-label={to === '/approvals' && pending > 0 ? `${label}, ${pending} pending approval records` : label}>
-      <NavIcon name={icon}/><span className="nav-label">{label}</span>{to === '/approvals' && pending > 0 && <span className="nav-count" aria-hidden="true">{pending}</span>}
-    </NavLink>)}
-  </div>)}</nav>
+
+  return (
+    <nav aria-label="Primary">
+      {groups.map(group => (
+        <div className="nav-group" key={group.label}>
+          <span className="nav-group-label">{group.label}</span>
+          {group.links.map(({ to, label, icon }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={to === '/'}
+              title={collapsed ? label : undefined}
+              aria-label={to === '/approvals' && pending > 0 ? `${label}, ${pending} pending approval records` : label}
+            >
+              <NavIcon name={icon} />
+              <span className="nav-label">{label}</span>
+              {to === '/approvals' && pending > 0 && (
+                <span className="nav-count" aria-hidden="true">
+                  {pending}
+                </span>
+              )}
+            </NavLink>
+          ))}
+        </div>
+      ))}
+    </nav>
+  )
 }
