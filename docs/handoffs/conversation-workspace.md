@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -18,7 +18,8 @@
   8. `a452ddc` — Redesign Agents, System, Resources/AI Providers, Analytics, Evolution, Business Lab, Memory, and 10-agent showcase + live demo toggle
   9. `7c0b9b9` — Redesign Inbox, Library, Activity, Settings, shared AgentAvatar identities, and tighten desktop fit
   10. `bef57e5` — Page 1 (Home) perfection pass: holographic `IntelligenceCore`, horizon arc, `Live Workforce Strip`, collapsible `Active Orbit` drawer, and connected execution pipeline
-  11. *(current commit)* — Page 2 (Agents) perfection pass: Neural Constellation Command Canvas, circular operator medallions with live packet flows, and Selected Operator Profile Inspector
+  11. `6b529f2` — Page 2 (Agents) perfection pass: Neural Constellation Command Canvas, circular operator medallions with live packet flows, and Selected Operator Profile Inspector
+  12. *(current commit)* — Page 3 (Projects) perfection pass: Portfolio Constellation orbit arc, 4-stage Milestone Roadmap Ribbon, contextual Project Inspector, and zero-scroll desktop viewport fit
 
 ## Completed Milestones
 
@@ -76,6 +77,17 @@
 - **Verified Interactions**: Playwright verified above-the-fold hero fit (`heroBottomPx` 713@1280×800, 669@1440×900, 774@1920×1080; `fitsAboveFold: true`, zero horizontal overflow, zero errors) and interactive `Scout` medallion click updating the live Inspector alongside `Live demo`; `tests/agents-workspace.test.tsx`, `tests/workforce.test.tsx`, and `tests/catalog.test.tsx` all pass.
 - **Known Limitations**: Demonstration telemetry, agent hierarchy packet animations (`Live demo`), and reliability percentages reflect isolated showcase/simulation data cleanly separated from `#runtime-identities`. Next page in sequence: **Page 3 — Projects**.
 
+### Page 3 — Projects (`Projects.tsx`, `projects.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-projects-1440x900.png`
+- **Design References Evaluated**: Generated 2 distinct 16:9 UI targets (`jarvis_projects_p1_constellation_1797271336988.jpg` — "Portfolio Constellation + Project Capsule" and `jarvis_projects_p2_timeline_studio_v2_1797271356886.jpg` — "Mission Swimlane Timeline Studio") and selected Concept P1 for its cohesive orbital portfolio identity, zero KPI-card bloat, clean milestone ribbon, and zero-scroll viewport fit.
+- **Final Verified Screenshots**: `scratch/shots/projects-constellation-1280x800.png`, `scratch/shots/projects-constellation-1440x900.png`, `scratch/shots/projects-constellation-1920x1080.png`, `scratch/shots/projects-selected-fitcore-1440x900.png`, `scratch/shots/projects-board-1440x900.png`, `scratch/shots/projects-directory-1440x900.png`.
+- **Key Changes**:
+  - Replaced the left project rail + 4-card KPI strip with a full-viewport **Portfolio Constellation** header and curved 5-planet orbital arc (`business-lab`, `electrical-ops`, `fitcore-app`, `jarvis-platform`, `research`), each with its own geometric glyph, signature color completion ring, health dot, and tapered vertical spotlight beam onto the active capsule.
+  - Built the lower 2-pane **Project Capsule** (`project-capsule`): Left 64% defaults to the 4-stage **Milestone Roadmap Ribbon** (`Discovery` -> `Build` -> `Review` -> `Ship`) with operator `AgentAvatar` task chips and red `Blocked` / amber `Awaiting approval` flags, plus in-place sub-views (`Tasks`, `Board`, `Threads`) and a bottom quick-drawer strip. Right 36% provides the **Contextual Project Inspector** (completion ring, Assigned Crew chips, amber/red `Next decision` callout with direct `Review approval` / `Inspect` action, priority `SelectMenu`, `Ask Jarvis`, and collapsed `Recent activity & policy boundary` `<details>`).
+  - Visual refinement pass restored the flush `.projects-studio` shell class for `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, replaced rectangular beam edges with a tapered per-planet light shaft, fixed 4-column Execution Board card wrapping, and added bottom clearance above the floating `Ask Jarvis` button.
+- **Verified Interactions**: Playwright verified `hOverflow: false` and `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive `fitcore-app` planet selection + `Live demo`, `Board` view, and `Directory` view; `pnpm typecheck`, `pnpm lint`, `pnpm test` (`45` files / `301` tests), `pnpm build`, `pnpm build:showcase`, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passed.
+- **Known Limitations**: Project grouping remains strictly derived from native task `projectId` values; priority preference is a local UI policy preference; read-only showcase disables `New task` creation. Next page in sequence: **Page 4 — System**.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**45 test files, 301 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -89,7 +101,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence**: Next is **Page 3 — Projects (`Projects.tsx`, `projects.css`)**, followed sequentially by **System**, **Memory**, **Resources**, **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
+1. **Individual Page Perfection Sequence**: Next is **Page 4 — System (`System.tsx`, `system-health.css`)**, followed sequentially by **Memory**, **Resources**, **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
 3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
