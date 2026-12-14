@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { motion, useReducedMotion } from 'motion/react'
 import { Link } from 'react-router-dom'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { PlanningOutput } from '../components/PlanningOutput'
@@ -11,161 +12,345 @@ const sortLibraryOptions = [
   { value: 'title', label: 'Name A–Z', icon: 'file' },
 ]
 
+type FormatFilter = 'all' | 'md' | 'json'
+type InspectorTab = 'rendered' | 'provenance'
+
+function formatTimestamp(iso: string) {
+  const parsed = Date.parse(iso)
+  if (Number.isNaN(parsed)) return iso
+  return new Date(parsed).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
 export function Library() {
+  const reducedMotion = useReducedMotion()
   const { results, selectTask, tasks, agents } = useAppStore()
-  const { refresh } = results
+  const { preview, refresh } = results
   useEffect(() => { void refresh() }, [refresh])
+  const requestedPreviewsRef = useRef<Set<string>>(new Set())
+
   const [query, setQuery] = useState('')
   const [order, setOrder] = useState('newest')
+  const [formatFilter, setFormatFilter] = useState<FormatFilter>('all')
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('rendered')
   const [activeArtifactId, setActiveArtifactId] = useState<string>('')
+  const [copiedHash, setCopiedHash] = useState(false)
+
   const byTask = new Map(tasks.map(task => [task.id, task]))
-  const filtered = results.artifacts.filter(item => [
-    item.name, item.summary, item.resultHash, item.taskId, item.review.id,
-    byTask.get(item.taskId)?.projectId, byTask.get(item.taskId)?.title,
-  ].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
-  filtered.sort((a, b) => order === 'title' ? a.name.localeCompare(b.name)
-    : Date.parse(b.review.reviewedAt) - Date.parse(a.review.reviewedAt))
+  const jsonCount = results.artifacts.filter(a => a.name.toLowerCase().endsWith('.json')).length
+  const mdCount = results.artifacts.length - jsonCount
+
+  const filtered = results.artifacts
+    .filter(item => {
+      const isJson = item.name.toLowerCase().endsWith('.json')
+      if (formatFilter === 'json' && !isJson) return false
+      if (formatFilter === 'md' && isJson) return false
+      const q = query.trim().toLowerCase()
+      if (!q) return true
+      return [
+        item.name, item.summary, item.resultHash, item.taskId, item.review.id,
+        byTask.get(item.taskId)?.projectId, byTask.get(item.taskId)?.title,
+      ].join(' ').toLowerCase().includes(q)
+    })
+    .sort((a, b) => (order === 'title'
+      ? a.name.localeCompare(b.name)
+      : Date.parse(b.review.reviewedAt) - Date.parse(a.review.reviewedAt)))
 
   const inspectedArtifact = filtered.find(a => a.id === activeArtifactId) ?? filtered[0] ?? null
   const inspectedPreview = inspectedArtifact ? results.previews[inspectedArtifact.id] : null
-  const jsonCount = results.artifacts.filter(a => a.name.endsWith('.json')).length
-  const mdCount = results.artifacts.length - jsonCount
+  useEffect(() => {
+    if (!inspectedArtifact || inspectedPreview || results.error) return
+    if (requestedPreviewsRef.current.has(inspectedArtifact.id)) return
+    requestedPreviewsRef.current.add(inspectedArtifact.id)
+    void preview(inspectedArtifact)
+  }, [inspectedArtifact, inspectedPreview, preview, results.error])
+  const inspectedTask = inspectedArtifact ? byTask.get(inspectedArtifact.taskId) : undefined
+  const inspectedReviewer = inspectedArtifact
+    ? agents.find(a => a.id === inspectedArtifact.review.actorId || inspectedTask?.assignedAgentIds?.includes(a.id))
+    : undefined
 
   return (
-    <div className="results-workspace">
-      <header className="results-heading">
-        <div>
-          <p className="eyebrow">Verified outcomes &amp; knowledge gallery</p>
-          <h1>Library</h1>
-          <p>Accepted planning outputs paired with SHA-256 verification and source provenance.</p>
-        </div>
-        <button className="secondary" disabled={results.loading} onClick={() => void refresh()}>
-          {results.loading ? 'Refreshing…' : 'Refresh Library'}
-        </button>
-      </header>
-
-      {results.artifacts.length > 0 && (
-        <section className="inbox-pulse-banner" aria-label="Library overview" style={{ padding: '12px 18px' }}>
-          <div className="inbox-pulse-metrics">
-            <div className="inbox-metric-tile is-ok"><small>Accepted Outputs</small><strong>{results.artifacts.length}</strong></div>
-            <div className="inbox-metric-tile"><small>Markdown Specs</small><strong>{mdCount}</strong></div>
-            <div className="inbox-metric-tile"><small>Structured JSON</small><strong>{jsonCount}</strong></div>
-            <div className="inbox-metric-tile"><small>Integrity Status</small><strong style={{ fontSize: '1rem', color: 'var(--accent)' }}>SHA-256 Checked</strong></div>
+    <motion.div
+      className="library-workspace"
+      initial={reducedMotion ? undefined : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.22 }}
+    >
+      <header className="lib-command-bar">
+        <div className="lib-bar-left">
+          <div>
+            <p className="eyebrow">Knowledge Archive</p>
+            <h1>Library</h1>
           </div>
-        </section>
-      )}
+          <div className="lib-pill-strip" aria-label="Library archive summary">
+            <span className="lib-summary-pill is-emerald"><i aria-hidden="true" />{results.artifacts.length} Verified</span>
+            <span className="lib-summary-pill">{mdCount} MD</span>
+            <span className="lib-summary-pill">{jsonCount} JSON</span>
+            <span className="lib-summary-pill">SHA-256</span>
+          </div>
+        </div>
 
-      {results.error && <p className="result-error" role="alert">{results.error}</p>}
-      {!results.actorId && !results.loading && (
-        <section className="reviewer-setup">
-          <h2>Local reviewer setup required</h2>
-          <p>Enable local result review to read accepted task outputs.</p>
-          <Link to="/inbox">Open Inbox →</Link>
-        </section>
-      )}
-      {results.actorId && !results.loading && !results.artifacts.length && !results.error && (
-        <section className="results-empty">
-          <h2>Your accepted outputs will appear here</h2>
-          <p>Review a saved planning result in Inbox to add its original JSON output.</p>
-          <Link to="/inbox">Open Inbox →</Link>
-        </section>
-      )}
-      {results.artifacts.length > 0 && (
-        <div className="library-filters">
+        <div className="lib-bar-controls">
           <input
             type="search"
+            className="lib-search-input"
             aria-label="Search accepted outputs"
-            placeholder="Search by project, task, content summary or hash…"
+            placeholder="Search deliverable, hash, project…"
             value={query}
-            onChange={e => setQuery(e.target.value)}
+            onChange={event => setQuery(event.target.value)}
           />
-          <SelectMenu ariaLabel="Sort outputs" value={order} options={sortLibraryOptions} onChange={setOrder} />
-          <span role="status" className="muted" style={{ fontSize: '0.8rem' }}>{filtered.length} of {results.artifacts.length} outputs</span>
+          <SelectMenu
+            ariaLabel="Sort outputs"
+            value={order}
+            options={sortLibraryOptions}
+            onChange={setOrder}
+          />
+          <button type="button" className="secondary" disabled={results.loading} onClick={() => void refresh()}>
+            {results.loading ? 'Refreshing…' : 'Refresh Library'}
+          </button>
         </div>
-      )}
+      </header>
 
-      <div className="library-split">
-        <div className="result-review-list">
-          {filtered.map(artifact => {
-            const sourceTask = byTask.get(artifact.taskId)
-            const leadId = sourceTask?.assignedAgentIds[0] ?? ''
-            const lead = agents?.find(a => a.id === leadId)
-            const ext = artifact.name.split('.').pop()?.toUpperCase() ?? 'DOC'
-            return (
-              <article className="result-review-card" key={artifact.id}>
-                <header>
-                  <div className="library-artifact-head">
-                    <span className="library-file-badge" aria-hidden="true">{ext}</span>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <span className="result-status accepted">Accepted output</span>
-                        {sourceTask?.projectId && <span className="status">{sourceTask.projectId}</span>}
-                      </div>
-                      <h2>{artifact.name}</h2>
-                      <p className="muted" style={{ margin: 0, fontSize: '0.84rem' }}>{artifact.summary}</p>
-                    </div>
-                  </div>
-                  {leadId && (
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.76rem', color: 'var(--muted)' }}>
-                      <AgentAvatar id={leadId} name={lead?.name} size="xs" />
-                      {lead?.name ?? leadId}
-                    </span>
-                  )}
-                </header>
-
-                <details className="result-provenance" style={{ margin: '12px 0' }}>
-                  <summary>Verification hash &amp; review receipt</summary>
-                  <dl className="library-evidence">
-                    <div><dt>Accepted</dt><dd>{new Date(artifact.review.reviewedAt).toLocaleString()}</dd></div>
-                    <div><dt>Original SHA-256</dt><dd>{artifact.resultHash}</dd></div>
-                    <div><dt>Review</dt><dd>{artifact.review.id}</dd></div>
-                  </dl>
-                </details>
-
-                <div className="result-actions">
-                  <button
-                    className="secondary"
-                    onClick={() => {
-                      setActiveArtifactId(artifact.id)
-                      void results.preview(artifact)
-                    }}
-                  >
-                    Preview output
-                  </button>
-                  <button className="primary" onClick={() => void results.download(artifact)}>Download JSON</button>
-                  <button className="secondary" onClick={() => selectTask(artifact.taskId)}>Open source task</button>
-                </div>
-              </article>
-            )
-          })}
-        </div>
-
-        {filtered.length > 0 && inspectedArtifact && (
-          <aside className="library-preview-dock" aria-label="Artifact preview">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, borderBottom: '1px solid var(--line)', paddingBottom: 10 }}>
-              <div>
-                <span className="eyebrow">Inspector</span>
-                <h3 style={{ margin: '2px 0 0', fontSize: '0.96rem' }}>{inspectedArtifact.name}</h3>
-              </div>
-              <button type="button" className="secondary" onClick={() => void results.preview(inspectedArtifact)}>
-                {inspectedPreview ? 'Reload' : 'Load preview'}
+      <div className="lib-workspace-grid">
+        {/* Left Artifact Shelf */}
+        <section className="lib-shelf-panel" aria-label="Accepted deliverable shelf">
+          <div className="lib-shelf-toolbar">
+            <div className="lib-filter-tabs" role="group" aria-label="Filter artifacts by format">
+              <button
+                type="button"
+                className={`lib-filter-tab ${formatFilter === 'all' ? 'is-active' : ''}`}
+                onClick={() => setFormatFilter('all')}
+              >
+                All ({results.artifacts.length})
+              </button>
+              <button
+                type="button"
+                className={`lib-filter-tab ${formatFilter === 'md' ? 'is-active' : ''}`}
+                onClick={() => setFormatFilter('md')}
+              >
+                Markdown ({mdCount})
+              </button>
+              <button
+                type="button"
+                className={`lib-filter-tab ${formatFilter === 'json' ? 'is-active' : ''}`}
+                onClick={() => setFormatFilter('json')}
+              >
+                JSON ({jsonCount})
               </button>
             </div>
-            {inspectedPreview
-              ? <PlanningOutput result={inspectedPreview} compact />
-              : (
-                <div style={{ padding: '18px 4px', textAlign: 'center' }}>
-                  <p className="muted" style={{ fontSize: '0.84rem', margin: '0 0 12px' }}>
-                    Click &ldquo;Preview output&rdquo; on any artifact card to verify its SHA-256 digest and render the full structured deliverable here.
-                  </p>
-                  <button type="button" className="primary" onClick={() => void results.preview(inspectedArtifact)}>
-                    Verify &amp; Preview {inspectedArtifact.name}
+            <span className="lib-count-badge">{filtered.length} of {results.artifacts.length} outputs</span>
+            <Link to="/inbox" className="lib-inbox-shortcut">Review Inbox →</Link>
+          </div>
+
+          {results.error ? (
+            <div className="error-banner" role="alert">
+              <span>{results.error}</span>
+            </div>
+          ) : null}
+
+          <div className="lib-shelf-scroll">
+            {filtered.length === 0 ? (
+              <div className="empty-box">
+                {results.artifacts.length === 0
+                  ? 'No accepted deliverables recorded yet. Accept reviewed model output in Inbox to archive it here.'
+                  : 'No accepted deliverables match your current filter or search query.'}
+              </div>
+            ) : (
+              filtered.map(artifact => {
+                const task = byTask.get(artifact.taskId)
+                const reviewer = agents.find(a => task?.assignedAgentIds?.includes(a.id) || a.id === artifact.review.actorId)
+                const isJson = artifact.name.toLowerCase().endsWith('.json')
+                const isActive = inspectedArtifact?.id === artifact.id
+                return (
+                  <article
+                    key={artifact.id}
+                    className={`lib-artifact-card ${isActive ? 'is-active' : ''}`}
+                    onClick={() => setActiveArtifactId(artifact.id)}
+                  >
+                    <div className="lib-card-head">
+                      <span className={`lib-format-emblem ${isJson ? 'is-json' : ''}`} aria-hidden="true">
+                        {isJson ? 'JSON' : 'MD'}
+                      </span>
+                      <div className="lib-card-title-wrap">
+                        <h2>{artifact.name}</h2>
+                        <div className="lib-card-sub">
+                          <span className="lib-hash-tag">sha256: {artifact.resultHash.slice(0, 10)}</span>
+                          <span>{formatTimestamp(artifact.review.reviewedAt)}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="lib-card-summary">{artifact.summary}</p>
+
+                    <div className="lib-card-meta-row">
+                      <span className="lib-reviewer-chip">
+                        <AgentAvatar id={reviewer?.id ?? artifact.review.actorId} name={reviewer?.name ?? artifact.review.actorId} size="xs" />
+                        <span>{reviewer?.name ?? artifact.review.actorId}</span>
+                      </span>
+                      {task?.projectId ? (
+                        <span className="lib-project-badge">{task.projectId}</span>
+                      ) : null}
+                    </div>
+
+                    <div className="lib-card-actions" onClick={e => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => {
+                          setActiveArtifactId(artifact.id)
+                          void results.preview(artifact)
+                        }}
+                      >
+                        Preview output
+                      </button>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => void results.download(artifact)}
+                      >
+                        Download JSON
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => selectTask(artifact.taskId)}
+                      >
+                        Open source task
+                      </button>
+                    </div>
+                  </article>
+                )
+              })
+            )}
+          </div>
+        </section>
+
+        {/* Right Deliverable Preview & Verification Inspector */}
+        <section className="lib-inspector-panel" aria-label="Deliverable preview inspector">
+          {inspectedArtifact ? (
+            <>
+              <div className="lib-insp-header">
+                <div className="lib-insp-title-block">
+                  <div className="lib-insp-title">{inspectedArtifact.name}</div>
+                  <div className="lib-insp-subtitle">
+                    <span>Task {inspectedArtifact.taskId}</span>
+                    <span>·</span>
+                    <span>Review {inspectedArtifact.review.id}</span>
+                    {inspectedTask?.projectId ? (
+                      <>
+                        <span>·</span>
+                        <span>Project {inspectedTask.projectId}</span>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="lib-insp-header-actions">
+                  <div className="lib-mode-switch" role="tablist" aria-label="Deliverable inspection view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inspectorTab === 'rendered'}
+                      className={inspectorTab === 'rendered' ? 'is-active' : ''}
+                      onClick={() => setInspectorTab('rendered')}
+                    >
+                      Rendered
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inspectorTab === 'provenance'}
+                      className={inspectorTab === 'provenance' ? 'is-active' : ''}
+                      onClick={() => setInspectorTab('provenance')}
+                    >
+                      Provenance
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="lib-insp-scroll">
+                {inspectorTab === 'rendered' ? (
+                  inspectedPreview ? (
+                    <PlanningOutput result={inspectedPreview} compact />
+                  ) : (
+                    <div className="lib-unloaded-preview">
+                      <h3>Structured Deliverable Summary</h3>
+                      <p>{inspectedArtifact.summary}</p>
+                      <div>
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={() => void results.preview(inspectedArtifact)}
+                        >
+                          Load structured preview
+                        </button>
+                      </div>
+                    </div>
+                  )
+                ) : (
+                  <div className="lib-provenance-grid">
+                    <div className="lib-prov-cell">
+                      <small>Artifact ID</small>
+                      <strong>{inspectedArtifact.id}</strong>
+                    </div>
+                    <div className="lib-prov-cell">
+                      <small>Source Task</small>
+                      <strong>{inspectedTask ? `${inspectedTask.title} (${inspectedArtifact.taskId})` : inspectedArtifact.taskId}</strong>
+                    </div>
+                    <div className="lib-prov-cell">
+                      <small>Review Receipt ID</small>
+                      <strong>{inspectedArtifact.review.id}</strong>
+                    </div>
+                    <div className="lib-prov-cell">
+                      <small>Command ID</small>
+                      <strong>{inspectedArtifact.review.commandId}</strong>
+                    </div>
+                    <div className="lib-prov-cell">
+                      <small>Execution ID</small>
+                      <strong>{inspectedArtifact.review.executionId}</strong>
+                    </div>
+                    <div className="lib-prov-cell">
+                      <small>Reviewer / Actor</small>
+                      <strong>{inspectedReviewer ? `${inspectedReviewer.name} (${inspectedArtifact.review.actorId})` : inspectedArtifact.review.actorId}</strong>
+                    </div>
+                    <div className="lib-prov-cell is-full">
+                      <small>Verified SHA-256 Digest</small>
+                      <strong>{inspectedArtifact.resultHash}</strong>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <footer className="lib-receipt-dock">
+                <div className="lib-receipt-left">
+                  <span className="lib-receipt-badge">SHA-256 Verified</span>
+                  <div className="lib-receipt-meta">
+                    <code>{inspectedArtifact.resultHash.slice(0, 24)}…</code>
+                    <span>Accepted by {inspectedArtifact.review.actorId} · {formatTimestamp(inspectedArtifact.review.reviewedAt)}</span>
+                  </div>
+                </div>
+                <div className="lib-receipt-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(inspectedArtifact.resultHash)
+                      setCopiedHash(true)
+                      window.setTimeout(() => setCopiedHash(false), 1800)
+                    }}
+                  >
+                    {copiedHash ? 'Digest copied' : 'Copy digest'}
                   </button>
                 </div>
-              )}
-          </aside>
-        )}
+              </footer>
+            </>
+          ) : (
+            <div className="lib-insp-scroll">
+              <div className="empty-box">Select an accepted deliverable from the shelf to inspect its structured output and SHA-256 verification receipt.</div>
+            </div>
+          )}
+        </section>
       </div>
-    </div>
+    </motion.div>
   )
 }
