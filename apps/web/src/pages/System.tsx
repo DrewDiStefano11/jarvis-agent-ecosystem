@@ -1,8 +1,25 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
+import { motion } from 'motion/react'
+import { Bot, Cloud, Cpu, Database, Network, Radio, Server, type LucideIcon } from 'lucide-react'
 import { NavIcon } from '../components/NavIcon'
 import { useAppStore } from '../state/AppStore'
 import '../styles/system-health.css'
+
+interface TopoNode {
+  id: string
+  x: number
+  y: number
+  title: string
+  sub: string
+  tone: 'ok' | 'warn' | 'bad'
+  color: string
+  icon: LucideIcon
+  href: string
+  linkLabel: string
+  summary: string
+  facts: [string, string][]
+}
 
 function HealthRow({ label, value, tone = 'muted' }: { label: string; value: ReactNode; tone?: string }) {
   return <div className="system-health-row"><dt>{label}</dt><dd className={`system-value tone-${tone}`}>{value}</dd></div>
@@ -45,6 +62,7 @@ export function System() {
   const [busy, setBusy] = useState(false)
   const controlPending = useRef(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [selectedNodeId, setSelectedNodeId] = useState('hub')
   const worker = system?.autonomousWorker
   const host = system?.hostResources
   const inference = worker?.inferenceMetrics
@@ -83,9 +101,10 @@ export function System() {
 
   const recentEvents = [...(auditEvents ?? [])]
     .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
-    .slice(0, 5)
+    .slice(0, 4)
 
-  const opTone = system?.emergencyStop ? 'is-stopped' : stale || system?.status === 'degraded' ? 'is-warning' : ''
+  const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
+  const opTone = system?.emergencyStop ? 'is-stopped' : (stale && !isShowcase) || system?.status === 'degraded' ? 'is-warning' : ''
   const opText = system?.emergencyStop ? 'Emergency Stop' : system?.status === 'healthy' ? 'Operational' : system?.status ?? 'Unconfirmed'
 
   const cpuDisplay = host?.cpuPercent == null ? '—' : `${Math.round(host.cpuPercent)}%`
@@ -96,25 +115,169 @@ export function System() {
   const slotDisplay = slots?.occupiedSlots == null ? '—' : `${slots.occupiedSlots} of ${slots.maximumConcurrentRequests}`
   const slotPct = slots?.occupiedSlots == null || !slots.maximumConcurrentRequests ? null : Math.round((slots.occupiedSlots / slots.maximumConcurrentRequests) * 100)
 
-  const topoNodes = [
-    { x: 30, y: 26, title: 'Host Machine', sub: host?.cpuPercent == null ? 'Telemetry unmeasured' : `${Math.round(host.cpuPercent)}% CPU · ${host.status}`, tone: host?.status === 'available' ? 'ok' : host?.status === 'constrained' ? 'warn' : 'bad', href: '#system-resources-title' },
-    { x: 30, y: 112, title: 'Worker Supervisor', sub: system ? `${system.activeWorkerCount} active · ${system.staleWorkerCount} stale` : 'Unconfirmed', tone: system?.staleWorkerCount ? 'warn' : system?.activeWorkerCount ? 'ok' : 'warn', href: '#system-snapshot-title' },
-    { x: 30, y: 198, title: 'Event Stream', sub: `WS · ${connection}`, tone: connection === 'connected' ? 'ok' : 'warn', href: '#system-sync-title' },
-    { x: 365, y: 66, title: 'Jarvis API Hub', sub: system ? `${system.environment} · v${system.apiSchemaVersion}` : 'Offline', tone: system?.status === 'healthy' ? 'ok' : 'warn', href: '#system-development-title' },
-    { x: 365, y: 158, title: 'Autonomous Worker', sub: worker ? `${worker.status} · ${worker.activeExecutionCount} running` : 'Unavailable', tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : worker?.status === 'degraded' ? 'warn' : 'ok', href: '#system-local-title' },
-    { x: 700, y: 66, title: 'SQLite / Outbox', sub: system ? `${system.storageBackend} · ${system.outboxPendingCount} pending` : 'Unconfirmed', tone: system?.databaseHealthy && !system?.outboxExhaustedCount ? 'ok' : 'bad', href: '#system-snapshot-title' },
-    { x: 700, y: 158, title: 'Free-Tier Providers', sub: worker?.providerReady ? `${worker.modelExecutionMode.replaceAll('_', ' ')}` : 'Not configured', tone: worker?.providerReady ? 'ok' : 'warn', href: '/models' },
+  const topoNodes: TopoNode[] = [
+    {
+      id: 'host',
+      x: 24,
+      y: 20,
+      title: 'Host Machine',
+      sub: host?.cpuPercent == null ? 'Telemetry unmeasured' : `${Math.round(host.cpuPercent)}% CPU · ${host.status}`,
+      tone: host?.status === 'available' ? 'ok' : host?.status === 'constrained' ? 'warn' : 'bad',
+      color: '#a78bfa',
+      icon: Server,
+      href: '#system-resources-title',
+      linkLabel: 'Jump to Host resources ↓',
+      summary: 'Bounded host telemetry gate for local task admission.',
+      facts: [
+        ['Admission gate', host?.status ?? 'unmeasured'],
+        ['CPU sample', cpuDisplay],
+        ['Memory headroom', memDisplay],
+      ],
+    },
+    {
+      id: 'supervisor',
+      x: 24,
+      y: 112,
+      title: 'Worker Supervisor',
+      sub: system ? `${system.activeWorkerCount} active · ${system.staleWorkerCount} stale` : 'Unconfirmed',
+      tone: system?.staleWorkerCount ? 'warn' : system?.activeWorkerCount ? 'ok' : 'warn',
+      color: '#34d399',
+      icon: Cpu,
+      href: '#system-snapshot-title',
+      linkLabel: 'Jump to Health snapshot ↓',
+      summary: 'Tracks active worker leases, heartbeats, and recovery fencing.',
+      facts: [
+        ['Workers running', system ? String(system.activeWorkerCount) : '—'],
+        ['Active leases', system ? String(system.activeLeaseCount) : '—'],
+        ['Expired leases', system ? String(system.expiredLeaseCount) : '—'],
+      ],
+    },
+    {
+      id: 'stream',
+      x: 24,
+      y: 204,
+      title: 'Event Stream',
+      sub: isShowcase ? 'Showcase replay' : `WS · ${connection}`,
+      tone: isShowcase || connection === 'connected' ? 'ok' : 'warn',
+      color: '#38bdf8',
+      icon: Radio,
+      href: '#system-sync-title',
+      linkLabel: 'Jump to Synchronization ↓',
+      summary: 'Real-time cursor-bounded WebSocket synchronization channel.',
+      facts: [
+        ['Transport', isShowcase ? 'Isolated showcase' : connection],
+        ['Recent events', String(recentEvents.length)],
+        ['Resync needed', resyncRequired ? 'Yes' : 'No'],
+      ],
+    },
+    {
+      id: 'hub',
+      x: 332,
+      y: 66,
+      title: 'Jarvis API Hub',
+      sub: system ? `${system.environment} · v${system.apiSchemaVersion}` : 'Offline',
+      tone: system?.status === 'healthy' ? 'ok' : 'warn',
+      color: '#8b5cf6',
+      icon: Network,
+      href: '#system-development-title',
+      linkLabel: 'Jump to Development tasks ↓',
+      summary: 'Authoritative control plane enforcing leases, approvals, and zero-cost bounds.',
+      facts: [
+        ['Runtime mode', system ? `env · ${system.environment}` : 'offline'],
+        ['Schema status', system ? (system.schemaCurrent ? 'Up to date' : 'Needs migration') : '—'],
+        ['Emergency stop', system?.emergencyStop ? 'ENGAGED' : 'Clear'],
+      ],
+    },
+    {
+      id: 'worker',
+      x: 332,
+      y: 162,
+      title: 'Autonomous Worker',
+      sub: worker ? `${worker.status} · ${worker.activeExecutionCount} running` : 'Unavailable',
+      tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : worker?.status === 'degraded' ? 'warn' : 'ok',
+      color: '#22d3ee',
+      icon: Bot,
+      href: '/runtime',
+      linkLabel: 'Inspect Planning workspace →',
+      summary: 'Executes explicitly admitted bounded planning and review runs.',
+      facts: [
+        ['Worker state', worker?.status ?? 'unavailable'],
+        ['Active runs', worker ? String(worker.activeExecutionCount) : '—'],
+        ['Execution mode', worker?.modelExecutionMode?.replaceAll('_', ' ') ?? '—'],
+      ],
+    },
+    {
+      id: 'sqlite',
+      x: 642,
+      y: 66,
+      title: 'SQLite / Outbox',
+      sub: system ? `${system.storageBackend} · ${system.outboxPendingCount} queued` : 'Unconfirmed',
+      tone: system?.databaseHealthy && !system?.outboxExhaustedCount ? 'ok' : 'bad',
+      color: '#60a5fa',
+      icon: Database,
+      href: '#system-snapshot-title',
+      linkLabel: 'Jump to Health snapshot ↓',
+      summary: 'Durable WAL persistence with transactional event outbox.',
+      facts: [
+        ['Backend', system?.storageBackend ?? '—'],
+        ['Storage headroom', stoDisplay],
+        ['Pending outbox', system ? String(system.outboxPendingCount) : '—'],
+      ],
+    },
+    {
+      id: 'providers',
+      x: 642,
+      y: 162,
+      title: 'Free-Tier Providers',
+      sub: worker?.providerReady ? `${worker.modelExecutionMode.replaceAll('_', ' ')}` : 'Not configured',
+      tone: worker?.providerReady ? 'ok' : 'warn',
+      color: '#fbbf24',
+      icon: Cloud,
+      href: '/models',
+      linkLabel: 'Inspect AI providers →',
+      summary: 'Zero-cost ($0.00) inference routing with strict slot reservations.',
+      facts: [
+        ['Slot occupancy', slotDisplay],
+        ['Cost ceiling', '$0.00 enforced'],
+        ['Routing mode', worker?.modelExecutionMode?.replaceAll('_', ' ') ?? 'disabled'],
+      ],
+    },
   ]
 
+  const topoEdges = [
+    { id: 'e1', from: 'host', to: 'hub', d: 'M 244 48 C 288 48, 288 94, 332 94', color: '#a78bfa' },
+    { id: 'e2', from: 'supervisor', to: 'hub', d: 'M 244 140 C 288 140, 288 94, 332 94', color: '#34d399' },
+    { id: 'e3', from: 'supervisor', to: 'worker', d: 'M 244 140 C 288 140, 288 190, 332 190', color: '#34d399' },
+    { id: 'e4', from: 'stream', to: 'hub', d: 'M 244 232 C 296 232, 290 112, 332 106', color: '#38bdf8' },
+    { id: 'e5', from: 'hub', to: 'sqlite', d: 'M 552 94 C 597 94, 597 94, 642 94', color: '#8b5cf6' },
+    { id: 'e6', from: 'worker', to: 'providers', d: 'M 552 190 C 597 190, 597 190, 642 190', color: '#22d3ee' },
+    { id: 'e7', from: 'hub', to: 'providers', d: 'M 552 110 C 600 130, 598 164, 642 178', color: '#a78bfa' },
+  ]
+
+  const selectedNode = topoNodes.find(n => n.id === selectedNodeId) ?? topoNodes[3]!
+  const SelectedNodeIcon = selectedNode.icon
+
   return <div className="system-health-page">
-    <header className="page-title">
-      <div>
-        <p className="eyebrow">Observability &amp; durable runtime</p>
-        <h1>System</h1>
-        <p>Runtime health, topology, capacity bounds, and operator safety controls.</p>
+    <header className="sys-command-bar">
+      <div className="sys-command-title">
+        <div>
+          <p className="eyebrow">Observability &amp; durable runtime</p>
+          <h1>System</h1>
+        </div>
+        <span className={`sys-op-pill ${opTone}`}>
+          <span className="sys-op-dot" aria-hidden="true" />
+          {opText}
+        </span>
+        <div className="sys-inline-meta">
+          <span><strong>{system?.activeWorkerCount ?? '—'}</strong> workers</span>
+          <span aria-hidden="true">·</span>
+          <span>CPU <strong>{cpuDisplay}</strong></span>
+          <span aria-hidden="true">·</span>
+          <span>Slots <strong>{slotDisplay}</strong></span>
+          {isShowcase && <span className="sys-showcase-pill">Read-only showcase telemetry</span>}
+        </div>
       </div>
       <div className="sys-header-badges">
-        <span className={`sys-op-pill ${opTone}`}>{opText}</span>
         <a href="#system-controls-title" className="sys-top-safety">
           <NavIcon name="shield" />Safety Controls
         </a>
@@ -123,7 +286,7 @@ export function System() {
 
     <section className="system-attention" aria-label="System attention">
       {!system && <p role="alert">System health is unavailable. Refresh state to inspect current conditions.</p>}
-      {stale && <p>Last-known data may be outdated. {error ?? (resyncRequired ? 'An event sequence gap needs reconciliation.' : 'The event stream is disconnected.')}</p>}
+      {stale && !isShowcase && <p>Last-known data may be outdated. {error ?? (resyncRequired ? 'An event sequence gap needs reconciliation.' : 'The event stream is disconnected.')}</p>}
       {system?.emergencyStop && <p role="alert">Emergency stop is active. Review interrupted work before resuming.</p>}
       {system?.recoveryRequired && <p role="alert">An interrupted demonstration workflow is preserved at its last checkpoint. Review the state, then use Resume demo to continue safely.</p>}
       {Boolean(system?.outboxExhaustedCount) && <p role="alert">Outbox delivery is exhausted for {system?.outboxExhaustedCount} durable event{system?.outboxExhaustedCount === 1 ? '' : 's'}. The records remain stored for inspection.</p>}
@@ -135,45 +298,111 @@ export function System() {
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}
 
-    <section className="sys-topology-panel" aria-label="System architecture topology">
-      <div className="sys-panel-head">
-        <h2>System Architecture Topology</h2>
-        <small>Control plane relationships derived from active runtime status</small>
+    <section className="sys-hero-grid" aria-label="System architecture topology and node inspector">
+      <div className="sys-topology-panel">
+        <div className="sys-panel-head">
+          <div>
+            <h2>System Architecture Topology</h2>
+            <small>Interactive control-plane mesh · Select any node to inspect live telemetry</small>
+          </div>
+          <span className="sys-mesh-badge">{system?.emergencyStop ? 'Halted' : 'Active mesh'}</span>
+        </div>
+        <div className="sys-topology-canvas">
+          <svg viewBox="0 0 886 276" role="img" aria-label="System infrastructure topology">
+            <defs>
+              <radialGradient id="sysMeshGlow" cx="50%" cy="50%" r="55%">
+                <stop offset="0%" stopColor="#8b5cf6" stopOpacity="0.14" />
+                <stop offset="100%" stopColor="#07080f" stopOpacity="0" />
+              </radialGradient>
+            </defs>
+            <rect width="886" height="276" fill="url(#sysMeshGlow)" />
+            {topoEdges.map(edge => {
+              const highlighted = selectedNodeId === edge.from || selectedNodeId === edge.to
+              return (
+                <g key={edge.id}>
+                  <path
+                    d={edge.d}
+                    fill="none"
+                    stroke={edge.color}
+                    strokeWidth={highlighted ? 2.2 : 1.5}
+                    strokeOpacity={highlighted ? 0.9 : 0.45}
+                    className="sys-mesh-edge"
+                  />
+                  {!system?.emergencyStop && (
+                    <circle r={highlighted ? 3.3 : 2.5} fill={edge.color} className="sys-mesh-packet">
+                      <animateMotion dur={highlighted ? '2.2s' : '3.6s'} repeatCount="indefinite" path={edge.d} />
+                    </circle>
+                  )}
+                </g>
+              )
+            })}
+            {topoNodes.map(node => {
+              const Icon = node.icon
+              const isSelected = selectedNodeId === node.id
+              const nodeStyle = { '--node-color': node.color } as CSSProperties
+              return (
+                <foreignObject key={node.id} x={node.x} y={node.y} width={220} height={58} className="sys-node-fo">
+                  <button
+                    type="button"
+                    style={nodeStyle}
+                    className={`sys-topo-node${isSelected ? ' is-selected' : ''}`}
+                    aria-pressed={isSelected}
+                    onClick={() => setSelectedNodeId(node.id)}
+                  >
+                    <span className="sys-topo-icon" aria-hidden="true">
+                      <Icon size={17} strokeWidth={1.9} />
+                    </span>
+                    <div className="sys-topo-copy">
+                      <strong>{node.title}</strong>
+                      <small>{node.sub}</small>
+                    </div>
+                    <span className={`sys-topo-dot ${node.tone}`} aria-hidden="true" />
+                  </button>
+                </foreignObject>
+              )
+            })}
+          </svg>
+        </div>
       </div>
-      <div className="sys-topology-canvas">
-        <svg viewBox="0 0 960 272" role="img" aria-label="System infrastructure topology">
-          <defs>
-            <linearGradient id="sysEdgeGrad" gradientUnits="userSpaceOnUse" x1="260" y1="0" x2="700" y2="0">
-              <stop offset="0%" stopColor="#a78bfa" />
-              <stop offset="100%" stopColor="#34d399" />
-            </linearGradient>
-          </defs>
-          <path d="M 260 54 C 312 54, 312 94, 365 94" className="sys-flow-edge" />
-          <path d="M 260 140 C 312 140, 312 94, 365 94" className="sys-flow-edge" />
-          <path d="M 260 140 C 312 140, 312 186, 365 186" className="sys-flow-edge" />
-          <path d="M 260 226 C 312 226, 312 110, 365 104" className="sys-flow-edge" />
-          <path d="M 595 94 C 648 94, 648 94, 700 94" className="sys-flow-edge" />
-          <path d="M 595 186 C 648 186, 648 186, 700 186" className="sys-flow-edge" />
-          <path d="M 595 110 C 648 130, 648 158, 700 172" className="sys-flow-edge" />
-          {topoNodes.map(node => (
-            <foreignObject key={node.title} x={node.x} y={node.y} width={230} height={56}>
-              {node.href.startsWith('/')
-                ? (
-                  <Link to={node.href} className="sys-topo-node">
-                    <div><strong>{node.title}</strong><small>{node.sub}</small></div>
-                    <span className={`sys-topo-dot ${node.tone}`} aria-hidden="true" />
-                  </Link>
-                )
-                : (
-                  <a href={node.href} className="sys-topo-node">
-                    <div><strong>{node.title}</strong><small>{node.sub}</small></div>
-                    <span className={`sys-topo-dot ${node.tone}`} aria-hidden="true" />
-                  </a>
-                )}
-            </foreignObject>
+
+      <motion.aside
+        key={selectedNode.id}
+        initial={{ opacity: 0.78, y: 4 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.14 }}
+        className="sys-node-inspector"
+        style={{ '--node-color': selectedNode.color } as CSSProperties}
+        aria-label="Selected infrastructure node"
+      >
+        <div className="sys-inspector-eyebrow">
+          <span>Node Inspector</span>
+          <span className={`sys-inspector-tone tone-${selectedNode.tone}`}>
+            {selectedNode.tone === 'ok' ? 'Healthy' : selectedNode.tone === 'warn' ? 'Attention' : 'Alert'}
+          </span>
+        </div>
+        <div className="sys-inspector-head">
+          <span className="sys-topo-icon sys-topo-icon-lg" aria-hidden="true">
+            <SelectedNodeIcon size={20} strokeWidth={1.9} />
+          </span>
+          <div>
+            <strong>{selectedNode.title}</strong>
+            <small>{selectedNode.sub}</small>
+          </div>
+        </div>
+        <p className="sys-inspector-desc">{selectedNode.summary}</p>
+        <dl className="sys-inspector-facts">
+          {selectedNode.facts.map(([k, v]) => (
+            <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
           ))}
-        </svg>
-      </div>
+        </dl>
+        <div className="sys-inspector-foot">
+          {selectedNode.href.startsWith('/') ? (
+            <Link to={selectedNode.href} className="secondary">{selectedNode.linkLabel}</Link>
+          ) : (
+            <a href={selectedNode.href} className="secondary">{selectedNode.linkLabel}</a>
+          )}
+        </div>
+      </motion.aside>
     </section>
 
     <section className="sys-gauges-row" aria-label="Resource gauges">

@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -19,7 +19,8 @@
   9. `7c0b9b9` — Redesign Inbox, Library, Activity, Settings, shared AgentAvatar identities, and tighten desktop fit
   10. `bef57e5` — Page 1 (Home) perfection pass: holographic `IntelligenceCore`, horizon arc, `Live Workforce Strip`, collapsible `Active Orbit` drawer, and connected execution pipeline
   11. `6b529f2` — Page 2 (Agents) perfection pass: Neural Constellation Command Canvas, circular operator medallions with live packet flows, and Selected Operator Profile Inspector
-  12. *(current commit)* — Page 3 (Projects) perfection pass: Portfolio Constellation orbit arc, 4-stage Milestone Roadmap Ribbon, contextual Project Inspector, and zero-scroll desktop viewport fit
+  12. `d9dc698` — Page 3 (Projects) perfection pass: Portfolio Constellation orbit arc, 4-stage Milestone Roadmap Ribbon, contextual Project Inspector, and zero-scroll desktop viewport fit
+  13. *(current commit)* — Page 4 (System) perfection pass: interactive control-plane mesh with animated packet flow, live Node Inspector, and above-the-fold observability split
 
 ## Completed Milestones
 
@@ -88,6 +89,18 @@
 - **Verified Interactions**: Playwright verified `hOverflow: false` and `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive `fitcore-app` planet selection + `Live demo`, `Board` view, and `Directory` view; `pnpm typecheck`, `pnpm lint`, `pnpm test` (`45` files / `301` tests), `pnpm build`, `pnpm build:showcase`, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passed.
 - **Known Limitations**: Project grouping remains strictly derived from native task `projectId` values; priority preference is a local UI policy preference; read-only showcase disables `New task` creation. Next page in sequence: **Page 4 — System**.
 
+### Page 4 — System (`System.tsx`, `system-health.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-system-1440x900.png`
+- **Design Reference Evaluated**: `jarvis_system_infrastructure_command_center_v2_1797266063983.jpg` ("System — Infrastructure Command Center").
+- **Final Verified Screenshots**: `scratch/shots/system-hero-1280x800.png`, `scratch/shots/system-hero-1440x900.png`, `scratch/shots/system-hero-1920x1080.png`, `scratch/shots/system-selected-worker-1440x900.png`.
+- **Key Changes**:
+  - Replaced the generic stacked header with a single **System Command Bar** (`sys-command-bar`) showing live operational pill, inline telemetry (`workers · CPU · Slots`), honest `Read-only showcase telemetry` badge when in showcase mode, and prominent `Safety Controls` anchor.
+  - Built an asymmetric **Architecture Topology + Node Inspector** hero (`sys-hero-grid`): interactive 7-node control-plane mesh (`Host Machine`, `Worker Supervisor`, `Event Stream`, `Jarvis API Hub`, `Autonomous Worker`, `SQLite / Outbox`, `Free-Tier Providers`) with Lucide node icons, status indicator dots, curved edge connections, `<animateMotion>` telemetry packets (halting cleanly on `emergencyStop` or `prefers-reduced-motion`), and a live **Node Inspector** sidebar showing selected component summary, telemetry key-value facts, and navigation links.
+  - Visual refinement pass fixed duplicate `'test'` text collision caught by `tests/app.test.tsx:46`, suppressed showcase-false WS stale banners unless live runtime disconnected, and tightened gauge/timeline vertical rhythm so the Command Bar, Topology Mesh, Node Inspector, 4 Resource Gauges, and Service Capacity + Recovery Timeline split all sit cleanly above the fold (`obsBottomPx` 803@1280×800, 814@1440×900, 831@1920×1080; `fitsAboveFold: true`).
+  - Preserved all 10 native `.system-health-panel` metric sections, `System controls` (`Emergency stop` / `Resume system`), `Technical details`, and `Demonstration controls` contracts cleanly below the fold.
+- **Verified Interactions**: Playwright verified `hOverflow: false` and `fitsAboveFold: true` across `1280×800`, `1440×900`, and `1920×1080`, interactive `Autonomous Worker` topology node selection + `Live demo`, plus full `System.test.tsx`, `system-health.test.tsx`, `app.test.tsx` (`45` files / `301` tests), `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
+- **Known Limitations**: Detailed native subsystem panels (`Development tasks`, `Inference slots`, `System controls`) reside below the observability split via scroll/jump links (`Safety Controls` button in top command bar + node inspector links). Permanent host remains offline/isolated in showcase mode. Next page in sequence: **Page 5 — Memory**.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**45 test files, 301 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -101,7 +114,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence**: Next is **Page 4 — System (`System.tsx`, `system-health.css`)**, followed sequentially by **Memory**, **Resources**, **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
+1. **Individual Page Perfection Sequence**: Next is **Page 5 — Memory (`Memory.tsx`, `memory.css`)**, followed sequentially by **Resources**, **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
 3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
