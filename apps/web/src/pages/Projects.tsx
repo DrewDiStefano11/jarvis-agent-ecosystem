@@ -33,6 +33,37 @@ const sortOptions = [
 ]
 
 const priorityRank: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3 }
+const priorityGlyph: Record<string, string> = { urgent: '↑', high: '↑', medium: '=', low: '↓' }
+
+function CompletionRing({ pct }: { pct: number }) {
+  const safePct = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0
+  return (
+    <div className="projects-completion-ring" title={`${safePct}% tasks completed`}>
+      <svg viewBox="0 0 36 36" aria-hidden="true">
+        <circle cx="18" cy="18" r="14" fill="none" stroke="rgba(255,255,255,0.09)" strokeWidth="3.2" />
+        <circle
+          cx="18"
+          cy="18"
+          r="14"
+          fill="none"
+          stroke="url(#jarvisProjectRing)"
+          strokeWidth="3.2"
+          strokeLinecap="round"
+          pathLength="100"
+          strokeDasharray={`${safePct} 100`}
+          transform="rotate(-90 18 18)"
+        />
+        <defs>
+          <linearGradient id="jarvisProjectRing" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#a78bfa" />
+            <stop offset="100%" stopColor="#34d399" />
+          </linearGradient>
+        </defs>
+      </svg>
+      <span>{safePct}%</span>
+    </div>
+  )
+}
 
 function readPriorityPrefs(): Record<string, string> {
   try {
@@ -228,6 +259,7 @@ export function Projects() {
               <div className="projects-studio-title">
                 <span className="projects-studio-icon"><NavIcon name="folder" /></span>
                 <h1>{id || 'Unassigned tasks'}</h1>
+                <CompletionRing pct={records.length ? Math.round((done / records.length) * 100) : 0} />
                 <span className={`status status-${projectHealth.dot === 'on-track' ? 'completed' : projectHealth.dot === 'attention' ? 'paused' : 'failed'}`}>
                   {projectHealth.label}
                 </span>
@@ -271,22 +303,22 @@ export function Projects() {
             </nav>
 
             <div className="projects-kpi-strip" aria-label="Project metrics">
-              <div className="projects-kpi-card">
+              <div className="projects-kpi-card kpi-done">
                 <span>Completed</span>
                 <strong>{done}</strong>
                 <small>of {records.length} recorded tasks</small>
               </div>
-              <div className="projects-kpi-card">
+              <div className="projects-kpi-card kpi-active">
                 <span>Active &amp; Queued</span>
                 <strong>{active.length}</strong>
                 <small>In execution or draft queue</small>
               </div>
-              <div className="projects-kpi-card">
+              <div className="projects-kpi-card kpi-blocked">
                 <span>Blockers &amp; Review</span>
                 <strong>{blocked.length}</strong>
                 <small>{blocked.length ? 'Requires attention' : 'Clear'}</small>
               </div>
-              <div className="projects-kpi-card">
+              <div className="projects-kpi-card kpi-approvals">
                 <span>Pending Approvals</span>
                 <strong>{pending.length}</strong>
                 <small>{pending.length ? <Link to="/approvals">Review in Approvals →</Link> : 'No pending gates'}</small>
@@ -316,12 +348,22 @@ export function Projects() {
                               {task.blockedBy.length > 0 && <small className="muted" style={{ display: 'block', fontSize: '0.7rem' }}>Blocked by {task.blockedBy.length}</small>}
                             </td>
                             <td><Status value={task.status} /></td>
-                            <td className={'priority-' + task.priority}>{task.priority}</td>
+                            <td>
+                              <span className={`priority-badge priority-${task.priority}`}>
+                                <span aria-hidden="true">{priorityGlyph[task.priority] ?? '='}</span>
+                                {task.priority}
+                              </span>
+                            </td>
                             <td>
                               {task.assignedAgentIds.length ? task.assignedAgentIds.map(agentId => {
                                 const agent = agents.find(item => item.id === agentId)
                                 return agent
-                                  ? <button key={agentId} type="button" className="projects-agent-pill" onClick={() => selectAgent(agentId)}>{agent.name}</button>
+                                  ? (
+                                    <button key={agentId} type="button" className="projects-agent-pill" onClick={() => selectAgent(agentId)}>
+                                      <span className="agent-avatar" aria-hidden="true">{agent.name[0]}</span>
+                                      {agent.name}
+                                    </button>
+                                  )
                                   : <span key={agentId}>{agentId}</span>
                               }) : '—'}
                             </td>
@@ -339,7 +381,10 @@ export function Projects() {
                     {!assignedAgentList.length && <p className="muted" style={{ margin: 0, fontSize: '0.8rem' }}>No agents assigned in loaded records.</p>}
                     {assignedAgentList.map(agent => (
                       <button key={agent.id} type="button" className="projects-agent-row" onClick={() => selectAgent(agent.id)}>
-                        <span><strong>{agent.name}</strong><small>{agent.role}</small></span>
+                        <span className="projects-agent-identity">
+                          <span className="agent-avatar agent-avatar-lg" aria-hidden="true">{agent.name[0]}</span>
+                          <span><strong>{agent.name}</strong><small>{agent.role}</small></span>
+                        </span>
                         <Status value={agent.status} />
                       </button>
                     ))}
@@ -348,11 +393,14 @@ export function Projects() {
                   <section className="projects-panel" aria-label="Recent activity">
                     <div className="projects-panel-head"><h3>Recent Activity</h3><Link to="/audit" style={{ fontSize: '0.76rem' }}>Audit →</Link></div>
                     {!history.length && <p className="muted" style={{ margin: 0, fontSize: '0.8rem' }}>No linked events in loaded history.</p>}
-                    {history.map(event => (
-                      <button key={event.id} type="button" className="projects-activity-row" onClick={() => selectTask(event.taskId!)}>
-                        <span><strong>{event.summary}</strong><small>{new Date(event.timestamp).toLocaleString()}</small></span>
-                      </button>
-                    ))}
+                    <div className="projects-activity-timeline">
+                      {history.map(event => (
+                        <button key={event.id} type="button" className="projects-activity-row" onClick={() => selectTask(event.taskId!)}>
+                          <span className="timeline-dot" aria-hidden="true" />
+                          <span><strong>{event.summary}</strong><small>{new Date(event.timestamp).toLocaleString()}</small></span>
+                        </button>
+                      ))}
+                    </div>
                   </section>
                 </div>
               </div>
@@ -386,7 +434,10 @@ export function Projects() {
                             <strong>{task.title}</strong>
                             <div className="projects-rail-row">
                               <Status value={task.status} />
-                              <small>{task.priority}</small>
+                              <span className={`priority-badge priority-${task.priority}`}>
+                                <span aria-hidden="true">{priorityGlyph[task.priority] ?? '='}</span>
+                                {task.priority}
+                              </span>
                             </div>
                           </button>
                         ))}
@@ -402,7 +453,12 @@ export function Projects() {
                           <tr key={task.id}>
                             <td><button type="button" className="projects-task-btn" onClick={() => selectTask(task.id)}>{task.title}</button></td>
                             <td><Status value={task.status} /></td>
-                            <td>{task.priority}</td>
+                            <td>
+                              <span className={`priority-badge priority-${task.priority}`}>
+                                <span aria-hidden="true">{priorityGlyph[task.priority] ?? '='}</span>
+                                {task.priority}
+                              </span>
+                            </td>
                             <td><time className="muted" dateTime={task.updatedAt}>{new Date(task.updatedAt).toLocaleDateString()}</time></td>
                             <td>{task.assignedAgentIds.join(', ') || '—'}</td>
                           </tr>
@@ -415,7 +471,19 @@ export function Projects() {
             )}
 
             {viewTab === 'roadmap' && (
-              <div className="project-roadmap" aria-label="Project roadmap">
+              <div className="projects-roadmap-shell" aria-label="Project roadmap">
+                <div className="roadmap-progress-strip">
+                  <div className="roadmap-progress-head">
+                    <strong>Milestone Distribution</strong>
+                    <span>{completedList.length} confirmed · {active.length} active · {blocked.length} review/blocked</span>
+                  </div>
+                  <div className="roadmap-progress-bar" aria-hidden="true">
+                    <span className="seg-done" style={{ width: `${records.length ? (completedList.length / records.length) * 100 : 0}%` }} />
+                    <span className="seg-active" style={{ width: `${records.length ? (active.length / records.length) * 100 : 0}%` }} />
+                    <span className="seg-blocked" style={{ width: `${records.length ? (blocked.length / records.length) * 100 : 0}%` }} />
+                  </div>
+                </div>
+                <div className="project-roadmap">
                 <div className="roadmap-column">
                   <h3>Confirmed completed ({completedList.length})</h3>
                   {!completedList.length ? <p className="muted">No completed tasks recorded yet.</p> : completedList.map(task => (
@@ -442,6 +510,7 @@ export function Projects() {
                       <small>{task.status.replaceAll('_', ' ')}</small>
                     </button>
                   ))}
+                </div>
                 </div>
               </div>
             )}

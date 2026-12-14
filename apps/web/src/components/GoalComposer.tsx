@@ -10,10 +10,10 @@ import { useAppStore } from '../state/AppStore'
 import '../styles/home.css'
 
 const starters = [
-  { icon: 'activity', label: 'What’s running?' },
-  { icon: 'approvals', label: 'What needs my approval?' },
-  { icon: 'tasks', label: 'What’s queued?' },
-  { icon: 'inbox', label: 'Daily briefing' },
+  { icon: 'activity', label: 'What’s running?', sub: 'Live tasks & progress' },
+  { icon: 'approvals', label: 'What needs my approval?', sub: 'Pending review gates' },
+  { icon: 'tasks', label: 'What’s queued?', sub: 'Upcoming drafts & runs' },
+  { icon: 'inbox', label: 'Daily briefing', sub: 'Workforce pulse summary' },
 ]
 
 const modeOptions: SelectOption[] = [
@@ -52,9 +52,13 @@ interface Props {
 }
 
 export function GoalComposer({ continuingId, cancelFollowUp, initialProject = '', close, onSteerTask }: Props) {
-  const { goals, tasks, system, connection, error, resyncRequired, refresh: refreshState } = useAppStore()
+  const { goals, tasks, approvals, system, connection, error, resyncRequired, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
+
+  const activeWorkCount = (tasks ?? []).filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status)).length
+  const completedWorkCount = (tasks ?? []).filter(t => t.status === 'completed').length
+  const pendingApprovalCount = (approvals ?? []).filter(a => a.status === 'pending').length
 
   const selectedId = goals.selected?.id
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
@@ -200,7 +204,21 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
         <section className="goal-welcome" aria-labelledby="goal-heading">
           <IntelligenceOrb state={orbState} />
           <h1 id="goal-heading">What can I help with?</h1>
-          <p>Ask Jarvis about active work, steer tasks, or describe an objective to route into planning.</p>
+          <div className="welcome-pulse-strip" aria-label="Workspace pulse">
+            <button type="button" onClick={() => setAnswer('What’s running?')}>
+              <span className={`pulse-dot ${system?.emergencyStop ? 'stopped' : activeWorkCount > 0 ? 'active' : 'idle'}`} aria-hidden="true" />
+              <span><strong>{activeWorkCount}</strong> active</span>
+            </button>
+            <button type="button" onClick={() => setAnswer('Daily briefing')}>
+              <span><strong>{completedWorkCount}</strong> completed</span>
+            </button>
+            <button type="button" onClick={() => setAnswer('What needs my approval?')}>
+              <span><strong>{pendingApprovalCount}</strong> approvals</span>
+            </button>
+            <Link to="/system" className="pulse-status-link">
+              {system?.emergencyStop ? 'Emergency stop' : system?.status === 'healthy' ? 'System nominal' : 'System status'}
+            </Link>
+          </div>
         </section>
       )}
       {answered && (
@@ -363,8 +381,9 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
       {(!goals.selected || close) && !parentId && !goals.pending && !project && !text && mode === 'auto' && (
         <div className="goal-starters" aria-label="Workspace questions">
           {starters.map(starter => (
-            <button key={starter.label} disabled={goals.busy} onClick={() => setAnswer(starter.label)}>
-              <NavIcon name={starter.icon} />{starter.label}
+            <button key={starter.label} disabled={goals.busy} onClick={() => setAnswer(starter.label)} title={starter.sub}>
+              <NavIcon name={starter.icon} />
+              <span>{starter.label}</span>
             </button>
           ))}
         </div>

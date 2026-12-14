@@ -382,7 +382,7 @@ export function Memory() {
                           {isSelected && <circle r={radius + 6} fill="none" stroke={color} strokeWidth={1.6} strokeOpacity={0.75} />}
                           <circle r={radius} fill={color} fillOpacity={isSelected ? 1 : 0.85} stroke="#08080e" strokeWidth={1.5} />
                           <text className="memory-node-label" x={radius + 6} y={4}>
-                            {node.label.length > 26 ? `${node.label.slice(0, 25)}…` : node.label}
+                            {node.label.length > 20 ? `${node.label.slice(0, 19)}…` : node.label}
                           </text>
                         </g>
                       )

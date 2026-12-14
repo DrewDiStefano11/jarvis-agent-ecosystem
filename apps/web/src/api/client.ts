@@ -16,4 +16,14 @@ export async function request<T>(path:string, init?:RequestInit):Promise<T>{
   return (body as ApiEnvelope<T>).data
 }
 
+export async function requestText(path:string, init?:RequestInit):Promise<string>{
+  if (import.meta.env?.VITE_SHOWCASE) {
+    const { sampleRecord } = await import('./showcase')
+    return sampleRecord(path, init?.method) as string
+  }
+  const response = await fetch(`${API_BASE}${path}`, init)
+  if(!response.ok) throw new Error('Result artifact could not be read with the current reviewer permission')
+  return response.text()
+}
+
 export const post = <T>(path:string, body?:unknown) => request<T>(path,{method:'POST',body:body === undefined ? undefined : JSON.stringify(body)})
