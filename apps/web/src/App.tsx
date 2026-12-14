@@ -1,6 +1,7 @@
 import { JarvisCommand } from './components/JarvisCommand'
 import { lazy, Suspense, useLayoutEffect, useState } from 'react'
 import { Link, NavLink, Route, Routes, useLocation } from 'react-router-dom'
+import { MotionConfig, motion } from 'motion/react'
 import { AgentDetails, TaskDetails } from './components/Details'
 import { NavIcon } from './components/NavIcon'
 import { Status } from './components/Status'
@@ -70,6 +71,7 @@ function NotFound() {
 }
 
 export default function App() {
+  const location = useLocation()
   const [controlError, setControlError] = useState('')
   const [controlBusy, setControlBusy] = useState(false)
   const [pins, setPins] = useState(readPins)
@@ -110,126 +112,136 @@ export default function App() {
   }
 
   return (
-    <div className={`shell mission-shell${collapsed ? ' sidebar-collapsed' : ''}`}>
-      <a className="skip-link" href="#main-content">Skip to content</a>
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">
-            <span className="brand-orb" aria-hidden="true"><NavIcon name="sparkles" /></span>
-            <div>
-              <strong>JARVIS</strong>
-              <small>AI Operating System</small>
+    <MotionConfig reducedMotion="user">
+      <div className={`shell mission-shell${collapsed ? ' sidebar-collapsed' : ''}`}>
+        <a className="skip-link" href="#main-content">Skip to content</a>
+        <aside className="sidebar">
+          <div className="brand">
+            <div className="brand-mark">
+              <span className="brand-orb" aria-hidden="true"><NavIcon name="sparkles" /></span>
+              <div>
+                <strong>JARVIS</strong>
+                <small>AI Operating System</small>
+              </div>
             </div>
-          </div>
-          <button
-            className="collapse-button"
-            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            aria-expanded={!collapsed}
-            onClick={() => setCollapsed(value => !value)}
-          >
-            <NavIcon name="collapse" />
-          </button>
-        </div>
-        <ShellNavigation pins={pins} collapsed={collapsed} pending={pending} />
-        <div className="sidebar-foot">
-          <span className="workspace-symbol" aria-hidden="true"><NavIcon name="office" /></span>
-          <div>
-            <strong>{import.meta.env.VITE_SHOWCASE ? 'Preview workspace' : 'Local workspace'}</strong>
-            <small>{import.meta.env.VITE_SHOWCASE ? 'Sample data only' : 'Local execution is opt-in'}</small>
-          </div>
-        </div>
-      </aside>
-      <div className="workspace">
-        <header className="topbar">
-          <RouteTitle pins={pins} toggle={togglePin} />
-          <JarvisCommand />
-          <div className="system-summary">
-            {import.meta.env.VITE_SHOWCASE
-              ? <strong className="preview-label">Demo · Read only</strong>
-              : <Status value={connection} />}
-            <span className="desktop-only">{import.meta.env.VITE_SHOWCASE ? 'Sample data' : stale ? 'Last-known state' : 'Live state'}</span>
-          </div>
-          <div className="top-actions">
             <button
-              className="emergency"
-              disabled={import.meta.env.VITE_SHOWCASE || controlBusy || !system || Boolean(system.emergencyStop && stale)}
-              onClick={() => void control()}
+              className="collapse-button"
+              aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              aria-expanded={!collapsed}
+              onClick={() => setCollapsed(value => !value)}
             >
-              {controlBusy ? 'Awaiting acknowledgement…' : system?.emergencyStop ? 'Resume system' : 'Emergency stop'}
+              <NavIcon name="collapse" />
             </button>
           </div>
-        </header>
-        <main id="main-content" className="content" tabIndex={-1}>
-          {stale && !import.meta.env.VITE_SHOWCASE && (
-            <div className="sync-banner" role="status">
-              <div>
-                <strong>Data may be stale</strong>
-                <p>
-                  {error ?? (resyncRequired ? 'Reconciling an event sequence gap.' : 'The event stream is disconnected; HTTP refresh remains available.')}{' '}
-                  Last synchronized: {lastSync ? new Date(lastSync).toLocaleString() : 'never'}.
-                </p>
-              </div>
+          <ShellNavigation pins={pins} collapsed={collapsed} pending={pending} />
+          <div className="sidebar-foot">
+            <span className="workspace-symbol" aria-hidden="true"><NavIcon name="office" /></span>
+            <div>
+              <strong>{import.meta.env.VITE_SHOWCASE ? 'Preview workspace' : 'Local workspace'}</strong>
+              <small>{import.meta.env.VITE_SHOWCASE ? 'Sample data only' : 'Local execution is opt-in'}</small>
+            </div>
+          </div>
+        </aside>
+        <div className="workspace">
+          <header className="topbar">
+            <RouteTitle pins={pins} toggle={togglePin} />
+            <JarvisCommand />
+            <div className="system-summary">
+              {import.meta.env.VITE_SHOWCASE
+                ? <strong className="preview-label">Demo · Read only</strong>
+                : <Status value={connection} />}
+              <span className="desktop-only">{import.meta.env.VITE_SHOWCASE ? 'Sample data' : stale ? 'Last-known state' : 'Live state'}</span>
+            </div>
+            <div className="top-actions">
               <button
-                className="secondary"
-                disabled={refreshing}
-                onClick={async () => { setRefreshing(true); try { await refresh() } finally { setRefreshing(false) } }}
+                className="emergency"
+                disabled={import.meta.env.VITE_SHOWCASE || controlBusy || !system || Boolean(system.emergencyStop && stale)}
+                onClick={() => void control()}
               >
-                {refreshing ? 'Refreshing…' : 'Refresh state'}
+                {controlBusy ? 'Awaiting acknowledgement…' : system?.emergencyStop ? 'Resume system' : 'Emergency stop'}
               </button>
             </div>
-          )}
-          {controlError && <p role="alert">{controlError}</p>}
-          <Suspense fallback={<p role="status">Loading workspace...</p>}>
-            <Routes>
-              <Route path="/" element={<Home />} />
-              <Route path="/projects" element={<Projects />} />
-              <Route path="/memory" element={<Memory />} />
-              <Route path="/mission-control" element={<Dashboard />} />
-              <Route path="/work" element={<Tasks />} />
-              <Route path="/inbox" element={<Inbox />} />
-              <Route path="/library" element={<Library />} />
-              <Route path="/tasks" element={<Tasks />} />
-              <Route path="/agents" element={<Agents />} />
-              <Route path="/approvals" element={<Approvals />} />
-              <Route path="/audit" element={<Audit />} />
-              <Route path="/runtime" element={<Runtime />} />
-              <Route path="/lab" element={<BusinessLab />} />
-              <Route path="/office" element={<Suspense fallback={<p>Loading office…</p>}><Office /></Suspense>} />
-              <Route path="/system" element={<System />} />
-              <Route path="/models" element={<Models />} />
-              <Route path="*" element={<NotFound />} />
-            </Routes>
-          </Suspense>
-        </main>
-        <nav className={`mobile-nav${more ? ' mobile-nav-expanded' : ''}`} aria-label="Mobile primary">
-          {links.filter(link => 'mobile' in link && link.mobile).map(link => (
-            <NavLink key={link.to} to={link.to} end={link.to === '/'} className="mobile-main-link" aria-label={link.label} onClick={() => setMore(false)}>
-              <NavIcon name={link.icon} /><small>{link.label}</small>
-            </NavLink>
-          ))}
-          <button
-            className="mobile-more"
-            aria-expanded={more}
-            aria-label={more ? 'Close more navigation' : 'More navigation'}
-            onClick={() => setMore(value => !value)}
-          >
-            <span aria-hidden="true">{more ? '×' : '•••'}</span><small>More</small>
-          </button>
-          {more && links.filter(link => !('mobile' in link && link.mobile)).map(link => (
-            <NavLink
-              key={link.to}
-              to={link.to}
-              className="mobile-extra-link"
-              aria-label={link.to === '/approvals' && pending > 0 ? `${link.label}, ${pending} pending approval records` : link.label}
-              onClick={() => setMore(false)}
+          </header>
+          <main id="main-content" className="content" tabIndex={-1}>
+            {stale && !import.meta.env.VITE_SHOWCASE && (
+              <div className="sync-banner" role="status">
+                <div>
+                  <strong>Data may be stale</strong>
+                  <p>
+                    {error ?? (resyncRequired ? 'Reconciling an event sequence gap.' : 'The event stream is disconnected; HTTP refresh remains available.')}{' '}
+                    Last synchronized: {lastSync ? new Date(lastSync).toLocaleString() : 'never'}.
+                  </p>
+                </div>
+                <button
+                  className="secondary"
+                  disabled={refreshing}
+                  onClick={async () => { setRefreshing(true); try { await refresh() } finally { setRefreshing(false) } }}
+                >
+                  {refreshing ? 'Refreshing…' : 'Refresh state'}
+                </button>
+              </div>
+            )}
+            {controlError && <p role="alert">{controlError}</p>}
+            <motion.div
+              key={location.pathname}
+              initial={{ opacity: 0.96, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.14, ease: [0.2, 0, 0, 1] }}
+              style={{ height: '100%' }}
             >
-              <NavIcon name={link.icon} /><small>{link.label}</small>
-            </NavLink>
-          ))}
-        </nav>
+              <Suspense fallback={<p role="status">Loading workspace...</p>}>
+                <Routes>
+                  <Route path="/" element={<Home />} />
+                  <Route path="/projects" element={<Projects />} />
+                  <Route path="/memory" element={<Memory />} />
+                  <Route path="/mission-control" element={<Dashboard />} />
+                  <Route path="/work" element={<Tasks />} />
+                  <Route path="/inbox" element={<Inbox />} />
+                  <Route path="/library" element={<Library />} />
+                  <Route path="/tasks" element={<Tasks />} />
+                  <Route path="/agents" element={<Agents />} />
+                  <Route path="/approvals" element={<Approvals />} />
+                  <Route path="/audit" element={<Audit />} />
+                  <Route path="/runtime" element={<Runtime />} />
+                  <Route path="/lab" element={<BusinessLab />} />
+                  <Route path="/office" element={<Suspense fallback={<p>Loading office…</p>}><Office /></Suspense>} />
+                  <Route path="/system" element={<System />} />
+                  <Route path="/models" element={<Models />} />
+                  <Route path="*" element={<NotFound />} />
+                </Routes>
+              </Suspense>
+            </motion.div>
+          </main>
+          <nav className={`mobile-nav${more ? ' mobile-nav-expanded' : ''}`} aria-label="Mobile primary">
+            {links.filter(link => 'mobile' in link && link.mobile).map(link => (
+              <NavLink key={link.to} to={link.to} end={link.to === '/'} className="mobile-main-link" aria-label={link.label} onClick={() => setMore(false)}>
+                <NavIcon name={link.icon} /><small>{link.label}</small>
+              </NavLink>
+            ))}
+            <button
+              className="mobile-more"
+              aria-expanded={more}
+              aria-label={more ? 'Close more navigation' : 'More navigation'}
+              onClick={() => setMore(value => !value)}
+            >
+              <span aria-hidden="true">{more ? '×' : '•••'}</span><small>More</small>
+            </button>
+            {more && links.filter(link => !('mobile' in link && link.mobile)).map(link => (
+              <NavLink
+                key={link.to}
+                to={link.to}
+                className="mobile-extra-link"
+                aria-label={link.to === '/approvals' && pending > 0 ? `${link.label}, ${pending} pending approval records` : link.label}
+                onClick={() => setMore(false)}
+              >
+                <NavIcon name={link.icon} /><small>{link.label}</small>
+              </NavLink>
+            ))}
+          </nav>
+        </div>
+        {selectedAgentId && <AgentDetails />}
+        {selectedTaskId && <TaskDetails />}
       </div>
-      {selectedAgentId && <AgentDetails />}
-      {selectedTaskId && <TaskDetails />}
-    </div>
+    </MotionConfig>
   )
 }

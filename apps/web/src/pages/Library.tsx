@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { PlanningOutput } from '../components/PlanningOutput'
+import { SelectMenu } from '../components/SelectMenu'
 import { useAppStore } from '../state/AppStore'
 import '../styles/results.css'
+
+const sortLibraryOptions = [
+  { value: 'newest', label: 'Recently accepted', icon: 'planning' },
+  { value: 'title', label: 'Name A–Z', icon: 'file' },
+]
 
 export function Library() {
   const { results, selectTask, tasks } = useAppStore()
@@ -23,9 +29,7 @@ export function Library() {
     {results.actorId && !results.loading && !results.artifacts.length && !results.error && <section className="results-empty"><h2>Your accepted outputs will appear here</h2><p>Review a saved planning result in Inbox to add its original JSON output.</p><Link to="/inbox">Open Inbox →</Link></section>}
     {results.artifacts.length > 0 && <div className="library-filters">
       <input type="search" aria-label="Search accepted outputs" placeholder="Search by project, task, content summary or hash…" value={query} onChange={e => setQuery(e.target.value)}/>
-      <select aria-label="Sort outputs" value={order} onChange={e => setOrder(e.target.value)}>
-        <option value="newest">Recently accepted</option><option value="title">Name</option>
-      </select>
+      <SelectMenu ariaLabel="Sort outputs" value={order} options={sortLibraryOptions} onChange={setOrder} />
       <span role="status">{filtered.length} of {results.artifacts.length} outputs</span>
     </div>}
     <div className="result-review-list">{filtered.map(artifact => <article className="result-review-card" key={artifact.id}><header><div><span className="result-status accepted">Accepted output</span><h2>{artifact.name}</h2><p>{artifact.summary}</p></div></header><dl className="library-evidence"><div><dt>Accepted</dt><dd>{new Date(artifact.review.reviewedAt).toLocaleString()}</dd></div><div><dt>Original SHA-256</dt><dd>{artifact.resultHash}</dd></div><div><dt>Review</dt><dd>{artifact.review.id}</dd></div></dl><div className="result-actions"><button className="secondary" onClick={() => void results.preview(artifact)}>Preview output</button><button className="primary" onClick={() => void results.download(artifact)}>Download JSON</button><button className="secondary" onClick={() => selectTask(artifact.taskId)}>Open source task</button></div>{results.previews[artifact.id] && <PlanningOutput result={results.previews[artifact.id]!}/>}</article>)}</div>

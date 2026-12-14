@@ -87,6 +87,18 @@ export function JarvisCommand() {
   useEffect(() => { if (open) void refreshGoals?.() }, [open, refreshGoals])
 
   useEffect(() => {
+    const onAskEvent = () => {
+      const otherDialog = document.querySelector('[aria-modal="true"]:not(.jarvis-command-dialog), dialog[open]:not(.jarvis-command-dialog)')
+      if (store.selectedTaskId || store.selectedAgentId || otherDialog) return
+      setEngaged(true)
+      setMode('ask')
+      setOpen(true)
+    }
+    window.addEventListener('jarvis:ask', onAskEvent)
+    return () => window.removeEventListener('jarvis:ask', onAskEvent)
+  }, [store.selectedTaskId, store.selectedAgentId])
+
+  useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || event.altKey || event.repeat || event.isComposing) return
       const otherDialog = document.querySelector('[aria-modal="true"]:not(.jarvis-command-dialog), dialog[open]:not(.jarvis-command-dialog)')

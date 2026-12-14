@@ -8,12 +8,27 @@ export function workspaceQuestion(input: string) {
   if (/^(what('s| is) blocked|show (me )?(my )?blocked tasks|which tasks are blocked)$/.test(query)) return 'blocked'
   if (/^(what failed|show (me )?failed tasks|which tasks failed)$/.test(query)) return 'failed'
   if (/^(what('s| is) (done|completed)|show (me )?completed tasks|which tasks are (done|completed))$/.test(query)) return 'completed'
+  if (/^(daily briefing|give me a( daily)? briefing|summarize (today|work|workspace)|workspace summary|what happened|give me an update)$/.test(query)) return 'briefing'
+  if (/^(which agents are active|show (me )?(the )?agents|agent status|who is working)$/.test(query)) return 'agents'
+  if (/^(show (me )?(my )?projects|list projects|project status|how are my projects)$/.test(query)) return 'projects'
+  if (/^(system health|how is the system|system status|is everything healthy)$/.test(query)) return 'system'
   const match = /^(?:what(?:'s| is) (?:the )?status (?:of|for)|status (?:of|for)|status:|how is) (.+)$/.exec(query)
   if (match?.[1]) return { search: match[1] }
   return null
 }
 
 export type Question = NonNullable<ReturnType<typeof workspaceQuestion>>
+
+export type SteeringAction = 'pause' | 'resume' | 'retry' | 'cancel'
+
+export function parseSteeringCommand(input: string): SteeringAction | null {
+  const query = input.trim().toLowerCase().replaceAll('’', "'").replace(/[?.!]+$/, '').replace(/\s+/g, ' ')
+  if (/^(pause|stop working on|hold)( ((this|the|the current|current) )?(task|work|goal|job))?$/.test(query)) return 'pause'
+  if (/^(resume|continue|unpause)( ((this|the|the current|current) )?(task|work|goal|job))?$/.test(query)) return 'resume'
+  if (/^(retry|rerun|re-run)( ((this|the|the current|current) )?(task|work|goal|job))?$/.test(query)) return 'retry'
+  if (/^(cancel|abort)( ((this|the|the current|current) )?(task|work|goal|job))?$/.test(query)) return 'cancel'
+  return null
+}
 
 export function needsClarification(input: string) {
   const text = input.trim()
@@ -23,5 +38,6 @@ export function needsClarification(input: string) {
 export function matchesQuestion(task: Pick<Task, 'status' | 'blockedBy'>, question: Exclude<Question, object>) {
   if (question === 'blocked') return task.blockedBy.length > 0
   if (question === 'active') return ['planning', 'in_progress', 'retrying'].includes(task.status)
+  if (question === 'briefing' || question === 'agents' || question === 'projects' || question === 'system') return false
   return task.status === question
 }

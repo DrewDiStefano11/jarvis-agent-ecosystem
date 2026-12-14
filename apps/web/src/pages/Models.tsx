@@ -104,6 +104,28 @@ export function Models() {
       {message && <p role="status">{message}</p>}
     </section>
     {providers.data && <>
+      <section className="resource-kpi-strip" aria-label="Resource and cost enforcement summary">
+        <div className="resource-kpi-card">
+          <span>Execution mode</span>
+          <strong>{providers.data.execution_mode.replaceAll('_', ' ')}</strong>
+          <small>Zero-cost boundary active</small>
+        </div>
+        <div className="resource-kpi-card">
+          <span>Cloud execution</span>
+          <strong>{providers.data.cloud_execution_enabled ? 'Activated' : 'Inactive'}</strong>
+          <small>Requires explicit owner approval</small>
+        </div>
+        <div className="resource-kpi-card">
+          <span>Configured profiles</span>
+          <strong>{providers.data.profiles.length}</strong>
+          <small>{providers.data.profiles.filter(p => p.enabled).length} enabled</small>
+        </div>
+        <div className="resource-kpi-card">
+          <span>Live quota telemetry</span>
+          <strong>{acceptance?.quota_observation ? 'Measured' : 'Unavailable'}</strong>
+          <small>{acceptance?.quota_observation ? `RPD rem: ${acceptance.quota_observation.rpd_remaining}` : 'Reported on executed requests'}</small>
+        </div>
+      </section>
       <section className="panel" aria-label="Execution configuration">
         <h2>Execution configuration</h2>
         <p>Mode: {providers.data.execution_mode}. Hosted execution: {providers.data.cloud_execution_enabled ? 'activated' : 'inactive'}.</p>

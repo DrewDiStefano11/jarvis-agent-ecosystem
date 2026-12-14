@@ -13,5 +13,11 @@
 .provider-page fieldset { border:1px solid #42495d; border-radius:8px; margin:0; padding:20px; min-width:0; }
 .provider-page legend { padding:0 8px; }
 .provider-page form>button { justify-self:start; }
-.provider-page article { border-bottom:1px solid #343949; padding-bottom:20px; margin-bottom:20px; }
-@media(max-width:650px) { .provider-page form,.provider-page fieldset { grid-template-columns:minmax(0,1fr); }.provider-page .panel { padding:18px; }.provider-page button { width:100%; } }
+.provider-page article { border-bottom:1px solid var(--line); padding-bottom:20px; margin-bottom:20px; }
+.resource-kpi-strip { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:12px; margin-bottom:16px; }
+.resource-kpi-card { padding:14px 16px; border-radius:var(--radius); background:var(--surface); border:1px solid var(--line); display:grid; gap:4px; }
+.resource-kpi-card span { font-size:0.76rem; color:var(--muted); }
+.resource-kpi-card strong { font-size:1.25rem; font-weight:650; text-transform:capitalize; font-variant-numeric:tabular-nums; }
+.resource-kpi-card small { font-size:0.73rem; color:var(--muted); }
+@media(max-width:900px) { .resource-kpi-strip { grid-template-columns:repeat(2, minmax(0, 1fr)); } }
+@media(max-width:650px) { .provider-page form,.provider-page fieldset { grid-template-columns:minmax(0,1fr); }.provider-page .panel { padding:18px; }.provider-page button { width:100%; } .resource-kpi-strip { grid-template-columns:minmax(0,1fr); } }

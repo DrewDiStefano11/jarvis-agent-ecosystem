@@ -401,6 +401,27 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
   padding: 24px 28px 48px;
   max-width: 1960px;
 }
+.mission-shell .content:has(.chat-shell),
+.mission-shell .content:has(.projects-studio) {
+  padding: 0;
+  max-width: none;
+}
+@media (min-width: 1121px) {
+  .mission-shell .content:has(.chat-shell),
+  .mission-shell .content:has(.projects-studio) {
+    height: calc(100dvh - var(--topbar-h));
+    overflow: hidden;
+  }
+}
+
+/* Custom styling for remaining native selects (kept for automated smoke contracts) */
+select {
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239392aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  padding-right: 30px;
+}
 .mission-shell .content p, .action-drawer-body p { overflow-wrap: anywhere; }
 .mission-shell .page-title {
   margin-bottom: 20px;
