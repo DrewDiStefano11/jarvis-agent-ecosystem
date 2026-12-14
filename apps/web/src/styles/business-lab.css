@@ -1,9 +1,68 @@
-.lab { display: grid; gap: 16px; min-width: 0; }
+/* Business Lab — Venture Directory, Risk/Opportunity Matrix & Zero-Capital Controls */
+.lab { display: grid; gap: 18px; min-width: 0; }
 .lab .page-title { margin-bottom: 0; }
 .lab .page-title h1,
 .lab-card h3,
 .lab-purpose p,
 .lab-result { overflow-wrap: anywhere; }
+
+.lab-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.lab-kpi-card {
+  padding: 15px 17px;
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(22, 22, 36, 0.92), rgba(14, 14, 24, 0.96));
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  display: grid;
+  gap: 4px;
+}
+.lab-kpi-card span { font-size: 0.76rem; color: var(--muted); }
+.lab-kpi-card strong { font-size: 1.55rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.lab-kpi-card small { font-size: 0.72rem; color: var(--muted); }
+
+.lab-strategy-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(290px, 1fr);
+  gap: 16px;
+}
+.lab-matrix-canvas {
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: rgba(8, 8, 14, 0.7);
+  padding: 10px;
+}
+.lab-matrix-canvas svg {
+  width: 100%;
+  height: 220px;
+  display: block;
+}
+.lab-fin-rows { display: grid; gap: 8px; }
+.lab-fin-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--line);
+  font-size: 0.8rem;
+}
+.lab-fin-row span { color: var(--text-secondary); }
+.lab-fin-row strong { font-family: var(--font-mono); font-size: 0.82rem; }
+.lab-fin-disclosure {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.45;
+}
+
 .lab-purpose { margin: 0; }
 .lab-purpose p:last-child { margin-bottom: 0; }
 .lab-toolbar {
@@ -59,29 +118,28 @@
   text-transform: uppercase;
   color: var(--text);
   border: 1px solid var(--line);
+  background: var(--bg-elevated);
   border-radius: 4px;
-  padding: 3px 6px;
+  padding: 4px 8px;
 }
-.lab-actions { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
-.lab-actions a,
-.lab-actions button { display: inline-flex; align-items: center; }
-.lab-result { margin: 8px 0; white-space: pre-wrap; }
-.lab-create { margin: 0; }
-.lab-create h2:focus { outline: none; }
-.lab-empty { margin: 0; }
-@media (max-width: 760px) {
-  .lab .page-title { flex-direction: column; align-items: stretch; }
+.lab-card-top,
+.lab-actions { display: flex; flex-wrap: wrap; gap: 10px 14px; justify-content: space-between; align-items: flex-start; }
+.lab-card-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.lab-result { margin: 10px 0 0; padding-top: 10px; border-top: 1px solid var(--line); font-size: .88rem; }
+.lab-actions { justify-content: flex-start; margin-top: 12px; }
+.lab-create { display: grid; gap: 12px; margin: 0; }
+.lab-empty { padding: 24px; text-align: left; }
+
+@media (max-width: 960px) {
+  .lab-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lab-strategy-grid { grid-template-columns: minmax(0, 1fr); }
+  .lab-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .lab-kpi-strip { grid-template-columns: minmax(0, 1fr); }
+  .lab-toolbar { grid-template-columns: 1fr; }
+  .lab-actions a,
+  .lab-actions button,
   .lab .page-title > button,
   .lab-clear { width: 100%; }
-  .lab-toolbar { grid-template-columns: 1fr; }
-}
-@media (max-width: 320px) {
-  .lab-chip { width: 100%; justify-content: space-between; }
-  .lab-actions a,
-  .lab-actions button { width: 100%; justify-content: center; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .lab-chip,
-  .lab-actions a,
-  .lab-actions button { transition: none; }
 }

@@ -64,6 +64,8 @@ interface Store extends AppState {
   selectTask: (id: string | null) => void
   selectedAgentId: string | null
   selectedTaskId: string | null
+  demoPulse?: boolean
+  toggleDemoPulse?: () => void
 }
 
 const Context = createContext<Store | null>(null)
@@ -136,6 +138,11 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const providers = useProviderConfigurationState(runtime.actorId, runtime.selectActor)
   const [selectedAgentId, selectAgent] = useState<string | null>(null)
   const [selectedTaskId, selectTask] = useState<string | null>(null)
+  const [demoPulse, setDemoPulse] = useState(false)
+  const toggleDemoPulse = useCallback(() => {
+    if (!import.meta.env?.VITE_SHOWCASE) return
+    setDemoPulse(v => !v)
+  }, [])
   const coordination = useCoordinationState(selectedTaskId ?? runtime.taskId, state.lastSync)
   const decomposition = useDecompositionState(selectedTaskId ?? runtime.taskId, state.lastSync)
   const primarySequences = useRef(new Map<string, number>())
@@ -371,6 +378,33 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [refresh])
 
+  useEffect(() => {
+    if (!demoPulse || !import.meta.env?.VITE_SHOWCASE) return
+    const cycleStatuses: Agent['status'][] = ['planning', 'executing_tool', 'researching', 'reviewing']
+    const timer = window.setInterval(() => {
+      setState(current => {
+        if (!current.agents.length && !current.tasks.length) return current
+        const stamp = new Date().toISOString()
+        const nextTasks = current.tasks.map(task => {
+          if (task.status !== 'in_progress') return task
+          const bumped = task.progress >= 94 ? 32 : task.progress + 7
+          return { ...task, progress: bumped, updatedAt: stamp }
+        })
+        const nextAgents = current.agents.map((agent, idx) => {
+          if (agent.status === 'idle' || agent.status === 'waiting_for_approval') return agent
+          const statusIdx = cycleStatuses.indexOf(agent.status)
+          const nextStatus = statusIdx >= 0 && idx % 2 === 0
+            ? cycleStatuses[(statusIdx + 1) % cycleStatuses.length]!
+            : agent.status
+          const bumped = agent.progress >= 94 ? 28 : agent.progress + 6
+          return { ...agent, status: nextStatus, progress: bumped, updatedAt: stamp }
+        })
+        return { ...current, agents: nextAgents, tasks: nextTasks }
+      })
+    }, 2400)
+    return () => window.clearInterval(timer)
+  }, [demoPulse])
+
   const value = useMemo(
     () => ({
       ...state,
@@ -389,8 +423,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       selectTask,
       selectedAgentId,
       selectedTaskId,
+      demoPulse,
+      toggleDemoPulse,
     }),
-    [state, runtime, goals, results, catalog, decomposition, coordination, office, tools, providers, refresh, action, selectedAgentId, selectedTaskId],
+    [state, runtime, goals, results, catalog, decomposition, coordination, office, tools, providers, refresh, action, selectedAgentId, selectedTaskId, demoPulse, toggleDemoPulse],
   )
   return <Context.Provider value={value}>{children}</Context.Provider>
 }

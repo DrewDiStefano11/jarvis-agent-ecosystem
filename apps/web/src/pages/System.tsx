@@ -1,5 +1,6 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
+import { NavIcon } from '../components/NavIcon'
 import { useAppStore } from '../state/AppStore'
 import '../styles/system-health.css'
 
@@ -7,8 +8,36 @@ function HealthRow({ label, value, tone = 'muted' }: { label: string; value: Rea
   return <div className="system-health-row"><dt>{label}</dt><dd className={`system-value tone-${tone}`}>{value}</dd></div>
 }
 
+function ResourceGauge({ label, display, sub, pct, color }: { label: string; display: string; sub: string; pct: number | null; color: string }) {
+  const safe = pct == null ? 0 : Math.max(0, Math.min(100, pct))
+  return (
+    <div className="sys-gauge-card">
+      <span>{label}</span>
+      <div className="sys-gauge-ring">
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <circle cx="32" cy="32" r="26" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="5" />
+          <circle
+            cx="32"
+            cy="32"
+            r="26"
+            fill="none"
+            stroke={color}
+            strokeWidth="5"
+            strokeLinecap="round"
+            pathLength="100"
+            strokeDasharray={`${safe} 100`}
+            transform="rotate(-90 32 32)"
+          />
+        </svg>
+        <strong>{display}</strong>
+      </div>
+      <small>{sub}</small>
+    </div>
+  )
+}
+
 export function System() {
-  const { system, connection, lastSync, error, resyncRequired, action, refresh } = useAppStore()
+  const { system, auditEvents, connection, lastSync, error, resyncRequired, action, refresh } = useAppStore()
   const [message, setMessage] = useState('')
   const [controlError, setControlError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -49,8 +78,47 @@ export function System() {
     ['Last startup', date(system?.lastStartupAt)], ['Last clean shutdown', date(system?.lastCleanShutdown)],
     ['Environment', system?.environment ?? unknown], ['PWA', window.matchMedia('(display-mode: standalone)').matches ? 'Installed' : 'Browser mode'],
   ]
+
+  const recentEvents = [...(auditEvents ?? [])]
+    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+    .slice(0, 5)
+
+  const opTone = system?.emergencyStop ? 'is-stopped' : stale || system?.status === 'degraded' ? 'is-warning' : ''
+  const opText = system?.emergencyStop ? 'Emergency Stop' : system?.status === 'healthy' ? 'Operational' : system?.status ?? 'Unconfirmed'
+
+  const cpuDisplay = host?.cpuPercent == null ? '—' : `${Math.round(host.cpuPercent)}%`
+  const memDisplay = host?.availableMemoryBytes == null ? '—' : `${(host.availableMemoryBytes / 1024 ** 3).toFixed(1)}G`
+  const memPct = host?.availableMemoryBytes == null ? null : Math.min(100, Math.round((host.availableMemoryBytes / (32 * 1024 ** 3)) * 100))
+  const stoDisplay = host?.availableStorageBytes == null ? '—' : `${Math.round(host.availableStorageBytes / 1024 ** 3)}G`
+  const stoPct = host?.availableStorageBytes == null ? null : Math.min(100, Math.round((host.availableStorageBytes / (256 * 1024 ** 3)) * 100))
+  const slotDisplay = slots?.occupiedSlots == null ? '—' : `${slots.occupiedSlots} of ${slots.maximumConcurrentRequests}`
+  const slotPct = slots?.occupiedSlots == null || !slots.maximumConcurrentRequests ? null : Math.round((slots.occupiedSlots / slots.maximumConcurrentRequests) * 100)
+
+  const topoNodes = [
+    { x: 30, y: 26, title: 'Host Machine', sub: host?.cpuPercent == null ? 'Telemetry unmeasured' : `${Math.round(host.cpuPercent)}% CPU · ${host.status}`, tone: host?.status === 'available' ? 'ok' : host?.status === 'constrained' ? 'warn' : 'bad', href: '#system-resources-title' },
+    { x: 30, y: 112, title: 'Worker Supervisor', sub: system ? `${system.activeWorkerCount} active · ${system.staleWorkerCount} stale` : 'Unconfirmed', tone: system?.staleWorkerCount ? 'warn' : system?.activeWorkerCount ? 'ok' : 'warn', href: '#system-snapshot-title' },
+    { x: 30, y: 198, title: 'Event Stream', sub: `WS · ${connection}`, tone: connection === 'connected' ? 'ok' : 'warn', href: '#system-sync-title' },
+    { x: 365, y: 66, title: 'Jarvis API Hub', sub: system ? `${system.environment} · v${system.apiSchemaVersion}` : 'Offline', tone: system?.status === 'healthy' ? 'ok' : 'warn', href: '#system-development-title' },
+    { x: 365, y: 158, title: 'Autonomous Worker', sub: worker ? `${worker.status} · ${worker.activeExecutionCount} running` : 'Unavailable', tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : worker?.status === 'degraded' ? 'warn' : 'ok', href: '#system-local-title' },
+    { x: 700, y: 66, title: 'SQLite / Outbox', sub: system ? `${system.storageBackend} · ${system.outboxPendingCount} pending` : 'Unconfirmed', tone: system?.databaseHealthy && !system?.outboxExhaustedCount ? 'ok' : 'bad', href: '#system-snapshot-title' },
+    { x: 700, y: 158, title: 'Free-Tier Providers', sub: worker?.providerReady ? `${worker.modelExecutionMode.replaceAll('_', ' ')}` : 'Not configured', tone: worker?.providerReady ? 'ok' : 'warn', href: '/models' },
+  ]
+
   return <div className="system-health-page">
-    <header className="page-title"><div><h1>System</h1><p>Runtime health, synchronization, and operator controls.</p></div></header>
+    <header className="page-title">
+      <div>
+        <p className="eyebrow">Observability &amp; durable runtime</p>
+        <h1>System</h1>
+        <p>Runtime health, topology, capacity bounds, and operator safety controls.</p>
+      </div>
+      <div className="sys-header-badges">
+        <span className={`sys-op-pill ${opTone}`}>{opText}</span>
+        <a href="#system-controls-title" className="sys-top-safety">
+          <NavIcon name="shield" />Safety Controls
+        </a>
+      </div>
+    </header>
+
     <section className="system-attention" aria-label="System attention">
       {!system && <p role="alert">System health is unavailable. Refresh state to inspect current conditions.</p>}
       {stale && <p>Last-known data may be outdated. {error ?? (resyncRequired ? 'An event sequence gap needs reconciliation.' : 'The event stream is disconnected.')}</p>}
@@ -64,6 +132,144 @@ export function System() {
     </section>
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}
+
+    <section className="sys-topology-panel" aria-label="System architecture topology">
+      <div className="sys-panel-head">
+        <h2>System Architecture Topology</h2>
+        <small>Control plane relationships derived from active runtime status</small>
+      </div>
+      <div className="sys-topology-canvas">
+        <svg viewBox="0 0 960 272" role="img" aria-label="System infrastructure topology">
+          <defs>
+            <linearGradient id="sysEdgeGrad" gradientUnits="userSpaceOnUse" x1="260" y1="0" x2="700" y2="0">
+              <stop offset="0%" stopColor="#a78bfa" />
+              <stop offset="100%" stopColor="#34d399" />
+            </linearGradient>
+          </defs>
+          <path d="M 260 54 C 312 54, 312 94, 365 94" className="sys-flow-edge" />
+          <path d="M 260 140 C 312 140, 312 94, 365 94" className="sys-flow-edge" />
+          <path d="M 260 140 C 312 140, 312 186, 365 186" className="sys-flow-edge" />
+          <path d="M 260 226 C 312 226, 312 110, 365 104" className="sys-flow-edge" />
+          <path d="M 595 94 C 648 94, 648 94, 700 94" className="sys-flow-edge" />
+          <path d="M 595 186 C 648 186, 648 186, 700 186" className="sys-flow-edge" />
+          <path d="M 595 110 C 648 130, 648 158, 700 172" className="sys-flow-edge" />
+          {topoNodes.map(node => (
+            <foreignObject key={node.title} x={node.x} y={node.y} width={230} height={56}>
+              {node.href.startsWith('/')
+                ? (
+                  <Link to={node.href} className="sys-topo-node">
+                    <div><strong>{node.title}</strong><small>{node.sub}</small></div>
+                    <span className={`sys-topo-dot ${node.tone}`} aria-hidden="true" />
+                  </Link>
+                )
+                : (
+                  <a href={node.href} className="sys-topo-node">
+                    <div><strong>{node.title}</strong><small>{node.sub}</small></div>
+                    <span className={`sys-topo-dot ${node.tone}`} aria-hidden="true" />
+                  </a>
+                )}
+            </foreignObject>
+          ))}
+        </svg>
+      </div>
+    </section>
+
+    <section className="sys-gauges-row" aria-label="Resource gauges">
+      <ResourceGauge
+        label="Host CPU"
+        display={cpuDisplay}
+        sub={host?.blockers.length ? 'Constrained' : host?.status === 'available' ? 'Bounded nominal' : 'Measurement needed'}
+        pct={host?.cpuPercent ?? null}
+        color="#a78bfa"
+      />
+      <ResourceGauge
+        label="Available Memory"
+        display={memDisplay}
+        sub="Admission headroom"
+        pct={memPct}
+        color="#34d399"
+      />
+      <ResourceGauge
+        label="Available Storage"
+        display={stoDisplay}
+        sub="SQLite + artifact disk"
+        pct={stoPct}
+        color="#60a5fa"
+      />
+      <ResourceGauge
+        label="Inference Slots"
+        display={slotDisplay}
+        sub={slots?.status === 'waiting' ? 'Queue waiting' : 'Reserved concurrency'}
+        pct={slotPct}
+        color="#fbbf24"
+      />
+    </section>
+
+    <section className="sys-obs-split" aria-label="Service telemetry and recovery timeline">
+      <div className="system-health-panel">
+        <h2>Service Status &amp; Capacity</h2>
+        <p>Live concurrency reservations and native planning throughput.</p>
+        <div className="sys-meter-list">
+          <div className="sys-meter-row">
+            <div className="sys-meter-head">
+              <span>Development Task Admission</span>
+              <small>{development?.admittedTasks != null ? `${development.admittedTasks} of ${development.maximumActiveTasks}` : unknown}</small>
+            </div>
+            <div className="sys-meter-track">
+              <div className="sys-meter-fill" style={{ width: `${development?.admittedTasks != null && development.maximumActiveTasks ? Math.round((development.admittedTasks / development.maximumActiveTasks) * 100) : 0}%` }} />
+            </div>
+          </div>
+          <div className="sys-meter-row">
+            <div className="sys-meter-head">
+              <span>Inference Slot Occupancy</span>
+              <small>{slotDisplay}</small>
+            </div>
+            <div className="sys-meter-track">
+              <div className="sys-meter-fill" style={{ width: `${slotPct ?? 0}%` }} />
+            </div>
+          </div>
+          <div className="sys-meter-row">
+            <div className="sys-meter-head">
+              <span>Native Planning Success Rate</span>
+              <small>{inference?.successfulExecutionRate != null ? `${Math.round(inference.successfulExecutionRate * 100)}%` : unknown}</small>
+            </div>
+            <div className="sys-meter-track">
+              <div className="sys-meter-fill" style={{ width: `${inference?.successfulExecutionRate != null ? Math.round(inference.successfulExecutionRate * 100) : 0}%` }} />
+            </div>
+          </div>
+          <div className="sys-meter-row">
+            <div className="sys-meter-head">
+              <span>Outbox Queue Backlog</span>
+              <small>{system ? `${system.outboxPendingCount} queued` : unknown}</small>
+            </div>
+            <div className="sys-meter-track">
+              <div className={`sys-meter-fill${system?.outboxExhaustedCount ? ' warn' : ''}`} style={{ width: `${system ? Math.min(100, system.outboxPendingCount * 10 + 12) : 0}%` }} />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="system-health-panel">
+        <h2>Recovery &amp; System Event Timeline</h2>
+        <p>Recent state transitions recorded by the Hub audit trail.</p>
+        {!recentEvents.length
+          ? <p className="muted" style={{ margin: 0 }}>No system events recorded in current snapshot.</p>
+          : (
+            <div className="sys-timeline-list">
+              {recentEvents.map(ev => (
+                <div className="sys-timeline-item" key={ev.id}>
+                  <span className="sys-timeline-time">{new Date(ev.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                  <div className="sys-timeline-body">
+                    <strong>{ev.summary}</strong>
+                    <small>{ev.eventType}{ev.newState ? ` · ${ev.newState}` : ''}</small>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+      </div>
+    </section>
+
     <div className="system-health-layout">
       <section className="system-health-panel" aria-labelledby="system-development-title"><h2 id="system-development-title">Development tasks</h2><p>Retryable tasks retain their reservation until resolved.</p><dl>
         <HealthRow label="Task admission" value={development?.status === 'available' ? 'Available' : development?.status === 'waiting' ? 'Waiting' : unknown}/>

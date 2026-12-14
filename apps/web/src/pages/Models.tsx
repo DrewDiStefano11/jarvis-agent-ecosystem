@@ -1,10 +1,43 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import { showcaseProvidersCatalog } from '../api/showcase'
+import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
 import { textCapabilities } from '../state/useProviderConfigurationState'
 import '../styles/providers.css'
 
+function CapacityRing({ value, display, color, label, sub, detail }: { value: number; display: string; color: string; label: string; sub: string; detail: string }) {
+  const safe = Math.max(0, Math.min(100, value))
+  return (
+    <div className="res-ring-card">
+      <div className="res-ring-svg">
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <circle cx="24" cy="24" r="19" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="4.2" />
+          <circle
+            cx="24"
+            cy="24"
+            r="19"
+            fill="none"
+            stroke={color}
+            strokeWidth="4.2"
+            strokeLinecap="round"
+            pathLength="100"
+            strokeDasharray={`${safe} 100`}
+            transform="rotate(-90 24 24)"
+          />
+        </svg>
+        <strong>{display}</strong>
+      </div>
+      <div className="res-ring-meta">
+        <span>{label}</span>
+        <strong>{sub}</strong>
+        <small>{detail}</small>
+      </div>
+    </div>
+  )
+}
+
 export function Models() {
-  const { providers, runtime } = useAppStore()
+  const { providers, runtime, system } = useAppStore()
   const { setActive } = providers
   const [selection, setSelection] = useState('')
   const [busy, setBusy] = useState(false)
@@ -92,8 +125,126 @@ export function Models() {
     catch { setMessage('Acceptance result could not be refreshed. Verify operator access.') }
     finally { setBusy(false) }
   }
+
+  const inference = system?.autonomousWorker?.inferenceMetrics
+  const slots = system?.inferenceCapacity
+  const slotPct = slots?.occupiedSlots != null && slots.maximumConcurrentRequests ? Math.round((slots.occupiedSlots / slots.maximumConcurrentRequests) * 100) : 0
+  const successPct = inference?.successfulExecutionRate != null ? Math.round(inference.successfulExecutionRate * 100) : 0
+  const totalTokens = (inference?.recordedInputTokens ?? 0) + (inference?.recordedOutputTokens ?? 0)
+  const showShowcaseCatalog = Boolean(import.meta.env?.VITE_SHOWCASE) || !providers.data
+  const maxDemoTokens = Math.max(...showcaseProvidersCatalog.map(p => p.tokensRecorded), 1)
+
   return <div className="provider-page">
-    <header className="page-title"><div><h1>AI providers</h1><p>Configure hosted models without requiring Ollama.</p></div></header>
+    <header className="page-title">
+      <div>
+        <p className="eyebrow">Intelligence resources &amp; cost boundary</p>
+        <h1>Resources &amp; AI Providers</h1>
+        <p>Configure hosted free-tier models, inspect inference slot pressure, and enforce strict $0.00 spending limits.</p>
+      </div>
+    </header>
+
+    <section className="res-ring-grid" aria-label="Inference resource utilization">
+      <CapacityRing
+        value={slotPct}
+        display={slots?.occupiedSlots != null ? `${slots.occupiedSlots}/${slots.maximumConcurrentRequests}` : '—'}
+        color="#a78bfa"
+        label="Concurrency Slots"
+        sub={slots?.status === 'available' ? 'Slots available' : slots?.status ?? 'Unconfirmed'}
+        detail="Bounded worker queue capacity"
+      />
+      <CapacityRing
+        value={successPct}
+        display={inference?.successfulExecutionRate != null ? `${successPct}%` : '—'}
+        color="#34d399"
+        label="Routing Reliability"
+        sub={inference?.completedExecutionCount != null ? `${inference.completedExecutionCount} completed` : 'No recorded runs'}
+        detail={inference?.meanRecordedLatencyMs != null ? `Mean latency ${Math.round(inference.meanRecordedLatencyMs)} ms` : 'Latency unmeasured'}
+      />
+      <CapacityRing
+        value={100}
+        display="$0"
+        color="#60a5fa"
+        label="Zero-Cost Enforcement"
+        sub="$0.00 / mo ceiling"
+        detail={providers.data?.execution_mode.replaceAll('_', ' ') ?? 'Free-tier / disabled default'}
+      />
+      <CapacityRing
+        value={totalTokens > 0 ? Math.min(100, Math.round((totalTokens / 100_000) * 100)) : 0}
+        display={totalTokens > 0 ? `${(totalTokens / 1000).toFixed(1)}k` : '—'}
+        color="#fbbf24"
+        label="Recorded Token Volume"
+        sub={totalTokens > 0 ? `${inference?.recordedInputTokens ?? 0} in / ${inference?.recordedOutputTokens ?? 0} out` : 'Unmeasured'}
+        detail="Cumulative observed usage"
+      />
+    </section>
+
+    {showShowcaseCatalog && (
+      <section className="panel" aria-label="Demonstration provider directory">
+        <div className="panel-heading" style={{ marginBottom: 14 }}>
+          <div>
+            <h2>Provider &amp; Free-Tier Routing Directory</h2>
+            <p className="muted" style={{ margin: '4px 0 0' }}>
+              {import.meta.env?.VITE_SHOWCASE
+                ? 'Demonstration catalog showing free-tier routing priorities, allowances, and latencies. Credentials and live dispatch remain disabled.'
+                : 'Select or configure a local model operator below to load your live provider profiles and verified free allowances.'}
+            </p>
+          </div>
+          {import.meta.env?.VITE_SHOWCASE && <span className="status status-active">Read-only demo catalog</span>}
+        </div>
+        {import.meta.env?.VITE_SHOWCASE && (
+          <>
+            <div className="res-directory-grid">
+              {showcaseProvidersCatalog.map(entry => (
+                <article className="res-provider-card" key={entry.provider_name} style={{ marginBottom: 0 }}>
+                  <div className="res-provider-head">
+                    <div>
+                      <h3>{entry.provider_name}</h3>
+                      <div className="res-provider-model">{entry.selected_model}</div>
+                    </div>
+                    <Status value={entry.state === 'ready' ? 'ready' : entry.state === 'standby' ? 'paused' : 'offline'} />
+                  </div>
+                  <p className="muted" style={{ margin: 0, fontSize: '0.8rem' }}>{entry.role}</p>
+                  <div>
+                    <div className="res-chart-label" style={{ marginBottom: 5 }}>
+                      <span>Remaining allowance</span>
+                      <small>{entry.quotaLabel}</small>
+                    </div>
+                    <div className="res-quota-track" aria-hidden="true">
+                      <div className="res-quota-fill" style={{ width: `${entry.quotaRemainingPct}%` }} />
+                    </div>
+                  </div>
+                  <div className="res-cap-pills">
+                    {entry.capabilities.map(cap => <span key={cap}>{cap.replaceAll('_', ' ')}</span>)}
+                  </div>
+                  <div className="res-provider-foot">
+                    <span>{entry.avgLatencyMs ? `${entry.avgLatencyMs} ms avg · ${entry.reliabilityPct}% rel` : 'Host offline'}</span>
+                    <strong>{entry.costCeiling}</strong>
+                  </div>
+                </article>
+              ))}
+            </div>
+
+            <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+              <h3 style={{ margin: '0 0 10px', fontSize: '0.94rem' }}>Recorded Token Distribution &amp; Latency Comparison (Demo)</h3>
+              <div className="res-chart-rows">
+                {showcaseProvidersCatalog.map(entry => (
+                  <div className="res-chart-row" key={entry.provider_name}>
+                    <div className="res-chart-label">
+                      <span>{entry.provider_name} ({entry.selected_model})</span>
+                      <small>{entry.tokensRecorded.toLocaleString()} tokens · {entry.avgLatencyMs ? `${entry.avgLatencyMs} ms` : 'offline'}</small>
+                    </div>
+                    <div className="res-quota-track" aria-hidden="true">
+                      <div className="res-quota-fill" style={{ width: `${Math.round((entry.tokensRecorded / maxDemoTokens) * 100)}%` }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
+      </section>
+    )}
+
     <section className="panel" aria-label="Model operator">
       <h2>Local model operator</h2>
       <p>Provider setup uses a dedicated permission. It does not grant task execution or activate inference.</p>

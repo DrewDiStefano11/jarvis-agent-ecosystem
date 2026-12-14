@@ -57,14 +57,107 @@ export function BusinessLab() {
   return <div className="lab">
     <header className="page-title">
       <div>
-        <p className="eyebrow">Objectives and reports</p>
+        <p className="eyebrow">Venture pipeline &amp; zero-capital research</p>
         <h1>Business Lab</h1>
-        <p>Find, create, and inspect objectives for the local workforce. Saving an objective only queues it.</p>
+        <p>Find, create, and inspect venture objectives for the local workforce. Saving an objective only queues it.</p>
       </div>
       <button className="primary" type="button" aria-expanded={creating} aria-controls="lab-create" onClick={() => setCreating(value => !value)}>
         {creating ? 'Hide objective form' : 'New objective'}
       </button>
     </header>
+
+    <section className="lab-kpi-strip" aria-label="Venture pipeline summary">
+      <div className="lab-kpi-card">
+        <span>Active Ventures &amp; Research</span>
+        <strong>{objectives.length}</strong>
+        <small>{counts.execution} in progress/waiting · {counts.queued + counts.planning} queued</small>
+      </div>
+      <div className="lab-kpi-card">
+        <span>Completed Analyses</span>
+        <strong>{counts.completed}</strong>
+        <small>Saved venture &amp; strategy specs</small>
+      </div>
+      <div className="lab-kpi-card">
+        <span>Recorded Revenue</span>
+        <strong>$0.00</strong>
+        <small>No ledger transactions connected</small>
+      </div>
+      <div className="lab-kpi-card">
+        <span>Operating Spend Ceiling</span>
+        <strong>$0.00</strong>
+        <small>Zero-capital policy strictly enforced</small>
+      </div>
+    </section>
+
+    {objectives.length > 0 && (
+      <section className="lab-strategy-grid" aria-label="Risk, priority, and financial boundaries">
+        <div className="panel" style={{ margin: 0, display: 'grid', gap: 10 }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '1rem' }}>Venture Progress vs. Recorded Priority</h2>
+            <p className="muted" style={{ margin: '3px 0 0', fontSize: '0.78rem' }}>
+              Plotted strictly from native task priority &amp; progress metadata (click a dot to inspect).
+            </p>
+          </div>
+          <div className="lab-matrix-canvas">
+            <svg viewBox="0 0 540 210" role="img" aria-label="Business objectives priority vs progress scatter chart">
+              {[
+                { label: 'Urgent', y: 34 },
+                { label: 'High', y: 74 },
+                { label: 'Med', y: 114 },
+                { label: 'Low', y: 152 },
+              ].map(row => (
+                <g key={row.label}>
+                  <line x1="56" y1={row.y} x2="516" y2={row.y} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+                  <text x="48" y={row.y + 3} textAnchor="end" fill="#6b6a82" fontSize="9.5">{row.label}</text>
+                </g>
+              ))}
+              <line x1="56" y1="172" x2="516" y2="172" stroke="rgba(255,255,255,0.14)" />
+              <line x1="56" y1="18" x2="56" y2="172" stroke="rgba(255,255,255,0.14)" />
+              <text x="286" y="196" textAnchor="middle" fill="#9392aa" fontSize="10">Progress (0% → 100%)</text>
+              {(() => {
+                const rowCounts: Record<string, number> = {}
+                return objectives.map(item => {
+                  const baseY = item.priority === 'urgent' ? 34 : item.priority === 'high' ? 74 : item.priority === 'medium' ? 114 : 152
+                  const rowIdx = rowCounts[item.priority] ?? 0
+                  rowCounts[item.priority] = rowIdx + 1
+                  const y = baseY + (rowIdx % 2 === 0 ? -6 : 6)
+                  const x = Math.round(78 + (Math.max(0, Math.min(100, item.progress)) / 100) * 412)
+                  const color = item.status === 'completed' ? '#34d399' : ['under_review', 'waiting_for_approval'].includes(item.status) ? '#fbbf24' : '#a78bfa'
+                  const anchorEnd = x > 320
+                  return (
+                    <g key={item.id} style={{ cursor: 'pointer' }} onClick={() => selectTask(item.id)}>
+                      <title>{`${item.title} (${item.status}, ${item.priority}, ${item.progress}%)`}</title>
+                      <circle cx={x} cy={y} r="6.5" fill={color} fillOpacity="0.9" stroke="#08080e" strokeWidth="1.5" />
+                      <text
+                        x={anchorEnd ? x - 10 : x + 10}
+                        y={y + (rowIdx % 2 === 0 ? -9 : 14)}
+                        textAnchor={anchorEnd ? 'end' : 'start'}
+                        fill="#cbcadd"
+                        fontSize="10"
+                      >
+                        {item.title.length > 26 ? `${item.title.slice(0, 25)}…` : item.title}
+                      </text>
+                    </g>
+                  )
+                })
+              })()}
+            </svg>
+          </div>
+        </div>
+
+        <div className="panel" style={{ margin: 0, display: 'grid', gap: 10, alignContent: 'start' }}>
+          <h2 style={{ margin: 0, fontSize: '1rem' }}>Financial &amp; Capital Boundaries</h2>
+          <div className="lab-fin-rows">
+            <div className="lab-fin-row"><span>Actual Recorded Revenue</span><strong>$0.00</strong></div>
+            <div className="lab-fin-row"><span>Actual Recorded Expenses</span><strong>$0.00</strong></div>
+            <div className="lab-fin-row"><span>Allowed Startup Budget</span><strong>$0.00 / mo</strong></div>
+          </div>
+          <div className="lab-fin-disclosure">
+            <strong>Projection notice:</strong> Target business hypotheses emphasize organic B2B niches without paid ad spend or paid infrastructure. Real financial instrumentation is not connected in this release.
+          </div>
+        </div>
+      </section>
+    )}
 
     <section className="panel lab-purpose" aria-labelledby="lab-purpose-title">
       <h2 id="lab-purpose-title">What this workspace does</h2>
@@ -143,26 +236,29 @@ export function BusinessLab() {
               const participants = task.assignedAgentIds.map(id => participantLabel(id, runtime.identities, agents))
               const recordedArtifacts = Math.max(task.artifactIds.length, artifactCount(task.id))
               return <article className="panel lab-card" key={task.id} aria-labelledby={`objective-${task.id}`}>
-                <div className="task-top">
+                <div className="lab-card-top">
                   <h3 id={`objective-${task.id}`}>{task.title}</h3>
-                  <span><span className="lab-stage">{LANE_COPY[item].title}</span> <Status value={task.status} /></span>
+                  <div className="lab-card-badges">
+                    <span className="lab-stage">{LANE_COPY[item].title}</span>
+                    <Status value={task.status} />
+                  </div>
                 </div>
                 <p>{task.description || 'No description recorded.'}</p>
                 {task.statusMessage && <p>{task.statusMessage}</p>}
                 <Progress value={task.progress} label="Recorded progress" />
-                <p className="lab-facts">
+                <div className="lab-facts">
                   <span>Priority {task.priority}</span>
                   <span>Updated {formatTimestamp(task.updatedAt)}</span>
                   <span>{task.result ? 'Result recorded' : 'No result recorded'}</span>
                   <span>{recordedArtifacts === 1 ? '1 recorded artifact' : `${recordedArtifacts} recorded artifacts`}</span>
-                </p>
+                </div>
                 {task.result && <p className="lab-result">{task.result}</p>}
-                {task.error && <p role="alert">{task.error.code}: {task.error.message}</p>}
+                {task.error && <p className="callout danger" role="alert">{task.error.code}: {task.error.message}</p>}
                 <p>Participating agents: {participants.length ? participants.join(', ') : 'No agent assigned yet'}</p>
-                <p className="lab-actions">
-                  <Link to="/runtime?mode=workspace" onClick={() => runtime.setTaskId(task.id)}>Open objective workspace</Link>
+                <div className="lab-actions">
+                  <Link className="secondary" to="/runtime?mode=workspace" onClick={() => runtime.setTaskId(task.id)}>Open objective workspace</Link>
                   <button type="button" className="secondary" onClick={() => selectTask(task.id)}>Inspect task history</button>
-                </p>
+                </div>
                 <p className="muted">Opening the workspace selects this objective. It does not queue a plan or approve execution.</p>
                 {task.correctionOfTaskId && <p>Corrected follow-up · <button type="button" className="secondary" onClick={() => selectTask(task.correctionOfTaskId!)}>Inspect original objective</button></p>}
               </article>

@@ -1,9 +1,265 @@
+/* Agents — AI Workforce Command Center */
 .agents-page { display: grid; gap: 20px; min-width: 0; }
 .agents-page .page-title { margin-bottom: 0; }
 .agents-page h1,
 .agents-page h2,
 .demo-card h2,
 .agents-callout p { overflow-wrap: anywhere; }
+
+/* 4-Card Hero KPI Ribbon */
+.agents-kpi-ribbon {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.agents-kpi-card {
+  padding: 16px 18px;
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(22, 22, 36, 0.92), rgba(14, 14, 24, 0.96));
+  border: 1px solid var(--line);
+  border-top: 2px solid rgba(167, 139, 250, 0.32);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 24px rgba(0, 0, 0, 0.22);
+  display: grid;
+  gap: 5px;
+}
+.agents-kpi-card.kpi-active { border-top-color: rgba(52, 211, 153, 0.52); }
+.agents-kpi-card.kpi-reliability { border-top-color: rgba(167, 139, 250, 0.58); }
+.agents-kpi-card.kpi-attention { border-top-color: rgba(251, 191, 36, 0.45); }
+.agents-kpi-top {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.agents-kpi-card strong {
+  font-size: 1.75rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.agents-kpi-card span {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.agents-kpi-card small {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.agents-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 10px rgba(52, 211, 153, 0.85);
+}
+
+/* Command Center 2-Column Visualization Split */
+.agents-command-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr);
+  gap: 16px;
+  align-items: stretch;
+}
+.agents-topology-panel,
+.agents-perf-panel {
+  min-width: 0;
+  background: linear-gradient(180deg, rgba(20, 20, 34, 0.94), rgba(12, 12, 22, 0.98));
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 12px 32px rgba(0, 0, 0, 0.28);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.agents-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.agents-panel-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.agents-panel-head p {
+  margin: 3px 0 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.agents-topology-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 310px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background:
+    radial-gradient(circle at 50% 25%, rgba(124, 58, 237, 0.14), transparent 64%),
+    radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+    #0a0a12;
+  background-size: 100% 100%, 22px 22px, 100% 100%;
+  overflow: hidden;
+}
+.agents-topology-canvas svg {
+  width: 100%;
+  height: 100%;
+  min-height: 310px;
+  display: block;
+}
+.topology-flow-line {
+  fill: none;
+  stroke: url(#agentsTopoGrad);
+  stroke-width: 1.75;
+  stroke-dasharray: 6 6;
+  animation: agent-topo-flow 22s linear infinite;
+  opacity: 0.72;
+}
+.topology-flow-line:hover,
+.topology-flow-line.is-active {
+  stroke-width: 2.3;
+  opacity: 1;
+}
+@keyframes agent-topo-flow {
+  from { stroke-dashoffset: 240; }
+  to { stroke-dashoffset: 0; }
+}
+.topology-node-fo {
+  overflow: visible;
+}
+.topology-node-btn {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: linear-gradient(180deg, rgba(25, 25, 42, 0.96), rgba(14, 14, 24, 0.98));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 20px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.topology-node-btn:hover {
+  border-color: var(--accent-border);
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 0 22px rgba(139, 92, 246, 0.3);
+}
+.topology-node-btn.is-root {
+  border-color: rgba(167, 139, 250, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 0 26px rgba(124, 58, 237, 0.35);
+}
+.topology-node-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 0.76rem;
+  font-weight: 700;
+  background: linear-gradient(135deg, #8b5cf6, #5b21b6);
+  color: #fff;
+  flex-shrink: 0;
+}
+.topology-node-text {
+  min-width: 0;
+  flex: 1;
+}
+.topology-node-text strong {
+  display: block;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topology-node-text small {
+  display: block;
+  font-size: 0.66rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topology-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.topology-status-dot.state-active { background: var(--success); box-shadow: 0 0 8px rgba(52, 211, 153, 0.8); }
+.topology-status-dot.state-warning { background: var(--warning); box-shadow: 0 0 8px rgba(251, 191, 36, 0.7); }
+.topology-status-dot.state-danger { background: var(--danger); }
+
+/* Right Panel: Utilization & Reliability Bars */
+.agents-perf-tabs {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--line);
+  gap: 2px;
+}
+.agents-perf-tabs button {
+  min-height: 28px;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 500;
+}
+.agents-perf-tabs button[aria-pressed="true"] {
+  background: var(--accent-dim);
+  color: var(--text);
+  border: 1px solid var(--accent-border);
+}
+.agents-bar-list {
+  display: grid;
+  gap: 11px;
+}
+.agents-bar-row {
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  min-height: 0;
+  text-align: left;
+  width: 100%;
+  display: grid;
+  gap: 5px;
+  color: var(--text);
+}
+.agents-bar-row:hover strong { color: var(--accent); }
+.agents-bar-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.79rem;
+}
+.agents-bar-meta span { color: var(--muted); font-size: 0.72rem; margin-left: 6px; }
+.agents-bar-meta strong { font-variant-numeric: tabular-nums; font-size: 0.8rem; }
+.agents-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+.agents-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #7c3aed, #a78bfa 55%, #34d399);
+  transition: width 320ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Section Navigation & Boundary Cards */
 .agents-map { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0; }
 .agents-map a {
   display: grid;
@@ -47,26 +303,62 @@
 .agents-page .page-title > button,
 .demo-form button { min-height: 44px; }
 .demo-list { min-width: 0; }
-.demo-card { min-width: 0; }
+.demo-card {
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  padding: 18px 20px;
+}
 .demo-card h2 { margin: 0; font-size: 1.05rem; }
-.demo-facts { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 8px 0; color: var(--muted); font-size: .78rem; }
+.agent-reliability-ring {
+  position: relative;
+  width: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.agent-reliability-ring svg { width: 100%; height: 100%; display: block; }
+.agent-reliability-ring span {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 0.66rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.agent-capability-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.agent-capability-chips span {
+  font-size: 0.71rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--line);
+  color: var(--text-secondary);
+}
+.demo-facts { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 2px 0; color: var(--muted); font-size: .78rem; }
 .demo-facts span,
 .demo-card p { overflow-wrap: anywhere; }
 .demo-form { display: grid; gap: 12px; }
 .demo-form label { display: grid; gap: 6px; min-width: 0; color: var(--muted); font-size: .75rem; }
 .demo-form input,
 .demo-form select { width: 100%; }
+
+@media (max-width: 1100px) {
+  .agents-command-grid { grid-template-columns: minmax(0, 1fr); }
+  .agents-kpi-ribbon { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 900px) {
   .agents-map { grid-template-columns: 1fr; }
 }
-@media (max-width: 760px) {
-  .agents-page .page-title { flex-direction: column; align-items: stretch; }
-  .agents-page .page-title > button,
-  .demo-form button.primary { width: 100%; }
-}
-@media (max-width: 320px) {
-  .demo-card { padding: 14px; }
+@media (max-width: 600px) {
+  .agents-kpi-ribbon { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .agents-map a { transition: none; }
+  .topology-flow-line { animation: none; }
 }

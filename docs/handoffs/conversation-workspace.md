@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -14,7 +14,8 @@
   4. `e547712` — Add Memory knowledge graph, Projects roadmap, Tasks Kanban, Inbox briefing, and showcase data
   5. `60ced0f` — Fix CI smoke compatibility, polish visual layout, and update campaign ledger
   6. `dcaefff` — Second-round visual overhaul: `motion` transitions, custom `SelectMenu`, full-height Home & Linear Projects Studio, conversational autonomy & task steering
-  7. *(current commit)* — Premium visual refinement pass & rich showcase preview data (`Home`, `Projects`, `Inbox`, `Library`, `Memory`, `Agents`, `Dashboard`, `System`)
+  7. `7bccefc` — Polish premium AI OS UI, Projects studio, and showcase demo data
+  8. *(current commit)* — Redesign Agents, System, Resources/AI Providers, Analytics, Evolution, Business Lab, Memory, and 10-agent showcase + live demo toggle
 
 ## Completed Milestones
 
@@ -32,6 +33,16 @@
    - Elevated `Home` (`GoalComposer.tsx`, `home.css`) with a larger layered `108px` plasma Intelligence Orb, violet atmospheric halo backdrop, optical gradient headline, clickable Live Workspace Pulse Strip (`active`, `completed`, `approvals`, `System nominal`), specular glassmorphic composer, and elevated starter pills. Fixed `.topbar` `backdrop-filter` containing-block trapping so `.jarvis-floating-ask` remains anchored bottom-right.
    - Expanded `apps/web/src/api/showcase.ts` (+ `requestText` in `client.ts` & `useResultsState.ts`) with coherent demonstration data across **5 projects**, **16 tasks**, **8 conversations**, **5 varied-status agents & identities**, **4 approvals**, **4 notifications**, **5 artifacts**, **16 audit events** over 9 days, **2 pending Inbox planning reviews**, and **3 hash-verified accepted Library outputs**.
 
+6. **Remaining Page Hero Redesigns (`Agents`, `System`, `Resources`, `Analytics`, `Evolution`, `Business Lab`, `Memory`) & 10-Agent Showcase**:
+   - **Design targets generated & inspected**: `jarvis_agents_command_center_1797266023432.jpg` (`Agents`) and `jarvis_system_infrastructure_command_center_v2_1797266063983.jpg` (`System`).
+   - **Agents (`Agents.tsx`, `agents-workspace.css`)**: 4-card KPI ribbon, interactive SVG Workforce Hierarchy & Coordination Graph (`Jarvis` root -> Tier 2 leads -> Tier 3 specialists) with animated packet flow and click-to-inspect, tabbed Performance & Utilization bar panel (`Reliability` / `Completion` / `Workload`), and identity cards with SVG Reliability Rings while preserving `#runtime-identities`, `#workforce-catalog`, and `#demonstration-agents` test contracts.
+   - **System (`System.tsx`, `system-health.css`)**: Animated System Architecture Topology SVG (`Host Machine`, `Worker Supervisor`, `Event Stream` -> `Jarvis API Hub`, `Autonomous Worker` -> `SQLite / Outbox`, `Free-Tier Providers` using `gradientUnits="userSpaceOnUse"`), 4 SVG Circular Resource Gauges, Service Status & Capacity meters, and Recovery & System Event Timeline while preserving every native health section and single emergency stop control.
+   - **Resources & AI Providers (`Models.tsx`, `providers.css`)**: 4 SVG Utilization Rings, read-only free-tier provider directory (`Gemini`, `Groq`, `OpenRouter`, `Cloudflare`, `Local Ollama` when in showcase), and Recorded Token Distribution & Latency chart.
+   - **Analytics (`/analytics` — `Analytics.tsx`, `analytics.css`)**: Interactive time-range tabs (`7D`, `14D`, `30D`, `All history`), 4 KPIs, Event & Delivery Velocity SVG chart with hover tooltip, Project Progress Breakdown, Workforce Completion bars, and Native Inference Summary.
+   - **Evolution (`/evolution` — `Evolution.tsx`, `evolution.css`)**: Capability Growth Matrix (6 tracks), filterable Development Timeline & Roadmap separating confirmed `jarvis-platform` milestones from proposed work and known limitations.
+   - **Business Lab (`BusinessLab.tsx`, `business-lab.css`) & Memory (`Memory.tsx`, `memory.css`)**: Venture Pipeline summary strip, Priority vs. Progress 2D SVG Scatter chart, Financial & Capital Boundaries card (`$0.00` ceiling/actual separation), and wider `1040×560` Memory graph with animated highlight flow.
+   - **Expanded 10-Agent Showcase & Live Demo Pulse (`showcase.ts`, `AppStore.tsx`, `App.tsx`)**: 4 departments, **10 hierarchical agents** (`jarvis`, `atlas`, `forge`, `scout`, `venture`, `sentinel`, `pulse`, `nova`, `archive`, `ledger`), 10 runtime identities, 19+ tasks across 5 projects, 20 audit events over 12 days, and an opt-in topbar `"Live demo"` toggle (`false` by default) to animate showcase task/agent progress cleanly in client state.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**45 test files, 301 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -41,10 +52,10 @@
   - `JARVIS_SMOKE_HOME=true python scripts/smoke-local-planning.py`: passed.
   - `JARVIS_SMOKE_BROWSER=true python scripts/smoke-local-planning.py`: passed.
 - **Playwright Visual Verification**:
-  - Inspected `1280×800`, `1440×900`, and `1920×1080` across Home (welcome & active conversation), Projects (Directory, Overview, Board, Roadmap), Memory, Tasks (Kanban), Agents, Inbox, Library, Mission Control, System, and Business Lab (`0` page/console errors, `0` horizontal overflows) and compared Home and Projects directly against their generated visual targets.
+  - Inspected `1280×800`, `1440×900`, and `1920×1080` across Home, Projects, Agents, System, Memory, Tasks Kanban, Inbox, Library, Mission Control, Analytics (`/analytics`), Evolution (`/evolution`), AI providers (`/models`), and Business Lab (`/lab`) (`0` page/console errors, `0` horizontal overflows), and compared Agents and System directly against their generated visual targets.
 
 ## Next Continuation Priorities
 
 1. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
-2. **Remaining Page Deepening**: Enhance `Agents` (workforce relationship/workload metrics), `System` (live telemetry history), `Audit` (evolution/PR trend cards), and `Dashboard` (historical throughput analytics where recorded).
+2. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 3. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.

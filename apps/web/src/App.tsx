@@ -16,6 +16,8 @@ import { BusinessLab } from './pages/BusinessLab'
 
 const Projects = lazy(() => import('./pages/Projects').then(module => ({ default: module.Projects })))
 const Memory = lazy(() => import('./pages/Memory').then(module => ({ default: module.Memory })))
+const Analytics = lazy(() => import('./pages/Analytics').then(module => ({ default: module.Analytics })))
+const Evolution = lazy(() => import('./pages/Evolution').then(module => ({ default: module.Evolution })))
 const Approvals = lazy(() => import('./pages/Approvals').then(module => ({ default: module.Approvals })))
 const Inbox = lazy(() => import('./pages/Inbox').then(module => ({ default: module.Inbox })))
 const Library = lazy(() => import('./pages/Library').then(module => ({ default: module.Library })))
@@ -83,7 +85,7 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(false)
   const [more, setMore] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const { loading, error, system, connection, lastSync, resyncRequired, approvals, action, refresh, selectedAgentId, selectedTaskId } = useAppStore()
+  const { loading, error, system, connection, lastSync, resyncRequired, approvals, action, refresh, selectedAgentId, selectedTaskId, demoPulse, toggleDemoPulse } = useAppStore()
   const pending = approvals.filter(approval => approval.status === 'pending').length
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
 
@@ -148,7 +150,21 @@ export default function App() {
             <JarvisCommand />
             <div className="system-summary">
               {import.meta.env.VITE_SHOWCASE
-                ? <strong className="preview-label">Demo · Read only</strong>
+                ? (
+                  <>
+                    <strong className="preview-label">Demo · Read only</strong>
+                    <button
+                      type="button"
+                      className="demo-pulse-btn"
+                      aria-pressed={Boolean(demoPulse)}
+                      onClick={() => toggleDemoPulse?.()}
+                      title="Toggle simulated progress & agent state animation in preview"
+                    >
+                      <span className="demo-pulse-dot" aria-hidden="true" />
+                      {demoPulse ? 'Simulated motion' : 'Live demo'}
+                    </button>
+                  </>
+                )
                 : <Status value={connection} />}
               <span className="desktop-only">{import.meta.env.VITE_SHOWCASE ? 'Sample data' : stale ? 'Last-known state' : 'Live state'}</span>
             </div>
@@ -194,6 +210,8 @@ export default function App() {
                   <Route path="/" element={<Home />} />
                   <Route path="/projects" element={<Projects />} />
                   <Route path="/memory" element={<Memory />} />
+                  <Route path="/analytics" element={<Analytics />} />
+                  <Route path="/evolution" element={<Evolution />} />
                   <Route path="/mission-control" element={<Dashboard />} />
                   <Route path="/work" element={<Tasks />} />
                   <Route path="/inbox" element={<Inbox />} />

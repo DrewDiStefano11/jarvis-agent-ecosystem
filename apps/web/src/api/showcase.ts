@@ -1,10 +1,43 @@
 import { agents as baseAgents, approvals as baseApprovals, auditEvents, endpointData, notifications as baseNotifications, system as baseSystem, tasks } from './sampleRecords'
 import type { Goal } from '../types/goals'
-import type { Agent, Approval, Artifact, AuditEvent, Notification, SystemStatus, Task } from '../types/contracts'
+import type { Agent, Approval, Artifact, AuditEvent, Department, Notification, SystemStatus, Task } from '../types/contracts'
 import type { ResultReviewItem, ReviewedArtifact } from '../types/results'
 import type { IdentityCapability, ModelExecution, PlanningResult, RuntimeIdentity, RuntimePage, RuntimeRun } from '../types/runtime'
 
 const baseTask = tasks[0]!
+const templateAgent = baseAgents[0]!
+
+function makeAgent(
+  id: string,
+  name: string,
+  role: string,
+  departmentId: string,
+  managerId: string | null,
+  patch: Partial<Agent>,
+): Agent {
+  return {
+    ...templateAgent,
+    id,
+    name,
+    role,
+    departmentId,
+    managerId,
+    office: {
+      ...templateAgent.office,
+      zone: departmentId === 'executive' ? 'Executive' : departmentId === 'engineering' ? 'Engineering' : departmentId === 'apps' ? 'Product' : 'Research',
+      deskId: `D-${id.slice(0, 4).toUpperCase()}`,
+      spriteIdentifier: id,
+    },
+    ...patch,
+  }
+}
+
+const showcaseDepartments: Department[] = [
+  { id: 'executive', name: 'Executive', description: 'Top-level coordination and standing authority', managerAgentId: 'jarvis', agentIds: ['jarvis'] },
+  { id: 'engineering', name: 'System Engineering', description: 'Architecture, observability, and recovery gates', managerAgentId: 'atlas', agentIds: ['atlas', 'sentinel', 'pulse'] },
+  { id: 'apps', name: 'Product & Apps', description: 'UI/UX design and FitCore application delivery', managerAgentId: 'forge', agentIds: ['forge', 'nova'] },
+  { id: 'research', name: 'Research & Business', description: 'Market synthesis, memory indexing, and zero-capital ventures', managerAgentId: 'scout', agentIds: ['scout', 'venture', 'archive', 'ledger'] },
+]
 
 const drafts: Goal[] = [
   {
@@ -151,20 +184,39 @@ const showcaseTasks: Task[] = [
     ...baseTask,
     id: 'draft-0',
     parentTaskId: null,
-    childTaskIds: ['draft-6'],
+    childTaskIds: ['draft-6', 'jarvis-telemetry-mesh'],
     projectId: 'jarvis-platform',
     title: drafts[0]!.title,
-    description: 'Sample showcase record: Premium AI OS shell, Home centerpiece, and Linear-inspired project studio.',
+    description: 'Sample showcase record: Premium AI OS shell, Home centerpiece, Projects studio, and Agents/System command centers.',
     request: drafts[0]!.messages[0]!.content,
     priority: 'urgent',
-    assignedAgentIds: ['jarvis', 'atlas'],
+    assignedAgentIds: ['jarvis', 'nova', 'atlas'],
     approvalIds: [],
     artifactIds: ['artifact-demo-3'],
     status: 'in_progress',
-    progress: 72,
-    statusMessage: 'Demonstration · Visual polish & motion refinement in progress',
+    progress: 76,
+    statusMessage: 'Demonstration · Redesigning command center views',
     createdAt: '2026-01-13T09:00:00Z',
     updatedAt: '2026-01-15T13:55:00Z',
+  },
+  {
+    ...baseTask,
+    id: 'jarvis-telemetry-mesh',
+    parentTaskId: 'draft-0',
+    childTaskIds: [],
+    projectId: 'jarvis-platform',
+    title: 'Build interactive System architecture topology & AI provider quota gauges',
+    description: 'Sample showcase record: Live SVG node graph for host, worker, outbox, and free-tier provider capacities.',
+    request: 'Visualize Jarvis control plane topology, outbox health, and zero-cost model quotas.',
+    priority: 'high',
+    assignedAgentIds: ['atlas', 'pulse'],
+    approvalIds: [],
+    artifactIds: [],
+    status: 'in_progress',
+    progress: 64,
+    statusMessage: 'Demonstration · Wiring topology telemetry streams',
+    createdAt: '2026-01-14T10:00:00Z',
+    updatedAt: '2026-01-15T13:50:00Z',
   },
   {
     ...baseTask,
@@ -197,7 +249,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Outbox delivery & lease checkpoint verification before preview deploy.',
     request: drafts[3]!.messages[0]!.content,
     priority: 'medium',
-    assignedAgentIds: ['sentinel'],
+    assignedAgentIds: ['sentinel', 'pulse'],
     approvalIds: [],
     artifactIds: [],
     status: 'queued',
@@ -226,7 +278,28 @@ const showcaseTasks: Task[] = [
     createdAt: '2026-01-08T11:00:00Z',
     updatedAt: '2026-01-11T17:30:00Z',
     completedAt: '2026-01-11T17:30:00Z',
-    result: 'Global Cmd+K palette live across all 14 application views.',
+    result: 'Global Cmd+K palette live across all application views.',
+  },
+  {
+    ...baseTask,
+    id: 'jarvis-outbox-recovery',
+    parentTaskId: null,
+    childTaskIds: [],
+    projectId: 'jarvis-platform',
+    title: 'Harden transactional outbox replay & lease fencing across worker restarts',
+    description: 'Sample showcase record: Verified durable checkpointing under simulated API restart.',
+    request: 'Guarantee zero duplicate inference calls across API restarts.',
+    priority: 'high',
+    assignedAgentIds: ['pulse', 'sentinel'],
+    approvalIds: [],
+    artifactIds: [],
+    status: 'completed',
+    progress: 100,
+    statusMessage: 'Demonstration · Passed idempotency smoke suite',
+    createdAt: '2026-01-04T09:00:00Z',
+    updatedAt: '2026-01-06T16:20:00Z',
+    completedAt: '2026-01-06T16:20:00Z',
+    result: 'Confirmed 0 duplicate fixture calls across restart boundary (PR #198).',
   },
   {
     ...baseTask,
@@ -238,7 +311,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: FitCore onboarding friction & P95 profile query audit.',
     request: drafts[1]!.messages[0]!.content,
     priority: 'high',
-    assignedAgentIds: ['scout'],
+    assignedAgentIds: ['forge', 'scout'],
     approvalIds: [],
     artifactIds: ['artifact-demo-1'],
     status: 'completed',
@@ -259,7 +332,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Recovery score widget spec & progressive overload telemetry.',
     request: drafts[4]!.messages[0]!.content,
     priority: 'high',
-    assignedAgentIds: ['atlas', 'scout'],
+    assignedAgentIds: ['nova', 'atlas'],
     approvalIds: [],
     artifactIds: [],
     status: 'under_review',
@@ -278,11 +351,11 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Deterministic rep-range calculation from last 4 sessions.',
     request: 'Compute deterministic weekly volume progression and deload triggers.',
     priority: 'medium',
-    assignedAgentIds: ['atlas'],
+    assignedAgentIds: ['forge', 'nova'],
     approvalIds: [],
     artifactIds: [],
     status: 'in_progress',
-    progress: 48,
+    progress: 54,
     statusMessage: 'Demonstration · Drafting deterministic progression rules',
     createdAt: '2026-01-14T08:30:00Z',
     updatedAt: '2026-01-15T11:05:00Z',
@@ -297,7 +370,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Reproducible conflict in client sync queue.',
     request: 'Investigate idempotency token mismatch during offline-to-online sync.',
     priority: 'urgent',
-    assignedAgentIds: ['sentinel'],
+    assignedAgentIds: ['sentinel', 'forge'],
     approvalIds: [],
     artifactIds: [],
     status: 'failed',
@@ -317,7 +390,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Zero-capital B2B electrical estimating market & wedge synthesis.',
     request: drafts[2]!.messages[0]!.content,
     priority: 'high',
-    assignedAgentIds: ['scout', 'archive'],
+    assignedAgentIds: ['scout', 'venture'],
     approvalIds: [],
     artifactIds: [],
     status: 'under_review',
@@ -336,7 +409,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Outreach channel comparison with $0 paid ads.',
     request: 'Rank organic B2B distribution channels for trade contractors.',
     priority: 'medium',
-    assignedAgentIds: ['scout'],
+    assignedAgentIds: ['scout', 'venture'],
     approvalIds: [],
     artifactIds: ['artifact-demo-4'],
     status: 'completed',
@@ -357,7 +430,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Structured checklist extraction from electrical blueprint notes.',
     request: 'Define deterministic scope-gap checklist for panelboard & conduit addenda.',
     priority: 'high',
-    assignedAgentIds: ['atlas', 'scout'],
+    assignedAgentIds: ['venture', 'ledger'],
     approvalIds: ['approval-biz-publish'],
     artifactIds: [],
     status: 'waiting_for_approval',
@@ -365,6 +438,25 @@ const showcaseTasks: Task[] = [
     statusMessage: 'Demonstration · Waiting for operator approval on fixture publish gate',
     createdAt: '2026-01-12T13:00:00Z',
     updatedAt: '2026-01-15T11:30:00Z',
+  },
+  {
+    ...baseTask,
+    id: 'biz-pricing-model',
+    parentTaskId: null,
+    childTaskIds: [],
+    projectId: 'business-lab',
+    title: 'Model zero-capital SaaS unit economics & free-tier inference budget caps',
+    description: 'Sample showcase record: Verify $0 fixed burn until paying pilot contracts execute externally.',
+    request: 'Stress-test token cost per bid audit against free-tier provider RPM/RPD caps.',
+    priority: 'medium',
+    assignedAgentIds: ['ledger', 'venture'],
+    approvalIds: [],
+    artifactIds: [],
+    status: 'in_progress',
+    progress: 62,
+    statusMessage: 'Demonstration · Calibrating token reservation thresholds',
+    createdAt: '2026-01-14T12:00:00Z',
+    updatedAt: '2026-01-15T10:40:00Z',
   },
   {
     ...baseTask,
@@ -397,7 +489,7 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Detect neutral imbalance and AIC rating mismatches early.',
     request: 'Audit phase A/B/C kVA variance across multi-section switchgear schedules.',
     priority: 'high',
-    assignedAgentIds: ['jarvis', 'sentinel'],
+    assignedAgentIds: ['jarvis', 'forge'],
     approvalIds: [],
     artifactIds: [],
     status: 'in_progress',
@@ -416,91 +508,129 @@ const showcaseTasks: Task[] = [
     description: 'Sample showcase record: Provenance-preserving graph schemas for future memory campaign.',
     request: drafts[7]!.messages[0]!.content,
     priority: 'low',
-    assignedAgentIds: ['archive'],
+    assignedAgentIds: ['archive', 'scout'],
     approvalIds: [],
     artifactIds: [],
     status: 'planning',
-    progress: 25,
+    progress: 32,
     statusMessage: 'Demonstration · Comparing lightweight adjacency indexes',
     createdAt: '2026-01-12T09:50:00Z',
     updatedAt: '2026-01-14T15:10:00Z',
   },
 ]
 
-const showcaseAgents: Agent[] = baseAgents.map(agent => {
-  if (agent.id === 'jarvis') {
-    return {
-      ...agent,
-      role: 'Executive Coordinator',
-      description: 'Orchestrates project routing, standing approvals, and multi-agent verification.',
-      status: 'planning',
-      currentTaskId: 'draft-0',
-      queuedTaskIds: ['draft-3'],
-      progress: 72,
-      statusMessage: 'Coordinating Jarvis AI OS design & conversational autonomy',
-      capabilities: ['orchestration', 'planning', 'routing', 'review'],
-      updatedAt: '2026-01-15T13:55:00Z',
-    }
-  }
-  if (agent.id === 'atlas') {
-    return {
-      ...agent,
-      role: 'Architecture & Planning Specialist',
-      description: 'Decomposes complex engineering and product specs into verifiable milestones.',
-      status: 'executing_tool',
-      currentTaskId: 'fitcore-overload',
-      queuedTaskIds: ['draft-4'],
-      progress: 48,
-      statusMessage: 'Modeling FitCore progressive overload curve',
-      capabilities: ['architecture', 'frontend', 'systems', 'planning'],
-      performance: { ...agent.performance, completionRate: 0.94, accuracyScore: 0.93, reviewerScore: 0.95, reliabilityScore: 0.97 },
-      updatedAt: '2026-01-15T13:40:00Z',
-    }
-  }
-  if (agent.id === 'scout') {
-    return {
-      ...agent,
-      role: 'Research & Market Analyst',
-      description: 'Synthesizes product benchmarks, B2B workflows, and competitor gaps.',
-      status: 'researching',
-      currentTaskId: 'draft-2',
-      queuedTaskIds: [],
-      progress: 90,
-      statusMessage: 'Finalizing electrical estimating opportunity memo',
-      capabilities: ['research', 'synthesis', 'benchmarking'],
-      performance: { ...agent.performance, completionRate: 0.91, accuracyScore: 0.9, reviewerScore: 0.92, reliabilityScore: 0.94 },
-      updatedAt: '2026-01-15T12:45:00Z',
-    }
-  }
-  if (agent.id === 'archive') {
-    return {
-      ...agent,
-      role: 'Knowledge & Memory Curator',
-      description: 'Maintains cross-project provenance, fixtures, and artifact indexing.',
-      status: 'reviewing',
-      currentTaskId: 'draft-7',
-      queuedTaskIds: ['draft-5'],
-      progress: 25,
-      statusMessage: 'Indexing project knowledge graph provenance',
-      capabilities: ['memory', 'indexing', 'documentation'],
-      performance: { ...agent.performance, completionRate: 0.96, accuracyScore: 0.97, reviewerScore: 0.94, reliabilityScore: 0.98 },
-      updatedAt: '2026-01-15T12:10:00Z',
-    }
-  }
-  return {
-    ...agent,
-    role: 'Verification & Guardrail Engineer',
+const showcaseAgents: Agent[] = [
+  makeAgent('jarvis', 'Jarvis', 'Executive Coordinator', 'executive', null, {
+    description: 'Orchestrates project routing, standing approvals, and cross-team verification.',
+    status: 'planning',
+    currentTaskId: 'draft-0',
+    queuedTaskIds: ['draft-3'],
+    progress: 76,
+    statusMessage: 'Coordinating Jarvis AI OS command centers',
+    capabilities: ['orchestration', 'planning', 'routing', 'delegation'],
+    performance: { completionRate: 0.96, accuracyScore: 0.97, averageCompletionTime: 8, failedTaskCount: 0, userCorrectionCount: 0, reviewerScore: 0.98, reliabilityScore: 0.985 },
+    updatedAt: '2026-01-15T13:55:00Z',
+  }),
+  makeAgent('atlas', 'Atlas', 'Lead Systems Architect', 'engineering', 'jarvis', {
+    description: 'Decomposes infrastructure, telemetry, and runtime architecture into durable plans.',
+    status: 'executing_tool',
+    currentTaskId: 'jarvis-telemetry-mesh',
+    queuedTaskIds: ['draft-4'],
+    progress: 64,
+    statusMessage: 'Wiring infrastructure topology telemetry',
+    capabilities: ['architecture', 'systems', 'planning', 'observability'],
+    performance: { completionRate: 0.94, accuracyScore: 0.95, averageCompletionTime: 9, failedTaskCount: 0, userCorrectionCount: 1, reviewerScore: 0.96, reliabilityScore: 0.982 },
+    updatedAt: '2026-01-15T13:50:00Z',
+  }),
+  makeAgent('forge', 'Forge', 'Lead Application Engineer', 'apps', 'jarvis', {
+    description: 'Drives FitCore workout planning, progressive overload logic, and full-stack modules.',
+    status: 'planning',
+    currentTaskId: 'fitcore-overload',
+    queuedTaskIds: ['elec-panel-sched'],
+    progress: 54,
+    statusMessage: 'Structuring progressive overload curve engine',
+    capabilities: ['codegen', 'refactoring', 'api-design', 'typescript'],
+    performance: { completionRate: 0.93, accuracyScore: 0.94, averageCompletionTime: 11, failedTaskCount: 1, userCorrectionCount: 1, reviewerScore: 0.95, reliabilityScore: 0.964 },
+    updatedAt: '2026-01-15T13:45:00Z',
+  }),
+  makeAgent('scout', 'Scout', 'Lead Market Researcher', 'research', 'jarvis', {
+    description: 'Synthesizes product benchmarks, B2B contractor workflows, and competitor gaps.',
+    status: 'researching',
+    currentTaskId: 'draft-2',
+    queuedTaskIds: ['draft-7'],
+    progress: 90,
+    statusMessage: 'Finalizing electrical estimating opportunity memo',
+    capabilities: ['research', 'synthesis', 'benchmarking'],
+    performance: { completionRate: 0.91, accuracyScore: 0.9, reviewerScore: 0.92, reliabilityScore: 0.941, averageCompletionTime: 12, failedTaskCount: 0, userCorrectionCount: 2 },
+    updatedAt: '2026-01-15T12:45:00Z',
+  }),
+  makeAgent('venture', 'Venture', 'Business Development Lead', 'research', 'jarvis', {
+    description: 'Evaluates zero-capital B2B distribution channels and pilot qualification funnels.',
+    status: 'reviewing',
+    currentTaskId: 'biz-bid-validator',
+    queuedTaskIds: ['biz-pricing-model'],
+    progress: 80,
+    statusMessage: 'Preparing RFQ addendum gate for operator review',
+    capabilities: ['strategy', 'forecasting', 'go-to-market'],
+    performance: { completionRate: 0.89, accuracyScore: 0.91, reviewerScore: 0.93, reliabilityScore: 0.935, averageCompletionTime: 14, failedTaskCount: 0, userCorrectionCount: 1 },
+    updatedAt: '2026-01-15T12:20:00Z',
+  }),
+  makeAgent('sentinel', 'Sentinel', 'Verification & Guardrails', 'engineering', 'atlas', {
     description: 'Audits regression suites, recovery checkpoints, and zero-cost policy bounds.',
     status: 'idle',
     currentTaskId: null,
-    queuedTaskIds: ['draft-3', 'elec-panel-sched'],
+    queuedTaskIds: ['draft-3', 'fitcore-sync-fix'],
     progress: 0,
     statusMessage: 'Standing by for release checklist & fault triage',
     capabilities: ['verification', 'security', 'testing', 'recovery'],
-    performance: { ...agent.performance, completionRate: 0.95, accuracyScore: 0.96, reviewerScore: 0.96, reliabilityScore: 0.99 },
+    performance: { completionRate: 0.97, accuracyScore: 0.98, reviewerScore: 0.97, reliabilityScore: 0.99, averageCompletionTime: 7, failedTaskCount: 0, userCorrectionCount: 0 },
     updatedAt: '2026-01-15T11:50:00Z',
-  }
-})
+  }),
+  makeAgent('pulse', 'Pulse', 'Runtime & Observability', 'engineering', 'atlas', {
+    description: 'Monitors worker heartbeats, SQLite outbox flushes, and inference slot budgets.',
+    status: 'executing_tool',
+    currentTaskId: 'jarvis-telemetry-mesh',
+    queuedTaskIds: ['draft-3'],
+    progress: 68,
+    statusMessage: 'Sampling host CPU, RAM, and outbox latency',
+    capabilities: ['telemetry', 'outbox', 'diagnostics'],
+    performance: { completionRate: 0.95, accuracyScore: 0.96, reviewerScore: 0.95, reliabilityScore: 0.968, averageCompletionTime: 8, failedTaskCount: 0, userCorrectionCount: 0 },
+    updatedAt: '2026-01-15T13:30:00Z',
+  }),
+  makeAgent('nova', 'Nova', 'Frontend & UX Specialist', 'apps', 'forge', {
+    description: 'Crafts Linear/Vercel-grade dark obsidian surfaces, charts, and motion systems.',
+    status: 'executing_tool',
+    currentTaskId: 'draft-0',
+    queuedTaskIds: ['fitcore-overload'],
+    progress: 82,
+    statusMessage: 'Polishing SVG visualizations and micro-interactions',
+    capabilities: ['ui-design', 'react', 'motion', 'dataviz'],
+    performance: { completionRate: 0.94, accuracyScore: 0.93, reviewerScore: 0.96, reliabilityScore: 0.952, averageCompletionTime: 9, failedTaskCount: 0, userCorrectionCount: 1 },
+    updatedAt: '2026-01-15T13:52:00Z',
+  }),
+  makeAgent('archive', 'Archive', 'Knowledge & Memory Curator', 'research', 'scout', {
+    description: 'Maintains cross-project provenance, fixtures, and knowledge graph links.',
+    status: 'reviewing',
+    currentTaskId: 'draft-7',
+    queuedTaskIds: [],
+    progress: 32,
+    statusMessage: 'Indexing project knowledge graph provenance',
+    capabilities: ['memory', 'indexing', 'documentation'],
+    performance: { completionRate: 0.96, accuracyScore: 0.97, reviewerScore: 0.94, reliabilityScore: 0.974, averageCompletionTime: 10, failedTaskCount: 0, userCorrectionCount: 0 },
+    updatedAt: '2026-01-15T12:10:00Z',
+  }),
+  makeAgent('ledger', 'Ledger', 'Financial & Cost Analyst', 'research', 'venture', {
+    description: 'Enforces $0.00 operating ceilings, token reservations, and risk-adjusted unit economics.',
+    status: 'waiting_for_approval',
+    currentTaskId: 'biz-bid-validator',
+    queuedTaskIds: ['biz-pricing-model'],
+    progress: 62,
+    statusMessage: 'Awaiting review on zero-cost boundary gate',
+    capabilities: ['zero-cost', 'quotas', 'risk-analysis'],
+    performance: { completionRate: 0.92, accuracyScore: 0.95, reviewerScore: 0.94, reliabilityScore: 0.946, averageCompletionTime: 11, failedTaskCount: 0, userCorrectionCount: 0 },
+    updatedAt: '2026-01-15T11:30:00Z',
+  }),
+]
 
 const showcaseIdentities: RuntimeIdentity[] = showcaseAgents.map(agent => ({
   id: agent.id,
@@ -520,6 +650,100 @@ const showcaseCapabilities: IdentityCapability[] = [
   { id: 'cap-res', stable_key: 'research', display_name: 'Benchmark synthesis', description: 'Structure product and opportunity analyses.', is_enabled: true },
   { id: 'cap-ver', stable_key: 'verification', display_name: 'Regression auditing', description: 'Verify recovery checkpoints and test suites.', is_enabled: true },
   { id: 'cap-mem', stable_key: 'memory', display_name: 'Provenance indexing', description: 'Link entities, artifacts, and historical decisions.', is_enabled: true },
+]
+
+export interface ShowcaseProviderCatalogEntry {
+  provider_name: string
+  integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare' | 'ollama'
+  selected_model: string
+  role: string
+  state: 'ready' | 'standby' | 'local_offline'
+  quotaLabel: string
+  quotaRemainingPct: number
+  resetWindow: string
+  avgLatencyMs: number
+  reliabilityPct: number
+  tokensRecorded: number
+  capabilities: string[]
+  costCeiling: '$0.00 / mo'
+}
+
+export const showcaseProvidersCatalog: ShowcaseProviderCatalogEntry[] = [
+  {
+    provider_name: 'Gemini Free Tier',
+    integration: 'gemini',
+    selected_model: 'gemini-2.5-flash',
+    role: 'Primary conversational routing & structured synthesis',
+    state: 'ready',
+    quotaLabel: '218 / 250 RPD remaining (demo)',
+    quotaRemainingPct: 87,
+    resetWindow: 'Resets midnight PT',
+    avgLatencyMs: 580,
+    reliabilityPct: 97,
+    tokensRecorded: 31200,
+    capabilities: ['chat', 'reasoning', 'structured_output', 'long_context'],
+    costCeiling: '$0.00 / mo',
+  },
+  {
+    provider_name: 'Groq Personal Free',
+    integration: 'groq',
+    selected_model: 'llama-3.3-70b-versatile',
+    role: 'High-speed code critique & low-latency checks',
+    state: 'ready',
+    quotaLabel: '820 / 1,000 RPD remaining (demo)',
+    quotaRemainingPct: 82,
+    resetWindow: 'Rolling 24h window',
+    avgLatencyMs: 290,
+    reliabilityPct: 95,
+    tokensRecorded: 18900,
+    capabilities: ['chat', 'code_generation', 'code_editing'],
+    costCeiling: '$0.00 / mo',
+  },
+  {
+    provider_name: 'OpenRouter Free Pool',
+    integration: 'openrouter',
+    selected_model: 'qwen/qwen-2.5-coder-32b:free',
+    role: 'Secondary coding & fallback reasoning router',
+    state: 'standby',
+    quotaLabel: '46 / 50 free reqs remaining (demo)',
+    quotaRemainingPct: 92,
+    resetWindow: 'Daily UTC reset',
+    avgLatencyMs: 840,
+    reliabilityPct: 91,
+    tokensRecorded: 6400,
+    capabilities: ['code_generation', 'reasoning'],
+    costCeiling: '$0.00 / mo',
+  },
+  {
+    provider_name: 'Cloudflare Workers AI',
+    integration: 'cloudflare',
+    selected_model: '@cf/meta/llama-3.1-8b-instruct',
+    role: 'Edge classification & lightweight tagging',
+    state: 'standby',
+    quotaLabel: '9,400 / 10,000 neurons remaining (demo)',
+    quotaRemainingPct: 94,
+    resetWindow: '00:00 UTC',
+    avgLatencyMs: 410,
+    reliabilityPct: 93,
+    tokensRecorded: 2700,
+    capabilities: ['structured_output', 'text_generation'],
+    costCeiling: '$0.00 / mo',
+  },
+  {
+    provider_name: 'Local Ollama Host',
+    integration: 'ollama',
+    selected_model: 'qwen2.5-coder:7b-instruct',
+    role: 'Private host local execution (disconnected in remote preview)',
+    state: 'local_offline',
+    quotaLabel: 'Unlimited local host budget',
+    quotaRemainingPct: 100,
+    resetWindow: 'Requires permanent Windows host',
+    avgLatencyMs: 0,
+    reliabilityPct: 0,
+    tokensRecorded: 0,
+    capabilities: ['private_host', 'code_editing'],
+    costCeiling: '$0.00 / mo',
+  },
 ]
 
 const showcaseRuntimeRuns: RuntimePage = {
@@ -542,7 +766,7 @@ const showcaseRuntimeRuns: RuntimePage = {
       blocking_reason: null,
       pause_reason: null,
       attempt_count: 1,
-      status_detail: 'Refining premium obsidian/violet visual system',
+      status_detail: 'Refining multi-page command centers across Jarvis OS',
       active_attempt_id: 'att-demo-4',
     },
     {
@@ -679,7 +903,7 @@ const zeroCapitalBizPlanning: PlanningResult = {
 }
 
 const fitcoreRecoveryPlanning: PlanningResult = {
-  summary: 'Designed deterministic recovery readiness rubric combining 7-day rolling tonnage variance, sleep/Soreness manual input, and streak continuity.',
+  summary: 'Designed deterministic recovery readiness rubric combining 7-day rolling tonnage variance, sleep/soreness manual input, and streak continuity.',
   analysis: 'Using simple z-score deviations against a 14-day personal baseline prevents false fatigue alerts after legitimate hypertrophy weeks while flagging genuine accumulated central fatigue.',
   recommendations: [
     { title: 'Expose transparent readiness factors', description: 'Show exactly why recovery dropped (volume spike vs. rest interval) instead of an opaque number.', priority: 'high' },
@@ -709,7 +933,6 @@ const artifactJson1 = JSON.stringify(fitcoreAuditPlanning, null, 2)
 const artifactJson2 = JSON.stringify(steeringPlanning, null, 2)
 const artifactJson3 = JSON.stringify(zeroCapitalBizPlanning, null, 2)
 
-// Precomputed SHA-256 digests updated alongside JSON literals above
 const hash1 = '681b3b0d5d0ffedf1651cf5ddd9cd4ccc25f0deff929acdca153e0f5890051cc'
 const hash2 = '0c3da86fe31e2fcbc1301d93ae4733e7cdbdd20e55e3316130d24335b1c04bc8'
 const hash3 = 'd8eb1f9ec667876f5d45860e438b3d835726f357a00b71f4a101500bdb55c7ff'
@@ -828,28 +1051,32 @@ const showcaseLibrary: ReviewedArtifact[] = [
 
 const showcaseAuditEvents: AuditEvent[] = [
   ...auditEvents,
-  { id: 'audit-2', timestamp: '2026-01-15T13:55:00Z', eventType: 'task.updated', actorAgentId: 'jarvis', taskId: 'draft-0', previousState: 'planning', newState: 'in_progress', summary: 'Jarvis OS obsidian-violet design pass active (sample)', correlationId: 'demo-2', sequenceNumber: 2, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-3', timestamp: '2026-01-15T13:20:00Z', eventType: 'task.completed', actorAgentId: 'scout', taskId: 'draft-1', previousState: 'under_review', newState: 'completed', summary: 'FitCore onboarding audit accepted (sample)', correlationId: 'demo-3', sequenceNumber: 3, payload: { simulated: true }, artifactIds: ['artifact-demo-1'], approvalId: null },
-  { id: 'audit-4', timestamp: '2026-01-15T12:45:00Z', eventType: 'task.review_requested', actorAgentId: 'scout', taskId: 'draft-2', previousState: 'in_progress', newState: 'under_review', summary: 'Zero-capital electrical estimating report queued for Inbox review', correlationId: 'demo-4', sequenceNumber: 4, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-5', timestamp: '2026-01-15T12:10:00Z', eventType: 'task.review_requested', actorAgentId: 'atlas', taskId: 'draft-4', previousState: 'in_progress', newState: 'under_review', summary: 'FitCore recovery readiness rubric awaiting Inbox review', correlationId: 'demo-5', sequenceNumber: 5, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-6', timestamp: '2026-01-15T11:30:00Z', eventType: 'approval.requested', actorAgentId: 'atlas', taskId: 'biz-bid-validator', previousState: 'in_progress', newState: 'waiting_for_approval', summary: 'Approval gate created for RFQ scope-gap checklist publish', correlationId: 'demo-6', sequenceNumber: 6, payload: { simulated: true }, artifactIds: [], approvalId: 'approval-biz-publish' },
-  { id: 'audit-7', timestamp: '2026-01-15T09:10:00Z', eventType: 'task.failed', actorAgentId: 'sentinel', taskId: 'fitcore-sync-fix', previousState: 'in_progress', newState: 'failed', summary: 'Sentinel isolated offline sync sequence skew fault', correlationId: 'demo-7', sequenceNumber: 7, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-8', timestamp: '2026-01-14T16:15:00Z', eventType: 'task.completed', actorAgentId: 'jarvis', taskId: 'draft-6', previousState: 'under_review', newState: 'completed', summary: 'Conversational task steering verified across lifecycle routes', correlationId: 'demo-8', sequenceNumber: 8, payload: { simulated: true }, artifactIds: ['artifact-demo-2'], approvalId: null },
-  { id: 'audit-9', timestamp: '2026-01-14T11:20:00Z', eventType: 'task.completed', actorAgentId: 'archive', taskId: 'draft-5', previousState: 'in_progress', newState: 'completed', summary: 'NEC Article 220 panelboard verification matrix finalized', correlationId: 'demo-9', sequenceNumber: 9, payload: { simulated: true }, artifactIds: ['artifact-demo-5'], approvalId: null },
-  { id: 'audit-10', timestamp: '2026-01-13T15:05:00Z', eventType: 'task.started', actorAgentId: 'jarvis', taskId: 'elec-panel-sched', previousState: 'queued', newState: 'in_progress', summary: 'Started 480V phase-balance verification run', correlationId: 'demo-10', sequenceNumber: 10, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-11', timestamp: '2026-01-12T10:00:00Z', eventType: 'task.started', actorAgentId: 'archive', taskId: 'draft-7', previousState: 'queued', newState: 'planning', summary: 'Initiated open-source local memory graph comparison', correlationId: 'demo-11', sequenceNumber: 11, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-12', timestamp: '2026-01-11T17:30:00Z', eventType: 'task.completed', actorAgentId: 'atlas', taskId: 'jarvis-search-index', previousState: 'in_progress', newState: 'completed', summary: 'Shipped unified Cmd+K global command search', correlationId: 'demo-12', sequenceNumber: 12, payload: { simulated: true }, artifactIds: ['artifact-demo-3'], approvalId: null },
-  { id: 'audit-13', timestamp: '2026-01-10T16:40:00Z', eventType: 'task.completed', actorAgentId: 'scout', taskId: 'biz-micro-saas', previousState: 'under_review', newState: 'completed', summary: 'Zero-capital B2B distribution scorecard accepted', correlationId: 'demo-13', sequenceNumber: 13, payload: { simulated: true }, artifactIds: ['artifact-demo-4'], approvalId: null },
-  { id: 'audit-14', timestamp: '2026-01-09T09:15:00Z', eventType: 'task.created', actorAgentId: 'archive', taskId: 'draft-5', previousState: null, newState: 'queued', summary: 'Created NEC Article 220 panelboard verification fixture task', correlationId: 'demo-14', sequenceNumber: 14, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-15', timestamp: '2026-01-08T11:00:00Z', eventType: 'task.created', actorAgentId: 'jarvis', taskId: 'jarvis-search-index', previousState: null, newState: 'queued', summary: 'Scoped unified Cmd+K navigation index', correlationId: 'demo-15', sequenceNumber: 15, payload: { simulated: true }, artifactIds: [], approvalId: null },
-  { id: 'audit-16', timestamp: '2026-01-07T10:00:00Z', eventType: 'task.created', actorAgentId: 'scout', taskId: 'biz-micro-saas', previousState: null, newState: 'queued', summary: 'Queued zero-capital organic B2B distribution research', correlationId: 'demo-16', sequenceNumber: 16, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-2', timestamp: '2026-01-15T13:55:00Z', eventType: 'task.updated', actorAgentId: 'jarvis', taskId: 'draft-0', previousState: 'planning', newState: 'in_progress', summary: 'Jarvis OS command center visual pass active (sample)', correlationId: 'demo-2', sequenceNumber: 2, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-3', timestamp: '2026-01-15T13:50:00Z', eventType: 'worker.heartbeat', actorAgentId: 'pulse', taskId: 'jarvis-telemetry-mesh', previousState: null, newState: null, summary: 'Worker supervisor synced 10 demonstration agents and host gauges', correlationId: 'demo-3', sequenceNumber: 3, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-4', timestamp: '2026-01-15T13:20:00Z', eventType: 'task.completed', actorAgentId: 'scout', taskId: 'draft-1', previousState: 'under_review', newState: 'completed', summary: 'FitCore onboarding audit accepted (sample)', correlationId: 'demo-4', sequenceNumber: 4, payload: { simulated: true }, artifactIds: ['artifact-demo-1'], approvalId: null },
+  { id: 'audit-5', timestamp: '2026-01-15T12:45:00Z', eventType: 'task.review_requested', actorAgentId: 'scout', taskId: 'draft-2', previousState: 'in_progress', newState: 'under_review', summary: 'Zero-capital electrical estimating report queued for Inbox review', correlationId: 'demo-5', sequenceNumber: 5, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-6', timestamp: '2026-01-15T12:10:00Z', eventType: 'task.review_requested', actorAgentId: 'nova', taskId: 'draft-4', previousState: 'in_progress', newState: 'under_review', summary: 'FitCore recovery readiness rubric awaiting Inbox review', correlationId: 'demo-6', sequenceNumber: 6, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-7', timestamp: '2026-01-15T11:30:00Z', eventType: 'approval.requested', actorAgentId: 'ledger', taskId: 'biz-bid-validator', previousState: 'in_progress', newState: 'waiting_for_approval', summary: 'Approval gate created for RFQ scope-gap checklist publish', correlationId: 'demo-7', sequenceNumber: 7, payload: { simulated: true }, artifactIds: [], approvalId: 'approval-biz-publish' },
+  { id: 'audit-8', timestamp: '2026-01-15T09:10:00Z', eventType: 'task.failed', actorAgentId: 'sentinel', taskId: 'fitcore-sync-fix', previousState: 'in_progress', newState: 'failed', summary: 'Sentinel isolated offline sync sequence skew fault', correlationId: 'demo-8', sequenceNumber: 8, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-9', timestamp: '2026-01-14T16:15:00Z', eventType: 'task.completed', actorAgentId: 'jarvis', taskId: 'draft-6', previousState: 'under_review', newState: 'completed', summary: 'Conversational task steering verified across lifecycle routes', correlationId: 'demo-9', sequenceNumber: 9, payload: { simulated: true }, artifactIds: ['artifact-demo-2'], approvalId: null },
+  { id: 'audit-10', timestamp: '2026-01-14T11:20:00Z', eventType: 'task.completed', actorAgentId: 'archive', taskId: 'draft-5', previousState: 'in_progress', newState: 'completed', summary: 'NEC Article 220 panelboard verification matrix finalized', correlationId: 'demo-10', sequenceNumber: 10, payload: { simulated: true }, artifactIds: ['artifact-demo-5'], approvalId: null },
+  { id: 'audit-11', timestamp: '2026-01-13T15:05:00Z', eventType: 'task.started', actorAgentId: 'forge', taskId: 'elec-panel-sched', previousState: 'queued', newState: 'in_progress', summary: 'Started 480V phase-balance verification run', correlationId: 'demo-11', sequenceNumber: 11, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-12', timestamp: '2026-01-12T10:00:00Z', eventType: 'task.started', actorAgentId: 'archive', taskId: 'draft-7', previousState: 'queued', newState: 'planning', summary: 'Initiated open-source local memory graph comparison', correlationId: 'demo-12', sequenceNumber: 12, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-13', timestamp: '2026-01-11T17:30:00Z', eventType: 'task.completed', actorAgentId: 'atlas', taskId: 'jarvis-search-index', previousState: 'in_progress', newState: 'completed', summary: 'Shipped unified Cmd+K global command search', correlationId: 'demo-13', sequenceNumber: 13, payload: { simulated: true }, artifactIds: ['artifact-demo-3'], approvalId: null },
+  { id: 'audit-14', timestamp: '2026-01-10T16:40:00Z', eventType: 'task.completed', actorAgentId: 'venture', taskId: 'biz-micro-saas', previousState: 'under_review', newState: 'completed', summary: 'Zero-capital B2B distribution scorecard accepted', correlationId: 'demo-14', sequenceNumber: 14, payload: { simulated: true }, artifactIds: ['artifact-demo-4'], approvalId: null },
+  { id: 'audit-15', timestamp: '2026-01-09T09:15:00Z', eventType: 'task.created', actorAgentId: 'archive', taskId: 'draft-5', previousState: null, newState: 'queued', summary: 'Created NEC Article 220 panelboard verification fixture task', correlationId: 'demo-15', sequenceNumber: 15, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-16', timestamp: '2026-01-08T11:00:00Z', eventType: 'task.created', actorAgentId: 'jarvis', taskId: 'jarvis-search-index', previousState: null, newState: 'queued', summary: 'Scoped unified Cmd+K navigation index', correlationId: 'demo-16', sequenceNumber: 16, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-17', timestamp: '2026-01-07T10:00:00Z', eventType: 'task.created', actorAgentId: 'scout', taskId: 'biz-micro-saas', previousState: null, newState: 'queued', summary: 'Queued zero-capital organic B2B distribution research', correlationId: 'demo-17', sequenceNumber: 17, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-18', timestamp: '2026-01-06T16:20:00Z', eventType: 'system.recovery_verified', actorAgentId: 'pulse', taskId: 'jarvis-outbox-recovery', previousState: 'in_progress', newState: 'completed', summary: 'Outbox replay & API restart idempotency checks verified', correlationId: 'demo-18', sequenceNumber: 18, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-19', timestamp: '2026-01-05T14:10:00Z', eventType: 'task.completed', actorAgentId: 'atlas', taskId: 'jarvis-outbox-recovery', previousState: 'planning', newState: 'completed', summary: 'Lease fencing milestone merged in PR #198 verification baseline', correlationId: 'demo-19', sequenceNumber: 19, payload: { simulated: true }, artifactIds: [], approvalId: null },
+  { id: 'audit-20', timestamp: '2026-01-04T09:00:00Z', eventType: 'task.created', actorAgentId: 'sentinel', taskId: 'jarvis-outbox-recovery', previousState: null, newState: 'queued', summary: 'Scheduled transactional outbox restart verification suite', correlationId: 'demo-20', sequenceNumber: 20, payload: { simulated: true }, artifactIds: [], approvalId: null },
 ]
 
 const showcaseSystem: SystemStatus = {
   ...baseSystem,
   environment: 'preview-demo',
-  activeWorkerCount: 2,
-  activeLeaseCount: 3,
+  activeWorkerCount: 4,
+  activeLeaseCount: 5,
   resources: [
     { name: 'CPU', value: 'demo 22%', label: 'Showcase telemetry' },
     { name: 'Memory', value: '18.2 GiB free', label: 'Showcase telemetry' },
@@ -893,29 +1120,29 @@ const showcaseSystem: SystemStatus = {
     status: 'healthy',
     reasonCode: null,
     workerActorId: 'jarvis',
-    activeExecutionCount: 2,
+    activeExecutionCount: 3,
     queuedEligibleRuntimeCount: 3,
-    completedExecutionCount: 14,
+    completedExecutionCount: 18,
     failedExecutionCount: 1,
     reviewRequiredCount: 2,
     providerReady: true,
     lastWorkerHeartbeat: '2026-01-15T13:59:30Z',
-    lastSuccessfulExecutionAt: '2026-01-15T13:20:00Z',
+    lastSuccessfulExecutionAt: '2026-01-15T13:50:00Z',
     inferenceMetrics: {
       status: 'available',
       scope: 'native_planning_review',
-      windowStartedAt: '2026-01-08T00:00:00Z',
+      windowStartedAt: '2026-01-04T00:00:00Z',
       observedAt: '2026-01-15T14:00:00Z',
-      executionCount: 15,
-      completedExecutionCount: 14,
+      executionCount: 19,
+      completedExecutionCount: 18,
       failedExecutionCount: 1,
-      recordedRequestCount: 24,
+      recordedRequestCount: 31,
       recordedInputTokens: 42800,
       recordedOutputTokens: 16400,
       unknownUsageExecutionCount: 0,
       meanRecordedLatencyMs: 640,
-      latencyExecutionCount: 15,
-      successfulExecutionRate: 0.933,
+      latencyExecutionCount: 19,
+      successfulExecutionRate: 0.947,
     },
   },
 }
@@ -939,6 +1166,7 @@ const taskExecutionMap: Record<string, ModelExecution[]> = {
 
 const records: Record<string, unknown> = {
   ...endpointData,
+  '/api/departments': showcaseDepartments,
   '/api/agents': showcaseAgents,
   '/api/approvals': showcaseApprovals,
   '/api/notifications': showcaseNotifications,

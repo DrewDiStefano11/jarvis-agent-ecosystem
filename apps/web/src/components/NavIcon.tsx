@@ -2,6 +2,7 @@ import type { CSSProperties } from 'react'
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Bell,
   BookOpen,
   Bot,
@@ -16,6 +17,7 @@ import {
   FileText,
   FlaskConical,
   FolderKanban,
+  GitBranch,
   Home,
   Inbox,
   LayoutDashboard,
@@ -28,9 +30,12 @@ import {
   Search,
   Send,
   Server,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
+  TrendingUp,
   X,
+  Zap,
 } from 'lucide-react'
 
 const iconMap = {
@@ -65,6 +70,11 @@ const iconMap = {
   sliders: SlidersHorizontal,
   warning: AlertTriangle,
   refresh: RefreshCw,
+  analytics: BarChart3,
+  evolution: GitBranch,
+  trending: TrendingUp,
+  zap: Zap,
+  shield: ShieldAlert,
 } as const
 
 export function NavIcon({ name, style }: { name: string; style?: CSSProperties }) {

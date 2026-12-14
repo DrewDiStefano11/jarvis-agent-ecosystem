@@ -19,6 +19,7 @@ export const navigationGroups = [
       { to: '/agents', label: 'Agents', icon: 'agents', mobile: false },
       { to: '/memory', label: 'Memory', icon: 'memory', mobile: false },
       { to: '/library', label: 'Library', icon: 'library', mobile: false },
+      { to: '/evolution', label: 'Evolution', icon: 'evolution', mobile: false },
       { to: '/audit', label: 'Activity', icon: 'activity', mobile: false },
       { to: '/lab', label: 'Business Lab', icon: 'lab', mobile: false },
     ],
@@ -26,6 +27,7 @@ export const navigationGroups = [
   {
     label: 'Infrastructure',
     links: [
+      { to: '/analytics', label: 'Analytics', icon: 'analytics', mobile: false },
       { to: '/models', label: 'AI providers', icon: 'provider', mobile: false },
       { to: '/system', label: 'System', icon: 'system', mobile: false },
       { to: '/runtime', label: 'Planning', icon: 'planning', mobile: true },
