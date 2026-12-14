@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-kbbigmsit-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -22,7 +22,8 @@
   12. `d9dc698` — Page 3 (Projects) perfection pass: Portfolio Constellation orbit arc, 4-stage Milestone Roadmap Ribbon, contextual Project Inspector, and zero-scroll desktop viewport fit
   13. `ae6bbf0` — Page 4 (System) perfection pass: interactive control-plane mesh with animated packet flow, live Node Inspector, and above-the-fold observability split
   14. `5676dcd` — Page 5 (Memory) perfection pass: Obsidian Neural Constellation full-viewport explorer, floating category pills, interactive 1-hop inspector & Hierarchy/Timeline views
-  15. *(current commit)* — Page 6 (Resources & AI Providers) perfection pass: Intelligence Capacity Command Center, interactive Zero-Cost Model Router SVG topology, twin telemetry arcs & Operator Config workspace
+  15. `7ca7c12` — Page 6 (Resources & AI Providers) perfection pass: Intelligence Capacity Command Center, interactive Zero-Cost Model Router SVG topology, twin telemetry arcs & Operator Config workspace
+  16. *(current commit)* — Page 7 (Analytics) perfection pass: Telemetry Command Center, dual-series velocity/cumulative spline SVG chart with interactive crosshair, Lifecycle Spectrum, and `AgentAvatar` workforce rail
 
 ## Completed Milestones
 
@@ -126,9 +127,20 @@
 - **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive `Code` tier filter + `Groq Personal Free` provider inspection + `Live demo` + `Operator Config` tab, plus full `45` test files / `301` tests, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
 - **Known Limitations**: Real provider configuration and Groq one-request acceptance require non-showcase local operator access and Windows DPAPI credential storage (`execution_mode: disabled` / read-only in preview). Next page in sequence: **Page 7 — Analytics (`Analytics.tsx`)**.
 
+### Page 7 — Analytics (`Analytics.tsx`, `analytics.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-analytics-1440x900.png`
+- **Design Direction Evaluated**: Full-viewport Performance & Delivery Telemetry Command Center (`image-generator` returned `HTTP 429 RESOURCE_EXHAUSTED`, so composed directly along the Obsidian Command Center system).
+- **Final Verified Screenshots**: `scratch/shots/analytics-velocity-1280x800.png`, `scratch/shots/analytics-velocity-1440x900.png`, `scratch/shots/analytics-velocity-1920x1080.png`, `scratch/shots/analytics-cumulative-live-1440x900.png`.
+- **Key Changes**:
+  - Restructured `Analytics.tsx` and `analytics.css` (+ `.content:has(.analytics-workspace)` in `design-system.css`) into a single-screen (`calc(100dvh - var(--topbar-h))`) interactive telemetry workspace with a single-row Command Bar (`Daily Velocity` / `Cumulative` lens switcher and `7D / 14D / 30D / All history` time filters).
+  - Replaced the basic bar plot with an interactive SVG spline + translucent bar visualization featuring smooth area fills, contrasting completions & gates curve, animated trajectory pulse in `Live demo`, vertical dashed crosshair cursor, and frosted day readout pill.
+  - Replaced the 4-card KPI wall with a sleek 3-module bottom visual summary (**Completion Rate** ring, **Task Lifecycle Spectrum** segmented meter, and **Recorded Tokens** ring) and paired it with a right-hand **Project Progress** + **Workforce Completion** (`AgentAvatar` emblems, `Top 5` / `All` toggle) inspector and collapsed-by-default **Native Runtime & Defects** `<details>` drawer.
+- **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive `Cumulative` series switch + column day click (`2026-01-10`) + `Live demo`, plus new `tests/analytics.test.tsx` and full `46` test files / `302` tests, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
+- **Known Limitations**: Time windows filter audit event timestamps; native execution counters and token totals report `"Unavailable"` honestly when runtime metrics are unrecorded. Next page in sequence: **Page 8 — Evolution (`Evolution.tsx`)**.
+
 ## Verified Evidence (Current Head)
 
-- **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**45 test files, 301 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
+- **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**46 test files, 302 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
 - **Backend (`apps/api`)**: `ruff check apps/api` passed; `pytest apps/api/tests/test_goal_intake.py apps/api/tests/test_goal_planning.py` passed (36 tests in prior run, backend unchanged). Full backend pytest runs via GitHub Actions CI on PR #199.
 - **Browser & Integration Smokes**:
   - `python scripts/smoke-local-planning.py` (default): passed.
@@ -139,7 +151,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence**: Next is **Page 7 — Analytics (`Analytics.tsx`, `analytics.css`)**, followed sequentially by **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
+1. **Individual Page Perfection Sequence**: Next is **Page 8 — Evolution (`Evolution.tsx`, `evolution.css`)**, followed sequentially by **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
 3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
