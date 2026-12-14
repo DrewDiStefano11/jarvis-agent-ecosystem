@@ -438,14 +438,16 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
 }
 .mission-shell .content:has(.chat-shell),
 .mission-shell .content:has(.projects-studio),
-.mission-shell .content:has(.memory-workspace) {
+.mission-shell .content:has(.memory-workspace),
+.mission-shell .content:has(.providers-workspace) {
   padding: 0;
   max-width: none;
 }
 @media (min-width: 1121px) {
   .mission-shell .content:has(.chat-shell),
   .mission-shell .content:has(.projects-studio),
-  .mission-shell .content:has(.memory-workspace) {
+  .mission-shell .content:has(.memory-workspace),
+  .mission-shell .content:has(.providers-workspace) {
     height: calc(100dvh - var(--topbar-h));
     overflow: hidden;
   }

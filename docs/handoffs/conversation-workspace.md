@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -21,7 +21,8 @@
   11. `6b529f2` — Page 2 (Agents) perfection pass: Neural Constellation Command Canvas, circular operator medallions with live packet flows, and Selected Operator Profile Inspector
   12. `d9dc698` — Page 3 (Projects) perfection pass: Portfolio Constellation orbit arc, 4-stage Milestone Roadmap Ribbon, contextual Project Inspector, and zero-scroll desktop viewport fit
   13. `ae6bbf0` — Page 4 (System) perfection pass: interactive control-plane mesh with animated packet flow, live Node Inspector, and above-the-fold observability split
-  14. *(current commit)* — Page 5 (Memory) perfection pass: Obsidian Neural Constellation full-viewport explorer, floating category pills, interactive 1-hop inspector & Hierarchy/Timeline views
+  14. `5676dcd` — Page 5 (Memory) perfection pass: Obsidian Neural Constellation full-viewport explorer, floating category pills, interactive 1-hop inspector & Hierarchy/Timeline views
+  15. *(current commit)* — Page 6 (Resources & AI Providers) perfection pass: Intelligence Capacity Command Center, interactive Zero-Cost Model Router SVG topology, twin telemetry arcs & Operator Config workspace
 
 ## Completed Milestones
 
@@ -113,6 +114,18 @@
 - **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive `Select memory node Scout` click + inspector update (`Scout`), `Live demo` pulse toggle, `Hierarchy` and `Timeline` views, plus `tests/memory.test.tsx`, full `45` test files / `301` tests, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
 - **Known Limitations**: Preserves compatibility boundary for the future memory backend (no replacement vector/graph DB introduced); showcases native derived records and clearly labeled demonstration nodes. Next page in sequence: **Page 6 — Resources & AI Providers (`Models.tsx`)**.
 
+### Page 6 — Resources & AI Providers (`Models.tsx`, `providers.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-models-1440x900.png`
+- **Design Reference Evaluated**: `resources_command_center_target_1797280403658.jpg` ("Resources & AI Providers — Intelligence Capacity Command Center").
+- **Final Verified Screenshots**: `scratch/shots/models-routing-1280x800.png`, `scratch/shots/models-routing-1440x900.png`, `scratch/shots/models-routing-1920x1080.png`, `scratch/shots/models-selected-groq-1440x900.png`, `scratch/shots/models-config-1440x900.png`.
+- **Key Changes**:
+  - Restructured `Models.tsx` and `providers.css` (+ `.content:has(.providers-workspace)` in `design-system.css`) into a full-viewport (`calc(100dvh - var(--topbar-h))`) **Intelligence Capacity Command Center** with a single-row Command Bar (`$0.00 Zero-Cost Active`, `Routing & Capacity` / `Operator Config` switcher, inline concurrency/latency/token chips).
+  - Built a unified interactive **Zero-Cost Model Routing Topology** SVG diagram connecting clickable Request Tiers (`Chat`, `Code`, `Reasoning`, `Edge`) -> luminous **Zero-Cost Router** prism hub -> 5 clickable Provider Modules with circular Allowance Rings and animated `<animateMotion>` flow packets (honoring `Live demo` and `prefers-reduced-motion`).
+  - Added the **Bottom Twin Balance Strip** (Recorded Token Share bar & Queue Concurrency equalizer) and a contextual **Provider & Quota Inspector** with semi-circle **Latency** and **Reliability** gauges, allowance reset countdown, assigned capability routes, and **Operator Config** trigger.
+  - Visual refinement pass tightened the Command Bar onto one single line at `1280×800` and `1440×900`, added a right-column `Zero-Cost & Credential Boundary` panel in showcase `Operator Config` view, and preserved 100% of native provider/credential/Groq one-request acceptance workflows (`Models.test.tsx`).
+- **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive `Code` tier filter + `Groq Personal Free` provider inspection + `Live demo` + `Operator Config` tab, plus full `45` test files / `301` tests, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
+- **Known Limitations**: Real provider configuration and Groq one-request acceptance require non-showcase local operator access and Windows DPAPI credential storage (`execution_mode: disabled` / read-only in preview). Next page in sequence: **Page 7 — Analytics (`Analytics.tsx`)**.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**45 test files, 301 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -126,7 +139,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence**: Next is **Page 6 — Resources & AI Providers (`Models.tsx`, `providers.css`)**, followed sequentially by **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
+1. **Individual Page Perfection Sequence**: Next is **Page 7 — Analytics (`Analytics.tsx`, `analytics.css`)**, followed sequentially by **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
 3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
