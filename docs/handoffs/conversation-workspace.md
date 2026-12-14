@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-q03ogime5-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-9yfvvzy2e-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kbbigmsit-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-lpn2junj6-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-q03ogime5-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-9yfvvzy2e-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kbbigmsit-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -25,7 +25,8 @@
   15. `7ca7c12` — Page 6 (Resources & AI Providers) perfection pass: Intelligence Capacity Command Center, interactive Zero-Cost Model Router SVG topology, twin telemetry arcs & Operator Config workspace
   16. `402835c` — Page 7 (Analytics) perfection pass: Telemetry Command Center, dual-series velocity/cumulative spline SVG chart with interactive crosshair, Lifecycle Spectrum, and `AgentAvatar` workforce rail
   17. `a169648` — Page 8 (Evolution) perfection pass: Capability & Milestone Trajectory DAG, 6-axis Hexagon Maturity Radar, Verified-vs-Proposed Milestone Inspector & collapsed Boundaries drawer
-  18. *(current commit)* — Page 9 (Business Lab) perfection pass: 4-Stage Venture Opportunity Matrix, scrollable Pipeline Studio, `AgentAvatar` Capital Inspector & Financial Ledger boundary
+  18. `28e3173` — Page 9 (Business Lab) perfection pass: 4-Stage Venture Opportunity Matrix, scrollable Pipeline Studio, `AgentAvatar` Capital Inspector & Financial Ledger boundary
+  19. *(current commit)* — Page 10 (Activity) perfection pass: Execution Stream & Provenance Command Center, Event Cadence SVG sparkline, scrollable stream & State Transition Inspector
 
 ## Completed Milestones
 
@@ -162,6 +163,17 @@
 - **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive matrix node click (`Design subcontractor RFQ addendum & scope-gap validator workflow`) + `Live demo`, plus all 10 `tests/business-lab.test.tsx` + 4 `tests/business-lab-objectives.test.ts` specs, full `47` test files / `303` tests, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
 - **Known Limitations**: Real financial ledger telemetry is unconnected (`$0.00` actual recorded revenue/expenses; hypotheses separated cleanly in projection notice); saving an objective keeps it queued without auto-planning. Next page in sequence: **Page 10 — Activity (`Audit.tsx`)**.
 
+### Page 10 — Activity (`Audit.tsx`, `activity.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-activity-1440x900.png`
+- **Design Reference Evaluated**: `activity_stream_target_1797282320669.jpg` ("Activity — Execution Stream & Audit Command Center").
+- **Final Verified Screenshots**: `scratch/shots/activity-stream-1280x800.png`, `scratch/shots/activity-stream-1440x900.png`, `scratch/shots/activity-stream-1920x1080.png`, `scratch/shots/activity-selected-live-1440x900.png`.
+- **Key Changes**:
+  - Restructured `Audit.tsx` and `activity.css` (+ `.content:has(.activity-workspace)` in `design-system.css`) into a full-viewport (`calc(100dvh - var(--topbar-h))`) execution audit workspace with a single-row Command Bar (`20 Events · Seq #20`, quick category pills, `Refresh state`).
+  - Added an **Event Cadence & Timeline** SVG bar strip with animated `Live demo` baseline pulse, sleek Search / Actor / Category filter toolbar, independently scrollable chronological stream with left semantic borders & `AgentAvatar` emblems, and deferred `<ActivityEvidence>` disclosure preserving every redaction & copy guard (`tests/activity.test.tsx`).
+  - Built a right-hand **Event & Provenance Inspector** showing state transition (`previousState -> newState`), `AgentAvatar` actor identity, correlation/provenance metadata, and `"Inspect Linked Task"` CTA.
+- **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive row selection + deferred `Copy displayed evidence` mount + `Live demo`, plus all 10 `tests/activity.test.tsx`, 7 `tests/activity-evidence.test.ts`, and 2 `tests/snapshot-activity.test.tsx` specs, full `47` test files / `303` tests, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
+- **Known Limitations**: Loaded collection caps display at 50/200 records (`Load 50 more`); raw evidence payload and clipboard copy stay deferred inside each row `<details>` by design. Next page in sequence: **Page 11 — Inbox (`Inbox.tsx`)**.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**47 test files, 303 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -175,7 +187,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence**: Next is **Page 10 — Activity (`Audit.tsx`, `activity.css`)**, followed sequentially by **Inbox**, **Library**, and **Settings**.
+1. **Individual Page Perfection Sequence (17-Tab Expanded Scope)**: Next is **Page 11 — Inbox (`Inbox.tsx`)**, followed sequentially by **Library**, **Settings**, **Tasks**, **Overview**, **Approvals**, and **Planning** (`Office` remains excluded).
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
 3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
