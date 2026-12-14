@@ -4,6 +4,8 @@ import { projectGroups, suggestProject } from '../state/projects'
 import { needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
+import { AgentAvatar } from './AgentAvatar'
+import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
 import { SelectMenu, type SelectOption } from './SelectMenu'
 import { GoalPlanningControls } from './GoalPlanningControls'
 import { useAppStore } from '../state/AppStore'
@@ -27,15 +29,11 @@ const modeOptions: SelectOption[] = [
 const MAX_FILE_BYTES = 32_768
 const ACCEPTED_EXTENSIONS = /\.(txt|md|markdown|json|csv|ts|tsx|js|jsx|py|yml|yaml|log)$/i
 
-function IntelligenceOrb({ state }: { state: 'idle' | 'active' | 'warning' | 'stopped' }) {
-  return (
-    <div className="jarvis-orb-wrap" data-state={state} aria-hidden="true">
-      <span className="jarvis-orb-halo" />
-      <span className="jarvis-orb-ring" />
-      <span className="jarvis-orb-ring-inner" />
-      <span className="jarvis-orb-core"><NavIcon name="sparkles" /></span>
-    </div>
-  )
+function greetingForHour() {
+  const hour = new Date().getHours()
+  if (hour < 12) return 'Good morning.'
+  if (hour < 18) return 'Good afternoon.'
+  return 'Good evening.'
 }
 
 interface AttachedReference {
@@ -49,16 +47,25 @@ interface Props {
   initialProject?: string
   close?: () => void
   onSteerTask?: (action: SteeringAction) => Promise<void>
+  orbitOpen?: boolean
+  onToggleOrbit?: () => void
 }
 
-export function GoalComposer({ continuingId, cancelFollowUp, initialProject = '', close, onSteerTask }: Props) {
-  const { goals, tasks, approvals, system, connection, error, resyncRequired, refresh: refreshState } = useAppStore()
+export function GoalComposer({ continuingId, cancelFollowUp, initialProject = '', close, onSteerTask, orbitOpen = false, onToggleOrbit }: Props) {
+  const { goals, tasks, agents, approvals, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
 
-  const activeWorkCount = (tasks ?? []).filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status)).length
+  const activeTasks = (tasks ?? []).filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status))
+  const activeWorkCount = activeTasks.length
   const completedWorkCount = (tasks ?? []).filter(t => t.status === 'completed').length
   const pendingApprovalCount = (approvals ?? []).filter(a => a.status === 'pending').length
+
+  const activeAgentIds = new Set(activeTasks.flatMap(t => t.assignedAgentIds ?? []))
+  const featuredAgents = [
+    ...(agents ?? []).filter(agent => activeAgentIds.has(agent.id)),
+    ...(agents ?? []).filter(agent => !activeAgentIds.has(agent.id)),
+  ].slice(0, 4)
 
   const selectedId = goals.selected?.id
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
@@ -96,16 +103,24 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
   const action = goals.busy ? 'Saving…' : goals.pending ? 'Retry same request' : steeringCmd ? `Confirm ${steeringCmd} task` : clarify ? 'Choose a mode' : question ? 'Show answer' : plan ? 'Send for bounded planning' : 'Save goal'
   const suggestion = !project && !parentId && !goals.pending && suggestProject(text, projects)
 
-  // Real system activity state for the Intelligence Orb
+  // Real system activity state for the Intelligence Core
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
-  const activeCount = tasks.filter(t => ['in_progress', 'planning', 'retrying'].includes(t.status)).length
-  const orbState: 'idle' | 'active' | 'warning' | 'stopped' = system?.emergencyStop
+  const activeCount = (tasks ?? []).filter(t => ['in_progress', 'planning', 'retrying'].includes(t.status)).length
+  const orbState: IntelligenceState = system?.emergencyStop
     ? 'stopped'
     : (stale && !import.meta.env?.VITE_SHOWCASE)
       ? 'warning'
-      : activeCount > 0 && !import.meta.env?.VITE_SHOWCASE
+      : (activeCount > 0 && (!import.meta.env?.VITE_SHOWCASE || Boolean(demoPulse)))
         ? 'active'
         : 'idle'
+
+  const routerBadge = import.meta.env?.VITE_SHOWCASE
+    ? 'Free-tier router · $0.00'
+    : policy?.unavailableReason
+      ? 'Router paused'
+      : canPlan
+        ? 'Bounded router · $0.00'
+        : 'Local / draft · $0.00'
 
   const autoIntentLabel = !text.trim()
     ? ''
@@ -202,20 +217,32 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
       )}
       {!close && !goals.selected && !answered && (
         <section className="goal-welcome" aria-labelledby="goal-heading">
-          <IntelligenceOrb state={orbState} />
+          <HomeHorizonBackdrop />
+          <IntelligenceCore state={orbState} activeAgents={activeWorkCount} size="lg" />
+          <p className="goal-welcome-eyebrow">{greetingForHour()} Jarvis AI OS</p>
           <h1 id="goal-heading">What can I help with?</h1>
           <div className="welcome-pulse-strip" aria-label="Workspace pulse">
-            <button type="button" onClick={() => setAnswer('What’s running?')}>
-              <span className={`pulse-dot ${system?.emergencyStop ? 'stopped' : activeWorkCount > 0 ? 'active' : 'idle'}`} aria-hidden="true" />
-              <span><strong>{activeWorkCount}</strong> active</span>
-            </button>
+            {featuredAgents.length > 0 && (
+              <span className="welcome-agent-stack" aria-hidden="true">
+                {featuredAgents.slice(0, 3).map(agent => (
+                  <AgentAvatar
+                    key={agent.id}
+                    id={agent.id}
+                    name={agent.name}
+                    size="xs"
+                    active={activeAgentIds.has(agent.id)}
+                  />
+                ))}
+              </span>
+            )}
             <button type="button" onClick={() => setAnswer('Daily briefing')}>
               <span><strong>{completedWorkCount}</strong> completed</span>
             </button>
             <button type="button" onClick={() => setAnswer('What needs my approval?')}>
-              <span><strong>{pendingApprovalCount}</strong> approvals</span>
+              <span><strong>{pendingApprovalCount}</strong> approval gates</span>
             </button>
             <Link to="/system" className="pulse-status-link">
+              <span className={`pulse-dot ${system?.emergencyStop ? 'stopped' : 'active'}`} aria-hidden="true" />
               {system?.emergencyStop ? 'Emergency stop' : system?.status === 'healthy' ? 'System nominal' : 'System status'}
             </Link>
           </div>
@@ -335,6 +362,10 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
 
           <div className="compose-toolbar-right">
             {text && <small className="muted" style={{ fontSize: '0.72rem' }}>{composedLength.toLocaleString()} / 2,000</small>}
+            <Link to="/models" className="compose-model-pill" title="Inspect free-tier model configuration">
+              <NavIcon name="sparkles" />
+              <span>{routerBadge}</span>
+            </Link>
             <button
               className="primary compose-send-btn"
               disabled={(import.meta.env?.VITE_SHOWCASE && !question) || goals.busy || Array.from(text.trim()).length < 3}
@@ -377,6 +408,41 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
           <button className="link-button" onClick={() => setProject(suggestion)}>Use project {suggestion}</button>
         )}
       </div>
+
+      {!close && !goals.selected && !answered && !parentId && !goals.pending && !text && featuredAgents.length > 0 && (
+        <div className="home-workforce-strip" aria-label="Live workforce strip">
+          <div className="home-workforce-agents">
+            {featuredAgents.map((agent, index) => {
+              const isWorking = activeAgentIds.has(agent.id)
+              return (
+                <div key={agent.id} className="workforce-node-wrap">
+                  {index > 0 && <span className="workforce-beam" aria-hidden="true" />}
+                  <Link
+                    to="/agents"
+                    className={`workforce-agent-chip${isWorking ? ' is-working' : ''}`}
+                    title={`${agent.name} — ${agent.role}`}
+                  >
+                    <AgentAvatar id={agent.id} name={agent.name} size="xs" active={isWorking} />
+                    <span>{agent.name}</span>
+                  </Link>
+                </div>
+              )
+            })}
+          </div>
+          {onToggleOrbit && (
+            <button
+              type="button"
+              className="workforce-orbit-trigger"
+              aria-expanded={orbitOpen}
+              onClick={onToggleOrbit}
+            >
+              <span className={`pulse-dot ${activeWorkCount > 0 ? 'active' : 'idle'}`} aria-hidden="true" />
+              <span>Active Orbit · {activeWorkCount} running</span>
+              <NavIcon name="next" />
+            </button>
+          )}
+        </div>
+      )}
 
       {(!goals.selected || close) && !parentId && !goals.pending && !project && !text && mode === 'auto' && (
         <div className="goal-starters" aria-label="Workspace questions">

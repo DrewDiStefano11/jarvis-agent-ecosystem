@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { motion } from 'motion/react'
+import { AnimatePresence, motion } from 'motion/react'
 import { GoalComposer } from '../components/GoalComposer'
 import { subjectFor } from '../state/projects'
 import { NavIcon } from '../components/NavIcon'
+import { AgentAvatar } from '../components/AgentAvatar'
+import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
 import { SelectMenu } from '../components/SelectMenu'
 import { PlanningOutput } from '../components/PlanningOutput'
 import type { SteeringAction } from '../state/workspaceQuestions'
@@ -11,13 +13,22 @@ import '../styles/results.css'
 import { useAppStore } from '../state/AppStore'
 import '../styles/home.css'
 
+const PROJECT_COLORS: Record<string, string> = {
+  'jarvis-platform': '#8b5cf6',
+  'fitcore-app': '#10b981',
+  'business-lab': '#f59e0b',
+  'electrical-ops': '#06b6d4',
+  research: '#38bdf8',
+}
+
 export function Home() {
-  const { goals, tasks, results, approvals, system, connection, error, resyncRequired, action, selectTask, refresh: refreshState } = useAppStore()
+  const { goals, tasks, agents, results, approvals, system, connection, error, resyncRequired, demoPulse, action, selectTask, refresh: refreshState } = useAppStore()
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
   const [railCollapsed, setRailCollapsed] = useState(false)
   const [artifactPaneOpen, setArtifactPaneOpen] = useState(false)
+  const [orbitOpen, setOrbitOpen] = useState(false)
   const [steerBusy, setSteerBusy] = useState(false)
   const [steerFeedback, setSteerFeedback] = useState('')
   const [steerError, setSteerError] = useState('')
@@ -99,6 +110,27 @@ export function Home() {
   const stageComplete = taskStatus === 'completed' ? 'step-done' : isBlocked ? 'step-blocked' : ''
 
   const showArtifactPane = Boolean(artifactPaneOpen && execution?.result)
+  const showOrbitPane = Boolean(orbitOpen && !showArtifactPane)
+
+  const toggleOrbit = () => {
+    setOrbitOpen(current => {
+      const next = !current
+      if (next) setArtifactPaneOpen(false)
+      return next
+    })
+  }
+
+  const activeTasks = (tasks ?? []).filter(t => ['in_progress', 'planning', 'assigned', 'retrying'].includes(t.status))
+  const pendingApprovals = (approvals ?? []).filter(a => a.status === 'pending')
+  const primaryAssignedId = selectedTask?.assignedAgentIds?.[0]
+  const assignedAgent = primaryAssignedId ? (agents ?? []).find(a => a.id === primaryAssignedId) : undefined
+  const orbState: IntelligenceState = system?.emergencyStop
+    ? 'stopped'
+    : (stale && !import.meta.env?.VITE_SHOWCASE)
+      ? 'warning'
+      : (activeTasks.length > 0 && (!import.meta.env?.VITE_SHOWCASE || Boolean(demoPulse)))
+        ? 'active'
+        : 'idle'
 
   const canPause = Boolean(selectedTask && ['in_progress', 'planning', 'assigned', 'queued'].includes(selectedTask.status))
   const canResume = selectedTask?.status === 'paused'
@@ -106,13 +138,13 @@ export function Home() {
   const canCancel = Boolean(selectedTask && !['completed', 'cancelled', 'failed'].includes(selectedTask.status))
 
   return (
-    <div className={`chat-shell${railCollapsed ? ' chat-rail-collapsed' : ''}${showArtifactPane ? ' chat-artifact-open' : ''}`}>
+    <div className={`chat-shell${railCollapsed ? ' chat-rail-collapsed' : ''}${showArtifactPane ? ' chat-artifact-open' : ''}${showOrbitPane ? ' chat-orbit-open' : ''}`}>
       {!railCollapsed && (
         <aside className="chat-rail recent-conversations" aria-labelledby="recent-goals-heading">
           <div className="chat-rail-top">
             <button
               type="button"
-              className="primary chat-rail-new"
+              className="secondary chat-rail-new"
               aria-label="Start new conversation"
               onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false); setSteerFeedback(''); setSteerError('') }}
             >
@@ -134,7 +166,7 @@ export function Home() {
               <input
                 type="search"
                 aria-label="Filter conversations"
-                placeholder="Search conversations…"
+                placeholder="Search threads…"
                 value={filter}
                 onChange={event => setFilter(event.target.value)}
               />
@@ -183,7 +215,16 @@ export function Home() {
                   <span className="chat-rail-item-body">
                     <strong>{goal.title}</strong>
                     <span className="chat-rail-item-meta">
-                      {projectId && <span className="chat-topic-pill">{projectId}</span>}
+                      {projectId && (
+                        <span className="chat-topic-pill">
+                          <span
+                            className="chat-project-dot"
+                            style={{ background: PROJECT_COLORS[projectId] ?? '#94a3b8' }}
+                            aria-hidden="true"
+                          />
+                          {projectId}
+                        </span>
+                      )}
                       <span>{topic}</span>
                       <span>· {goal.planning ? 'Planning' : 'Draft'}</span>
                     </span>
@@ -227,7 +268,13 @@ export function Home() {
 
         {!goals.selected ? (
           <div className="chat-welcome-inner">
-            <GoalComposer key="new" continuingId={continuingId} cancelFollowUp={() => setContinuingId(null)} />
+            <GoalComposer
+              key="new"
+              continuingId={continuingId}
+              cancelFollowUp={() => setContinuingId(null)}
+              orbitOpen={showOrbitPane}
+              onToggleOrbit={toggleOrbit}
+            />
           </div>
         ) : (
           <>
@@ -245,6 +292,14 @@ export function Home() {
                 </div>
               </div>
               <div className="chat-thread-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  aria-pressed={showOrbitPane}
+                  onClick={toggleOrbit}
+                >
+                  <NavIcon name="activity" />Active Orbit
+                </button>
                 <button
                   type="button"
                   className="secondary"
@@ -309,7 +364,21 @@ export function Home() {
                     <div className="chat-assistant-who">
                       <span className="chat-assistant-avatar" aria-hidden="true"><NavIcon name="sparkles" /></span>
                       <div>
-                        <h3>Request preserved</h3>
+                        <div className="chat-assistant-title-row">
+                          <h3>Request preserved</h3>
+                          <span className="chat-ai-os-badge">AI OS</span>
+                          {assignedAgent && (
+                            <span className="chat-assigned-agent-pill">
+                              <AgentAvatar
+                                id={assignedAgent.id}
+                                name={assignedAgent.name}
+                                size="xs"
+                                active={taskStatus === 'in_progress'}
+                              />
+                              <span>{assignedAgent.name}</span>
+                            </span>
+                          )}
+                        </div>
                         <p>
                           {goals.selected.planning
                             ? 'One linked task and its captured planning scope hold this request.'
@@ -326,20 +395,24 @@ export function Home() {
                     </button>
                   </div>
 
-                  <div className="execution-stepper" aria-label="Execution progress">
+                  <div className="execution-stepper execution-pipeline" aria-label="Execution progress">
                     <div className={`execution-step ${stageSaved}`}>
+                      <span className="pipeline-node" aria-hidden="true">1</span>
                       <strong>1. Preserved</strong>
                       <span>{selectedTask ? 'Task recorded' : 'Saved'}</span>
                     </div>
                     <div className={`execution-step ${stagePlanned}`}>
+                      <span className="pipeline-node" aria-hidden="true">2</span>
                       <strong>2. Planning</strong>
                       <span>{!goals.selected.planning ? 'Draft only' : admission?.state ? admission.state.replaceAll('_', ' ') : 'Queued'}</span>
                     </div>
                     <div className={`execution-step ${stageReview}`}>
+                      <span className="pipeline-node" aria-hidden="true">3</span>
                       <strong>3. Review</strong>
                       <span>{linkedApprovals.length ? `${linkedApprovals.length} pending approval` : taskStatus === 'under_review' ? 'Output ready' : 'Pending'}</span>
                     </div>
                     <div className={`execution-step ${stageComplete}`}>
+                      <span className="pipeline-node" aria-hidden="true">4</span>
                       <strong>4. Outcome</strong>
                       <span>{taskStatus ? taskStatus.replaceAll('_', ' ') : 'Pending'}</span>
                     </div>
@@ -401,7 +474,13 @@ export function Home() {
                             type="button"
                             className="secondary"
                             aria-pressed={showArtifactPane}
-                            onClick={() => setArtifactPaneOpen(value => !value)}
+                            onClick={() => {
+                              setArtifactPaneOpen(value => {
+                                const next = !value
+                                if (next) setOrbitOpen(false)
+                                return next
+                              })
+                            }}
                           >
                             <NavIcon name="file" />{showArtifactPane ? 'Hide split viewer' : 'Open split viewer'}
                           </button>
@@ -494,6 +573,91 @@ export function Home() {
           </>
         )}
       </div>
+
+      <AnimatePresence>
+        {showOrbitPane && (
+          <motion.aside
+            key="active-orbit"
+            initial={{ opacity: 0, x: 24 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: 24 }}
+            transition={{ duration: 0.2, ease: 'easeOut' }}
+            className="chat-orbit-pane"
+            aria-label="Active Orbit operations drawer"
+          >
+            <div className="chat-orbit-head">
+              <div>
+                <h3>Active Orbit</h3>
+                <span className="chat-orbit-badge">
+                  {import.meta.env?.VITE_SHOWCASE && demoPulse
+                    ? 'Showcase live'
+                    : `${activeTasks.length} active`}
+                </span>
+              </div>
+              <button type="button" className="ghost" aria-label="Close Active Orbit" onClick={() => setOrbitOpen(false)}>
+                <NavIcon name="close" />
+              </button>
+            </div>
+
+            <div className="chat-orbit-core-panel">
+              <IntelligenceCore state={orbState} activeAgents={activeTasks.length} size="sm" />
+              <p className="chat-orbit-caption">
+                {(agents ?? []).length} operators · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
+              </p>
+            </div>
+
+            <div className="chat-orbit-section">
+              <div className="chat-orbit-section-head">
+                <h4>Active work</h4>
+                <Link to="/tasks">All tasks →</Link>
+              </div>
+              <div className="chat-orbit-list">
+                {(activeTasks.length ? activeTasks : (tasks ?? []).filter(t => t.status === 'under_review')).slice(0, 4).map(task => {
+                  const ownerId = task.assignedAgentIds?.[0] ?? 'jarvis'
+                  const owner = (agents ?? []).find(a => a.id === ownerId)
+                  const pct = Math.max(0, Math.min(100, Math.round(task.progress ?? 0)))
+                  return (
+                    <button
+                      type="button"
+                      key={task.id}
+                      className="chat-orbit-task"
+                      onClick={() => selectTask(task.id)}
+                    >
+                      <div className="chat-orbit-task-top">
+                        <AgentAvatar id={ownerId} name={owner?.name ?? ownerId} size="xs" active={task.status === 'in_progress'} />
+                        <span className="chat-orbit-task-title">{task.title}</span>
+                        <span className="chat-orbit-task-pct">{pct}%</span>
+                      </div>
+                      <div className="chat-orbit-progress" aria-hidden="true">
+                        <span style={{ width: `${Math.max(8, pct)}%` }} />
+                      </div>
+                    </button>
+                  )
+                })}
+                {!activeTasks.length && !(tasks ?? []).some(t => t.status === 'under_review') && (
+                  <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No tasks currently executing.</p>
+                )}
+              </div>
+            </div>
+
+            {pendingApprovals.length > 0 && (
+              <div className="chat-orbit-approval">
+                <div>
+                  <strong>{pendingApprovals.length} pending approval{pendingApprovals.length === 1 ? '' : 's'}</strong>
+                  <p>{pendingApprovals[0]?.title}</p>
+                </div>
+                <Link className="secondary" to="/approvals">Review gates →</Link>
+              </div>
+            )}
+
+            <Link to="/system" className="chat-orbit-footer">
+              <span className={`pulse-dot ${system?.emergencyStop ? 'stopped' : 'active'}`} aria-hidden="true" />
+              <span>{system?.emergencyStop ? 'Emergency stop active' : system?.status === 'healthy' ? 'System nominal · Runtime healthy' : 'Inspect system health'}</span>
+              <NavIcon name="next" />
+            </Link>
+          </motion.aside>
+        )}
+      </AnimatePresence>
 
       {showArtifactPane && execution?.result && (
         <aside className="chat-artifact-pane" aria-label="Artifact output viewer">
