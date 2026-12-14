@@ -74,11 +74,12 @@ export function Home() {
   return (
     <div className={`chat-shell${railCollapsed ? ' chat-rail-collapsed' : ''}${showArtifactPane ? ' chat-artifact-open' : ''}`}>
       {!railCollapsed && (
-        <aside className="chat-rail" aria-labelledby="recent-goals-heading">
+        <aside className="chat-rail recent-conversations" aria-labelledby="recent-goals-heading">
           <div className="chat-rail-top">
             <button
               type="button"
               className="primary chat-rail-new"
+              aria-label="Start new conversation"
               onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false) }}
             >
               <NavIcon name="plus" />New conversation

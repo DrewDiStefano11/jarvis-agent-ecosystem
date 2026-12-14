@@ -204,10 +204,10 @@ export function Memory() {
     [edges, visibleSet],
   )
 
-  // Deterministic clustered radial layout inside 760x480 SVG viewBox
+  // Deterministic clustered radial layout inside 920x520 SVG viewBox
   const positioned = useMemo(() => {
-    const cx = 380
-    const cy = 240
+    const cx = 460
+    const cy = 260
     const catOrder: MemoryCategory[] = ['project', 'task', 'conversation', 'agent', 'decision', 'artifact']
     const byCat = new Map<MemoryCategory, MemoryNode[]>()
     for (const cat of catOrder) byCat.set(cat, [])
@@ -217,15 +217,16 @@ export function Memory() {
     catOrder.forEach((cat, catIdx) => {
       const group = byCat.get(cat) ?? []
       const sectorAngle = (catIdx / catOrder.length) * Math.PI * 2 - Math.PI / 2
-      const clusterRadius = cat === 'project' ? 75 : 165
-      const clusterCx = cx + Math.cos(sectorAngle) * (cat === 'project' ? 40 : clusterRadius)
-      const clusterCy = cy + Math.sin(sectorAngle) * (cat === 'project' ? 30 : clusterRadius * 0.8)
+      const clusterRadiusX = cat === 'project' ? 95 : 275
+      const clusterRadiusY = cat === 'project' ? 65 : 165
+      const clusterCx = cx + Math.cos(sectorAngle) * clusterRadiusX
+      const clusterCy = cy + Math.sin(sectorAngle) * clusterRadiusY
       group.forEach((node, idx) => {
-        const localAngle = (idx / Math.max(1, group.length)) * Math.PI * 2
-        const localR = group.length <= 1 ? 0 : 32 + (idx % 2) * 26
+        const localAngle = (idx / Math.max(1, group.length)) * Math.PI * 2 + catIdx * 0.4
+        const localR = group.length <= 1 ? 0 : 46 + (idx % 3) * 26
         coords.set(node.id, {
-          x: Math.round(clusterCx + Math.cos(localAngle) * localR),
-          y: Math.round(clusterCy + Math.sin(localAngle) * localR),
+          x: Math.max(55, Math.min(790, Math.round(clusterCx + Math.cos(localAngle) * localR))),
+          y: Math.max(36, Math.min(485, Math.round(clusterCy + Math.sin(localAngle) * localR))),
         })
       })
     })
@@ -334,8 +335,8 @@ export function Memory() {
               {filteredNodes.length === 0 ? (
                 <div className="empty"><p>No memory nodes match the active filters.</p></div>
               ) : (
-                <svg viewBox="0 0 760 480" role="img" aria-label="Interactive memory knowledge graph">
-                  <g transform={`translate(${pan.x} ${pan.y}) translate(380 240) scale(${zoom}) translate(-380 -240)`}>
+                <svg viewBox="0 0 920 520" role="img" aria-label="Interactive memory knowledge graph">
+                  <g transform={`translate(${pan.x} ${pan.y}) translate(460 260) scale(${zoom}) translate(-460 -260)`}>
                     {filteredEdges.map(edge => {
                       const from = positioned.get(edge.source)
                       const to = positioned.get(edge.target)

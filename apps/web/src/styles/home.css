@@ -115,12 +115,14 @@
 }
 .chat-rail-item-meta {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
   align-items: center;
   gap: 5px;
   margin-top: 4px;
   color: var(--muted);
   font-size: 0.7rem;
+  white-space: nowrap;
 }
 .chat-topic-pill {
   padding: 1px 6px;

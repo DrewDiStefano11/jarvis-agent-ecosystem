@@ -216,11 +216,11 @@ export function JarvisCommand() {
         <kbd>Ctrl K</kbd>
       </button>
 
-      {location.pathname !== '/' && (
+      {location.pathname !== '/' && !open && (
         <button
           type="button"
           className="jarvis-floating-ask"
-          aria-label="Ask Jarvis from this page"
+          aria-label="Open conversational command"
           disabled={disabledLauncher}
           onClick={() => { setEngaged(true); setMode('ask'); setOpen(true) }}
         >

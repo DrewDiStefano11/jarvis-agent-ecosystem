@@ -6,7 +6,7 @@ export const WS_URL = import.meta.env.VITE_WS_URL ?? 'ws://127.0.0.1:8000/ws/eve
 export class ApiError extends Error { constructor(public code:string, message:string, public status:number){super(message)} }
 
 export async function request<T>(path:string, init?:RequestInit):Promise<T>{
-  if (import.meta.env.VITE_SHOWCASE) {
+  if (import.meta.env?.VITE_SHOWCASE) {
     const { sampleRecord } = await import('./showcase')
     return sampleRecord(path, init?.method) as T
   }

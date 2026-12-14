@@ -362,8 +362,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
 .mission-shell .topbar {
   height: var(--topbar-h);
   padding: 0 24px;
-  background: rgba(8, 8, 14, 0.82);
-  backdrop-filter: blur(16px);
+  background: rgba(8, 8, 14, 0.96);
+  backdrop-filter: none;
   border-bottom: 1px solid var(--line);
   gap: 14px;
 }
