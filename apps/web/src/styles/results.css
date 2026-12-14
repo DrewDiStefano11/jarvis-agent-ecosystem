@@ -9,3 +9,14 @@
 .result-decision{display:grid;gap:16px}.result-decision label{display:grid;gap:8px;font-size:13px;font-weight:600}.result-decision textarea{width:100%;min-height:90px;resize:vertical;font:inherit;font-weight:400;border:1px solid var(--line);border-radius:9px;padding:12px;box-sizing:border-box}.result-decision small{font-weight:400;color:var(--muted)}.result-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;align-items:center}.result-reject{color:#a34343;background:transparent;border:1px solid #eed9d9;border-radius:8px;padding:10px 14px}.result-error{border:1px solid #f0d8ca;background:#302021;padding:16px;border-radius:10px;color:#ffc8ac;overflow-wrap:anywhere}.result-pending{border-color:#e6c684;background:#2b2418}.result-receipt{border-color:#b9d9c7}.results-footer{display:flex;justify-content:space-between;gap:16px;padding:24px 0;font-size:12px;color:#7c8796}
 @media(max-width:700px){.results-heading{display:block}.results-heading>button{margin-top:12px}.result-review-card,.reviewer-setup,.results-empty,.result-pending,.result-receipt{padding:20px}.result-review-card>header{display:block}.result-review-card>header>button{margin-top:8px}.result-evidence{grid-template-columns:1fr;gap:0}.result-recommendations li>div{display:block}.result-actions>*{flex:1 1 135px}.results-footer{display:grid}.result-recommendations li{padding-left:39px}.result-recommendations li:before{left:13px}}
 .result-reject{color:#ffb6b6;border-color:#704651}
+
+.result-markdown { min-width: 0; overflow-wrap: anywhere; }
+.result-markdown pre, .result-table { max-width: 100%; overflow: auto; }
+.result-markdown pre { padding: 16px; background: var(--bg); border-radius: 8px; }
+.result-table table { border-collapse: collapse; width: 100%; }
+.result-table th, .result-table td { padding: 8px 12px; border: 1px solid var(--line); text-align: left; }
+.result-table th { background: var(--surface-2); }
+.output-tools, .library-filters { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
+.output-tools button, .library-filters input, .library-filters select { padding: 8px 12px; }
+.library-filters input { flex: 1; min-width: min(210px, 100%); }
+.library-filters select { width: auto; max-width: 100%; }

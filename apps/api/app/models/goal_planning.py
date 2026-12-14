@@ -46,6 +46,7 @@ class ConfigureGoalPlanning(RuntimeContract):
     confirmation: Literal["allow_bounded_goal_planning"]
     expectedRevision: int = Field(ge=0, strict=True)
     maximumGoals: int = Field(ge=1, le=20, strict=True)
+    projectId: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
     expiresAt: datetime
     profile: Literal["direct-v1"]
 
@@ -66,6 +67,7 @@ class GoalPlanningPolicyView(RuntimeContract):
     operatorReviewRequired: Literal[True] = True
     profile: Literal["direct-v1"] = "direct-v1"
     policyHash: str | None = None
+    projectId: str | None = None
     maximumGoals: int = 0
     admittedGoals: int = 0
     expiresAt: datetime | None = None

@@ -11,3 +11,19 @@
 @media(max-width:760px){.mission-shell .mobile-nav-expanded{z-index:30}}
 
 @media(max-width:390px){.jarvis-command-launcher span{font-size:0}.jarvis-command-launcher span::after{content:"Search Jarvis";font-size:13px}}
+
+.jarvis-command-dialog .compose-line { flex-wrap: wrap; justify-content: space-between; }
+.jarvis-command-dialog .compose-line textarea { flex-basis: 100%; }
+.jarvis-command-dialog .goal-starters { justify-content: flex-start; gap: 6px; }
+.jarvis-command-dialog .goal-starters button { padding: 8px; }
+.jarvis-command-dialog .composer-workspace { overflow-wrap: anywhere; }
+.jarvis-command-dialog .workspace-answer button { border-radius: 6px; }
+.jarvis-command-dialog .workspace-answer a { color: var(--accent); }
+.jarvis-command-dialog .compose-line textarea { min-height: 48px; max-height: 22vh; resize: none; background: transparent; border: 0; padding-inline: 0; }
+.jarvis-command-dialog .compose-line select { width: auto; }
+.jarvis-command-dialog .composer-workspace .goal-project { display: flex; align-items: center; }
+.jarvis-command-dialog .composer-workspace .goal-project input { margin: 0; min-height: 34px; }
+.jarvis-command-dialog .composer-workspace h2 { font-size: 1.1rem; }
+.jarvis-command-dialog .workspace-answer button > span { font-weight: 400; }
+.jarvis-command-dialog .jarvis-command-modes { gap: 5px; flex-wrap: wrap; }
+@media(prefers-reduced-motion: reduce) { .mission-shell button, .mission-shell a { transition: none; } }

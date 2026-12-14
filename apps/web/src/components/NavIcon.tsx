@@ -1,6 +1,9 @@
 import type { CSSProperties } from 'react'
 
 const paths: Record<string, string> = {
+  pin: 'M15 3l6 6-3 1-4 5-1 5-9-9 5-1 5-4zM8 16l-5 5',
+  folder: 'M3 5h7l2 3h9v12H3z',
+  send: 'M3 4l18 8-18 8 3-8zM6 12h15',
   close: 'M6 6l12 12M18 6 6 18',
   plus: 'M12 4v16M4 12h16',
   next: 'M9 5l7 7-7 7',

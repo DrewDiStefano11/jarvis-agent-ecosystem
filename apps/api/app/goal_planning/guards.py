@@ -1,5 +1,6 @@
 """Native checks use the persisted task binding, never model or run metadata."""
 
+import re
 from datetime import UTC, datetime
 from hashlib import sha256
 
@@ -21,6 +22,15 @@ def task_input_hash(task):
     return deterministic_hash(
         {key: getattr(task, key) for key in ("id", "projectId", "request", "title", "description")}
     )
+
+
+def require_project_scope(policy, project_id):
+    if "projectId" in policy.scope_json and policy.scope_json["projectId"] != project_id:
+        raise DomainError(
+            "GOAL_PLANNING_PROJECT_MISMATCH",
+            "Planning consent is restricted to a different project. Save a draft or change consent.",
+            409,
+        )
 
 
 def require_live_policy(session, policy_id, digest, *, settings=None):
@@ -47,7 +57,15 @@ def require_live_policy(session, policy_id, digest, *, settings=None):
     scope = policy.scope_json
     if (
         sha256(canonical_json(scope).encode()).hexdigest() != policy.policy_hash
-        or scope.get("schemaVersion") != "1.0"
+        # Older workers reject 1.1 rather than ignoring its project restriction.
+        or scope.get("schemaVersion") != ("1.1" if "projectId" in scope else "1.0")
+        or (
+            "projectId" in scope
+            and (
+                not isinstance(scope["projectId"], str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", scope["projectId"])
+            )
+        )
         or scope.get("profile") != "direct-v1"
         or scope["id"] != policy.id
         or scope["revision"] != policy.revision
@@ -104,6 +122,8 @@ def require_goal_consent(
         or task_input_hash(Task.model_validate(task_row.payload)) != admission.task_input_hash
     ):
         raise DomainError("GOAL_PLANNING_SCOPE_MISMATCH", "The captured goal input changed.", 409)
+    require_project_scope(policy, task_row.project_id)
+    require_project_scope(policy, task_row.payload.get("projectId"))
     context = session.get(ContextAssemblyRow, admission.context_assembly_id)
     if (
         context is None

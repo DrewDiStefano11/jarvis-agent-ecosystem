@@ -216,6 +216,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   }, [refresh])
 
   useEffect(() => {
+    if (import.meta.env.VITE_SHOWCASE) return
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
     let closed = false

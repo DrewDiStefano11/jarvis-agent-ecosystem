@@ -12,6 +12,7 @@ from app.models.goal_planning import GoalPlanningConsent, GoalPlanningLink
 class CreateGoalRequest(RequestContractModel):
     request: str = Field(min_length=3, max_length=2000)
     planningConsent: GoalPlanningConsent | None = None
+    projectId: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
     continuedFromGoalId: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$"
     )
@@ -19,6 +20,8 @@ class CreateGoalRequest(RequestContractModel):
     @model_serializer(mode="wrap")
     def preserve_draft_body(self, handler):
         result = handler(self)
+        if self.projectId is None:
+            result.pop("projectId", None)
         if self.planningConsent is None:
             result.pop("planningConsent", None)
         if self.continuedFromGoalId is None:
