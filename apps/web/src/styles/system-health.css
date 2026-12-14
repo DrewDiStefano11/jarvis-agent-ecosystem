@@ -1,5 +1,5 @@
-.system-health-page { --sys-bg:#151820; --sys-line:#353947; --sys-muted:#b9bfd2; color:#edeef7; }
-.system-health-page .page-title h1 { font-size:30px; }
+.system-health-page { --sys-bg:var(--surface); --sys-line:var(--line); --sys-muted:var(--muted); color:var(--text); }
+.system-health-page .page-title h1 { font-size:clamp(1.35rem, 1.9vw, 1.65rem); }
 .system-health-page .page-title p { color:var(--sys-muted); }
 .system-health-page p { line-height:1.55; font-size:14px; }
 .system-attention:empty { display:none; }

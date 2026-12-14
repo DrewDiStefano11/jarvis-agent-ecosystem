@@ -26,6 +26,7 @@ export function TaskIndex({ tasks, agents, approvals, identities = [], stale, lo
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState('')
   const [filtersOpen, setFiltersOpen] = useState(false)
+  const [layout, setLayout] = useState<'list' | 'kanban'>('list')
   const byTask = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks])
   const byAgent = useMemo(() => new Map(agents.map(agent => [agent.id, agent])), [agents])
   const byIdentity = useMemo(() => new Map(identities.map(identity => [identity.id, identity])), [identities])
@@ -58,6 +59,10 @@ export function TaskIndex({ tasks, agents, approvals, identities = [], stale, lo
       <div className="task-view-tabs" role="group" aria-label="Task view">{views.filter(([value]) => ['all', 'active', 'attention', 'completed'].includes(value)).map(([value, label]) => <button key={value} aria-pressed={view === value} onClick={() => filter(setView, value)}>{label}</button>)}</div>
       <label className="task-search">Search task records<input type="search" value={search} placeholder="Title, request or saved result" onChange={event => filter(setSearch, event.target.value)}/></label>
       <button className="task-filter-toggle" aria-expanded={filtersOpen} aria-controls="task-advanced-filters" onClick={() => setFiltersOpen(value => !value)}><NavIcon name="tasks"/>Filters{activeFilterCount > 0 && <span>{activeFilterCount}</span>}</button>
+      <div className="task-layout-switch" role="group" aria-label="Task layout">
+        <button type="button" aria-pressed={layout === 'list'} onClick={() => setLayout('list')}>List</button>
+        <button type="button" aria-pressed={layout === 'kanban'} onClick={() => setLayout('kanban')}>Kanban</button>
+      </div>
       <button className="task-refresh-button" disabled={refreshing} onClick={async () => { setRefreshing(true); setRefreshError(''); try { await onRefresh() } catch (error) { setRefreshError(error instanceof Error ? error.message : 'State refresh failed') } finally { setRefreshing(false) } }}><NavIcon name="activity"/>{refreshing ? 'Refreshing...' : 'Refresh state'}</button>
     </div>
     <div className="task-advanced-filters" id="task-advanced-filters" hidden={!filtersOpen}>
@@ -70,7 +75,34 @@ export function TaskIndex({ tasks, agents, approvals, identities = [], stale, lo
     {refreshError && <p className="task-index-notice" role="alert">{refreshError}</p>}
     <div className="task-index-scope"><span>{shown.length} of {filtered.length} matching task records shown · {tasks.length} loaded. Updated most recently first.</span>{(search || view !== 'all' || activeFilterCount > 0) && <button className="task-index-link" onClick={reset}>Clear filters</button>}</div>
     {!shown.length && !loading && <div className="task-index-empty"><NavIcon name="tasks"/><h2>{tasks.length ? 'No task records match these filters.' : stale || !confirmed ? 'Task records have not been confirmed.' : 'No task records are available.'}</h2><p>{tasks.length ? 'Clear a filter or try another request, identifier, or saved result.' : 'Start with a clear request. Creating it saves a task; planning and execution are separate actions.'}</p>{tasks.length > 0 && <button onClick={reset}>Reset view</button>}</div>}
-    {shown.length > 0 && <div className="task-table-frame"><table className="task-index-table" role="table" aria-label="Task record index"><thead role="rowgroup"><tr role="row">{['Request', 'Progress', 'Assignment', 'Evidence', 'Updated', 'Actions'].map(label => <th key={label} role="columnheader" scope="col">{label}</th>)}</tr></thead><tbody role="rowgroup">{shown.map(task => {
+    {shown.length > 0 && layout === 'kanban' && (
+      <div className="task-kanban-board" aria-label="Task Kanban board">
+        {[
+          { key: 'queued', title: 'Queued & Planning', items: shown.filter(t => ['queued', 'planning', 'assigned'].includes(t.status)) },
+          { key: 'active', title: 'In Progress', items: shown.filter(t => ['in_progress', 'retrying', 'waiting'].includes(t.status)) },
+          { key: 'review', title: 'Review & Blocked', items: shown.filter(t => ['waiting_for_approval', 'under_review', 'revision_requested', 'paused', 'failed'].includes(t.status)) },
+          { key: 'done', title: 'Completed', items: shown.filter(t => ['completed', 'cancelled'].includes(t.status)) },
+        ].map(col => (
+          <section className="task-kanban-col" key={col.key}>
+            <header><h3>{col.title}</h3><span>{col.items.length}</span></header>
+            <div className="task-kanban-cards">
+              {!col.items.length && <p className="muted" style={{ fontSize: '0.78rem', margin: '4px 0' }}>No tasks</p>}
+              {col.items.map(task => (
+                <button key={task.id} type="button" className="task-kanban-card" onClick={() => onInspect(task.id)}>
+                  <strong>{task.title}</strong>
+                  <div className="task-kanban-meta">
+                    <Status value={task.status} />
+                    <span>{task.priority}</span>
+                  </div>
+                  <small>{task.statusMessage.slice(0, 90)}</small>
+                </button>
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+    )}
+    {shown.length > 0 && layout === 'list' && <div className="task-table-frame"><table className="task-index-table" role="table" aria-label="Task record index"><thead role="rowgroup"><tr role="row">{['Request', 'Progress', 'Assignment', 'Evidence', 'Updated', 'Actions'].map(label => <th key={label} role="columnheader" scope="col">{label}</th>)}</tr></thead><tbody role="rowgroup">{shown.map(task => {
       const parent = byTask.get(task.parentTaskId ?? '')
       const taskPending = pendingCount(task)
       const progress = Number.isFinite(task.progress) ? Math.max(0, Math.min(100, task.progress)) : 0

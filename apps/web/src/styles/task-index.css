@@ -59,3 +59,25 @@
 .task-index-table td { padding-block:16px; }
 .task-row-secondary-actions { display:flex; align-items:center; gap:0 12px; flex-wrap:wrap; }.task-row-secondary-actions .task-secondary-action { font-size:.72rem; }
 @media(max-width:900px) { .task-index-table .task-index-row td { padding:0; }.task-row-secondary-actions { display:block; } }
+
+/* Obsidian theme alignment + Kanban board */
+.task-table-frame { border-color: var(--line); background: var(--surface); }
+.task-index-table th { background: var(--bg-elevated); color: var(--muted); }
+.task-index-table td { border-color: var(--line); }
+.task-summary-strip > button { border-color: var(--line); background: var(--surface); }
+.task-layout-switch { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 7px; overflow: hidden; }
+.task-layout-switch button { border: 0; border-radius: 0; min-height: 38px; background: var(--bg-elevated); color: var(--muted); }
+.task-layout-switch button[aria-pressed=true] { background: var(--accent-dim); color: var(--text); }
+.task-kanban-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.task-kanban-col { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; display: grid; gap: 10px; }
+.task-kanban-col header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.task-kanban-col header h3 { margin: 0; font-size: 0.82rem; color: var(--text-secondary); }
+.task-kanban-col header span { font-size: 0.75rem; color: var(--muted); }
+.task-kanban-cards { display: grid; gap: 8px; }
+.task-kanban-card { width: 100%; text-align: left !important; display: grid !important; gap: 6px; padding: 10px !important; background: var(--bg-elevated) !important; border: 1px solid var(--line) !important; border-radius: 8px !important; }
+.task-kanban-card:hover { border-color: var(--accent-border) !important; }
+.task-kanban-card strong { font-size: 0.84rem; font-weight: 550; }
+.task-kanban-card small { font-size: 0.74rem; color: var(--muted); }
+.task-kanban-meta { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 0.72rem; color: var(--muted); }
+@media(max-width: 1050px) { .task-kanban-board { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media(max-width: 620px) { .task-kanban-board { grid-template-columns: minmax(0, 1fr); } }

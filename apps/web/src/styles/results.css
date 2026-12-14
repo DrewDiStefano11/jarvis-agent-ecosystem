@@ -20,3 +20,12 @@
 .output-tools button, .library-filters input, .library-filters select { padding: 8px 12px; }
 .library-filters input { flex: 1; min-width: min(210px, 100%); }
 .library-filters select { width: auto; max-width: 100%; }
+
+.inbox-briefing { padding: 18px 20px; margin-bottom: 20px; display: grid; gap: 14px; }
+.inbox-briefing-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.inbox-briefing-head h2 { margin: 2px 0 0; font-size: 1.04rem; }
+.inbox-briefing-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.inbox-briefing-grid > div { padding: 10px 12px; border-radius: 8px; background: var(--bg-elevated); border: 1px solid var(--line); }
+.inbox-briefing-grid small { display: block; color: var(--muted); font-size: 0.74rem; }
+.inbox-briefing-grid strong { display: block; font-size: 1.35rem; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+@media(max-width: 820px) { .inbox-briefing-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
