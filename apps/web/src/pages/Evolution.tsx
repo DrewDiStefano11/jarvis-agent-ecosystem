@@ -1,206 +1,469 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { ArrowRight, ChevronDown, GitBranch } from 'lucide-react'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
 import '../styles/evolution.css'
 
-type FilterKind = 'all' | 'completed' | 'active' | 'proposed' | 'limitations'
+type FilterKind = 'all' | 'completed' | 'active' | 'proposed'
 
 interface EvolutionItem {
   id: string
-  kind: 'completed' | 'active' | 'proposed' | 'limitation'
+  kind: 'completed' | 'active' | 'proposed'
   title: string
   detail: string
   evidence: string
+  pct: number
+  source: string
   taskId?: string
 }
 
-const capabilityTracks = [
-  { name: 'Conversational AI OS Workspace', pct: 88, detail: 'ChatGPT/Claude-style Home, multi-ring Intelligence Orb, streaming/steering UX' },
-  { name: 'Linear-Style Projects Studio', pct: 86, detail: 'Directory rail, completion ring, Board/List views, roadmap progress strip' },
-  { name: 'Workforce Coordination & Topology', pct: 82, detail: 'Hierarchy graph, utilization charts, boundary isolation between runtime & demo' },
-  { name: 'Infrastructure & Outbox Recovery', pct: 92, detail: 'Replay-safe event outbox, lease fencing, topology & resource gauges' },
-  { name: 'Knowledge Graph Visualization', pct: 64, detail: 'Obsidian graph/hierarchy/timeline ready; vector/embedding backend deferred' },
-  { name: 'Zero-Cost Provider Routing', pct: 78, detail: 'Strict $0.00 ceiling, DPAPI key encryption, personal free-tier acceptance' },
+interface CapabilityTrack {
+  id: string
+  shortLabel: string
+  name: string
+  pct: number
+  detail: string
+}
+
+const capabilityTracks: CapabilityTrack[] = [
+  { id: 'home', shortLabel: 'HOME AI', name: 'Conversational AI OS', pct: 88, detail: 'ChatGPT/Claude-style Home, holographic IntelligenceCore, streaming/steering UX' },
+  { id: 'projects', shortLabel: 'PROJECTS', name: 'Projects Studio', pct: 86, detail: 'Portfolio Constellation orbit, 4-stage Roadmap Ribbon, Board/List inspector' },
+  { id: 'workforce', shortLabel: 'AGENTS', name: 'Workforce Mesh', pct: 82, detail: 'Constellation topology, 10 distinct operator medallions, runtime vs demo isolation' },
+  { id: 'system', shortLabel: 'SYSTEM', name: 'Outbox & Recovery', pct: 92, detail: 'Replay-safe event outbox, lease fencing, control-plane mesh & gauges' },
+  { id: 'memory', shortLabel: 'MEMORY', name: 'Knowledge Graph', pct: 64, detail: 'Obsidian Neural Constellation explorer; dedicated open-source backend deferred' },
+  { id: 'routing', shortLabel: 'ROUTING', name: 'Zero-Cost Router', pct: 78, detail: 'Strict $0.00 ceiling, DPAPI key boundary, personal free-tier acceptance' },
 ]
 
 const proposedRoadmap: EvolutionItem[] = [
   {
     id: 'prop-sched',
     kind: 'proposed',
-    title: 'Natural-language recurring schedules & standing scope grants',
-    detail: 'Proposed next milestone: wire cron expression persistence cleanly to native worker leases with revocable per-project caps.',
+    title: 'Natural-language recurring schedules',
+    detail: 'Proposed next milestone: wire cron expression persistence to native worker leases with revocable per-project caps.',
     evidence: 'Proposed objective · Not yet implemented',
+    pct: 0,
+    source: 'Roadmap proposal',
   },
   {
     id: 'prop-memory',
     kind: 'proposed',
-    title: 'Dedicated open-source local memory engine integration',
-    detail: 'Connect semantic retrieval and consolidation cleanly behind the Memory graph provenance interface in a future campaign.',
+    title: 'Open-source memory engine bridge',
+    detail: 'Connect local semantic retrieval and consolidation cleanly behind the Memory graph provenance interface in a future campaign.',
     evidence: 'Deferred to future memory campaign',
+    pct: 0,
+    source: 'Future integration boundary',
   },
   {
     id: 'prop-host',
     kind: 'proposed',
-    title: 'Permanent host activation & Hyper-V containment verification',
+    title: 'Permanent host & Hyper-V acceptance',
     detail: 'Separate infrastructure campaign for physical host onboarding and production credential enrollment.',
     evidence: 'Out of current remote showcase scope',
+    pct: 0,
+    source: 'Excluded infrastructure scope',
   },
 ]
 
-const knownLimitations: EvolutionItem[] = [
+const knownLimitations = [
   {
     id: 'lim-voice',
-    kind: 'limitation',
     title: 'Realtime voice interface intentionally excluded',
     detail: 'Conversation contracts preserve text-first modularity so future speech pipelines can attach without rewriting state.',
-    evidence: 'Scope boundary',
   },
   {
     id: 'lim-preview',
-    kind: 'limitation',
     title: 'Remote showcase preview uses read-only fixtures',
     detail: 'Preview deployment displays isolated demonstration telemetry and disables mutating actions cleanly.',
-    evidence: 'Safety boundary',
   },
   {
     id: 'lim-billing',
-    kind: 'limitation',
     title: 'Zero paid cloud inference allowed ($0.00 cap)',
     detail: 'Paid billing endpoints remain strictly blocked; only free-tier personal quotas or local host runtime are permitted.',
-    evidence: 'Policy guardrail',
   },
 ]
 
+function radarVertex(angleDeg: number, ratio: number, cx = 64, cy = 56, maxR = 38) {
+  const rad = ((angleDeg - 90) * Math.PI) / 180
+  return {
+    x: cx + Math.cos(rad) * maxR * ratio,
+    y: cy + Math.sin(rad) * maxR * ratio,
+  }
+}
+
 export function Evolution() {
-  const { tasks, system, selectTask } = useAppStore()
+  const { tasks, system, demoPulse, selectTask } = useAppStore()
   const [filter, setFilter] = useState<FilterKind>('all')
+  const [selectedId, setSelectedId] = useState<string>('')
+  const [activeTrackIdx, setActiveTrackIdx] = useState(0)
+  const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
 
-  const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
-  const confirmedItems: EvolutionItem[] = platformTasks.map(task => ({
-    id: `task-${task.id}`,
-    kind: task.status === 'completed' ? 'completed' : 'active',
-    title: task.title,
-    detail: task.result ?? task.description,
-    evidence: `Confirmed task · ${task.status.replaceAll('_', ' ')} (${task.progress}%)`,
-    taskId: task.id,
-  }))
+  const confirmedItems = useMemo<EvolutionItem[]>(() => {
+    const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
+    const mapped: EvolutionItem[] = platformTasks.map(task => ({
+      id: `task-${task.id}`,
+      kind: task.status === 'completed' ? 'completed' : 'active',
+      title: task.title,
+      detail: task.result ?? task.description,
+      evidence: `Confirmed task · ${task.status.replaceAll('_', ' ')} (${task.progress}%)`,
+      pct: task.progress,
+      source: 'Native jarvis-platform task',
+      taskId: task.id,
+    }))
+    if (!mapped.some(m => m.kind === 'completed')) {
+      mapped.unshift({
+        id: 'baseline-pr198',
+        kind: 'completed',
+        title: 'PR #198 Verified Baseline Kernel',
+        detail: 'Approved main integration baseline with all 11 CI checks green prior to PR #199 UX campaign.',
+        evidence: 'Confirmed main integration · PR #198',
+        pct: 100,
+        source: 'GitHub PR #198 baseline',
+      })
+    }
+    return mapped
+  }, [tasks])
 
-  const allItems = [...confirmedItems, ...proposedRoadmap, ...knownLimitations]
-  const visible = allItems.filter(item => {
-    if (filter === 'all') return true
-    if (filter === 'limitations') return item.kind === 'limitation'
-    return item.kind === filter
-  })
+  const allItems = useMemo(() => [...confirmedItems, ...proposedRoadmap], [confirmedItems])
+  const completedStage = confirmedItems.filter(i => i.kind === 'completed').slice(0, 3)
+  const activeStage = confirmedItems.filter(i => i.kind === 'active').slice(0, 3)
+  const proposedStage = proposedRoadmap.slice(0, 3)
 
+  const stageItems = useMemo(
+    () => [...completedStage, ...activeStage, ...proposedStage],
+    [completedStage, activeStage, proposedStage],
+  )
+
+  const selectedItem = allItems.find(i => i.id === selectedId) ?? activeStage[0] ?? stageItems[0]
   const completedCount = confirmedItems.filter(i => i.kind === 'completed').length
   const activeCount = confirmedItems.filter(i => i.kind === 'active').length
+  const activeTrack = capabilityTracks[activeTrackIdx] ?? capabilityTracks[0]!
+  const avgMaturity = Math.round(capabilityTracks.reduce((s, t) => s + t.pct, 0) / capabilityTracks.length)
+
+  const radarPolygon = capabilityTracks
+    .map((track, idx) => {
+      const pt = radarVertex(idx * 60, track.pct / 100)
+      return `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`
+    })
+    .join(' ')
+
+  const animateFlow = !isShowcase || Boolean(demoPulse)
+
+  function nodePositions(count: number, colX: number) {
+    const startY = count === 1 ? 136 : count === 2 ? 92 : 52
+    const stepY = count === 2 ? 96 : 82
+    return Array.from({ length: count }, (_, idx) => ({ x: colX, y: startY + idx * stepY }))
+  }
+
+  const col1Pos = nodePositions(completedStage.length, 24)
+  const col2Pos = nodePositions(activeStage.length, 294)
+  const col3Pos = nodePositions(proposedStage.length, 564)
+
+  const isDimmed = (kind: EvolutionItem['kind']) => filter !== 'all' && filter !== kind
 
   return (
-    <div className="evolution-page">
-      <header className="page-title">
-        <div>
-          <p className="eyebrow">System development &amp; capability growth</p>
-          <h1>Evolution</h1>
-          <p>Tracks Jarvis platform engineering milestones, capability maturity, and explicit boundary limitations.</p>
+    <div className="evolution-workspace">
+      <header className="evo-command-bar">
+        <div className="evo-bar-left">
+          <div>
+            <p className="eyebrow">System development &amp; capability growth</p>
+            <h1>Evolution</h1>
+          </div>
+          <span className="evo-baseline-pill"><i aria-hidden="true" /> PR #198 → PR #199 Active</span>
         </div>
-        <Link to="/projects?id=jarvis-platform" className="secondary">Open Platform Project →</Link>
+
+        <nav className="evo-tabs" aria-label="Filter evolution records">
+          {(['all', 'completed', 'active', 'proposed'] as FilterKind[]).map(kind => (
+            <button key={kind} type="button" aria-pressed={filter === kind} onClick={() => setFilter(kind)}>
+              {kind === 'all' ? 'All' : kind[0]!.toUpperCase() + kind.slice(1)}
+            </button>
+          ))}
+        </nav>
+
+        <div className="evo-bar-right">
+          <span className="evo-chip">{completedCount} verified · {activeCount} active · $0.00</span>
+          <Link to="/projects?id=jarvis-platform" className="evo-project-link">Platform →</Link>
+        </div>
       </header>
 
-      <section className="evo-scorecard" aria-label="Evolution summary">
-        <div className="evo-stat">
-          <span>Confirmed Completed</span>
-          <strong>{completedCount}</strong>
-          <small>Verified jarvis-platform milestones</small>
-        </div>
-        <div className="evo-stat">
-          <span>Active Development</span>
-          <strong>{activeCount}</strong>
-          <small>In progress or queued on PR #199</small>
-        </div>
-        <div className="evo-stat">
-          <span>Baseline Integration</span>
-          <strong>PR #198</strong>
-          <small>11 main CI checks green before branch</small>
-        </div>
-        <div className="evo-stat">
-          <span>Cost Policy Boundary</span>
-          <strong>$0.00</strong>
-          <small>{system?.environment ?? 'local'} · zero-cost enforced</small>
-        </div>
-      </section>
+      <div className="evo-workspace-grid">
+        <div className="evo-left-stage">
+          <section className="evo-dag-stage" aria-label="Capability and milestone trajectory graph">
+            <div className="evo-dag-head">
+              <div className="evo-dag-head-title">
+                <GitBranch size={15} color="#a78bfa" />
+                <span>Capability &amp; Milestone Trajectory</span>
+              </div>
+              <div className="evo-dag-legend">
+                <span><i style={{ background: '#34d399' }} /> Confirmed completed</span>
+                <span><i style={{ background: '#a78bfa' }} /> Active PR #199</span>
+                <span><i style={{ border: '1.5px dashed #fbbf24', background: 'transparent' }} /> Proposed horizon</span>
+              </div>
+            </div>
 
-      <section className="evo-caps-panel" aria-label="Capability maturity matrix">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 10 }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1rem' }}>Capability Growth Matrix</h2>
-            <p className="muted" style={{ margin: '3px 0 0', fontSize: '0.8rem' }}>Relative completeness across Jarvis OS subsystems</p>
-          </div>
-          <span className="status status-completed">PR #199 Draft Active</span>
-        </div>
-        <div className="evo-caps-grid">
-          {capabilityTracks.map(track => (
-            <div className="evo-cap-card" key={track.name}>
-              <div className="evo-cap-head">
-                <strong>{track.name}</strong>
-                <span>{track.pct}%</span>
+            <div className="evo-dag-svg-wrap">
+              <svg className="evo-dag-svg" viewBox="0 0 820 302" role="img" aria-label="Interactive Jarvis system evolution trajectory">
+                <defs>
+                  <pattern id="evoGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+                    <path d="M 24 0 L 0 0 0 24" fill="none" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
+                  </pattern>
+                </defs>
+                <rect width="820" height="302" fill="url(#evoGrid)" pointerEvents="none" />
+
+                {/* Column Header Pills */}
+                {[
+                  { x: 24, label: 'BASELINE & VERIFIED', accent: '#34d399' },
+                  { x: 294, label: 'ACTIVE WORK (PR #199)', accent: '#a78bfa' },
+                  { x: 564, label: 'PROPOSED NEXT HORIZON', accent: '#fbbf24' },
+                ].map(hdr => (
+                  <g key={hdr.label} transform={`translate(${hdr.x} 8)`} pointerEvents="none">
+                    <rect width="230" height="26" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.08)" />
+                    <circle cx="14" cy="13" r="3.5" fill={hdr.accent} />
+                    <text x="25" y="16.5" fill="#cbd5e1" fontSize="9.8" fontWeight="650" letterSpacing="0.06em" fontFamily="var(--font-mono)">
+                      {hdr.label}
+                    </text>
+                  </g>
+                ))}
+
+                {/* Dependency Bezier Edges: Verified -> Active */}
+                {col1Pos.map((p1, i) =>
+                  col2Pos.map((p2, j) => {
+                    const fromY = p1.y + 32
+                    const toY = p2.y + 32
+                    const pathD = `M ${p1.x + 230} ${fromY} C ${p1.x + 264} ${fromY}, ${p2.x - 34} ${toY}, ${p2.x} ${toY}`
+                    const isHot = (i === j || i === 0) && (filter === 'all' || filter === 'completed' || filter === 'active')
+                    return (
+                      <g key={`v-a-${i}-${j}`} pointerEvents="none">
+                        <path d={pathD} fill="none" stroke={isHot ? '#34d399' : 'rgba(255,255,255,0.12)'} strokeWidth={isHot ? 1.5 : 0.9} strokeOpacity={isHot ? 0.52 : 0.2} />
+                        {isHot && animateFlow && i === j && (
+                          <circle r="2.5" fill="#34d399">
+                            <animateMotion dur="2.6s" begin={`${i * 0.4}s`} repeatCount="indefinite" path={pathD} />
+                          </circle>
+                        )}
+                      </g>
+                    )
+                  }),
+                )}
+
+                {/* Dependency Bezier Edges: Active -> Proposed (Dashed!) */}
+                {col2Pos.map((p2, i) =>
+                  col3Pos.map((p3, j) => {
+                    const fromY = p2.y + 32
+                    const toY = p3.y + 32
+                    const pathD = `M ${p2.x + 230} ${fromY} C ${p2.x + 264} ${fromY}, ${p3.x - 34} ${toY}, ${p3.x} ${toY}`
+                    const isHot = i === j && (filter === 'all' || filter === 'proposed')
+                    return (
+                      <path
+                        key={`a-p-${i}-${j}`}
+                        d={pathD}
+                        fill="none"
+                        stroke={isHot ? '#a78bfa' : 'rgba(255,255,255,0.12)'}
+                        strokeWidth={isHot ? 1.4 : 0.9}
+                        strokeOpacity={isHot ? 0.56 : 0.18}
+                        strokeDasharray="4 4"
+                        pointerEvents="none"
+                      />
+                    )
+                  }),
+                )}
+
+                {/* Render Stage Nodes */}
+                {[
+                  ...completedStage.map((item, idx) => ({ item, pos: col1Pos[idx]! })),
+                  ...activeStage.map((item, idx) => ({ item, pos: col2Pos[idx]! })),
+                  ...proposedStage.map((item, idx) => ({ item, pos: col3Pos[idx]! })),
+                ].map(({ item, pos }) => {
+                  const isSelected = selectedItem?.id === item.id
+                  const accent = item.kind === 'completed' ? '#34d399' : item.kind === 'active' ? '#a78bfa' : '#fbbf24'
+                  const shortTitle = item.title.length > 26 ? `${item.title.slice(0, 24)}…` : item.title
+                  const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${item.pct}% · ${item.kind}`
+                  return (
+                    <g
+                      key={item.id}
+                      className={`evo-node-group${isDimmed(item.kind) ? ' is-dimmed' : ''}`}
+                      transform={`translate(${pos.x} ${pos.y})`}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Inspect evolution milestone ${item.title}`}
+                      onClick={() => setSelectedId(item.id)}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          setSelectedId(item.id)
+                        }
+                      }}
+                    >
+                      <rect
+                        width="230"
+                        height="64"
+                        rx="12"
+                        fill={isSelected ? 'rgba(28, 28, 48, 0.98)' : 'rgba(15, 16, 28, 0.94)'}
+                        stroke={isSelected ? accent : 'rgba(255,255,255,0.11)'}
+                        strokeWidth={isSelected ? 1.8 : 1}
+                        strokeDasharray={item.kind === 'proposed' ? '5 4' : undefined}
+                      />
+                      <rect width="230" height="64" rx="12" fill="transparent" />
+
+                      {/* Status/Progress Mini Ring */}
+                      <g transform="translate(27 32)">
+                        <circle r="15" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="3.2" strokeDasharray={item.kind === 'proposed' ? '3 3' : undefined} />
+                        {item.kind !== 'proposed' && (
+                          <circle
+                            r="15"
+                            fill="none"
+                            stroke={accent}
+                            strokeWidth="3.2"
+                            strokeLinecap="round"
+                            pathLength="100"
+                            strokeDasharray={`${item.pct} 100`}
+                            transform="rotate(-90)"
+                          />
+                        )}
+                        <text x="0" y="3.5" textAnchor="middle" fill="#eef0f6" fontSize="8.8" fontWeight="700" fontFamily="var(--font-mono)">
+                          {item.kind === 'proposed' ? 'PLAN' : `${item.pct}%`}
+                        </text>
+                      </g>
+
+                      <text x="52" y="28" fill="#eef0f6" fontSize="11.5" fontWeight="600" fontFamily="var(--font-sans)">
+                        {shortTitle}
+                      </text>
+                      <text x="52" y="45" fill={accent} fontSize="10" fontFamily="var(--font-mono)">
+                        {subText}
+                      </text>
+                    </g>
+                  )
+                })}
+              </svg>
+            </div>
+          </section>
+
+          {/* Bottom Hexagon Capability Maturity Radar & Subsystem Breakdown */}
+          <section className="evo-bottom-strip" aria-label="Capability maturity matrix">
+            <div className="evo-radar-card">
+              <svg className="evo-radar-svg" viewBox="0 0 128 112" role="img" aria-label="6-axis capability maturity radar">
+                {[0.35, 0.68, 1].map(scale => (
+                  <polygon
+                    key={scale}
+                    points={capabilityTracks.map((_, idx) => {
+                      const pt = radarVertex(idx * 60, scale)
+                      return `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`
+                    }).join(' ')}
+                    fill="none"
+                    stroke="rgba(255,255,255,0.08)"
+                    strokeWidth="0.9"
+                  />
+                ))}
+                {capabilityTracks.map((_, idx) => {
+                  const pt = radarVertex(idx * 60, 1)
+                  return <line key={idx} x1="64" y1="56" x2={pt.x} y2={pt.y} stroke="rgba(255,255,255,0.07)" strokeWidth="0.8" />
+                })}
+                <polygon points={radarPolygon} fill="rgba(139, 92, 246, 0.25)" stroke="#a78bfa" strokeWidth="1.6" />
+                {capabilityTracks.map((track, idx) => {
+                  const pt = radarVertex(idx * 60, track.pct / 100)
+                  const isHot = idx === activeTrackIdx
+                  return (
+                    <circle
+                      key={track.id}
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={isHot ? 4 : 2.6}
+                      fill={isHot ? '#34d399' : '#c4b5fd'}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => setActiveTrackIdx(idx)}
+                    />
+                  )
+                })}
+              </svg>
+              <div className="evo-radar-summary">
+                <span>Maturity Index</span>
+                <strong>{avgMaturity}%</strong>
+                <small>6 Jarvis OS subsystems tracked across PR #199</small>
+              </div>
+            </div>
+
+            <div className="evo-cap-detail-card">
+              <div className="evo-cap-pills-row" role="tablist" aria-label="Capability subsystem selector">
+                {capabilityTracks.map((track, idx) => (
+                  <button
+                    key={track.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={idx === activeTrackIdx}
+                    className={`evo-cap-pill${idx === activeTrackIdx ? ' is-active' : ''}`}
+                    onClick={() => setActiveTrackIdx(idx)}
+                  >
+                    {track.shortLabel} · {track.pct}%
+                  </button>
+                ))}
+              </div>
+              <div className="evo-cap-active-row">
+                <strong>{activeTrack.name}</strong>
+                <span>{activeTrack.pct}% mature</span>
               </div>
               <div className="evo-cap-track" aria-hidden="true">
-                <div className="evo-cap-fill" style={{ width: `${track.pct}%` }} />
+                <div className="evo-cap-fill" style={{ width: `${activeTrack.pct}%` }} />
               </div>
-              <small>{track.detail}</small>
+              <p className="evo-cap-desc">{activeTrack.detail}</p>
             </div>
-          ))}
+          </section>
         </div>
-      </section>
 
-      <div className="evo-split">
-        <section className="evo-caps-panel" aria-label="System evolution timeline">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-            <h2 style={{ margin: 0, fontSize: '1rem' }}>Development Timeline &amp; Roadmap</h2>
-            <div className="evo-tabs" role="group" aria-label="Filter evolution records">
-              {(['all', 'completed', 'active', 'proposed', 'limitations'] as FilterKind[]).map(kind => (
-                <button key={kind} type="button" aria-pressed={filter === kind} onClick={() => setFilter(kind)}>
-                  {kind === 'all' ? 'All' : kind === 'limitations' ? 'Limitations' : kind[0]!.toUpperCase() + kind.slice(1)}
+        {/* Right Contextual Milestone & Evidence Inspector */}
+        <aside className="evo-inspector" aria-label="Milestone and evidence inspector">
+          <div className="evo-insp-eyebrow">
+            <span>Milestone Inspector</span>
+            <span>{system?.environment ?? 'preview'}</span>
+          </div>
+
+          {selectedItem && (
+            <>
+              <h2 className="evo-insp-title">{selectedItem.title}</h2>
+              <div className="evo-insp-badges">
+                <span className={`evo-origin-tag is-${selectedItem.kind === 'completed' ? 'verified' : selectedItem.kind}`}>
+                  {selectedItem.kind === 'completed'
+                    ? 'Confirmed Verified'
+                    : selectedItem.kind === 'active'
+                      ? 'Active Implementation'
+                      : 'Proposed · Not Yet Built'}
+                </span>
+                <Status
+                  value={selectedItem.kind === 'completed' ? 'completed' : selectedItem.kind === 'active' ? 'in_progress' : 'queued'}
+                />
+              </div>
+
+              <p className="evo-insp-detail">{selectedItem.detail}</p>
+
+              <div className="evo-evidence-card">
+                <div className="evo-kv-row"><span>Evidence</span><strong>{selectedItem.evidence}</strong></div>
+                <div className="evo-kv-row"><span>Source</span><strong>{selectedItem.source}</strong></div>
+                <div className="evo-kv-row"><span>Completion</span><strong>{selectedItem.kind === 'proposed' ? 'Unstarted' : `${selectedItem.pct}%`}</strong></div>
+                <div className="evo-kv-row"><span>Cost policy</span><strong>$0.00 / mo ceiling</strong></div>
+              </div>
+
+              {selectedItem.taskId && (
+                <button type="button" className="evo-task-cta" onClick={() => selectTask(selectedItem.taskId!)}>
+                  <span>Inspect Native Task</span>
+                  <ArrowRight size={14} />
                 </button>
-              ))}
-            </div>
-          </div>
+              )}
+            </>
+          )}
 
-          <div className="evo-timeline">
-            {visible.map(item => (
-              <article className={`evo-entry kind-${item.kind}`} key={item.id}>
-                <div className="evo-entry-head">
-                  <strong>{item.title}</strong>
-                  <Status value={item.kind === 'completed' ? 'completed' : item.kind === 'active' ? 'in_progress' : item.kind === 'limitation' ? 'paused' : 'queued'} />
-                </div>
-                <p>{item.detail}</p>
-                <div className="evo-entry-foot">
-                  <span>{item.evidence}</span>
-                  {item.taskId && (
-                    <button type="button" className="link-button" onClick={() => selectTask(item.taskId!)}>
-                      Inspect task →
-                    </button>
-                  )}
-                </div>
-              </article>
-            ))}
-          </div>
-        </section>
-
-        <div className="evo-side-stack">
-          <section className="evo-caps-panel" aria-label="Known system limitations">
-            <h2 style={{ margin: 0, fontSize: '1rem' }}>Known Boundaries &amp; Exclusions</h2>
-            <div className="evo-limit-list">
+          <details className="evo-boundaries-drawer">
+            <summary>
+              <span>Known Boundaries &amp; Exclusions ({knownLimitations.length})</span>
+              <ChevronDown size={14} />
+            </summary>
+            <div className="evo-boundaries-list">
               {knownLimitations.map(limit => (
-                <div className="evo-limit-item" key={limit.id}>
+                <div className="evo-boundary-item" key={limit.id}>
                   <strong>{limit.title}</strong>
                   <small>{limit.detail}</small>
                 </div>
               ))}
             </div>
-          </section>
-        </div>
+          </details>
+        </aside>
       </div>
     </div>
   )
