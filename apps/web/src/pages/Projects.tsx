@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { ActionDrawer } from '../components/ActionDrawer'
+import { AgentAvatar } from '../components/AgentAvatar'
 import { NavIcon } from '../components/NavIcon'
 import { SelectMenu } from '../components/SelectMenu'
 import { Status } from '../components/Status'
@@ -360,7 +361,7 @@ export function Projects() {
                                 return agent
                                   ? (
                                     <button key={agentId} type="button" className="projects-agent-pill" onClick={() => selectAgent(agentId)}>
-                                      <span className="agent-avatar" aria-hidden="true">{agent.name[0]}</span>
+                                      <AgentAvatar id={agentId} name={agent.name} size="xs" />
                                       {agent.name}
                                     </button>
                                   )
@@ -382,7 +383,7 @@ export function Projects() {
                     {assignedAgentList.map(agent => (
                       <button key={agent.id} type="button" className="projects-agent-row" onClick={() => selectAgent(agent.id)}>
                         <span className="projects-agent-identity">
-                          <span className="agent-avatar agent-avatar-lg" aria-hidden="true">{agent.name[0]}</span>
+                          <AgentAvatar id={agent.id} name={agent.name} size="sm" active={!['idle', 'offline', 'completed'].includes(agent.status)} />
                           <span><strong>{agent.name}</strong><small>{agent.role}</small></span>
                         </span>
                         <Status value={agent.status} />

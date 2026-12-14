@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -15,7 +15,8 @@
   5. `60ced0f` — Fix CI smoke compatibility, polish visual layout, and update campaign ledger
   6. `dcaefff` — Second-round visual overhaul: `motion` transitions, custom `SelectMenu`, full-height Home & Linear Projects Studio, conversational autonomy & task steering
   7. `7bccefc` — Polish premium AI OS UI, Projects studio, and showcase demo data
-  8. *(current commit)* — Redesign Agents, System, Resources/AI Providers, Analytics, Evolution, Business Lab, Memory, and 10-agent showcase + live demo toggle
+  8. `a452ddc` — Redesign Agents, System, Resources/AI Providers, Analytics, Evolution, Business Lab, Memory, and 10-agent showcase + live demo toggle
+  9. *(current commit)* — Shared `AgentAvatar` visual identities across workspace, `Inbox`/`Library`/`Activity`/`Settings` redesigns with progressive disclosure, and tightened desktop viewport fit
 
 ## Completed Milestones
 
@@ -42,6 +43,11 @@
    - **Evolution (`/evolution` — `Evolution.tsx`, `evolution.css`)**: Capability Growth Matrix (6 tracks), filterable Development Timeline & Roadmap separating confirmed `jarvis-platform` milestones from proposed work and known limitations.
    - **Business Lab (`BusinessLab.tsx`, `business-lab.css`) & Memory (`Memory.tsx`, `memory.css`)**: Venture Pipeline summary strip, Priority vs. Progress 2D SVG Scatter chart, Financial & Capital Boundaries card (`$0.00` ceiling/actual separation), and wider `1040×560` Memory graph with animated highlight flow.
    - **Expanded 10-Agent Showcase & Live Demo Pulse (`showcase.ts`, `AppStore.tsx`, `App.tsx`)**: 4 departments, **10 hierarchical agents** (`jarvis`, `atlas`, `forge`, `scout`, `venture`, `sentinel`, `pulse`, `nova`, `archive`, `ledger`), 10 runtime identities, 19+ tasks across 5 projects, 20 audit events over 12 days, and an opt-in topbar `"Live demo"` toggle (`false` by default) to animate showcase task/agent progress cleanly in client state.
+7. **Agent Identities, Remaining Tabs (`Inbox`, `Library`, `Activity`, `Settings`) & Viewport Fit**:
+   - **Shared Agent Visual Identity System (`AgentAvatar.tsx`, `design-system.css`)**: Created `agentVisual` + `<AgentAvatar />` with bespoke Lucide icons, color gradients, and glowing active state for all 10 operators (`jarvis`, `atlas`, `forge`, `scout`, `venture`, `sentinel`, `pulse`, `nova`, `archive`, `ledger`) plus deterministic fallback hashing, applied consistently across `Agents`, `Projects`, `Audit` (`Activity`), `Inbox`, and `Library`.
+   - **Inbox & Library (`Inbox.tsx`, `Library.tsx`, `results.css`, `PlanningOutput.tsx`)**: Replaced stacked cards on `Inbox` with an SVG **Operational Triage Pulse** banner and a **Split-Pane Decision Triage Studio** using compact progressive disclosure (`PlanningOutput compact` collapses secondary Analysis/Risks/Assumptions/Missing sections); redesigned `Library` into a **Knowledge Gallery & Inspector** with type badges (`MD`/`JSON`), operator emblems, collapsible SHA-256 provenance receipts, and a sticky right-hand artifact inspector.
+   - **Activity (`Audit.tsx`, `activity.css`) & Settings (`Settings.tsx`, `settings.css`)**: Added an **Event Velocity Sparkline & Quick Category Filter Strip** and semantic row accents + `AgentAvatar` badges to `Audit` while keeping all `ol.activity-list` and copy contracts intact; built a segmented **Settings** workspace (`/settings`) wired to live `comfortable`/`compact` UI density persistence, autonomy guardrails, zero-cost status, and links to `/runtime`, `/system`, `/approvals`, `/models`, and `/inbox`.
+   - **Desktop Viewport Fit (`system-health.css`, `agents-workspace.css`, `analytics.css`, `evolution.css`)**: Switched System resource gauges to compact horizontal cards, capped topology SVG height (`224px`), expanded System health grid to 3 columns above `1180px`, and tightened Agents/Analytics/Evolution rhythm so hero graphics fit cleanly above the fold.
 
 ## Verified Evidence (Current Head)
 
@@ -52,7 +58,7 @@
   - `JARVIS_SMOKE_HOME=true python scripts/smoke-local-planning.py`: passed.
   - `JARVIS_SMOKE_BROWSER=true python scripts/smoke-local-planning.py`: passed.
 - **Playwright Visual Verification**:
-  - Inspected `1280×800`, `1440×900`, and `1920×1080` across Home, Projects, Agents, System, Memory, Tasks Kanban, Inbox, Library, Mission Control, Analytics (`/analytics`), Evolution (`/evolution`), AI providers (`/models`), and Business Lab (`/lab`) (`0` page/console errors, `0` horizontal overflows), and compared Agents and System directly against their generated visual targets.
+  - Inspected `1280×800`, `1440×900`, and `1920×1080` across Home, Projects, Agents, System, Memory, Tasks Kanban, Inbox, Library, Activity (`/audit`), Settings (`/settings`), Mission Control, Analytics (`/analytics`), Evolution (`/evolution`), AI providers (`/models`), and Business Lab (`/lab`) (`0` page/console errors, `0` horizontal overflows), verifying above-the-fold fit, distinct agent emblems, and progressive disclosure.
 
 ## Next Continuation Priorities
 

@@ -32,6 +32,7 @@ export const navigationGroups = [
       { to: '/system', label: 'System', icon: 'system', mobile: false },
       { to: '/runtime', label: 'Planning', icon: 'planning', mobile: true },
       { to: '/office', label: 'Office', icon: 'office', mobile: false },
+      { to: '/settings', label: 'Settings', icon: 'sliders', mobile: false },
     ],
   },
 ] as const

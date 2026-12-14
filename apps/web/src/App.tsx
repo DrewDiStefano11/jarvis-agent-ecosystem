@@ -25,6 +25,7 @@ const System = lazy(() => import('./pages/System').then(module => ({ default: mo
 const Models = lazy(() => import('./pages/Models').then(module => ({ default: module.Models })))
 const Runtime = lazy(() => import('./pages/Runtime').then(module => ({ default: module.Runtime })))
 const Office = lazy(() => import('./pages/Office').then(module => ({ default: module.Office })))
+const Settings = lazy(() => import('./pages/Settings').then(module => ({ default: module.Settings })))
 
 const routeTitles: Record<string, string> = Object.fromEntries(links.map(link => [link.to, link.label]))
 const pinKey = 'jarvis.navigation.pins.v1'
@@ -225,6 +226,7 @@ export default function App() {
                   <Route path="/office" element={<Suspense fallback={<p>Loading office…</p>}><Office /></Suspense>} />
                   <Route path="/system" element={<System />} />
                   <Route path="/models" element={<Models />} />
+                  <Route path="/settings" element={<Settings />} />
                   <Route path="*" element={<NotFound />} />
                 </Routes>
               </Suspense>

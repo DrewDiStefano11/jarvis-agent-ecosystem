@@ -5,7 +5,7 @@
   --sys-muted: var(--muted);
   color: var(--text);
   display: grid;
-  gap: 18px;
+  gap: 14px;
 }
 .system-health-page .page-title {
   margin-bottom: 0;
@@ -68,9 +68,9 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 12px 32px rgba(0, 0, 0, 0.28);
-  padding: 18px 20px;
+  padding: 14px 18px;
   display: grid;
-  gap: 14px;
+  gap: 10px;
 }
 .sys-panel-head {
   display: flex;
@@ -94,8 +94,8 @@
 .sys-topology-canvas svg {
   width: 100%;
   height: auto;
-  min-height: 250px;
-  max-height: 295px;
+  min-height: 205px;
+  max-height: 224px;
   display: block;
 }
 .sys-flow-edge {
@@ -140,22 +140,23 @@
   gap: 12px;
 }
 .sys-gauge-card {
-  padding: 16px 18px;
+  padding: 12px 16px;
   border-radius: var(--radius);
   background: linear-gradient(180deg, rgba(22, 22, 36, 0.92), rgba(14, 14, 24, 0.96));
   border: 1px solid var(--line);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  display: grid;
-  justify-items: center;
-  text-align: center;
-  gap: 8px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  text-align: left;
 }
 .sys-gauge-card > span { font-size: 0.8rem; font-weight: 550; color: var(--text-secondary); }
 .sys-gauge-card > small { font-size: 0.72rem; color: var(--muted); }
 .sys-gauge-ring {
   position: relative;
-  width: 78px;
-  height: 78px;
+  width: 58px;
+  height: 58px;
+  flex-shrink: 0;
 }
 .sys-gauge-ring svg { width: 100%; height: 100%; display: block; }
 .sys-gauge-ring strong {
@@ -163,7 +164,7 @@
   inset: 0;
   display: grid;
   place-items: center;
-  font-size: 0.96rem;
+  font-size: 0.8rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--text);
@@ -224,7 +225,8 @@
 .system-attention p { margin:10px 0; }
 .system-command-message,.system-command-error { padding:12px 16px; border:1px solid var(--sys-line); border-radius:8px; background:var(--sys-bg); }
 .system-command-error { border-color:#ae7463; color:#ffd0b8; }
-.system-health-layout { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(0,1fr); gap:16px; align-items:start; }
+.system-health-layout { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:14px; align-items:start; }
+@media(max-width:1180px) { .system-health-layout { grid-template-columns:repeat(2, minmax(0,1fr)); } }
 .system-health-panel {
   min-width:0;
   border:1px solid var(--sys-line);

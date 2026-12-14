@@ -1,9 +1,9 @@
 /* Evolution — Jarvis System Self-Development, Capability Growth & Limitations */
 .evolution-page {
-  max-width: 1240px;
+  max-width: 1360px;
   margin: 0 auto;
   display: grid;
-  gap: 20px;
+  gap: 14px;
   min-width: 0;
 }
 .evolution-page .page-title { margin-bottom: 0; }

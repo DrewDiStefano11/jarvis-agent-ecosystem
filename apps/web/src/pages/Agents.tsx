@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { AgentAvatar, agentVisual } from '../components/AgentAvatar'
 import { useAppStore } from '../state/AppStore'
 import { Progress, Status } from '../components/Status'
 import { IdentityWorkforce } from '../components/IdentityWorkforce'
@@ -9,7 +10,7 @@ import '../styles/agents-workspace.css'
 
 type MetricMode = 'reliability' | 'completion' | 'workload'
 
-function ReliabilityRing({ pct }: { pct: number }) {
+function ReliabilityRing({ pct, color = '#a78bfa' }: { pct: number; color?: string }) {
   const safe = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0
   return (
     <div className="agent-reliability-ring" title={`Simulated reliability ${safe}%`}>
@@ -20,7 +21,7 @@ function ReliabilityRing({ pct }: { pct: number }) {
           cy="22"
           r="18"
           fill="none"
-          stroke="#a78bfa"
+          stroke={color}
           strokeWidth="3.2"
           strokeLinecap="round"
           pathLength="100"
@@ -211,7 +212,7 @@ export function Agents() {
                       onMouseLeave={() => setHoveredAgentId(null)}
                       onClick={() => selectAgent(agent.id)}
                     >
-                      <span className="topology-node-avatar" aria-hidden="true">{agent.name[0] ?? '?'}</span>
+                      <AgentAvatar id={agent.id} name={agent.name} size="sm" active={tone === 'active'} />
                       <span className="topology-node-text">
                         <strong>{agent.name}</strong>
                         <small>{agent.role}</small>
@@ -238,25 +239,29 @@ export function Agents() {
             </div>
           </div>
           <div className="agents-bar-list">
-            {rankedMetrics.map(({ agent, value }) => (
-              <button
-                key={agent.id}
-                type="button"
-                className="agents-bar-row"
-                onClick={() => selectAgent(agent.id)}
-              >
-                <div className="agents-bar-meta">
-                  <div>
-                    <strong>{agent.name}</strong>
-                    <span>{agent.status.replaceAll('_', ' ')}</span>
+            {rankedMetrics.map(({ agent, value }) => {
+              const v = agentVisual(agent.id)
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className="agents-bar-row"
+                  onClick={() => selectAgent(agent.id)}
+                >
+                  <div className="agents-bar-meta">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <AgentAvatar id={agent.id} name={agent.name} size="xs" active={agent.status !== 'idle'} />
+                      <strong>{agent.name}</strong>
+                      <span>{agent.status.replaceAll('_', ' ')}</span>
+                    </div>
+                    <strong>{value}%</strong>
                   </div>
-                  <strong>{value}%</strong>
-                </div>
-                <div className="agents-bar-track" aria-hidden="true">
-                  <div className="agents-bar-fill" style={{ width: `${value}%` }} />
-                </div>
-              </button>
-            ))}
+                  <div className="agents-bar-track" aria-hidden="true">
+                    <div className="agents-bar-fill" style={{ width: `${value}%`, background: `linear-gradient(90deg, #7c3aed, ${v.color})` }} />
+                  </div>
+                </button>
+              )
+            })}
           </div>
         </div>
       </section>
@@ -322,12 +327,17 @@ export function Agents() {
         const department = departments.find(item => item.id === agent.departmentId)?.name ?? 'Unknown department'
         const task = tasks.find(item => item.id === agent.currentTaskId)
         const reliabilityPct = Math.round((agent.performance?.reliabilityScore ?? 0) * 100)
-        return <article className="agent-card demo-card" key={agent.id} aria-label={`${agent.name} demonstration`}>
+        const visual = agentVisual(agent.id)
+        const cardStyle = { borderTop: `2px solid ${visual.border}` } as CSSProperties
+        return <article className="agent-card demo-card" key={agent.id} style={cardStyle} aria-label={`${agent.name} demonstration`}>
           <button className="card-hit" type="button" onClick={() => selectAgent(agent.id)} aria-label={`Open ${agent.name}`} />
           <div className="agent-heading">
-            <span className="avatar large" aria-hidden="true">{agent.name[0] ?? '?'}</span>
-            <div><h2>{agent.name}</h2><p>{agent.role}</p></div>
-            <ReliabilityRing pct={reliabilityPct} />
+            <AgentAvatar id={agent.id} name={agent.name} size="lg" active={!['idle', 'offline', 'completed', 'failed'].includes(agent.status)} />
+            <div>
+              <h2>{agent.name}</h2>
+              <p style={{ color: visual.color, fontSize: '0.79rem' }}>{agent.role} · {visual.roleTag}</p>
+            </div>
+            <ReliabilityRing pct={reliabilityPct} color={visual.color} />
             <Status value={agent.status} />
           </div>
           <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>{department} · {agent.isTemporary ? 'Temporary' : 'Permanent'} demonstration · not a runtime identity</p>

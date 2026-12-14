@@ -1,5 +1,5 @@
 /* Analytics — Throughput, Utilization, Project Progress & Telemetry */
-.analytics-page { display: grid; gap: 18px; min-width: 0; }
+.analytics-page { display: grid; gap: 14px; min-width: 0; }
 .analytics-page .page-title { margin-bottom: 0; }
 .analytics-range-tabs {
   display: inline-flex;

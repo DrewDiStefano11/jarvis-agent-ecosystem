@@ -12,7 +12,6 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
   const safe = pct == null ? 0 : Math.max(0, Math.min(100, pct))
   return (
     <div className="sys-gauge-card">
-      <span>{label}</span>
       <div className="sys-gauge-ring">
         <svg viewBox="0 0 64 64" aria-hidden="true">
           <circle cx="32" cy="32" r="26" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="5" />
@@ -31,7 +30,10 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
         </svg>
         <strong>{display}</strong>
       </div>
-      <small>{sub}</small>
+      <div style={{ minWidth: 0, display: 'grid', gap: 2 }}>
+        <span style={{ fontSize: '0.8rem', fontWeight: 550, color: 'var(--text-secondary)' }}>{label}</span>
+        <small style={{ fontSize: '0.72rem', color: 'var(--muted)' }}>{sub}</small>
+      </div>
     </div>
   )
 }
