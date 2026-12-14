@@ -9,23 +9,38 @@ import { useAppStore } from '../state/AppStore'
 import '../styles/home.css'
 
 export function Home() {
-  const { goals, tasks, results, selectTask, refresh: refreshState } = useAppStore()
+  const { goals, tasks, results, approvals, selectTask, refresh: refreshState } = useAppStore()
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
+  const [railCollapsed, setRailCollapsed] = useState(false)
+  const [artifactPaneOpen, setArtifactPaneOpen] = useState(false)
   const { refresh } = goals
   const { inspect } = goals.planning
   const { refresh: refreshResults, loadTask } = results
+
   useEffect(() => { void refresh(); void refreshResults() }, [refresh, refreshResults])
+
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
   const selectedId = goals.selected?.id
   const plannedTask = goals.selected?.planning ? goals.selected.taskId : undefined
   const updatedAt = selectedTask?.updatedAt
+
   useEffect(() => { if (plannedTask && results.actorId) void loadTask(plannedTask) }, [plannedTask, updatedAt, results.actorId, loadTask])
   useEffect(() => { if (plannedTask && selectedId) void inspect(selectedId) }, [plannedTask, selectedId, updatedAt, inspect])
+
   const admission = selectedId ? goals.planning.admissions[selectedId] : undefined
   const execution = plannedTask ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
-  const status = !goals.selected?.planning ? 'Saved draft' : selectedTask?.status === 'under_review' ? 'Awaiting your review' : selectedTask?.status === 'completed' ? 'Accepted planning output' : selectedTask?.status?.replaceAll('_', ' ') ?? 'Planning request saved'
+  const linkedApprovals = selectedTask ? approvals.filter(item => item.taskId === selectedTask.id && item.status === 'pending') : []
+
+  const status = !goals.selected?.planning
+    ? 'Saved draft'
+    : selectedTask?.status === 'under_review'
+      ? 'Awaiting your review'
+      : selectedTask?.status === 'completed'
+        ? 'Accepted planning output'
+        : selectedTask?.status?.replaceAll('_', ' ') ?? 'Planning request saved'
+
   const projectByTask = new Map(tasks.map(task => [task.id, task.projectId]))
   const conversations = goals.items.map(goal => {
     const content = goal.messages.map(message => message.content).join(' ')
@@ -35,47 +50,375 @@ export function Home() {
   const visible = conversations.filter(({ goal, content, topic, projectId }) =>
     (!subject || topic === subject) && [goal.title, content, topic, projectId]
       .join(' ').toLowerCase().includes(filter.trim().toLowerCase()))
-  return <div className="conversation-home">
-    <GoalComposer key={selectedId ?? 'new'} continuingId={continuingId} cancelFollowUp={() => setContinuingId(null)}/>
-    {goals.selected && <section className="saved-conversation" aria-labelledby="conversation-heading"><div className="conversation-heading"><h2 id="conversation-heading">{goals.selected.title}</h2><button className="secondary" onClick={() => { goals.newConversation(); setContinuingId(null) }}>New conversation</button></div>{goals.selected.historyTruncated && <p>Showing the eight most recent earlier requests. Open an earlier request to continue browsing its history.</p>}{goals.selected.previousGoals?.map(previous => <article className="conversation-message" key={previous.id}><span>Earlier request</span><p>{previous.request}</p><button className="link-button" onClick={() => { setContinuingId(null); void goals.open(previous.id) }}>Open earlier request</button></article>)}{goals.selected.messages.map(message => <article className="conversation-message" key={message.id}><span>You</span><p>{message.content}</p></article>)}<button className="secondary" disabled={goals.busy || Boolean(goals.pending)} onClick={() => { setContinuingId(goals.selected!.id); document.getElementById('goal-request')?.focus() }}>Follow up on this request</button><article className="goal-receipt"><div><span className="draft-badge">{status}</span><h3>Request preserved</h3><p>{goals.selected.planning ? 'One linked task and its captured planning scope hold this request.' : 'One linked task holds this draft. Saving it did not start a model request.'}</p>{selectedTask && <p className="task-status">Task status: {selectedTask.status.replaceAll('_', ' ')} · {selectedTask.statusMessage}</p>}</div><button className="secondary" onClick={() => selectTask(goals.selected!.taskId)}>Open linked task<NavIcon name="next"/></button></article>{selectedTask?.projectId && <Link to={'/projects?id=' + encodeURIComponent(selectedTask.projectId)}>Open project · {selectedTask.projectId}</Link>}</section>}
-    {plannedTask && <section className="home-saved-output" aria-label="Saved goal work">
-      {admission && <details><summary>Planning record</summary><p>Native state: {admission.state.replaceAll('_', ' ')}</p></details>}
-      {admission?.errorCode && <p role="alert">Planning is blocked: {admission.errorCode.replaceAll('_', ' ')}. The saved request remains available.</p>}
-      <div className="result-actions"><button className="secondary" onClick={() => { void refreshState(); void inspect(goals.selected!.id); if (results.actorId) void loadTask(plannedTask) }}>Refresh saved work</button>{admission && ['not_admitted', 'created', 'blocked'].includes(admission.state) && <button className="secondary" disabled={goals.planning.busy} onClick={() => void goals.planning.retry(goals.selected!.id)}>Retry captured planning admission</button>}<Link to="/inbox">Open Inbox →</Link></div>
-      {!results.actorId && selectedTask?.result && <section className="reviewer-setup"><h3>Saved output is ready</h3><p>Enable the separate local reviewer to read and decide saved results. This does not grant execution permission.</p><button className="secondary" disabled={results.busy} onClick={() => void results.setup()}>Enable local result review</button></section>}
-      {results.error && <p role="alert">{results.error}</p>}
-      {execution?.result && <><h3>Saved planning output</h3><PlanningOutput result={execution.result}/><div className="result-actions"><Link to="/inbox">{selectedTask?.status === 'under_review' ? 'Review this output in Inbox →' : 'Open review history →'}</Link>{selectedTask?.status === 'completed' && <Link to="/library">Open accepted output in Library →</Link>}</div></>}
-    </section>}
-    <section className="recent-conversations" aria-labelledby="recent-goals-heading">
-      <div className="conversation-heading">
-        <h2 id="recent-goals-heading">Recent conversations</h2>
-        {goals.items.length > 0 && <>
-          <input type="search" aria-label="Filter conversations" placeholder="Search conversations" value={filter} onChange={event => setFilter(event.target.value)}/>
-          <select aria-label="Filter by suggested topic" value={subject} onChange={event => setSubject(event.target.value)}>
-            <option value="">All topics</option>
-            {topics.map(topic => <option key={topic}>{topic}</option>)}
-            {subject && !topics.includes(subject) && <option>{subject}</option>}
-          </select>
-        </>}
-        <button className="link-button" disabled={goals.loading} onClick={() => void goals.refresh()}>{goals.loading ? 'Loading…' : 'Refresh'}</button>
+
+  // Compute authentic execution stepper state from native task + planning admission
+  const taskStatus = selectedTask?.status
+  const isBlocked = Boolean(admission?.errorCode || taskStatus === 'failed' || taskStatus === 'cancelled')
+  const stageSaved = 'step-done'
+  const stagePlanned = !goals.selected?.planning
+    ? ''
+    : isBlocked
+      ? 'step-blocked'
+      : taskStatus === 'completed' || taskStatus === 'under_review' || admission?.state === 'admitted' || taskStatus === 'in_progress'
+        ? 'step-done'
+        : 'step-active'
+  const stageReview = taskStatus === 'completed'
+    ? 'step-done'
+    : taskStatus === 'under_review' || linkedApprovals.length > 0 || taskStatus === 'waiting_for_approval'
+      ? 'step-active'
+      : ''
+  const stageComplete = taskStatus === 'completed' ? 'step-done' : isBlocked ? 'step-blocked' : ''
+
+  const showArtifactPane = Boolean(artifactPaneOpen && execution?.result)
+
+  return (
+    <div className={`chat-shell${railCollapsed ? ' chat-rail-collapsed' : ''}${showArtifactPane ? ' chat-artifact-open' : ''}`}>
+      {!railCollapsed && (
+        <aside className="chat-rail" aria-labelledby="recent-goals-heading">
+          <div className="chat-rail-top">
+            <button
+              type="button"
+              className="primary chat-rail-new"
+              onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false) }}
+            >
+              <NavIcon name="plus" />New conversation
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              aria-label="Hide conversation sidebar"
+              title="Hide conversation sidebar"
+              onClick={() => setRailCollapsed(true)}
+            >
+              <NavIcon name="collapse" />
+            </button>
+          </div>
+
+          {goals.items.length > 0 && (
+            <div className="chat-rail-controls">
+              <input
+                type="search"
+                aria-label="Filter conversations"
+                placeholder="Search conversations…"
+                value={filter}
+                onChange={event => setFilter(event.target.value)}
+              />
+              <select
+                aria-label="Filter by suggested topic"
+                value={subject}
+                onChange={event => setSubject(event.target.value)}
+              >
+                <option value="">All topics</option>
+                {topics.map(topic => <option key={topic}>{topic}</option>)}
+                {subject && !topics.includes(subject) && <option>{subject}</option>}
+              </select>
+            </div>
+          )}
+
+          <div className="chat-rail-heading">
+            <h2 id="recent-goals-heading">Recent conversations</h2>
+            <button
+              type="button"
+              className="link-button"
+              disabled={goals.loading}
+              onClick={() => void goals.refresh()}
+            >
+              {goals.loading ? 'Loading…' : 'Refresh'}
+            </button>
+          </div>
+
+          {goals.historyError && <p role="alert">{goals.historyError}</p>}
+          {!goals.loading && !goals.items.length && !goals.historyError && (
+            <div className="conversation-empty">
+              <NavIcon name="activity" />
+              <p>Your saved requests will appear here.</p>
+            </div>
+          )}
+          {(filter || subject) && !visible.length && <p className="muted" style={{ fontSize: '0.8rem' }}>No matches in loaded conversations.</p>}
+
+          <ul className="chat-rail-list">
+            {visible.map(({ goal, topic, projectId }) => (
+              <li key={goal.id}>
+                <button
+                  aria-current={goal.id === goals.selected?.id ? 'true' : undefined}
+                  onClick={() => {
+                    setContinuingId(null)
+                    void goals.open(goal.id)
+                    window.scrollTo(0, 0)
+                  }}
+                >
+                  <span className="chat-rail-item-body">
+                    <strong>{goal.title}</strong>
+                    <span className="chat-rail-item-meta">
+                      {projectId && <span className="chat-topic-pill">{projectId}</span>}
+                      <span>{topic}</span>
+                      <span>· {goal.planning ? 'Planning' : 'Draft'}</span>
+                    </span>
+                  </span>
+                  <time dateTime={goal.createdAt}>{new Date(goal.createdAt).toLocaleDateString()}</time>
+                </button>
+              </li>
+            ))}
+          </ul>
+
+          {goals.hasOlder && (
+            <button
+              type="button"
+              className="secondary"
+              disabled={goals.loading || goals.busy}
+              onClick={() => void goals.loadOlder()}
+            >
+              Load older conversations
+            </button>
+          )}
+        </aside>
+      )}
+
+      <div className="chat-main">
+        {railCollapsed && (
+          <div className="chat-stage-toolbar">
+            <button type="button" className="secondary" onClick={() => setRailCollapsed(false)}>
+              <NavIcon name="activity" />Show conversations ({conversations.length})
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false) }}
+            >
+              <NavIcon name="plus" />New conversation
+            </button>
+          </div>
+        )}
+
+        {goals.selected && (
+          <section className="chat-stream" aria-labelledby="conversation-heading">
+            <div className="chat-thread-bar">
+              <div className="chat-thread-title">
+                <h2 id="conversation-heading">{goals.selected.title}</h2>
+                <div className="chat-thread-badges">
+                  <span className="draft-badge">{status}</span>
+                  <span>{subjectFor(goals.selected.messages.map(m => m.content).join(' '))}</span>
+                  {selectedTask?.projectId && (
+                    <Link to={'/projects?id=' + encodeURIComponent(selectedTask.projectId)}>
+                      Open project · {selectedTask.projectId}
+                    </Link>
+                  )}
+                </div>
+              </div>
+              <div className="chat-thread-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false) }}
+                >
+                  New conversation
+                </button>
+              </div>
+            </div>
+
+            {goals.selected.historyTruncated && (
+              <p className="muted" style={{ fontSize: '0.82rem', margin: 0 }}>
+                Showing the eight most recent earlier requests. Open an earlier request to continue browsing its history.
+              </p>
+            )}
+
+            {goals.selected.previousGoals?.map(previous => (
+              <article className="chat-turn-earlier" key={previous.id}>
+                <div>
+                  <span>Earlier request</span>
+                  <p>{previous.request}</p>
+                </div>
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => { setContinuingId(null); void goals.open(previous.id) }}
+                >
+                  Open earlier request
+                </button>
+              </article>
+            ))}
+
+            {goals.selected.messages.map(message => (
+              <div className="chat-turn chat-turn-user" key={message.id}>
+                <article className="chat-bubble-user">
+                  <div className="chat-turn-meta">
+                    <span>You</span>
+                    <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+                  </div>
+                  <p>{message.content}</p>
+                </article>
+              </div>
+            ))}
+
+            <article className="chat-assistant-card" aria-label="Jarvis workspace status">
+              <div className="chat-assistant-head">
+                <div className="chat-assistant-who">
+                  <span className="chat-assistant-avatar" aria-hidden="true"><NavIcon name="sparkles" /></span>
+                  <div>
+                    <h3>Request preserved</h3>
+                    <p>
+                      {goals.selected.planning
+                        ? 'One linked task and its captured planning scope hold this request.'
+                        : 'One linked task holds this draft. Saving it did not start a model request.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => selectTask(goals.selected!.taskId)}
+                >
+                  Open linked task<NavIcon name="next" />
+                </button>
+              </div>
+
+              <div className="execution-stepper" aria-label="Execution progress">
+                <div className={`execution-step ${stageSaved}`}>
+                  <strong>1. Preserved</strong>
+                  <span>{selectedTask ? 'Task recorded' : 'Saved'}</span>
+                </div>
+                <div className={`execution-step ${stagePlanned}`}>
+                  <strong>2. Planning</strong>
+                  <span>{!goals.selected.planning ? 'Draft only' : admission?.state ? admission.state.replaceAll('_', ' ') : 'Queued'}</span>
+                </div>
+                <div className={`execution-step ${stageReview}`}>
+                  <strong>3. Review</strong>
+                  <span>{linkedApprovals.length ? `${linkedApprovals.length} pending approval` : taskStatus === 'under_review' ? 'Output ready' : 'Pending'}</span>
+                </div>
+                <div className={`execution-step ${stageComplete}`}>
+                  <strong>4. Outcome</strong>
+                  <span>{taskStatus ? taskStatus.replaceAll('_', ' ') : 'Pending'}</span>
+                </div>
+              </div>
+
+              {selectedTask && (
+                <p className="muted" style={{ margin: 0, fontSize: '0.84rem' }}>
+                  Task status: {selectedTask.status.replaceAll('_', ' ')} · {selectedTask.statusMessage}
+                </p>
+              )}
+
+              {linkedApprovals.map(approval => (
+                <div className="chat-inline-approval" key={approval.id}>
+                  <div>
+                    <strong>Pending approval · {approval.title} ({approval.riskLevel} risk)</strong>
+                    <small>{approval.description}</small>
+                  </div>
+                  <Link className="secondary" to="/approvals">Review in Approvals →</Link>
+                </div>
+              ))}
+
+              <div className="chat-inline-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={goals.busy || Boolean(goals.pending)}
+                  onClick={() => {
+                    setContinuingId(goals.selected!.id)
+                    document.getElementById('goal-request')?.focus()
+                  }}
+                >
+                  Follow up on this request
+                </button>
+                {plannedTask && (
+                  <>
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        void refreshState()
+                        void inspect(goals.selected!.id)
+                        if (results.actorId) void loadTask(plannedTask)
+                      }}
+                    >
+                      Refresh saved work
+                    </button>
+                    {admission && ['not_admitted', 'created', 'blocked'].includes(admission.state) && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={goals.planning.busy}
+                        onClick={() => void goals.planning.retry(goals.selected!.id)}
+                      >
+                        Retry captured planning admission
+                      </button>
+                    )}
+                    {execution?.result && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        aria-pressed={showArtifactPane}
+                        onClick={() => setArtifactPaneOpen(value => !value)}
+                      >
+                        <NavIcon name="file" />{showArtifactPane ? 'Hide split viewer' : 'Open split viewer'}
+                      </button>
+                    )}
+                    <Link className="secondary" to="/inbox">Open Inbox →</Link>
+                  </>
+                )}
+              </div>
+
+              {plannedTask && (
+                <div className="home-saved-output" aria-label="Saved goal work">
+                  {admission?.errorCode && (
+                    <p role="alert" style={{ color: 'var(--danger)', margin: 0 }}>
+                      Planning is blocked: {admission.errorCode.replaceAll('_', ' ')}. The saved request remains available.
+                    </p>
+                  )}
+                  {!results.actorId && selectedTask?.result && (
+                    <section className="reviewer-setup">
+                      <h3>Saved output is ready</h3>
+                      <p>Enable the separate local reviewer to read and decide saved results. This does not grant execution permission.</p>
+                      <button type="button" className="secondary" disabled={results.busy} onClick={() => void results.setup()}>
+                        Enable local result review
+                      </button>
+                    </section>
+                  )}
+                  {results.error && <p role="alert">{results.error}</p>}
+                  {execution?.result && (
+                    <>
+                      <h3 style={{ margin: 0, fontSize: '0.96rem' }}>Saved planning output</h3>
+                      <PlanningOutput result={execution.result} />
+                      <div className="result-actions">
+                        <Link to="/inbox">{selectedTask?.status === 'under_review' ? 'Review this output in Inbox →' : 'Open review history →'}</Link>
+                        {selectedTask?.status === 'completed' && <Link to="/library">Open accepted output in Library →</Link>}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              <details className="chat-provenance-details">
+                <summary>Technical & provenance details</summary>
+                <dl className="chat-provenance-grid">
+                  <div><dt>Conversation ID</dt><dd>{goals.selected.conversationId}</dd></div>
+                  <div><dt>Task ID</dt><dd>{goals.selected.taskId}</dd></div>
+                  {admission && <div><dt>Native state</dt><dd>{admission.state.replaceAll('_', ' ')}</dd></div>}
+                  {execution?.model && <div><dt>Model / Provider</dt><dd>{execution.provider ?? '—'} · {execution.model}</dd></div>}
+                </dl>
+              </details>
+            </article>
+          </section>
+        )}
+
+        <GoalComposer key={selectedId ?? 'new'} continuingId={continuingId} cancelFollowUp={() => setContinuingId(null)} />
+
+        <footer className="home-footer">
+          <Link to="/mission-control">Open Mission Control</Link>
+          <span>Inspect existing work and system health</span>
+        </footer>
       </div>
-      {goals.historyError && <p role="alert">{goals.historyError}</p>}
-      {!goals.loading && !goals.items.length && !goals.historyError && <div className="conversation-empty">
-        <NavIcon name="activity"/><p>Your saved requests will appear here.</p>
-      </div>}
-      {(filter || subject) && !visible.length && <p>No matches in loaded conversations.</p>}
-      <ul>{visible.map(({ goal, topic, projectId }) => <li key={goal.id}>
-        <button aria-current={goal.id === goals.selected?.id ? 'true' : undefined} onClick={() => {
-          setContinuingId(null); void goals.open(goal.id); window.scrollTo(0, 0)
-        }}>
-          <span><strong>{goal.title}</strong>
-            <small>{projectId && <>{projectId} · </>}{topic} · {goal.planning ? 'Bounded planning' : 'Draft intake'}</small>
-          </span>
-          <time dateTime={goal.createdAt}>{new Date(goal.createdAt).toLocaleDateString()}</time><NavIcon name="next"/>
-        </button>
-      </li>)}</ul>
-      {goals.hasOlder && <button className="secondary" disabled={goals.loading || goals.busy} onClick={() => void goals.loadOlder()}>Load older conversations</button>}
-    </section>
-    <footer className="home-footer"><Link to="/mission-control">Open Mission Control</Link><span>Inspect existing work and system health</span></footer>
-  </div>
+
+      {showArtifactPane && execution?.result && (
+        <aside className="chat-artifact-pane" aria-label="Artifact output viewer">
+          <div className="chat-artifact-head">
+            <h3>Output Inspector</h3>
+            <button type="button" className="ghost" aria-label="Close split viewer" onClick={() => setArtifactPaneOpen(false)}>
+              <NavIcon name="close" />
+            </button>
+          </div>
+          <PlanningOutput result={execution.result} />
+        </aside>
+      )}
+    </div>
+  )
 }
