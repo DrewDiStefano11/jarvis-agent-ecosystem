@@ -441,7 +441,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
 .mission-shell .content:has(.memory-workspace),
 .mission-shell .content:has(.providers-workspace),
 .mission-shell .content:has(.analytics-workspace),
-.mission-shell .content:has(.evolution-workspace) {
+.mission-shell .content:has(.evolution-workspace),
+.mission-shell .content:has(.lab-workspace) {
   padding: 0;
   max-width: none;
 }
@@ -451,7 +452,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
   .mission-shell .content:has(.memory-workspace),
   .mission-shell .content:has(.providers-workspace),
   .mission-shell .content:has(.analytics-workspace),
-  .mission-shell .content:has(.evolution-workspace) {
+  .mission-shell .content:has(.evolution-workspace),
+  .mission-shell .content:has(.lab-workspace) {
     height: calc(100dvh - var(--topbar-h));
     overflow: hidden;
   }
