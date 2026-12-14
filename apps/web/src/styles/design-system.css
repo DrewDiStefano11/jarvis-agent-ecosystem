@@ -443,7 +443,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
 .mission-shell .content:has(.analytics-workspace),
 .mission-shell .content:has(.evolution-workspace),
 .mission-shell .content:has(.lab-workspace),
-.mission-shell .content:has(.activity-workspace) {
+.mission-shell .content:has(.activity-workspace),
+.mission-shell .content:has(.inbox-workspace) {
   padding: 0;
   max-width: none;
 }
@@ -455,7 +456,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
   .mission-shell .content:has(.analytics-workspace),
   .mission-shell .content:has(.evolution-workspace),
   .mission-shell .content:has(.lab-workspace),
-  .mission-shell .content:has(.activity-workspace) {
+  .mission-shell .content:has(.activity-workspace),
+  .mission-shell .content:has(.inbox-workspace) {
     height: calc(100dvh - var(--topbar-h));
     overflow: hidden;
   }
