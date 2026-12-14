@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -20,7 +20,8 @@
   10. `bef57e5` — Page 1 (Home) perfection pass: holographic `IntelligenceCore`, horizon arc, `Live Workforce Strip`, collapsible `Active Orbit` drawer, and connected execution pipeline
   11. `6b529f2` — Page 2 (Agents) perfection pass: Neural Constellation Command Canvas, circular operator medallions with live packet flows, and Selected Operator Profile Inspector
   12. `d9dc698` — Page 3 (Projects) perfection pass: Portfolio Constellation orbit arc, 4-stage Milestone Roadmap Ribbon, contextual Project Inspector, and zero-scroll desktop viewport fit
-  13. *(current commit)* — Page 4 (System) perfection pass: interactive control-plane mesh with animated packet flow, live Node Inspector, and above-the-fold observability split
+  13. `ae6bbf0` — Page 4 (System) perfection pass: interactive control-plane mesh with animated packet flow, live Node Inspector, and above-the-fold observability split
+  14. *(current commit)* — Page 5 (Memory) perfection pass: Obsidian Neural Constellation full-viewport explorer, floating category pills, interactive 1-hop inspector & Hierarchy/Timeline views
 
 ## Completed Milestones
 
@@ -101,6 +102,17 @@
 - **Verified Interactions**: Playwright verified `hOverflow: false` and `fitsAboveFold: true` across `1280×800`, `1440×900`, and `1920×1080`, interactive `Autonomous Worker` topology node selection + `Live demo`, plus full `System.test.tsx`, `system-health.test.tsx`, `app.test.tsx` (`45` files / `301` tests), `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
 - **Known Limitations**: Detailed native subsystem panels (`Development tasks`, `Inference slots`, `System controls`) reside below the observability split via scroll/jump links (`Safety Controls` button in top command bar + node inspector links). Permanent host remains offline/isolated in showcase mode. Next page in sequence: **Page 5 — Memory**.
 
+### Page 5 — Memory (`Memory.tsx`, `memory.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-memory-1440x900.png`
+- **Design Direction Evaluated**: Obsidian Neural Constellation full-viewport knowledge explorer (note: `image-generator` returned `HTTP 429 RESOURCE_EXHAUSTED`, so layout and visual hierarchy were crafted directly from Obsidian Neural Constellation + 1-hop provenance requirements).
+- **Final Verified Screenshots**: `scratch/shots/memory-graph-1280x800.png`, `scratch/shots/memory-graph-1440x900.png`, `scratch/shots/memory-graph-1920x1080.png`, `scratch/shots/memory-selected-1440x900.png`, `scratch/shots/memory-hierarchy-1440x900.png`, `scratch/shots/memory-timeline-1440x900.png`.
+- **Key Changes**:
+  - Restructured `Memory.tsx` and `memory.css` (+ `.content:has(.memory-workspace)` in `design-system.css`) into a full-viewport (`calc(100dvh - var(--topbar-h))`) interactive knowledge explorer with a single sleek top Command Bar (`Knowledge Graph` / `Hierarchy` / `Timeline`, live search input, `Expand graph`, `Open Library`).
+  - Added zero-overlap repulsion-settled neural constellation clustering (`Projects`, `Agents`, `Tasks`, `Decisions`, `Artifacts`, `Conversations`), floating category filter pills inside the canvas, zoom/pan/Fit controls, curved edges with animated `<animateMotion>` pulses when `Live demo` is active, 1-hop neighbor spotlighting, and pointer-safe transparent hit targets.
+  - Built a contextual Provenance Inspector using `AgentAvatar` emblems for agent nodes, navigable connected-memory links, deep link to source records, and collapsed-by-default `Future memory engine boundary` disclosure positioned cleanly above the floating `Ask Jarvis` launcher.
+- **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, interactive `Select memory node Scout` click + inspector update (`Scout`), `Live demo` pulse toggle, `Hierarchy` and `Timeline` views, plus `tests/memory.test.tsx`, full `45` test files / `301` tests, `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
+- **Known Limitations**: Preserves compatibility boundary for the future memory backend (no replacement vector/graph DB introduced); showcases native derived records and clearly labeled demonstration nodes. Next page in sequence: **Page 6 — Resources & AI Providers (`Models.tsx`)**.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**45 test files, 301 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -114,7 +126,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence**: Next is **Page 5 — Memory (`Memory.tsx`, `memory.css`)**, followed sequentially by **Resources**, **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
+1. **Individual Page Perfection Sequence**: Next is **Page 6 — Resources & AI Providers (`Models.tsx`, `providers.css`)**, followed sequentially by **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
 3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.

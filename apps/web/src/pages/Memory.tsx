@@ -1,5 +1,18 @@
-import { useMemo, useState, type MouseEvent } from 'react'
+import { useMemo, useState, type CSSProperties, type MouseEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { motion } from 'motion/react'
+import {
+  Bot,
+  CheckSquare,
+  FileText,
+  FolderKanban,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Scale,
+  type LucideIcon,
+} from 'lucide-react'
+import { AgentAvatar } from '../components/AgentAvatar'
 import { NavIcon } from '../components/NavIcon'
 import { useAppStore } from '../state/AppStore'
 import '../styles/memory.css'
@@ -26,39 +39,30 @@ export interface MemoryEdge {
   relation: string
 }
 
-const categoryColors: Record<MemoryCategory, string> = {
-  project: '#a78bfa',
-  task: '#60a5fa',
-  agent: '#34d399',
-  decision: '#fbbf24',
-  artifact: '#f472b6',
-  conversation: '#c084fc',
+const CATEGORY_META: Record<MemoryCategory, { label: string; color: string; glow: string; icon: LucideIcon }> = {
+  project: { label: 'Projects', color: '#a78bfa', glow: 'rgba(167, 139, 250, 0.5)', icon: FolderKanban },
+  agent: { label: 'Agents', color: '#34d399', glow: 'rgba(52, 211, 153, 0.45)', icon: Bot },
+  task: { label: 'Tasks', color: '#60a5fa', glow: 'rgba(96, 165, 250, 0.42)', icon: CheckSquare },
+  decision: { label: 'Decisions', color: '#fbbf24', glow: 'rgba(251, 191, 36, 0.45)', icon: Scale },
+  artifact: { label: 'Artifacts', color: '#f472b6', glow: 'rgba(244, 114, 182, 0.44)', icon: FileText },
+  conversation: { label: 'Conversations', color: '#c084fc', glow: 'rgba(192, 132, 252, 0.44)', icon: MessageSquare },
 }
 
-const categoryLabels: Record<MemoryCategory, string> = {
-  project: 'Projects',
-  task: 'Tasks',
-  agent: 'Agents',
-  decision: 'Decisions',
-  artifact: 'Artifacts',
-  conversation: 'Conversations',
-}
-
+const CATEGORIES = Object.keys(CATEGORY_META) as MemoryCategory[]
 type ViewMode = 'graph' | 'hierarchy' | 'timeline'
 
 export function Memory() {
-  const { tasks, agents, approvals, artifacts, auditEvents, goals, selectTask, selectAgent } = useAppStore()
+  const { tasks, agents, approvals, artifacts, auditEvents, goals, selectTask, selectAgent, demoPulse } = useAppStore()
   const navigate = useNavigate()
   const [view, setView] = useState<ViewMode>('graph')
   const [query, setQuery] = useState('')
-  const [activeCategories, setActiveCategories] = useState<Set<MemoryCategory>>(
-    () => new Set(['project', 'task', 'agent', 'decision', 'artifact', 'conversation']),
-  )
+  const [activeCategories, setActiveCategories] = useState<Set<MemoryCategory>>(() => new Set(CATEGORIES))
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [dragOrigin, setDragOrigin] = useState<{ x: number; y: number } | null>(null)
+  const [expandedGraph, setExpandedGraph] = useState(false)
 
   const { nodes, edges } = useMemo(() => {
     const nodeList: MemoryNode[] = []
@@ -191,6 +195,12 @@ export function Memory() {
     return { nodes: nodeList, edges: edgeList }
   }, [tasks, agents, approvals, artifacts, auditEvents, goals.items])
 
+  const categoryCounts = useMemo(() => {
+    const counts: Record<MemoryCategory, number> = { project: 0, agent: 0, task: 0, decision: 0, artifact: 0, conversation: 0 }
+    for (const node of nodes) counts[node.category] += 1
+    return counts
+  }, [nodes])
+
   const needle = query.trim().toLowerCase()
   const filteredNodes = useMemo(
     () => nodes.filter(node =>
@@ -204,46 +214,99 @@ export function Memory() {
     [edges, visibleSet],
   )
 
-  // Deterministic spacious clustered radial layout inside 1040x560 SVG viewBox
+  // Deterministic clustered radial seed + light repulsion pass inside 1080x600 SVG canvas
   const positioned = useMemo(() => {
-    const cx = 520
-    const cy = 280
-    const catOrder: MemoryCategory[] = ['project', 'task', 'conversation', 'agent', 'decision', 'artifact']
+    const W = 1080
+    const H = 600
+    const cx = W / 2
+    const cy = H / 2
     const byCat = new Map<MemoryCategory, MemoryNode[]>()
-    for (const cat of catOrder) byCat.set(cat, [])
+    for (const cat of CATEGORIES) byCat.set(cat, [])
     for (const n of filteredNodes) byCat.get(n.category)?.push(n)
 
-    const coords = new Map<string, { x: number; y: number }>()
-    catOrder.forEach((cat, catIdx) => {
+    const sectorConfig: Record<MemoryCategory, { cx: number; cy: number; rx: number; ry: number }> = {
+      project: { cx, cy: cy - 10, rx: 145, ry: 85 },
+      agent: { cx, cy: cy + 165, rx: 175, ry: 72 },
+      task: { cx: cx + 255, cy: cy - 95, rx: 180, ry: 135 },
+      conversation: { cx: cx - 255, cy: cy - 115, rx: 140, ry: 100 },
+      artifact: { cx: cx - 290, cy: cy + 85, rx: 140, ry: 105 },
+      decision: { cx: cx + 265, cy: cy + 145, rx: 155, ry: 95 },
+    }
+
+    const pts = new Map<string, { x: number; y: number }>()
+    CATEGORIES.forEach(cat => {
       const group = byCat.get(cat) ?? []
-      const sectorAngle = (catIdx / catOrder.length) * Math.PI * 2 - Math.PI / 2
-      const clusterRadiusX = cat === 'project' ? 95 : 325
-      const clusterRadiusY = cat === 'project' ? 68 : 182
-      const clusterCx = cx + Math.cos(sectorAngle) * clusterRadiusX
-      const clusterCy = cy + Math.sin(sectorAngle) * clusterRadiusY
+      const cfg = sectorConfig[cat]
       group.forEach((node, idx) => {
-        const localAngle = (idx / Math.max(1, group.length)) * Math.PI * 2 + catIdx * 0.45
-        const ring = Math.floor(idx / 6)
-        const localR = group.length <= 1 ? 0 : 48 + (idx % 2) * 28 + ring * 34
-        coords.set(node.id, {
-          x: Math.max(70, Math.min(895, Math.round(clusterCx + Math.cos(localAngle) * localR))),
-          y: Math.max(38, Math.min(522, Math.round(clusterCy + Math.sin(localAngle) * localR))),
+        const golden = idx * 2.3999632
+        const t = group.length <= 1 ? 0 : Math.sqrt((idx + 0.5) / group.length)
+        pts.set(node.id, {
+          x: cfg.cx + Math.cos(golden) * cfg.rx * t,
+          y: cfg.cy + Math.sin(golden) * cfg.ry * t,
         })
       })
     })
-    return coords
+
+    // Bounded pairwise repulsion so no two medallions ever pile onto one another
+    const list = filteredNodes.map(n => n.id)
+    const minDist = 58
+    for (let iter = 0; iter < 22; iter += 1) {
+      for (let i = 0; i < list.length; i += 1) {
+        const a = pts.get(list[i]!)!
+        for (let j = i + 1; j < list.length; j += 1) {
+          const b = pts.get(list[j]!)!
+          const dx = b.x - a.x
+          const dy = b.y - a.y
+          const d2 = dx * dx + dy * dy
+          if (d2 > 0.01 && d2 < minDist * minDist) {
+            const d = Math.sqrt(d2)
+            const push = ((minDist - d) / d) * 0.35
+            a.x -= dx * push
+            a.y -= dy * push
+            b.x += dx * push
+            b.y += dy * push
+          }
+        }
+        a.x = Math.max(72, Math.min(W - 88, a.x))
+        a.y = Math.max(54, Math.min(H - 54, a.y))
+      }
+    }
+
+    const finalCoords = new Map<string, { x: number; y: number }>()
+    pts.forEach((val, key) => finalCoords.set(key, { x: Math.round(val.x), y: Math.round(val.y) }))
+    return finalCoords
   }, [filteredNodes])
 
-  const selectedNode = filteredNodes.find(n => n.id === selectedId) ?? filteredNodes[0] ?? null
-  const relatedEdges = selectedNode
-    ? filteredEdges.filter(e => e.source === selectedNode.id || e.target === selectedNode.id)
-    : []
+  const selectedNode = filteredNodes.find(n => n.id === selectedId)
+    ?? filteredNodes.find(n => n.category === 'project')
+    ?? filteredNodes[0]
+    ?? null
+  const activeFocusId = hoveredId ?? selectedNode?.id ?? null
+
+  const relatedEdges = useMemo(
+    () => (selectedNode ? filteredEdges.filter(e => e.source === selectedNode.id || e.target === selectedNode.id) : []),
+    [selectedNode, filteredEdges],
+  )
+
+  const focusNeighborIds = useMemo(() => {
+    const ids = new Set<string>()
+    if (!activeFocusId) return ids
+    ids.add(activeFocusId)
+    for (const edge of filteredEdges) {
+      if (edge.source === activeFocusId) ids.add(edge.target)
+      else if (edge.target === activeFocusId) ids.add(edge.source)
+    }
+    return ids
+  }, [activeFocusId, filteredEdges])
 
   const toggleCategory = (cat: MemoryCategory) => {
     setActiveCategories(prev => {
       const next = new Set(prev)
-      if (next.has(cat)) { if (next.size > 1) next.delete(cat) }
-      else next.add(cat)
+      if (next.has(cat)) {
+        if (next.size > 1) next.delete(cat)
+      } else {
+        next.add(cat)
+      }
       return next
     })
   }
@@ -264,67 +327,64 @@ export function Memory() {
     if (node.sourceRoute) navigate(node.sourceRoute)
   }
 
+  const selectedMeta = selectedNode ? CATEGORY_META[selectedNode.category] : null
+  const SelectedIcon = selectedMeta?.icon
+
   return (
-    <section className="memory-workspace" aria-labelledby="memory-title">
-      <header className="page-title">
-        <div>
-          <p className="eyebrow">Knowledge &amp; provenance</p>
-          <h1 id="memory-title">Memory</h1>
-          <p>
-            Interactive knowledge graph, hierarchy, and decision timeline across loaded workspace entities.
-            {import.meta.env.VITE_SHOWCASE ? ' Read-only demonstration records.' : ''}
-          </p>
-        </div>
-        <Link className="secondary" to="/library">Open Library →</Link>
-      </header>
-
-      <div className="memory-toolbar">
-        <div className="memory-tabs" role="group" aria-label="Memory view mode">
-          <button type="button" aria-pressed={view === 'graph'} onClick={() => setView('graph')}>Knowledge Graph</button>
-          <button type="button" aria-pressed={view === 'hierarchy'} onClick={() => setView('hierarchy')}>Hierarchy</button>
-          <button type="button" aria-pressed={view === 'timeline'} onClick={() => setView('timeline')}>Timeline</button>
+    <section
+      className={`memory-workspace${expandedGraph ? ' is-graph-expanded' : ''}`}
+      aria-labelledby="memory-title"
+    >
+      <header className="memory-command-bar">
+        <div className="memory-bar-left">
+          <div>
+            <p className="eyebrow">Knowledge &amp; provenance</p>
+            <h1 id="memory-title">Memory</h1>
+          </div>
+          <div className="memory-telemetry-pill">
+            <span><strong>{filteredNodes.length}</strong> nodes</span>
+            <span aria-hidden="true">·</span>
+            <span><strong>{filteredEdges.length}</strong> links</span>
+            {import.meta.env.VITE_SHOWCASE && <span className="memory-demo-tag">Showcase</span>}
+          </div>
         </div>
 
-        <label className="memory-search">
-          <input
-            type="search"
-            aria-label="Search memory nodes"
-            placeholder="Search projects, tasks, agents, decisions, artifacts…"
-            value={query}
-            onChange={event => setQuery(event.target.value)}
-          />
-        </label>
+        <div className="memory-bar-center">
+          <div className="memory-tabs" role="group" aria-label="Memory view mode">
+            <button type="button" aria-pressed={view === 'graph'} onClick={() => setView('graph')}>Knowledge Graph</button>
+            <button type="button" aria-pressed={view === 'hierarchy'} onClick={() => setView('hierarchy')}>Hierarchy</button>
+            <button type="button" aria-pressed={view === 'timeline'} onClick={() => setView('timeline')}>Timeline</button>
+          </div>
+          <label className="memory-search">
+            <input
+              type="search"
+              aria-label="Search memory nodes"
+              placeholder="Search nodes, projects, agents…"
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+            />
+          </label>
+        </div>
 
-        <div className="memory-filters" role="group" aria-label="Filter memory categories">
-          {(Object.keys(categoryLabels) as MemoryCategory[]).map(cat => (
+        <div className="memory-bar-right">
+          {view === 'graph' && (
             <button
-              key={cat}
               type="button"
-              className="memory-chip"
-              aria-pressed={activeCategories.has(cat)}
-              onClick={() => toggleCategory(cat)}
+              className="secondary memory-expand-btn"
+              aria-pressed={expandedGraph}
+              onClick={() => setExpandedGraph(v => !v)}
+              title={expandedGraph ? 'Show inspector pane' : 'Expand graph canvas'}
             >
-              <span className="memory-dot" style={{ background: categoryColors[cat] }} />
-              {categoryLabels[cat]}
+              {expandedGraph ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              <span>{expandedGraph ? 'Show inspector' : 'Expand graph'}</span>
             </button>
-          ))}
+          )}
+          <Link className="secondary memory-library-link" to="/library">Open Library →</Link>
         </div>
-      </div>
+      </header>
 
       <div className="memory-main">
         <div className="memory-stage">
-          <div className="memory-stage-bar">
-            <span>{filteredNodes.length} nodes · {filteredEdges.length} relationships</span>
-            {view === 'graph' && (
-              <div className="memory-zoom-controls">
-                <button type="button" className="secondary" aria-label="Zoom out" onClick={() => setZoom(z => Math.max(0.6, Number((z - 0.15).toFixed(2))))}>−</button>
-                <span>{Math.round(zoom * 100)}%</span>
-                <button type="button" className="secondary" aria-label="Zoom in" onClick={() => setZoom(z => Math.min(2.2, Number((z + 0.15).toFixed(2))))}>+</button>
-                <button type="button" className="secondary" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }) }}>Reset</button>
-              </div>
-            )}
-          </div>
-
           {view === 'graph' && (
             <div
               className="memory-graph-canvas"
@@ -333,40 +393,92 @@ export function Memory() {
               onMouseUp={handleCanvasMouseUp}
               onMouseLeave={handleCanvasMouseUp}
             >
+              {/* Floating Glass Category Filter Strip */}
+              <div className="memory-floating-filters" role="group" aria-label="Filter memory categories">
+                {CATEGORIES.map(cat => {
+                  const meta = CATEGORY_META[cat]
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      className="memory-chip"
+                      aria-pressed={activeCategories.has(cat)}
+                      onClick={() => toggleCategory(cat)}
+                    >
+                      <span className="memory-dot" style={{ background: meta.color }} />
+                      <span>{meta.label}</span>
+                      <small>{categoryCounts[cat]}</small>
+                    </button>
+                  )
+                })}
+              </div>
+
+              {/* Floating Bottom-Right Zoom & Reset Bar */}
+              <div className="memory-floating-zoom">
+                <button type="button" aria-label="Zoom out" onClick={() => setZoom(z => Math.max(0.6, Number((z - 0.15).toFixed(2))))}>−</button>
+                <span>{Math.round(zoom * 100)}%</span>
+                <button type="button" aria-label="Zoom in" onClick={() => setZoom(z => Math.min(2.2, Number((z + 0.15).toFixed(2))))}>+</button>
+                <button type="button" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }) }}>Fit</button>
+              </div>
+
               {filteredNodes.length === 0 ? (
                 <div className="empty"><p>No memory nodes match the active filters.</p></div>
               ) : (
-                <svg viewBox="0 0 1040 560" role="img" aria-label="Interactive memory knowledge graph">
-                  <g transform={`translate(${pan.x} ${pan.y}) translate(520 280) scale(${zoom}) translate(-520 -280)`}>
+                <svg viewBox="0 0 1080 600" role="img" aria-label="Interactive memory knowledge graph">
+                  <defs>
+                    <radialGradient id="memoryNebula" cx="50%" cy="48%" r="54%">
+                      <stop offset="0%" stopColor="#7c3aed" stopOpacity="0.16" />
+                      <stop offset="55%" stopColor="#38bdf8" stopOpacity="0.05" />
+                      <stop offset="100%" stopColor="#06070c" stopOpacity="0" />
+                    </radialGradient>
+                  </defs>
+                  <g transform={`translate(${pan.x} ${pan.y}) translate(540 300) scale(${zoom}) translate(-540 -300)`}>
+                    <rect width="1080" height="600" fill="url(#memoryNebula)" pointerEvents="none" />
+                    <circle cx="540" cy="300" r="145" fill="none" stroke="rgba(255,255,255,0.035)" strokeWidth="1" pointerEvents="none" />
+                    <circle cx="540" cy="300" r="275" fill="none" stroke="rgba(255,255,255,0.03)" strokeWidth="1" pointerEvents="none" />
+
                     {filteredEdges.map(edge => {
                       const from = positioned.get(edge.source)
                       const to = positioned.get(edge.target)
                       if (!from || !to) return null
-                      const highlighted = selectedNode?.id === edge.source || selectedNode?.id === edge.target || hoveredId === edge.source || hoveredId === edge.target
+                      const highlighted = Boolean(activeFocusId && (edge.source === activeFocusId || edge.target === activeFocusId))
+                      const sourceNode = filteredNodes.find(n => n.id === edge.source)
+                      const edgeColor = sourceNode ? CATEGORY_META[sourceNode.category].color : '#a78bfa'
+                      const mx = (from.x + to.x) / 2
+                      const my = (from.y + to.y) / 2 - 18
+                      const pathD = `M ${from.x} ${from.y} Q ${mx} ${my} ${to.x} ${to.y}`
                       return (
-                        <line
-                          key={edge.id}
-                          className={highlighted ? 'memory-edge-active' : undefined}
-                          x1={from.x}
-                          y1={from.y}
-                          x2={to.x}
-                          y2={to.y}
-                          stroke={highlighted ? '#a78bfa' : 'rgba(255,255,255,0.11)'}
-                          strokeWidth={highlighted ? 1.85 : 1}
-                          strokeOpacity={highlighted ? 0.92 : 0.6}
-                        />
+                        <g key={edge.id} pointerEvents="none">
+                          <path
+                            d={pathD}
+                            fill="none"
+                            stroke={highlighted ? edgeColor : 'rgba(255,255,255,0.18)'}
+                            strokeWidth={highlighted ? 1.85 : 0.95}
+                            strokeOpacity={highlighted ? 0.9 : activeFocusId ? 0.24 : 0.45}
+                            className="memory-edge-path"
+                          />
+                          {highlighted && (!import.meta.env.VITE_SHOWCASE || Boolean(demoPulse)) && (
+                            <circle r="2.6" fill={edgeColor} className="memory-edge-packet">
+                              <animateMotion dur="2.6s" repeatCount="indefinite" path={pathD} />
+                            </circle>
+                          )}
+                        </g>
                       )
                     })}
+
                     {filteredNodes.map(node => {
                       const pt = positioned.get(node.id)
                       if (!pt) return null
+                      const meta = CATEGORY_META[node.category]
                       const isSelected = selectedNode?.id === node.id
-                      const color = categoryColors[node.category]
-                      const radius = node.category === 'project' ? 11 : node.category === 'agent' ? 9 : 7
+                      const isNeighbor = focusNeighborIds.has(node.id)
+                      const dimmed = Boolean(activeFocusId && !isNeighbor)
+                      const radius = node.category === 'project' ? 14 : node.category === 'agent' ? 11 : 8
+                      const showLabel = isSelected || isNeighbor || node.category === 'project' || node.category === 'agent' || zoom >= 1.2 || filteredNodes.length <= 20
                       return (
                         <g
                           key={node.id}
-                          className="memory-node-group"
+                          className={`memory-node-group${dimmed ? ' is-dimmed' : ''}`}
                           transform={`translate(${pt.x} ${pt.y})`}
                           tabIndex={0}
                           role="button"
@@ -381,11 +493,26 @@ export function Memory() {
                             }
                           }}
                         >
-                          {isSelected && <circle r={radius + 6} fill="none" stroke={color} strokeWidth={1.6} strokeOpacity={0.75} />}
-                          <circle r={radius} fill={color} fillOpacity={isSelected ? 1 : 0.85} stroke="#08080e" strokeWidth={1.5} />
-                          <text className="memory-node-label" x={radius + 6} y={4}>
-                            {node.label.length > 20 ? `${node.label.slice(0, 19)}…` : node.label}
-                          </text>
+                          <circle r={radius + 14} fill="transparent" />
+                          {isSelected && (
+                            <circle r={radius + 8} fill={meta.glow} fillOpacity={0.22} stroke={meta.color} strokeWidth={1.6} />
+                          )}
+                          {!isSelected && isNeighbor && (
+                            <circle r={radius + 4} fill="none" stroke={meta.color} strokeOpacity={0.5} strokeWidth={1.1} />
+                          )}
+                          <circle
+                            r={radius}
+                            fill={meta.color}
+                            fillOpacity={isSelected ? 1 : 0.88}
+                            stroke="#080910"
+                            strokeWidth={1.8}
+                          />
+                          <circle r={Math.max(2, radius * 0.34)} fill="#ffffff" fillOpacity={0.85} />
+                          {showLabel && (
+                            <text className={`memory-node-label${isSelected ? ' is-selected' : ''}`} x={radius + 7} y={4}>
+                              {node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label}
+                            </text>
+                          )}
                         </g>
                       )
                     })}
@@ -396,115 +523,191 @@ export function Memory() {
           )}
 
           {view === 'hierarchy' && (
-            <div className="memory-hierarchy">
-              {(Object.keys(categoryLabels) as MemoryCategory[]).map(cat => {
-                const items = filteredNodes.filter(n => n.category === cat)
-                if (!items.length) return null
-                return (
-                  <section className="memory-tree-group" key={cat}>
-                    <header>
-                      <span><span className="memory-dot" style={{ background: categoryColors[cat], marginRight: 8 }} />{categoryLabels[cat]}</span>
-                      <span className="muted">{items.length}</span>
-                    </header>
-                    <div className="memory-tree-items">
-                      {items.map(node => (
-                        <button
-                          key={node.id}
-                          type="button"
-                          aria-current={selectedNode?.id === node.id ? 'true' : undefined}
-                          onClick={() => setSelectedId(node.id)}
-                        >
-                          <span>{node.label}</span>
-                          <small className="muted">{node.provenance}</small>
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                )
-              })}
+            <div className="memory-subview-scroll">
+              <div className="memory-hierarchy-filters" role="group" aria-label="Filter memory categories">
+                {CATEGORIES.map(cat => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className="memory-chip"
+                    aria-pressed={activeCategories.has(cat)}
+                    onClick={() => toggleCategory(cat)}
+                  >
+                    <span className="memory-dot" style={{ background: CATEGORY_META[cat].color }} />
+                    {CATEGORY_META[cat].label}
+                  </button>
+                ))}
+              </div>
+              <div className="memory-hierarchy">
+                {CATEGORIES.map(cat => {
+                  const items = filteredNodes.filter(n => n.category === cat)
+                  if (!items.length) return null
+                  const meta = CATEGORY_META[cat]
+                  const Icon = meta.icon
+                  return (
+                    <section className="memory-tree-group" key={cat}>
+                      <header>
+                        <span className="memory-tree-head-id">
+                          <Icon size={15} style={{ color: meta.color }} />
+                          <span>{meta.label}</span>
+                        </span>
+                        <span className="muted">{items.length}</span>
+                      </header>
+                      <div className="memory-tree-items">
+                        {items.map(node => (
+                          <button
+                            key={node.id}
+                            type="button"
+                            aria-current={selectedNode?.id === node.id ? 'true' : undefined}
+                            onClick={() => setSelectedId(node.id)}
+                          >
+                            <span className="memory-tree-item-label">
+                              {node.agentId && <AgentAvatar id={node.agentId} name={node.label} size="xs" />}
+                              <span>{node.label}</span>
+                            </span>
+                            <small className="muted">{node.provenance}</small>
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  )
+                })}
+              </div>
             </div>
           )}
 
           {view === 'timeline' && (
-            <div className="memory-timeline">
-              <div className="memory-dist-bars" aria-label="Memory category distribution">
-                {(Object.keys(categoryLabels) as MemoryCategory[]).map(cat => {
-                  const count = filteredNodes.filter(n => n.category === cat).length
-                  const pct = filteredNodes.length ? Math.round((count / filteredNodes.length) * 100) : 0
-                  return (
-                    <div className="memory-dist-row" key={cat}>
-                      <span>{categoryLabels[cat]}</span>
-                      <div className="memory-dist-track">
-                        <div className="memory-dist-fill" style={{ width: `${pct}%`, background: categoryColors[cat] }} />
+            <div className="memory-subview-scroll">
+              <div className="memory-timeline">
+                <div className="memory-dist-bars" aria-label="Memory category distribution">
+                  {CATEGORIES.map(cat => {
+                    const count = filteredNodes.filter(n => n.category === cat).length
+                    const pct = filteredNodes.length ? Math.round((count / filteredNodes.length) * 100) : 0
+                    return (
+                      <div className="memory-dist-row" key={cat}>
+                        <span>{CATEGORY_META[cat].label}</span>
+                        <div className="memory-dist-track">
+                          <div className="memory-dist-fill" style={{ width: `${pct}%`, background: CATEGORY_META[cat].color }} />
+                        </div>
+                        <span className="muted">{count}</span>
                       </div>
-                      <span className="muted">{count}</span>
-                    </div>
-                  )
-                })}
+                    )
+                  })}
+                </div>
+                <ol className="memory-timeline-list">
+                  {[...filteredNodes]
+                    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+                    .slice(0, 25)
+                    .map(node => (
+                      <li key={node.id}>
+                        <button type="button" aria-current={selectedNode?.id === node.id ? 'true' : undefined} onClick={() => setSelectedId(node.id)}>
+                          <span className="memory-timeline-main">
+                            {node.agentId ? (
+                              <AgentAvatar id={node.agentId} name={node.label} size="xs" />
+                            ) : (
+                              <span className="memory-dot" style={{ background: CATEGORY_META[node.category].color }} />
+                            )}
+                            <span>
+                              <strong>{node.label}</strong>
+                              <small className="muted">{CATEGORY_META[node.category].label} · {node.summary}</small>
+                            </span>
+                          </span>
+                          <time className="muted" dateTime={node.timestamp}>{new Date(node.timestamp).toLocaleDateString()}</time>
+                        </button>
+                      </li>
+                    ))}
+                </ol>
               </div>
-              <ol className="memory-timeline-list">
-                {[...filteredNodes]
-                  .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-                  .slice(0, 25)
-                  .map(node => (
-                    <li key={node.id}>
-                      <button type="button" onClick={() => setSelectedId(node.id)}>
-                        <span>
-                          <strong>{node.label}</strong>
-                          <small className="muted" style={{ display: 'block' }}>{categoryLabels[node.category]} · {node.summary}</small>
-                        </span>
-                        <time className="muted" dateTime={node.timestamp}>{new Date(node.timestamp).toLocaleDateString()}</time>
-                      </button>
-                    </li>
-                  ))}
-              </ol>
             </div>
           )}
         </div>
 
-        <aside className="memory-inspector" aria-label="Memory node inspector">
-          {selectedNode ? (
-            <>
-              <div>
-                <span className="eyebrow" style={{ color: categoryColors[selectedNode.category] }}>
-                  {categoryLabels[selectedNode.category]}
-                </span>
-                <h2>{selectedNode.label}</h2>
-              </div>
-              <p className="muted" style={{ margin: 0, fontSize: '0.84rem' }}>{selectedNode.summary}</p>
-              <dl className="memory-inspector-meta">
-                <div><dt>Provenance</dt><dd>{selectedNode.provenance}</dd></div>
-                <div><dt>Recorded</dt><dd>{new Date(selectedNode.timestamp).toLocaleString()}</dd></div>
-                {selectedNode.projectId && <div><dt>Project</dt><dd>{selectedNode.projectId}</dd></div>}
-              </dl>
-              {(selectedNode.taskId || selectedNode.agentId || selectedNode.sourceRoute) && (
-                <button type="button" className="secondary" onClick={() => openOrigin(selectedNode)}>
-                  Open source record <NavIcon name="next" />
-                </button>
-              )}
-              <div className="memory-relations">
-                <h3>Relationships ({relatedEdges.length})</h3>
-                {!relatedEdges.length && <p className="muted" style={{ margin: 0, fontSize: '0.8rem' }}>No linked edges in the current filter.</p>}
-                {relatedEdges.map(edge => {
-                  const otherId = edge.source === selectedNode.id ? edge.target : edge.source
-                  const other = filteredNodes.find(n => n.id === otherId)
-                  if (!other) return null
-                  return (
-                    <button key={edge.id} type="button" onClick={() => setSelectedId(other.id)}>
-                      <span>{other.label}</span>
-                      <small className="muted">{edge.relation.replaceAll('_', ' ')}</small>
-                    </button>
-                  )
-                })}
-              </div>
-            </>
-          ) : (
-            <p className="muted">Select a node to inspect its provenance and relationships.</p>
-          )}
-          <div className="memory-boundary-note">
-            <strong>Memory architecture boundary:</strong> This view projects native workspace records (projects, tasks, agents, approvals, artifacts, and audit events). Dedicated vector/graph memory storage will integrate here in a future campaign.
-          </div>
-        </aside>
+        {(!expandedGraph || view !== 'graph') && (
+          <motion.aside
+            key={selectedNode?.id ?? 'empty'}
+            initial={{ opacity: 0.78, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.14 }}
+            className="memory-inspector"
+            aria-label="Memory node inspector"
+          >
+            {selectedNode && selectedMeta && SelectedIcon ? (
+              <>
+                <div className="memory-inspector-head">
+                  {selectedNode.agentId ? (
+                    <AgentAvatar id={selectedNode.agentId} name={selectedNode.label} size="md" active />
+                  ) : (
+                    <span
+                      className="memory-inspector-glyph"
+                      style={{ '--cat-color': selectedMeta.color, '--cat-glow': selectedMeta.glow } as CSSProperties}
+                    >
+                      <SelectedIcon size={18} strokeWidth={1.85} />
+                    </span>
+                  )}
+                  <div className="memory-inspector-titles">
+                    <div className="memory-inspector-tags">
+                      <span className="memory-cat-badge" style={{ color: selectedMeta.color, borderColor: selectedMeta.color }}>
+                        {selectedMeta.label}
+                      </span>
+                      <span className="memory-prov-badge">{selectedNode.provenance}</span>
+                    </div>
+                    <h2>{selectedNode.label}</h2>
+                  </div>
+                </div>
+
+                <p className="memory-inspector-summary">{selectedNode.summary}</p>
+
+                <dl className="memory-inspector-meta">
+                  <div><dt>Recorded</dt><dd>{new Date(selectedNode.timestamp).toLocaleString()}</dd></div>
+                  {selectedNode.projectId && <div><dt>Project</dt><dd>{selectedNode.projectId}</dd></div>}
+                </dl>
+
+                {(selectedNode.taskId || selectedNode.agentId || selectedNode.sourceRoute) && (
+                  <button type="button" className="secondary" onClick={() => openOrigin(selectedNode)}>
+                    Open source record <NavIcon name="next" />
+                  </button>
+                )}
+
+                <div className="memory-relations">
+                  <h3>Connected memory ({relatedEdges.length})</h3>
+                  <div className="memory-relations-list">
+                    {!relatedEdges.length && (
+                      <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No linked edges in the active filter.</p>
+                    )}
+                    {relatedEdges.map(edge => {
+                      const otherId = edge.source === selectedNode.id ? edge.target : edge.source
+                      const other = filteredNodes.find(n => n.id === otherId)
+                      if (!other) return null
+                      const otherMeta = CATEGORY_META[other.category]
+                      return (
+                        <button key={edge.id} type="button" onClick={() => setSelectedId(other.id)}>
+                          <span className="memory-rel-left">
+                            {other.agentId ? (
+                              <AgentAvatar id={other.agentId} name={other.label} size="xs" />
+                            ) : (
+                              <span className="memory-dot" style={{ background: otherMeta.color }} />
+                            )}
+                            <span className="memory-rel-label">{other.label}</span>
+                          </span>
+                          <small className="muted">{edge.relation.replaceAll('_', ' ')}</small>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <p className="muted">Select a node to inspect its provenance and relationships.</p>
+            )}
+
+            <details className="memory-boundary-details">
+              <summary>Future memory engine boundary</summary>
+              <p>
+                Projects native workspace entities (projects, tasks, agents, approvals, artifacts, and audit events). Dedicated open-source vector/graph memory storage will integrate through these contracts later.
+              </p>
+            </details>
+          </motion.aside>
+        )}
       </div>
     </section>
   )
