@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { motion } from 'motion/react'
 import { AgentAvatar, agentVisual } from '../components/AgentAvatar'
 import { useAppStore } from '../state/AppStore'
 import { Progress, Status } from '../components/Status'
@@ -8,7 +9,49 @@ import type { Agent } from '../types/contracts'
 import { demonstrationStatuses, filterDemonstrationAgents, type DemonstrationKind } from './agents/demonstration'
 import '../styles/agents-workspace.css'
 
-type MetricMode = 'reliability' | 'completion' | 'workload'
+function MetricDonut({
+  pct,
+  label,
+  fromColor,
+  toColor,
+}: {
+  pct: number
+  label: string
+  fromColor: string
+  toColor: string
+}) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+  const safe = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0
+  return (
+    <div className="inspector-ring-card" title={`${label}: ${safe.toFixed(1)}%`}>
+      <div className="inspector-ring-wrap">
+        <svg viewBox="0 0 88 88" aria-hidden="true">
+          <defs>
+            <linearGradient id={`${uid}-grad`} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor={fromColor} />
+              <stop offset="100%" stopColor={toColor} />
+            </linearGradient>
+          </defs>
+          <circle cx="44" cy="44" r="35" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="6" />
+          <circle
+            cx="44"
+            cy="44"
+            r="35"
+            fill="none"
+            stroke={`url(#${uid}-grad)`}
+            strokeWidth="6"
+            strokeLinecap="round"
+            pathLength="100"
+            strokeDasharray={`${safe} 100`}
+            transform="rotate(-90 44 44)"
+          />
+        </svg>
+        <strong>{safe.toFixed(1)}%</strong>
+      </div>
+      <span>{label}</span>
+    </div>
+  )
+}
 
 function ReliabilityRing({ pct, color = '#a78bfa' }: { pct: number; color?: string }) {
   const safe = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0
@@ -51,7 +94,8 @@ export function Agents() {
   const [status, setStatus] = useState('')
   const [departmentId, setDepartmentId] = useState('')
   const [kind, setKind] = useState<DemonstrationKind>('')
-  const [metricTab, setMetricTab] = useState<MetricMode>('reliability')
+  const [constellationDept, setConstellationDept] = useState('')
+  const [focusedAgentId, setFocusedAgentId] = useState<string>('')
   const [hoveredAgentId, setHoveredAgentId] = useState<string | null>(null)
   const formRef = useRef<HTMLFormElement>(null)
   const statuses = useMemo(() => [...new Set([...demonstrationStatuses(agents), ...(status ? [status] : [])])].sort(), [agents, status])
@@ -85,7 +129,7 @@ export function Agents() {
     ? ((agents.reduce((sum, a) => sum + (a.performance?.reliabilityScore ?? 0), 0) / totalCount) * 100).toFixed(1)
     : '0.0'
 
-  // Position hierarchy up to 3 tiers on 860x340 canvas
+  // Position hierarchy up to 3 tiers on 820x460 constellation canvas
   const layoutNodes = useMemo(() => {
     const pos = new Map<string, { x: number; y: number; isRoot: boolean }>()
     if (!agents.length) return pos
@@ -97,127 +141,198 @@ export function Agents() {
 
     const placeRow = (list: Agent[], y: number, isRoot = false) => {
       if (!list.length) return
-      const step = 820 / Math.max(list.length, 1)
+      const margin = list.length <= 2 ? 120 : 42
+      const span = 820 - margin * 2
+      const step = span / Math.max(list.length, 1)
       list.forEach((item, idx) => {
-        pos.set(item.id, { x: Math.round(step * idx + step / 2 + 20), y, isRoot })
+        pos.set(item.id, { x: Math.round(margin + step * idx + step / 2), y, isRoot })
       })
     }
-    placeRow(roots, 44, true)
-    placeRow(mid, leaves.length ? 168 : 225)
-    placeRow(leaves, 290)
+    placeRow(roots, 64, true)
+    placeRow(mid, leaves.length ? 204 : 250)
+    placeRow(leaves, 356)
     return pos
   }, [agents])
 
-  const rankedMetrics = useMemo(() => {
-    return [...agents]
-      .map(agent => {
-        const value = metricTab === 'reliability'
-          ? Math.round((agent.performance?.reliabilityScore ?? 0) * 100)
-          : metricTab === 'completion'
-            ? Math.round((agent.performance?.completionRate ?? 0) * 100)
-            : Math.min(100, (agent.currentTaskId ? 45 : 0) + agent.queuedTaskIds.length * 22 + Math.round(agent.progress * 0.35))
-        return { agent, value }
-      })
-      .sort((a, b) => b.value - a.value)
-      .slice(0, 7)
-  }, [agents, metricTab])
+  const focusedAgent = useMemo(() => {
+    const explicit = agents.find(a => a.id === focusedAgentId)
+    if (explicit) return explicit
+    return agents.find(a => a.id === 'forge') ?? agents.find(a => a.status !== 'idle') ?? agents[0] ?? null
+  }, [agents, focusedAgentId])
+
+  const focusedTask = focusedAgent?.currentTaskId
+    ? tasks.find(t => t.id === focusedAgent.currentTaskId)
+    : undefined
+  const focusedDept = focusedAgent
+    ? departments.find(d => d.id === focusedAgent.departmentId)?.name ?? focusedAgent.departmentId
+    : ''
+  const focusedVisual = focusedAgent ? agentVisual(focusedAgent.id) : null
+  const focusedRelPct = focusedAgent ? (focusedAgent.performance?.reliabilityScore ?? 0) * 100 : 0
+  const focusedCompPct = focusedAgent ? (focusedAgent.performance?.completionRate ?? 0) * 100 : 0
 
   return <div className="agents-page">
-    <header className="page-title">
-      <div>
-        <p className="eyebrow">Local workforce command center</p>
-        <h1>Agents</h1>
-        <p>Runtime identities, imported catalog definitions, and demonstration operators are separated cleanly by authorization boundary.</p>
+    <header className="agents-command-bar">
+      <div className="agents-command-title">
+        <div>
+          <p className="eyebrow">AI Workforce Command Center</p>
+          <h1>Agents</h1>
+        </div>
+        <div className="agents-inline-telemetry" aria-label="Workforce telemetry">
+          <span className="agents-telemetry-dot" aria-hidden="true" />
+          <span><strong>{totalCount}</strong> operators</span>
+          <span aria-hidden="true">·</span>
+          <span><strong>{activeAgentsCount}</strong> active</span>
+          <span aria-hidden="true">·</span>
+          <span><strong>{meanReliability}%</strong> reliability</span>
+          {blockedOrWaitingCount > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="agents-telemetry-warn">{blockedOrWaitingCount} gate</span>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="agents-command-actions">
+        <div className="agents-dept-pills" role="group" aria-label="Filter constellation by department">
+          <button
+            type="button"
+            aria-pressed={constellationDept === ''}
+            onClick={() => setConstellationDept('')}
+          >
+            All
+          </button>
+          {departments.map(dept => (
+            <button
+              key={dept.id}
+              type="button"
+              aria-pressed={constellationDept === dept.id}
+              onClick={() => setConstellationDept(current => (current === dept.id ? '' : dept.id))}
+            >
+              {dept.name.replace('System ', '').replace(' & Business', '').replace(' & Apps', '')}
+            </button>
+          ))}
+        </div>
+        <a href="#runtime-identities" className="agents-register-pill">
+          + Runtime registry
+        </a>
       </div>
     </header>
 
-    <section className="agents-kpi-ribbon" aria-label="Workforce metrics">
-      <div className="agents-kpi-card">
-        <div className="agents-kpi-top"><strong>{totalCount}</strong></div>
-        <span>Demonstration Operators</span>
-        <small>{departments.length} departments · {runtime.identities.length} runtime identities</small>
-      </div>
-      <div className="agents-kpi-card kpi-active">
-        <div className="agents-kpi-top">
-          <strong>{activeAgentsCount}</strong>
-          {activeAgentsCount > 0 && <span className="agents-live-dot" aria-hidden="true" />}
-        </div>
-        <span>Active Coordination</span>
-        <small>Planning, researching, or executing</small>
-      </div>
-      <div className="agents-kpi-card kpi-reliability">
-        <div className="agents-kpi-top"><strong>{meanReliability}%</strong></div>
-        <span>Simulated Reliability</span>
-        <small>Mean benchmark across roster</small>
-      </div>
-      <div className="agents-kpi-card kpi-attention">
-        <div className="agents-kpi-top"><strong>{blockedOrWaitingCount}</strong></div>
-        <span>Awaiting / Attention</span>
-        <small>{blockedOrWaitingCount ? 'Requires gate or review' : 'All queues healthy'}</small>
-      </div>
-    </section>
-
     {agents.length > 0 && (
-      <section className="agents-command-grid" aria-label="Workforce visualization">
-        <div className="agents-topology-panel">
+      <section className="agents-hero-stage" aria-label="Workforce Command Constellation and Operator Inspector">
+        <div className="agents-constellation-panel">
           <div className="agents-panel-head">
             <div>
-              <h2>Workforce Hierarchy &amp; Coordination Graph</h2>
-              <p>Reporting hierarchy and active task delegation topology. Click any operator to inspect details.</p>
+              <h2>Workforce Command Constellation</h2>
+              <p>Interactive tier topology. Select an operator medallion to inspect execution and telemetry.</p>
             </div>
+            <span className="agents-constellation-hint">Simulator roster · {runtime.identities.length} runtime identities below</span>
           </div>
-          <div className="agents-topology-canvas">
-            <svg viewBox="0 0 860 340" role="img" aria-label="Workforce hierarchy topology graph">
+
+          <div className="agents-constellation-canvas">
+            <svg viewBox="0 0 820 448" role="img" aria-label="Workforce hierarchy constellation graph">
               <defs>
-                <linearGradient id="agentsTopoGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stopColor="#a78bfa" />
-                  <stop offset="100%" stopColor="#34d399" />
-                </linearGradient>
+                <radialGradient id="constellationAura" cx="50%" cy="46%" r="54%">
+                  <stop offset="0%" stopColor="#7c3aed" stopOpacity="0.18" />
+                  <stop offset="55%" stopColor="#38bdf8" stopOpacity="0.06" />
+                  <stop offset="100%" stopColor="#080910" stopOpacity="0" />
+                </radialGradient>
               </defs>
+
+              <rect width="820" height="448" fill="url(#constellationAura)" />
+              <circle cx="410" cy="224" r="96" fill="none" stroke="rgba(255,255,255,0.05)" strokeWidth="1" />
+              <circle cx="410" cy="224" r="172" fill="none" stroke="rgba(255,255,255,0.04)" strokeWidth="1" />
+              <circle cx="410" cy="224" r="246" fill="none" stroke="rgba(255,255,255,0.03)" strokeWidth="1" />
+              <line x1="410" y1="16" x2="410" y2="432" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
+              <line x1="28" y1="224" x2="792" y2="224" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
+
               {agents.map(agent => {
                 if (!agent.managerId) return null
                 const from = layoutNodes.get(agent.managerId)
                 const to = layoutNodes.get(agent.id)
                 if (!from || !to) return null
-                const midY = Math.round((from.y + to.y) / 2)
-                const pathD = `M ${from.x} ${from.y + 22} C ${from.x} ${midY}, ${to.x} ${midY}, ${to.x} ${to.y - 24}`
-                const active = hoveredAgentId === agent.id || hoveredAgentId === agent.managerId
+                const startY = from.y + (from.isRoot ? 64 : 68)
+                const endY = to.y - (to.isRoot ? 36 : 32)
+                const midY = Math.round((startY + endY) / 2)
+                const pathD = `M ${from.x} ${startY} C ${from.x} ${midY}, ${to.x} ${midY}, ${to.x} ${endY}`
+                const vis = agentVisual(agent.id)
+                const activeTone = stateTone(agent.status) === 'active'
+                const highlighted =
+                  hoveredAgentId === agent.id ||
+                  hoveredAgentId === agent.managerId ||
+                  focusedAgent?.id === agent.id ||
+                  focusedAgent?.id === agent.managerId
+                const dimmed = Boolean(
+                  constellationDept &&
+                  agent.departmentId !== constellationDept &&
+                  agents.find(m => m.id === agent.managerId)?.departmentId !== constellationDept,
+                )
                 return (
-                  <path
-                    key={`${agent.managerId}-${agent.id}`}
-                    d={pathD}
-                    className={`topology-flow-line${active ? ' is-active' : ''}`}
-                  />
+                  <g key={`${agent.managerId}-${agent.id}`} opacity={dimmed ? 0.2 : 1}>
+                    <path
+                      d={pathD}
+                      fill="none"
+                      stroke={vis.color}
+                      strokeOpacity={highlighted ? 0.94 : 0.56}
+                      strokeWidth={highlighted ? 2.2 : 1.5}
+                      className="constellation-edge"
+                    />
+                    {activeTone && (
+                      <circle r="3.2" fill={vis.color} className="constellation-packet">
+                        <animateMotion dur={highlighted ? '2.4s' : '3.8s'} repeatCount="indefinite" path={pathD} />
+                      </circle>
+                    )}
+                  </g>
                 )
               })}
+
               {agents.map(agent => {
                 const pt = layoutNodes.get(agent.id)
                 if (!pt) return null
+                const vis = agentVisual(agent.id)
+                const Icon = vis.icon
                 const tone = stateTone(agent.status)
-                const w = pt.isRoot ? 168 : 148
-                const h = 46
+                const isSelected = focusedAgent?.id === agent.id
+                const dimmed = Boolean(constellationDept && agent.departmentId !== constellationDept)
+                const w = 136
+                const h = 112
+                const discRadius = pt.isRoot ? 30 : 26
+                const medStyle = {
+                  '--medallion-color': vis.color,
+                  '--medallion-glow': vis.glow,
+                  '--medallion-bg': vis.softBg,
+                } as CSSProperties
+
                 return (
                   <foreignObject
                     key={agent.id}
-                    x={Math.max(4, Math.min(860 - w - 4, pt.x - w / 2))}
-                    y={Math.max(4, Math.min(340 - h - 4, pt.y - h / 2))}
+                    x={Math.max(4, Math.min(820 - w - 4, pt.x - w / 2))}
+                    y={Math.max(4, Math.min(448 - h - 2, pt.y - discRadius))}
                     width={w}
                     height={h}
-                    className="topology-node-fo"
+                    className="constellation-node-fo"
                   >
                     <button
                       type="button"
-                      className={`topology-node-btn${pt.isRoot ? ' is-root' : ''}`}
+                      style={medStyle}
+                      className={`constellation-medallion${pt.isRoot ? ' is-root' : ''}${isSelected ? ' is-selected' : ''}${dimmed ? ' is-dimmed' : ''}`}
                       onMouseEnter={() => setHoveredAgentId(agent.id)}
                       onMouseLeave={() => setHoveredAgentId(null)}
-                      onClick={() => selectAgent(agent.id)}
+                      onClick={() => setFocusedAgentId(agent.id)}
+                      onDoubleClick={() => selectAgent(agent.id)}
+                      aria-pressed={isSelected}
                     >
-                      <AgentAvatar id={agent.id} name={agent.name} size="sm" active={tone === 'active'} />
-                      <span className="topology-node-text">
-                        <strong>{agent.name}</strong>
-                        <small>{agent.role}</small>
+                      <span className="medallion-disc">
+                        <span className="medallion-ring-outer" aria-hidden="true" />
+                        <span className="medallion-icon-core" aria-hidden="true">
+                          <Icon strokeWidth={1.85} />
+                        </span>
+                        <span className={`medallion-status-dot state-${tone}`} aria-hidden="true" />
                       </span>
-                      <span className={`topology-status-dot state-${tone}`} aria-hidden="true" />
+                      <strong className="medallion-name">{agent.name}</strong>
+                      <small className="medallion-role">{vis.roleTag} · {agent.status.replaceAll('_', ' ')}</small>
+                      {isSelected && <span className="medallion-selected-pill">SELECTED</span>}
                     </button>
                   </foreignObject>
                 )
@@ -226,44 +341,90 @@ export function Agents() {
           </div>
         </div>
 
-        <div className="agents-perf-panel">
-          <div className="agents-panel-head">
-            <div>
-              <h2>Performance &amp; Utilization</h2>
-              <p>Simulated benchmark and loaded queue score</p>
+        {focusedAgent && focusedVisual && (
+          <motion.aside
+            key={focusedAgent.id}
+            initial={{ opacity: 0.72, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+            className="agents-inspector-panel"
+            aria-label="Selected Operator Profile"
+          >
+            <div className="inspector-head-label">
+              <span>Selected Operator Profile</span>
+              <span className="inspector-role-code" style={{ color: focusedVisual.color }}>{focusedVisual.roleTag}</span>
             </div>
-            <div className="agents-perf-tabs" role="group" aria-label="Agent metric selector">
-              <button type="button" aria-pressed={metricTab === 'reliability'} onClick={() => setMetricTab('reliability')}>Reliability</button>
-              <button type="button" aria-pressed={metricTab === 'completion'} onClick={() => setMetricTab('completion')}>Completion</button>
-              <button type="button" aria-pressed={metricTab === 'workload'} onClick={() => setMetricTab('workload')}>Workload</button>
+
+            <div className="inspector-identity">
+              <div
+                className="inspector-avatar-halo"
+                style={{ '--medallion-glow': focusedVisual.glow, '--medallion-color': focusedVisual.color } as CSSProperties}
+              >
+                <AgentAvatar
+                  id={focusedAgent.id}
+                  name={focusedAgent.name}
+                  size="lg"
+                  active={stateTone(focusedAgent.status) === 'active'}
+                />
+              </div>
+              <div className="inspector-identity-copy">
+                <strong className="inspector-name">{focusedAgent.name}</strong>
+                <p>{focusedAgent.role}</p>
+                <div className="inspector-badges">
+                  <span className="inspector-dept-pill">{focusedDept}</span>
+                  <Status value={focusedAgent.status} />
+                </div>
+              </div>
             </div>
-          </div>
-          <div className="agents-bar-list">
-            {rankedMetrics.map(({ agent, value }) => {
-              const v = agentVisual(agent.id)
-              return (
-                <button
-                  key={agent.id}
-                  type="button"
-                  className="agents-bar-row"
-                  onClick={() => selectAgent(agent.id)}
-                >
-                  <div className="agents-bar-meta">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <AgentAvatar id={agent.id} name={agent.name} size="xs" active={agent.status !== 'idle'} />
-                      <strong>{agent.name}</strong>
-                      <span>{agent.status.replaceAll('_', ' ')}</span>
-                    </div>
-                    <strong>{value}%</strong>
+
+            <div className="inspector-execution-box">
+              <div className="inspector-execution-head">
+                <span>Current Execution</span>
+                <strong>{Math.round(focusedAgent.progress)}%</strong>
+              </div>
+              <p>{focusedTask?.title ?? focusedAgent.statusMessage ?? 'Standing by (no active assignment)'}</p>
+              <div className="inspector-progress-track" aria-hidden="true">
+                <span
+                  style={{
+                    width: `${Math.max(focusedAgent.progress > 0 ? 6 : 0, Math.min(100, focusedAgent.progress))}%`,
+                    background: `linear-gradient(90deg, ${focusedVisual.color}, #a78bfa)`,
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="inspector-rings-row">
+              <MetricDonut pct={focusedRelPct} label="Reliability" fromColor="#34d399" toColor="#8b5cf6" />
+              <MetricDonut pct={focusedCompPct} label="Completion" fromColor={focusedVisual.color} toColor="#38bdf8" />
+            </div>
+
+            <div className="inspector-caps">
+              <span>Capabilities</span>
+              <div className="agent-capability-chips">
+                {focusedAgent.capabilities.length
+                  ? focusedAgent.capabilities.slice(0, 5).map(cap => <span key={cap}>{cap}</span>)
+                  : <span>Standard operator scope</span>}
+              </div>
+            </div>
+
+            <div className="inspector-footer-actions">
+              <button type="button" className="secondary" onClick={() => selectAgent(focusedAgent.id)}>
+                Open full operator profile →
+              </button>
+              <details className="inspector-governance-details">
+                <summary>Runtime governance &amp; catalog</summary>
+                <div className="inspector-governance-body">
+                  <span>{runtime.identities.length} durable runtime identities · {totalCount} simulator roles</span>
+                  <div className="inspector-governance-links">
+                    <a href="#runtime-identities">Runtime registry</a>
+                    <a href="#workforce-catalog">Catalog</a>
+                    <a href="#demonstration-agents">Full roster</a>
                   </div>
-                  <div className="agents-bar-track" aria-hidden="true">
-                    <div className="agents-bar-fill" style={{ width: `${value}%`, background: `linear-gradient(90deg, #7c3aed, ${v.color})` }} />
-                  </div>
-                </button>
-              )
-            })}
-          </div>
-        </div>
+                </div>
+              </details>
+            </div>
+          </motion.aside>
+        )}
       </section>
     )}
 

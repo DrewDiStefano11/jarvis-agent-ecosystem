@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -17,7 +17,8 @@
   7. `7bccefc` — Polish premium AI OS UI, Projects studio, and showcase demo data
   8. `a452ddc` — Redesign Agents, System, Resources/AI Providers, Analytics, Evolution, Business Lab, Memory, and 10-agent showcase + live demo toggle
   9. `7c0b9b9` — Redesign Inbox, Library, Activity, Settings, shared AgentAvatar identities, and tighten desktop fit
-  10. *(current commit)* — Page 1 (Home) perfection pass: holographic `IntelligenceCore`, horizon arc, `Live Workforce Strip`, collapsible `Active Orbit` drawer, and connected execution pipeline
+  10. `bef57e5` — Page 1 (Home) perfection pass: holographic `IntelligenceCore`, horizon arc, `Live Workforce Strip`, collapsible `Active Orbit` drawer, and connected execution pipeline
+  11. *(current commit)* — Page 2 (Agents) perfection pass: Neural Constellation Command Canvas, circular operator medallions with live packet flows, and Selected Operator Profile Inspector
 
 ## Completed Milestones
 
@@ -63,6 +64,18 @@
 - **Verified Interactions**: Playwright verified zero vertical scroll (`stageScroll: 0`) and zero horizontal overflow (`hOverflow: false`) at `1280×800`, `1440×900`, and `1920×1080`; verified `Live demo` motion toggle, `Active Orbit` drawer open/close, and active conversation selection; `scripts/smoke-local-planning.py` (all 3 modes including `JARVIS_SMOKE_BROWSER=true`) passed.
 - **Known Limitations**: Read-only Vercel showcase uses static isolated demonstration data (`Live demo` motion is client-only); web research and recurring cron scheduling modes remain honest drafts pending future backend integration.
 
+### Page 2 — Agents (`Agents.tsx`, `agents-workspace.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-agents-1440x900.png`
+- **Design References Evaluated**: Generated 2 distinct 16:9 UI targets (`jarvis_ai_workforce_concept_a_1797270436956.jpg` — "Neural Constellation Command Canvas" and `jarvis_ai_workforce_concept_b_1797270443761.jpg` — "Tactical Workforce Studio & Roster Matrix") and selected Concept A for its dramatic circular operator medallions, curved colored delegation links, zero KPI-card bloat, and crisp above-the-fold composition.
+- **Final Verified Screenshots**: `scratch/shots/agents-hero-1280x800.png`, `scratch/shots/agents-hero-1440x900.png`, `scratch/shots/agents-hero-1920x1080.png`, `scratch/shots/agents-selected-1440x900.png`.
+- **Key Changes**:
+  - Replaced the 4-card hero KPI grid with a sleek single-row **Command Top Strip** (`agents-command-bar`) combining inline telemetry pills, interactive department filter pills (`All`, `Executive`, `Engineering`, `Product`, `Research`), and `+ Runtime registry` navigation.
+  - Built an asymmetric 2-pane hero stage (`agents-hero-stage`) featuring the interactive **Workforce Command Constellation** (`viewBox="0 0 820 448"`, subtle radar guide rings, colored bezier delegation curves anchored cleanly below parent labels, animated `<animateMotion>` data packets for active operators, and 10 glowing circular medallions with double orbital halo rings) paired with the live **Selected Operator Profile** Inspector (`AgentAvatar` circular halo, current task execution bar, dual gradient `MetricDonut` rings for Reliability and Completion, capability chips, `"Open full operator profile →"`, and collapsed `<details>` for `Runtime governance & catalog`).
+  - Visual refinement pass caught and fixed `.agents-constellation-canvas > svg` descendant matching so all 10 medallion Lucide icons sit dead center inside their glowing discs, and rounded `.inspector-avatar-halo .agent-emblem` to match the circular medallion treatment.
+  - Preserved `#runtime-identities`, `#workforce-catalog`, and `#demonstration-agents` below the fold with all existing Vitest and authorization boundary contracts intact.
+- **Verified Interactions**: Playwright verified above-the-fold hero fit (`heroBottomPx` 713@1280×800, 669@1440×900, 774@1920×1080; `fitsAboveFold: true`, zero horizontal overflow, zero errors) and interactive `Scout` medallion click updating the live Inspector alongside `Live demo`; `tests/agents-workspace.test.tsx`, `tests/workforce.test.tsx`, and `tests/catalog.test.tsx` all pass.
+- **Known Limitations**: Demonstration telemetry, agent hierarchy packet animations (`Live demo`), and reliability percentages reflect isolated showcase/simulation data cleanly separated from `#runtime-identities`. Next page in sequence: **Page 3 — Projects**.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**45 test files, 301 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -76,7 +89,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence**: Next is **Page 2 — Agents (`Agents.tsx`, `agents-workspace.css`)**, followed sequentially by **Projects**, **System**, **Memory**, **Resources**, **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
+1. **Individual Page Perfection Sequence**: Next is **Page 3 — Projects (`Projects.tsx`, `projects.css`)**, followed sequentially by **System**, **Memory**, **Resources**, **Analytics**, **Evolution**, **Business**, **Activity**, **Inbox**, **Library**, and **Settings**.
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
-2. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
-3. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
+3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
+4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
