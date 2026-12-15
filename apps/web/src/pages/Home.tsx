@@ -1,28 +1,72 @@
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
+import { Maximize2, Minimize2, SlidersHorizontal } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import { GoalComposer } from '../components/GoalComposer'
-import { subjectFor } from '../state/projects'
-import { NavIcon } from '../components/NavIcon'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
+import { HomeCustomizePanel } from '../components/HomeCustomizePanel'
+import { HomeEcosystemField } from '../components/HomeEcosystemField'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
-import { SelectMenu } from '../components/SelectMenu'
+import { NavIcon } from '../components/NavIcon'
 import { PlanningOutput } from '../components/PlanningOutput'
-import type { SteeringAction } from '../state/workspaceQuestions'
-import '../styles/results.css'
-import { projectVisual } from '../state/projectVisual'
+import { SelectMenu } from '../components/SelectMenu'
 import { useAppStore } from '../state/AppStore'
+import { readHomePrefs, useHomePrefs } from '../state/homePreferences'
+import { subjectFor } from '../state/projects'
+import { projectTitle, projectVisual } from '../state/projectVisual'
+import type { SteeringAction } from '../state/workspaceQuestions'
+import type { Agent } from '../types/contracts'
+import '../styles/results.css'
 import '../styles/home.css'
 
+const ORB_STATE_LABELS: Record<Exclude<IntelligenceState, 'active'>, string> = {
+  idle: 'Standby · Nominal',
+  listening: 'Listening…',
+  thinking: 'Processing…',
+  responding: 'Responding',
+  working: 'Ecosystem Active',
+  alerting: 'Attention Ready',
+  success: 'Verified Complete',
+  warning: 'Sync Caution',
+  stopped: 'Emergency Stop',
+}
+
 export function Home() {
-  const { goals, tasks, agents, results, approvals, system, connection, error, resyncRequired, demoPulse, action, selectTask, selectAgent, refresh: refreshState } = useAppStore()
+  const navigate = useNavigate()
+  const {
+    goals,
+    tasks = [],
+    agents = [],
+    results,
+    approvals = [],
+    system,
+    connection,
+    error,
+    resyncRequired,
+    demoPulse,
+    action,
+    selectedAgentId,
+    selectedTaskId,
+    selectTask,
+    selectAgent,
+    refresh: refreshState,
+  } = useAppStore()
   const canOpenAgent = typeof selectAgent === 'function'
+
+  const { homePrefs, updateHomePrefs, applyPreset, resetDefaults } = useHomePrefs()
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
-  const [railCollapsed, setRailCollapsed] = useState(false)
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => readHomePrefs().defaultRailCollapsed)
   const [artifactPaneOpen, setArtifactPaneOpen] = useState(false)
   const [orbitOpen, setOrbitOpen] = useState(false)
+  const [immersiveMode, setImmersiveMode] = useState(false)
+  const [customizeOpen, setCustomizeOpen] = useState(false)
+  const [spotlightAgentId, setSpotlightAgentId] = useState<string | null>(null)
+  const [composerTyping, setComposerTyping] = useState(false)
+  const [composerBusy, setComposerBusy] = useState(false)
+  const [composerAnswered, setComposerAnswered] = useState(false)
+  const [externalQuery, setExternalQuery] = useState<{ id: number; text: string } | null>(null)
   const [steerBusy, setSteerBusy] = useState(false)
   const [steerFeedback, setSteerFeedback] = useState('')
   const [steerError, setSteerError] = useState('')
@@ -31,21 +75,59 @@ export function Home() {
   const { inspect } = goals.planning
   const { refresh: refreshResults, loadTask } = results
 
-  useEffect(() => { void refresh(); void refreshResults() }, [refresh, refreshResults])
+  useEffect(() => {
+    void refresh()
+    void refreshResults()
+  }, [refresh, refreshResults])
+
+  useEffect(() => {
+    document.documentElement.dataset.homeImmersive = immersiveMode ? 'true' : 'false'
+    return () => {
+      delete document.documentElement.dataset.homeImmersive
+    }
+  }, [immersiveMode])
+
+  useEffect(() => {
+    if (!customizeOpen && !spotlightAgentId && !immersiveMode) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      const otherDialog = document.querySelector('dialog[open], [role="dialog"]:not(.home-customize-panel)')
+      if (selectedTaskId || selectedAgentId || otherDialog) return
+      if (customizeOpen) {
+        setCustomizeOpen(false)
+        return
+      }
+      if (spotlightAgentId) {
+        setSpotlightAgentId(null)
+        return
+      }
+      if (immersiveMode) {
+        setImmersiveMode(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [customizeOpen, spotlightAgentId, immersiveMode, selectedTaskId, selectedAgentId])
 
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
   const selectedId = goals.selected?.id
   const plannedTask = goals.selected?.planning ? goals.selected.taskId : undefined
   const updatedAt = selectedTask?.updatedAt
 
-  useEffect(() => { if (plannedTask && results.actorId) void loadTask(plannedTask) }, [plannedTask, updatedAt, results.actorId, loadTask])
-  useEffect(() => { if (plannedTask && selectedId) void inspect(selectedId) }, [plannedTask, selectedId, updatedAt, inspect])
+  useEffect(() => {
+    if (plannedTask && results.actorId) void loadTask(plannedTask)
+  }, [plannedTask, updatedAt, results.actorId, loadTask])
+
+  useEffect(() => {
+    if (plannedTask && selectedId) void inspect(selectedId)
+  }, [plannedTask, selectedId, updatedAt, inspect])
 
   const admission = selectedId ? goals.planning.admissions[selectedId] : undefined
   const execution = plannedTask ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
   const linkedApprovals = selectedTask ? approvals.filter(item => item.taskId === selectedTask.id && item.status === 'pending') : []
+  const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
-  const steeringDisabled = Boolean(import.meta.env?.VITE_SHOWCASE || stale || !system || system.emergencyStop || steerBusy)
+  const steeringDisabled = Boolean(isShowcase || stale || !system || system.emergencyStop || steerBusy)
 
   const handleSteerTask = async (steering: SteeringAction) => {
     if (!selectedTask || steeringDisabled) return
@@ -103,8 +185,8 @@ export function Home() {
       : ''
   const stageComplete = taskStatus === 'completed' ? 'step-done' : isBlocked ? 'step-blocked' : ''
 
-  const showArtifactPane = Boolean(artifactPaneOpen && execution?.result)
-  const showOrbitPane = Boolean(orbitOpen && !showArtifactPane)
+  const showArtifactPane = Boolean(artifactPaneOpen && execution?.result && !immersiveMode)
+  const showOrbitPane = Boolean(orbitOpen && !showArtifactPane && !immersiveMode)
 
   const toggleOrbit = () => {
     setOrbitOpen(current => {
@@ -114,33 +196,115 @@ export function Home() {
     })
   }
 
-  const activeTasks = (tasks ?? []).filter(t => ['in_progress', 'planning', 'assigned', 'retrying'].includes(t.status))
-  const pendingApprovals = (approvals ?? []).filter(a => a.status === 'pending')
+  const activeTasks = tasks.filter(t => ['in_progress', 'planning', 'assigned', 'retrying'].includes(t.status))
+  const pendingApprovals = approvals.filter(a => a.status === 'pending')
+  const reviewItems = results?.items ?? []
+  const attentionTask = tasks.find(t => t.status === 'failed' || t.blockedBy.length > 0)
+  const recentCompleted = tasks.find(t => t.status === 'completed')
   const primaryAssignedId = selectedTask?.assignedAgentIds?.[0]
-  const assignedAgent = primaryAssignedId ? (agents ?? []).find(a => a.id === primaryAssignedId) : undefined
-  const orbState: IntelligenceState = system?.emergencyStop
-    ? 'stopped'
-    : (stale && !import.meta.env?.VITE_SHOWCASE)
-      ? 'warning'
-      : (activeTasks.length > 0 && (!import.meta.env?.VITE_SHOWCASE || Boolean(demoPulse)))
-        ? 'active'
-        : 'idle'
+  const assignedAgent = primaryAssignedId ? agents.find(a => a.id === primaryAssignedId) : undefined
 
   const canPause = Boolean(selectedTask && ['in_progress', 'planning', 'assigned', 'queued'].includes(selectedTask.status))
   const canResume = selectedTask?.status === 'paused'
   const canRetry = selectedTask?.status === 'failed'
   const canCancel = Boolean(selectedTask && !['completed', 'cancelled', 'failed'].includes(selectedTask.status))
 
+  const canonicalOrbState: Exclude<IntelligenceState, 'active'> = system?.emergencyStop
+    ? 'stopped'
+    : (stale && !isShowcase)
+      ? 'warning'
+      : composerBusy || steerBusy || goals.busy
+        ? 'thinking'
+        : composerTyping
+          ? 'listening'
+          : composerAnswered || Boolean(execution?.result && goals.selected)
+            ? 'responding'
+            : (activeTasks.length > 0 && (!isShowcase || Boolean(demoPulse)))
+              ? 'working'
+              : pendingApprovals.length > 0 || reviewItems.length > 0
+                ? 'alerting'
+                : selectedTask?.status === 'completed'
+                  ? 'success'
+                  : 'idle'
+
+  let proactiveSignal: ProactiveSignal | null = null
+  if (reviewItems.length > 0) {
+    const firstExec = reviewItems[0]!
+    proactiveSignal = {
+      tone: 'review',
+      label: `${reviewItems.length} output${reviewItems.length === 1 ? '' : 's'} awaiting review`,
+      detail: firstExec.taskTitle,
+      actionLabel: 'Review in Inbox',
+      onAction: () => navigate(`/inbox?exec=${encodeURIComponent(firstExec.execution.executionId)}`),
+    }
+  } else if (pendingApprovals.length > 0) {
+    const firstApproval = pendingApprovals[0]!
+    proactiveSignal = {
+      tone: 'approval',
+      label: `${pendingApprovals.length} approval gate${pendingApprovals.length === 1 ? '' : 's'}`,
+      detail: firstApproval.title,
+      actionLabel: 'Review gates',
+      onAction: () => navigate(`/approvals?id=${encodeURIComponent(firstApproval.id)}`),
+    }
+  } else if (attentionTask) {
+    proactiveSignal = {
+      tone: 'warning',
+      label: 'Attention needed',
+      detail: attentionTask.title,
+      actionLabel: 'Inspect task',
+      onAction: () => selectTask(attentionTask.id),
+    }
+  } else if (activeTasks.length > 0) {
+    proactiveSignal = {
+      tone: 'info',
+      label: `${activeTasks.length} active run${activeTasks.length === 1 ? '' : 's'}`,
+      detail: activeTasks[0]!.title,
+      actionLabel: 'Open Orbit',
+      onAction: () => setOrbitOpen(true),
+    }
+  } else if (recentCompleted) {
+    proactiveSignal = {
+      tone: 'success',
+      label: 'Completed deliverable',
+      detail: recentCompleted.title,
+      actionLabel: 'Inspect',
+      onAction: () => selectTask(recentCompleted.id),
+    }
+  }
+
+  const handleAskAboutAgent = (agent: Agent) => {
+    setSpotlightAgentId(null)
+    setExternalQuery(prev => ({
+      id: (prev?.id ?? 0) + 1,
+      text: `Status of ${agent.name}`,
+    }))
+  }
+
+  const showEcosystemBackdrop = !goals.selected && homePrefs.showEcosystemField && (immersiveMode || homePrefs.preset !== 'focus')
+  const showSidebarRail = !railCollapsed && !immersiveMode
+
   return (
-    <div className={`chat-shell${railCollapsed ? ' chat-rail-collapsed' : ''}${showArtifactPane ? ' chat-artifact-open' : ''}${showOrbitPane ? ' chat-orbit-open' : ''}`}>
-      {!railCollapsed && (
+    <div
+      className={`chat-shell${railCollapsed || immersiveMode ? ' chat-rail-collapsed' : ''}${showArtifactPane ? ' chat-artifact-open' : ''}${showOrbitPane ? ' chat-orbit-open' : ''}${immersiveMode ? ' chat-shell--immersive' : ''}`}
+      data-home-density={homePrefs.density}
+      data-home-motion={homePrefs.motionLevel}
+    >
+      {showSidebarRail && (
         <aside className="chat-rail recent-conversations" aria-labelledby="recent-goals-heading">
           <div className="chat-rail-top">
             <button
               type="button"
               className="secondary chat-rail-new"
               aria-label="Start new conversation"
-              onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false); setSteerFeedback(''); setSteerError('') }}
+              onClick={() => {
+                goals.newConversation()
+                setContinuingId(null)
+                setArtifactPaneOpen(false)
+                setSpotlightAgentId(null)
+                setExternalQuery(null)
+                setSteerFeedback('')
+                setSteerError('')
+              }}
             >
               <NavIcon name="plus" />New conversation
             </button>
@@ -201,6 +365,8 @@ export function Home() {
                   aria-current={goal.id === goals.selected?.id ? 'true' : undefined}
                   onClick={() => {
                     setContinuingId(null)
+                    setSpotlightAgentId(null)
+                    setExternalQuery(null)
                     setSteerFeedback('')
                     setSteerError('')
                     void goals.open(goal.id)
@@ -216,7 +382,7 @@ export function Home() {
                             style={{ background: projectVisual(projectId).color }}
                             aria-hidden="true"
                           />
-                          {projectId}
+                          {projectTitle(projectId)}
                         </span>
                       )}
                       <span>{topic}</span>
@@ -243,61 +409,195 @@ export function Home() {
       )}
 
       <div className={`chat-stage ${goals.selected ? 'chat-stage--active' : 'chat-stage--welcome'}`}>
-        {railCollapsed && (
-          <div className="chat-stage-toolbar">
-            <button type="button" className="secondary" onClick={() => setRailCollapsed(false)}>
-              <NavIcon name="activity" />Conversations ({conversations.length})
-            </button>
-            {!goals.selected && (
+        {/* Floating Stage HUD / Controls */}
+        {!goals.selected && (
+          <header className="home-stage-hud">
+            <div className="home-stage-hud-left">
+              {railCollapsed && !immersiveMode && (
+                <button type="button" className="home-hud-pill" onClick={() => setRailCollapsed(false)}>
+                  <NavIcon name="activity" />
+                  <span>Threads ({conversations.length})</span>
+                </button>
+              )}
+              <span className={`home-core-readout state-${canonicalOrbState}`}>
+                <span className={`pulse-dot ${canonicalOrbState === 'stopped' ? 'stopped' : canonicalOrbState === 'working' || canonicalOrbState === 'listening' || canonicalOrbState === 'thinking' ? 'active' : 'idle'}`} aria-hidden="true" />
+                <strong>JARVIS OS</strong>
+                <span>{ORB_STATE_LABELS[canonicalOrbState]}</span>
+              </span>
+            </div>
+
+            <div className="home-stage-controls">
+              {!immersiveMode && (
+                <button
+                  type="button"
+                  className="home-hud-pill"
+                  aria-expanded={showOrbitPane}
+                  onClick={toggleOrbit}
+                >
+                  <span className={`pulse-dot ${activeTasks.length > 0 ? 'active' : 'idle'}`} aria-hidden="true" />
+                  <span>Orbit · {activeTasks.length}</span>
+                </button>
+              )}
               <button
                 type="button"
-                className="secondary"
-                onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false) }}
+                className={`home-hud-pill${immersiveMode ? ' is-active' : ''}`}
+                aria-pressed={immersiveMode}
+                onClick={() => {
+                  setCustomizeOpen(false)
+                  setImmersiveMode(v => !v)
+                }}
               >
-                <NavIcon name="plus" />New conversation
+                {immersiveMode ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                <span>{immersiveMode ? 'Exit Immersive' : 'Immersive'}</span>
               </button>
-            )}
-          </div>
+              <button
+                type="button"
+                className={`home-hud-pill${customizeOpen ? ' is-active' : ''}`}
+                aria-expanded={customizeOpen}
+                onClick={() => setCustomizeOpen(v => !v)}
+              >
+                <SlidersHorizontal size={13} />
+                <span>Customize</span>
+              </button>
+            </div>
+          </header>
         )}
 
+        <HomeCustomizePanel
+          open={customizeOpen}
+          prefs={homePrefs}
+          onUpdate={updateHomePrefs}
+          onApplyPreset={preset => {
+            applyPreset(preset)
+            if (preset === 'companion') {
+              setRailCollapsed(true)
+            } else if (preset === 'chamber') {
+              setRailCollapsed(false)
+            }
+          }}
+          onReset={() => {
+            resetDefaults()
+            setRailCollapsed(false)
+          }}
+          onClose={() => setCustomizeOpen(false)}
+        />
+
         {!goals.selected ? (
-          <div className="chat-welcome-inner">
-            <GoalComposer
-              key="new"
-              continuingId={continuingId}
-              cancelFollowUp={() => setContinuingId(null)}
-              orbitOpen={showOrbitPane}
-              onToggleOrbit={toggleOrbit}
-            />
-          </div>
+          <>
+            {showEcosystemBackdrop && (
+              <HomeEcosystemField
+                agents={agents}
+                tasks={tasks}
+                approvals={approvals}
+                coreState={canonicalOrbState}
+                motionLevel={homePrefs.motionLevel}
+                demoPulse={demoPulse}
+                immersive={immersiveMode}
+                selectedAgentId={spotlightAgentId}
+                onSelectAgentSpotlight={setSpotlightAgentId}
+                onAskAboutAgent={handleAskAboutAgent}
+                onInspectTask={taskId => selectTask(taskId)}
+                onOpenAgentProfile={agentId => selectAgent(agentId)}
+              />
+            )}
+            <div className="chat-welcome-inner">
+              <GoalComposer
+                key="new"
+                continuingId={continuingId}
+                cancelFollowUp={() => setContinuingId(null)}
+                orbitOpen={showOrbitPane}
+                onToggleOrbit={toggleOrbit}
+                coreStateOverride={canonicalOrbState}
+                motionLevel={homePrefs.motionLevel}
+                immersive={immersiveMode}
+                showPulseStrip={homePrefs.showPulseStrip}
+                showStarters={homePrefs.showStarters}
+                showProactiveSignal={homePrefs.showProactiveSignal}
+                showEcosystemWorkforce={showEcosystemBackdrop}
+                proactiveSignal={proactiveSignal}
+                onTypingStateChange={setComposerTyping}
+                onBusyStateChange={setComposerBusy}
+                onAnsweredChange={setComposerAnswered}
+                externalQuery={externalQuery}
+              />
+            </div>
+          </>
         ) : (
           <>
             <div className="chat-thread-bar">
+              <div className="chat-thread-core-badge">
+                <IntelligenceCore
+                  state={canonicalOrbState}
+                  activeAgents={activeTasks.length}
+                  size="xs"
+                  motionLevel={homePrefs.motionLevel}
+                />
+              </div>
               <div className="chat-thread-title">
                 <h2 id="conversation-heading">{goals.selected.title}</h2>
                 <div className="chat-thread-badges">
+                  {railCollapsed && !immersiveMode && (
+                    <button
+                      type="button"
+                      className="link-button"
+                      style={{ fontSize: '0.74rem', padding: 0 }}
+                      onClick={() => setRailCollapsed(false)}
+                    >
+                      Threads ({conversations.length})
+                    </button>
+                  )}
                   <span className="draft-badge">{status}</span>
                   <span>{subjectFor(goals.selected.messages.map(m => m.content).join(' '))}</span>
                   {selectedTask?.projectId && (
                     <Link to={'/projects?id=' + encodeURIComponent(selectedTask.projectId)}>
-                      Open project · {selectedTask.projectId}
+                      Open project · {projectTitle(selectedTask.projectId)}
                     </Link>
                   )}
                 </div>
               </div>
               <div className="chat-thread-actions">
+                {!immersiveMode && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-pressed={showOrbitPane}
+                    onClick={toggleOrbit}
+                  >
+                    <NavIcon name="activity" />Active Orbit
+                  </button>
+                )}
                 <button
                   type="button"
                   className="secondary"
-                  aria-pressed={showOrbitPane}
-                  onClick={toggleOrbit}
+                  aria-pressed={immersiveMode}
+                  onClick={() => {
+                    setCustomizeOpen(false)
+                    setImmersiveMode(v => !v)
+                  }}
                 >
-                  <NavIcon name="activity" />Active Orbit
+                  {immersiveMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                  <span>{immersiveMode ? 'Exit Immersive' : 'Immersive'}</span>
                 </button>
                 <button
                   type="button"
                   className="secondary"
-                  onClick={() => { goals.newConversation(); setContinuingId(null); setArtifactPaneOpen(false) }}
+                  aria-label="Customize Home workspace"
+                  title="Customize Home workspace"
+                  aria-expanded={customizeOpen}
+                  onClick={() => setCustomizeOpen(v => !v)}
+                >
+                  <SlidersHorizontal size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    goals.newConversation()
+                    setContinuingId(null)
+                    setArtifactPaneOpen(false)
+                    setSpotlightAgentId(null)
+                    setExternalQuery(null)
+                  }}
                 >
                   New conversation
                 </button>
@@ -580,6 +880,12 @@ export function Home() {
                 continuingId={continuingId}
                 cancelFollowUp={() => setContinuingId(null)}
                 onSteerTask={handleSteerTask}
+                coreStateOverride={canonicalOrbState}
+                motionLevel={homePrefs.motionLevel}
+                onTypingStateChange={setComposerTyping}
+                onBusyStateChange={setComposerBusy}
+                onAnsweredChange={setComposerAnswered}
+                externalQuery={externalQuery}
               />
             </div>
           </>
@@ -589,7 +895,6 @@ export function Home() {
       <AnimatePresence>
         {showOrbitPane && (
           <motion.aside
-            key="active-orbit"
             initial={{ opacity: 0, x: 24 }}
             animate={{ opacity: 1, x: 0 }}
             exit={{ opacity: 0, x: 24 }}
@@ -601,7 +906,7 @@ export function Home() {
               <div>
                 <h3>Active Orbit</h3>
                 <span className="chat-orbit-badge">
-                  {import.meta.env?.VITE_SHOWCASE && demoPulse
+                  {isShowcase && demoPulse
                     ? 'Showcase live'
                     : `${activeTasks.length} active`}
                 </span>
@@ -612,9 +917,9 @@ export function Home() {
             </div>
 
             <div className="chat-orbit-core-panel">
-              <IntelligenceCore state={orbState} activeAgents={activeTasks.length} size="sm" />
+              <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="sm" motionLevel={homePrefs.motionLevel} />
               <p className="chat-orbit-caption">
-                {(agents ?? []).length} operators · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
+                {agents.length} operators · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
               </p>
             </div>
 
@@ -624,9 +929,9 @@ export function Home() {
                 <Link to="/tasks">All tasks →</Link>
               </div>
               <div className="chat-orbit-list">
-                {(activeTasks.length ? activeTasks : (tasks ?? []).filter(t => t.status === 'under_review')).slice(0, 4).map(task => {
+                {(activeTasks.length ? activeTasks : tasks.filter(t => t.status === 'under_review')).slice(0, 4).map(task => {
                   const ownerId = task.assignedAgentIds?.[0] ?? 'jarvis'
-                  const owner = (agents ?? []).find(a => a.id === ownerId)
+                  const owner = agents.find(a => a.id === ownerId)
                   const pct = Math.max(0, Math.min(100, Math.round(task.progress ?? 0)))
                   return (
                     <button
@@ -646,19 +951,19 @@ export function Home() {
                     </button>
                   )
                 })}
-                {!activeTasks.length && !(tasks ?? []).some(t => t.status === 'under_review') && (
+                {!activeTasks.length && !tasks.some(t => t.status === 'under_review') && (
                   <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No tasks currently executing.</p>
                 )}
               </div>
             </div>
 
-            {(results?.items?.length ?? 0) > 0 && (
+            {reviewItems.length > 0 && (
               <div className="chat-orbit-approval">
                 <div>
-                  <strong>{results.items.length} output review{results.items.length === 1 ? '' : 's'} ready</strong>
-                  <p>{results.items[0]?.taskTitle}</p>
+                  <strong>{reviewItems.length} output review{reviewItems.length === 1 ? '' : 's'} ready</strong>
+                  <p>{reviewItems[0]?.taskTitle}</p>
                 </div>
-                <Link className="secondary" to={`/inbox?exec=${encodeURIComponent(results.items[0]!.execution.executionId)}`}>
+                <Link className="secondary" to={`/inbox?exec=${encodeURIComponent(reviewItems[0]!.execution.executionId)}`}>
                   Review in Inbox →
                 </Link>
               </div>

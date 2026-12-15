@@ -316,8 +316,26 @@
 | **Business Lab Financial Ledger** | Explicit `$0.00` ceiling notice & unconnected ledger state in `BusinessLab` | Read-only accounting/expense & revenue connector endpoints (strictly respecting `$0.00` operational spend enforcement) |
 | **Granular Host Hardware Metrics** | CPU/RAM telemetry on `System` when supplied by backend `hostResources` | Optional GPU/VRAM, disk I/O, and per-worker memory attribution if desired on desktop host supervision |
 
+## Final Refinement Campaign — Home Tab Command Interface (Stopped After Home)
+
+### Scope & Modified Files
+- **Scope**: Strictly scoped to **Home** (`/`), plus one minimal shared enhancement in `apps/web/src/components/WorkspaceAnswer.tsx` (matching tasks assigned to matched agents so Spotlight `"Ask Jarvis"` -> `"Status of <Agent>"` surfaces that agent's active/assigned tasks alongside their profile button). No other tabs were redesigned or advanced.
+- **New & Updated Modules (`apps/web`)**:
+  - `src/state/homePreferences.ts` + `src/components/HomeCustomizePanel.tsx`: Level 4 customization (`jarvis.home.layout.v1`) with 3 presets (`Command Chamber`, `Focus Chat`, `Companion`), 3 densities (`Spacious`, `Balanced`, `Compact`), 3 motion levels (`High`, `Subtle`, `Minimal`), 5 layer toggles (`Ecosystem Agent Field`, `Proactive Intelligence Signal`, `Telemetry Pulse Strip`, `Quick Prompt Starters`, `Start with Rail Collapsed`), and `Restore defaults`.
+  - `src/components/AgentConstruct.tsx` + `src/components/HomeEcosystemField.tsx`: 5 bespoke SVG autonomous robotic constructs (`Atlas`, `Forge`, `Scout`, `Venture`, `Pulse`) anchored along peripheral flanks with SVG bezier neural conduits, data-gated `<animateMotion>` packet flow, status LEDs, clickable foreground **Agent Spotlight** inspection card (`Ask Jarvis`, `Full Profile ->`, linked task & project pills).
+  - `src/components/IntelligenceCore.tsx`: Upgraded to reactive electric cyan/sapphire holographic construct (`idle`, `listening`, `thinking`, `responding`, `working`, `alerting`, `success`, `warning`, `stopped`), geodesic core lattice, 36-tick HUD ring, segmented telemetry arcs, listening ripples, `xs`/`sm`/`lg`/`xl` sizing, and `HomeHorizonBackdrop`.
+  - `src/components/GoalComposer.tsx`, `src/pages/Home.tsx`, `src/styles/home.css`: Conversation-first obsidian/cyan command stage with floating `.home-stage-hud`, data-grounded proactive intelligence pill, honest voice-readiness toggle, Full-Screen **Immersive Companion Mode** (`Escape` exit), seamless transition to active thread header with compact `xs` core, preserved `.goal-error` retry/recovery banner, and desktop zero-scroll containment.
+  - `tests/home-command.test.tsx`: 4 Home Command Interface interaction & customization unit tests.
+
+### Verified Checks (Post-Final Edit)
+- `pnpm --dir apps/web typecheck`, `pnpm --dir apps/web lint` (`eslint . && node --check public/sw.js`), `pnpm --dir apps/web build`, `pnpm --dir apps/web build:showcase`: passed (exit 0).
+- `pnpm --dir apps/web test`: **51 test files, 313 tests passed**.
+- Local planning smokes (`scripts/smoke-local-planning.py`): default core smoke, `JARVIS_SMOKE_HOME=true`, and `JARVIS_SMOKE_BROWSER=true` all passed (`0` errors).
+- Playwright showcase verification (`verify-home.mjs`): `0` horizontal or desktop vertical overflow across `1920×1080`, `1440×900`, `1280×800` (landing, active chat thread, Immersive Mode, Spotlight open, Customize open), `0` horizontal overflow at `1024×768`, `768×1024`, `390×844` (`320×640` landing viewport showed `9px` horizontal overhang while active planning thread in `JARVIS_SMOKE_HOME` passed `320px`), `0` page errors, and all interactive transitions verified.
+- **Work Stopped After Home**: Ready for user review before advancing to any subsequent tab.
+
 ## Next Continuation Priorities
 
-1. **Both Page Perfection & Ecosystem Integration Complete**: All 17 non-Office tabs (`Home`, `Overview`, `Projects`, `Tasks`, `Inbox`, `Approvals`, `Library`, `Memory`, `Agents`, `Planning`, `Business Lab`, `Activity`, `Analytics`, `AI Providers`, `System`, `Evolution`, `Settings`) operate as an interconnected zero-scroll desktop ecosystem verified across `1280×800`, `1440×900`, and `1920×1080`.
-2. **Backend Codex Follow-Ups**: Prioritize persistent semantic memory APIs, per-provider rolling quota telemetry, and persistent conversational multi-turn threads per the Missing Backend Capabilities table above.
-3. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, voice interaction, and paid inference providers.
+1. **Await Explicit Approval Before Advancing**: Work intentionally stopped after the **Home** tab final refinement. Do not begin refining another tab without user sign-off.
+2. **Backend Codex Follow-Ups**: Prioritize persistent semantic memory APIs, per-provider rolling quota telemetry, local speech-to-text/TTS voice bindings, and persistent conversational multi-turn threads.
+3. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, and paid inference providers.

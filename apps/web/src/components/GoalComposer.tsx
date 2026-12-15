@@ -1,6 +1,8 @@
 import { Link } from 'react-router-dom'
+import { Mic } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { projectGroups, suggestProject } from '../state/projects'
+import type { HomeMotionLevel } from '../state/homePreferences'
 import { needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
@@ -42,6 +44,14 @@ interface AttachedReference {
   content: string
 }
 
+export interface ProactiveSignal {
+  tone: 'info' | 'review' | 'approval' | 'warning' | 'success'
+  label: string
+  detail: string
+  actionLabel: string
+  onAction: () => void
+}
+
 interface Props {
   continuingId?: string | null
   cancelFollowUp?: () => void
@@ -52,9 +62,43 @@ interface Props {
   onSteerTask?: (action: SteeringAction) => Promise<void>
   orbitOpen?: boolean
   onToggleOrbit?: () => void
+  coreStateOverride?: IntelligenceState
+  motionLevel?: HomeMotionLevel
+  immersive?: boolean
+  showPulseStrip?: boolean
+  showStarters?: boolean
+  showProactiveSignal?: boolean
+  showEcosystemWorkforce?: boolean
+  proactiveSignal?: ProactiveSignal | null
+  onTypingStateChange?: (typing: boolean) => void
+  onBusyStateChange?: (busy: boolean) => void
+  onAnsweredChange?: (answered: boolean) => void
+  externalQuery?: { id: number; text: string } | null
 }
 
-export function GoalComposer({ continuingId, cancelFollowUp, initialProject = '', initialPrompt = '', contextLabel, close, onSteerTask, orbitOpen = false, onToggleOrbit }: Props) {
+export function GoalComposer({
+  continuingId,
+  cancelFollowUp,
+  initialProject = '',
+  initialPrompt = '',
+  contextLabel,
+  close,
+  onSteerTask,
+  orbitOpen = false,
+  onToggleOrbit,
+  coreStateOverride,
+  motionLevel = 'high',
+  immersive = false,
+  showPulseStrip = true,
+  showStarters = true,
+  showProactiveSignal = true,
+  showEcosystemWorkforce = false,
+  proactiveSignal = null,
+  onTypingStateChange,
+  onBusyStateChange,
+  onAnsweredChange,
+  externalQuery = null,
+}: Props) {
   const { goals, tasks, agents, approvals, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
@@ -77,13 +121,15 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
   const [receipt, setReceipt] = useState('')
   const [draft, setDraft] = useState(initialPrompt)
   const [mode, setMode] = useState<string>(() => readPrefs().defaultMode)
-  const [reply, setReply] = useState({ text: '', projectId: '', goalId: goals.selected?.id })
+  const [reply, setReply] = useState<{ text: string; projectId: string; goalId?: string; extId?: number }>({
+    text: '',
+    projectId: '',
+    goalId: goals.selected?.id,
+  })
   const [attachment, setAttachment] = useState<AttachedReference | null>(null)
   const [attachmentError, setAttachmentError] = useState('')
   const [project, setProject] = useState(initialProject)
-
-  const answer = reply.goalId === goals.selected?.id ? reply.text : ''
-  const setAnswer = (value: string) => setReply({ text: value, projectId: scope ?? '', goalId: goals.selected?.id })
+  const [voiceInfoOpen, setVoiceInfoOpen] = useState(false)
 
   const projects = [...projectGroups(tasks).keys()].filter(Boolean)
   const policy = goals.planning.policy
@@ -93,6 +139,17 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
   const scope = goals.pending ? goals.pending.projectId : parentId ? selectedTask?.projectId : project
   const outsideScope = canPlan && policy?.projectId && policy.projectId !== scope
   const parentTitle = goals.items.find(goal => goal.id === parentId)?.title ?? parentId
+
+  const answer = externalQuery && reply.extId !== externalQuery.id
+    ? externalQuery.text
+    : reply.goalId === goals.selected?.id
+      ? reply.text
+      : ''
+  const replyProjectId = externalQuery && reply.extId !== externalQuery.id ? '' : reply.projectId
+  const setAnswer = (value: string) => {
+    setReply({ text: value, projectId: scope ?? '', goalId: goals.selected?.id, extId: externalQuery?.id })
+    onAnsweredChange?.(Boolean(workspaceQuestion(value)))
+  }
 
   const steeringCmd = !close && !goals.pending && !attachment && mode === 'auto' && selectedTask && onSteerTask
     ? parseSteeringCommand(text)
@@ -109,13 +166,20 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
   // Real system activity state for the Intelligence Core
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
   const activeCount = (tasks ?? []).filter(t => ['in_progress', 'planning', 'retrying'].includes(t.status)).length
-  const orbState: IntelligenceState = system?.emergencyStop
+  const fallbackOrbState: IntelligenceState = system?.emergencyStop
     ? 'stopped'
     : (stale && !import.meta.env?.VITE_SHOWCASE)
       ? 'warning'
-      : (activeCount > 0 && (!import.meta.env?.VITE_SHOWCASE || Boolean(demoPulse)))
-        ? 'active'
-        : 'idle'
+      : goals.busy
+        ? 'thinking'
+        : text.trim().length > 0
+          ? 'listening'
+          : answered
+            ? 'responding'
+            : (activeCount > 0 && (!import.meta.env?.VITE_SHOWCASE || Boolean(demoPulse)))
+              ? 'working'
+              : 'idle'
+  const orbState = coreStateOverride ?? fallbackOrbState
 
   const routerBadge = import.meta.env?.VITE_SHOWCASE
     ? 'Free-tier router · $0.00'
@@ -176,32 +240,44 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
 
   const submit = async () => {
     if (steeringCmd && onSteerTask) {
-      await onSteerTask(steeringCmd)
-      setDraft('')
+      onBusyStateChange?.(true)
+      try {
+        await onSteerTask(steeringCmd)
+        setDraft('')
+        onTypingStateChange?.(false)
+      } finally {
+        onBusyStateChange?.(false)
+      }
       return
     }
     if (question) {
       setReceipt('')
       setAnswer(text)
       setDraft('')
+      onTypingStateChange?.(false)
       if (!close) setProject('')
       return
     }
     if (clarify) { document.getElementById('request-mode')?.focus(); return }
     if (import.meta.env?.VITE_SHOWCASE) return
     setAnswer('')
+    onBusyStateChange?.(true)
     try {
       const payload = goals.pending ? text : composeSubmissionText()
       const saved = await goals.submit(payload, plan, parentId ?? undefined, scope || undefined)
       setMode('auto')
       setProject(initialProject)
       setDraft('')
+      onTypingStateChange?.(false)
       setAttachment(null)
       setAttachmentError('')
       cancelFollowUp?.()
       if (close) setReceipt(saved.title)
       await Promise.all([refreshState(), refreshPlanning()])
     } catch { /* Shared state retains the exact submission for retry. */ }
+    finally {
+      onBusyStateChange?.(false)
+    }
   }
 
   const composedLength = goals.pending ? text.length : composeSubmissionText().length
@@ -231,34 +307,69 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
       {!close && !goals.selected && !answered && (
         <section className="goal-welcome" aria-labelledby="goal-heading">
           <HomeHorizonBackdrop />
-          <IntelligenceCore state={orbState} activeAgents={activeWorkCount} size="lg" />
-          <p className="goal-welcome-eyebrow">{greetingForHour()} Jarvis AI OS</p>
+          <IntelligenceCore
+            state={orbState}
+            activeAgents={activeWorkCount}
+            size={immersive ? 'xl' : 'lg'}
+            motionLevel={motionLevel}
+          />
+          <p className="goal-welcome-eyebrow">{greetingForHour()} JARVIS AI OS</p>
           <h1 id="goal-heading">What can I help with?</h1>
-          <div className="welcome-pulse-strip" aria-label="Workspace pulse">
-            {featuredAgents.length > 0 && (
-              <span className="welcome-agent-stack" aria-hidden="true">
-                {featuredAgents.slice(0, 3).map(agent => (
-                  <AgentAvatar
-                    key={agent.id}
-                    id={agent.id}
-                    name={agent.name}
-                    size="xs"
-                    active={activeAgentIds.has(agent.id)}
-                  />
-                ))}
+
+          {showProactiveSignal && proactiveSignal ? (
+            <div className={`home-proactive-pill tone-${proactiveSignal.tone}`} role="status">
+              <span className="home-proactive-dot" aria-hidden="true" />
+              <span className="home-proactive-copy">
+                <strong>{proactiveSignal.label}</strong>
+                <span>{proactiveSignal.detail}</span>
               </span>
-            )}
-            <button type="button" onClick={() => setAnswer('Daily briefing')}>
-              <span><strong>{completedWorkCount}</strong> completed</span>
-            </button>
-            <button type="button" onClick={() => setAnswer('What needs my approval?')}>
-              <span><strong>{pendingApprovalCount}</strong> approval gates</span>
-            </button>
-            <Link to="/system" className="pulse-status-link">
-              <span className={`pulse-dot ${system?.emergencyStop ? 'stopped' : 'active'}`} aria-hidden="true" />
-              {system?.emergencyStop ? 'Emergency stop' : system?.status === 'healthy' ? 'System nominal' : 'System status'}
-            </Link>
-          </div>
+              <button
+                type="button"
+                className="home-proactive-action"
+                onClick={proactiveSignal.onAction}
+              >
+                {proactiveSignal.actionLabel} →
+              </button>
+            </div>
+          ) : null}
+
+          {showPulseStrip && (
+            <div className="welcome-pulse-strip" aria-label="Workspace pulse">
+              {featuredAgents.length > 0 && (
+                <span className="welcome-agent-stack" aria-hidden="true">
+                  {featuredAgents.slice(0, 3).map(agent => (
+                    <AgentAvatar
+                      key={agent.id}
+                      id={agent.id}
+                      name={agent.name}
+                      size="xs"
+                      active={activeAgentIds.has(agent.id)}
+                    />
+                  ))}
+                </span>
+              )}
+              <button type="button" onClick={() => setAnswer('Daily briefing')}>
+                <span><strong>{completedWorkCount}</strong> completed</span>
+              </button>
+              <button type="button" onClick={() => setAnswer('What needs my approval?')}>
+                <span><strong>{pendingApprovalCount}</strong> approval gates</span>
+              </button>
+              <Link to="/system" className="pulse-status-link">
+                <span className={`pulse-dot ${system?.emergencyStop ? 'stopped' : 'active'}`} aria-hidden="true" />
+                {system?.emergencyStop ? 'Emergency stop' : system?.status === 'healthy' ? 'System nominal' : 'System status'}
+              </Link>
+              {onToggleOrbit && showEcosystemWorkforce && (
+                <button
+                  type="button"
+                  className="pulse-orbit-chip"
+                  aria-expanded={orbitOpen}
+                  onClick={onToggleOrbit}
+                >
+                  <span>Active Orbit · {activeWorkCount}</span>
+                </button>
+              )}
+            </div>
+          )}
         </section>
       )}
       {answered && (
@@ -267,7 +378,7 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
             <h2>{answer}</h2>
             <button onClick={() => setAnswer('')} className="secondary">Dismiss</button>
           </div>
-          <WorkspaceAnswer question={answered} projectId={reply.projectId} close={close} />
+          <WorkspaceAnswer question={answered} projectId={replyProjectId} close={close} />
         </div>
       )}
 
@@ -296,7 +407,11 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
             maxLength={2000}
             rows={1}
             readOnly={goals.busy || Boolean(goals.pending)}
-            onChange={event => setDraft(event.target.value)}
+            onChange={event => {
+              const next = event.target.value
+              setDraft(next)
+              onTypingStateChange?.(next.trim().length > 0)
+            }}
             onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
@@ -316,6 +431,11 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
           </div>
         )}
         {attachmentError && <p role="alert" style={{ color: 'var(--danger)', fontSize: '0.78rem', margin: '6px 0 0' }}>{attachmentError}</p>}
+        {voiceInfoOpen && (
+          <p className="compose-voice-notice" role="status">
+            Voice interface ready at the UI layer — local speech-to-text is not yet connected. Enter a command or question below.
+          </p>
+        )}
 
         <div className="compose-toolbar">
           <div className="compose-toolbar-left">
@@ -350,6 +470,19 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
               disabled={goals.busy || Boolean(goals.pending)}
               onChange={setMode}
             />
+
+            {!close && (
+              <button
+                type="button"
+                className={`compose-voice-btn${voiceInfoOpen ? ' is-open' : ''}`}
+                aria-label="Voice input readiness"
+                aria-pressed={voiceInfoOpen}
+                title="Voice input readiness"
+                onClick={() => setVoiceInfoOpen(v => !v)}
+              >
+                <Mic size={14} />
+              </button>
+            )}
 
             {autoIntentLabel && <span className="compose-intent-pill">{autoIntentLabel}</span>}
 
@@ -422,7 +555,20 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
         )}
       </div>
 
-      {!close && !goals.selected && !answered && !parentId && !goals.pending && !text && featuredAgents.length > 0 && (
+      {goals.error && (
+        <div role="alert" className="goal-error">
+          <strong>{goals.pending ? 'Submission could not be confirmed' : 'Conversation unavailable'}</strong>
+          <p>{goals.error}</p>
+          {goals.pending && (
+            <p>
+              Your original request and retry key are retained. Retry this same request to recover its outcome
+              without creating duplicate work.
+            </p>
+          )}
+        </div>
+      )}
+
+      {!close && !goals.selected && !answered && !parentId && !goals.pending && !text && !showEcosystemWorkforce && featuredAgents.length > 0 && (
         <div className="home-workforce-strip" aria-label="Live workforce strip">
           <div className="home-workforce-agents">
             {featuredAgents.map((agent, index) => {
@@ -457,7 +603,7 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
         </div>
       )}
 
-      {(!goals.selected || close) && !parentId && !goals.pending && !project && !text && mode === 'auto' && (
+      {showStarters && (!goals.selected || close) && !parentId && !goals.pending && !project && !text && mode === 'auto' && (
         <div className="goal-starters" aria-label="Workspace questions">
           {starters.map(starter => (
             <button key={starter.label} disabled={goals.busy} onClick={() => setAnswer(starter.label)} title={starter.sub}>
@@ -468,17 +614,7 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
         </div>
       )}
 
-      {!close && <GoalPlanningControls />}
-
-      {goals.error && (
-        <div className="goal-error" role="alert">
-          <strong>{goals.pending ? 'Submission could not be confirmed' : 'Conversation unavailable'}</strong>
-          <p>{goals.error}</p>
-          {goals.pending && (
-            <p>Your original request and retry key are retained. Retry this same request to recover its outcome without creating duplicate work.</p>
-          )}
-        </div>
-      )}
+      {!close && !immersive && <GoalPlanningControls />}
     </div>
   )
 }

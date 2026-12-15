@@ -111,16 +111,19 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
     )
   }
 
+  const searchAgents = typeof question === 'object'
+    ? agents.filter(a => a.id.toLowerCase() === question.search || a.name.toLowerCase().includes(question.search) || a.role.toLowerCase().includes(question.search))
+    : []
+  const matchingAgentIds = new Set(searchAgents.map(a => a.id))
+
   const records = question === 'approvals'
     ? approvals.filter(item => item.status === 'pending' && (!projectId || ids.has(item.taskId)))
     : typeof question === 'object'
       ? scoped.filter(item => item.id.toLowerCase() === question.search ||
-        item.title.toLowerCase().replaceAll('’', "'").includes(question.search))
+        item.title.toLowerCase().replaceAll('’', "'").includes(question.search) ||
+        (item.assignedAgentIds ?? []).some(id => matchingAgentIds.has(id)) ||
+        (Boolean(item.assignedManagerId) && matchingAgentIds.has(item.assignedManagerId!)))
       : scoped.filter(item => matchesQuestion(item, question))
-
-  const searchAgents = typeof question === 'object'
-    ? agents.filter(a => a.id.toLowerCase() === question.search || a.name.toLowerCase().includes(question.search) || a.role.toLowerCase().includes(question.search))
-    : []
   const searchProjects = typeof question === 'object'
     ? [...projectGroups(tasks).entries()].filter(([key]) => key && (key.toLowerCase().includes(question.search) || projectTitle(key).toLowerCase().includes(question.search)))
     : []
