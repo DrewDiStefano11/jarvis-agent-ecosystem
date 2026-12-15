@@ -352,6 +352,7 @@
   - `1024×768`, `390×844`, `320×640`: `scrollW === innerW`, `offending: []` (`320px` overflow eliminated cleanly).
   - **Measured Performance (`1440×900` headless Chromium)**: Landing Chamber `58.0 FPS` (`128` frames / `2206ms`), Immersive Companion Mode `59.3 FPS` (`131` frames / `2209ms`), 10-second extended Immersive stability `388 -> 388` DOM nodes, `2 -> 2` canvases, `9.5 MB -> 9.5 MB` JS heap (`0` growth, `0` page errors, `0` failed local requests), and `prefers-reduced-motion: reduce` verified.
 - **Work Stopped After Home**: Awaiting explicit user review before advancing to any subsequent tab.
+- **Isolated Vercel Preview**: `https://jarvis-agent-ecosystem-65dxn3zad-drew-d611.vercel.app` (deployed from showcase build of `ddc75e3`; `environment: preview`, not promoted to production).
 
 ## Next Continuation Priorities
 
