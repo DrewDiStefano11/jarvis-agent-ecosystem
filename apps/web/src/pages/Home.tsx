@@ -1,17 +1,17 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Maximize2, Minimize2, SlidersHorizontal } from 'lucide-react'
+import { Maximize2, Minimize2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
-import { HomeCustomizePanel } from '../components/HomeCustomizePanel'
-import { HomeEcosystemField } from '../components/HomeEcosystemField'
+import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
+import { buildAtmosphereRelayNodes, HomeEcosystemField } from '../components/HomeEcosystemField'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
 import { NavIcon } from '../components/NavIcon'
 import { PlanningOutput } from '../components/PlanningOutput'
 import { SelectMenu } from '../components/SelectMenu'
 import { useAppStore } from '../state/AppStore'
-import { readHomePrefs, useHomePrefs } from '../state/homePreferences'
+import { readHomePrefs } from '../state/homePreferences'
 import { subjectFor } from '../state/projects'
 import { projectTitle, projectVisual } from '../state/projectVisual'
 import type { SteeringAction } from '../state/workspaceQuestions'
@@ -28,7 +28,9 @@ const ORB_STATE_LABELS: Record<Exclude<IntelligenceState, 'active'>, string> = {
   alerting: 'Attention Ready',
   success: 'Verified Complete',
   warning: 'Sync Caution',
+  blocked: 'Execution Blocked',
   stopped: 'Emergency Stop',
+  offline: 'Offline · Unavailable',
 }
 
 export function Home() {
@@ -53,16 +55,17 @@ export function Home() {
   } = useAppStore()
   const canOpenAgent = typeof selectAgent === 'function'
 
-  const { homePrefs, updateHomePrefs, applyPreset, resetDefaults } = useHomePrefs()
+  const initialPrefs = readHomePrefs()
+  const motionLevel = initialPrefs.motionLevel
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => readHomePrefs().defaultRailCollapsed)
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => initialPrefs.defaultRailCollapsed)
   const [artifactPaneOpen, setArtifactPaneOpen] = useState(false)
   const [orbitOpen, setOrbitOpen] = useState(false)
   const [immersiveMode, setImmersiveMode] = useState(false)
-  const [customizeOpen, setCustomizeOpen] = useState(false)
   const [spotlightAgentId, setSpotlightAgentId] = useState<string | null>(null)
+  const [hoveredAgentId, setHoveredAgentId] = useState<string | null>(null)
   const [composerTyping, setComposerTyping] = useState(false)
   const [composerBusy, setComposerBusy] = useState(false)
   const [composerAnswered, setComposerAnswered] = useState(false)
@@ -70,6 +73,10 @@ export function Home() {
   const [steerBusy, setSteerBusy] = useState(false)
   const [steerFeedback, setSteerFeedback] = useState('')
   const [steerError, setSteerError] = useState('')
+  const [companionTime, setCompanionTime] = useState(() =>
+    new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  )
+  const enteredFullscreenRef = useRef(false)
 
   const { refresh } = goals
   const { inspect } = goals.planning
@@ -82,21 +89,46 @@ export function Home() {
 
   useEffect(() => {
     document.documentElement.dataset.homeImmersive = immersiveMode ? 'true' : 'false'
+    if (immersiveMode) {
+      if (typeof document.fullscreenElement === 'undefined' || !document.fullscreenElement) {
+        const req = document.documentElement.requestFullscreen?.()
+        if (req && typeof req.then === 'function') {
+          req.then(() => { enteredFullscreenRef.current = true }).catch(() => { enteredFullscreenRef.current = false })
+        }
+      }
+    } else if (enteredFullscreenRef.current && document.fullscreenElement) {
+      enteredFullscreenRef.current = false
+      document.exitFullscreen?.().catch(() => undefined)
+    }
     return () => {
       delete document.documentElement.dataset.homeImmersive
     }
   }, [immersiveMode])
 
   useEffect(() => {
-    if (!customizeOpen && !spotlightAgentId && !immersiveMode) return
+    if (!immersiveMode) return
+    const tickClock = () => setCompanionTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+    tickClock()
+    const timer = window.setInterval(tickClock, 30_000)
+    const onFsChange = () => {
+      if (!document.fullscreenElement && enteredFullscreenRef.current) {
+        enteredFullscreenRef.current = false
+        setImmersiveMode(false)
+      }
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('fullscreenchange', onFsChange)
+    }
+  }, [immersiveMode])
+
+  useEffect(() => {
+    if (!spotlightAgentId && !immersiveMode) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
-      const otherDialog = document.querySelector('dialog[open], [role="dialog"]:not(.home-customize-panel)')
+      const otherDialog = document.querySelector('dialog[open], [role="dialog"]')
       if (selectedTaskId || selectedAgentId || otherDialog) return
-      if (customizeOpen) {
-        setCustomizeOpen(false)
-        return
-      }
       if (spotlightAgentId) {
         setSpotlightAgentId(null)
         return
@@ -107,7 +139,7 @@ export function Home() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [customizeOpen, spotlightAgentId, immersiveMode, selectedTaskId, selectedAgentId])
+  }, [spotlightAgentId, immersiveMode, selectedTaskId, selectedAgentId])
 
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
   const selectedId = goals.selected?.id
@@ -211,21 +243,25 @@ export function Home() {
 
   const canonicalOrbState: Exclude<IntelligenceState, 'active'> = system?.emergencyStop
     ? 'stopped'
-    : (stale && !isShowcase)
-      ? 'warning'
-      : composerBusy || steerBusy || goals.busy
-        ? 'thinking'
-        : composerTyping
-          ? 'listening'
-          : composerAnswered || Boolean(execution?.result && goals.selected)
-            ? 'responding'
-            : (activeTasks.length > 0 && (!isShowcase || Boolean(demoPulse)))
-              ? 'working'
-              : pendingApprovals.length > 0 || reviewItems.length > 0
-                ? 'alerting'
-                : selectedTask?.status === 'completed'
-                  ? 'success'
-                  : 'idle'
+    : (connection !== 'connected' && !isShowcase)
+      ? 'offline'
+      : (stale && !isShowcase)
+        ? 'warning'
+        : isBlocked
+          ? 'blocked'
+          : composerBusy || steerBusy || goals.busy
+            ? 'thinking'
+            : composerTyping
+              ? 'listening'
+              : composerAnswered || Boolean(execution?.result && goals.selected)
+                ? 'responding'
+                : (activeTasks.length > 0 && (!isShowcase || Boolean(demoPulse)))
+                  ? 'working'
+                  : pendingApprovals.length > 0 || reviewItems.length > 0
+                    ? 'alerting'
+                    : selectedTask?.status === 'completed'
+                      ? 'success'
+                      : 'idle'
 
   let proactiveSignal: ProactiveSignal | null = null
   if (reviewItems.length > 0) {
@@ -274,20 +310,23 @@ export function Home() {
 
   const handleAskAboutAgent = (agent: Agent) => {
     setSpotlightAgentId(null)
+    setComposerAnswered(true)
     setExternalQuery(prev => ({
       id: (prev?.id ?? 0) + 1,
       text: `Status of ${agent.name}`,
     }))
   }
 
-  const showEcosystemBackdrop = !goals.selected && homePrefs.showEcosystemField && (immersiveMode || homePrefs.preset !== 'focus')
+  const showEcosystemBackdrop = !goals.selected && !composerAnswered
   const showSidebarRail = !railCollapsed && !immersiveMode
+  const relayNodes = showEcosystemBackdrop
+    ? buildAtmosphereRelayNodes(agents, tasks, approvals, spotlightAgentId, hoveredAgentId, immersiveMode)
+    : []
 
   return (
     <div
       className={`chat-shell${railCollapsed || immersiveMode ? ' chat-rail-collapsed' : ''}${showArtifactPane ? ' chat-artifact-open' : ''}${showOrbitPane ? ' chat-orbit-open' : ''}${immersiveMode ? ' chat-shell--immersive' : ''}`}
-      data-home-density={homePrefs.density}
-      data-home-motion={homePrefs.motionLevel}
+      data-home-motion={motionLevel}
     >
       {showSidebarRail && (
         <aside className="chat-rail recent-conversations" aria-labelledby="recent-goals-heading">
@@ -409,9 +448,18 @@ export function Home() {
       )}
 
       <div className={`chat-stage ${goals.selected ? 'chat-stage--active' : 'chat-stage--welcome'}`}>
+        <HomeAtmosphereCanvas
+          mode={goals.selected ? 'conversation' : immersiveMode ? 'immersive' : 'chamber'}
+          coreState={canonicalOrbState}
+          motionLevel={motionLevel}
+          demoPulse={Boolean(demoPulse)}
+          coreAnchor={immersiveMode ? { xPct: 50, yPct: 35 } : { xPct: 50, yPct: 33.5 }}
+          nodes={relayNodes}
+        />
+
         {/* Floating Stage HUD / Controls */}
         {!goals.selected && (
-          <header className="home-stage-hud">
+          <header className={`home-stage-hud${immersiveMode ? ' is-companion' : ''}`}>
             <div className="home-stage-hud-left">
               {railCollapsed && !immersiveMode && (
                 <button type="button" className="home-hud-pill" onClick={() => setRailCollapsed(false)}>
@@ -420,10 +468,16 @@ export function Home() {
                 </button>
               )}
               <span className={`home-core-readout state-${canonicalOrbState}`}>
-                <span className={`pulse-dot ${canonicalOrbState === 'stopped' ? 'stopped' : canonicalOrbState === 'working' || canonicalOrbState === 'listening' || canonicalOrbState === 'thinking' ? 'active' : 'idle'}`} aria-hidden="true" />
-                <strong>JARVIS OS</strong>
+                <span className={`pulse-dot ${canonicalOrbState === 'stopped' || canonicalOrbState === 'blocked' ? 'stopped' : canonicalOrbState === 'working' || canonicalOrbState === 'listening' || canonicalOrbState === 'thinking' ? 'active' : 'idle'}`} aria-hidden="true" />
+                <strong>{immersiveMode ? 'JARVIS COMPANION' : 'JARVIS OS'}</strong>
                 <span>{ORB_STATE_LABELS[canonicalOrbState]}</span>
               </span>
+              {immersiveMode && (
+                <span className="home-companion-meta" aria-label="Companion status telemetry">
+                  <time>{companionTime}</time>
+                  <span>· {agents.length} specialists · {activeTasks.length} active</span>
+                </span>
+              )}
             </div>
 
             <div className="home-stage-controls">
@@ -442,45 +496,14 @@ export function Home() {
                 type="button"
                 className={`home-hud-pill${immersiveMode ? ' is-active' : ''}`}
                 aria-pressed={immersiveMode}
-                onClick={() => {
-                  setCustomizeOpen(false)
-                  setImmersiveMode(v => !v)
-                }}
+                onClick={() => setImmersiveMode(v => !v)}
               >
                 {immersiveMode ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                <span>{immersiveMode ? 'Exit Immersive' : 'Immersive'}</span>
-              </button>
-              <button
-                type="button"
-                className={`home-hud-pill${customizeOpen ? ' is-active' : ''}`}
-                aria-expanded={customizeOpen}
-                onClick={() => setCustomizeOpen(v => !v)}
-              >
-                <SlidersHorizontal size={13} />
-                <span>Customize</span>
+                <span>{immersiveMode ? 'Exit Immersive · Esc' : 'Immersive'}</span>
               </button>
             </div>
           </header>
         )}
-
-        <HomeCustomizePanel
-          open={customizeOpen}
-          prefs={homePrefs}
-          onUpdate={updateHomePrefs}
-          onApplyPreset={preset => {
-            applyPreset(preset)
-            if (preset === 'companion') {
-              setRailCollapsed(true)
-            } else if (preset === 'chamber') {
-              setRailCollapsed(false)
-            }
-          }}
-          onReset={() => {
-            resetDefaults()
-            setRailCollapsed(false)
-          }}
-          onClose={() => setCustomizeOpen(false)}
-        />
 
         {!goals.selected ? (
           <>
@@ -489,30 +512,28 @@ export function Home() {
                 agents={agents}
                 tasks={tasks}
                 approvals={approvals}
-                coreState={canonicalOrbState}
-                motionLevel={homePrefs.motionLevel}
+                motionLevel={motionLevel}
                 demoPulse={demoPulse}
                 immersive={immersiveMode}
                 selectedAgentId={spotlightAgentId}
+                hoveredAgentId={hoveredAgentId}
+                onHoverAgent={setHoveredAgentId}
                 onSelectAgentSpotlight={setSpotlightAgentId}
                 onAskAboutAgent={handleAskAboutAgent}
                 onInspectTask={taskId => selectTask(taskId)}
                 onOpenAgentProfile={agentId => selectAgent(agentId)}
               />
             )}
-            <div className="chat-welcome-inner">
+            <div className={`chat-welcome-inner${immersiveMode ? ' is-immersive' : ''}`}>
               <GoalComposer
                 key="new"
                 continuingId={continuingId}
                 cancelFollowUp={() => setContinuingId(null)}
-                orbitOpen={showOrbitPane}
-                onToggleOrbit={toggleOrbit}
                 coreStateOverride={canonicalOrbState}
-                motionLevel={homePrefs.motionLevel}
+                motionLevel={motionLevel}
                 immersive={immersiveMode}
-                showPulseStrip={homePrefs.showPulseStrip}
-                showStarters={homePrefs.showStarters}
-                showProactiveSignal={homePrefs.showProactiveSignal}
+                showStarters={!immersiveMode}
+                showProactiveSignal
                 showEcosystemWorkforce={showEcosystemBackdrop}
                 proactiveSignal={proactiveSignal}
                 onTypingStateChange={setComposerTyping}
@@ -530,7 +551,7 @@ export function Home() {
                   state={canonicalOrbState}
                   activeAgents={activeTasks.length}
                   size="xs"
-                  motionLevel={homePrefs.motionLevel}
+                  motionLevel={motionLevel}
                 />
               </div>
               <div className="chat-thread-title">
@@ -570,23 +591,10 @@ export function Home() {
                   type="button"
                   className="secondary"
                   aria-pressed={immersiveMode}
-                  onClick={() => {
-                    setCustomizeOpen(false)
-                    setImmersiveMode(v => !v)
-                  }}
+                  onClick={() => setImmersiveMode(v => !v)}
                 >
                   {immersiveMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
                   <span>{immersiveMode ? 'Exit Immersive' : 'Immersive'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  aria-label="Customize Home workspace"
-                  title="Customize Home workspace"
-                  aria-expanded={customizeOpen}
-                  onClick={() => setCustomizeOpen(v => !v)}
-                >
-                  <SlidersHorizontal size={14} />
                 </button>
                 <button
                   type="button"
@@ -881,7 +889,7 @@ export function Home() {
                 cancelFollowUp={() => setContinuingId(null)}
                 onSteerTask={handleSteerTask}
                 coreStateOverride={canonicalOrbState}
-                motionLevel={homePrefs.motionLevel}
+                motionLevel={motionLevel}
                 onTypingStateChange={setComposerTyping}
                 onBusyStateChange={setComposerBusy}
                 onAnsweredChange={setComposerAnswered}
@@ -917,7 +925,7 @@ export function Home() {
             </div>
 
             <div className="chat-orbit-core-panel">
-              <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="sm" motionLevel={homePrefs.motionLevel} />
+              <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="sm" motionLevel={motionLevel} />
               <p className="chat-orbit-caption">
                 {agents.length} operators · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
               </p>

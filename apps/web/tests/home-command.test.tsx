@@ -121,6 +121,8 @@ describe('Home Command Interface', () => {
 
     const core = document.querySelector('.intelligence-core')
     expect(core).toHaveAttribute('data-state', 'working')
+    expect(core).toHaveAttribute('data-engine', 'canvas-3d')
+    expect(screen.getByAltText('Scout autonomous robotic entity')).toHaveAttribute('src', '/sprites/agents/scout.webp')
 
     const textarea = screen.getByLabelText('Describe your goal')
     fireEvent.change(textarea, { target: { value: 'Check deployment readiness' } })
@@ -156,34 +158,22 @@ describe('Home Command Interface', () => {
     fireEvent.click(immersiveBtn)
     expect(document.documentElement.dataset.homeImmersive).toBe('true')
     expect(document.querySelector('.chat-shell')).toHaveClass('chat-shell--immersive')
+    expect(screen.getByRole('button', { name: /Exit Immersive/i })).toBeInTheDocument()
 
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(document.documentElement.dataset.homeImmersive).toBe('false')
     expect(document.querySelector('.chat-shell')).not.toHaveClass('chat-shell--immersive')
   })
 
-  it('persists Level 4 customization toggles and restores defaults', () => {
+  it('hides customization controls and reflects offline/stopped state honestly', () => {
+    vi.mocked(useAppStore).mockReturnValue(makeStore({ connection: 'offline' }))
     render(
       <MemoryRouter>
         <Home />
       </MemoryRouter>,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
-    const dialog = screen.getByRole('dialog', { name: 'Customize Home workspace' })
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Compact' }))
-    fireEvent.click(within(dialog).getByLabelText('Ecosystem Agent Field'))
-
-    expect(document.querySelector('.chat-shell')).toHaveAttribute('data-home-density', 'compact')
-    expect(document.querySelector('.home-ecosystem-field')).not.toBeInTheDocument()
-    expect(JSON.parse(localStorage.getItem('jarvis.home.layout.v1') ?? '{}')).toMatchObject({
-      density: 'compact',
-      showEcosystemField: false,
-    })
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Restore defaults' }))
-    expect(document.querySelector('.chat-shell')).toHaveAttribute('data-home-density', 'balanced')
-    expect(document.querySelector('.home-ecosystem-field')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Customize/i })).not.toBeInTheDocument()
+    expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'offline')
   })
 })

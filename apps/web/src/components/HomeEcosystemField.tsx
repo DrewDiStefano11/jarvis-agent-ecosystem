@@ -1,11 +1,11 @@
-import { useId, type CSSProperties } from 'react'
+import { type CSSProperties } from 'react'
 import { Link } from 'react-router-dom'
 import { projectTitle, projectVisual } from '../state/projectVisual'
 import type { HomeMotionLevel } from '../state/homePreferences'
 import type { Agent, Approval, Task } from '../types/contracts'
 import { AgentConstruct } from './AgentConstruct'
 import { agentVisual } from './AgentAvatar'
-import { type IntelligenceState } from './IntelligenceCore'
+import type { AtmosphereRelayNode } from './HomeAtmosphereCanvas'
 import { NavIcon } from './NavIcon'
 import { Status } from './Status'
 
@@ -13,29 +13,81 @@ interface HomeEcosystemFieldProps {
   agents: Agent[]
   tasks: Task[]
   approvals: Approval[]
-  coreState: IntelligenceState
   motionLevel: HomeMotionLevel
   demoPulse?: boolean
   immersive?: boolean
   selectedAgentId: string | null
+  hoveredAgentId: string | null
+  onHoverAgent: (id: string | null) => void
   onSelectAgentSpotlight: (id: string | null) => void
   onAskAboutAgent: (agent: Agent) => void
   onInspectTask: (taskId: string) => void
   onOpenAgentProfile: (agentId: string) => void
 }
 
-const PRIORITY_IDS = ['atlas', 'forge', 'scout', 'venture', 'sentinel']
+const PRIORITY_IDS = ['atlas', 'forge', 'scout', 'venture', 'pulse', 'sentinel']
 const ACTIVE_STATUSES = new Set(['in_progress', 'planning', 'assigned', 'retrying'])
 
-const SLOTS = [
-  { side: 'left', svgX: 120, svgY: 170, style: { left: '7.2%', top: '27%' } as CSSProperties },
-  { side: 'left', svgX: 135, svgY: 442, style: { left: '8.4%', top: '67%' } as CSSProperties },
-  { side: 'right', svgX: 1080, svgY: 150, style: { left: '92.8%', top: '24%' } as CSSProperties },
-  { side: 'right', svgX: 1087, svgY: 340, style: { left: '93.4%', top: '52%' } as CSSProperties },
-  { side: 'right', svgX: 1068, svgY: 517, style: { left: '91.8%', top: '78%' } as CSSProperties },
+interface SpatialSlot {
+  side: 'left' | 'right'
+  xPct: number
+  yPct: number
+  immersiveXPct: number
+  immersiveYPct: number
+  depthScale: number
+  roamClass: string
+}
+
+// Natural 3D-depth constellation framing Jarvis cleanly clear of HUD & bottom composer across 1280/1440/1920
+const SLOTS: SpatialSlot[] = [
+  {
+    side: 'left',
+    xPct: 14.5,
+    yPct: 25,
+    immersiveXPct: 16,
+    immersiveYPct: 28,
+    depthScale: 0.94,
+    roamClass: 'roam-atlas',
+  },
+  {
+    side: 'left',
+    xPct: 11.2,
+    yPct: 57,
+    immersiveXPct: 18,
+    immersiveYPct: 67,
+    depthScale: 1.04,
+    roamClass: 'roam-forge',
+  },
+  {
+    side: 'right',
+    xPct: 85.5,
+    yPct: 24,
+    immersiveXPct: 83.5,
+    immersiveYPct: 26,
+    depthScale: 0.93,
+    roamClass: 'roam-scout',
+  },
+  {
+    side: 'right',
+    xPct: 89.2,
+    yPct: 44,
+    immersiveXPct: 86.5,
+    immersiveYPct: 49,
+    depthScale: 0.99,
+    roamClass: 'roam-venture',
+  },
+  {
+    side: 'right',
+    xPct: 88.8,
+    yPct: 67,
+    immersiveXPct: 80.5,
+    immersiveYPct: 72,
+    depthScale: 0.97,
+    roamClass: 'roam-pulse',
+  },
 ]
 
-function selectFeaturedSpecialists(agents: Agent[], tasks: Task[]): Agent[] {
+export function selectFeaturedSpecialists(agents: Agent[], tasks: Task[]): Agent[] {
   const activeAgentIds = new Set(
     tasks.filter(t => ACTIVE_STATUSES.has(t.status)).flatMap(t => t.assignedAgentIds ?? []),
   )
@@ -51,29 +103,55 @@ function selectFeaturedSpecialists(agents: Agent[], tasks: Task[]): Agent[] {
   return scored.slice(0, 5).map(item => item.agent)
 }
 
+export function buildAtmosphereRelayNodes(
+  agents: Agent[],
+  tasks: Task[],
+  approvals: Approval[],
+  selectedAgentId: string | null,
+  hoveredAgentId: string | null,
+  immersive: boolean,
+): AtmosphereRelayNode[] {
+  const featured = selectFeaturedSpecialists(agents, tasks)
+  return featured.map((agent, idx) => {
+    const slot = SLOTS[idx]!
+    const visual = agentVisual(agent.id || agent.name)
+    const agentTasks = tasks.filter(
+      t => t.assignedAgentIds.includes(agent.id) || t.assignedManagerId === agent.id || agent.queuedTaskIds.includes(t.id),
+    )
+    const isWorking = Boolean(
+      agentTasks.some(t => ACTIVE_STATUSES.has(t.status))
+      || !['idle', 'offline', 'completed', 'paused'].includes(agent.status),
+    )
+    const pendingGate = approvals.some(a => a.status === 'pending' && a.requestedByAgentId === agent.id)
+    return {
+      id: agent.id,
+      xPct: immersive ? slot.immersiveXPct : slot.xPct,
+      yPct: immersive ? slot.immersiveYPct : slot.yPct,
+      color: visual.color,
+      isWorking,
+      isSelected: selectedAgentId === agent.id,
+      isHovered: hoveredAgentId === agent.id,
+      pendingGate,
+    }
+  })
+}
+
 export function HomeEcosystemField({
   agents,
   tasks,
   approvals,
-  coreState,
   motionLevel,
-  demoPulse,
   immersive = false,
   selectedAgentId,
+  hoveredAgentId,
+  onHoverAgent,
   onSelectAgentSpotlight,
   onAskAboutAgent,
   onInspectTask,
   onOpenAgentProfile,
 }: HomeEcosystemFieldProps) {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
-  const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const featured = selectFeaturedSpecialists(agents, tasks)
-
   if (!featured.length) return null
-
-  const coreCenter = immersive ? { x: 600, y: 215 } : { x: 600, y: 185 }
-  const leftPort = { x: coreCenter.x - 66, y: coreCenter.y }
-  const rightPort = { x: coreCenter.x + 66, y: coreCenter.y }
 
   const agentNodes = featured.map((agent, idx) => {
     const slot = SLOTS[idx]!
@@ -89,9 +167,14 @@ export function HomeEcosystemField({
       || !['idle', 'offline', 'completed', 'paused'].includes(agent.status),
     )
     const pendingGate = approvals.some(a => a.status === 'pending' && a.requestedByAgentId === agent.id)
-    const port = slot.side === 'left' ? leftPort : rightPort
-    const midX = Math.round((slot.svgX + port.x) / 2)
-    const pathD = `M ${slot.svgX} ${slot.svgY} C ${midX} ${slot.svgY}, ${midX} ${port.y}, ${port.x} ${port.y}`
+    const posStyle: CSSProperties = {
+      left: `${immersive ? slot.immersiveXPct : slot.xPct}%`,
+      top: `${immersive ? slot.immersiveYPct : slot.yPct}%`,
+      ['--eco-accent' as string]: visual.color,
+      ['--eco-float-delay' as string]: `${idx * 0.72}s`,
+      ['--eco-depth' as string]: String(slot.depthScale),
+    }
+
     return {
       agent,
       slot,
@@ -100,8 +183,7 @@ export function HomeEcosystemField({
       currentTask,
       isWorking,
       pendingGate,
-      port,
-      pathD,
+      posStyle,
     }
   })
 
@@ -110,98 +192,33 @@ export function HomeEcosystemField({
     ? [...new Set(spotlight.agentTasks.map(t => t.projectId).filter((id): id is string => Boolean(id)))].slice(0, 3)
     : []
 
-  const allowPacketMotion = motionLevel !== 'minimal' && (!isShowcase || Boolean(demoPulse) || coreState === 'thinking' || coreState === 'listening')
-
   return (
     <div
       className={`home-ecosystem-field${immersive ? ' is-immersive' : ''}`}
       data-motion={motionLevel}
-      aria-label="Live Jarvis ecosystem agents"
+      aria-label="Live Jarvis autonomous robotic workforce"
     >
-      {/* Neural Conduit & Ambient Field SVG Layer */}
-      <svg className="eco-conduit-svg" viewBox="0 0 1200 680" preserveAspectRatio="none" aria-hidden="true">
-        <defs>
-          <radialGradient id={`${uid}-ambient`} cx="50%" cy="32%" r="54%">
-            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.14" />
-            <stop offset="52%" stopColor="#0284c7" stopOpacity="0.05" />
-            <stop offset="100%" stopColor="#040710" stopOpacity="0" />
-          </radialGradient>
-        </defs>
-
-        <rect width="1200" height="680" fill={`url(#${uid}-ambient)`} />
-
-        {/* Subtle ambient spatial calibration ring */}
-        <circle
-          cx={coreCenter.x}
-          cy={coreCenter.y}
-          r={immersive ? 235 : 195}
-          fill="none"
-          stroke="rgba(56, 189, 248, 0.08)"
-          strokeWidth="1"
-          strokeDasharray="4 10"
-        />
-
-        {/* Core terminal ports */}
-        <circle cx={leftPort.x} cy={leftPort.y} r="3.5" fill="#67e8f9" fillOpacity="0.82" />
-        <circle cx={rightPort.x} cy={rightPort.y} r="3.5" fill="#67e8f9" fillOpacity="0.82" />
-
-        {agentNodes.map((node, idx) => {
-          const isHot = spotlight?.agent.id === node.agent.id || node.isWorking
-          const strokeColor = node.pendingGate ? '#fbbf24' : node.visual.color
-          const strokeOpacity = spotlight?.agent.id === node.agent.id ? 0.88 : node.isWorking ? 0.56 : 0.22
-          return (
-            <g key={node.agent.id}>
-              <path
-                d={node.pathD}
-                fill="none"
-                stroke={strokeColor}
-                strokeWidth={isHot ? 1.75 : 1.1}
-                strokeOpacity={strokeOpacity}
-                strokeDasharray={node.isWorking || spotlight?.agent.id === node.agent.id ? undefined : '4 5'}
-                className="eco-conduit-path"
-              />
-              <circle
-                cx={node.slot.svgX}
-                cy={node.slot.svgY}
-                r="3"
-                fill={strokeColor}
-                fillOpacity={isHot ? 0.9 : 0.4}
-              />
-              {allowPacketMotion && (node.isWorking || spotlight?.agent.id === node.agent.id) && (
-                <circle r="3" fill={strokeColor} className="eco-conduit-packet">
-                  <animateMotion
-                    dur={motionLevel === 'high' ? `${2.2 + idx * 0.28}s` : '4.2s'}
-                    repeatCount="indefinite"
-                    path={node.pathD}
-                  />
-                </circle>
-              )}
-            </g>
-          )
-        })}
-      </svg>
-
-      {/* Interactive Autonomous Specialist Constructs */}
-      {agentNodes.map((node, idx) => {
+      {agentNodes.map(node => {
         const isSelected = spotlight?.agent.id === node.agent.id
-        const statusShort = node.currentTask && ACTIVE_STATUSES.has(node.currentTask.status)
+        const isHovered = hoveredAgentId === node.agent.id
+        const progressLabel = node.currentTask && ACTIVE_STATUSES.has(node.currentTask.status)
           ? `${Math.round(node.currentTask.progress ?? 0)}%`
           : node.pendingGate
             ? 'Gate'
-            : 'Standby'
+            : ''
 
         return (
           <button
             key={node.agent.id}
             type="button"
-            className={`eco-agent-node${isSelected ? ' is-selected' : ''}${node.isWorking ? ' is-working' : ''}`}
-            style={{
-              ...node.slot.style,
-              ['--eco-float-delay' as string]: `${idx * 0.55}s`,
-              ['--eco-accent' as string]: node.visual.color,
-            }}
+            className={`eco-agent-node ${node.slot.roamClass}${isSelected ? ' is-selected' : ''}${isHovered ? ' is-hovered' : ''}${node.isWorking ? ' is-working' : ''}`}
+            style={node.posStyle}
             aria-pressed={isSelected}
             aria-label={`Inspect ${node.agent.name} construct (${node.agent.role})`}
+            onMouseEnter={() => onHoverAgent(node.agent.id)}
+            onMouseLeave={() => onHoverAgent(null)}
+            onFocus={() => onHoverAgent(node.agent.id)}
+            onBlur={() => onHoverAgent(null)}
             onClick={() => onSelectAgentSpotlight(isSelected ? null : node.agent.id)}
           >
             <AgentConstruct
@@ -212,20 +229,24 @@ export function HomeEcosystemField({
               status={node.agent.status}
               active={node.isWorking}
               selected={isSelected}
-              compact={!immersive}
+              size={immersive ? 'lg' : 'md'}
+              depthScale={node.slot.depthScale}
             />
-            <span className="eco-agent-label">
+            <span className="eco-callsign">
+              <i
+                className="eco-callsign-led"
+                style={{
+                  background: node.isWorking ? '#34d399' : node.pendingGate ? '#fbbf24' : node.visual.color,
+                }}
+                aria-hidden="true"
+              />
               <strong>{node.agent.name}</strong>
-              <small>
-                <i style={{ background: node.isWorking ? '#34d399' : node.pendingGate ? '#fbbf24' : node.visual.color }} aria-hidden="true" />
-                {node.visual.roleTag} · {statusShort}
-              </small>
+              {progressLabel && <em>{progressLabel}</em>}
             </span>
           </button>
         )
       })}
 
-      {/* Anchored Contextual Agent Spotlight Card */}
       {spotlight && (
         <section
           className={`eco-agent-spotlight${spotlight.slot.side === 'right' ? ' is-side-right' : ''}`}
@@ -241,7 +262,7 @@ export function HomeEcosystemField({
               status={spotlight.agent.status}
               active={spotlight.isWorking}
               selected
-              compact
+              size="sm"
             />
             <div className="eco-spotlight-identity">
               <div className="eco-spotlight-title-row">
@@ -271,7 +292,7 @@ export function HomeEcosystemField({
                 <strong>{spotlight.currentTask.title} →</strong>
               </button>
             ) : (
-              <p className="eco-spotlight-standby">Standing by — no active task assigned.</p>
+              <p className="eco-spotlight-standby">Standing by · {spotlight.agent.statusMessage}</p>
             )}
 
             {spotlightProjects.length > 0 && (
@@ -279,7 +300,7 @@ export function HomeEcosystemField({
                 {spotlightProjects.map(pid => (
                   <Link
                     key={pid}
-                    to={`/projects?id=${encodeURIComponent(pid)}`}
+                    to={'/projects?id=' + encodeURIComponent(pid)}
                     className="eco-spotlight-proj-pill"
                   >
                     <span style={{ background: projectVisual(pid).color }} aria-hidden="true" />
@@ -293,18 +314,16 @@ export function HomeEcosystemField({
           <div className="eco-spotlight-actions">
             <button
               type="button"
-              className="primary eco-spotlight-ask"
+              className="eco-spotlight-ask"
               onClick={() => onAskAboutAgent(spotlight.agent)}
             >
-              <NavIcon name="sparkles" />Ask Jarvis
+              <NavIcon name="sparkles" />
+              <span>Ask Jarvis</span>
             </button>
             <button
               type="button"
               className="secondary"
-              onClick={() => {
-                onSelectAgentSpotlight(null)
-                onOpenAgentProfile(spotlight.agent.id)
-              }}
+              onClick={() => onOpenAgentProfile(spotlight.agent.id)}
             >
               Full Profile →
             </button>

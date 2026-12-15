@@ -84,12 +84,9 @@ export function GoalComposer({
   contextLabel,
   close,
   onSteerTask,
-  orbitOpen = false,
-  onToggleOrbit,
   coreStateOverride,
   motionLevel = 'high',
   immersive = false,
-  showPulseStrip = true,
   showStarters = true,
   showProactiveSignal = true,
   showEcosystemWorkforce = false,
@@ -99,14 +96,12 @@ export function GoalComposer({
   onAnsweredChange,
   externalQuery = null,
 }: Props) {
-  const { goals, tasks, agents, approvals, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
+  const { goals, tasks, agents, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
 
   const activeTasks = (tasks ?? []).filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status))
   const activeWorkCount = activeTasks.length
-  const completedWorkCount = (tasks ?? []).filter(t => t.status === 'completed').length
-  const pendingApprovalCount = (approvals ?? []).filter(a => a.status === 'pending').length
 
   const activeAgentIds = new Set(activeTasks.flatMap(t => t.assignedAgentIds ?? []))
   const featuredAgents = [
@@ -168,17 +163,19 @@ export function GoalComposer({
   const activeCount = (tasks ?? []).filter(t => ['in_progress', 'planning', 'retrying'].includes(t.status)).length
   const fallbackOrbState: IntelligenceState = system?.emergencyStop
     ? 'stopped'
-    : (stale && !import.meta.env?.VITE_SHOWCASE)
-      ? 'warning'
-      : goals.busy
-        ? 'thinking'
-        : text.trim().length > 0
-          ? 'listening'
-          : answered
-            ? 'responding'
-            : (activeCount > 0 && (!import.meta.env?.VITE_SHOWCASE || Boolean(demoPulse)))
-              ? 'working'
-              : 'idle'
+    : (connection !== 'connected' && !import.meta.env?.VITE_SHOWCASE)
+      ? 'offline'
+      : (stale && !import.meta.env?.VITE_SHOWCASE)
+        ? 'warning'
+        : goals.busy
+          ? 'thinking'
+          : text.trim().length > 0
+            ? 'listening'
+            : answered
+              ? 'responding'
+              : (activeCount > 0 && (!import.meta.env?.VITE_SHOWCASE || Boolean(demoPulse)))
+                ? 'working'
+                : 'idle'
   const orbState = coreStateOverride ?? fallbackOrbState
 
   const routerBadge = import.meta.env?.VITE_SHOWCASE
@@ -305,77 +302,45 @@ export function GoalComposer({
         </p>
       )}
       {!close && !goals.selected && !answered && (
-        <section className="goal-welcome" aria-labelledby="goal-heading">
+        <section className={`goal-welcome${immersive ? ' is-immersive' : ''}`} aria-labelledby="goal-heading">
           <HomeHorizonBackdrop />
-          <IntelligenceCore
-            state={orbState}
-            activeAgents={activeWorkCount}
-            size={immersive ? 'xl' : 'lg'}
-            motionLevel={motionLevel}
-          />
+          <div className="goal-welcome-core">
+            <IntelligenceCore
+              state={orbState}
+              activeAgents={activeWorkCount}
+              size={immersive ? 'xl' : 'lg'}
+              motionLevel={motionLevel}
+            />
+          </div>
           <p className="goal-welcome-eyebrow">{greetingForHour()} JARVIS AI OS</p>
-          <h1 id="goal-heading">What can I help with?</h1>
-
-          {showProactiveSignal && proactiveSignal ? (
-            <div className={`home-proactive-pill tone-${proactiveSignal.tone}`} role="status">
-              <span className="home-proactive-dot" aria-hidden="true" />
-              <span className="home-proactive-copy">
-                <strong>{proactiveSignal.label}</strong>
-                <span>{proactiveSignal.detail}</span>
-              </span>
-              <button
-                type="button"
-                className="home-proactive-action"
-                onClick={proactiveSignal.onAction}
-              >
-                {proactiveSignal.actionLabel} →
-              </button>
-            </div>
-          ) : null}
-
-          {showPulseStrip && (
-            <div className="welcome-pulse-strip" aria-label="Workspace pulse">
-              {featuredAgents.length > 0 && (
-                <span className="welcome-agent-stack" aria-hidden="true">
-                  {featuredAgents.slice(0, 3).map(agent => (
-                    <AgentAvatar
-                      key={agent.id}
-                      id={agent.id}
-                      name={agent.name}
-                      size="xs"
-                      active={activeAgentIds.has(agent.id)}
-                    />
-                  ))}
-                </span>
-              )}
-              <button type="button" onClick={() => setAnswer('Daily briefing')}>
-                <span><strong>{completedWorkCount}</strong> completed</span>
-              </button>
-              <button type="button" onClick={() => setAnswer('What needs my approval?')}>
-                <span><strong>{pendingApprovalCount}</strong> approval gates</span>
-              </button>
-              <Link to="/system" className="pulse-status-link">
-                <span className={`pulse-dot ${system?.emergencyStop ? 'stopped' : 'active'}`} aria-hidden="true" />
-                {system?.emergencyStop ? 'Emergency stop' : system?.status === 'healthy' ? 'System nominal' : 'System status'}
-              </Link>
-              {onToggleOrbit && showEcosystemWorkforce && (
-                <button
-                  type="button"
-                  className="pulse-orbit-chip"
-                  aria-expanded={orbitOpen}
-                  onClick={onToggleOrbit}
-                >
-                  <span>Active Orbit · {activeWorkCount}</span>
-                </button>
-              )}
-            </div>
-          )}
+          <h1 id="goal-heading">{immersive ? 'Jarvis Companion Active' : 'What can I help with?'}</h1>
         </section>
+      )}
+      {!close && !goals.selected && !answered && showProactiveSignal && proactiveSignal && (
+        <div className="home-proactive-row">
+          <div className={`home-proactive-pill tone-${proactiveSignal.tone}`} role="status">
+            <span className="home-proactive-dot" aria-hidden="true" />
+            <span className="home-proactive-copy">
+              <strong>{proactiveSignal.label}</strong>
+              <span>{proactiveSignal.detail}</span>
+            </span>
+            <button
+              type="button"
+              className="home-proactive-action"
+              onClick={proactiveSignal.onAction}
+            >
+              {proactiveSignal.actionLabel} →
+            </button>
+          </div>
+        </div>
       )}
       {answered && (
         <div className="quick-answer">
           <div className="conversation-heading">
-            <h2>{answer}</h2>
+            <div className="conversation-heading-who">
+              <IntelligenceCore state={orbState} activeAgents={activeWorkCount} size="xs" motionLevel={motionLevel} />
+              <h2>{answer}</h2>
+            </div>
             <button onClick={() => setAnswer('')} className="secondary">Dismiss</button>
           </div>
           <WorkspaceAnswer question={answered} projectId={replyProjectId} close={close} />
@@ -588,22 +553,10 @@ export function GoalComposer({
               )
             })}
           </div>
-          {onToggleOrbit && (
-            <button
-              type="button"
-              className="workforce-orbit-trigger"
-              aria-expanded={orbitOpen}
-              onClick={onToggleOrbit}
-            >
-              <span className={`pulse-dot ${activeWorkCount > 0 ? 'active' : 'idle'}`} aria-hidden="true" />
-              <span>Active Orbit · {activeWorkCount} running</span>
-              <NavIcon name="next" />
-            </button>
-          )}
         </div>
       )}
 
-      {showStarters && (!goals.selected || close) && !parentId && !goals.pending && !project && !text && mode === 'auto' && (
+      {showStarters && !immersive && (!goals.selected || close) && !parentId && !goals.pending && !project && !text && mode === 'auto' && (
         <div className="goal-starters" aria-label="Workspace questions">
           {starters.map(starter => (
             <button key={starter.label} disabled={goals.busy} onClick={() => setAnswer(starter.label)} title={starter.sub}>
