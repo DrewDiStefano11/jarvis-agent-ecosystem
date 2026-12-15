@@ -1,7 +1,16 @@
-import { type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, type CSSProperties, type MutableRefObject } from 'react'
 import { Link } from 'react-router-dom'
 import { projectTitle, projectVisual } from '../state/projectVisual'
 import type { HomeMotionLevel } from '../state/homePreferences'
+import {
+  BEHAVIOR_ROW,
+  getDeckHome,
+  resolveAuthoritativeMeta,
+  stepWorkforceSimulation,
+  type LiveAgentPose,
+  type PixelAgentBehavior,
+  type WorkforceRuntimeActor,
+} from '../state/workforceSimulation'
 import type { Agent, Approval, Task } from '../types/contracts'
 import { AgentConstruct } from './AgentConstruct'
 import { agentVisual } from './AgentAvatar'
@@ -18,6 +27,7 @@ interface HomeEcosystemFieldProps {
   immersive?: boolean
   selectedAgentId: string | null
   hoveredAgentId: string | null
+  livePosesRef?: MutableRefObject<Map<string, LiveAgentPose>>
   onHoverAgent: (id: string | null) => void
   onSelectAgentSpotlight: (id: string | null) => void
   onAskAboutAgent: (agent: Agent) => void
@@ -25,82 +35,30 @@ interface HomeEcosystemFieldProps {
   onOpenAgentProfile: (agentId: string) => void
 }
 
-const PRIORITY_IDS = ['atlas', 'forge', 'scout', 'venture', 'pulse', 'sentinel']
-const ACTIVE_STATUSES = new Set(['in_progress', 'planning', 'assigned', 'retrying'])
-
-interface SpatialSlot {
-  side: 'left' | 'right'
-  xPct: number
-  yPct: number
-  immersiveXPct: number
-  immersiveYPct: number
-  depthScale: number
-  roamClass: string
-}
-
-// Natural 3D-depth constellation framing Jarvis cleanly clear of HUD & bottom composer across 1280/1440/1920
-const SLOTS: SpatialSlot[] = [
-  {
-    side: 'left',
-    xPct: 14.5,
-    yPct: 25,
-    immersiveXPct: 16,
-    immersiveYPct: 28,
-    depthScale: 0.94,
-    roamClass: 'roam-atlas',
-  },
-  {
-    side: 'left',
-    xPct: 11.2,
-    yPct: 57,
-    immersiveXPct: 18,
-    immersiveYPct: 67,
-    depthScale: 1.04,
-    roamClass: 'roam-forge',
-  },
-  {
-    side: 'right',
-    xPct: 85.5,
-    yPct: 24,
-    immersiveXPct: 83.5,
-    immersiveYPct: 26,
-    depthScale: 0.93,
-    roamClass: 'roam-scout',
-  },
-  {
-    side: 'right',
-    xPct: 89.2,
-    yPct: 44,
-    immersiveXPct: 86.5,
-    immersiveYPct: 49,
-    depthScale: 0.99,
-    roamClass: 'roam-venture',
-  },
-  {
-    side: 'right',
-    xPct: 88.8,
-    yPct: 67,
-    immersiveXPct: 80.5,
-    immersiveYPct: 72,
-    depthScale: 0.97,
-    roamClass: 'roam-pulse',
-  },
+const PRIORITY_IDS = [
+  'jarvis',
+  'atlas',
+  'forge',
+  'scout',
+  'venture',
+  'sentinel',
+  'pulse',
+  'nova',
+  'archive',
+  'ledger',
 ]
 
-export function selectFeaturedSpecialists(agents: Agent[], tasks: Task[]): Agent[] {
-  const activeAgentIds = new Set(
-    tasks.filter(t => ACTIVE_STATUSES.has(t.status)).flatMap(t => t.assignedAgentIds ?? []),
-  )
-  const pool = agents.filter(a => a.id !== 'jarvis')
-  const scored = pool.map(agent => {
-    const prioIdx = PRIORITY_IDS.indexOf(agent.id)
-    const activeBonus = activeAgentIds.has(agent.id) ? 100 : 0
-    const prioBonus = prioIdx >= 0 ? 40 - prioIdx * 4 : 0
-    const statusBonus = agent.status !== 'idle' && agent.status !== 'offline' ? 20 : 0
-    return { agent, score: activeBonus + prioBonus + statusBonus }
+export function selectFeaturedSpecialists(agents: Agent[]): Agent[] {
+  if (!agents.length) return []
+  const ordered = [...agents].sort((a, b) => {
+    const ia = PRIORITY_IDS.indexOf(a.id.toLowerCase())
+    const ib = PRIORITY_IDS.indexOf(b.id.toLowerCase())
+    if (ia >= 0 && ib >= 0) return ia - ib
+    if (ia >= 0) return -1
+    if (ib >= 0) return 1
+    return a.name.localeCompare(b.name)
   })
-  scored.sort((a, b) => b.score - a.score)
-  return scored.slice(0, 5).map(item => item.agent)
+  return ordered.slice(0, 10)
 }
 
 export function buildAtmosphereRelayNodes(
@@ -111,27 +69,23 @@ export function buildAtmosphereRelayNodes(
   hoveredAgentId: string | null,
   immersive: boolean,
 ): AtmosphereRelayNode[] {
-  const featured = selectFeaturedSpecialists(agents, tasks)
+  const featured = selectFeaturedSpecialists(agents)
   return featured.map((agent, idx) => {
-    const slot = SLOTS[idx]!
+    const home = getDeckHome(agent.id, idx, immersive)
     const visual = agentVisual(agent.id || agent.name)
-    const agentTasks = tasks.filter(
-      t => t.assignedAgentIds.includes(agent.id) || t.assignedManagerId === agent.id || agent.queuedTaskIds.includes(t.id),
-    )
-    const isWorking = Boolean(
-      agentTasks.some(t => ACTIVE_STATUSES.has(t.status))
-      || !['idle', 'offline', 'completed', 'paused'].includes(agent.status),
-    )
-    const pendingGate = approvals.some(a => a.status === 'pending' && a.requestedByAgentId === agent.id)
+    const meta = resolveAuthoritativeMeta(agent, agents, tasks, approvals)
     return {
       id: agent.id,
-      xPct: immersive ? slot.immersiveXPct : slot.xPct,
-      yPct: immersive ? slot.immersiveYPct : slot.yPct,
+      xPct: home.station.xPct,
+      yPct: home.station.yPct,
+      stationX: home.station.xPct,
+      stationY: home.station.yPct,
       color: visual.color,
-      isWorking,
+      isWorking: meta.isWorking,
       isSelected: selectedAgentId === agent.id,
       isHovered: hoveredAgentId === agent.id,
-      pendingGate,
+      pendingGate: meta.pendingGate,
+      peerId: meta.peerId,
     }
   })
 }
@@ -144,48 +98,236 @@ export function HomeEcosystemField({
   immersive = false,
   selectedAgentId,
   hoveredAgentId,
+  livePosesRef,
   onHoverAgent,
   onSelectAgentSpotlight,
   onAskAboutAgent,
   onInspectTask,
   onOpenAgentProfile,
 }: HomeEcosystemFieldProps) {
-  const featured = selectFeaturedSpecialists(agents, tasks)
-  if (!featured.length) return null
+  const fieldRef = useRef<HTMLDivElement | null>(null)
+  const buttonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const actorsRef = useRef<Map<string, WorkforceRuntimeActor>>(new Map())
+  const newlySelectedQueueRef = useRef<string | null>(null)
+  const prevSelectedRef = useRef<string | null>(null)
+  const syncDomNowRef = useRef<(() => void) | null>(null)
 
-  const agentNodes = featured.map((agent, idx) => {
-    const slot = SLOTS[idx]!
-    const visual = agentVisual(agent.id || agent.name)
-    const agentTasks = tasks.filter(
-      t => t.assignedAgentIds.includes(agent.id) || t.assignedManagerId === agent.id || agent.queuedTaskIds.includes(t.id),
-    )
-    const currentTask = agentTasks.find(t => t.id === agent.currentTaskId)
-      ?? agentTasks.find(t => ACTIVE_STATUSES.has(t.status))
-      ?? agentTasks[0]
-    const isWorking = Boolean(
-      agentTasks.some(t => ACTIVE_STATUSES.has(t.status))
-      || !['idle', 'offline', 'completed', 'paused'].includes(agent.status),
-    )
-    const pendingGate = approvals.some(a => a.status === 'pending' && a.requestedByAgentId === agent.id)
-    const posStyle: CSSProperties = {
-      left: `${immersive ? slot.immersiveXPct : slot.xPct}%`,
-      top: `${immersive ? slot.immersiveYPct : slot.yPct}%`,
-      ['--eco-accent' as string]: visual.color,
-      ['--eco-float-delay' as string]: `${idx * 0.72}s`,
-      ['--eco-depth' as string]: String(slot.depthScale),
-    }
+  const featured = useMemo(() => selectFeaturedSpecialists(agents), [agents])
 
-    return {
-      agent,
-      slot,
-      visual,
-      agentTasks,
-      currentTask,
-      isWorking,
-      pendingGate,
-      posStyle,
-    }
+  const agentNodes = useMemo(() => {
+    return featured.map((agent, idx) => {
+      const home = getDeckHome(agent.id, idx, immersive)
+      const visual = agentVisual(agent.id || agent.name)
+      const meta = resolveAuthoritativeMeta(agent, agents, tasks, approvals)
+      const initialBehavior: PixelAgentBehavior = meta.isAlert
+        ? 'alert'
+        : meta.isWorking
+          ? 'work'
+          : 'idle'
+
+      return {
+        agent,
+        idx,
+        home,
+        visual,
+        initialBehavior,
+        ...meta,
+      }
+    })
+  }, [featured, agents, tasks, approvals, immersive])
+
+  const simDepsRef = useRef({
+    agentNodes,
+    motionLevel,
+    selectedAgentId,
+    hoveredAgentId,
+    livePosesRef,
   })
+
+  useEffect(() => {
+    simDepsRef.current = {
+      agentNodes,
+      motionLevel,
+      selectedAgentId,
+      hoveredAgentId,
+      livePosesRef,
+    }
+    syncDomNowRef.current?.()
+  }, [agentNodes, motionLevel, selectedAgentId, hoveredAgentId, livePosesRef])
+
+  useEffect(() => {
+    if (selectedAgentId && selectedAgentId !== prevSelectedRef.current) {
+      newlySelectedQueueRef.current = selectedAgentId
+    }
+    prevSelectedRef.current = selectedAgentId
+  }, [selectedAgentId])
+
+  // Single 60 FPS RAF simulation loop updating sprite DOM styles & shared canvas refs with ZERO React rerenders
+  useEffect(() => {
+    const fieldEl = fieldRef.current
+    if (!fieldEl) return
+
+    let rafId = 0
+    let lastTs = 0
+    let isVisible = true
+    let isDocHidden = typeof document !== 'undefined' ? document.hidden : false
+    let reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false
+
+    const applyDomAndPose = (dt: number) => {
+      const {
+        agentNodes: nodes,
+        motionLevel: mLvl,
+        selectedAgentId: selId,
+        hoveredAgentId: hovId,
+        livePosesRef: posesRef,
+      } = simDepsRef.current
+
+      const motionFactor = reducedMotion
+        ? 0
+        : mLvl === 'minimal'
+          ? 0.25
+          : mLvl === 'subtle'
+            ? 0.65
+            : 1.0
+
+      const newlySel = newlySelectedQueueRef.current
+      newlySelectedQueueRef.current = null
+
+      stepWorkforceSimulation(
+        actorsRef.current,
+        nodes.map(n => ({
+          id: n.agent.id,
+          seedIdx: n.idx,
+          station: n.home.station,
+          waypoints: n.home.waypoints,
+          depthScale: n.home.depthScale,
+          isWorking: n.isWorking,
+          isAlert: n.isAlert,
+          isCompleted: n.isCompletedCelebration,
+          isSelected: selId === n.agent.id,
+          isHovered: hovId === n.agent.id,
+          peerId: n.peerId,
+        })),
+        dt,
+        motionFactor,
+        newlySel,
+      )
+
+      if (posesRef) {
+        posesRef.current.clear()
+      }
+
+      for (const node of nodes) {
+        const actor = actorsRef.current.get(node.agent.id)
+        if (!actor) continue
+        const btn = buttonRefs.current.get(node.agent.id)
+        if (btn) {
+          btn.style.left = `${actor.xPct.toFixed(2)}%`
+          btn.style.top = `${actor.yPct.toFixed(2)}%`
+          const rig = btn.querySelector<HTMLElement>('.agent-sprite-rig')
+          if (rig) {
+            rig.style.setProperty('--sprite-col', String(actor.frameCol))
+            rig.style.setProperty('--sprite-row', String(BEHAVIOR_ROW[actor.behavior]))
+            rig.style.setProperty('--sprite-flip', String(actor.facing))
+            rig.setAttribute('data-behavior', actor.behavior)
+            rig.setAttribute('data-facing', String(actor.facing))
+          }
+        }
+        posesRef?.current.set(node.agent.id, {
+          id: node.agent.id,
+          xPct: actor.xPct,
+          yPct: actor.yPct,
+          facing: actor.facing,
+          behavior: actor.behavior,
+          frameCol: actor.frameCol,
+          peerId: actor.peerId,
+          color: node.visual.color,
+          isWorking: node.isWorking,
+          isSelected: selId === node.agent.id,
+          isHovered: hovId === node.agent.id,
+          pendingGate: node.pendingGate,
+          stationX: actor.stationX,
+          stationY: actor.stationY,
+        })
+      }
+    }
+
+    // Seed initial poses cleanly immediately on mount / dependency change
+    syncDomNowRef.current = () => applyDomAndPose(0)
+    applyDomAndPose(0.016)
+
+    const stopLoop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+    }
+
+    const tick = (ts: number) => {
+      if (!isVisible || isDocHidden || reducedMotion) {
+        rafId = 0
+        return
+      }
+      if (!lastTs) lastTs = ts
+      const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000))
+      lastTs = ts
+      applyDomAndPose(dt)
+      rafId = requestAnimationFrame(tick)
+    }
+
+    const startLoop = () => {
+      if (!rafId && isVisible && !isDocHidden && !reducedMotion) {
+        lastTs = 0
+        rafId = requestAnimationFrame(tick)
+      }
+    }
+
+    startLoop()
+
+    const handleVisibility = () => {
+      isDocHidden = document.hidden
+      if (isDocHidden) stopLoop()
+      else startLoop()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    let interObs: IntersectionObserver | null = null
+    if (typeof IntersectionObserver !== 'undefined') {
+      interObs = new IntersectionObserver(entries => {
+        isVisible = Boolean(entries[0]?.isIntersecting ?? true)
+        if (!isVisible) stopLoop()
+        else startLoop()
+      })
+      interObs.observe(fieldEl)
+    }
+
+    let mq: MediaQueryList | null = null
+    const handleMotionChange = () => {
+      reducedMotion = Boolean(mq?.matches)
+      if (reducedMotion) {
+        stopLoop()
+        applyDomAndPose(0)
+      } else {
+        startLoop()
+      }
+    }
+    if (typeof window.matchMedia === 'function') {
+      mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+      mq.addEventListener?.('change', handleMotionChange)
+    }
+
+    return () => {
+      syncDomNowRef.current = null
+      stopLoop()
+      document.removeEventListener('visibilitychange', handleVisibility)
+      interObs?.disconnect()
+      mq?.removeEventListener?.('change', handleMotionChange)
+    }
+  }, [agentNodes.length, immersive, motionLevel, selectedAgentId])
+
+  if (!featured.length) return null
 
   const spotlight = selectedAgentId ? agentNodes.find(n => n.agent.id === selectedAgentId) ?? null : null
   const spotlightProjects = spotlight
@@ -194,27 +336,45 @@ export function HomeEcosystemField({
 
   return (
     <div
+      ref={fieldRef}
       className={`home-ecosystem-field${immersive ? ' is-immersive' : ''}`}
       data-motion={motionLevel}
-      aria-label="Live Jarvis autonomous robotic workforce"
+      aria-label="Live Jarvis pixel specialist workforce"
     >
       {agentNodes.map(node => {
         const isSelected = spotlight?.agent.id === node.agent.id
         const isHovered = hoveredAgentId === node.agent.id
-        const progressLabel = node.currentTask && ACTIVE_STATUSES.has(node.currentTask.status)
+        const xPct = node.home.station.xPct
+        const yPct = node.home.station.yPct
+        const behavior = node.initialBehavior
+        const frameCol = 0
+        const facing: 1 | -1 = xPct < 50 ? 1 : -1
+
+        const progressLabel = node.currentTask && node.isWorking
           ? `${Math.round(node.currentTask.progress ?? 0)}%`
           : node.pendingGate
             ? 'Gate'
             : ''
 
+        const posStyle: CSSProperties = {
+          left: `${xPct.toFixed(2)}%`,
+          top: `${yPct.toFixed(2)}%`,
+          ['--eco-accent' as string]: node.visual.color,
+          ['--eco-depth' as string]: String(node.home.depthScale),
+        }
+
         return (
           <button
             key={node.agent.id}
+            ref={el => {
+              if (el) buttonRefs.current.set(node.agent.id, el)
+              else buttonRefs.current.delete(node.agent.id)
+            }}
             type="button"
-            className={`eco-agent-node ${node.slot.roamClass}${isSelected ? ' is-selected' : ''}${isHovered ? ' is-hovered' : ''}${node.isWorking ? ' is-working' : ''}`}
-            style={node.posStyle}
+            className={`eco-agent-node${isSelected ? ' is-selected' : ''}${isHovered ? ' is-hovered' : ''}${node.isWorking ? ' is-working' : ''}${node.isAlert ? ' is-alert' : ''}`}
+            style={posStyle}
             aria-pressed={isSelected}
-            aria-label={`Inspect ${node.agent.name} construct (${node.agent.role})`}
+            aria-label={`Inspect ${node.agent.name} specialist (${node.agent.role})`}
             onMouseEnter={() => onHoverAgent(node.agent.id)}
             onMouseLeave={() => onHoverAgent(null)}
             onFocus={() => onHoverAgent(node.agent.id)}
@@ -227,10 +387,13 @@ export function HomeEcosystemField({
               roleTag={node.visual.roleTag}
               color={node.visual.color}
               status={node.agent.status}
+              behavior={behavior}
+              frameCol={frameCol}
+              facing={facing}
               active={node.isWorking}
               selected={isSelected}
               size={immersive ? 'lg' : 'md'}
-              depthScale={node.slot.depthScale}
+              depthScale={node.home.depthScale}
             />
             <span className="eco-callsign">
               <i
@@ -249,7 +412,7 @@ export function HomeEcosystemField({
 
       {spotlight && (
         <section
-          className={`eco-agent-spotlight${spotlight.slot.side === 'right' ? ' is-side-right' : ''}`}
+          className={`eco-agent-spotlight${spotlight.home.side === 'right' ? ' is-side-right' : ''}`}
           role="region"
           aria-label={`${spotlight.agent.name} ecosystem spotlight`}
         >
@@ -260,6 +423,9 @@ export function HomeEcosystemField({
               roleTag={spotlight.visual.roleTag}
               color={spotlight.visual.color}
               status={spotlight.agent.status}
+              behavior="ack"
+              frameCol={2}
+              facing={1}
               active={spotlight.isWorking}
               selected
               size="sm"

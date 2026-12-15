@@ -14,6 +14,7 @@ import { useAppStore } from '../state/AppStore'
 import { readHomePrefs } from '../state/homePreferences'
 import { subjectFor } from '../state/projects'
 import { projectTitle, projectVisual } from '../state/projectVisual'
+import type { LiveAgentPose } from '../state/workforceSimulation'
 import type { SteeringAction } from '../state/workspaceQuestions'
 import type { Agent } from '../types/contracts'
 import '../styles/results.css'
@@ -77,6 +78,7 @@ export function Home() {
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   )
   const enteredFullscreenRef = useRef(false)
+  const livePosesRef = useRef<Map<string, LiveAgentPose>>(new Map())
 
   const { refresh } = goals
   const { inspect } = goals.planning
@@ -455,6 +457,7 @@ export function Home() {
           demoPulse={Boolean(demoPulse)}
           coreAnchor={immersiveMode ? { xPct: 50, yPct: 35 } : { xPct: 50, yPct: 33.5 }}
           nodes={relayNodes}
+          livePosesRef={livePosesRef}
         />
 
         {/* Floating Stage HUD / Controls */}
@@ -517,6 +520,7 @@ export function Home() {
                 immersive={immersiveMode}
                 selectedAgentId={spotlightAgentId}
                 hoveredAgentId={hoveredAgentId}
+                livePosesRef={livePosesRef}
                 onHoverAgent={setHoveredAgentId}
                 onSelectAgentSpotlight={setSpotlightAgentId}
                 onAskAboutAgent={handleAskAboutAgent}

@@ -1,3 +1,5 @@
+import { useRef, useState } from 'react'
+import { RotateCcw } from 'lucide-react'
 import type { HomeMotionLevel } from '../state/homePreferences'
 import { JarvisCoreCanvas, type CanonicalCoreState } from './JarvisCoreCanvas'
 
@@ -20,6 +22,7 @@ interface IntelligenceCoreProps {
   activeAgents?: number
   size?: 'xs' | 'sm' | 'lg' | 'xl'
   motionLevel?: HomeMotionLevel
+  interactive?: boolean
 }
 
 const STATE_LABELS: Record<CanonicalCoreState, string> = {
@@ -41,25 +44,46 @@ export function IntelligenceCore({
   activeAgents = 0,
   size = 'lg',
   motionLevel = 'high',
+  interactive = false,
 }: IntelligenceCoreProps) {
   const canonical: CanonicalCoreState = state === 'active' ? 'working' : state
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const [isManipulated, setIsManipulated] = useState(false)
+  const [resetSeq, setResetSeq] = useState(0)
 
   return (
     <div
-      className={`intelligence-core intelligence-core--${size} is-${canonical}`}
+      ref={hostRef}
+      className={`intelligence-core intelligence-core--${size} is-${canonical}${interactive ? ' is-interactive' : ''}`}
       data-state={canonical}
       data-size={size}
       data-motion={motionLevel}
       data-engine="canvas-3d"
-      role="img"
-      aria-label={`Jarvis holographic core, ${STATE_LABELS[canonical]}`}
+      data-interactive={interactive ? 'true' : 'false'}
+      role={interactive ? undefined : 'img'}
+      aria-label={interactive ? undefined : `Jarvis holographic core, ${STATE_LABELS[canonical]}`}
     >
       <JarvisCoreCanvas
         state={canonical}
         activeAgents={activeAgents}
         size={size}
         motionLevel={motionLevel}
+        interactive={interactive}
+        hostRef={hostRef}
+        resetSeq={resetSeq}
+        onManipulatedChange={setIsManipulated}
       />
+      {interactive && isManipulated && (
+        <button
+          type="button"
+          className="jarvis-core-reset-btn"
+          aria-label="Reset Jarvis core orientation and zoom"
+          onClick={() => setResetSeq(seq => seq + 1)}
+        >
+          <RotateCcw size={11} aria-hidden="true" />
+          <span>Reset view</span>
+        </button>
+      )}
     </div>
   )
 }

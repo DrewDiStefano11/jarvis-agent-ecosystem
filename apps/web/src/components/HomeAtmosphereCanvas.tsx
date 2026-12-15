@@ -1,16 +1,20 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type MutableRefObject } from 'react'
 import type { HomeMotionLevel } from '../state/homePreferences'
+import type { LiveAgentPose } from '../state/workforceSimulation'
 import type { CanonicalCoreState } from './JarvisCoreCanvas'
 
 export interface AtmosphereRelayNode {
   id: string
   xPct: number
   yPct: number
+  stationX: number
+  stationY: number
   color: string
   isWorking: boolean
   isSelected: boolean
   isHovered: boolean
   pendingGate: boolean
+  peerId?: string | null
 }
 
 interface HomeAtmosphereCanvasProps {
@@ -20,12 +24,13 @@ interface HomeAtmosphereCanvasProps {
   demoPulse?: boolean
   coreAnchor?: { xPct: number; yPct: number }
   nodes?: AtmosphereRelayNode[]
+  livePosesRef?: MutableRefObject<Map<string, LiveAgentPose>>
 }
 
 interface AmbientMote {
   x: number
   y: number
-  z: number // 0.25 (far) .. 1.0 (near)
+  z: number
   vx: number
   vy: number
   radius: number
@@ -36,7 +41,6 @@ interface AmbientMote {
 function createMotes(count: number): AmbientMote[] {
   const out: AmbientMote[] = []
   for (let i = 0; i < count; i++) {
-    // Deterministic seeded scatter (Golden Ratio / Prime hashes) to stay consistent cleanly
     const s1 = ((i * 2654435761) >>> 0) / 4294967295
     const s2 = ((i * 2246822519) >>> 0) / 4294967295
     const s3 = ((i * 3266489917) >>> 0) / 4294967295
@@ -82,16 +86,17 @@ export function HomeAtmosphereCanvas({
   demoPulse = false,
   coreAnchor = { xPct: 50, yPct: 33 },
   nodes = [],
+  livePosesRef,
 }: HomeAtmosphereCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const propsRef = useRef({ mode, coreState, motionLevel, demoPulse, coreAnchor, nodes })
+  const propsRef = useRef({ mode, coreState, motionLevel, demoPulse, coreAnchor, nodes, livePosesRef })
   const redrawRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
-    propsRef.current = { mode, coreState, motionLevel, demoPulse, coreAnchor, nodes }
+    propsRef.current = { mode, coreState, motionLevel, demoPulse, coreAnchor, nodes, livePosesRef }
     redrawRef.current?.()
-  }, [mode, coreState, motionLevel, demoPulse, coreAnchor, nodes])
+  }, [mode, coreState, motionLevel, demoPulse, coreAnchor, nodes, livePosesRef])
 
   useEffect(() => {
     const wrap = wrapRef.current
@@ -113,13 +118,10 @@ export function HomeAtmosphereCanvas({
       ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
       : false
 
-    // Subtle smoothed pointer parallax (clamped +/- 8px)
     let targetPx = 0
     let targetPy = 0
     let smoothPx = 0
     let smoothPy = 0
-
-    // Clone positions so particle integration never mutates module array across unmounts
     const motePos = STATIC_MOTES.map(m => ({ x: m.x, y: m.y }))
 
     const syncSize = () => {
@@ -145,6 +147,7 @@ export function HomeAtmosphereCanvas({
         demoPulse: pulseOn,
         coreAnchor: anchor,
         nodes: relayNodes,
+        livePosesRef: posesRef,
       } = propsRef.current
 
       const motionMul = reducedMotion ? 0 : mLvl === 'minimal' ? 0.2 : mLvl === 'subtle' ? 0.55 : 1.0
@@ -157,7 +160,7 @@ export function HomeAtmosphereCanvas({
       context.setTransform(dpr, 0, 0, dpr, 0, 0)
       context.clearRect(0, 0, width, height)
 
-      // 1. Deep Obsidian Sanctuary Backdrop (#020308 -> #050711 — zero bright blue haze)
+      // 1. Deep Obsidian Sanctuary Backdrop (#020307 -> #04060f)
       const baseBg = context.createLinearGradient(0, 0, 0, height)
       baseBg.addColorStop(0, '#020307')
       baseBg.addColorStop(0.55, '#03050c')
@@ -168,7 +171,6 @@ export function HomeAtmosphereCanvas({
       const coreX = (anchor.xPct / 100) * width + smoothPx * 0.35
       const coreY = (anchor.yPct / 100) * height + smoothPy * 0.35
 
-      // Faint localized deep-indigo atmospheric edge shadow + tight cyan reflection right under core
       const sanctuaryTint = context.createRadialGradient(
         coreX,
         coreY,
@@ -185,19 +187,18 @@ export function HomeAtmosphereCanvas({
       context.fillStyle = sanctuaryTint
       context.fillRect(0, 0, width, height)
 
-      // 2. Subtle 3D Receding Perspective Chamber Floor Grid (grounding agents & core)
+      // 2. Subtle 3D Receding Perspective Floor Grid (grounding miniature pixel workforce)
       if (md !== 'conversation') {
-        const horizonY = height * 0.54
+        const horizonY = height * 0.5
         const vanishX = width * 0.5 + smoothPx * 0.45
         const floorBottom = height
         context.save()
 
-        // Horizontal perspective depth lines
         const hCount = 8
         for (let i = 1; i <= hCount; i++) {
           const t = (i / hCount) * (i / hCount)
           const y = horizonY + t * (floorBottom - horizonY)
-          const fade = (0.025 + t * 0.065) * dimFactor
+          const fade = (0.025 + t * 0.068) * dimFactor
           const grad = context.createLinearGradient(0, y, width, y)
           grad.addColorStop(0, 'rgba(56, 189, 248, 0)')
           grad.addColorStop(0.25, `rgba(56, 189, 248, ${fade.toFixed(3)})`)
@@ -212,7 +213,6 @@ export function HomeAtmosphereCanvas({
           context.stroke()
         }
 
-        // Radial perspective meridian lines fading away cleanly
         const rays = 14
         for (let r = -rays / 2; r <= rays / 2; r++) {
           const spread = r / (rays / 2)
@@ -230,7 +230,6 @@ export function HomeAtmosphereCanvas({
           context.stroke()
         }
 
-        // Faint orbital floor telemetry ring under central chamber
         context.strokeStyle = `rgba(56, 189, 248, ${(0.085 * dimFactor).toFixed(3)})`
         context.lineWidth = 1
         context.beginPath()
@@ -239,7 +238,7 @@ export function HomeAtmosphereCanvas({
         context.restore()
       }
 
-      // 3. Depth-sorted ambient sanctuary dust & micro-signal motes (bounded 84)
+      // 3. Depth-sorted ambient sanctuary dust & signal motes (84)
       context.save()
       for (let i = 0; i < STATIC_MOTES.length; i++) {
         const m = STATIC_MOTES[i]!
@@ -263,40 +262,94 @@ export function HomeAtmosphereCanvas({
       }
       context.restore()
 
-      // 4. Localized floor hover pools + Dynamic Holographic Neural Relays (desktop / immersive only)
+      // 4. Localized Holographic Workstations, Live Agent Floor Pools, Core Relays & Peer Arcs
       const showFieldNodes = md === 'immersive' || (typeof window === 'undefined' ? true : window.innerWidth > 960)
       if (md !== 'conversation' && showFieldNodes && relayNodes.length > 0) {
         context.save()
-        for (let i = 0; i < relayNodes.length; i++) {
-          const n = relayNodes[i]!
-          const nx = (n.xPct / 100) * width
-          const ny = (n.yPct / 100) * height
-          const rgb = n.pendingGate ? [251, 191, 36] as [number, number, number] : hexToRgb(n.color)
+        const drawnPeerPairs = new Set<string>()
+        const liveMap = posesRef?.current
 
-          // Localized subtle hovering floor repulsor reflection under every robot
-          const poolY = ny + (md === 'immersive' ? 76 : 58)
-          const poolW = md === 'immersive' ? 68 : 52
-          const poolH = md === 'immersive' ? 15 : 11
-          const poolGrad = context.createRadialGradient(nx, poolY, 2, nx, poolY, poolW)
-          const poolAlpha = n.isSelected ? 0.36 : n.isHovered ? 0.28 : n.isWorking ? 0.22 : 0.09
+        for (let i = 0; i < relayNodes.length; i++) {
+          const baseNode = relayNodes[i]!
+          const live = liveMap?.get(baseNode.id)
+          const curXPct = live?.xPct ?? baseNode.xPct
+          const curYPct = live?.yPct ?? baseNode.yPct
+          const stXPct = live?.stationX ?? baseNode.stationX
+          const stYPct = live?.stationY ?? baseNode.stationY
+          const isSelected = live?.isSelected ?? baseNode.isSelected
+          const isHovered = live?.isHovered ?? baseNode.isHovered
+          const isWorking = live?.isWorking ?? baseNode.isWorking
+          const pendingGate = live?.pendingGate ?? baseNode.pendingGate
+          const behavior = live?.behavior ?? (isWorking ? 'work' : 'idle')
+          const peerId = live?.peerId ?? baseNode.peerId
+
+          const nx = (curXPct / 100) * width
+          const ny = (curYPct / 100) * height
+          const stx = (stXPct / 100) * width
+          const sty = (stYPct / 100) * height
+          const rgb = pendingGate ? ([251, 191, 36] as [number, number, number]) : hexToRgb(baseNode.color)
+
+          // 4a. Subtle miniature isometric holographic workstation pad on the floor
+          const padY = sty + (md === 'immersive' ? 32 : 26)
+          const padW = md === 'immersive' ? 28 : 22
+          const padH = md === 'immersive' ? 8 : 6.5
+          context.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${isWorking || isSelected ? 0.36 : 0.14})`
+          context.lineWidth = 1
+          context.beginPath()
+          context.ellipse(stx, padY, padW, padH, 0, 0, Math.PI * 2)
+          context.stroke()
+
+          // 4b. Soft live floor glow beneath walking/working character boots
+          const footY = ny + (md === 'immersive' ? 32 : 26)
+          const poolW = md === 'immersive' ? 34 : 26
+          const poolH = md === 'immersive' ? 9 : 7
+          const poolGrad = context.createRadialGradient(nx, footY, 1, nx, footY, poolW)
+          const poolAlpha = isSelected ? 0.38 : isHovered ? 0.28 : isWorking ? 0.2 : 0.08
           poolGrad.addColorStop(0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${poolAlpha})`)
           poolGrad.addColorStop(1, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0)`)
           context.fillStyle = poolGrad
           context.beginPath()
-          context.ellipse(nx, poolY, poolW, poolH, 0, 0, Math.PI * 2)
+          context.ellipse(nx, footY, poolW, poolH, 0, 0, Math.PI * 2)
           context.fill()
 
-          // Dynamic holographic relay ONLY appears for verified active work, hover, or selected agent
-          const showRelay = n.isSelected || n.isHovered || n.isWorking || pulseOn
+          // 4c. Peer collaboration link arc (when two agents collaborate on a task or talk)
+          if (peerId && (behavior === 'talk' || isWorking || isSelected || isHovered)) {
+            const pairKey = [baseNode.id, peerId].sort().join(':')
+            if (!drawnPeerPairs.has(pairKey)) {
+              const peerLive = liveMap?.get(peerId)
+              const peerBase = relayNodes.find(r => r.id === peerId)
+              if (peerLive || peerBase) {
+                drawnPeerPairs.add(pairKey)
+                const px2 = ((peerLive?.xPct ?? peerBase!.xPct) / 100) * width
+                const py2 = ((peerLive?.yPct ?? peerBase!.yPct) / 100) * height
+                const pDist = Math.hypot(px2 - nx, py2 - ny)
+                if (pDist > 40 && pDist < width * 0.72) {
+                  const mx = (nx + px2) * 0.5
+                  const my = Math.min(ny, py2) - Math.min(34, pDist * 0.08)
+                  context.save()
+                  context.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${behavior === 'talk' || isSelected ? 0.44 : 0.2})`
+                  context.lineWidth = behavior === 'talk' ? 1.3 : 1
+                  context.setLineDash([3, 6])
+                  context.beginPath()
+                  context.moveTo(nx, ny)
+                  context.quadraticCurveTo(mx, my, px2, py2)
+                  context.stroke()
+                  context.restore()
+                }
+              }
+            }
+          }
+
+          // 4d. Segmented directional relay to Jarvis ONLY for verified active work, hover, or selected agent
+          const showRelay = isSelected || isHovered || isWorking || pulseOn
           if (!showRelay) continue
 
-          // Stop lines gracefully at Jarvis perimeter & robot perimeter instead of touching centers awkwardly
           const dx = coreX - nx
           const dy = coreY - ny
           const dist = Math.hypot(dx, dy) || 1
           const ux = dx / dist
           const uy = dy / dist
-          const startPad = md === 'immersive' ? 64 : 50
+          const startPad = md === 'immersive' ? 42 : 34
           const endPad = md === 'immersive' ? 148 : 108
           if (dist <= startPad + endPad + 16) continue
 
@@ -304,36 +357,32 @@ export function HomeAtmosphereCanvas({
           const sy = ny + uy * startPad
           const ex = coreX - ux * endPad
           const ey = coreY - uy * endPad
-          // Curved offset perpendicular toward mid chamber (no straight rigid lines!)
-          const mx = (sx + ex) * 0.5 - uy * Math.min(48, dist * 0.09) * (nx < coreX ? 1 : -1)
-          const my = (sy + ey) * 0.5 + ux * 18
+          const mx = (sx + ex) * 0.5 - uy * Math.min(44, dist * 0.08) * (nx < coreX ? 1 : -1)
+          const my = (sy + ey) * 0.5 + ux * 16
 
-          const relayAlpha = n.isSelected ? 0.72 : n.isHovered ? 0.58 : 0.34
-          // Segmented faint holographic guide arc
+          const relayAlpha = isSelected ? 0.72 : isHovered ? 0.56 : 0.3
           context.save()
-          context.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${relayAlpha * 0.55})`
-          context.lineWidth = n.isSelected ? 1.5 : 1.15
-          context.setLineDash([6, 8])
+          context.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${relayAlpha * 0.52})`
+          context.lineWidth = isSelected ? 1.45 : 1.05
+          context.setLineDash([5, 8])
           context.beginPath()
           context.moveTo(sx, sy)
           context.quadraticCurveTo(mx, my, ex, ey)
           context.stroke()
           context.restore()
 
-          // Mid-air holographic relay junction node
           const jx = 0.25 * sx + 0.5 * mx + 0.25 * ex
           const jy = 0.25 * sy + 0.5 * my + 0.25 * ey
-          context.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${relayAlpha * 0.78})`
+          context.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${relayAlpha * 0.75})`
           context.beginPath()
-          context.arc(jx, jy, 2.2, 0, Math.PI * 2)
+          context.arc(jx, jy, 2.0, 0, Math.PI * 2)
           context.fill()
 
-          // Directional luminous energy packet chevrons streaming along the Bezier conduit
-          if (!reducedMotion && (n.isWorking || n.isSelected || n.isHovered || pulseOn)) {
+          if (!reducedMotion && (isWorking || isSelected || isHovered || pulseOn)) {
             context.globalCompositeOperation = 'lighter'
-            const packetCount = n.isSelected || n.isHovered ? 3 : 2
+            const packetCount = isSelected || isHovered ? 3 : 2
             for (let p = 0; p < packetCount; p++) {
-              const t = ((simTime * (n.isSelected ? 0.62 : 0.44) + p / packetCount + i * 0.17) % 1)
+              const t = (simTime * (isSelected ? 0.62 : 0.44) + p / packetCount + i * 0.17) % 1
               const omt = 1 - t
               const px = omt * omt * sx + 2 * omt * t * mx + t * t * ex
               const py = omt * omt * sy + 2 * omt * t * my + t * t * ey
@@ -346,16 +395,16 @@ export function HomeAtmosphereCanvas({
               context.translate(px, py)
               context.rotate(ang)
               context.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(pFade * 0.92).toFixed(3)})`
-              context.lineWidth = 1.6
+              context.lineWidth = 1.5
               context.beginPath()
-              context.moveTo(-5, -3.5)
+              context.moveTo(-5, -3.2)
               context.lineTo(1, 0)
-              context.lineTo(-5, 3.5)
+              context.lineTo(-5, 3.2)
               context.stroke()
 
-              context.fillStyle = `rgba(240, 253, 255, ${(pFade * 0.85).toFixed(3)})`
+              context.fillStyle = `rgba(240, 253, 255, ${(pFade * 0.82).toFixed(3)})`
               context.beginPath()
-              context.arc(2, 0, 2, 0, Math.PI * 2)
+              context.arc(2, 0, 1.8, 0, Math.PI * 2)
               context.fill()
               context.restore()
             }
@@ -420,8 +469,7 @@ export function HomeAtmosphereCanvas({
     if (typeof ResizeObserver !== 'undefined') {
       resizeObs = new ResizeObserver(() => {
         syncSize()
-        redrawRef.current = () => drawFrame(0)
-    drawFrame(0)
+        drawFrame(0)
       })
       resizeObs.observe(wrap)
     }
@@ -441,8 +489,7 @@ export function HomeAtmosphereCanvas({
       reducedMotion = Boolean(mq?.matches)
       if (reducedMotion) {
         stopLoop()
-        redrawRef.current = () => drawFrame(0)
-    drawFrame(0)
+        drawFrame(0)
       } else {
         startLoop()
       }

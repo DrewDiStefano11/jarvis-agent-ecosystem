@@ -40,7 +40,7 @@ function makeStore(overrides: Partial<ReturnType<typeof useAppStore>> = {}) {
         progress: 65,
         priority: 'high',
         projectId: 'fitcore-app',
-        assignedAgentIds: ['scout'],
+        assignedAgentIds: ['scout', 'atlas'],
         assignedManagerId: 'jarvis',
         blockedBy: [],
         approvalIds: [],
@@ -58,12 +58,16 @@ function makeStore(overrides: Partial<ReturnType<typeof useAppStore>> = {}) {
       },
     ],
     agents: [
-      { id: 'jarvis', name: 'Jarvis', role: 'Orchestrator', status: 'in_progress', progress: 60, departmentId: 'exec', queuedTaskIds: [], capabilities: [] },
-      { id: 'atlas', name: 'Atlas', role: 'Systems Architect', status: 'idle', progress: 0, departmentId: 'arch', queuedTaskIds: [], capabilities: [] },
-      { id: 'forge', name: 'Forge', role: 'Principal Builder', status: 'idle', progress: 0, departmentId: 'eng', queuedTaskIds: [], capabilities: [] },
-      { id: 'scout', name: 'Scout', role: 'Research Analyst', status: 'in_progress', progress: 65, currentTaskId: 'task-scout-1', departmentId: 'res', queuedTaskIds: [], capabilities: [] },
-      { id: 'venture', name: 'Venture', role: 'Opportunity Strategist', status: 'idle', progress: 0, departmentId: 'biz', queuedTaskIds: [], capabilities: [] },
-      { id: 'sentinel', name: 'Sentinel', role: 'Verification & QA', status: 'idle', progress: 0, departmentId: 'qa', queuedTaskIds: [], capabilities: [] },
+      { id: 'jarvis', name: 'Jarvis', role: 'Executive Coordinator', status: 'in_progress', progress: 60, departmentId: 'exec', queuedTaskIds: [], capabilities: [] },
+      { id: 'atlas', name: 'Atlas', role: 'Lead Systems Architect', status: 'in_progress', progress: 65, currentTaskId: 'task-scout-1', departmentId: 'arch', queuedTaskIds: [], capabilities: [] },
+      { id: 'forge', name: 'Forge', role: 'Lead Application Engineer', status: 'idle', progress: 0, departmentId: 'eng', queuedTaskIds: [], capabilities: [] },
+      { id: 'scout', name: 'Scout', role: 'Lead Market Researcher', status: 'in_progress', progress: 65, currentTaskId: 'task-scout-1', departmentId: 'res', queuedTaskIds: [], capabilities: [] },
+      { id: 'venture', name: 'Venture', role: 'Business Development Lead', status: 'idle', progress: 0, departmentId: 'biz', queuedTaskIds: [], capabilities: [] },
+      { id: 'sentinel', name: 'Sentinel', role: 'Verification & Guardrails', status: 'idle', progress: 0, departmentId: 'qa', queuedTaskIds: [], capabilities: [] },
+      { id: 'pulse', name: 'Pulse', role: 'Runtime & Observability', status: 'idle', progress: 0, departmentId: 'ops', queuedTaskIds: [], capabilities: [] },
+      { id: 'nova', name: 'Nova', role: 'Frontend & UX Specialist', status: 'idle', progress: 0, departmentId: 'apps', queuedTaskIds: [], capabilities: [] },
+      { id: 'archive', name: 'Archive', role: 'Knowledge & Memory Curator', status: 'idle', progress: 0, departmentId: 'mem', queuedTaskIds: [], capabilities: [] },
+      { id: 'ledger', name: 'Ledger', role: 'Financial & Cost Analyst', status: 'idle', progress: 0, departmentId: 'fin', queuedTaskIds: [], capabilities: [] },
     ],
     approvals: [
       {
@@ -109,7 +113,7 @@ describe('Home Command Interface', () => {
     vi.mocked(useAppStore).mockReturnValue(makeStore())
   })
 
-  it('reacts to typing with listening core state and surfaces proactive approval signal', () => {
+  it('renders all 10 pixel specialists, responds to typing with listening state, and surfaces proactive signal', () => {
     render(
       <MemoryRouter>
         <Home />
@@ -122,29 +126,56 @@ describe('Home Command Interface', () => {
     const core = document.querySelector('.intelligence-core')
     expect(core).toHaveAttribute('data-state', 'working')
     expect(core).toHaveAttribute('data-engine', 'canvas-3d')
-    expect(screen.getByAltText('Scout autonomous robotic entity')).toHaveAttribute('src', '/sprites/agents/scout.webp')
+    expect(core).toHaveAttribute('data-interactive', 'true')
+
+    const crewButtons = document.querySelectorAll('.eco-agent-node')
+    expect(crewButtons).toHaveLength(10)
+    expect(screen.getByAltText('Scout pixel specialist')).toHaveAttribute('src', '/sprites/crew/scout.webp')
+    expect(screen.getByAltText('Nova pixel specialist')).toHaveAttribute('src', '/sprites/crew/nova.webp')
 
     const textarea = screen.getByLabelText('Describe your goal')
     fireEvent.change(textarea, { target: { value: 'Check deployment readiness' } })
     expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'listening')
   })
 
-  it('opens Agent Spotlight when clicking an ecosystem construct and runs Ask Jarvis query', () => {
+  it('opens Agent Spotlight with acknowledgment and runs Ask Jarvis + profile navigation', () => {
+    const store = makeStore()
+    vi.mocked(useAppStore).mockReturnValue(store)
+
     render(
       <MemoryRouter>
         <Home />
       </MemoryRouter>,
     )
 
-    const scoutBtn = screen.getByRole('button', { name: /Inspect Scout construct/i })
+    const scoutBtn = screen.getByRole('button', { name: /Inspect Scout specialist/i })
     fireEvent.click(scoutBtn)
 
     const spotlight = screen.getByRole('region', { name: 'Scout ecosystem spotlight' })
     expect(within(spotlight).getByText('Audit FitCore API latency →')).toBeInTheDocument()
 
+    fireEvent.click(within(spotlight).getByRole('button', { name: /Full Profile/i }))
+    expect(store.selectAgent).toHaveBeenCalledWith('scout')
+
     fireEvent.click(within(spotlight).getByRole('button', { name: /Ask Jarvis/i }))
     expect(screen.getByRole('heading', { name: 'Status of Scout' })).toBeInTheDocument()
     expect(screen.getByText(/Audit FitCore API latency/)).toBeInTheDocument()
+  })
+
+  it('supports keyboard 3D rotation, zoom, and Reset view on the Jarvis core', () => {
+    render(
+      <MemoryRouter>
+        <Home />
+      </MemoryRouter>,
+    )
+
+    const interactiveWrap = document.querySelector('.jarvis-core-canvas-wrap.is-interactive') as HTMLElement
+    expect(interactiveWrap).toBeInTheDocument()
+
+    // Keyboard manipulation rotates camera & exposes Reset view
+    fireEvent.keyDown(interactiveWrap, { key: 'ArrowRight' })
+    fireEvent.keyDown(interactiveWrap, { key: '+' })
+    expect(screen.getByRole('button', { name: /Reset Jarvis core orientation and zoom/i })).toBeInTheDocument()
   })
 
   it('toggles Full-Screen Immersive Mode and exits on Escape', () => {
@@ -159,14 +190,16 @@ describe('Home Command Interface', () => {
     expect(document.documentElement.dataset.homeImmersive).toBe('true')
     expect(document.querySelector('.chat-shell')).toHaveClass('chat-shell--immersive')
     expect(screen.getByRole('button', { name: /Exit Immersive/i })).toBeInTheDocument()
+    expect(document.querySelectorAll('.eco-agent-node')).toHaveLength(10)
 
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(document.documentElement.dataset.homeImmersive).toBe('false')
     expect(document.querySelector('.chat-shell')).not.toHaveClass('chat-shell--immersive')
   })
 
-  it('hides customization controls and reflects offline/stopped state honestly', () => {
-    vi.mocked(useAppStore).mockReturnValue(makeStore({ connection: 'offline' }))
+  it('hides customization controls and reflects offline state honestly without inventing agents', () => {
+    const partialAgents = makeStore().agents.slice(0, 5)
+    vi.mocked(useAppStore).mockReturnValue(makeStore({ connection: 'offline', agents: partialAgents }))
     render(
       <MemoryRouter>
         <Home />
@@ -175,5 +208,6 @@ describe('Home Command Interface', () => {
 
     expect(screen.queryByRole('button', { name: /Customize/i })).not.toBeInTheDocument()
     expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'offline')
+    expect(document.querySelectorAll('.eco-agent-node')).toHaveLength(5)
   })
 })

@@ -354,6 +354,24 @@
 - **Work Stopped After Home**: Awaiting explicit user review before advancing to any subsequent tab.
 - **Isolated Vercel Preview**: `https://jarvis-agent-ecosystem-65dxn3zad-drew-d611.vercel.app` (deployed from showcase build of `ddc75e3`; `environment: preview`, not promoted to production).
 
+## Home Interactive Jarvis & Living 10-Agent Pixel Workforce (Stopped After Home)
+
+### Scope & Rendering / Workforce Architecture
+- **Scope**: Strictly scoped to **Home** (`/`); Office and all other 16 application tabs remain unmodified, PR #199 remains open/unmerged, production deployment was not touched, and Customization remains hidden/deferred (`customizeCount: 0`).
+- **10-Specialist Style A/F Pixel Crew (`apps/web/public/sprites/crew/*.webp`, `src/components/AgentConstruct.tsx`, `src/state/workforceSimulation.ts`)**: Removed all 6 previous metallic robotic assets (`apps/web/public/sprites/agents/*.webp`). Compiled 10 `384×384` (6×6 grid of `64×64` transparent RGBA WebP frames) animated pixel-art human specialist sprite sheets combining Style A character detail with Style F miniature proportions (`idle`, `walk`, `work`, `talk`, `ack`, `alert` rows) — `forge` and `scout` extracted from Nano Banana chroma-green 3-pose sheets before `image-generator` hit HTTP `429` (`RESOURCE_EXHAUSTED`), and the remaining 8 (`jarvis`, `atlas`, `venture`, `sentinel`, `pulse`, `nova`, `archive`, `ledger`) crafted to match the exact `54px` character proportions, `1px` outlines, hairstyles, eyewear, coats, and animated role holograms (`image-rendering: pixelated`).
+- **Living Sanctuary Floor & Connectivity (`src/components/HomeEcosystemField.tsx`, `src/components/HomeAtmosphereCanvas.tsx`)**: Renders up to 10 registered specialists (`53–74px` visible height across desktop viewports, never inventing agents when fewer exist) inside a single 60 FPS `requestAnimationFrame` simulation updating live DOM coordinates and sprite sheet transforms with zero per-frame React rerenders. Pauses movement on hover/focus (`Spotlights`, `Ask Jarvis`, `Full Profile ->`), respects `prefers-reduced-motion: reduce`, renders miniature holographic floor pads, live peer collaboration arcs, and segmented directional chevron relays to Jarvis.
+- **Interactive 3D Jarvis Core (`src/components/JarvisCoreCanvas.tsx`, `src/components/IntelligenceCore.tsx`, `src/styles/home.css`)**: Added true 3D orbital camera transforms (`applyCameraOrientation`) applied across geodesic shell, inner crystal, depth-occluded gyroscopic rings, 3D plasma ribbons, and orbiting motes. Supports click/touch-and-drag multidimensional rotation with smooth exponential inertia decay, localized circular-disc wheel zoom + pinch-to-zoom (`0.72–1.48x`), keyboard controls (`Arrow` keys, `+`/`-`, `0`/`r`), double-click reset, and a discoverable `Reset view` pill when offset.
+
+### Verified Checks, Extended Soak & Recordings telemetry
+- **Typecheck, Lint, Unit Tests & Builds (Post-Final Edit)**: `pnpm --dir apps/web typecheck`, `pnpm --dir apps/web lint`, `pnpm --dir apps/web test` (**51 test files, 314 tests passed**), `pnpm --dir apps/web build`, and `pnpm --dir apps/web build:showcase` all exited `0`.
+- **Local Planning Smokes (`scripts/smoke-local-planning.py`)**: Core smoke, `JARVIS_SMOKE_HOME=true`, and `JARVIS_SMOKE_BROWSER=true` all exited `0` sequentially.
+- **Playwright Multi-Viewport, Interactive Core & 45s Immersive Soak (`verify-home-v3.mjs`)**:
+  - `1920×1080` (`64–74px` sprites, `392px` core), `1440×900` (`58–68px` sprites, `332px` core), `1280×800` (`53–61px` sprites, `256px` core): `scrollW === innerW`, `scrollH === innerH`, `offending: []`, `anyCoreOverlap: false`, `anyComposerOverlap: false`, `allSpritesLoaded: true`, `customizeCount: 0`.
+  - `1024×768`, `390×844`, `320×640`: `scrollW === innerW`, `offending: []`.
+  - Interactive core verified: drag (`yaw: 1.06, pitch: 0.64`), inertia (`yaw: 1.77, pitch: 1.06`), wheel zoom (`zoom: 1.27`), reset (`yaw: 0, pitch: 0, zoom: 1, resetVisible: false`).
+  - Performance & 45-second Immersive Companion Mode stability soak (`1440×900`): Landing `56.9 FPS` (`126` frames / `2216ms`), Immersive `59.8 FPS` (`132` frames / `2208ms`); `domNodes: 422` across `0s / 15s / 30s / 45s`, `canvases: 2`, `sprites: 10`, `jsHeapMb: 7.46 -> 9.08 -> 8.44 -> 9.24 MB`, `pageErrors: []`, `failedRequests: []`.
+- **Work Stopped After Home**: Awaiting explicit user approval before advancing to any subsequent tab.
+
 ## Next Continuation Priorities
 
 1. **Await Explicit Approval Before Advancing**: Work intentionally stopped after the **Home** tab final refinement. Do not begin refining another tab without user sign-off.

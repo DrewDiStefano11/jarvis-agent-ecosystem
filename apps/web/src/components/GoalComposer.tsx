@@ -310,6 +310,7 @@ export function GoalComposer({
               activeAgents={activeWorkCount}
               size={immersive ? 'xl' : 'lg'}
               motionLevel={motionLevel}
+              interactive
             />
           </div>
           <p className="goal-welcome-eyebrow">{greetingForHour()} JARVIS AI OS</p>

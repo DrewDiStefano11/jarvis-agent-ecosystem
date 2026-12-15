@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 import type { HomeMotionLevel } from '../state/homePreferences'
 import type { IntelligenceState } from './IntelligenceCore'
 
@@ -9,6 +9,10 @@ interface JarvisCoreCanvasProps {
   activeAgents: number
   size: 'xs' | 'sm' | 'lg' | 'xl'
   motionLevel: HomeMotionLevel
+  interactive?: boolean
+  hostRef?: RefObject<HTMLDivElement | null>
+  resetSeq?: number
+  onManipulatedChange?: (manipulated: boolean) => void
 }
 
 interface Vec3 {
@@ -206,7 +210,6 @@ const STATE_CONFIGS: Record<CanonicalCoreState, StateConfig> = {
   },
 }
 
-// Build unit subdivided icosahedron (42 unique vertices, ~120 edges) once at module init
 function buildGeodesicMesh(): { vertices: Vec3[]; edges: Edge[]; innerVertices: Vec3[]; innerEdges: Edge[] } {
   const phi = (1 + Math.sqrt(5)) / 2
   const raw: Vec3[] = [
@@ -258,7 +261,6 @@ function buildGeodesicMesh(): { vertices: Vec3[]; edges: Edge[]; innerVertices: 
     addEdge(a, b); addEdge(b, c); addEdge(c, a)
   }
 
-  // Inner crystalline octahedron for counter-rotating nucleus structure
   const innerVertices: Vec3[] = [
     { x: 0, y: 1, z: 0 },
     { x: 0, y: -1, z: 0 },
@@ -299,24 +301,40 @@ function rgba(rgb: [number, number, number], a: number): string {
   return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${Math.max(0, Math.min(1, a)).toFixed(3)})`
 }
 
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val))
+}
+
 function rotatePoint(v: Vec3, ax: number, ay: number, az: number): Vec3 {
-  // Y rotation
   const cy = Math.cos(ay)
   const sy = Math.sin(ay)
   const x1 = v.x * cy + v.z * sy
   const z1 = -v.x * sy + v.z * cy
-  // X rotation
   const cx = Math.cos(ax)
   const sx = Math.sin(ax)
   const y2 = v.y * cx - z1 * sx
   const z2 = v.y * sx + z1 * cx
-  // Z rotation
   const cz = Math.cos(az)
   const sz = Math.sin(az)
   return {
     x: x1 * cz - y2 * sz,
     y: x1 * sz + y2 * cz,
     z: z2,
+  }
+}
+
+// Applies true 3D orbital camera pitch/yaw over rotated local model geometry
+function applyCameraOrientation(v: Vec3, camPitch: number, camYaw: number): Vec3 {
+  const cy = Math.cos(camYaw)
+  const sy = Math.sin(camYaw)
+  const x1 = v.x * cy + v.z * sy
+  const z1 = -v.x * sy + v.z * cy
+  const cp = Math.cos(camPitch)
+  const sp = Math.sin(camPitch)
+  return {
+    x: x1,
+    y: v.y * cp - z1 * sp,
+    z: v.y * sp + z1 * cp,
   }
 }
 
@@ -328,16 +346,32 @@ function safeGetContext2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D |
   }
 }
 
-export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: JarvisCoreCanvasProps) {
+export function JarvisCoreCanvas({
+  state,
+  activeAgents,
+  size,
+  motionLevel,
+  interactive = false,
+  hostRef,
+  resetSeq = 0,
+  onManipulatedChange,
+}: JarvisCoreCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const propsRef = useRef({ state, activeAgents, size, motionLevel })
+  const propsRef = useRef({ state, activeAgents, size, motionLevel, interactive, hostRef, onManipulatedChange })
   const redrawRef = useRef<(() => void) | null>(null)
+  const resetTriggerRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
-    propsRef.current = { state, activeAgents, size, motionLevel }
+    propsRef.current = { state, activeAgents, size, motionLevel, interactive, hostRef, onManipulatedChange }
     redrawRef.current?.()
-  }, [state, activeAgents, size, motionLevel])
+  }, [state, activeAgents, size, motionLevel, interactive, hostRef, onManipulatedChange])
+
+  useEffect(() => {
+    if (resetSeq > 0) {
+      resetTriggerRef.current?.()
+    }
+  }, [resetSeq])
 
   useEffect(() => {
     const wrap = wrapRef.current
@@ -345,7 +379,6 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
     if (!wrap || !canvas) return
 
     const context = safeGetContext2d(canvas)
-    if (!context) return
     let width = 340
     let height = 340
     let dpr = 1
@@ -361,7 +394,25 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
     let smoothTilt = 1.0
     let smoothEnergy = 0.85
 
-    // Preallocated scratch projection buffers (zero per-frame allocations)
+    // 3D interactive camera state (zero React rerenders per frame!)
+    let userYaw = 0
+    let userPitch = 0
+    let velYaw = 0
+    let velPitch = 0
+    let targetZoom = 1.0
+    let currentZoom = 1.0
+    let isDragging = false
+    let isResetting = false
+    let ambientBlend = 1.0
+    let lastReportedManip = false
+    let lastAttrSync = ''
+
+    const activePointers = new Map<number, { x: number; y: number }>()
+    let primaryPointerId: number | null = null
+    let lastPointerX = 0
+    let lastPointerY = 0
+    let prevPinchDist = 0
+
     const projOuterX = new Float32Array(GEODESIC.vertices.length)
     const projOuterY = new Float32Array(GEODESIC.vertices.length)
     const projOuterZ = new Float32Array(GEODESIC.vertices.length)
@@ -384,6 +435,27 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
 
     syncCanvasSize()
 
+    const syncHostAttributes = () => {
+      const host = propsRef.current.hostRef?.current ?? wrap
+      if (!host || !propsRef.current.interactive) return
+      const key = `${userYaw.toFixed(2)}|${userPitch.toFixed(2)}|${currentZoom.toFixed(2)}|${isDragging ? '1' : '0'}`
+      if (key !== lastAttrSync) {
+        lastAttrSync = key
+        host.setAttribute('data-yaw', userYaw.toFixed(2))
+        host.setAttribute('data-pitch', userPitch.toFixed(2))
+        host.setAttribute('data-zoom', currentZoom.toFixed(2))
+        host.setAttribute('data-dragging', isDragging ? 'true' : 'false')
+      }
+      const manipulated =
+        Math.abs(userYaw) > 0.08
+        || Math.abs(userPitch) > 0.08
+        || Math.abs(targetZoom - 1.0) > 0.04
+      if (manipulated !== lastReportedManip) {
+        lastReportedManip = manipulated
+        propsRef.current.onManipulatedChange?.(manipulated)
+      }
+    }
+
     const drawRing3D = (
       cx: number,
       cy: number,
@@ -391,6 +463,8 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
       ax: number,
       ay: number,
       az: number,
+      camPitch: number,
+      camYaw: number,
       frontHalf: boolean,
       strokeColor: string,
       lineWidth: number,
@@ -399,6 +473,7 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
       waveMod = 0,
       phase = 0,
     ) => {
+      if (!context) return
       context.save()
       context.strokeStyle = strokeColor
       context.lineWidth = lineWidth
@@ -412,7 +487,8 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
         const wave = waveMod > 0 ? Math.sin(theta * 6 + phase * 5) * waveMod * radius : 0
         const r = radius + wave
         const raw: Vec3 = { x: Math.cos(theta) * r, y: Math.sin(theta) * r, z: 0 }
-        const p = rotatePoint(raw, ax, ay, az)
+        const localP = rotatePoint(raw, ax, ay, az)
+        const p = applyCameraOrientation(localP, camPitch, camYaw)
         const isFront = p.z >= 0
         if (isFront === frontHalf) {
           const persp = 1 / (1 - (p.z / (radius * 5.2)) * 0.25)
@@ -433,50 +509,86 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
     }
 
     const drawFrame = (dt: number) => {
-      const { state: st, activeAgents: activeCount, size: sz, motionLevel: mLvl } = propsRef.current
+      const { state: st, activeAgents: activeCount, size: sz, motionLevel: mLvl, interactive: isInter } = propsRef.current
       const cfg = STATE_CONFIGS[st] ?? STATE_CONFIGS.idle
       const isCompact = sz === 'xs' || sz === 'sm'
       const motionMul = reducedMotion ? 0 : mLvl === 'minimal' ? 0.16 : mLvl === 'subtle' ? 0.55 : 1.0
 
-      simTime += dt * motionMul
+      // Update camera inertia, smooth zoom lerp, and spring-reset physics
+      if (isInter) {
+        if (isResetting) {
+          const spring = Math.min(1, dt * 8.5 + 0.14)
+          userYaw += (0 - userYaw) * spring
+          userPitch += (0 - userPitch) * spring
+          targetZoom += (1.0 - targetZoom) * spring
+          velYaw *= 0.65
+          velPitch *= 0.65
+          if (Math.abs(userYaw) < 0.006 && Math.abs(userPitch) < 0.006 && Math.abs(targetZoom - 1.0) < 0.006) {
+            userYaw = 0
+            userPitch = 0
+            velYaw = 0
+            velPitch = 0
+            targetZoom = 1.0
+            currentZoom = 1.0
+            isResetting = false
+          }
+        } else if (!isDragging) {
+          userYaw += velYaw * dt
+          userPitch = clamp(userPitch + velPitch * dt, -1.35, 1.35)
+          const damping = Math.exp(-3.1 * dt)
+          velYaw *= damping
+          velPitch *= damping
+          if (Math.abs(velYaw) < 0.002) velYaw = 0
+          if (Math.abs(velPitch) < 0.002) velPitch = 0
+        }
+        currentZoom += (targetZoom - currentZoom) * Math.min(1, dt * 11.0 + 0.18)
+        const targetBlend = isDragging ? 0.14 : (Math.abs(velYaw) > 0.08 || Math.abs(velPitch) > 0.08 ? 0.45 : 1.0)
+        ambientBlend += (targetBlend - ambientBlend) * Math.min(1, dt * 3.2 + 0.08)
+        syncHostAttributes()
+      }
+
+      simTime += dt * motionMul * (isInter ? ambientBlend : 1.0)
       smoothTilt += (cfg.ringTiltScale - smoothTilt) * Math.min(1, dt * 3.5 + 0.12)
       smoothEnergy += (cfg.energy - smoothEnergy) * Math.min(1, dt * 4.0 + 0.12)
 
+      if (!context) return
       context.setTransform(dpr, 0, 0, dpr, 0, 0)
       context.clearRect(0, 0, width, height)
 
       const cx = width * 0.5
       const cy = height * 0.5
       const minDim = Math.min(width, height)
-      const baseR = minDim * (sz === 'xl' ? 0.275 : sz === 'lg' ? 0.285 : sz === 'sm' ? 0.31 : 0.34)
+      const zoomMul = isInter ? currentZoom : 1.0
+      const baseR = minDim * (sz === 'xl' ? 0.265 : sz === 'lg' ? 0.27 : sz === 'sm' ? 0.31 : 0.34) * zoomMul
       const breath = 1 + Math.sin(simTime * cfg.breathSpeed) * 0.025 * smoothEnergy
 
-      // 1. Tightly localized dark-sanctuary volumetric nebula behind core (NO viewport-wide blue wash)
-      const glowAlphaScale = cfg.offlineDim ? 0.28 : smoothEnergy * 0.85
-      const outerHalo = context.createRadialGradient(cx, cy, baseR * 0.08, cx, cy, minDim * 0.49)
-      outerHalo.addColorStop(0, rgba(cfg.brightRgb, 0.26 * glowAlphaScale))
-      outerHalo.addColorStop(0.28, rgba(cfg.primaryRgb, 0.18 * glowAlphaScale))
-      outerHalo.addColorStop(0.62, rgba(cfg.secondaryRgb, 0.07 * glowAlphaScale))
+      // 1. Tightly localized dark-sanctuary volumetric nebula behind core
+      const glowAlphaScale = cfg.offlineDim ? 0.28 : smoothEnergy * 0.88
+      const haloR = Math.min(minDim * 0.495, baseR * 1.92)
+      const outerHalo = context.createRadialGradient(cx, cy, baseR * 0.08, cx, cy, haloR)
+      outerHalo.addColorStop(0, rgba(cfg.brightRgb, 0.28 * glowAlphaScale))
+      outerHalo.addColorStop(0.28, rgba(cfg.primaryRgb, 0.19 * glowAlphaScale))
+      outerHalo.addColorStop(0.62, rgba(cfg.secondaryRgb, 0.075 * glowAlphaScale))
       outerHalo.addColorStop(1, rgba(cfg.secondaryRgb, 0))
       context.fillStyle = outerHalo
       context.beginPath()
-      context.arc(cx, cy, minDim * 0.49, 0, Math.PI * 2)
+      context.arc(cx, cy, haloR, 0, Math.PI * 2)
       context.fill()
 
-      // 2. Calibrated 2D outer HUD azimuth ring (architectural detail without clutter on xs)
+      // 2. Calibrated 2D outer HUD azimuth ring
       if (!isCompact) {
-        const hudR = minDim * 0.445
+        const hudR = Math.min(minDim * 0.46, baseR * 1.66)
         context.save()
-        context.strokeStyle = rgba(cfg.primaryRgb, cfg.offlineDim ? 0.08 : 0.16)
+        context.strokeStyle = rgba(cfg.primaryRgb, cfg.offlineDim ? 0.08 : 0.17)
         context.lineWidth = 1
         context.beginPath()
         context.arc(cx, cy, hudR, 0, Math.PI * 2)
         context.stroke()
 
-        // Azimuth micro ticks around perimeter
         const tickCount = 72
+        const hudYawOffset = isInter ? userYaw * 0.28 : 0
         for (let i = 0; i < tickCount; i++) {
-          const ang = (i / tickCount) * Math.PI * 2 + simTime * 0.035
+          const ang = (i / tickCount) * Math.PI * 2 + simTime * 0.035 + hudYawOffset
           const isMajor = i % 9 === 0
           const isMid = i % 3 === 0
           const r0 = hudR - (isMajor ? 6.5 : isMid ? 3.5 : 1.5)
@@ -491,15 +603,14 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
           context.stroke()
         }
 
-        // 4 Rotating vernier arc brackets
-        const vernierRot = simTime * (cfg.blockedLock ? 0.02 : 0.14)
+        const vernierRot = simTime * (cfg.blockedLock ? 0.02 : 0.14) - hudYawOffset * 0.65
         context.strokeStyle = rgba(cfg.accentRgb, cfg.offlineDim ? 0.14 : 0.42)
         context.lineWidth = 1.6
         for (let q = 0; q < 4; q++) {
           const a0 = vernierRot + (q * Math.PI) / 2 - 0.18
           const a1 = a0 + 0.36
           context.beginPath()
-          context.arc(cx, cy, hudR + 7, a0, a1)
+          context.arc(cx, cy, hudR + 6, a0, a1)
           context.stroke()
         }
         context.restore()
@@ -520,10 +631,13 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
         }
       }
 
+      const camP = isInter ? userPitch : 0
+      const camY = isInter ? userYaw : 0
+
       // Three 3D gyroscopic gimbal ring orientations
-      const r1 = baseR * 1.44 * breath
-      const r2 = baseR * 1.26 * breath
-      const r3 = baseR * 1.58 * breath
+      const r1 = baseR * 1.42 * breath
+      const r2 = baseR * 1.24 * breath
+      const r3 = baseR * 1.54 * breath
       const ax1 = 1.12 * smoothTilt + Math.sin(simTime * 0.27) * 0.16
       const ay1 = simTime * cfg.spinSpeed * 0.9
       const az1 = 0.25 + simTime * cfg.spinSpeed * 0.3
@@ -538,25 +652,26 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
 
       const waveAmp = st === 'responding' ? 0.022 : st === 'listening' ? 0.016 : 0
 
-      // 4. BACK HALVES of 3D gyroscopic rings (behind sphere -> spatial occlusion)
+      // 4. BACK HALVES of 3D gyroscopic rings (spatial occlusion)
       if (!isCompact) {
-        drawRing3D(cx, cy, r3, ax3, ay3, az3, false, rgba(cfg.secondaryRgb, cfg.offlineDim ? 0.12 : 0.26), 1.1, 64, true)
+        drawRing3D(cx, cy, r3, ax3, ay3, az3, camP, camY, false, rgba(cfg.secondaryRgb, cfg.offlineDim ? 0.12 : 0.26), 1.1, 64, true)
       }
-      drawRing3D(cx, cy, r1, ax1, ay1, az1, false, rgba(cfg.primaryRgb, cfg.offlineDim ? 0.14 : 0.34), isCompact ? 1 : 1.5, 68, false, waveAmp, simTime)
-      drawRing3D(cx, cy, r2, ax2, ay2, az2, false, rgba(cfg.accentRgb, cfg.offlineDim ? 0.12 : 0.28), isCompact ? 0.85 : 1.3, 64, true)
+      drawRing3D(cx, cy, r1, ax1, ay1, az1, camP, camY, false, rgba(cfg.primaryRgb, cfg.offlineDim ? 0.14 : 0.34), isCompact ? 1 : 1.5, 68, false, waveAmp, simTime)
+      drawRing3D(cx, cy, r2, ax2, ay2, az2, camP, camY, false, rgba(cfg.accentRgb, cfg.offlineDim ? 0.12 : 0.28), isCompact ? 0.85 : 1.3, 64, true)
 
-      // 5. Geodesic outer shell 3D projection
+      // 5. Geodesic outer shell 3D projection (rotated by ambient spin + camera orientation)
       const sphereR = baseR * breath
       const sAx = 0.32 + Math.sin(simTime * 0.35) * 0.15
       const sAy = simTime * cfg.spinSpeed
       const sAz = Math.cos(simTime * 0.21) * 0.12
 
       for (let i = 0; i < GEODESIC.vertices.length; i++) {
-        const rotated = rotatePoint(GEODESIC.vertices[i]!, sAx, sAy, sAz)
-        const persp = 1 / (1 - rotated.z * 0.22)
-        projOuterX[i] = cx + rotated.x * sphereR * persp
-        projOuterY[i] = cy + rotated.y * sphereR * persp
-        projOuterZ[i] = rotated.z
+        const localR = rotatePoint(GEODESIC.vertices[i]!, sAx, sAy, sAz)
+        const oriented = applyCameraOrientation(localR, camP, camY)
+        const persp = 1 / (1 - oriented.z * 0.22)
+        projOuterX[i] = cx + oriented.x * sphereR * persp
+        projOuterY[i] = cy + oriented.y * sphereR * persp
+        projOuterZ[i] = oriented.z
       }
 
       // Inner counter-rotating octahedron crystal
@@ -565,20 +680,21 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
       const iAy = simTime * cfg.innerSpinSpeed
       const iAz = simTime * 0.28
       for (let i = 0; i < GEODESIC.innerVertices.length; i++) {
-        const rotated = rotatePoint(GEODESIC.innerVertices[i]!, iAx, iAy, iAz)
-        const persp = 1 / (1 - rotated.z * 0.22)
-        projInnerX[i] = cx + rotated.x * innerR * persp
-        projInnerY[i] = cy + rotated.y * innerR * persp
-        projInnerZ[i] = rotated.z
+        const localR = rotatePoint(GEODESIC.innerVertices[i]!, iAx, iAy, iAz)
+        const oriented = applyCameraOrientation(localR, camP, camY)
+        const persp = 1 / (1 - oriented.z * 0.22)
+        projInnerX[i] = cx + oriented.x * innerR * persp
+        projInnerY[i] = cy + oriented.y * innerR * persp
+        projInnerZ[i] = oriented.z
       }
 
-      // Draw geodesic edges (back hemisphere attenuated -> front hemisphere luminous)
+      // Draw geodesic edges
       context.save()
       context.lineCap = 'round'
       for (let i = 0; i < GEODESIC.edges.length; i++) {
         const e = GEODESIC.edges[i]!
         const zAvg = (projOuterZ[e.a]! + projOuterZ[e.b]!) * 0.5
-        const depth = (zAvg + 1) * 0.5 // 0 = back, 1 = front
+        const depth = (zAvg + 1) * 0.5
         const fire = Math.sin(simTime * 4.4 * cfg.neuralRate + i * 0.93)
         const isFiring = !cfg.offlineDim && fire > (st === 'thinking' ? 0.55 : 0.86)
         const baseAlpha = (cfg.offlineDim ? 0.12 : 0.16 + depth * 0.44) * (isCompact ? 1.15 : 1)
@@ -616,17 +732,24 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
       context.arc(cx, cy, sphereR * 0.62, 0, Math.PI * 2)
       context.fill()
 
-      // Dynamic internal plasma filaments (rotational Lissajous energy ribbons inside core)
+      // True 3D spherical Lissajous internal plasma ribbons rotated by camera orientation
       if (!isCompact && !cfg.offlineDim) {
         for (let f = 0; f < 3; f++) {
           const offset = f * ((Math.PI * 2) / 3)
-          context.strokeStyle = rgba(f === 1 ? cfg.accentRgb : cfg.brightRgb, 0.26 * smoothEnergy)
+          context.strokeStyle = rgba(f === 1 ? cfg.accentRgb : cfg.brightRgb, 0.28 * smoothEnergy)
           context.lineWidth = 1.2
           context.beginPath()
           for (let s = 0; s <= 28; s++) {
             const p = (s / 28) * Math.PI * 2
-            const px = cx + Math.sin(p * 2 + simTime * 1.4 + offset) * sphereR * 0.42
-            const py = cy + Math.sin(p * 3 - simTime * 1.1 + offset) * sphereR * 0.34
+            const rawF: Vec3 = {
+              x: Math.sin(p * 2 + simTime * 1.4 + offset) * 0.44,
+              y: Math.sin(p * 3 - simTime * 1.1 + offset) * 0.36,
+              z: Math.cos(p + simTime * 0.9 + offset) * 0.36,
+            }
+            const oF = applyCameraOrientation(rawF, camP, camY)
+            const persp = 1 / (1 - oF.z * 0.22)
+            const px = cx + oF.x * sphereR * persp
+            const py = cy + oF.y * sphereR * persp
             if (s === 0) context.moveTo(px, py)
             else context.lineTo(px, py)
           }
@@ -654,16 +777,16 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
       context.save()
       context.globalCompositeOperation = 'lighter'
       if (!isCompact) {
-        drawRing3D(cx, cy, r3, ax3, ay3, az3, true, rgba(cfg.secondaryRgb, cfg.offlineDim ? 0.18 : 0.45), 1.35, 64, true)
+        drawRing3D(cx, cy, r3, ax3, ay3, az3, camP, camY, true, rgba(cfg.secondaryRgb, cfg.offlineDim ? 0.18 : 0.45), 1.35, 64, true)
       }
-      drawRing3D(cx, cy, r1, ax1, ay1, az1, true, rgba(cfg.brightRgb, cfg.offlineDim ? 0.25 : 0.72), isCompact ? 1.25 : 2.1, 68, false, waveAmp, simTime)
-      drawRing3D(cx, cy, r2, ax2, ay2, az2, true, rgba(cfg.accentRgb, cfg.offlineDim ? 0.2 : 0.56), isCompact ? 1.0 : 1.65, 64, true)
+      drawRing3D(cx, cy, r1, ax1, ay1, az1, camP, camY, true, rgba(cfg.brightRgb, cfg.offlineDim ? 0.25 : 0.72), isCompact ? 1.25 : 2.1, 68, false, waveAmp, simTime)
+      drawRing3D(cx, cy, r2, ax2, ay2, az2, camP, camY, true, rgba(cfg.accentRgb, cfg.offlineDim ? 0.2 : 0.56), isCompact ? 1.0 : 1.65, 64, true)
 
       // 7. Blocked / Stopped vertical containment brackets
       if (cfg.blockedLock && !isCompact) {
         context.strokeStyle = rgba([251, 113, 133], 0.72)
         context.lineWidth = 2.4
-        const lockR = baseR * 1.62
+        const lockR = baseR * 1.56
         context.beginPath()
         context.arc(cx, cy, lockR, -0.48, 0.48)
         context.stroke()
@@ -672,7 +795,7 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
         context.stroke()
       }
 
-      // 8. Orbiting micro-motes shell around sphere (scaled by activeAgents density smoothly without clutter)
+      // 8. Orbiting micro-motes shell around sphere
       if (!isCompact) {
         const visibleMotes = cfg.offlineDim ? 10 : Math.min(SHELL_PARTICLES.length, 22 + activeCount * 3)
         for (let i = 0; i < visibleMotes; i++) {
@@ -684,7 +807,7 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
             y: Math.cos(mp.phi),
             z: sinP * Math.sin(th),
           }
-          const rot = rotatePoint(raw, 0.18, simTime * 0.08, 0)
+          const rot = applyCameraOrientation(rotatePoint(raw, 0.18, simTime * 0.08, 0), camP, camY)
           const depth = (rot.z + 1) * 0.5
           const rr = sphereR * mp.radiusMul
           const persp = 1 / (1 - rot.z * 0.22)
@@ -699,7 +822,14 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
       context.restore()
     }
 
-    // Draw initial crisp frame immediately (vital for reduced-motion, Vitest, and zero-flicker paint)
+    const triggerReset = () => {
+      isResetting = true
+      velYaw = 0
+      velPitch = 0
+      drawFrame(0)
+    }
+    resetTriggerRef.current = triggerReset
+
     redrawRef.current = () => drawFrame(0)
     drawFrame(0)
 
@@ -730,6 +860,125 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
     }
 
     startLoop()
+
+    // Interactive 3D Pointer Drag, Pinch-to-Zoom, Localized Wheel Zoom, Double-Click & Keyboard Controls
+    const pinchDistance = () => {
+      const pts = [...activePointers.values()]
+      if (pts.length < 2) return 0
+      return Math.hypot(pts[0]!.x - pts[1]!.x, pts[0]!.y - pts[1]!.y)
+    }
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!propsRef.current.interactive) return
+      if (e.button !== 0 && e.pointerType === 'mouse') return
+      isResetting = false
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      wrap.setPointerCapture?.(e.pointerId)
+
+      if (activePointers.size === 1) {
+        primaryPointerId = e.pointerId
+        isDragging = true
+        lastPointerX = e.clientX
+        lastPointerY = e.clientY
+        velYaw = 0
+        velPitch = 0
+        drawFrame(0)
+      } else if (activePointers.size === 2) {
+        isDragging = false
+        prevPinchDist = pinchDistance()
+      }
+    }
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!propsRef.current.interactive || !activePointers.has(e.pointerId)) return
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+
+      if (activePointers.size === 2) {
+        const curDist = pinchDistance()
+        if (prevPinchDist > 0 && curDist > 0) {
+          targetZoom = clamp(targetZoom + (curDist - prevPinchDist) * 0.004, 0.72, 1.48)
+          drawFrame(0)
+        }
+        prevPinchDist = curDist
+        return
+      }
+
+      if (isDragging && e.pointerId === primaryPointerId) {
+        const dx = e.clientX - lastPointerX
+        const dy = e.clientY - lastPointerY
+        lastPointerX = e.clientX
+        lastPointerY = e.clientY
+        const dYaw = dx * 0.0085
+        const dPitch = dy * 0.0085
+        userYaw += dYaw
+        userPitch = clamp(userPitch + dPitch, -1.35, 1.35)
+        // Smooth velocity estimation (~60 FPS impulse scaling)
+        const instVelYaw = dYaw * 52
+        const instVelPitch = dPitch * 52
+        velYaw = velYaw * 0.55 + clamp(instVelYaw, -6.5, 6.5) * 0.45
+        velPitch = velPitch * 0.55 + clamp(instVelPitch, -4.5, 4.5) * 0.45
+        drawFrame(0)
+      }
+    }
+
+    const endPointer = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId)
+      try {
+        wrap.releasePointerCapture?.(e.pointerId)
+      } catch { /* pointer capture optional */ }
+      if (e.pointerId === primaryPointerId) {
+        isDragging = false
+        primaryPointerId = null
+        drawFrame(0)
+      }
+      if (activePointers.size < 2) prevPinchDist = 0
+    }
+
+    const onWheel = (e: WheelEvent) => {
+      if (!propsRef.current.interactive) return
+      const rect = wrap.getBoundingClientRect()
+      const cxAbs = rect.left + rect.width * 0.5
+      const cyAbs = rect.top + rect.height * 0.5
+      const rLimit = Math.min(rect.width, rect.height) * 0.48
+      // Only intercept wheel events inside the circular Jarvis core envelope so page/mobile scrolling stays natural
+      if (Math.hypot(e.clientX - cxAbs, e.clientY - cyAbs) > rLimit) return
+      e.preventDefault()
+      isResetting = false
+      targetZoom = clamp(targetZoom - e.deltaY * 0.00085, 0.72, 1.48)
+      drawFrame(0)
+    }
+
+    const onDblClick = () => {
+      if (!propsRef.current.interactive) return
+      triggerReset()
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!propsRef.current.interactive) return
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault(); isResetting = false; userYaw -= 0.14; velYaw = -1.6; drawFrame(0)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault(); isResetting = false; userYaw += 0.14; velYaw = 1.6; drawFrame(0)
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault(); isResetting = false; userPitch = clamp(userPitch - 0.12, -1.35, 1.35); velPitch = -1.2; drawFrame(0)
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault(); isResetting = false; userPitch = clamp(userPitch + 0.12, -1.35, 1.35); velPitch = 1.2; drawFrame(0)
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault(); isResetting = false; targetZoom = clamp(targetZoom + 0.1, 0.72, 1.48); drawFrame(0)
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault(); isResetting = false; targetZoom = clamp(targetZoom - 0.1, 0.72, 1.48); drawFrame(0)
+      } else if (e.key === '0' || e.key === 'r' || e.key === 'R') {
+        e.preventDefault(); triggerReset()
+      }
+    }
+
+    wrap.addEventListener('pointerdown', onPointerDown)
+    wrap.addEventListener('pointermove', onPointerMove)
+    wrap.addEventListener('pointerup', endPointer)
+    wrap.addEventListener('pointercancel', endPointer)
+    wrap.addEventListener('wheel', onWheel, { passive: false })
+    wrap.addEventListener('dblclick', onDblClick)
+    wrap.addEventListener('keydown', onKeyDown)
 
     const handleVisibility = () => {
       isDocHidden = document.hidden
@@ -774,7 +1023,15 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
 
     return () => {
       redrawRef.current = null
+      resetTriggerRef.current = null
       stopLoop()
+      wrap.removeEventListener('pointerdown', onPointerDown)
+      wrap.removeEventListener('pointermove', onPointerMove)
+      wrap.removeEventListener('pointerup', endPointer)
+      wrap.removeEventListener('pointercancel', endPointer)
+      wrap.removeEventListener('wheel', onWheel)
+      wrap.removeEventListener('dblclick', onDblClick)
+      wrap.removeEventListener('keydown', onKeyDown)
       document.removeEventListener('visibilitychange', handleVisibility)
       resizeObs?.disconnect()
       interObs?.disconnect()
@@ -783,7 +1040,13 @@ export function JarvisCoreCanvas({ state, activeAgents, size, motionLevel }: Jar
   }, [])
 
   return (
-    <div ref={wrapRef} className="jarvis-core-canvas-wrap">
+    <div
+      ref={wrapRef}
+      className={`jarvis-core-canvas-wrap${interactive ? ' is-interactive' : ''}`}
+      tabIndex={interactive ? 0 : undefined}
+      role={interactive ? 'group' : undefined}
+      aria-label={interactive ? 'Interactive 3D Jarvis holographic core. Drag to rotate, scroll to zoom, double-click or press 0 to reset.' : undefined}
+    >
       <canvas ref={canvasRef} className="jarvis-core-canvas" aria-hidden="true" />
     </div>
   )
