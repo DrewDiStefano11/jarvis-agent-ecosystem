@@ -446,7 +446,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
 .mission-shell .content:has(.activity-workspace),
 .mission-shell .content:has(.inbox-workspace),
 .mission-shell .content:has(.library-workspace),
-.mission-shell .content:has(.settings-workspace) {
+.mission-shell .content:has(.settings-workspace),
+.mission-shell .content:has(.tasks-workspace) {
   padding: 0;
   max-width: none;
 }
@@ -461,7 +462,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
   .mission-shell .content:has(.activity-workspace),
   .mission-shell .content:has(.inbox-workspace),
   .mission-shell .content:has(.library-workspace),
-  .mission-shell .content:has(.settings-workspace) {
+  .mission-shell .content:has(.settings-workspace),
+  .mission-shell .content:has(.tasks-workspace) {
     height: calc(100dvh - var(--topbar-h));
     overflow: hidden;
   }
