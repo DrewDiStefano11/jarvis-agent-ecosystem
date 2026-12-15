@@ -371,6 +371,7 @@
   - Interactive core verified: drag (`yaw: 1.06, pitch: 0.64`), inertia (`yaw: 1.77, pitch: 1.06`), wheel zoom (`zoom: 1.27`), reset (`yaw: 0, pitch: 0, zoom: 1, resetVisible: false`).
   - Performance & 45-second Immersive Companion Mode stability soak (`1440×900`): Landing `56.9 FPS` (`126` frames / `2216ms`), Immersive `59.8 FPS` (`132` frames / `2208ms`); `domNodes: 422` across `0s / 15s / 30s / 45s`, `canvases: 2`, `sprites: 10`, `jsHeapMb: 7.46 -> 9.08 -> 8.44 -> 9.24 MB`, `pageErrors: []`, `failedRequests: []`.
 - **Work Stopped After Home**: Awaiting explicit user approval before advancing to any subsequent tab.
+- **Isolated Vercel Preview**: `https://jarvis-agent-ecosystem-bniyxmu1u-drew-d611.vercel.app` (deployed from showcase build of `490cf7b`; `environment: preview`, not promoted to production).
 
 ## Next Continuation Priorities
 
