@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-8juil7sep-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-kapk6ypvt-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-mwk8cykjv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-6rrzzfzpv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ox8tugca1-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lx1mjtgfn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lpn2junj6-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-q03ogime5-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-9yfvvzy2e-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kbbigmsit-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-r6sfatg76-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-8juil7sep-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kapk6ypvt-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-mwk8cykjv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-6rrzzfzpv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ox8tugca1-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lx1mjtgfn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lpn2junj6-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-q03ogime5-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-9yfvvzy2e-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kbbigmsit-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -32,7 +32,8 @@
   22. `9dfca12` — Page 13 (Settings) perfection pass: Policy & Governance Studio, Operating Envelope, Interactive Boundary Matrix SVG & Local Scope Drawer
   23. `f8bb020` — Page 14 (Tasks) perfection pass: Execution Command Center, 4-Mode Workspace (`List | Kanban | Timeline | Graph`), `AgentAvatar` Badges & Dependency Inspector
   24. `c36870e` — Page 15 (Overview) perfection pass: Full-Viewport Executive Ecosystem Matrix (`SnapshotActivity`, `WorkDistribution`, `Runtime`, `Decisions` & `Activity`), Key Warning Fix & `AgentAvatar` Badges
-  25. *(current commit)* — Page 16 (Approvals) perfection pass: Decision Command Center, Risk Tier Spectrum, `AgentAvatar` Queue & Authorization Impact Inspector
+  25. `1e4ca5c` — Page 16 (Approvals) perfection pass: Decision Command Center, Risk Tier Spectrum, `AgentAvatar` Queue & Authorization Impact Inspector
+  26. *(current commit)* — Page 17 (Planning) perfection pass: Strategic Intelligence Workspace, Animated Admission Pipeline SVG, Stepper & Worker/Guardrails Rail (17/17 Non-Office Tabs Complete)
 
 ## Completed Milestones
 
@@ -244,6 +245,16 @@
 - **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080`, full `50` test files / `306` tests (all 11 `tests/approvals.test.tsx`, `tests/app.test.tsx`, `tests/task-details.test.tsx`), `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
 - **Known Limitations**: Approvals remains dedicated to demonstration decision records while native workspace execution approvals live in Planning per existing security boundaries. Next page in sequence: **Page 17 — Planning (`Runtime.tsx`)**.
 
+### Page 17 — Planning (`Runtime.tsx`, `planning-workspace.css`) — COMPLETED
+- **Before Screenshot**: `scratch/shots/before-planning-1440x900.png`
+- **Final Verified Screenshots**: `scratch/shots/planning-1280x800.png`, `scratch/shots/planning-1440x900.png`, `scratch/shots/planning-1920x1080.png`.
+- **Key Changes**:
+  - Restructured `Runtime.tsx` and `planning-workspace.css` (+ `.content:has(.planning-studio-shell)` in `design-system.css`) into a full-viewport (`calc(100dvh - var(--topbar-h))`) Strategic Intelligence Workspace when standalone, preserving drawer embeds cleanly across `Tasks`, `Overview`, and `TaskDetails`.
+  - Built a single-row Command Bar (`Planning workspace`, worker/provider/stage pills, `Open Tasks →`, `Approvals →`, `New task`), compact 3-stage Stepper (`1. Choose request`, `2. Prepare planner`, `3. Queue plan`), animated **Strategic Decomposition & Authorization Pipeline** SVG diagram (`<animateMotion>` pulse), and wide primary stage hosting `Queue a local plan`, `PlannedWork`, `CoordinatedWork`, `RuntimeRunHistory`, `Persisted model results`, and `ToolExecutionHistory`.
+  - Built a right **Worker Readiness & Execution Guardrails** rail featuring `AgentAvatar` configured worker identity, 2×2 queue metrics, collapsed setup details, and `$0.00 / 7,500 token / Explicit exact review` guardrail summary clearing `Ask Jarvis`.
+- **Verified Interactions**: Playwright verified `hOverflow: false`, `vOverflowDoc: false` across `1280×800`, `1440×900`, and `1920×1080` plus mobile `390px` recovery layout inside `scripts/smoke-browser.cjs`, full `50` test files / `306` tests (all 8 `tests/planning-workspace.test.tsx`, 4 `tests/runtime-history.test.tsx`, 6 `tests/tool-execution.test.tsx`, 2 `tests/catalog.test.tsx`), `ruff`, and all 3 `scripts/smoke-local-planning.py` checks passing.
+- **Known Limitations**: Direct planning strictly honors the single-request 7,500-token ceiling and native capability boundaries; Virtual Office remains explicitly excluded from this campaign.
+
 ## Verified Evidence (Current Head)
 
 - **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**50 test files, 306 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
@@ -257,7 +268,7 @@
 
 ## Next Continuation Priorities
 
-1. **Individual Page Perfection Sequence (17-Tab Expanded Scope)**: Final remaining tab is **Page 17 — Planning (`Runtime.tsx`)** (`Office` remains excluded).
+1. **All 17 Non-Office Tabs Perfected**: Individual page design perfection is complete for all 17 non-Office pages (`Home`, `Agents`, `Projects`, `System`, `Memory`, `Resources / AI Providers`, `Analytics`, `Evolution`, `Business Lab`, `Activity`, `Inbox`, `Library`, `Settings`, `Tasks`, `Overview`, `Approvals`, `Planning`). `Office` remains preserved and untouched per campaign exclusions.
 2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
 3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
 4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.

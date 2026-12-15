@@ -449,7 +449,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
 .mission-shell .content:has(.settings-workspace),
 .mission-shell .content:has(.tasks-workspace),
 .mission-shell .content:has(.mc-workspace),
-.mission-shell .content:has(.approvals-workspace) {
+.mission-shell .content:has(.approvals-workspace),
+.mission-shell .content:has(.planning-studio-shell) {
   padding: 0;
   max-width: none;
 }
@@ -467,7 +468,8 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
   .mission-shell .content:has(.settings-workspace),
   .mission-shell .content:has(.tasks-workspace),
   .mission-shell .content:has(.mc-workspace),
-  .mission-shell .content:has(.approvals-workspace) {
+  .mission-shell .content:has(.approvals-workspace),
+  .mission-shell .content:has(.planning-studio-shell) {
     height: calc(100dvh - var(--topbar-h));
     overflow: hidden;
   }
