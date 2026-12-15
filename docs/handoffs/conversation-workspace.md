@@ -333,6 +333,7 @@
 - Local planning smokes (`scripts/smoke-local-planning.py`): default core smoke, `JARVIS_SMOKE_HOME=true`, and `JARVIS_SMOKE_BROWSER=true` all passed (`0` errors).
 - Playwright showcase verification (`verify-home.mjs`): `0` horizontal or desktop vertical overflow across `1920×1080`, `1440×900`, `1280×800` (landing, active chat thread, Immersive Mode, Spotlight open, Customize open), `0` horizontal overflow at `1024×768`, `768×1024`, `390×844` (`320×640` landing viewport showed `9px` horizontal overhang while active planning thread in `JARVIS_SMOKE_HOME` passed `320px`), `0` page errors, and all interactive transitions verified.
 - **Work Stopped After Home**: Ready for user review before advancing to any subsequent tab.
+- **Isolated Vercel Preview**: `https://jarvis-agent-ecosystem-5iovmc0r0-drew-d611.vercel.app` (deployed from showcase build of `c3ac20a`; `environment: preview`, not promoted to production).
 
 ## Next Continuation Priorities
 
