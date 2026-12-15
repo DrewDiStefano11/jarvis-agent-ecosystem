@@ -5,8 +5,8 @@
 - **Branch**: `codex/conversation-workspace` (branched from verified `origin/main` `d7e1fe1` / PR #198)
 - **Isolated checkout**: `.campaign-work/ux14` (original checkout untouched)
 - **Draft PR**: [#199](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/199) (do NOT auto-merge)
-- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-r6sfatg76-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
-- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-8juil7sep-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kapk6ypvt-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-mwk8cykjv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-6rrzzfzpv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ox8tugca1-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lx1mjtgfn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lpn2junj6-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-q03ogime5-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-9yfvvzy2e-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kbbigmsit-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
+- **Live Vercel Showcase Preview**: `https://jarvis-agent-ecosystem-q1levi4u1-drew-d611.vercel.app` (`environment: preview`, `productionUrl: null`, Vercel Deployment Protection enabled for team `drew-d611`)
+- **Prior Vercel Previews**: `https://jarvis-agent-ecosystem-r6sfatg76-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-8juil7sep-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kapk6ypvt-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-mwk8cykjv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-6rrzzfzpv-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ox8tugca1-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lx1mjtgfn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-lpn2junj6-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-q03ogime5-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-9yfvvzy2e-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-kbbigmsit-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-m0xf1bq3w-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-dqi07fyyd-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-c4hddlyt8-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-ir011e8mq-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-46i89j7gp-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5lapyqri7-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-3un2kypmn-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-12mbb8zxe-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-fmqd7xmxm-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-5zomogj4n-drew-d611.vercel.app`, `https://jarvis-agent-ecosystem-89gst349j-drew-d611.vercel.app`
 - **Commits on branch**:
   1. `070ccec` — Recover and verify Codex conversation workspace baseline
   2. `9ac0cc3` — Overhaul design system, navigation shell, and global command launcher
@@ -33,7 +33,8 @@
   23. `f8bb020` — Page 14 (Tasks) perfection pass: Execution Command Center, 4-Mode Workspace (`List | Kanban | Timeline | Graph`), `AgentAvatar` Badges & Dependency Inspector
   24. `c36870e` — Page 15 (Overview) perfection pass: Full-Viewport Executive Ecosystem Matrix (`SnapshotActivity`, `WorkDistribution`, `Runtime`, `Decisions` & `Activity`), Key Warning Fix & `AgentAvatar` Badges
   25. `1e4ca5c` — Page 16 (Approvals) perfection pass: Decision Command Center, Risk Tier Spectrum, `AgentAvatar` Queue & Authorization Impact Inspector
-  26. *(current commit)* — Page 17 (Planning) perfection pass: Strategic Intelligence Workspace, Animated Admission Pipeline SVG, Stepper & Worker/Guardrails Rail (17/17 Non-Office Tabs Complete)
+  26. `63ccc02` — Page 17 (Planning) perfection pass: Strategic Intelligence Workspace, Animated Admission Pipeline SVG, Stepper & Worker/Guardrails Rail (17/17 Non-Office Tabs Complete)
+  27. *(ecosystem integration commit)* — Jarvis Ecosystem Integration & System-Wide Perfection across all 17 non-Office tabs (live data/self-improvement/shared prefs wiring, 17-page desktop zero-scroll, bidirectional cross-entity navigation, and workspace-contextual Ask Jarvis)
 
 ## Completed Milestones
 
@@ -257,18 +258,66 @@
 
 ## Verified Evidence (Current Head)
 
-- **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint`, `pnpm test` (**50 test files, 306 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
-- **Backend (`apps/api`)**: `ruff check apps/api` passed; `pytest apps/api/tests/test_goal_intake.py apps/api/tests/test_goal_planning.py` passed (36 tests in prior run, backend unchanged). Full backend pytest runs via GitHub Actions CI on PR #199.
+- **Frontend (`apps/web`)**: `pnpm typecheck`, `pnpm lint` (`eslint . && node --check public/sw.js`), `pnpm test` (**50 test files, 309 tests passed**), `pnpm build`, and `pnpm build:showcase` passed.
+- **Backend (`apps/api`)**: `ruff check apps/api` passed (`All checks passed!`).
 - **Browser & Integration Smokes**:
   - `python scripts/smoke-local-planning.py` (default): passed.
   - `JARVIS_SMOKE_HOME=true python scripts/smoke-local-planning.py`: passed.
   - `JARVIS_SMOKE_BROWSER=true python scripts/smoke-local-planning.py`: passed.
-- **Playwright Visual Verification**:
-  - Inspected `1280×800`, `1440×900`, and `1920×1080` across Home, Projects, Agents, System, Memory, Tasks Kanban, Inbox, Library, Activity (`/audit`), Settings (`/settings`), Mission Control, Analytics (`/analytics`), Evolution (`/evolution`), AI providers (`/models`), and Business Lab (`/lab`) (`0` page/console errors, `0` horizontal overflows), verifying above-the-fold fit, distinct agent emblems, and progressive disclosure.
+- **Playwright Ecosystem Viewport & Interaction Audit**:
+  - Inspected all 17 non-Office routes across `1280×800`, `1440×900`, and `1920×1080` (`51/51` viewport checks passed: `0` horizontal overflows, `0` desktop document vertical overflows, `0` floating Ask Jarvis CTA overlaps, `0` console/page errors), plus expanded `<details>` states on `/system`, `/evolution`, `/lab`, `/projects`, deep-link query restoration, and cross-entity navigation (`Agents -> Tasks`, `Projects -> Tasks`, `Projects -> Ask Jarvis`).
+
+## Jarvis Ecosystem Integration & System-Wide Perfection (Post-`63ccc02`)
+
+### Shared Foundations & Visual Consistency
+
+- **Shared Preferences (`apps/web/src/state/preferences.ts`)**: `PREFS_KEY = 'jarvis.preferences.v1'` synced across `App.tsx` (boot `data-density` layout effect), `Settings.tsx`, `GoalComposer.tsx` (`defaultMode`), `Inbox.tsx`, and `Library.tsx` (`briefingCompact`).
+- **Unified Visual Identities (`apps/web/src/state/projectVisual.ts`, `AgentAvatar.tsx`)**: Single source of truth for `projectTitle(key)` and `projectVisual(key)` shared across `Home`, `Projects`, `Analytics`, `Details`, `TaskDetails`, `TaskIndex`, `Approvals`, `Inbox`, `Library`, `Audit`, `JarvisCommand`, and `WorkspaceAnswer`.
+- **Self-Improvement Live Hook (`apps/web/src/state/useSelfImprovementState.ts`)**: Read-only wiring to `/api/self-improvement/baselines`, `/backlog`, `/candidates`, and `/schedule` with showcase fixtures in `apps/web/src/api/showcase.ts`.
+
+### 17-Page Integration, Cross-Entity Connectivity & Zero-Scroll Checklist
+
+*(All desktop `>= 1121px` viewports contain scrolling within internal split panes; `Office` remains preserved and excluded.)*
+
+| Route | Tab | Live Data & Honest State | Cross-Entity Navigation & Deep Links | Zero-Scroll (`1280/1440/1920`) |
+| --- | --- | --- | --- | --- |
+| `/` | Home | Live goals, planning admissions, tasks & executions | Clickable agent pill (`AgentDetails`), `/approvals?id=`, `/inbox?exec=` in Active Orbit | Pass |
+| `/mission-control` | Overview | Live snapshot + system/runtime metrics | `/projects`, `/agents`, `/inbox`, `/analytics`, `/system`, `/audit?date=` + `AgentAvatar` rows | Pass |
+| `/projects` | Projects | Native `projectId` grouping + shared `projectVisual` | `/tasks?project=`, `/approvals?id=`, `/library?artifact=`, `AgentDetails`, project-scoped `Ask Jarvis` | Pass |
+| `/tasks` | Tasks | Live `tasks` / `approvals` / `identities` | Reads `?project=`, `?agent=`, `?task=`, `?view=`; clickable blockers, agents, `/projects?id=`, `/memory?node=` | Pass |
+| `/inbox` | Inbox | Live results queue + `briefingCompact` pref | Reads `?exec=`; clickable agent (`AgentDetails`), linked project, `/library?artifact=` receipts | Pass |
+| `/approvals` | Approvals | Live approval queue & safe stale gating | Reads `?id=`, `?q=`; `/inbox` review count link, inspector agent & `/projects?id=` (preserving `Approve` button order) | Pass |
+| `/library` | Library | Live accepted artifacts + auto-hydrated previews | Reads `?artifact=`; clickable reviewer, `/projects?id=`, `/memory?node=artifact:` link | Pass |
+| `/memory` | Memory | Refreshes `goals` & `results`, merges reviewed artifacts | Reads `?node=`; O(1) lookup, `openOrigin` routes cleanly to `/projects`, `/approvals`, `/audit`, `/tasks`, `AgentDetails` | Pass |
+| `/agents` | Agents | Live identities, catalog & simulator agents | Reads `?agent=`; independent scroll panes + Ask Jarvis clearance; links `/tasks?agent=`, `/projects?id=`, `/audit?actor=`, `Ask Jarvis` | Pass |
+| `/runtime` | Planning | Live readiness, setup, admissions & runs | Reads `?task=`; `Inspect Task →` opens `TaskDetails` drawer; bidirectional drawer links | Pass |
+| `/lab` | Business Lab | Native `business-lab` tasks + explicit `$0.00` ledger boundary | Clickable agent chips (`AgentDetails`), `Open Objective Workspace` (`/runtime?mode=workspace&task=`), `Inspect Task` | Pass |
+| `/audit` | Activity | Live redacted audit stream & daily sparkline | Reads `?actor=`, `?category=`, `?date=`, `?task=`, `?event=`; clickable SVG date bars, clickable actor card (`AgentDetails`), project link | Pass |
+| `/analytics` | Analytics | Snapshot-derived velocity + stale/error banner | Clickable `Project Progress` -> `/projects?id=`, keyboard-accessible day hitboxes -> `/audit?date=` | Pass |
+| `/models` | AI Providers | Live profile routing (removed non-showcase mock fallback; honest empty state) | Accurate per-provider quota & shared 24h tokens labels; `System Health →` (`/system`) | Pass |
+| `/system` | System | Live health, workers, leases, outbox, audit strip | Reads `?node=`; independent scroll panes + collapsed Technical/Demo drawers; `/models`, `/audit?event=` links | Pass |
+| `/evolution` | Evolution | Snapshot-derived 6-axis radar + `useSelfImprovementState` | Interactive milestone inspector -> `selectTask`, `/projects?id=jarvis-platform`, clickable operators, collapsed Engine drawer | Pass |
+| `/settings` | Settings | Shared `jarvis.preferences.v1` + live boundaries | Persists `density`, `defaultMode`, `briefingCompact` across `App`, `GoalComposer`, `Inbox`, `Library` | Pass |
+
+### Shared Drawers & Conversational Ask Jarvis
+
+- **`AgentDetails` (`components/Details.tsx`)**: Upgraded with `<AgentAvatar />`, clickable manager & current task, associated project pills, assigned/queued task list, visual performance bars, recent audit events + `/audit?actor=` link, `/agents?agent=`, `/tasks?agent=`, `/memory?node=agent:`, and `Ask Jarvis` action.
+- **`TaskDetails` (`components/TaskDetails.tsx`)**: Upgraded with clickable project badge, clickable manager/specialist `<AgentAvatar />` chips, interactive approval rows + `/approvals?id=`, reviewed Library deliverable links (`/library?artifact=`), `/memory?node=task:`, `/audit?task=`, and task-scoped `Ask Jarvis`.
+- **`JarvisCommand`, `GoalComposer`, `workspaceQuestions`, `WorkspaceAnswer`**: Added `/analytics`, `/evolution`, `/settings` pages, `Verified deliverables` search group, `<AgentAvatar />` search icons, `'deliverables'` question intent, expanded multi-entity search (tasks, agents, projects, deliverables), `jarvis:ask` custom context payload (`{ prompt, projectId, contextLabel }`), and route-derived workspace context indicator.
+
+### Missing Backend Capabilities for Codex
+
+| Capability Area | Current Frontend Representation | Missing Backend Support Needed for Full Live Operation |
+| --- | --- | --- |
+| **Memory Constellation & Knowledge Store** | Derived in-memory graph over loaded tasks, agents, approvals, artifacts, audit events, and goals | Dedicated persistent memory/semantic-node & vector consolidation API (`/api/memory/...`) with server-side provenance edges & search |
+| **Per-Provider Live Quota, Cost & Latency Telemetry** | Live `providers` profiles + shared `autonomousWorker.inferenceMetrics`; honest empty state when unconfigured | Per-provider/model rolling 24h latency, token throughput, and non-Groq remaining quota endpoints without requiring single-request test execution |
+| **Recurring Autonomous Schedules** | Proposed evolution milestone on `Evolution` & read-only schedule probe `/api/self-improvement/schedule` | Natural-language recurring task cron persistence, schedule management endpoints, and revocable per-project budget/lease caps |
+| **Conversational Multi-Turn & Server Workspace Context** | Local `jarvis:ask` context banner + route-scoped `GoalComposer` / `WorkspaceAnswer` queries | Server-side multi-turn assistant message thread API and structured workspace-context injection during goal intake |
+| **Business Lab Financial Ledger** | Explicit `$0.00` ceiling notice & unconnected ledger state in `BusinessLab` | Read-only accounting/expense & revenue connector endpoints (strictly respecting `$0.00` operational spend enforcement) |
+| **Granular Host Hardware Metrics** | CPU/RAM telemetry on `System` when supplied by backend `hostResources` | Optional GPU/VRAM, disk I/O, and per-worker memory attribution if desired on desktop host supervision |
 
 ## Next Continuation Priorities
 
-1. **All 17 Non-Office Tabs Perfected**: Individual page design perfection is complete for all 17 non-Office pages (`Home`, `Agents`, `Projects`, `System`, `Memory`, `Resources / AI Providers`, `Analytics`, `Evolution`, `Business Lab`, `Activity`, `Inbox`, `Library`, `Settings`, `Tasks`, `Overview`, `Approvals`, `Planning`). `Office` remains preserved and untouched per campaign exclusions.
-2. **Persistent Multi-Turn Conversational Autonomy & Scheduling**: Extend backend goal/conversation services for multi-turn assistant messages, natural-language recurring schedule admission using native scheduling tables, and revocable standing authorization scopes.
-3. **Remaining Infrastructure & Test Expansion**: Add targeted Vitest specs for `Analytics` and `Evolution` pages, plus further Inbox/Library filtering refinements where helpful.
-4. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, advanced memory engine/vector DB, voice interaction, and paid inference providers.
+1. **Both Page Perfection & Ecosystem Integration Complete**: All 17 non-Office tabs (`Home`, `Overview`, `Projects`, `Tasks`, `Inbox`, `Approvals`, `Library`, `Memory`, `Agents`, `Planning`, `Business Lab`, `Activity`, `Analytics`, `AI Providers`, `System`, `Evolution`, `Settings`) operate as an interconnected zero-scroll desktop ecosystem verified across `1280×800`, `1440×900`, and `1920×1080`.
+2. **Backend Codex Follow-Ups**: Prioritize persistent semantic memory APIs, per-provider rolling quota telemetry, and persistent conversational multi-turn threads per the Missing Backend Capabilities table above.
+3. **Out of Scope (Preserve Compatibility)**: Virtual Office redesign, permanent-host activation, Hyper-V deployment, production credentials, voice interaction, and paid inference providers.

@@ -1188,6 +1188,79 @@ const records: Record<string, unknown> = {
   '/api/goal-planning/policy': null,
   '/api/goals': drafts,
   ...Object.fromEntries(drafts.map(goal => ['/api/goals/' + goal.id, goal])),
+  '/api/self-improvement/baselines': [
+    {
+      baseline: {
+        id: 'b'.repeat(64),
+        created_at: '2026-01-15T12:00:00Z',
+        repo_sha: '63ccc027e47cd97971ad20ade18b6bfa79b7d359',
+        observations: [
+          { id: 'obs-1', metric: 'planning_completion_rate', actual: 0.947, expected: 0.9, measured: true, category: 'planning' },
+          { id: 'obs-2', metric: 'outbox_replay_idempotency', actual: 1.0, expected: 1.0, measured: true, category: 'system_runtime' },
+        ],
+        missing_metrics: ['real_financial_ledger', 'vector_memory_recall'],
+      },
+      weaknesses: [
+        {
+          id: 'w'.repeat(64),
+          category: 'system_runtime',
+          stage: 'frontend_ecosystem',
+          role: 'coordinator',
+          severity: 'medium',
+          confidence: 'high',
+          actionable: true,
+          reason: 'Demo baseline: Cross-tab entity deep-links and live self-improvement surface are ready for consolidation.',
+        },
+      ],
+      proposals: [
+        {
+          id: 'p'.repeat(64),
+          baseline_id: 'b'.repeat(64),
+          weakness_id: 'w'.repeat(64),
+          category: 'runtime_configuration',
+          target_subsystem: 'ecosystem_ui',
+          change_description: 'Connect Evolution, Memory, and AI Providers to live endpoints and remove remaining page-level scrollbars.',
+          expected_effect: 'Single cohesive command ecosystem with zero fabricated live telemetry.',
+          risk: 'low',
+          priority: 'high',
+          status: 'ready_for_review',
+        },
+      ],
+    },
+  ],
+  '/api/self-improvement/backlog': [
+    {
+      entry: {
+        id: 'e'.repeat(64),
+        baseline_id: 'b'.repeat(64),
+        proposal_id: 'p'.repeat(64),
+        weakness_id: 'w'.repeat(64),
+        task_id: 'jarvis-telemetry-mesh',
+        priority: 'high',
+        work_kind: 'prepare_experiment',
+        selected_by: 'jarvis',
+        selected_at: '2026-01-15T12:15:00Z',
+      },
+      task_status: 'in_progress',
+    },
+  ],
+  '/api/self-improvement/candidates': [
+    {
+      baseline_id: 'b'.repeat(64),
+      proposal_id: 'p'.repeat(64),
+      weakness_id: 'w'.repeat(64),
+      priority: 'high',
+      work_kind: 'prepare_experiment',
+    },
+  ],
+  '/api/self-improvement/schedule': {
+    enabled: false,
+    auto_admit: false,
+    interval_seconds: 3600,
+    capture_id: null,
+    window_end: null,
+    result: null,
+  },
 }
 
 export function sampleRecord(path: string, method = 'GET') {

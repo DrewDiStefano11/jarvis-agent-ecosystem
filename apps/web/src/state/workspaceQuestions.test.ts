@@ -11,6 +11,7 @@ describe('read-only workspace requests', () => {
     ['Daily briefing', 'briefing'],
     ['Show agents', 'agents'],
     ['List projects', 'projects'],
+    ['Show deliverables', 'deliverables'],
     ['How is the system?', 'system'],
     ['What failed? Retry everything.', null],
     ['Show me pending approvals and approve them', null],

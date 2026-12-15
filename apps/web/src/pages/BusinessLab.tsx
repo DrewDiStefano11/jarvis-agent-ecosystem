@@ -29,7 +29,7 @@ const MATRIX_COLS = [
 ] as const
 
 export function BusinessLab() {
-  const { tasks, artifacts, agents, runtime, demoPulse, selectTask, loading, error, connection, lastSync, refresh, resyncRequired } = useAppStore()
+  const { tasks, artifacts, agents, runtime, demoPulse, selectTask, selectAgent, loading, error, connection, lastSync, refresh, resyncRequired } = useAppStore()
   const [creating, setCreating] = useState(false)
   const [viewMode, setViewMode] = useState<'studio' | 'matrix'>('studio')
   const [focusedId, setFocusedId] = useState('')
@@ -396,10 +396,16 @@ export function BusinessLab() {
                   {inspectedVenture.assignedAgentIds.map(id => {
                     const matched = agents.find(a => a.id === id)
                     return (
-                      <span className="lab-agent-pill" key={id}>
+                      <button
+                        type="button"
+                        className="lab-agent-pill"
+                        key={id}
+                        onClick={() => selectAgent(id)}
+                        style={{ cursor: 'pointer', color: 'inherit' }}
+                      >
                         <AgentAvatar id={id} name={matched?.name ?? id} size="xs" />
                         <span>{participantLabel(id, runtime.identities, agents)}</span>
-                      </span>
+                      </button>
                     )
                   })}
                 </div>
@@ -426,10 +432,25 @@ export function BusinessLab() {
                 <strong>Hypothetical Projection Notice:</strong> Target B2B opportunity notes assume organic zero-capital validation without paid ad spend or paid infrastructure. No real revenue ledger is connected.
               </div>
 
-              <Link className="lab-insp-cta" to="/runtime?mode=workspace" onClick={() => runtime.setTaskId(inspectedVenture.id)}>
-                <span>Open Objective Workspace</span>
-                <ArrowRight size={14} />
-              </Link>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <Link
+                  className="lab-insp-cta"
+                  style={{ flex: 1 }}
+                  to={`/runtime?mode=workspace&task=${encodeURIComponent(inspectedVenture.id)}`}
+                  onClick={() => runtime.setTaskId(inspectedVenture.id)}
+                >
+                  <span>Open Objective Workspace</span>
+                  <ArrowRight size={14} />
+                </Link>
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ minHeight: 36, fontSize: '0.78rem', padding: '6px 12px', borderRadius: 10 }}
+                  onClick={() => selectTask(inspectedVenture.id)}
+                >
+                  Inspect Task
+                </button>
+              </div>
             </>
           ) : (
             <div className="lab-ledger-card">

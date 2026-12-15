@@ -1,10 +1,44 @@
 /* Agents — Neural Constellation AI Workforce Command Center */
-.agents-page { display: grid; gap: 14px; min-width: 0; }
+.agents-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  height: 100%;
+  max-height: 100%;
+  overflow: hidden;
+  padding: 12px 18px 0;
+  background:
+    radial-gradient(ellipse 56% 42% at 32% 38%, rgba(124, 58, 237, 0.08), transparent 72%),
+    #06070c;
+}
 .agents-page .page-title { margin-bottom: 0; }
 .agents-page h1,
 .agents-page h2,
 .demo-card h2,
 .agents-callout p { overflow-wrap: anywhere; }
+
+.agents-viewport-split {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.72fr) minmax(320px, 0.96fr);
+  gap: 14px;
+  overflow: hidden;
+}
+.agents-main-scroll {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 4px;
+  padding-bottom: 64px;
+}
 
 /* Sleek Top Command Strip (replaces bulky KPI grid) */
 .agents-command-bar {
@@ -115,12 +149,6 @@
 }
 
 /* Asymmetric 2-Pane Hero Stage (Fits Desktop Above the Fold) */
-.agents-hero-stage {
-  display: grid;
-  grid-template-columns: minmax(0, 1.72fr) minmax(320px, 1fr);
-  gap: 16px;
-  align-items: stretch;
-}
 .agents-constellation-panel,
 .agents-inspector-panel {
   min-width: 0;
@@ -132,6 +160,18 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.agents-constellation-panel {
+  flex: 0 0 auto;
+  min-height: calc(100dvh - var(--topbar-h) - 102px);
+}
+.agents-inspector-panel {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  margin-bottom: 68px;
+  padding-bottom: 16px;
 }
 .agents-panel-head {
   display: flex;
@@ -424,6 +464,85 @@
   min-height: 36px;
   font-size: 0.8rem;
 }
+.inspector-task-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+.inspector-task-link:hover { color: #c4b5fd; }
+.inspector-task-link svg { width: 14px; height: 14px; flex-shrink: 0; }
+.inspector-project-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.inspector-project-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  text-decoration: none;
+}
+.inspector-project-pill:hover { border-color: rgba(167, 139, 250, 0.45); color: var(--text); }
+.inspector-project-pill i { width: 6px; height: 6px; border-radius: 999px; }
+.inspector-assigned-list {
+  display: grid;
+  gap: 5px;
+}
+.inspector-assigned-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text);
+  font-size: 0.75rem;
+  text-align: left;
+  cursor: pointer;
+}
+.inspector-assigned-item span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inspector-assigned-item small { color: var(--muted); font-size: 0.68rem; flex-shrink: 0; text-transform: capitalize; }
+.inspector-assigned-item:hover { border-color: rgba(167, 139, 250, 0.4); }
+.inspector-cross-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.inspector-cross-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+.inspector-cross-link:hover { border-color: rgba(167, 139, 250, 0.4); color: var(--text); }
+.inspector-cross-link svg { width: 13px; height: 13px; }
 .inspector-governance-details {
   padding: 8px 11px;
   border-radius: 10px;
@@ -551,7 +670,11 @@
 .demo-form select { width: 100%; }
 
 @media (max-width: 1120px) {
-  .agents-hero-stage { grid-template-columns: minmax(0, 1fr); }
+  .agents-page { height: auto; max-height: none; overflow: visible; padding: 14px; }
+  .agents-viewport-split { grid-template-columns: minmax(0, 1fr); overflow: visible; }
+  .agents-main-scroll,
+  .agents-inspector-panel { overflow: visible; padding-bottom: 18px; margin-bottom: 0; }
+  .agents-constellation-panel { min-height: 0; }
 }
 @media (max-width: 900px) {
   .agents-map { grid-template-columns: 1fr; }

@@ -27,10 +27,11 @@ describe('Settings Governance & Preferences Studio', () => {
     expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
     expect(screen.getByText('$0.00 Ceiling Active')).toBeInTheDocument()
 
-    // Toggle density to Compact
+    // Toggle density to Compact and verify shared persistence
     const densityGroup = screen.getByRole('group', { name: 'Interface density' })
     fireEvent.click(within(densityGroup).getByRole('button', { name: 'Compact' }))
     expect(document.documentElement.dataset.density).toBe('compact')
+    expect(JSON.parse(localStorage.getItem('jarvis.preferences.v1') ?? '{}')).toMatchObject({ density: 'compact' })
     expect(screen.getByRole('status')).toHaveTextContent('Saved Locally')
 
     // Switch section to Permissions & Guardrails

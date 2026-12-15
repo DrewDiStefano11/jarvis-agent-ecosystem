@@ -8,6 +8,7 @@ import { AgentAvatar } from './AgentAvatar'
 import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
 import { SelectMenu, type SelectOption } from './SelectMenu'
 import { GoalPlanningControls } from './GoalPlanningControls'
+import { readPrefs } from '../state/preferences'
 import { useAppStore } from '../state/AppStore'
 import '../styles/home.css'
 
@@ -45,13 +46,15 @@ interface Props {
   continuingId?: string | null
   cancelFollowUp?: () => void
   initialProject?: string
+  initialPrompt?: string
+  contextLabel?: string
   close?: () => void
   onSteerTask?: (action: SteeringAction) => Promise<void>
   orbitOpen?: boolean
   onToggleOrbit?: () => void
 }
 
-export function GoalComposer({ continuingId, cancelFollowUp, initialProject = '', close, onSteerTask, orbitOpen = false, onToggleOrbit }: Props) {
+export function GoalComposer({ continuingId, cancelFollowUp, initialProject = '', initialPrompt = '', contextLabel, close, onSteerTask, orbitOpen = false, onToggleOrbit }: Props) {
   const { goals, tasks, agents, approvals, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
@@ -72,8 +75,8 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const [receipt, setReceipt] = useState('')
-  const [draft, setDraft] = useState('')
-  const [mode, setMode] = useState('auto')
+  const [draft, setDraft] = useState(initialPrompt)
+  const [mode, setMode] = useState<string>(() => readPrefs().defaultMode)
   const [reply, setReply] = useState({ text: '', projectId: '', goalId: goals.selected?.id })
   const [attachment, setAttachment] = useState<AttachedReference | null>(null)
   const [attachmentError, setAttachmentError] = useState('')
@@ -207,7 +210,17 @@ export function GoalComposer({ continuingId, cancelFollowUp, initialProject = ''
     <div className="composer-workspace">
       {close && (
         <p>
-          Ask about tasks or submit a new goal. {project && <>Current project · <strong>{project}</strong></>}
+          Ask about tasks or submit a new goal.
+          {contextLabel && (
+            <>
+              {' '}Context · <strong>{contextLabel}</strong>
+            </>
+          )}
+          {project && (
+            <>
+              {' '}Current project · <strong>{project}</strong>
+            </>
+          )}
         </p>
       )}
       {receipt && (

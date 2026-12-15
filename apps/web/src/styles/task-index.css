@@ -701,11 +701,16 @@
   gap: 7px;
   flex-wrap: wrap;
 }
-.task-insp-dock button {
+.task-insp-dock button,
+.task-insp-dock a.secondary {
   min-height: 31px;
   padding: 5px 11px;
   font-size: 0.74rem;
   border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
 }
 
 @media (max-width: 1120px) {

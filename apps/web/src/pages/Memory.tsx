@@ -1,5 +1,5 @@
-import { useMemo, useState, type CSSProperties, type MouseEvent } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { motion } from 'motion/react'
 import {
   Bot,
@@ -30,6 +30,10 @@ export interface MemoryNode {
   sourceRoute?: string
   taskId?: string
   agentId?: string
+  goalId?: string
+  artifactId?: string
+  approvalId?: string
+  eventId?: string
 }
 
 export interface MemoryEdge {
@@ -52,17 +56,41 @@ const CATEGORIES = Object.keys(CATEGORY_META) as MemoryCategory[]
 type ViewMode = 'graph' | 'hierarchy' | 'timeline'
 
 export function Memory() {
-  const { tasks, agents, approvals, artifacts, auditEvents, goals, selectTask, selectAgent, demoPulse } = useAppStore()
+  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, results, selectTask, selectAgent, demoPulse } = useAppStore()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const requestedNodeId = searchParams.get('node')
   const [view, setView] = useState<ViewMode>('graph')
   const [query, setQuery] = useState('')
   const [activeCategories, setActiveCategories] = useState<Set<MemoryCategory>>(() => new Set(CATEGORIES))
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [pickedNodeState, setPickedNodeState] = useState<{ param: string | null; id: string | null }>({
+    param: requestedNodeId,
+    id: requestedNodeId,
+  })
+  const selectedId = pickedNodeState.param === requestedNodeId ? pickedNodeState.id : requestedNodeId
+  const setSelectedId = (id: string | null) => setPickedNodeState({ param: requestedNodeId, id })
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [dragOrigin, setDragOrigin] = useState<{ x: number; y: number } | null>(null)
   const [expandedGraph, setExpandedGraph] = useState(false)
+
+  const refreshGoals = goals?.refresh
+  const hasGoals = Boolean(goals?.items?.length)
+  const goalsLoading = Boolean(goals?.loading)
+  useEffect(() => {
+    if (!hasGoals && !goalsLoading) void refreshGoals?.()
+  }, [hasGoals, goalsLoading, refreshGoals])
+
+  const refreshResults = results?.refresh
+  const hasLib = Boolean(results?.artifacts?.length)
+  const libLoading = Boolean(results?.loading)
+  useEffect(() => {
+    if (!hasLib && !libLoading) void refreshResults?.()
+  }, [hasLib, libLoading, refreshResults])
+
+  const reviewedArtifacts = useMemo(() => results?.artifacts ?? [], [results?.artifacts])
+  const goalItems = useMemo(() => goals?.items ?? [], [goals?.items])
 
   const { nodes, edges } = useMemo(() => {
     const nodeList: MemoryNode[] = []
@@ -125,7 +153,7 @@ export function Memory() {
       }
     }
 
-    for (const goal of goals.items.slice(0, 12)) {
+    for (const goal of goalItems.slice(0, 12)) {
       const gid = `goal:${goal.id}`
       addNode({
         id: gid,
@@ -135,6 +163,7 @@ export function Memory() {
         provenance: import.meta.env.VITE_SHOWCASE ? 'demonstration' : 'native',
         timestamp: goal.createdAt,
         sourceRoute: '/',
+        goalId: goal.id,
       })
       if (nodeIds.has(`task:${goal.taskId}`)) {
         edgeList.push({ id: `${gid}->task:${goal.taskId}`, source: gid, target: `task:${goal.taskId}`, relation: 'linked_task' })
@@ -150,11 +179,30 @@ export function Memory() {
         summary: `${approval.status} · ${approval.riskLevel} risk · ${approval.reason}`,
         provenance: import.meta.env.VITE_SHOWCASE ? 'demonstration' : 'native',
         timestamp: approval.reviewedAt ?? approval.createdAt,
-        sourceRoute: '/approvals',
+        sourceRoute: `/approvals?id=${encodeURIComponent(approval.id)}`,
         taskId: approval.taskId,
+        approvalId: approval.id,
       })
       if (nodeIds.has(`task:${approval.taskId}`)) {
         edgeList.push({ id: `${aid}->task:${approval.taskId}`, source: aid, target: `task:${approval.taskId}`, relation: 'gates' })
+      }
+    }
+
+    for (const libArt of reviewedArtifacts.slice(0, 12)) {
+      const fid = `artifact:${libArt.id}`
+      addNode({
+        id: fid,
+        label: libArt.name,
+        category: 'artifact',
+        summary: libArt.summary || `Accepted deliverable (${libArt.resultHash.slice(0, 10)})`,
+        provenance: import.meta.env.VITE_SHOWCASE ? 'demonstration' : 'native',
+        timestamp: libArt.review.reviewedAt || libArt.createdAt,
+        sourceRoute: `/library?artifact=${encodeURIComponent(libArt.id)}`,
+        taskId: libArt.taskId,
+        artifactId: libArt.id,
+      })
+      if (nodeIds.has(`task:${libArt.taskId}`)) {
+        edgeList.push({ id: `${fid}->task:${libArt.taskId}`, source: fid, target: `task:${libArt.taskId}`, relation: 'verified_for' })
       }
     }
 
@@ -184,8 +232,9 @@ export function Memory() {
         summary: `${event.eventType} · seq #${event.sequenceNumber}`,
         provenance: event.payload.simulated === true || import.meta.env.VITE_SHOWCASE ? 'demonstration' : 'native',
         timestamp: event.timestamp,
-        sourceRoute: '/audit',
+        sourceRoute: `/audit?event=${encodeURIComponent(event.id)}`,
         taskId: event.taskId ?? undefined,
+        eventId: event.id,
       })
       if (event.taskId && nodeIds.has(`task:${event.taskId}`)) {
         edgeList.push({ id: `${eid}->task:${event.taskId}`, source: eid, target: `task:${event.taskId}`, relation: 'recorded_for' })
@@ -193,7 +242,7 @@ export function Memory() {
     }
 
     return { nodes: nodeList, edges: edgeList }
-  }, [tasks, agents, approvals, artifacts, auditEvents, goals.items])
+  }, [tasks, agents, approvals, artifacts, reviewedArtifacts, auditEvents, goalItems])
 
   const categoryCounts = useMemo(() => {
     const counts: Record<MemoryCategory, number> = { project: 0, agent: 0, task: 0, decision: 0, artifact: 0, conversation: 0 }
@@ -208,6 +257,7 @@ export function Memory() {
       && (!needle || [node.label, node.summary, node.category, node.projectId ?? ''].join(' ').toLowerCase().includes(needle))),
     [nodes, activeCategories, needle],
   )
+  const filteredNodeMap = useMemo(() => new Map(filteredNodes.map(n => [n.id, n])), [filteredNodes])
   const visibleSet = useMemo(() => new Set(filteredNodes.map(n => n.id)), [filteredNodes])
   const filteredEdges = useMemo(
     () => edges.filter(e => visibleSet.has(e.source) && visibleSet.has(e.target)),
@@ -322,9 +372,11 @@ export function Memory() {
   const handleCanvasMouseUp = () => setDragOrigin(null)
 
   const openOrigin = (node: MemoryNode) => {
-    if (node.taskId && !node.sourceRoute) { selectTask(node.taskId); return }
+    if (node.goalId && goals?.open) { void goals.open(node.goalId); navigate('/'); return }
+    if (node.artifactId) { navigate(`/library?artifact=${encodeURIComponent(node.artifactId)}`); return }
     if (node.agentId) { selectAgent(node.agentId); return }
-    if (node.sourceRoute) navigate(node.sourceRoute)
+    if (node.sourceRoute) { navigate(node.sourceRoute); return }
+    if (node.taskId) { selectTask(node.taskId); return }
   }
 
   const selectedMeta = selectedNode ? CATEGORY_META[selectedNode.category] : null
@@ -442,7 +494,7 @@ export function Memory() {
                       const to = positioned.get(edge.target)
                       if (!from || !to) return null
                       const highlighted = Boolean(activeFocusId && (edge.source === activeFocusId || edge.target === activeFocusId))
-                      const sourceNode = filteredNodes.find(n => n.id === edge.source)
+                      const sourceNode = filteredNodeMap.get(edge.source)
                       const edgeColor = sourceNode ? CATEGORY_META[sourceNode.category].color : '#a78bfa'
                       const mx = (from.x + to.x) / 2
                       const my = (from.y + to.y) / 2 - 18
@@ -676,7 +728,7 @@ export function Memory() {
                     )}
                     {relatedEdges.map(edge => {
                       const otherId = edge.source === selectedNode.id ? edge.target : edge.source
-                      const other = filteredNodes.find(n => n.id === otherId)
+                      const other = filteredNodeMap.get(otherId)
                       if (!other) return null
                       const otherMeta = CATEGORY_META[other.category]
                       return (

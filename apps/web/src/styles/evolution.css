@@ -396,6 +396,42 @@
   cursor: pointer;
 }
 .evo-task-cta:hover { background: rgba(139, 92, 246, 0.32); }
+.evo-agent-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.evo-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+.evo-agent-chip:hover { border-color: rgba(167, 139, 250, 0.42); }
+.evo-cta-stack {
+  display: grid;
+  gap: 6px;
+}
+.evo-secondary-cta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  text-decoration: none;
+}
+.evo-secondary-cta:hover { border-color: rgba(167, 139, 250, 0.38); color: var(--text); }
 
 /* Collapsed Known Boundaries Drawer */
 .evo-boundaries-drawer {

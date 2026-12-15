@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
 import { useSearchParams } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
+import { projectTitle } from '../state/projectVisual'
 import { TaskIndex } from '../components/TaskIndex'
 import { TaskCreateForm } from '../components/TaskCreateForm'
 import { ActionDrawer } from '../components/ActionDrawer'
@@ -14,8 +15,18 @@ const terminalStatuses = new Set(['completed', 'failed', 'cancelled'])
 
 export function Tasks() {
   const reducedMotion = useReducedMotion()
-  const { tasks, agents, selectTask, runtime, system, loading, approvals, connection, error, resyncRequired, refresh } = useAppStore()
+  const { tasks, agents, selectTask, selectAgent, runtime, system, loading, approvals, connection, error, resyncRequired, refresh } = useAppStore()
   const [searchParams, setSearchParams] = useSearchParams()
+  const projectFilter = searchParams.get('project') ?? ''
+  const agentFilter = searchParams.get('agent') ?? ''
+  const taskParam = searchParams.get('task') ?? ''
+  const viewParam = searchParams.get('view') ?? ''
+  const filteredProjectTitle = projectFilter ? projectTitle(projectFilter) : ''
+  const clearProjectFilter = () => {
+    const next = new URLSearchParams(searchParams)
+    next.delete('project')
+    setSearchParams(next)
+  }
   const correctionId = searchParams.get('correct')
   const source = tasks.find(task => task.id === correctionId)
   const canCorrect = source && ['under_review', 'failed', 'cancelled', 'completed'].includes(source.status)
@@ -62,6 +73,20 @@ export function Tasks() {
             {pendingApprovalCount > 0 ? (
               <span className="tasks-pill is-violet"><i aria-hidden="true" />{pendingApprovalCount} Approvals</span>
             ) : null}
+            {projectFilter ? (
+              <span className="tasks-pill is-violet">
+                <i aria-hidden="true" />
+                Project: {filteredProjectTitle}
+                <button
+                  type="button"
+                  aria-label="Clear project filter"
+                  onClick={clearProjectFilter}
+                  style={{ background: 'none', border: 0, color: 'inherit', cursor: 'pointer', padding: '0 2px', marginLeft: 4 }}
+                >
+                  ×
+                </button>
+              </span>
+            ) : null}
           </div>
         </div>
         <button type="button" className="primary tasks-new-btn" onClick={openCreation}>
@@ -104,6 +129,13 @@ export function Tasks() {
         onPlan={plan}
         onCorrect={correct}
         onApprovals={() => setReviewing(true)}
+        onSelectAgent={selectAgent}
+        initialAssignment={agentFilter}
+        initialTaskId={taskParam}
+        initialView={viewParam}
+        projectFilter={projectFilter}
+        projectTitle={filteredProjectTitle}
+        onClearProject={clearProjectFilter}
       />
 
       <ActionDrawer open={creating || Boolean(canCorrect)} title={editorKey && editorKey !== 'new' ? 'Correct task input' : 'New task'} onClose={() => setSearchParams({})}>

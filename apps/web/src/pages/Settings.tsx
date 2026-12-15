@@ -4,36 +4,10 @@ import { Link } from 'react-router-dom'
 import { NavIcon } from '../components/NavIcon'
 import { SelectMenu } from '../components/SelectMenu'
 import { useAppStore } from '../state/AppStore'
+import { PREFS_KEY, useLocalPrefs, type LocalPrefs } from '../state/preferences'
 import '../styles/settings.css'
 
 type SectionKey = 'appearance' | 'autonomy' | 'guardrails' | 'resources' | 'briefings'
-
-const PREFS_KEY = 'jarvis.preferences.v1'
-
-interface LocalPrefs {
-  density: 'comfortable' | 'compact'
-  defaultMode: 'auto' | 'goal' | 'draft'
-  briefingCompact: boolean
-}
-
-const defaultPrefs: LocalPrefs = {
-  density: 'comfortable',
-  defaultMode: 'auto',
-  briefingCompact: true,
-}
-
-function readPrefs(): LocalPrefs {
-  try {
-    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<LocalPrefs>
-    return {
-      density: raw.density === 'compact' ? 'compact' : 'comfortable',
-      defaultMode: raw.defaultMode === 'goal' || raw.defaultMode === 'draft' ? raw.defaultMode : 'auto',
-      briefingCompact: raw.briefingCompact !== false,
-    }
-  } catch {
-    return defaultPrefs
-  }
-}
 
 const sections: { key: SectionKey; label: string; icon: string }[] = [
   { key: 'appearance', label: 'Appearance & Motion', icon: 'sparkles' },
@@ -59,23 +33,25 @@ export function Settings() {
   const reducedMotion = useReducedMotion()
   const { system, approvals } = useAppStore()
   const [tab, setTab] = useState<SectionKey>('appearance')
-  const [prefs, setPrefs] = useState<LocalPrefs>(readPrefs)
+  const { prefs, updatePrefs: savePrefs, resetPrefs } = useLocalPrefs()
   const [savedNotice, setSavedNotice] = useState('')
 
   const updatePrefs = (patch: Partial<LocalPrefs>) => {
-    const next = { ...prefs, ...patch }
-    setPrefs(next)
-    document.documentElement.dataset.density = next.density
-    try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify(next))
-      setSavedNotice('Preference saved locally for this browser session.')
-    } catch {
-      setSavedNotice('Preference applied for current view (localStorage unavailable).')
-    }
+    const ok = savePrefs(patch)
+    setSavedNotice(
+      ok
+        ? 'Preference saved locally for this browser session.'
+        : 'Preference applied for current view (localStorage unavailable).',
+    )
   }
 
   const resetDefaults = () => {
-    updatePrefs(defaultPrefs)
+    const ok = resetPrefs()
+    setSavedNotice(
+      ok
+        ? 'Preferences reset to defaults locally.'
+        : 'Defaults applied for current view (localStorage unavailable).',
+    )
   }
 
   const pendingApprovals = approvals.filter(a => a.status === 'pending').length

@@ -10,19 +10,13 @@ import { SelectMenu } from '../components/SelectMenu'
 import { PlanningOutput } from '../components/PlanningOutput'
 import type { SteeringAction } from '../state/workspaceQuestions'
 import '../styles/results.css'
+import { projectVisual } from '../state/projectVisual'
 import { useAppStore } from '../state/AppStore'
 import '../styles/home.css'
 
-const PROJECT_COLORS: Record<string, string> = {
-  'jarvis-platform': '#8b5cf6',
-  'fitcore-app': '#10b981',
-  'business-lab': '#f59e0b',
-  'electrical-ops': '#06b6d4',
-  research: '#38bdf8',
-}
-
 export function Home() {
-  const { goals, tasks, agents, results, approvals, system, connection, error, resyncRequired, demoPulse, action, selectTask, refresh: refreshState } = useAppStore()
+  const { goals, tasks, agents, results, approvals, system, connection, error, resyncRequired, demoPulse, action, selectTask, selectAgent, refresh: refreshState } = useAppStore()
+  const canOpenAgent = typeof selectAgent === 'function'
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
@@ -219,7 +213,7 @@ export function Home() {
                         <span className="chat-topic-pill">
                           <span
                             className="chat-project-dot"
-                            style={{ background: PROJECT_COLORS[projectId] ?? '#94a3b8' }}
+                            style={{ background: projectVisual(projectId).color }}
                             aria-hidden="true"
                           />
                           {projectId}
@@ -368,15 +362,33 @@ export function Home() {
                           <h3>Request preserved</h3>
                           <span className="chat-ai-os-badge">AI OS</span>
                           {assignedAgent && (
-                            <span className="chat-assigned-agent-pill">
-                              <AgentAvatar
-                                id={assignedAgent.id}
-                                name={assignedAgent.name}
-                                size="xs"
-                                active={taskStatus === 'in_progress'}
-                              />
-                              <span>{assignedAgent.name}</span>
-                            </span>
+                            canOpenAgent ? (
+                              <button
+                                type="button"
+                                className="chat-assigned-agent-pill"
+                                onClick={() => selectAgent(assignedAgent.id)}
+                                title={`Inspect agent ${assignedAgent.name}`}
+                                style={{ cursor: 'pointer', color: 'inherit' }}
+                              >
+                                <AgentAvatar
+                                  id={assignedAgent.id}
+                                  name={assignedAgent.name}
+                                  size="xs"
+                                  active={taskStatus === 'in_progress'}
+                                />
+                                <span>{assignedAgent.name}</span>
+                              </button>
+                            ) : (
+                              <span className="chat-assigned-agent-pill">
+                                <AgentAvatar
+                                  id={assignedAgent.id}
+                                  name={assignedAgent.name}
+                                  size="xs"
+                                  active={taskStatus === 'in_progress'}
+                                />
+                                <span>{assignedAgent.name}</span>
+                              </span>
+                            )
                           )}
                         </div>
                         <p>
@@ -430,7 +442,7 @@ export function Home() {
                         <strong>Pending approval · {approval.title} ({approval.riskLevel} risk)</strong>
                         <small>{approval.description}</small>
                       </div>
-                      <Link className="secondary" to="/approvals">Review in Approvals →</Link>
+                      <Link className="secondary" to={`/approvals?id=${encodeURIComponent(approval.id)}`}>Review in Approvals →</Link>
                     </div>
                   ))}
 
@@ -640,13 +652,25 @@ export function Home() {
               </div>
             </div>
 
+            {(results?.items?.length ?? 0) > 0 && (
+              <div className="chat-orbit-approval">
+                <div>
+                  <strong>{results.items.length} output review{results.items.length === 1 ? '' : 's'} ready</strong>
+                  <p>{results.items[0]?.taskTitle}</p>
+                </div>
+                <Link className="secondary" to={`/inbox?exec=${encodeURIComponent(results.items[0]!.execution.executionId)}`}>
+                  Review in Inbox →
+                </Link>
+              </div>
+            )}
+
             {pendingApprovals.length > 0 && (
               <div className="chat-orbit-approval">
                 <div>
                   <strong>{pendingApprovals.length} pending approval{pendingApprovals.length === 1 ? '' : 's'}</strong>
                   <p>{pendingApprovals[0]?.title}</p>
                 </div>
-                <Link className="secondary" to="/approvals">Review gates →</Link>
+                <Link className="secondary" to={`/approvals?id=${encodeURIComponent(pendingApprovals[0]!.id)}`}>Review gates →</Link>
               </div>
             )}
 

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { Link, useInRouterContext } from 'react-router-dom'
 import { ArrowRight, Cpu, Layers, Server, ShieldCheck, Sparkles, Zap } from 'lucide-react'
 import { showcaseProvidersCatalog, type ShowcaseProviderCatalogEntry } from '../api/showcase'
 import { Status } from '../components/Status'
@@ -23,6 +24,14 @@ const ROUTING_TIERS: RoutingTierMeta[] = [
   { id: 'reasoning', label: 'Reasoning', sub: 'Long context plans', color: '#60a5fa', y: 248, capabilities: ['reasoning', 'long_context'] },
   { id: 'edge', label: 'Edge', sub: 'Structured tagging', color: '#f472b6', y: 338, capabilities: ['structured_output', 'text_generation'] },
 ]
+
+function SafeModelsLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
+  const inRouter = useInRouterContext()
+  if (!inRouter) {
+    return <a href={to} className={className} onClick={e => e.preventDefault()}>{children}</a>
+  }
+  return <Link to={to} className={className}>{children}</Link>
+}
 
 function SemiGaugeArc({ title, valueText, sub, pct, color }: { title: string; valueText: string; sub: string; pct: number | null; color: string }) {
   const safe = pct == null ? 0 : Math.max(0, Math.min(100, pct))
@@ -69,7 +78,7 @@ export function Models() {
   const [view, setView] = useState<'routing' | 'config'>(() => (!isShowcase && Boolean(providers.data) ? 'config' : 'routing'))
   const [selection, setSelection] = useState('')
   const [activeTier, setActiveTier] = useState<RoutingTierId | null>(null)
-  const [selectedProviderId, setSelectedProviderId] = useState(showcaseProvidersCatalog[0]?.provider_name ?? '')
+  const [selectedProviderId, setSelectedProviderId] = useState(isShowcase ? (showcaseProvidersCatalog[0]?.provider_name ?? '') : '')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
 
@@ -174,25 +183,35 @@ export function Models() {
   const inference = system?.autonomousWorker?.inferenceMetrics
   const slots = system?.inferenceCapacity
   const totalTokens = (inference?.recordedInputTokens ?? 0) + (inference?.recordedOutputTokens ?? 0)
-  const useShowcaseCatalog = isShowcase || !providers.data?.profiles?.length
+  const useShowcaseCatalog = isShowcase
 
   const catalogEntries = useMemo<ShowcaseProviderCatalogEntry[]>(() => {
-    if (!useShowcaseCatalog && providers.data?.profiles?.length) {
-      return providers.data.profiles.map(profile => ({
-        provider_name: profile.provider_name,
-        integration: profile.integration,
-        selected_model: profile.selected_model,
-        role: profile.enabled ? 'Configured local operator provider profile' : 'Disabled profile awaiting acceptance / activation',
-        state: profile.enabled ? 'ready' : profile.credential_configured ? 'standby' : 'local_offline',
-        quotaLabel: acceptance?.quota_observation ? `${acceptance.quota_observation.rpd_remaining} RPD remaining` : 'Measured after executed requests',
-        quotaRemainingPct: acceptance?.quota_observation ? 78 : 0,
-        resetWindow: acceptance?.quota_observation?.rpd_resets_at ?? 'Unmeasured until live request',
-        avgLatencyMs: inference?.meanRecordedLatencyMs ? Math.round(inference.meanRecordedLatencyMs) : 0,
-        reliabilityPct: inference?.successfulExecutionRate != null ? Math.round(inference.successfulExecutionRate * 100) : 0,
-        tokensRecorded: totalTokens,
-        capabilities: Object.keys(profile.model_assignments).length ? Object.keys(profile.model_assignments) : ['chat'],
-        costCeiling: '$0.00 / mo',
-      }))
+    if (!useShowcaseCatalog) {
+      return (providers.data?.profiles ?? []).map(profile => {
+        const matchesAcceptance = acceptance?.plan.provider_name === profile.provider_name ? acceptance : null
+        const obs = matchesAcceptance?.quota_observation
+        const limitRpd = matchesAcceptance?.plan.evidence.limits.rpd ?? 0
+        const quotaRemainingPct = obs && limitRpd > 0
+          ? Math.min(100, Math.max(0, Math.round((obs.rpd_remaining / limitRpd) * 100)))
+          : 0
+        return {
+          provider_name: profile.provider_name,
+          integration: profile.integration,
+          selected_model: profile.selected_model,
+          role: profile.enabled ? 'Configured local operator provider profile' : 'Disabled profile awaiting acceptance / activation',
+          state: profile.enabled ? 'ready' : profile.credential_configured ? 'standby' : 'local_offline',
+          quotaLabel: obs
+            ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining`
+            : 'Measured after executed requests',
+          quotaRemainingPct,
+          resetWindow: obs?.rpd_resets_at ?? 'Unmeasured until live request',
+          avgLatencyMs: inference?.meanRecordedLatencyMs ? Math.round(inference.meanRecordedLatencyMs) : 0,
+          reliabilityPct: inference?.successfulExecutionRate != null ? Math.round(inference.successfulExecutionRate * 100) : 0,
+          tokensRecorded: totalTokens,
+          capabilities: Object.keys(profile.model_assignments).length ? Object.keys(profile.model_assignments) : ['chat'],
+          costCeiling: '$0.00 / mo',
+        }
+      })
     }
     return showcaseProvidersCatalog
   }, [useShowcaseCatalog, providers.data, acceptance, inference, totalTokens])
@@ -260,6 +279,7 @@ export function Models() {
           <span className="res-metric-chip">Slots <strong>{slotLabel}</strong></span>
           <span className="res-metric-chip">Latency <strong>{meanLatencyLabel}</strong></span>
           <span className="res-metric-chip">Vol <strong>{totalTokens > 0 ? `${(totalTokens / 1000).toFixed(1)}k` : '—'}</strong></span>
+          <SafeModelsLink to="/system" className="res-system-link">System Health →</SafeModelsLink>
         </div>
       </header>
 
@@ -280,6 +300,22 @@ export function Models() {
               </div>
 
               <div className="res-flow-svg-wrap">
+                {!catalogEntries.length && !useShowcaseCatalog ? (
+                  <div className="res-live-empty">
+                    <ShieldCheck size={28} color="#a78bfa" />
+                    <h3>No live provider profiles configured yet</h3>
+                    <p>
+                      {providers.error
+                        ? providers.error
+                        : runtime?.actorId
+                          ? 'No provider profiles are saved for the current identity. Open Operator Config to add a free-tier profile or configure local DPAPI credentials.'
+                          : 'Provider profiles require an authorized local model operator. Open Operator Config to select or configure the local model operator.'}
+                    </p>
+                    <button type="button" className="primary" onClick={() => setView('config')}>
+                      Open Operator Config
+                    </button>
+                  </div>
+                ) : (
                 <svg className="res-flow-svg" viewBox="0 0 840 406" role="img" aria-label="Interactive zero-cost AI provider routing graph">
                   <defs>
                     <pattern id="resDotGrid" width="22" height="22" patternUnits="userSpaceOnUse">
@@ -466,6 +502,7 @@ export function Models() {
                     )
                   })}
                 </svg>
+                )}
               </div>
             </section>
 
@@ -575,12 +612,18 @@ export function Models() {
 
                 <div className="res-kv-block">
                   <div className="res-kv-row"><span>Role</span><strong>{inspectedProvider.role}</strong></div>
-                  <div className="res-kv-row"><span>Token volume</span><strong>{inspectedProvider.tokensRecorded.toLocaleString()}</strong></div>
+                  <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'System 24h tokens'}</span><strong>{inspectedProvider.tokensRecorded > 0 ? inspectedProvider.tokensRecorded.toLocaleString() : 'Unmeasured'}</strong></div>
                   <div className="res-kv-row"><span>Cost cap</span><strong>{inspectedProvider.costCeiling}</strong></div>
                 </div>
               </>
             ) : (
-              <p className="muted">Select a provider node from the routing canvas.</p>
+              <div className="res-insp-empty">
+                <p className="muted" style={{ margin: 0, fontSize: '0.8rem', lineHeight: 1.5 }}>
+                  {useShowcaseCatalog
+                    ? 'Select a provider node from the routing canvas.'
+                    : 'No live provider profile is currently loaded for inspection. Live slot and latency telemetry above still reflects authoritative system status.'}
+                </p>
+              </div>
             )}
 
             <button type="button" className="res-config-cta" onClick={() => setView('config')}>

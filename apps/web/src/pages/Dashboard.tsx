@@ -33,7 +33,8 @@ function ProgressRing({ value }: { value: number }) {
 
 export function Dashboard() {
   const reducedMotion = useReducedMotion()
-  const { system, tasks, agents, approvals, auditEvents, runtime, selectTask, selectAgent, error, connection, resyncRequired } = useAppStore()
+  const { system, tasks, agents, approvals, auditEvents, results, runtime, selectTask, selectAgent, error, connection, resyncRequired } = useAppStore()
+  const pendingReviewCount = results?.items?.length ?? 0
   const [filter, setFilter] = useState<WorkFilter>('all')
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState(false)
@@ -101,6 +102,7 @@ export function Dashboard() {
           <div className="mc-quick-jumps">
             <Link to="/projects">Projects</Link>
             <Link to="/agents">Agents</Link>
+            <Link to="/inbox">Inbox{pendingReviewCount ? ` (${pendingReviewCount})` : ''}</Link>
             <Link to="/analytics">Analytics</Link>
             <Link to="/system">System</Link>
           </div>
@@ -418,9 +420,17 @@ export function Dashboard() {
           <section className="mc-panel activity-panel" id="recent-activity">
             <div className="mc-heading">
               <h2><NavIcon name="activity" />Recent activity</h2>
-              <button type="button" className="secondary" onClick={() => setActivityExpanded(value => !value)}>
-                {activityExpanded ? 'Show recent' : 'Expand activity'}
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Link
+                  to={activityDate ? `/audit?date=${encodeURIComponent(activityDate)}` : '/audit'}
+                  style={{ fontSize: '0.76rem', color: 'var(--accent)', textDecoration: 'none' }}
+                >
+                  Activity →
+                </Link>
+                <button type="button" className="secondary" onClick={() => setActivityExpanded(value => !value)}>
+                  {activityExpanded ? 'Show recent' : 'Expand activity'}
+                </button>
+              </div>
             </div>
             {activityDate && (
               <p className="mc-note">
@@ -434,9 +444,15 @@ export function Dashboard() {
                   .filter(event => !activityDate || (Number.isFinite(Date.parse(event.timestamp)) && new Date(event.timestamp).toISOString().slice(0, 10) === activityDate))
                   .slice(activityExpanded ? -20 : -4)
                   .reverse()
-                  .map(event => (
+                  .map(event => {
+                    const actor = event.actorAgentId ? agents.find(a => a.id === event.actorAgentId) : undefined
+                    return (
                     <li key={event.id}>
-                      <span className="activity-marker" aria-hidden="true" />
+                      {event.actorAgentId ? (
+                        <AgentAvatar id={event.actorAgentId} name={actor?.name ?? event.actorAgentId} size="xs" />
+                      ) : (
+                        <span className="activity-marker" aria-hidden="true" />
+                      )}
                       <div>
                         <strong>{event.summary}</strong>
                         <time dateTime={event.timestamp}>{new Date(event.timestamp).toLocaleString()}</time>
@@ -452,7 +468,8 @@ export function Dashboard() {
                         </details>
                       </div>
                     </li>
-                  ))}
+                    )
+                  })}
               </ol>
               {!auditEvents.length && (
                 <div className="dashboard-empty">

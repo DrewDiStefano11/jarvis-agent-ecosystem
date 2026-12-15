@@ -1,11 +1,42 @@
-import { useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { Link, useInRouterContext, useSearchParams } from 'react-router-dom'
 import { Activity as ActivityIcon, ArrowRight } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { ActivityEvidence } from '../components/ActivityEvidence'
 import { redactEvidenceText } from '../components/activity-evidence'
+import { projectTitle } from '../state/projectVisual'
 import { useAppStore } from '../state/AppStore'
 import type { AuditEvent } from '../types/contracts'
 import '../styles/activity.css'
+
+function SafeAuditLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
+  const inRouter = useInRouterContext()
+  if (!inRouter) {
+    return <a href={to} className={className} onClick={e => e.preventDefault()}>{children}</a>
+  }
+  return <Link to={to} className={className}>{children}</Link>
+}
+
+function AuditRouterSync({
+  onParams,
+}: {
+  onParams: (next: { actor?: string; category?: string; date?: string; task?: string; event?: string }) => void
+}) {
+  const [searchParams] = useSearchParams()
+  const key = searchParams.toString()
+  useEffect(() => {
+    if (!key) return
+    const p = new URLSearchParams(key)
+    onParams({
+      actor: p.get('actor') ?? undefined,
+      category: p.get('category') ?? undefined,
+      date: p.get('date') ?? undefined,
+      task: p.get('task') ?? undefined,
+      event: p.get('event') ?? undefined,
+    })
+  }, [key, onParams])
+  return null
+}
 
 const safe = (value: string) => redactEvidenceText(value).text
 
@@ -55,13 +86,25 @@ function ActivityRow({
 }
 
 export function Audit() {
-  const { auditEvents, agents, tasks, connection, error, loading, resyncRequired, demoPulse, refresh, selectTask } = useAppStore()
-  const [actor, setActor] = useState('all')
-  const [category, setCategory] = useState('all')
-  const [query, setQuery] = useState('')
+  const inRouter = useInRouterContext()
+  const { auditEvents, agents, tasks, connection, error, loading, resyncRequired, demoPulse, refresh, selectTask, selectAgent } = useAppStore()
+  const initialParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null
+  const [actor, setActor] = useState(() => initialParams?.get('actor') ?? 'all')
+  const [category, setCategory] = useState(() => initialParams?.get('category') ?? 'all')
+  const [dateFilter, setDateFilter] = useState(() => initialParams?.get('date') ?? '')
+  const [query, setQuery] = useState(() => initialParams?.get('task') ?? '')
   const [limit, setLimit] = useState(50)
   const [refreshing, setRefreshing] = useState(false)
-  const [selectedEventId, setSelectedEventId] = useState('')
+  const [selectedEventId, setSelectedEventId] = useState(() => initialParams?.get('event') ?? '')
+  const canOpenAgent = typeof selectAgent === 'function'
+
+  const handleRouterParams = useState(() => (next: { actor?: string; category?: string; date?: string; task?: string; event?: string }) => {
+    if (next.actor !== undefined) setActor(next.actor)
+    if (next.category !== undefined) setCategory(next.category)
+    if (next.date !== undefined) setDateFilter(next.date)
+    if (next.task !== undefined) setQuery(next.task)
+    if (next.event !== undefined) setSelectedEventId(next.event)
+  })[0]
 
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const stale = Boolean(error || resyncRequired || (!isShowcase && connection !== 'connected'))
@@ -81,6 +124,7 @@ export function Audit() {
     .filter(e =>
       (actor === 'all' || (actor === 'system' ? e.actorAgentId === null : `actor:${e.actorAgentId}` === actor))
       && (category === 'all' || e.eventType.split('.')[0] === category)
+      && (!dateFilter || e.timestamp.slice(0, 10) === dateFilter)
       && [safe(e.summary), safe(e.eventType), safe(e.id), safe(e.taskId ?? ''), safe(e.actorAgentId ?? ''), actorName(e.actorAgentId), taskName(e.taskId)]
         .join(' ')
         .toLowerCase()
@@ -109,6 +153,7 @@ export function Audit() {
 
   return (
     <div className="activity-workspace">
+      {inRouter && <AuditRouterSync onParams={handleRouterParams} />}
       <header className="act-command-bar">
         <div className="act-bar-left">
           <div>
@@ -156,7 +201,20 @@ export function Audit() {
                   <ActivityIcon size={13} color="#a78bfa" />
                   <strong>Event Cadence &amp; Timeline ({sparkDays.length}d)</strong>
                 </span>
-                <span>Click any row to reveal redacted payload evidence</span>
+                <span>
+                  {dateFilter ? (
+                    <button
+                      type="button"
+                      className="link-button"
+                      style={{ fontSize: '0.72rem' }}
+                      onClick={() => { setDateFilter(''); setLimit(50) }}
+                    >
+                      Date: {dateFilter} · Clear ×
+                    </button>
+                  ) : (
+                    'Click a day bar to filter or any row to reveal redacted payload evidence'
+                  )}
+                </span>
               </div>
               <svg className="act-cadence-svg" viewBox="0 0 760 66" role="img" aria-label="Event velocity sparkline">
                 <defs>
@@ -172,10 +230,35 @@ export function Audit() {
                   const barH = Math.max(6, Math.round((count / maxSpark) * 44))
                   const x = Math.round(12 + idx * slotW + (slotW - barW) / 2)
                   const y = 52 - barH
+                  const activeDay = dateFilter === day
+                  const toggleDay = () => { setDateFilter(activeDay ? '' : day); setLimit(50) }
                   return (
-                    <g key={day}>
-                      <rect x={x} y={y} width={barW} height={barH} rx="3" fill="url(#actSparkBar)" opacity="0.88" />
-                      <text x={x + barW / 2} y="63" textAnchor="middle" fill="#70738b" fontSize="8.5" fontFamily="var(--font-mono)">
+                    <g
+                      key={day}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Filter events on ${day} (${count})`}
+                      aria-pressed={activeDay}
+                      onClick={toggleDay}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          toggleDay()
+                        }
+                      }}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <rect x={x - 3} y={0} width={barW + 6} height={66} fill="transparent" />
+                      <rect
+                        x={x}
+                        y={y}
+                        width={barW}
+                        height={barH}
+                        rx="3"
+                        fill={activeDay ? '#c4b5fd' : 'url(#actSparkBar)'}
+                        opacity={dateFilter && !activeDay ? 0.35 : 0.92}
+                      />
+                      <text x={x + barW / 2} y="63" textAnchor="middle" fill={activeDay ? '#e2e8f0' : '#70738b'} fontSize="8.5" fontFamily="var(--font-mono)">
                         {day.slice(5)}
                       </text>
                     </g>
@@ -280,17 +363,35 @@ export function Audit() {
                 <span className="act-state-pill is-new">{inspectedEvent.newState ?? 'recorded'}</span>
               </div>
 
-              <div className="act-actor-card">
-                <AgentAvatar
-                  id={inspectedEvent.actorAgentId ?? 'system'}
-                  name={actorName(inspectedEvent.actorAgentId)}
-                  size="md"
-                />
-                <div>
-                  <strong>{actorName(inspectedEvent.actorAgentId)}</strong>
-                  <small>{inspectedAgent?.role ?? 'Orchestrator / Kernel'}</small>
+              {canOpenAgent && inspectedEvent.actorAgentId ? (
+                <button
+                  type="button"
+                  className="act-actor-card act-actor-card--clickable"
+                  onClick={() => selectAgent(inspectedEvent.actorAgentId!)}
+                >
+                  <AgentAvatar
+                    id={inspectedEvent.actorAgentId}
+                    name={actorName(inspectedEvent.actorAgentId)}
+                    size="md"
+                  />
+                  <div>
+                    <strong>{actorName(inspectedEvent.actorAgentId)} →</strong>
+                    <small>{inspectedAgent?.role ?? 'Orchestrator / Kernel'}</small>
+                  </div>
+                </button>
+              ) : (
+                <div className="act-actor-card">
+                  <AgentAvatar
+                    id={inspectedEvent.actorAgentId ?? 'system'}
+                    name={actorName(inspectedEvent.actorAgentId)}
+                    size="md"
+                  />
+                  <div>
+                    <strong>{actorName(inspectedEvent.actorAgentId)}</strong>
+                    <small>{inspectedAgent?.role ?? 'Orchestrator / Kernel'}</small>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="act-kv-panel">
                 <div className="act-kv-row"><span>Event type</span><strong>{safe(inspectedEvent.eventType)}</strong></div>
@@ -303,6 +404,11 @@ export function Audit() {
                 <div className="act-linked-task">
                   <span>Linked Native Task</span>
                   <strong>{safe(linkedTask.title)}</strong>
+                  {linkedTask.projectId && (
+                    <SafeAuditLink to={`/projects?id=${encodeURIComponent(linkedTask.projectId)}`} className="act-project-link">
+                      Project: {projectTitle(linkedTask.projectId)} →
+                    </SafeAuditLink>
+                  )}
                   <button type="button" className="act-task-btn" onClick={() => selectTask(linkedTask.id)}>
                     <span>Inspect Linked Task</span>
                     <ArrowRight size={14} />

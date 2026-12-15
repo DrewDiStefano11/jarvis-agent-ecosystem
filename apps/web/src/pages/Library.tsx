@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { PlanningOutput } from '../components/PlanningOutput'
 import { SelectMenu } from '../components/SelectMenu'
+import { useLocalPrefs } from '../state/preferences'
 import { useAppStore } from '../state/AppStore'
+import { projectTitle } from '../state/projectVisual'
 import '../styles/results.css'
 
 const sortLibraryOptions = [
@@ -22,8 +24,10 @@ function formatTimestamp(iso: string) {
 }
 
 export function Library() {
+  const { prefs } = useLocalPrefs()
   const reducedMotion = useReducedMotion()
-  const { results, selectTask, tasks, agents } = useAppStore()
+  const [searchParams] = useSearchParams()
+  const { results, selectTask, selectAgent, tasks, agents } = useAppStore()
   const { preview, refresh } = results
   useEffect(() => { void refresh() }, [refresh])
   const requestedPreviewsRef = useRef<Set<string>>(new Set())
@@ -32,8 +36,9 @@ export function Library() {
   const [order, setOrder] = useState('newest')
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all')
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('rendered')
-  const [activeArtifactId, setActiveArtifactId] = useState<string>('')
+  const [activeArtifactId, setActiveArtifactId] = useState<string>(() => searchParams.get('artifact') ?? '')
   const [copiedHash, setCopiedHash] = useState(false)
+  const canOpenAgent = typeof selectAgent === 'function'
 
   const byTask = new Map(tasks.map(task => [task.id, task]))
   const jsonCount = results.artifacts.filter(a => a.name.toLowerCase().endsWith('.json')).length
@@ -238,13 +243,39 @@ export function Library() {
                     {inspectedTask?.projectId ? (
                       <>
                         <span>·</span>
-                        <span>Project {inspectedTask.projectId}</span>
+                        <Link to={`/projects?id=${encodeURIComponent(inspectedTask.projectId)}`}>
+                          Project {projectTitle(inspectedTask.projectId)}
+                        </Link>
+                      </>
+                    ) : null}
+                    {inspectedReviewer ? (
+                      <>
+                        <span>·</span>
+                        {canOpenAgent ? (
+                          <button
+                            type="button"
+                            className="link-button"
+                            style={{ fontSize: 'inherit', padding: 0 }}
+                            onClick={() => selectAgent(inspectedReviewer.id)}
+                          >
+                            {inspectedReviewer.name}
+                          </button>
+                        ) : (
+                          <span>{inspectedReviewer.name}</span>
+                        )}
                       </>
                     ) : null}
                   </div>
                 </div>
 
                 <div className="lib-insp-header-actions">
+                  <Link
+                    to={`/memory?node=${encodeURIComponent(`artifact:${inspectedArtifact.id}`)}`}
+                    className="secondary"
+                    style={{ padding: '5px 10px', borderRadius: 8, fontSize: '0.74rem', textDecoration: 'none' }}
+                  >
+                    Memory →
+                  </Link>
                   <div className="lib-mode-switch" role="tablist" aria-label="Deliverable inspection view">
                     <button
                       type="button"
@@ -271,7 +302,7 @@ export function Library() {
               <div className="lib-insp-scroll">
                 {inspectorTab === 'rendered' ? (
                   inspectedPreview ? (
-                    <PlanningOutput result={inspectedPreview} compact />
+                    <PlanningOutput result={inspectedPreview} compact={prefs.briefingCompact} />
                   ) : (
                     <div className="lib-unloaded-preview">
                       <h3>Structured Deliverable Summary</h3>

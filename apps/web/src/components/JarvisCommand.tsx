@@ -1,5 +1,7 @@
 import { projectGroups } from '../state/projects'
+import { projectTitle } from '../state/projectVisual'
 import { workspaceQuestion } from '../state/workspaceQuestions'
+import { AgentAvatar } from './AgentAvatar'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { useEffect, useRef, useState } from 'react'
 import { GoalComposer } from './GoalComposer'
@@ -32,13 +34,41 @@ const pages = [
   ['/memory', 'Memory', 'Interactive knowledge graph and provenance'],
   ['/library', 'Library', 'Accepted outputs and artifacts'],
   ['/audit', 'Activity', 'Evolution and audit trail'],
+  ['/analytics', 'Analytics', 'Throughput, activity metrics, and quotas'],
   ['/lab', 'Business Lab', 'Ventures and experiments'],
   ['/mission-control', 'Overview', 'Mission Control dashboard'],
   ['/models', 'AI providers', 'Model resources and quotas'],
   ['/system', 'System', 'Health and system controls'],
   ['/runtime', 'Planning', 'Local planning and authorized runtime evidence'],
+  ['/evolution', 'Evolution', 'Roadmap tracks and self-improvement backlog'],
+  ['/settings', 'Settings', 'Preferences, density, and diagnostics'],
   ['/office', 'Office', 'Visual office'],
 ] as const
+
+const routeContextLabels: Record<string, string> = {
+  '/projects': 'Projects Studio',
+  '/tasks': 'Tasks Index',
+  '/inbox': 'Review Inbox',
+  '/approvals': 'Approval Queue',
+  '/agents': 'Workforce & Agents',
+  '/memory': 'Memory Constellation',
+  '/library': 'Deliverables Library',
+  '/audit': 'Activity Stream',
+  '/analytics': 'Analytics',
+  '/lab': 'Business Lab',
+  '/mission-control': 'Overview',
+  '/models': 'AI Providers',
+  '/system': 'System Health',
+  '/runtime': 'Planning Workspace',
+  '/evolution': 'Evolution',
+  '/settings': 'Settings',
+}
+
+interface AskContextDetail {
+  prompt?: string
+  projectId?: string
+  contextLabel?: string
+}
 
 type Result = { id: string; title: string; evidence: string; destination: string; icon: Icon; search: string; open: () => void }
 
@@ -54,19 +84,28 @@ export function JarvisCommand() {
   const [created, setCreated] = useState<{ id: string; title: string; warning: string } | null>(null)
   const [formGeneration, setFormGeneration] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
+  const [askContext, setAskContext] = useState<AskContextDetail | null>(null)
   const location = useLocation()
+  const urlParams = new URLSearchParams(location.search)
   const project =
     location.pathname === '/projects'
-      ? (new URLSearchParams(location.search).get('id') ?? projectGroups(store.tasks).keys().next().value)
+      ? (urlParams.get('id') ?? projectGroups(store.tasks).keys().next().value)
       : location.pathname === '/lab'
         ? 'business-lab'
-        : null
+        : location.pathname === '/tasks'
+          ? (urlParams.get('project') || null)
+          : null
+  const derivedContextLabel =
+    project && location.pathname === '/projects'
+      ? `Project · ${projectTitle(project)}`
+      : (routeContextLabels[location.pathname] ?? 'Jarvis Workspace')
   const refreshGoals = store.goals?.items.length ? undefined : store.goals?.refresh
   const { loadIdentities } = store.runtime
   const stale = !import.meta.env.VITE_SHOWCASE && Boolean(store.error || store.resyncRequired || !store.system || store.connection !== 'connected')
   const close = () => {
     dialog.current?.close()
     setOpen(false)
+    setAskContext(null)
     if (mode === 'ask') setMode('find')
   }
 
@@ -87,9 +126,11 @@ export function JarvisCommand() {
   useEffect(() => { if (open) void refreshGoals?.() }, [open, refreshGoals])
 
   useEffect(() => {
-    const onAskEvent = () => {
+    const onAskEvent = (event: Event) => {
       const otherDialog = document.querySelector('[aria-modal="true"]:not(.jarvis-command-dialog), dialog[open]:not(.jarvis-command-dialog)')
       if (store.selectedTaskId || store.selectedAgentId || otherDialog) return
+      const detail = (event as CustomEvent<AskContextDetail | undefined>).detail
+      setAskContext(detail ?? null)
       setEngaged(true)
       setMode('ask')
       setOpen(true)
@@ -189,7 +230,19 @@ export function JarvisCommand() {
         destination: 'Open approval inbox',
         icon: 'approval',
         search: [approval.id, approval.title, approval.taskId, approval.description, approval.status].join(' '),
-        open: () => visit('/approvals'),
+        open: () => visit('/approvals?id=' + encodeURIComponent(approval.id)),
+      })),
+    },
+    {
+      name: 'Verified deliverables',
+      items: (store.results?.artifacts ?? []).map(item => ({
+        id: item.id,
+        title: item.name,
+        evidence: `${item.summary} · accepted artifact`,
+        destination: 'Open in Library',
+        icon: 'page',
+        search: [item.id, item.name, item.summary, item.taskId, item.resultHash].join(' '),
+        open: () => visit('/library?artifact=' + encodeURIComponent(item.id)),
       })),
     },
     {
@@ -234,7 +287,7 @@ export function JarvisCommand() {
           className="jarvis-floating-ask"
           aria-label="Open conversational command"
           disabled={disabledLauncher}
-          onClick={() => { setEngaged(true); setMode('ask'); setOpen(true) }}
+          onClick={() => { setAskContext(null); setEngaged(true); setMode('ask'); setOpen(true) }}
         >
           <NavIcon name="sparkles" />
           <span>Ask Jarvis</span>
@@ -296,8 +349,13 @@ export function JarvisCommand() {
             )}
             {open && mode === 'ask' && location.pathname !== '/' && (
               <GoalComposer
-                key={location.key}
-                initialProject={project && (project === 'business-lab' || store.tasks.some(task => task.projectId === project)) ? project : ''}
+                key={`${location.key}:${askContext?.prompt ?? ''}`}
+                initialProject={
+                  askContext?.projectId
+                  ?? (project && (project === 'business-lab' || store.tasks.some(task => task.projectId === project)) ? project : '')
+                }
+                initialPrompt={askContext?.prompt}
+                contextLabel={askContext?.contextLabel || derivedContextLabel}
                 close={close}
               />
             )}
@@ -324,7 +382,13 @@ export function JarvisCommand() {
                   <h3>{group.name}<span>{group.items.length} matching</span></h3>
                   {group.items.slice(0, 8).map(item => (
                     <button key={item.id} className="jarvis-command-result" onClick={item.open}>
-                      <span className="jarvis-command-icon"><CommandIcon kind={item.icon} /></span>
+                      <span className="jarvis-command-icon">
+                        {item.icon === 'agent' || item.icon === 'identity' ? (
+                          <AgentAvatar id={item.id} name={item.title} size="sm" />
+                        ) : (
+                          <CommandIcon kind={item.icon} />
+                        )}
+                      </span>
                       <span>
                         <strong>{item.title}</strong>
                         <small>{item.evidence}</small>

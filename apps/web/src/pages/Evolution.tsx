@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowRight, ChevronDown, GitBranch } from 'lucide-react'
+import { AgentAvatar } from '../components/AgentAvatar'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
+import { useSelfImprovementState } from '../state/useSelfImprovementState'
 import '../styles/evolution.css'
 
 type FilterKind = 'all' | 'completed' | 'active' | 'proposed'
@@ -16,6 +18,9 @@ interface EvolutionItem {
   pct: number
   source: string
   taskId?: string
+  agentIds?: string[]
+  artifactCount?: number
+  eventCount?: number
 }
 
 interface CapabilityTrack {
@@ -24,16 +29,8 @@ interface CapabilityTrack {
   name: string
   pct: number
   detail: string
+  basis: string
 }
-
-const capabilityTracks: CapabilityTrack[] = [
-  { id: 'home', shortLabel: 'HOME AI', name: 'Conversational AI OS', pct: 88, detail: 'ChatGPT/Claude-style Home, holographic IntelligenceCore, streaming/steering UX' },
-  { id: 'projects', shortLabel: 'PROJECTS', name: 'Projects Studio', pct: 86, detail: 'Portfolio Constellation orbit, 4-stage Roadmap Ribbon, Board/List inspector' },
-  { id: 'workforce', shortLabel: 'AGENTS', name: 'Workforce Mesh', pct: 82, detail: 'Constellation topology, 10 distinct operator medallions, runtime vs demo isolation' },
-  { id: 'system', shortLabel: 'SYSTEM', name: 'Outbox & Recovery', pct: 92, detail: 'Replay-safe event outbox, lease fencing, control-plane mesh & gauges' },
-  { id: 'memory', shortLabel: 'MEMORY', name: 'Knowledge Graph', pct: 64, detail: 'Obsidian Neural Constellation explorer; dedicated open-source backend deferred' },
-  { id: 'routing', shortLabel: 'ROUTING', name: 'Zero-Cost Router', pct: 78, detail: 'Strict $0.00 ceiling, DPAPI key boundary, personal free-tier acceptance' },
-]
 
 const proposedRoadmap: EvolutionItem[] = [
   {
@@ -92,24 +89,143 @@ function radarVertex(angleDeg: number, ratio: number, cx = 64, cy = 56, maxR = 3
 }
 
 export function Evolution() {
-  const { tasks, system, demoPulse, selectTask } = useAppStore()
+  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, demoPulse, selectTask, selectAgent } = useAppStore()
+  const si = useSelfImprovementState(runtime?.actorId)
   const [filter, setFilter] = useState<FilterKind>('all')
   const [selectedId, setSelectedId] = useState<string>('')
   const [activeTrackIdx, setActiveTrackIdx] = useState(0)
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
 
+  const capabilityTracks = useMemo<CapabilityTrack[]>(() => {
+    const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
+    const platformDone = platformTasks.filter(t => t.status === 'completed').length
+    const platformAvg = platformTasks.length
+      ? Math.round(platformTasks.reduce((s, t) => s + (t.progress ?? (t.status === 'completed' ? 100 : 0)), 0) / platformTasks.length)
+      : (goals?.items?.length ? 65 : 40)
+
+    const allDone = tasks.filter(t => t.status === 'completed').length
+    const projectsPct = tasks.length
+      ? Math.round(tasks.reduce((s, t) => s + (t.status === 'completed' ? 100 : Math.max(15, t.progress ?? 0)), 0) / tasks.length)
+      : 0
+
+    const identities = runtime?.identities ?? []
+    const activeIdentities = identities.filter(i => i.lifecycle_state === 'active' && i.is_enabled).length
+    const agentAvgRel = agents.length
+      ? Math.round((agents.reduce((s, a) => s + (a.performance?.reliabilityScore ?? 0.5), 0) / agents.length) * 100)
+      : 0
+    const agentsPct = agents.length
+      ? Math.min(100, Math.round(agentAvgRel * 0.75 + (activeIdentities > 0 ? 20 : 5)))
+      : activeIdentities > 0 ? 60 : 0
+
+    let sysScore = 0
+    if (system) {
+      if (system.status === 'healthy') sysScore += 40
+      else if (system.status === 'degraded') sysScore += 20
+      if (system.databaseHealthy) sysScore += 25
+      if (system.schemaCurrent) sysScore += 20
+      if (!system.emergencyStop && !system.outboxExhaustedCount) sysScore += 15
+    }
+
+    const linkedEntities = tasks.length + agents.length + approvals.length + artifacts.length + (goals?.items?.length ?? 0)
+    const memoryPct = linkedEntities > 0 ? Math.min(68, 28 + Math.round(Math.min(40, linkedEntities * 0.8))) : 0
+
+    const worker = system?.autonomousWorker
+    const infRate = worker?.inferenceMetrics?.successfulExecutionRate
+    let routingPct = 35
+    if (worker?.providerReady) routingPct += 30
+    if (worker?.enabled) routingPct += 10
+    if (infRate != null) routingPct += Math.round(infRate * 25)
+    else if (!system) routingPct = 0
+
+    return [
+      {
+        id: 'home',
+        shortLabel: 'HOME AI',
+        name: 'Conversational AI OS',
+        pct: Math.min(100, platformAvg),
+        detail: `${goals?.items?.length ?? 0} conversations · ${platformDone}/${platformTasks.length} platform tasks completed`,
+        basis: isShowcase ? 'Showcase snapshot' : 'Derived from goals & platform tasks',
+      },
+      {
+        id: 'projects',
+        shortLabel: 'PROJECTS',
+        name: 'Projects Studio',
+        pct: Math.min(100, projectsPct),
+        detail: `${allDone}/${tasks.length} tasks completed across ${new Set(tasks.map(t => t.projectId).filter(Boolean)).size} project(s)`,
+        basis: isShowcase ? 'Showcase snapshot' : 'Derived from task progress',
+      },
+      {
+        id: 'workforce',
+        shortLabel: 'AGENTS',
+        name: 'Workforce Mesh',
+        pct: agentsPct,
+        detail: `${activeIdentities} active runtime identities · ${agents.length} demonstration agents`,
+        basis: isShowcase ? 'Showcase snapshot' : 'Derived from registry & roster',
+      },
+      {
+        id: 'system',
+        shortLabel: 'SYSTEM',
+        name: 'Outbox & Recovery',
+        pct: sysScore,
+        detail: system ? `Backend ${system.status} · DB ${system.databaseHealthy ? 'healthy' : 'unavailable'} · Outbox ${system.outboxPendingCount} pending` : 'System snapshot unavailable',
+        basis: isShowcase ? 'Showcase snapshot' : 'Derived from live system health',
+      },
+      {
+        id: 'memory',
+        shortLabel: 'MEMORY',
+        name: 'Knowledge Graph',
+        pct: memoryPct,
+        detail: `${linkedEntities} indexed entities · Projected (no vector DB connected yet)`,
+        basis: 'Projected entity graph (vector DB pending)',
+      },
+      {
+        id: 'routing',
+        shortLabel: 'ROUTING',
+        name: 'Zero-Cost Router',
+        pct: Math.min(100, routingPct),
+        detail: worker ? `$0.00 ceiling · Provider ${worker.providerReady ? 'ready' : 'not configured'}${infRate != null ? ` · ${(infRate * 100).toFixed(0)}% success` : ''}` : 'Worker telemetry unavailable',
+        basis: isShowcase ? 'Showcase snapshot' : 'Derived from worker & inference metrics',
+      },
+    ]
+  }, [tasks, goals?.items, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase])
+
   const confirmedItems = useMemo<EvolutionItem[]>(() => {
     const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
-    const mapped: EvolutionItem[] = platformTasks.map(task => ({
-      id: `task-${task.id}`,
-      kind: task.status === 'completed' ? 'completed' : 'active',
-      title: task.title,
-      detail: task.result ?? task.description,
-      evidence: `Confirmed task · ${task.status.replaceAll('_', ' ')} (${task.progress}%)`,
-      pct: task.progress,
-      source: 'Native jarvis-platform task',
-      taskId: task.id,
-    }))
+    const seenTaskIds = new Set<string>()
+    const mapped: EvolutionItem[] = platformTasks.map(task => {
+      seenTaskIds.add(task.id)
+      return {
+        id: `task-${task.id}`,
+        kind: task.status === 'completed' ? 'completed' : 'active',
+        title: task.title,
+        detail: task.result ?? task.description,
+        evidence: `Confirmed task · ${task.status.replaceAll('_', ' ')} (${task.progress ?? 0}%)`,
+        pct: task.progress ?? (task.status === 'completed' ? 100 : 0),
+        source: 'Native jarvis-platform task',
+        taskId: task.id,
+        agentIds: task.assignedAgentIds ?? [],
+        artifactCount: (task.artifactIds?.length ?? 0) + artifacts.filter(a => a.taskId === task.id).length,
+        eventCount: auditEvents.filter(e => e.taskId === task.id).length,
+      }
+    })
+    for (const item of si.backlog) {
+      if (seenTaskIds.has(item.entry.task_id)) continue
+      seenTaskIds.add(item.entry.task_id)
+      const linked = tasks.find(t => t.id === item.entry.task_id)
+      mapped.push({
+        id: `si-${item.entry.id}`,
+        kind: item.task_status === 'completed' ? 'completed' : 'active',
+        title: linked?.title ?? `Improvement backlog ${item.entry.work_kind.replaceAll('_', ' ')}`,
+        detail: linked?.description ?? `Admitted self-improvement backlog item (${item.entry.priority} priority) from baseline ${item.entry.baseline_id.slice(0, 10)}.`,
+        evidence: `Backlog task · ${item.task_status.replaceAll('_', ' ')}`,
+        pct: linked?.progress ?? (item.task_status === 'completed' ? 100 : 25),
+        source: 'Self-improvement backlog API',
+        taskId: item.entry.task_id,
+        agentIds: linked?.assignedAgentIds ?? [],
+        artifactCount: artifacts.filter(a => a.taskId === item.entry.task_id).length,
+        eventCount: auditEvents.filter(e => e.taskId === item.entry.task_id).length,
+      })
+    }
     if (!mapped.some(m => m.kind === 'completed')) {
       mapped.unshift({
         id: 'baseline-pr198',
@@ -122,12 +238,25 @@ export function Evolution() {
       })
     }
     return mapped
-  }, [tasks])
+  }, [tasks, si.backlog, artifacts, auditEvents])
 
-  const allItems = useMemo(() => [...confirmedItems, ...proposedRoadmap], [confirmedItems])
+  const dynamicProposals = useMemo<EvolutionItem[]>(() => {
+    const fromBaselines: EvolutionItem[] = (si.baselines[0]?.proposals ?? []).slice(0, 2).map(prop => ({
+      id: `prop-si-${prop.id}`,
+      kind: 'proposed',
+      title: prop.change_description.slice(0, 64),
+      detail: `${prop.change_description} Expected effect: ${prop.expected_effect}`,
+      evidence: `Baseline proposal · ${prop.status.replaceAll('_', ' ')} (${prop.risk} risk)`,
+      pct: 0,
+      source: `Self-improvement baseline (${prop.target_subsystem})`,
+    }))
+    return [...fromBaselines, ...proposedRoadmap]
+  }, [si.baselines])
+
+  const allItems = useMemo(() => [...confirmedItems, ...dynamicProposals], [confirmedItems, dynamicProposals])
   const completedStage = confirmedItems.filter(i => i.kind === 'completed').slice(0, 3)
   const activeStage = confirmedItems.filter(i => i.kind === 'active').slice(0, 3)
-  const proposedStage = proposedRoadmap.slice(0, 3)
+  const proposedStage = dynamicProposals.slice(0, 3)
 
   const stageItems = useMemo(
     () => [...completedStage, ...activeStage, ...proposedStage],
@@ -377,7 +506,7 @@ export function Evolution() {
               <div className="evo-radar-summary">
                 <span>Maturity Index</span>
                 <strong>{avgMaturity}%</strong>
-                <small>6 Jarvis OS subsystems tracked across PR #199</small>
+                <small>{isShowcase ? 'Showcase snapshot across 6 OS subsystems' : 'Derived live across 6 OS subsystems'}</small>
               </div>
             </div>
 
@@ -398,7 +527,7 @@ export function Evolution() {
               </div>
               <div className="evo-cap-active-row">
                 <strong>{activeTrack.name}</strong>
-                <span>{activeTrack.pct}% mature</span>
+                <span>{activeTrack.pct}% mature · {activeTrack.basis}</span>
               </div>
               <div className="evo-cap-track" aria-hidden="true">
                 <div className="evo-cap-fill" style={{ width: `${activeTrack.pct}%` }} />
@@ -437,17 +566,70 @@ export function Evolution() {
                 <div className="evo-kv-row"><span>Evidence</span><strong>{selectedItem.evidence}</strong></div>
                 <div className="evo-kv-row"><span>Source</span><strong>{selectedItem.source}</strong></div>
                 <div className="evo-kv-row"><span>Completion</span><strong>{selectedItem.kind === 'proposed' ? 'Unstarted' : `${selectedItem.pct}%`}</strong></div>
+                {selectedItem.taskId && (
+                  <div className="evo-kv-row">
+                    <span>Verification</span>
+                    <strong>{selectedItem.artifactCount ?? 0} artifacts · {selectedItem.eventCount ?? 0} audit events</strong>
+                  </div>
+                )}
                 <div className="evo-kv-row"><span>Cost policy</span><strong>$0.00 / mo ceiling</strong></div>
               </div>
 
+              {selectedItem.agentIds && selectedItem.agentIds.length > 0 && (
+                <div className="evo-agent-row" aria-label="Assigned operators">
+                  {selectedItem.agentIds.map(aid => {
+                    const ag = agents.find(a => a.id === aid)
+                    return (
+                      <button
+                        key={aid}
+                        type="button"
+                        className="evo-agent-chip"
+                        onClick={() => selectAgent?.(aid)}
+                      >
+                        <AgentAvatar id={aid} name={ag?.name ?? aid} size="xs" />
+                        <span>{ag?.name ?? aid}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
               {selectedItem.taskId && (
-                <button type="button" className="evo-task-cta" onClick={() => selectTask(selectedItem.taskId!)}>
-                  <span>Inspect Native Task</span>
-                  <ArrowRight size={14} />
-                </button>
+                <div className="evo-cta-stack">
+                  <button type="button" className="evo-task-cta" onClick={() => selectTask(selectedItem.taskId!)}>
+                    <span>Inspect Native Task</span>
+                    <ArrowRight size={14} />
+                  </button>
+                  <Link to="/projects?id=jarvis-platform" className="evo-secondary-cta">
+                    Open Platform Project →
+                  </Link>
+                </div>
               )}
             </>
           )}
+
+          <details className="evo-boundaries-drawer">
+            <summary>
+              <span>Self-Improvement Engine ({si.baselines.length} baselines · {si.candidates.length} candidates)</span>
+              <ChevronDown size={14} />
+            </summary>
+            <div className="evo-boundaries-list">
+              {si.loading && <small className="muted">Querying /api/self-improvement endpoints…</small>}
+              {si.error && <small className="muted">Backend baselines unavailable: {si.error}</small>}
+              <div className="evo-kv-row"><span>Baselines recorded</span><strong>{si.baselines.length}</strong></div>
+              <div className="evo-kv-row"><span>Admitted backlog</span><strong>{si.authorized || isShowcase ? si.backlog.length : 'Auth required'}</strong></div>
+              <div className="evo-kv-row"><span>Unselected candidates</span><strong>{si.authorized || isShowcase ? si.candidates.length : 'Auth required'}</strong></div>
+              <div className="evo-kv-row">
+                <span>Refill scheduler</span>
+                <strong>{si.schedule ? (si.schedule.enabled ? `Enabled (${si.schedule.interval_seconds}s)` : 'Disabled') : (si.authorized ? 'Unavailable' : 'Select identity')}</strong>
+              </div>
+              {si.baselines[0]?.baseline.missing_metrics.length ? (
+                <small className="muted">
+                  Missing metrics: {si.baselines[0].baseline.missing_metrics.join(', ')}
+                </small>
+              ) : null}
+            </div>
+          </details>
 
           <details className="evo-boundaries-drawer">
             <summary>

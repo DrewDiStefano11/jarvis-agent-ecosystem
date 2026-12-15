@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { Activity, ChevronDown } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { projectGroups } from '../state/projects'
+import { projectVisual } from '../state/projectVisual'
 import { useAppStore } from '../state/AppStore'
 import '../styles/analytics.css'
 
@@ -23,12 +24,13 @@ function smoothPath(points: Array<{ x: number; y: number }>) {
 }
 
 export function Analytics() {
-  const { tasks, agents, auditEvents, system, demoPulse, selectTask, selectAgent } = useAppStore()
+  const { tasks = [], agents = [], auditEvents = [], system, demoPulse, selectTask, selectAgent, connection, error, resyncRequired } = useAppStore()
   const [range, setRange] = useState<RangeKey>('14d')
   const [curveMode, setCurveMode] = useState<CurveMode>('velocity')
   const [hoverDay, setHoverDay] = useState<string | null>(null)
   const [showAllAgents, setShowAllAgents] = useState(false)
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
+  const stale = Boolean(!isShowcase && (error || resyncRequired || (connection && connection !== 'connected')))
 
   const latestTs = useMemo(() => {
     const timestamps = auditEvents.map(e => Date.parse(e.timestamp)).filter(Number.isFinite)
@@ -156,6 +158,11 @@ export function Analytics() {
 
       <div className="ana-workspace-grid">
         <div className="ana-left-stage">
+          {stale && (
+            <p className="ana-stale-notice" role="status">
+              {error ?? (resyncRequired ? 'Reconciling event stream; metrics reflect last-known snapshot.' : 'Event stream disconnected; metrics reflect last-known snapshot.')}
+            </p>
+          )}
           <section className="ana-chart-stage" aria-label="Execution and delivery telemetry chart">
             <div className="ana-stage-head">
               <div className="ana-stage-title">
@@ -172,6 +179,9 @@ export function Analytics() {
                   <strong>{inspectedBucket.day}</strong>
                   <span>{inspectedBucket.total} events</span>
                   <span>{inspectedBucket.completed} done · {inspectedBucket.review} gates</span>
+                  <Link to={`/audit?date=${encodeURIComponent(inspectedBucket.day)}`} className="ana-day-link">
+                    Activity →
+                  </Link>
                 </div>
               )}
             </div>
@@ -263,8 +273,17 @@ export function Analytics() {
                       <g
                         key={pt.day}
                         className="ana-day-hitbox"
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Inspect ${pt.day}: ${pt.total} events, ${pt.completed} completed`}
                         onMouseEnter={() => setHoverDay(pt.day)}
                         onClick={() => setHoverDay(pt.day)}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault()
+                            setHoverDay(pt.day)
+                          }
+                        }}
                       >
                         <rect x={pt.x - hitW / 2} y="20" width={hitW} height="328" fill="transparent" />
                         {(chartPoints.length <= 14 || idx % 2 === 0 || inspectedPt?.day === pt.day) && (
@@ -372,16 +391,20 @@ export function Analytics() {
               {projects.map(([projId, items]) => {
                 const done = items.filter(t => t.status === 'completed').length
                 const pct = items.length ? Math.round((done / items.length) * 100) : 0
+                const vis = projectVisual(projId)
                 return (
-                  <div className="ana-proj-row" key={projId}>
+                  <Link className="ana-proj-row ana-proj-link" key={projId} to={`/projects?id=${encodeURIComponent(projId)}`}>
                     <div className="ana-bar-label">
-                      <span>{projId}</span>
+                      <span className="ana-proj-name">
+                        <i style={{ background: vis.color }} aria-hidden="true" />
+                        {projId}
+                      </span>
                       <small>{done}/{items.length} · {pct}%</small>
                     </div>
                     <div className="ana-track" aria-hidden="true">
-                      <div className="ana-fill" style={{ width: `${pct}%` }} />
+                      <div className="ana-fill" style={{ width: `${pct}%`, background: vis.color }} />
                     </div>
-                  </div>
+                  </Link>
                 )
               })}
             </div>

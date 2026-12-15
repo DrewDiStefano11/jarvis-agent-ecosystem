@@ -1,3 +1,4 @@
+import { applyDensity, readPrefs } from './state/preferences'
 import { JarvisCommand } from './components/JarvisCommand'
 import { lazy, Suspense, useLayoutEffect, useState } from 'react'
 import { Link, NavLink, Route, Routes, useLocation } from 'react-router-dom'
@@ -89,6 +90,10 @@ export default function App() {
   const { loading, error, system, connection, lastSync, resyncRequired, approvals, action, refresh, selectedAgentId, selectedTaskId, demoPulse, toggleDemoPulse } = useAppStore()
   const pending = approvals.filter(approval => approval.status === 'pending').length
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
+
+  useLayoutEffect(() => {
+    applyDensity(readPrefs().density)
+  }, [])
 
   if (loading) {
     return (
@@ -204,7 +209,7 @@ export default function App() {
               initial={{ opacity: 0.96, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.14, ease: [0.2, 0, 0, 1] }}
-              style={{ height: '100%' }}
+              className="route-stage-frame"
             >
               <Suspense fallback={<p role="status">Loading workspace...</p>}>
                 <Routes>

@@ -450,9 +450,15 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
 .mission-shell .content:has(.tasks-workspace),
 .mission-shell .content:has(.mc-workspace),
 .mission-shell .content:has(.approvals-workspace),
-.mission-shell .content:has(.planning-studio-shell) {
+.mission-shell .content:has(.planning-studio-shell),
+.mission-shell .content:has(.agents-page),
+.mission-shell .content:has(.system-health-page) {
   padding: 0;
   max-width: none;
+}
+.route-stage-frame {
+  position: relative;
+  display: block;
 }
 @media (min-width: 1121px) {
   .mission-shell .content:has(.chat-shell),
@@ -469,9 +475,77 @@ input::placeholder, textarea::placeholder { color: #6e6d85; }
   .mission-shell .content:has(.tasks-workspace),
   .mission-shell .content:has(.mc-workspace),
   .mission-shell .content:has(.approvals-workspace),
-  .mission-shell .content:has(.planning-studio-shell) {
+  .mission-shell .content:has(.planning-studio-shell),
+  .mission-shell .content:has(.agents-page),
+  .mission-shell .content:has(.system-health-page) {
     height: calc(100dvh - var(--topbar-h));
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .mission-shell .content:has(.chat-shell) > .sync-banner,
+  .mission-shell .content:has(.projects-studio) > .sync-banner,
+  .mission-shell .content:has(.memory-workspace) > .sync-banner,
+  .mission-shell .content:has(.providers-workspace) > .sync-banner,
+  .mission-shell .content:has(.analytics-workspace) > .sync-banner,
+  .mission-shell .content:has(.evolution-workspace) > .sync-banner,
+  .mission-shell .content:has(.lab-workspace) > .sync-banner,
+  .mission-shell .content:has(.activity-workspace) > .sync-banner,
+  .mission-shell .content:has(.inbox-workspace) > .sync-banner,
+  .mission-shell .content:has(.library-workspace) > .sync-banner,
+  .mission-shell .content:has(.settings-workspace) > .sync-banner,
+  .mission-shell .content:has(.tasks-workspace) > .sync-banner,
+  .mission-shell .content:has(.mc-workspace) > .sync-banner,
+  .mission-shell .content:has(.approvals-workspace) > .sync-banner,
+  .mission-shell .content:has(.planning-studio-shell) > .sync-banner,
+  .mission-shell .content:has(.agents-page) > .sync-banner,
+  .mission-shell .content:has(.system-health-page) > .sync-banner {
+    flex-shrink: 0;
+    margin: 8px 16px 0;
+  }
+  .mission-shell .content:has(.chat-shell) > .route-stage-frame,
+  .mission-shell .content:has(.projects-studio) > .route-stage-frame,
+  .mission-shell .content:has(.memory-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.providers-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.analytics-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.evolution-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.lab-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.activity-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.inbox-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.library-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.settings-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.tasks-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.mc-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.approvals-workspace) > .route-stage-frame,
+  .mission-shell .content:has(.planning-studio-shell) > .route-stage-frame,
+  .mission-shell .content:has(.agents-page) > .route-stage-frame,
+  .mission-shell .content:has(.system-health-page) > .route-stage-frame {
+    flex: 1 1 0;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .route-stage-frame > .chat-shell,
+  .route-stage-frame > .projects-studio,
+  .route-stage-frame > .memory-workspace,
+  .route-stage-frame > .providers-workspace,
+  .route-stage-frame > .analytics-workspace,
+  .route-stage-frame > .evolution-workspace,
+  .route-stage-frame > .lab-workspace,
+  .route-stage-frame > .activity-workspace,
+  .route-stage-frame > .inbox-workspace,
+  .route-stage-frame > .library-workspace,
+  .route-stage-frame > .settings-workspace,
+  .route-stage-frame > .tasks-workspace,
+  .route-stage-frame > .mc-workspace,
+  .route-stage-frame > .approvals-workspace,
+  .route-stage-frame > .planning-studio-shell,
+  .route-stage-frame > .agents-page,
+  .route-stage-frame > .system-health-page {
+    height: 100%;
+    max-height: 100%;
   }
 }
 
@@ -707,3 +781,63 @@ svg circle[stroke-dasharray] {
 [data-density="compact"] .mission-shell .content { padding: 16px 22px 36px; }
 [data-density="compact"] .page-title { margin-bottom: 14px; }
 [data-density="compact"] .panel { padding: 14px 16px; }
+
+/* Agent Details Drawer Ecosystem Links */
+.agent-drawer-hero { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; padding-right: 36px; }
+.agent-drawer-hero-text h2 { margin: 2px 0; font-size: 1.25rem; }
+.agent-drawer-sub { margin: 0; color: var(--muted); font-size: 0.84rem; }
+.agent-drawer-status-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.agent-drawer-progress { flex: 1; }
+.agent-drawer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 16px; }
+.agent-drawer-link-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--text);
+  font-size: 0.78rem; font-weight: 500; text-decoration: none; cursor: pointer;
+}
+.agent-drawer-link-btn:hover { border-color: var(--accent-border); background: var(--surface-3); }
+.agent-drawer-link-btn.is-accent { border-color: rgba(167, 139, 250, 0.35); background: var(--accent-dim); color: var(--accent); }
+.agent-drawer-link-btn svg { width: 14px; height: 14px; }
+.agent-drawer-inline-btn, .agent-drawer-inline-link {
+  background: none; border: 0; padding: 0; color: var(--accent); font: inherit; font-weight: 500; cursor: pointer; text-decoration: none; text-align: left;
+}
+.agent-drawer-inline-btn:hover, .agent-drawer-inline-link:hover { text-decoration: underline; }
+.agent-drawer-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.agent-drawer-project-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 0.76rem; text-decoration: none;
+}
+.agent-drawer-project-pill:hover { border-color: var(--accent-border); }
+.agent-drawer-project-dot { width: 7px; height: 7px; border-radius: 999px; }
+.agent-drawer-list { display: grid; gap: 6px; margin-bottom: 14px; }
+.agent-drawer-task-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 0.8rem; cursor: pointer; text-align: left;
+}
+.agent-drawer-task-row:hover { border-color: var(--accent-border); background: var(--surface-3); }
+.agent-drawer-task-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-drawer-bars { display: grid; gap: 6px; margin-top: 8px; margin-bottom: 14px; }
+.agent-drawer-bars > div { display: grid; grid-template-columns: 74px 1fr 38px; align-items: center; gap: 8px; font-size: 0.76rem; color: var(--muted); }
+.agent-drawer-bar { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.agent-drawer-bar > div { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #8b5cf6, #38bdf8); transition: width 320ms var(--ease); }
+.agent-drawer-head-link { margin-left: 8px; font-size: 0.75rem; font-weight: 500; color: var(--accent); text-decoration: none; }
+.agent-drawer-events { list-style: none; padding: 0; margin: 6px 0 0; display: grid; gap: 6px; }
+.agent-drawer-events li { display: flex; justify-content: space-between; gap: 8px; font-size: 0.78rem; padding: 6px 8px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--line); }
+.agent-drawer-events time { color: var(--muted); white-space: nowrap; font-size: 0.72rem; }
+
+.act-actor-card--clickable {
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  width: 100%;
+  text-align: left;
+  transition: border-color var(--ease), background var(--ease);
+}
+.act-actor-card--clickable:hover { border-color: var(--accent-border); }
+.act-project-link {
+  display: inline-block;
+  font-size: 0.76rem;
+  color: var(--accent);
+  text-decoration: none;
+  margin: 4px 0 8px;
+}
+.act-project-link:hover { text-decoration: underline; }

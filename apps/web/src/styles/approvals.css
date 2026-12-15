@@ -394,7 +394,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  padding-bottom: 58px;
+  padding-bottom: 64px;
 }
 .ap-insp-head {
   flex-shrink: 0;

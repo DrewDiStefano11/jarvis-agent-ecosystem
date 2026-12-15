@@ -1,19 +1,23 @@
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { ShieldAlert } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { PlanningOutput } from '../components/PlanningOutput'
+import { useLocalPrefs } from '../state/preferences'
 import { useAppStore } from '../state/AppStore'
+import { projectTitle } from '../state/projectVisual'
 import type { ResultReviewItem, ReviewDecision } from '../types/results'
 import '../styles/results.css'
 
-function ReviewCard({ item }: { item: ResultReviewItem }) {
-  const { results, system, agents, selectTask, refresh } = useAppStore()
+function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolean }) {
+  const { results, system, agents, tasks = [], selectTask, selectAgent, refresh } = useAppStore()
   const [reason, setReason] = useState('')
   const [revision, setRevision] = useState('')
   const [changes, setChanges] = useState(false)
   const execution = item.execution
   const agent = agents?.find(a => a.id === execution.targetAgentId)
+  const linkedTask = tasks.find(t => t.id === execution.taskId)
+  const canOpenAgent = typeof selectAgent === 'function'
   const disabled = results.busy || Boolean(results.pending) || !system || system.emergencyStop
 
   const decide = async (decision: ReviewDecision) => {
@@ -29,12 +33,44 @@ function ReviewCard({ item }: { item: ResultReviewItem }) {
     <article className="result-review-card inbox-review-shell" aria-label={`Review ${item.taskTitle}`}>
       <header className="inbox-review-header">
         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, minWidth: 0 }}>
-          <AgentAvatar id={execution.targetAgentId} name={agent?.name} size="md" active />
+          {canOpenAgent ? (
+            <button
+              type="button"
+              onClick={() => selectAgent(execution.targetAgentId)}
+              title={`Inspect agent ${agent?.name ?? execution.targetAgentId}`}
+              style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', flexShrink: 0 }}
+            >
+              <AgentAvatar id={execution.targetAgentId} name={agent?.name} size="md" active />
+            </button>
+          ) : (
+            <AgentAvatar id={execution.targetAgentId} name={agent?.name} size="md" active />
+          )}
           <div style={{ minWidth: 0 }}>
             <span className="result-status">Awaiting your review</span>
             <h2>{item.taskTitle}</h2>
             <small className="muted" style={{ fontSize: '0.75rem' }}>
-              Prepared by {agent?.name ?? execution.targetAgentId} · {execution.provider ?? 'Unknown'} / {execution.model ?? 'Unknown'}
+              Prepared by{' '}
+              {canOpenAgent ? (
+                <button
+                  type="button"
+                  className="link-button"
+                  style={{ fontSize: 'inherit', padding: 0 }}
+                  onClick={() => selectAgent(execution.targetAgentId)}
+                >
+                  {agent?.name ?? execution.targetAgentId}
+                </button>
+              ) : (
+                agent?.name ?? execution.targetAgentId
+              )}{' '}
+              · {execution.provider ?? 'Unknown'} / {execution.model ?? 'Unknown'}
+              {linkedTask?.projectId ? (
+                <>
+                  {' '}·{' '}
+                  <Link to={`/projects?id=${encodeURIComponent(linkedTask.projectId)}`}>
+                    {projectTitle(linkedTask.projectId)}
+                  </Link>
+                </>
+              ) : null}
             </small>
           </div>
         </div>
@@ -44,7 +80,7 @@ function ReviewCard({ item }: { item: ResultReviewItem }) {
       </header>
 
       <div className="inbox-review-scroll">
-        {execution.result && <PlanningOutput result={execution.result} compact />}
+        {execution.result && <PlanningOutput result={execution.result} compact={compact} />}
         <details className="result-provenance">
           <summary>Generation evidence &amp; provenance hash</summary>
           <dl>
@@ -118,11 +154,13 @@ function ReviewCard({ item }: { item: ResultReviewItem }) {
 }
 
 export function Inbox() {
+  const { prefs } = useLocalPrefs()
+  const [searchParams] = useSearchParams()
   const { results, system, tasks, approvals, agents, selectTask, refresh } = useAppStore()
   const { refresh: refreshResults } = results
   useEffect(() => { void refreshResults() }, [refreshResults])
 
-  const [selectedExecId, setSelectedExecId] = useState<string>('')
+  const [selectedExecId, setSelectedExecId] = useState<string>(() => searchParams.get('exec') ?? '')
   const selectedItem = results.items.find(i => i.execution.executionId === selectedExecId) ?? results.items[0] ?? null
 
   const completedCount = tasks.filter(t => t.status === 'completed').length
@@ -262,7 +300,11 @@ export function Inbox() {
               <h2>{results.receipt.decision === 'accept' ? 'Result accepted' : results.receipt.decision === 'request_changes' ? 'Correction draft created' : 'Result rejected'}</h2>
               <p>Decision saved {new Date(results.receipt.reviewedAt).toLocaleString()}.</p>
               <div>
-                {results.receipt.artifactId && <Link to="/library">View accepted output in Library →</Link>}
+                {results.receipt.artifactId && (
+                  <Link to={`/library?artifact=${encodeURIComponent(results.receipt.artifactId)}`}>
+                    View accepted output in Library →
+                  </Link>
+                )}
                 {results.receipt.correctionTaskId && <button className="secondary" onClick={() => selectTask(results.receipt!.correctionTaskId!)}>Open correction draft</button>}
               </div>
             </section>
@@ -275,7 +317,7 @@ export function Inbox() {
             </section>
           )}
 
-          {selectedItem && <ReviewCard key={selectedItem.execution.executionId} item={selectedItem} />}
+          {selectedItem && <ReviewCard key={selectedItem.execution.executionId} item={selectedItem} compact={prefs.briefingCompact} />}
         </div>
       </div>
     </div>

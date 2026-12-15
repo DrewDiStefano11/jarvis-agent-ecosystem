@@ -11,6 +11,7 @@ export function workspaceQuestion(input: string) {
   if (/^(daily briefing|give me a( daily)? briefing|summarize (today|work|workspace)|workspace summary|what happened|give me an update)$/.test(query)) return 'briefing'
   if (/^(which agents are active|show (me )?(the )?agents|agent status|who is working)$/.test(query)) return 'agents'
   if (/^(show (me )?(my )?projects|list projects|project status|how are my projects)$/.test(query)) return 'projects'
+  if (/^(show (me )?(my )?(deliverables|artifacts|outputs)|what deliverables are ready|recent outputs|accepted deliverables)$/.test(query)) return 'deliverables'
   if (/^(system health|how is the system|system status|is everything healthy)$/.test(query)) return 'system'
   const match = /^(?:what(?:'s| is) (?:the )?status (?:of|for)|status (?:of|for)|status:|how is) (.+)$/.exec(query)
   if (match?.[1]) return { search: match[1] }
@@ -38,6 +39,6 @@ export function needsClarification(input: string) {
 export function matchesQuestion(task: Pick<Task, 'status' | 'blockedBy'>, question: Exclude<Question, object>) {
   if (question === 'blocked') return task.blockedBy.length > 0
   if (question === 'active') return ['planning', 'in_progress', 'retrying'].includes(task.status)
-  if (question === 'briefing' || question === 'agents' || question === 'projects' || question === 'system') return false
+  if (question === 'briefing' || question === 'agents' || question === 'projects' || question === 'system' || question === 'deliverables') return false
   return task.status === question
 }

@@ -49,6 +49,13 @@ export function Runtime({
   const worker = system?.autonomousWorker
 
   useEffect(() => {
+    const paramTask = searchParams.get('task')
+    if (!lockedTaskId && paramTask && paramTask !== taskId) {
+      setTaskId(paramTask)
+    }
+  }, [lockedTaskId, searchParams, setTaskId, taskId])
+
+  useEffect(() => {
     let active = true
     if (!taskId) return
     request<{ actorId: string; workerActorConfigured: boolean }>(`/api/local-planning/setup?taskId=${encodeURIComponent(taskId)}`)
@@ -215,10 +222,15 @@ export function Runtime({
       {task && (
         <div className="planning-task-context">
           <NavIcon name="tasks" />
-          <div>
+          <div style={{ flex: 1 }}>
             <strong>{task.title}</strong>
             <span><Status value={task.status} />{task.priority} priority</span>
           </div>
+          {standalone && (
+            <button type="button" className="secondary" onClick={() => selectTask(task.id)}>
+              Inspect Task →
+            </button>
+          )}
         </div>
       )}
 

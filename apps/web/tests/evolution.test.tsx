@@ -46,6 +46,9 @@ describe('Evolution trajectory workspace', () => {
     expect(screen.getByText('Proposed · Not Yet Built')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('tab', { name: /ROUTING/i }))
-    expect(screen.getByText('78% mature')).toBeInTheDocument()
+    expect(screen.getByText(/35% mature/i)).toBeInTheDocument()
+    expect(screen.getByText(/Derived from worker & inference metrics/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
+    expect(screen.getByText(/Admitted backlog/i)).toBeInTheDocument()
   })
 })

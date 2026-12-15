@@ -2,7 +2,9 @@ import { isSeededGoal } from '../state/goalProvenance'
 import { Link } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
 import { projectGroups } from '../state/projects'
+import { projectTitle } from '../state/projectVisual'
 import { matchesQuestion, type Question } from '../state/workspaceQuestions'
+import { AgentAvatar } from './AgentAvatar'
 
 const labels: Record<Exclude<Question, object>, string> = {
   completed: 'Completed tasks',
@@ -14,14 +16,16 @@ const labels: Record<Exclude<Question, object>, string> = {
   briefing: 'Workspace briefing',
   agents: 'Workforce status',
   projects: 'Project workspaces',
+  deliverables: 'Accepted deliverables',
   system: 'System health',
 }
 
 export function WorkspaceAnswer({ question, close, projectId }: { question: Question; projectId?: string; close?: () => void }) {
-  const { tasks, approvals, agents, system, selectTask, selectAgent, connection, resyncRequired, error, lastSync } = useAppStore()
+  const { tasks = [], approvals = [], agents = [], results, system, selectTask, selectAgent, connection, resyncRequired, error, lastSync } = useAppStore()
   const stale = connection !== 'connected' || resyncRequired || error
   const scoped = projectId ? tasks.filter(task => task.projectId === projectId) : tasks
   const ids = new Set(scoped.map(task => task.id))
+  const reviewedArtifacts = results?.artifacts ?? []
 
   if (question === 'briefing') {
     const completed = scoped.filter(t => t.status === 'completed').length
@@ -47,8 +51,16 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
         <strong>Loaded demonstration agents · {agents.length}</strong>
         <p>Simulation roles only; runtime identities are configured in Workforce &amp; Planning.</p>
         {agents.slice(0, 5).map(agent => (
-          <button key={agent.id} type="button" onClick={() => { close?.(); selectAgent(agent.id) }}>
-            {agent.name} <small>{agent.role} · {agent.status.replaceAll('_', ' ')}</small>
+          <button
+            key={agent.id}
+            type="button"
+            style={{ display: 'flex', alignItems: 'center', gap: 10 }}
+            onClick={() => { close?.(); selectAgent(agent.id) }}
+          >
+            <AgentAvatar id={agent.id} name={agent.name} size="xs" active={agent.status !== 'idle'} />
+            <span>
+              {agent.name} <small>{agent.role} · {agent.status.replaceAll('_', ' ')}</small>
+            </span>
           </button>
         ))}
         <Link to="/agents" onClick={close}>Open Agents →</Link>
@@ -72,6 +84,21 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
     )
   }
 
+  if (question === 'deliverables') {
+    return (
+      <section className="workspace-answer" aria-live="polite">
+        <strong>Accepted deliverables · {reviewedArtifacts.length}</strong>
+        <p>Verified results accepted from review and indexed in Library.</p>
+        {reviewedArtifacts.slice(0, 5).map(item => (
+          <Link key={item.id} to={'/library?artifact=' + encodeURIComponent(item.id)} onClick={close}>
+            {item.name} · {item.summary} →
+          </Link>
+        ))}
+        <Link to="/library" onClick={close}>Open Library →</Link>
+      </section>
+    )
+  }
+
   if (question === 'system') {
     return (
       <section className="workspace-answer" aria-live="polite">
@@ -91,6 +118,18 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
         item.title.toLowerCase().replaceAll('’', "'").includes(question.search))
       : scoped.filter(item => matchesQuestion(item, question))
 
+  const searchAgents = typeof question === 'object'
+    ? agents.filter(a => a.id.toLowerCase() === question.search || a.name.toLowerCase().includes(question.search) || a.role.toLowerCase().includes(question.search))
+    : []
+  const searchProjects = typeof question === 'object'
+    ? [...projectGroups(tasks).entries()].filter(([key]) => key && (key.toLowerCase().includes(question.search) || projectTitle(key).toLowerCase().includes(question.search)))
+    : []
+  const searchDeliverables = typeof question === 'object'
+    ? reviewedArtifacts.filter(item => item.name.toLowerCase().includes(question.search) || item.summary.toLowerCase().includes(question.search) || item.id.toLowerCase() === question.search)
+    : []
+
+  const hasAnyMatches = records.length > 0 || searchAgents.length > 0 || searchProjects.length > 0 || searchDeliverables.length > 0
+
   return (
     <section className="workspace-answer" aria-live="polite">
       <strong>{projectId && <>{projectId} · </>}{typeof question === 'object' ? 'Matching tasks' : labels[question]} · {records.length}</strong>
@@ -99,7 +138,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
         Loaded records include simulations. {question === 'queued' && 'Saved drafts can be queued without execution.'}{' '}
         {lastSync && !import.meta.env.VITE_SHOWCASE && <>Synced {new Date(lastSync).toLocaleTimeString()}.</>}
       </p>
-      {typeof question === 'object' && !records.length && <p>Try the task ID or part of its title.</p>}
+      {typeof question === 'object' && !hasAnyMatches && <p>Try the task ID or part of its title.</p>}
       {records.length > 5 && <p>Showing five matches. Open the full list for more.</p>}
       {records.slice(0, 5).map(item => (
         <button
@@ -113,6 +152,30 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
           {item.title} <small>{isSeededGoal('taskId' in item ? item.taskId : item.id) && 'Demo · '}{item.status.replaceAll('_', ' ')}</small>
           {typeof question === 'object' && 'statusMessage' in item && <span>{item.statusMessage}</span>}
         </button>
+      ))}
+      {searchAgents.slice(0, 3).map(agent => (
+        <button
+          key={`agent:${agent.id}`}
+          type="button"
+          style={{ display: 'flex', alignItems: 'center', gap: 10 }}
+          onClick={() => {
+            close?.()
+            selectAgent(agent.id)
+          }}
+        >
+          <AgentAvatar id={agent.id} name={agent.name} size="xs" active={agent.status !== 'idle'} />
+          <span>{agent.name} <small>Agent · {agent.role}</small></span>
+        </button>
+      ))}
+      {searchProjects.slice(0, 3).map(([key, items]) => (
+        <Link key={`proj:${key}`} to={'/projects?id=' + encodeURIComponent(key)} onClick={close}>
+          Project: {projectTitle(key)} ({items.length} tasks) →
+        </Link>
+      ))}
+      {searchDeliverables.slice(0, 3).map(item => (
+        <Link key={`deliv:${item.id}`} to={'/library?artifact=' + encodeURIComponent(item.id)} onClick={close}>
+          Deliverable: {item.name} →
+        </Link>
       ))}
       {projectId && scoped.length > 0 && <Link to={'/projects?id=' + encodeURIComponent(projectId)} onClick={close}>Open project →</Link>}
       <Link to={question === 'approvals' ? '/approvals' : '/tasks'} onClick={close}>View all {question === 'approvals' ? 'approvals' : 'tasks'} →</Link>

@@ -1,7 +1,6 @@
 import { useEffect, useId, useMemo, useState, type CSSProperties } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { motion } from 'motion/react'
-import { Activity, Compass, FolderKanban, Hexagon, TrendingUp, Zap, type LucideIcon } from 'lucide-react'
 import { ActionDrawer } from '../components/ActionDrawer'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { NavIcon } from '../components/NavIcon'
@@ -11,6 +10,7 @@ import { TaskCreateForm } from '../components/TaskCreateForm'
 import { useAppStore } from '../state/AppStore'
 import { isSeededGoal } from '../state/goalProvenance'
 import { projectGroups } from '../state/projects'
+import { projectTitle, projectVisual } from '../state/projectVisual'
 import '../styles/projects.css'
 
 const PRIORITY_KEY = 'jarvis.project.priorities.v1'
@@ -37,57 +37,6 @@ const sortOptions = [
 
 const priorityRank: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3 }
 const priorityGlyph: Record<string, string> = { urgent: '↑', high: '↑', medium: '=', low: '↓' }
-
-interface ProjectVisual {
-  color: string
-  glow: string
-  softBg: string
-  icon: LucideIcon
-}
-
-const KNOWN_PROJECT_VISUALS: Record<string, ProjectVisual> = {
-  'jarvis-platform': {
-    color: '#a78bfa',
-    glow: 'rgba(139, 92, 246, 0.48)',
-    softBg: 'rgba(139, 92, 246, 0.16)',
-    icon: Hexagon,
-  },
-  'fitcore-app': {
-    color: '#34d399',
-    glow: 'rgba(16, 185, 129, 0.44)',
-    softBg: 'rgba(16, 185, 129, 0.15)',
-    icon: Activity,
-  },
-  'business-lab': {
-    color: '#fbbf24',
-    glow: 'rgba(245, 158, 11, 0.45)',
-    softBg: 'rgba(245, 158, 11, 0.16)',
-    icon: TrendingUp,
-  },
-  'electrical-ops': {
-    color: '#22d3ee',
-    glow: 'rgba(6, 182, 212, 0.44)',
-    softBg: 'rgba(6, 182, 212, 0.15)',
-    icon: Zap,
-  },
-  research: {
-    color: '#38bdf8',
-    glow: 'rgba(56, 189, 248, 0.44)',
-    softBg: 'rgba(56, 189, 248, 0.15)',
-    icon: Compass,
-  },
-}
-
-const FALLBACK_PROJECT_VISUALS = Object.values(KNOWN_PROJECT_VISUALS)
-
-function projectVisual(key: string): ProjectVisual {
-  const norm = key.trim().toLowerCase()
-  if (norm && KNOWN_PROJECT_VISUALS[norm]) return KNOWN_PROJECT_VISUALS[norm]
-  let hash = 0
-  for (let i = 0; i < norm.length; i += 1) hash = (hash * 31 + norm.charCodeAt(i)) >>> 0
-  const base = FALLBACK_PROJECT_VISUALS[hash % FALLBACK_PROJECT_VISUALS.length]!
-  return { ...base, icon: FolderKanban }
-}
 
 function ProjectRing({
   pct,
@@ -141,7 +90,7 @@ function readPriorityPrefs(): Record<string, string> {
 
 export function Projects() {
   const store = useAppStore()
-  const { tasks, goals, agents, approvals, artifacts, auditEvents, selectTask, selectAgent } = store
+  const { tasks, goals, agents, approvals, artifacts, auditEvents, results, selectTask, selectAgent } = store
   const [params, setParams] = useSearchParams()
   const navigate = useNavigate()
   const [filter, setFilter] = useState('')
@@ -231,7 +180,15 @@ export function Projects() {
     })
 
   const openProjectAsk = () => {
-    window.dispatchEvent(new CustomEvent('jarvis:ask'))
+    window.dispatchEvent(
+      new CustomEvent('jarvis:ask', {
+        detail: {
+          prompt: `Summarize current progress, blockers, and next actions for project "${id || 'Unassigned'}"`,
+          projectId: id || undefined,
+          contextLabel: id ? `Project · ${projectTitle(id)}` : 'Projects Studio',
+        },
+      }),
+    )
   }
 
   const orbitPlanets = useMemo(() => {
@@ -610,12 +567,25 @@ export function Projects() {
                     <div className="capsule-thread-col">
                       <h3>Artifacts ({files.length})</h3>
                       {!files.length && <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No artifacts recorded yet.</p>}
-                      {files.map(file => (
-                        <button key={file.id} type="button" className="projects-activity-row" onClick={() => selectTask(file.taskId)}>
-                          <span><strong>{file.name}</strong><small>{file.summary}</small></span>
-                          <NavIcon name="next" />
-                        </button>
-                      ))}
+                      {files.map(file => {
+                        const reviewedMatch = (results?.artifacts ?? []).find(r => r.taskId === file.taskId || r.id === file.id)
+                        return reviewedMatch ? (
+                          <Link
+                            key={file.id}
+                            to={`/library?artifact=${encodeURIComponent(reviewedMatch.id)}`}
+                            className="projects-activity-row"
+                            style={{ textDecoration: 'none', color: 'inherit' }}
+                          >
+                            <span><strong>{file.name}</strong><small>{file.summary} · Library →</small></span>
+                            <NavIcon name="next" />
+                          </Link>
+                        ) : (
+                          <button key={file.id} type="button" className="projects-activity-row" onClick={() => selectTask(file.taskId)}>
+                            <span><strong>{file.name}</strong><small>{file.summary}</small></span>
+                            <NavIcon name="next" />
+                          </button>
+                        )
+                      })}
                     </div>
                   </div>
                 )}
@@ -631,6 +601,11 @@ export function Projects() {
                 <button type="button" onClick={() => setViewTab('conversations')}>
                   <NavIcon name="file" />Artifacts ({files.length})
                 </button>
+                {id && (
+                  <Link to={`/tasks?project=${encodeURIComponent(id)}`} className="capsule-lab-link">
+                    All Project Tasks →
+                  </Link>
+                )}
                 {id === 'business-lab' && (
                   <Link to="/lab" className="capsule-lab-link">Open Business Lab →</Link>
                 )}
@@ -686,7 +661,7 @@ export function Projects() {
                     <strong>Next decision</strong>
                     <p>{pending[0]?.title}</p>
                   </div>
-                  <Link to="/approvals" className="secondary">Review approval</Link>
+                  <Link to={`/approvals?id=${encodeURIComponent(pending[0]!.id)}`} className="secondary">Review approval</Link>
                 </div>
               ) : blocked.length > 0 ? (
                 <div className="inspector-decision-callout tone-blocked">

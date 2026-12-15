@@ -1,7 +1,9 @@
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, useMemo, useState, type ReactNode } from 'react'
+import { Link, useInRouterContext } from 'react-router-dom'
 import { useReducedMotion } from 'motion/react'
 import type { Agent, Approval, Task, TaskStatus } from '../types/contracts'
 import type { RuntimeIdentity } from '../types/runtime'
+import { projectTitle, projectVisual } from '../state/projectVisual'
 import { AgentAvatar } from './AgentAvatar'
 import { NavIcon } from './NavIcon'
 import { Status } from './Status'
@@ -19,6 +21,17 @@ type Props = {
   stale: boolean; loading: boolean; confirmed?: boolean
   onInspect: (id: string) => void; onRefresh: () => Promise<void>
   onPlan?: (id: string) => void; onCorrect?: (id: string) => void; onApprovals?: () => void
+  onSelectAgent?: (id: string) => void
+  initialAssignment?: string; initialTaskId?: string; initialView?: string
+  projectFilter?: string; projectTitle?: string; onClearProject?: () => void
+}
+
+function SafeIndexLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
+  const inRouter = useInRouterContext()
+  if (!inRouter) {
+    return <a href={to} className={className} onClick={e => e.preventDefault()}>{children}</a>
+  }
+  return <Link to={to} className={className}>{children}</Link>
 }
 
 const statusAccent: Record<string, string> = {
@@ -37,19 +50,23 @@ const statusAccent: Record<string, string> = {
   retrying: '#f472b6',
 }
 
-export function TaskIndex({ tasks, agents, approvals, identities = [], stale, loading, confirmed = true, onInspect, onRefresh, onPlan, onCorrect, onApprovals }: Props) {
+export function TaskIndex({
+  tasks, agents, approvals, identities = [], stale, loading, confirmed = true,
+  onInspect, onRefresh, onPlan, onCorrect, onApprovals, onSelectAgent,
+  initialAssignment, initialTaskId, initialView, projectFilter = '', onClearProject,
+}: Props) {
   const reducedMotion = useReducedMotion()
   const [search, setSearch] = useState('')
-  const [view, setView] = useState('all')
+  const [view, setView] = useState(initialView || 'all')
   const [status, setStatus] = useState('all')
-  const [assignment, setAssignment] = useState('all')
+  const [assignment, setAssignment] = useState(initialAssignment || 'all')
   const [priority, setPriority] = useState('all')
   const [limit, setLimit] = useState(50)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState('')
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [layout, setLayout] = useState<LayoutMode>('list')
-  const [selectedTaskId, setSelectedTaskId] = useState<string>('')
+  const [selectedTaskId, setSelectedTaskId] = useState<string>(initialTaskId || '')
 
   const byTask = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks])
   const byAgent = useMemo(() => new Map(agents.map(agent => [agent.id, agent])), [agents])
@@ -58,20 +75,22 @@ export function TaskIndex({ tasks, agents, approvals, identities = [], stale, lo
   const agentName = (id: string) => byIdentity.get(id)?.display_name ?? byAgent.get(id)?.name ?? id
   const pendingCount = (task: Task) => task.approvalIds.filter(id => byApproval.get(id)?.status === 'pending').length
   const needsAttention = (task: Task) => task.blockedBy.length > 0 || task.status === 'failed' || ['waiting_for_approval', 'under_review', 'revision_requested'].includes(task.status) || pendingCount(task) > 0
-  const assignments = Array.from(new Set([...tasks.flatMap(task => task.assignedAgentIds), ...(assignment === 'all' || assignment === 'unassigned' ? [] : [assignment.slice(6)])])).sort((a, b) => agentName(a).localeCompare(agentName(b)))
+  const assignments = Array.from(new Set([...tasks.flatMap(task => task.assignedAgentIds), ...(assignment === 'all' || assignment === 'unassigned' ? [] : [assignment.startsWith('agent:') ? assignment.slice(6) : assignment])])).sort((a, b) => agentName(a).localeCompare(agentName(b)))
 
   const filtered = tasks.filter(task => {
     const parent = byTask.get(task.parentTaskId ?? '')
+    const matchesProject = !projectFilter || task.projectId === projectFilter
     const matchesView = view === 'all' || (view === 'active' && !terminal.has(task.status)) || (view === 'attention' && needsAttention(task)) || (view === 'blocked' && task.blockedBy.length > 0) || (view === 'approval' && (task.status === 'waiting_for_approval' || pendingCount(task) > 0)) || (view === 'completed' && task.status === 'completed') || (view === 'failed' && ['failed', 'cancelled'].includes(task.status))
-    return matchesView && (status === 'all' || task.status === status) && (priority === 'all' || task.priority === priority) && (assignment === 'all' || (assignment === 'unassigned' ? task.assignedAgentIds.length === 0 : task.assignedAgentIds.includes(assignment.slice(6)))) && [task.title, task.id, task.request, task.result ?? '', task.statusMessage, task.error?.code ?? '', parent?.title ?? '', task.parentTaskId ?? '', ...task.assignedAgentIds.map(agentName), ...task.assignedAgentIds].join(' ').toLowerCase().includes(search.trim().toLowerCase())
+    const assignedNeedle = assignment.startsWith('agent:') ? assignment.slice(6) : assignment
+    return matchesProject && matchesView && (status === 'all' || task.status === status) && (priority === 'all' || task.priority === priority) && (assignment === 'all' || (assignment === 'unassigned' ? task.assignedAgentIds.length === 0 : task.assignedAgentIds.includes(assignedNeedle))) && [task.title, task.id, task.request, task.result ?? '', task.statusMessage, task.error?.code ?? '', parent?.title ?? '', task.parentTaskId ?? '', ...task.assignedAgentIds.map(agentName), ...task.assignedAgentIds].join(' ').toLowerCase().includes(search.trim().toLowerCase())
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
 
   const shown = filtered.slice(0, limit)
   const roots = tasks.filter(task => !task.parentTaskId)
   const pending = approvals.filter(approval => approval.status === 'pending').length
   const filter = (set: (value: string) => void, value: string) => { set(value); setLimit(50) }
-  const reset = () => { setSearch(''); setView('all'); setStatus('all'); setAssignment('all'); setPriority('all'); setLimit(50) }
-  const activeFilterCount = [status, assignment, priority].filter(value => value !== 'all').length
+  const reset = () => { setSearch(''); setView('all'); setStatus('all'); setAssignment('all'); setPriority('all'); onClearProject?.(); setLimit(50) }
+  const activeFilterCount = [status, assignment, priority].filter(value => value !== 'all').length + (projectFilter ? 1 : 0)
 
   const summaries = [
     { label: 'Open requests', count: roots.filter(task => !terminal.has(task.status)).length, detail: 'Root task records', icon: 'tasks', target: 'active' },
@@ -566,7 +585,49 @@ export function TaskIndex({ tasks, agents, approvals, identities = [], stale, lo
                 {(inspectedTask.error || inspectedTask.blockedBy.length > 0) && (
                   <div className="task-insp-alert">
                     <strong>{inspectedTask.error ? `Error: ${inspectedTask.error.code}` : 'Blocked Dependencies'}</strong>
-                    <p>{inspectedTask.error ? inspectedTask.error.message : `Waiting on ${inspectedTask.blockedBy.join(', ')}`}</p>
+                    {inspectedTask.error ? (
+                      <p>{inspectedTask.error.message}</p>
+                    ) : (
+                      <p>
+                        Waiting on{' '}
+                        {inspectedTask.blockedBy.map((id, idx) => {
+                          const blocker = byTask.get(id)
+                          return (
+                            <Fragment key={id}>
+                              {idx > 0 ? ', ' : null}
+                              {blocker ? (
+                                <button type="button" className="link-button" onClick={() => setSelectedTaskId(blocker.id)}>
+                                  {blocker.title}
+                                </button>
+                              ) : (
+                                id
+                              )}
+                            </Fragment>
+                          )
+                        })}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {inspectedTask.projectId && (
+                  <div className="task-insp-block">
+                    <h4>Project</h4>
+                    <SafeIndexLink
+                      to={`/projects?id=${encodeURIComponent(inspectedTask.projectId)}`}
+                      className="task-insp-agent-chip"
+                    >
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 999,
+                          background: projectVisual(inspectedTask.projectId).color,
+                        }}
+                        aria-hidden="true"
+                      />
+                      <span>{projectTitle(inspectedTask.projectId)} →</span>
+                    </SafeIndexLink>
                   </div>
                 )}
 
@@ -574,12 +635,25 @@ export function TaskIndex({ tasks, agents, approvals, identities = [], stale, lo
                   <h4>Assigned Agents</h4>
                   {inspectedTask.assignedAgentIds.length ? (
                     <div className="task-insp-agents">
-                      {inspectedTask.assignedAgentIds.map(id => (
-                        <div key={id} className="task-insp-agent-chip">
-                          <AgentAvatar id={id} name={agentName(id)} size="sm" active={inspectedTask.status === 'in_progress'} />
-                          <span>{agentName(id)}</span>
-                        </div>
-                      ))}
+                      {inspectedTask.assignedAgentIds.map(id =>
+                        onSelectAgent ? (
+                          <button
+                            key={id}
+                            type="button"
+                            className="task-insp-agent-chip"
+                            onClick={() => onSelectAgent(id)}
+                            style={{ cursor: 'pointer' }}
+                          >
+                            <AgentAvatar id={id} name={agentName(id)} size="sm" active={inspectedTask.status === 'in_progress'} />
+                            <span>{agentName(id)}</span>
+                          </button>
+                        ) : (
+                          <div key={id} className="task-insp-agent-chip">
+                            <AgentAvatar id={id} name={agentName(id)} size="sm" active={inspectedTask.status === 'in_progress'} />
+                            <span>{agentName(id)}</span>
+                          </div>
+                        ),
+                      )}
                     </div>
                   ) : (
                     <small className="muted">No agents currently assigned</small>
@@ -622,6 +696,9 @@ export function TaskIndex({ tasks, agents, approvals, identities = [], stale, lo
                 {onCorrect && inspectedCorrectable && (
                   <button type="button" className="secondary" onClick={() => onCorrect(inspectedTask.id)}>Revise</button>
                 )}
+                <SafeIndexLink to={`/memory?node=${encodeURIComponent(`task:${inspectedTask.id}`)}`} className="secondary">
+                  Memory →
+                </SafeIndexLink>
               </footer>
             </>
           ) : (

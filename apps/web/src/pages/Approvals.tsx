@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { useAppStore } from '../state/AppStore'
+import { projectTitle, projectVisual } from '../state/projectVisual'
 import type { Approval } from '../types/contracts'
 import '../styles/approvals.css'
 
@@ -27,15 +28,20 @@ export function Approvals({
   lockedTaskId?: string
 } = {}) {
   const reducedMotion = useReducedMotion()
-  const { approvals, agents, tasks, system, connection, error, loading, resyncRequired, lastSync, action, refresh, selectTask } = useAppStore()
-  const [query, setQuery] = useState(initialQuery)
+  const [searchParams] = useSearchParams()
+  const { approvals = [], agents = [], tasks = [], results, system, connection, error, loading, resyncRequired, lastSync, action, refresh, selectTask, selectAgent } = useAppStore()
+  const urlId = !onOpenPlanning && !lockedTaskId ? (searchParams.get('id') ?? '') : ''
+  const urlQuery = !onOpenPlanning && !lockedTaskId ? (searchParams.get('q') ?? '') : ''
+  const [query, setQuery] = useState(initialQuery || urlQuery)
   const [status, setStatus] = useState('all')
   const [risk, setRisk] = useState('all')
   const [notes, setNotes] = useState<Record<string, string>>({})
   const [message, setMessage] = useState('')
   const [decisionError, setDecisionError] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
-  const [selectedId, setSelectedId] = useState<string>('')
+  const [selectedId, setSelectedId] = useState<string>(urlId)
+  const canOpenAgent = typeof selectAgent === 'function'
+  const reviewQueueCount = results?.items?.length ?? 0
   const pending = useRef(false)
   const latestSync = useRef(lastSync)
   useEffect(() => { latestSync.current = lastSync }, [lastSync])
@@ -253,6 +259,11 @@ export function Approvals({
           </div>
         </div>
         <div className="ap-bar-right">
+          {!onOpenPlanning && reviewQueueCount > 0 && (
+            <Link to="/inbox" className="secondary" style={{ marginRight: 8 }}>
+              Output Reviews ({reviewQueueCount}) →
+            </Link>
+          )}
           {onOpenPlanning ? (
             <button type="button" className="secondary" onClick={onOpenPlanning}>Review workspace authorization</button>
           ) : (
@@ -345,17 +356,47 @@ export function Approvals({
                 </div>
               </div>
 
-              {selectedApproval && (
+              {selectedApproval && (() => {
+                const selectedTaskRecord = tasks.find(t => t.id === selectedApproval.taskId)
+                const projectId = selectedTaskRecord?.projectId ?? null
+                return (
                 <div className="ap-selected-card">
-                  <div className="ap-selected-agent">
-                    <AgentAvatar
-                      id={selectedAgent?.id ?? selectedApproval.requestedByAgentId}
-                      name={selectedAgent?.name ?? selectedApproval.requestedByAgentId}
-                      size="sm"
-                    />
-                    <span>{selectedAgent?.name ?? selectedApproval.requestedByAgentId}</span>
-                  </div>
+                  {canOpenAgent ? (
+                    <button
+                      type="button"
+                      className="ap-selected-agent"
+                      onClick={() => selectAgent(selectedApproval.requestedByAgentId)}
+                      style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', color: 'inherit', width: '100%', textAlign: 'left' }}
+                    >
+                      <AgentAvatar
+                        id={selectedAgent?.id ?? selectedApproval.requestedByAgentId}
+                        name={selectedAgent?.name ?? selectedApproval.requestedByAgentId}
+                        size="sm"
+                      />
+                      <span>{selectedAgent?.name ?? selectedApproval.requestedByAgentId} →</span>
+                    </button>
+                  ) : (
+                    <div className="ap-selected-agent">
+                      <AgentAvatar
+                        id={selectedAgent?.id ?? selectedApproval.requestedByAgentId}
+                        name={selectedAgent?.name ?? selectedApproval.requestedByAgentId}
+                        size="sm"
+                      />
+                      <span>{selectedAgent?.name ?? selectedApproval.requestedByAgentId}</span>
+                    </div>
+                  )}
                   <div className="ap-selected-kv">
+                    {projectId && (
+                      <div>
+                        <small>Project</small>
+                        <Link
+                          to={`/projects?id=${encodeURIComponent(projectId)}`}
+                          style={{ color: projectVisual(projectId).color, textDecoration: 'none', fontWeight: 550 }}
+                        >
+                          {projectTitle(projectId)} →
+                        </Link>
+                      </div>
+                    )}
                     <div>
                       <small>Action classification</small>
                       <strong>{selectedApproval.actionType}</strong>
@@ -374,7 +415,8 @@ export function Approvals({
                     </div>
                   </div>
                 </div>
-              )}
+                )
+              })()}
             </div>
           </aside>
         </div>
