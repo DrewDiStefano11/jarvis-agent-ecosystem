@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { motion } from 'motion/react'
 import { Bot, Cloud, Cpu, Database, Network, Radio, Server, type LucideIcon } from 'lucide-react'
 import { NavIcon } from '../components/NavIcon'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import '../styles/system-health.css'
 
@@ -41,8 +42,10 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
             strokeWidth="5"
             strokeLinecap="round"
             pathLength="100"
-            strokeDasharray={`${safe} 100`}
+            strokeDasharray="100"
+            strokeDashoffset={100 - safe}
             transform="rotate(-90 32 32)"
+            className="sys-gauge-arc"
           />
         </svg>
         <strong>{display}</strong>
@@ -56,6 +59,10 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
 }
 
 export function System() {
+  const reducedMotion =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      : false
   const { system, auditEvents = [], connection, lastSync, error, resyncRequired, action, refresh, selectTask } = useAppStore()
   const [searchParams] = useSearchParams()
   const requestedNode = searchParams.get('node')
@@ -64,6 +71,7 @@ export function System() {
   const [busy, setBusy] = useState(false)
   const controlPending = useRef(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null)
   const [pickedNodeState, setPickedNodeState] = useState<{ param: string | null; id: string }>({
     param: requestedNode,
     id: requestedNode || 'hub',
@@ -263,8 +271,15 @@ export function System() {
 
   const selectedNode = topoNodes.find(n => n.id === selectedNodeId) ?? topoNodes[3]!
   const SelectedNodeIcon = selectedNode.icon
+  const focusNodeId = hoveredNodeId ?? selectedNodeId
 
-  return <div className="system-health-page">
+  return <div className="system-health-page ws-obsidian-shell">
+    <WorkspaceAtmosphereCanvas
+      variant="telemetry"
+      accentHex={system?.emergencyStop ? '#f87171' : '#38bdf8'}
+      secondaryHex="#a78bfa"
+      intensity={system?.emergencyStop ? 0.15 : Math.min(1, ((system?.activeWorkerCount ?? 0) + (slots?.occupiedSlots ?? 0)) / 6)}
+    />
     <header className="sys-command-bar">
       <div className="sys-command-title">
         <div>
@@ -272,7 +287,11 @@ export function System() {
           <h1>System</h1>
         </div>
         <span className={`sys-op-pill ${opTone}`}>
-          <span className="sys-op-dot" aria-hidden="true" />
+          {!system?.emergencyStop && system?.status === 'healthy' && !stale ? (
+            <span className="ws-live-pulse" aria-hidden="true" />
+          ) : (
+            <span className="sys-op-dot" aria-hidden="true" />
+          )}
           {opText}
         </span>
         <div className="sys-inline-meta">
@@ -335,9 +354,9 @@ export function System() {
               </defs>
               <rect width="886" height="276" fill="url(#sysMeshGlow)" />
               {topoEdges.map(edge => {
-                const highlighted = selectedNodeId === edge.from || selectedNodeId === edge.to
+                const highlighted = focusNodeId === edge.from || focusNodeId === edge.to
                 return (
-                  <g key={edge.id}>
+                  <g key={edge.id} style={{ opacity: hoveredNodeId && !highlighted ? 0.24 : 1, transition: 'opacity 160ms ease' }}>
                     <path
                       d={edge.d}
                       fill="none"
@@ -346,7 +365,7 @@ export function System() {
                       strokeOpacity={highlighted ? 0.9 : 0.45}
                       className="sys-mesh-edge"
                     />
-                    {!system?.emergencyStop && (
+                    {!reducedMotion && !system?.emergencyStop && (
                       <circle r={highlighted ? 3.3 : 2.5} fill={edge.color} className="sys-mesh-packet">
                         <animateMotion dur={highlighted ? '2.2s' : '3.6s'} repeatCount="indefinite" path={edge.d} />
                       </circle>
@@ -357,14 +376,17 @@ export function System() {
               {topoNodes.map(node => {
                 const Icon = node.icon
                 const isSelected = selectedNodeId === node.id
+                const isNeighbor = !hoveredNodeId || hoveredNodeId === node.id || topoEdges.some(e => (e.from === hoveredNodeId && e.to === node.id) || (e.to === hoveredNodeId && e.from === node.id))
                 const nodeStyle = { '--node-color': node.color } as CSSProperties
                 return (
-                  <foreignObject key={node.id} x={node.x} y={node.y} width={220} height={58} className="sys-node-fo">
+                  <foreignObject key={node.id} x={node.x} y={node.y} width={220} height={58} className="sys-node-fo" style={{ opacity: isNeighbor ? 1 : 0.45, transition: 'opacity 160ms ease' }}>
                     <button
                       type="button"
                       style={nodeStyle}
                       className={`sys-topo-node${isSelected ? ' is-selected' : ''}`}
                       aria-pressed={isSelected}
+                      onMouseEnter={() => setHoveredNodeId(node.id)}
+                      onMouseLeave={() => setHoveredNodeId(null)}
                       onClick={() => setSelectedNodeId(node.id)}
                     >
                       <span className="sys-topo-icon" aria-hidden="true">

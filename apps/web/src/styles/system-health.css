@@ -7,13 +7,14 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  height: 100%;
-  max-height: 100%;
+  height: calc(100dvh - var(--topbar-h));
+  max-height: calc(100dvh - var(--topbar-h));
   overflow: hidden;
   padding: 12px 18px 0;
-  background:
-    radial-gradient(ellipse 56% 42% at 30% 35%, rgba(124, 58, 237, 0.08), transparent 72%),
-    #06070c;
+  background: #04050a;
+}
+.sys-gauge-arc {
+  transition: stroke-dashoffset 320ms var(--ws-ease, ease);
 }
 .system-health-page p { line-height: 1.5; font-size: 13.5px; }
 .sys-viewport-split {
@@ -45,11 +46,13 @@
   justify-content: space-between;
   gap: 10px 14px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   padding: 10px 16px;
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.92), rgba(11, 12, 21, 0.96));
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 26px rgba(0, 0, 0, 0.28);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 26px rgba(0, 0, 0, 0.34);
 }
 .sys-command-title {
   display: flex;
@@ -172,10 +175,11 @@
 .sys-topology-panel,
 .sys-node-inspector {
   min-width: 0;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.94), rgba(10, 11, 20, 0.98));
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
   border-radius: 16px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 34px rgba(0, 0, 0, 0.32);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 14px 34px rgba(0, 0, 0, 0.34);
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -478,14 +482,18 @@
 .system-health-page .details-grid dt { color:var(--sys-muted); font-size:12px; }
 .system-demo-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:16px; }
 
-@media(max-width:1120px) {
-  .system-health-page { height: auto; max-height: none; overflow: visible; padding: 14px; }
-  .sys-viewport-split { grid-template-columns: minmax(0, 1fr); overflow: visible; }
-  .sys-left-scroll,
-  .sys-right-scroll { overflow: visible; padding-bottom: 18px; }
-  .system-health-layout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media(max-width:1200px) {
+  .sys-gauges-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media(max-width:1160px) {
+  .sys-viewport-split { grid-template-columns: minmax(0, 1.38fr) minmax(280px, 0.96fr); gap: 10px; }
 }
 @media(max-width:960px) {
+  .system-health-page { height: auto; max-height: none; overflow: visible; padding: 10px 12px 72px; }
+  .sys-viewport-split { flex: none; grid-template-columns: minmax(0, 1fr); overflow: visible; }
+  .sys-left-scroll,
+  .sys-right-scroll { flex: none; min-height: auto; overflow: visible; padding-bottom: 18px; }
+  .system-health-layout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sys-gauges-row { grid-template-columns:repeat(2, minmax(0, 1fr)); }
   .sys-obs-split { grid-template-columns:minmax(0, 1fr); }
 }
@@ -495,6 +503,9 @@
   .system-health-controls { grid-row:1; }
   .system-demo-actions button { flex:1 1 120px; }
   .system-health-page .details-grid { grid-template-columns:minmax(0,1fr); }
+}
+@media(max-width:540px) {
+  .sys-gauges-row { grid-template-columns:minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .sys-mesh-packet { display: none; }
