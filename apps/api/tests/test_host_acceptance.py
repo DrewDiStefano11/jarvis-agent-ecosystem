@@ -270,3 +270,37 @@ def test_completed_production_requires_matching_live_evidence(tmp_path, change, 
         task_id="task",
     )
     assert result["status"] == expected
+
+
+@pytest.mark.parametrize("option", ["--runtime-diagnostics", "--discover", "--fixture-controls"])
+@pytest.mark.parametrize("status,code", [("FAIL", 1), ("BLOCKED", 2)])
+def test_requested_preflight_failure_blocks_live_work(tmp_path, monkeypatch, option, status, code):
+    calls = []
+
+    def diagnostic(name, *args):
+        calls.append(name)
+        return {"name": name, "status": status}
+
+    monkeypatch.setattr(host, "run_check", diagnostic)
+    result = host.main(
+        [
+            "--out",
+            str(tmp_path),
+            option,
+            "--local-model",
+            "--model",
+            "installed",
+            "--task-id",
+            "task",
+            "--worker-id",
+            "worker",
+        ]
+    )
+    assert result == code
+    assert len(calls) == 1
+    report = json.loads(next(tmp_path.glob("*/acceptance.json")).read_text())
+    assert report["overall"] == status
+    assert [(item["name"], item["status"]) for item in report["checks"][1:]] == [
+        ("installed-local-evaluation", "BLOCKED"),
+        ("authorized-production-task", "BLOCKED"),
+    ]

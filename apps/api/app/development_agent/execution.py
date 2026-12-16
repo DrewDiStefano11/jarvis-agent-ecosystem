@@ -174,7 +174,14 @@ class DevelopmentExecutor:
                             and (expiry - datetime.now(UTC)).total_seconds() < seconds / 2
                         ):
                             renewals.append(
-                                (root.plan.task_id, worker_id, lease.lease_token, seconds)
+                                (
+                                    actor,
+                                    workspace.id,
+                                    authority,
+                                    dispatch_id,
+                                    root.plan.task_id,
+                                    seconds,
+                                )
                             )
                         continue
                 selected = (workspace.id, authority, root.plan.selection, command_id)
@@ -182,7 +189,7 @@ class DevelopmentExecutor:
         if not self.settings.worker_enabled:
             return None
         for renewal in renewals:
-            self.app.state.task_leases.renew_lease(*renewal)
+            self._renew_waiting(*renewal)
         if selected is None:
             return None
         token = self._worker_dispatch.set(True)
@@ -190,6 +197,26 @@ class DevelopmentExecutor:
             return await self.execute(actor, *selected)
         finally:
             self._worker_dispatch.reset(token)
+
+    def _renew_waiting(self, actor, workspace_id, authority, dispatch_id, task_id, seconds):
+        # The scan may have waited on other native work. Recheck under the lease
+        # write lock so a stale candidate cannot prolong a revoked assignment.
+        def guard(session):
+            self.enabled()
+            root, record = self.dispatches.check_in_session(
+                actor, workspace_id, authority, dispatch_id, session
+            )
+            self.route(root)
+            if not self.settings.worker_enabled or not root.plan.limits.queued_for_worker:
+                refuse("DEVELOPMENT_WORKER_DISABLED")
+            if root.plan.task_id != task_id or record.editing_binding is None:
+                refuse("DEVELOPMENT_RECORD_INVALID")
+            if self.dispatches.remaining_seconds(root) < seconds:
+                refuse("DEVELOPMENT_BUDGET_EXHAUSTED")
+
+        self.app.state.task_leases.renew_lease(
+            task_id, authority.worker_id, authority.lease_token, seconds, commit_guard=guard
+        )
 
     def enabled(self):
         application_settings = getattr(

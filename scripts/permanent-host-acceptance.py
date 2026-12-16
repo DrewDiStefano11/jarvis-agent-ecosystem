@@ -238,7 +238,17 @@ def main(argv: list[str] | None = None) -> int:
                 300,
             )
         )
-    if args.local_model:
+    if args.local_model and any(check["status"] != "PASS" for check in checks):
+        # A requested diagnostic is part of this run's preflight. Preserve
+        # its failure and never advance to live inference or task execution.
+        checks.append(
+            {
+                "name": "installed-local-evaluation",
+                "status": "BLOCKED",
+                "reason": "requested_preflight_not_passing",
+            }
+        )
+    elif args.local_model:
         check = run_check(
             "installed-local-evaluation",
             [
@@ -264,7 +274,8 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
             )
         )
-        if args.task_id and checks[-1]["status"] == "PASS":
+    if args.task_id:
+        if checks[-1]["status"] == "PASS":
             checks.append(
                 run_check(
                     "authorized-production-task",
@@ -293,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 task_id=args.task_id,
             )
-        elif args.task_id:
+        else:
             checks.append(
                 {
                     "name": "authorized-production-task",

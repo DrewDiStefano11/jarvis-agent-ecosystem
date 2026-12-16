@@ -430,6 +430,21 @@ async def test_real_fixture_http_proposal_requires_native_source_approval_and_re
             expiring = datetime.now(UTC) + timedelta(seconds=15)
             with app.state.repository.session_factory.begin() as session:
                 session.get(TaskLeaseRow, admitted.plan.task_id).expires_at = expiring
+            original_renew = app.state.task_leases.renew_lease
+
+            def revoke_before_write(*args, **kwargs):
+                settings.worker_enabled = False
+                return original_renew(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(app.state.task_leases, "renew_lease", revoke_before_write)
+                with pytest.raises(DomainError) as denied:
+                    await service.run_once(authority.worker_id, actor)
+                assert denied.value.code == "DEVELOPMENT_WORKER_DISABLED"
+            with app.state.repository.session_factory() as session:
+                lease = session.get(TaskLeaseRow, admitted.plan.task_id)
+                assert lease.expires_at.replace(tzinfo=UTC) == expiring
+            settings.worker_enabled = True
             assert await service.run_once(authority.worker_id, actor) is None
             with app.state.repository.session_factory() as session:
                 lease = session.get(TaskLeaseRow, admitted.plan.task_id)
