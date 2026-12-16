@@ -3,6 +3,7 @@ import { Link, useInRouterContext } from 'react-router-dom'
 import { ArrowRight, Cpu, Layers, Server, ShieldCheck, Sparkles, Zap } from 'lucide-react'
 import { showcaseProvidersCatalog, type ShowcaseProviderCatalogEntry } from '../api/showcase'
 import { Status } from '../components/Status'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import { textCapabilities } from '../state/useProviderConfigurationState'
 import '../styles/providers.css'
@@ -243,10 +244,15 @@ export function Models() {
   const meanLatencyLabel = inference?.meanRecordedLatencyMs != null
     ? `${Math.round(inference.meanRecordedLatencyMs)} ms`
     : '—'
-  const animatePackets = !isShowcase || Boolean(demoPulse)
+  const animatePackets = (!isShowcase || Boolean(demoPulse)) && !(
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      : false
+  )
 
   return (
-    <div className="providers-workspace">
+    <div className="providers-workspace ws-obsidian-shell">
+      <WorkspaceAtmosphereCanvas variant="telemetry" intensity={0.76} />
       <header className="res-command-bar">
         <div className="res-bar-left">
           <div>
