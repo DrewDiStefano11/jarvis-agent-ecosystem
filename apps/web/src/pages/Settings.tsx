@@ -1,8 +1,9 @@
 import { useState } from 'react'
-import { motion, useReducedMotion } from 'motion/react'
+import { motion } from 'motion/react'
 import { Link } from 'react-router-dom'
 import { NavIcon } from '../components/NavIcon'
 import { SelectMenu } from '../components/SelectMenu'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import { PREFS_KEY, useLocalPrefs, type LocalPrefs } from '../state/preferences'
 import '../styles/settings.css'
@@ -30,9 +31,12 @@ const modeLabels: Record<LocalPrefs['defaultMode'], string> = {
 }
 
 export function Settings() {
-  const reducedMotion = useReducedMotion()
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    : false
   const { system, approvals } = useAppStore()
   const [tab, setTab] = useState<SectionKey>('appearance')
+  const [hoveredStageId, setHoveredStageId] = useState<string | null>(null)
   const { prefs, updatePrefs: savePrefs, resetPrefs } = useLocalPrefs()
   const [savedNotice, setSavedNotice] = useState('')
 
@@ -69,11 +73,12 @@ export function Settings() {
 
   return (
     <motion.div
-      className="settings-workspace"
+      className="settings-workspace ws-obsidian-shell"
       initial={reducedMotion ? undefined : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.22 }}
     >
+      <WorkspaceAtmosphereCanvas variant="aura" intensity={0.25} />
       <header className="set-command-bar">
         <div className="set-bar-left">
           <div>
@@ -81,7 +86,10 @@ export function Settings() {
             <h1>Settings</h1>
           </div>
           <div className="set-bar-pills" aria-label="Governance posture summary">
-            <span className="set-pill is-emerald"><i aria-hidden="true" />$0.00 Ceiling Active</span>
+            <span className="set-pill is-emerald">
+              <i className={!reducedMotion ? 'ws-live-pulse' : undefined} aria-hidden="true" />
+              $0.00 Ceiling Active
+            </span>
             <span className={`set-pill ${emergencyActive ? 'is-bad' : 'is-warn'}`}>
               <i aria-hidden="true" />
               {emergencyActive ? 'Emergency Stop ACTIVE' : 'Standby Guardrails'}
@@ -332,6 +340,13 @@ export function Settings() {
                   <pattern id="setGrid" width="22" height="22" patternUnits="userSpaceOnUse">
                     <path d="M 22 0 L 0 0 0 22" fill="none" stroke="rgba(167,139,250,0.07)" strokeWidth="1" />
                   </pattern>
+                  <filter id="setNodeGlow" x="-20%" y="-20%" width="140%" height="140%">
+                    <feGaussianBlur stdDeviation="2.4" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
                 </defs>
                 <rect width="340" height="310" fill="url(#setGrid)" pointerEvents="none" />
 
@@ -369,11 +384,24 @@ export function Settings() {
 
                 {diagramNodes.map(node => {
                   const isActive = tab === node.section
+                  const isHovered = hoveredStageId === node.id
+                  const scopeTag = node.id === 'composer' ? 'LOCAL' : 'ENFORCED'
                   return (
                     <g
                       key={node.id}
                       className="set-svg-node"
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Inspect governance stage ${node.label}`}
                       onClick={() => setTab(node.section)}
+                      onMouseEnter={() => setHoveredStageId(node.id)}
+                      onMouseLeave={() => setHoveredStageId(null)}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          setTab(node.section)
+                        }
+                      }}
                     >
                       <rect
                         x="30"
@@ -381,9 +409,10 @@ export function Settings() {
                         width="264"
                         height="44"
                         rx="10"
-                        fill={isActive ? 'rgba(32, 25, 62, 0.96)' : 'rgba(13, 14, 24, 0.94)'}
-                        stroke={isActive ? node.accent : 'rgba(255, 255, 255, 0.14)'}
-                        strokeWidth={isActive ? 1.6 : 1}
+                        fill={isActive ? 'rgba(32, 25, 62, 0.96)' : isHovered ? 'rgba(20, 21, 36, 0.96)' : 'rgba(13, 14, 24, 0.94)'}
+                        stroke={isActive || isHovered ? node.accent : 'rgba(255, 255, 255, 0.14)'}
+                        strokeWidth={isActive ? 1.6 : isHovered ? 1.35 : 1}
+                        filter={isActive || isHovered ? 'url(#setNodeGlow)' : undefined}
                       />
                       <circle cx="48" cy={node.y + 22} r="4.5" fill={node.accent} pointerEvents="none" />
                       <text
@@ -404,6 +433,18 @@ export function Settings() {
                         pointerEvents="none"
                       >
                         {node.meta}
+                      </text>
+                      <text
+                        x="284"
+                        y={node.y + 25}
+                        textAnchor="end"
+                        fill={scopeTag === 'LOCAL' ? '#c4b5fd' : '#6ee7b7'}
+                        fontSize="8.2"
+                        fontWeight="650"
+                        fontFamily="var(--font-mono)"
+                        pointerEvents="none"
+                      >
+                        {scopeTag}
                       </text>
                     </g>
                   )
