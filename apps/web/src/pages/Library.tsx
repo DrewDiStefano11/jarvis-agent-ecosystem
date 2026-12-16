@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { motion, useReducedMotion } from 'motion/react'
+import { motion } from 'motion/react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { PlanningOutput } from '../components/PlanningOutput'
 import { SelectMenu } from '../components/SelectMenu'
 import { useLocalPrefs } from '../state/preferences'
@@ -25,7 +26,9 @@ function formatTimestamp(iso: string) {
 
 export function Library() {
   const { prefs } = useLocalPrefs()
-  const reducedMotion = useReducedMotion()
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    : false
   const [searchParams] = useSearchParams()
   const { results, selectTask, selectAgent, tasks, agents } = useAppStore()
   const { preview, refresh } = results
@@ -75,11 +78,12 @@ export function Library() {
 
   return (
     <motion.div
-      className="library-workspace"
+      className="library-workspace ws-obsidian-shell"
       initial={reducedMotion ? undefined : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.22 }}
     >
+      <WorkspaceAtmosphereCanvas variant="aura" intensity={0.72} />
       <header className="lib-command-bar">
         <div className="lib-bar-left">
           <div>
@@ -87,7 +91,10 @@ export function Library() {
             <h1>Library</h1>
           </div>
           <div className="lib-pill-strip" aria-label="Library archive summary">
-            <span className="lib-summary-pill is-emerald"><i aria-hidden="true" />{results.artifacts.length} Verified</span>
+            <span className="lib-summary-pill is-emerald">
+              <i className={results.artifacts.length > 0 && !reducedMotion ? 'ws-live-pulse' : undefined} aria-hidden="true" />
+              {results.artifacts.length} Verified
+            </span>
             <span className="lib-summary-pill">{mdCount} MD</span>
             <span className="lib-summary-pill">{jsonCount} JSON</span>
             <span className="lib-summary-pill">SHA-256</span>
