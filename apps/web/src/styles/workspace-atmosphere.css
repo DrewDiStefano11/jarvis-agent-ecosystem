@@ -1,0 +1,108 @@
+/* Shared Living Obsidian Environment & Motion Tokens */
+:root {
+  --ws-ease: cubic-bezier(0.2, 0, 0, 1);
+  --ws-fast: 160ms;
+  --ws-med: 260ms;
+  --ws-obsidian: #04050a;
+  --ws-panel-glass: rgba(13, 15, 25, 0.78);
+  --ws-panel-elevated: rgba(18, 20, 34, 0.86);
+  --ws-border-subtle: rgba(255, 255, 255, 0.085);
+  --ws-border-active: rgba(167, 139, 250, 0.42);
+  --ws-border-cyan: rgba(56, 189, 248, 0.34);
+}
+
+.ws-obsidian-shell {
+  position: relative;
+  isolation: isolate;
+  background: var(--ws-obsidian);
+}
+
+.ws-obsidian-shell > *:not(.ws-atmosphere-wrap) {
+  position: relative;
+  z-index: 1;
+}
+
+.ws-atmosphere-wrap {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.ws-atmosphere-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.ws-glass-panel {
+  background: var(--ws-panel-glass);
+  border: 1px solid var(--ws-border-subtle);
+  border-radius: 13px;
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  transition:
+    border-color var(--ws-fast) var(--ws-ease),
+    background-color var(--ws-fast) var(--ws-ease),
+    box-shadow var(--ws-med) var(--ws-ease);
+}
+
+.ws-glass-panel:hover {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.ws-live-pulse {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.75);
+  animation: wsLivePulse 2.4s ease-in-out infinite;
+}
+
+.ws-live-pulse.is-violet {
+  background: #a78bfa;
+  box-shadow: 0 0 8px rgba(167, 139, 250, 0.75);
+}
+
+.ws-live-pulse.is-amber {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.75);
+}
+
+.ws-live-pulse.is-cyan {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+}
+
+@keyframes wsLivePulse {
+  0%, 100% {
+    opacity: 0.75;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.25);
+  }
+}
+
+/* Guarantee 320px topbar wrap without horizontal overflow across obsidian tabs */
+@media (max-width: 380px) {
+  .mission-shell:has(.ws-obsidian-shell) .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 52px;
+    padding-block: 6px;
+    gap: 6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ws-live-pulse,
+  .ws-glass-panel {
+    animation: none !important;
+    transition: none !important;
+  }
+}
