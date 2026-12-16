@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { ShieldAlert } from 'lucide-react'
+import { motion, useReducedMotion } from 'motion/react'
+import { CheckCircle2, ShieldAlert } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { PlanningOutput } from '../components/PlanningOutput'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useLocalPrefs } from '../state/preferences'
 import { useAppStore } from '../state/AppStore'
 import { projectTitle } from '../state/projectVisual'
@@ -154,6 +156,8 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
 }
 
 export function Inbox() {
+  const reducedMotion = useReducedMotion()
+  const ringGradId = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const { prefs } = useLocalPrefs()
   const [searchParams] = useSearchParams()
   const { results, system, tasks, approvals, agents, selectTask, refresh } = useAppStore()
@@ -170,7 +174,18 @@ export function Inbox() {
   const totalRatio = tasks.length ? Math.round((completedCount / tasks.length) * 100) : 0
 
   return (
-    <div className="inbox-workspace">
+    <motion.div
+      className="inbox-workspace ws-obsidian-shell"
+      initial={reducedMotion ? undefined : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.22 }}
+    >
+      <WorkspaceAtmosphereCanvas
+        variant="aura"
+        accentHex={results.items.length > 0 ? '#a78bfa' : '#34d399'}
+        secondaryHex="#38bdf8"
+        intensity={Math.min(1, (results.items.length + activeCount) / 8)}
+      />
       <header className="inbox-command-bar">
         <div className="inbox-bar-left">
           <div>
@@ -178,7 +193,7 @@ export function Inbox() {
             <h1>Inbox</h1>
           </div>
           <span className="inbox-pulse-pill">
-            <i aria-hidden="true" />
+            {results.items.length > 0 ? <span className="ws-live-pulse is-violet" aria-hidden="true" /> : <i aria-hidden="true" />}
             {results.items.length} Pending Reviews · {pendingApprovals} Action Approvals · {totalRatio}% Done
           </span>
         </div>
@@ -197,20 +212,28 @@ export function Inbox() {
         <aside className="inbox-left-rail" aria-label="Briefing pulse and triage queue">
           <section className="inbox-briefing-card" aria-label="Workspace briefing">
             <div className="inbox-briefing-top">
-              <div className="inbox-donut" style={{ width: 46, height: 46 }} title={`${totalRatio}% of loaded tasks completed`}>
+              <div className="inbox-donut" style={{ width: 48, height: 48 }} title={`${totalRatio}% of loaded tasks completed`}>
                 <svg viewBox="0 0 48 48" aria-hidden="true">
+                  <defs>
+                    <linearGradient id={`${ringGradId}-inbox`} x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" stopColor="#34d399" />
+                      <stop offset="100%" stopColor="#38bdf8" />
+                    </linearGradient>
+                  </defs>
                   <circle cx="24" cy="24" r="19" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="4.2" />
                   <circle
                     cx="24"
                     cy="24"
                     r="19"
                     fill="none"
-                    stroke="#34d399"
+                    stroke={`url(#${ringGradId}-inbox)`}
                     strokeWidth="4.2"
                     strokeLinecap="round"
                     pathLength="100"
-                    strokeDasharray={`${totalRatio} 100`}
+                    strokeDasharray="100"
+                    strokeDashoffset={100 - totalRatio}
                     transform="rotate(-90 24 24)"
+                    className="inbox-donut-arc"
                   />
                 </svg>
                 <strong style={{ fontSize: '0.72rem' }}>{totalRatio}%</strong>
@@ -310,16 +333,17 @@ export function Inbox() {
             </section>
           )}
           {results.actorId && !results.loading && !results.items.length && !results.error && (
-            <section className="results-empty">
+            <section className="results-empty inbox-empty-card">
+              <CheckCircle2 size={28} color="#34d399" aria-hidden="true" />
               <h2>You’re up to date</h2>
               <p>No saved planning results are currently awaiting your review.</p>
-              <Link to="/work">View work →</Link>
+              <Link to="/work" className="secondary">View work →</Link>
             </section>
           )}
 
           {selectedItem && <ReviewCard key={selectedItem.execution.executionId} item={selectedItem} compact={prefs.briefingCompact} />}
         </div>
       </div>
-    </div>
+    </motion.div>
   )
 }

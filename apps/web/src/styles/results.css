@@ -306,10 +306,7 @@
   gap: 12px;
   padding: 12px 18px 14px;
   color: var(--text);
-  background:
-    radial-gradient(ellipse 56% 42% at 28% 36%, rgba(124, 58, 237, 0.1), transparent 72%),
-    radial-gradient(ellipse 40% 34% at 78% 72%, rgba(52, 211, 153, 0.06), transparent 68%),
-    #06070c;
+  background: #04050a;
 }
 
 .inbox-command-bar {
@@ -319,12 +316,25 @@
   gap: 8px 12px;
   flex-wrap: wrap;
   flex-shrink: 0;
-  padding: 8px 14px;
+  padding: 9px 14px;
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.92), rgba(11, 12, 21, 0.96));
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px rgba(0, 0, 0, 0.28);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.34);
 }
+.inbox-donut-arc {
+  transition: stroke-dashoffset 320ms var(--ws-ease, ease);
+}
+.inbox-empty-card {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 36px 22px;
+}
+.inbox-empty-card h2 { margin: 0; }
+.inbox-empty-card p { margin: 0; color: var(--muted); }
 
 .inbox-bar-left {
   display: flex;
@@ -593,10 +603,27 @@
   color: var(--text);
 }
 
-@media (max-width: 1120px) {
-  .inbox-workspace { height: auto; max-height: none; overflow: visible; }
-  .inbox-workspace-grid { grid-template-columns: minmax(0, 1fr); }
-  .inbox-decision-dock { padding-right: 18px; }
+@media (max-width: 1160px) {
+  .inbox-workspace-grid { grid-template-columns: minmax(256px, 0.78fr) minmax(0, 1.55fr); gap: 10px; }
+}
+@media (max-width: 960px) {
+  .inbox-workspace { height: auto; max-height: none; overflow: visible; padding: 10px 12px 72px; }
+  .inbox-bar-left, .inbox-bar-actions, .inbox-approvals-card { flex-wrap: wrap; }
+  .inbox-pulse-pill { white-space: normal; }
+  .inbox-workspace-grid { flex: none; grid-template-columns: minmax(0, 1fr); }
+  .inbox-left-rail,
+  .inbox-queue-box,
+  .inbox-queue-scroll,
+  .inbox-detail-stage,
+  .inbox-review-shell,
+  .inbox-workspace .result-review-card.inbox-review-shell,
+  .inbox-review-scroll {
+    flex: none;
+    height: auto;
+    min-height: auto;
+    overflow: visible;
+  }
+  .inbox-decision-dock { padding: 12px 16px 14px; }
 }
 
 /* Full-Viewport Verified Artifact & Knowledge Library Studio */
