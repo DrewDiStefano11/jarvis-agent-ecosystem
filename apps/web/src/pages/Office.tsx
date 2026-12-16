@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
 import { Status } from '../components/Status'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { OfficeViewport } from '../office-reference/components/office/OfficeViewport'
 import { LiveOfficeLayer } from '../components/LiveOfficeLayer'
 import { loadFloor1CandidateOverlay, FLOOR1_CANDIDATE_LAYER_CONTROLS } from '../office-reference/office/floor1/candidateReview'
@@ -59,9 +60,23 @@ export function Office() {
     if (id?.startsWith('identity:')) setIdentityId(id.slice('identity:'.length))
     else if (id && snapshot?.catalog.stations.some(station => station.id === id)) setStationId(id)
   }
-  return <>
-    <header className="page-title"><div><p className="eyebrow">AI workforce · Floor 1</p><h1>Operations floor</h1><p>Explore the original office and inspect the workforce reported by the Hub.</p></div><Status value={connection}/></header>
-    <div className="hub-office-layout"><section className="hub-office-scene" aria-label="Interactive office">
+  return (
+    <div className="office-workspace ws-obsidian-shell">
+      <WorkspaceAtmosphereCanvas variant="aura" intensity={0.3} />
+      <header className="office-command-bar">
+        <div className="office-bar-left">
+          <div>
+            <p className="eyebrow">AI workforce · Floor 1</p>
+            <h1>Operations floor</h1>
+          </div>
+          <span className="office-scale-pill">{Math.round(transform.scale * 100)}% zoom · Floor 1</span>
+        </div>
+        <div className="office-bar-right">
+          <span className="office-subtitle">Explore the original office and inspect the workforce reported by the Hub.</span>
+          <Status value={connection} />
+        </div>
+      </header>
+      <div className="hub-office-layout"><section className="hub-office-scene" aria-label="Interactive office">
       <OfficeViewport active document={document} debug={false} reviewMode={candidate} selectedId={selected} hoveredId={hovered} visibleLayers={layers} onSelect={selectOffice} onHover={setHovered} onPointerOfficePoint={ignorePointer} onTransformChange={setTransform} focusRequest={focus}>{snapshot && <LiveOfficeLayer snapshot={snapshot} selectedId={selected} onSelect={selectOffice}/>}</OfficeViewport>
       <div className="office-caption"><span>Floor 1 · {Math.round(transform.scale * 100)}% · drag to pan, scroll or pinch to zoom</span><label><input type="checkbox" checked={candidate} onChange={event => { setCandidate(event.target.checked); setSelected(null); setError('') }}/> Inspect candidate geometry</label></div>
       {candidate && <section className="panel"><h2>Unverified floor registration</h2><p>The full candidate floor is not approved for live navigation. Measured registration and collision checks support only the six stations in the live office controls; other geometry remains under review.</p><div className="chips">{FLOOR1_CANDIDATE_LAYER_CONTROLS.map(control => <label key={control.category}><input type="checkbox" checked={layers.has(control.layer)} onChange={() => setLayers(previous => { const next = new Set(previous); if (next.has(control.layer)) next.delete(control.layer); else next.add(control.layer); return next })}/>{control.label}</label>)}</div><label>Inspect region<select value={selected ?? ''} onChange={event => setSelected(event.target.value || null)}><option value="">Select region</option>{floor.entities.filter(item => layers.has(item.sourceLayer)).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>{entity && <div><h3>{entity.name}</h3><p>{entity.type.replaceAll('_', ' ')} · {entity.accessState ? `Access: ${entity.accessState}` : 'Candidate position'}</p>{entity.seatPriority && <p>Seat priority: {entity.seatPriority === 'yellow' ? 'priority' : 'standard'}</p>}<button className="secondary" onClick={() => setFocus(value => value + 1)}>Focus selected region</button></div>}</section>}
@@ -85,5 +100,6 @@ export function Office() {
       {runtime.actorId && <><h3>Selected identity’s runtime view</h3>{runtime.runs.map(run => <button key={run.specification.run_id} onClick={() => selectTask(run.specification.task_id)}>{tasks.find(task => task.id === run.specification.task_id)?.title ?? run.specification.task_id}<Status value={run.state}/></button>)}</>}
       <details><summary>Simulation workforce ({agents.length})</summary><p>These agents belong to the persisted demonstration workflow.</p>{agents.map(agent => <button className="office-workforce-agent" key={agent.id} onClick={() => selectAgent(agent.id)}><strong>{agent.name}</strong><Status value={agent.status}/><small>{agent.statusMessage}</small></button>)}</details>
     </aside></div>
-  </>
+    </div>
+  )
 }

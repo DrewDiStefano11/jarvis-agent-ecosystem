@@ -1,9 +1,77 @@
 
-.hub-office-layout { display:grid;grid-template-columns:minmax(0,1fr) 350px;gap:24px;align-items:start }
-.hub-office-scene { min-width:0; display:flex; flex-direction:column; gap:16px; }
-.office-viewport-shell { border:1px solid var(--border,#303947);border-radius:12px;overflow:hidden;background:#030507; flex-grow:1; box-shadow:0 8px 32px rgba(0,0,0,0.4) }
-.viewport-controls { display:flex;gap:8px;padding:12px;background:#0f1521; border-bottom:1px solid var(--border,#303947); }
-.office-viewport { position:relative;height:clamp(400px,70vh,900px);overflow:hidden;touch-action:none;cursor:grab }
+/* Full-Viewport Obsidian Operations Floor */
+.office-workspace {
+  height: calc(100dvh - var(--topbar-h));
+  max-height: calc(100dvh - var(--topbar-h));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 18px 14px;
+  color: var(--text);
+  background: #04050a;
+}
+
+.office-command-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border-radius: 14px;
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.34);
+}
+.office-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.office-bar-left .eyebrow { margin: 0; font-size: 0.61rem; }
+.office-bar-left h1 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+.office-scale-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(139, 92, 246, 0.12);
+  border: 1px solid rgba(167, 139, 250, 0.28);
+  color: #ddd6fe;
+  font-size: 0.69rem;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.office-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.office-subtitle {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.hub-office-layout { flex:1 1 0; min-height:0; display:grid; grid-template-columns:minmax(0,1fr) 336px; gap:14px; align-items:stretch }
+.hub-office-scene { min-width:0; min-height:0; display:flex; flex-direction:column; gap:8px; }
+.office-viewport-shell { border:1px solid rgba(255,255,255,0.085); border-radius:16px; overflow:hidden; background:#030507; flex:1 1 0; min-height:0; display:flex; flex-direction:column; box-shadow:0 16px 40px rgba(0,0,0,0.42) }
+.viewport-controls { display:flex; gap:8px; flex-wrap:wrap; flex-shrink:0; padding:10px 12px; background:rgba(13,15,25,0.9); border-bottom:1px solid rgba(255,255,255,0.08); }
+.office-viewport { position:relative; flex:1 1 0; min-height:0; height:auto; overflow:hidden; touch-action:none; cursor:grab }
 .office-viewport:active { cursor:grabbing }
 .office-surface { position:absolute;top:0;left:0;width:8192px;height:5460px;transform-origin:0 0;will-change:transform }
 .office-background { position:absolute;inset:0;width:8192px;height:5460px;max-width:none;image-rendering:pixelated;user-select:none;pointer-events:none }
@@ -14,18 +82,26 @@
 .office-overlay-label { fill:white;font-size:44px;paint-order:stroke;stroke:#000;stroke-width:8px;pointer-events:none }
 .asset-status { position:absolute;inset:auto 16px 16px;padding:12px;background:#111d2e;border-radius:8px;overflow-wrap:anywhere }
 .asset-status--error { color:#ffa6a6 }
-.office-caption { display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:0 4px;font-size:13px;color:#8a99af }
+.office-caption { display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;flex-shrink:0;padding:0 4px;font-size:12.5px;color:var(--muted) }
 .office-caption label,.hub-office-scene .chips label { display:flex;gap:6px;align-items:center }
-.office-workforce { max-height:85vh;overflow:auto; background:var(--surface-1); border:1px solid var(--border); border-radius:12px; padding:20px; box-shadow:0 4px 16px rgba(0,0,0,0.2) }
-.office-workforce h2 { font-size:1.1rem; margin:0 0 16px 0; padding-bottom:12px; border-bottom:1px solid var(--border) }
+.office-workforce { min-width:0; min-height:0; height:100%; max-height:none; overflow-y:auto; background:rgba(13,15,25,0.78); backdrop-filter:blur(10px); border:1px solid rgba(255,255,255,0.085); border-radius:16px; padding:15px 16px 68px; box-shadow:inset 0 1px 0 rgba(255,255,255,0.05), 0 14px 36px rgba(0,0,0,0.36) }
+.office-workforce h2 { font-size:1rem; margin:0 0 12px 0; padding-bottom:10px; border-bottom:1px solid rgba(255,255,255,0.08) }
 .office-workforce button { display:block;width:100%;text-align:left;margin:8px 0 }
 .office-workforce-agent small { display:block }
-.office-workforce details { margin-top:20px }
+.office-workforce details { margin-top:16px }
 .hub-office-scene select { max-width:100% }
-@media(max-width:1100px) { .hub-office-layout { grid-template-columns:1fr }.office-workforce { max-height:none } }
+@media(max-width:1180px) { .hub-office-layout { grid-template-columns:minmax(0,1fr) 292px; gap:10px } }
+@media(max-width:960px) {
+  .office-workspace { height:auto; max-height:none; overflow:visible; padding:10px 12px 72px }
+  .hub-office-layout { flex:none; grid-template-columns:minmax(0,1fr) }
+  .hub-office-scene, .office-viewport-shell { flex:none }
+  .office-viewport { flex:none; height:360px; min-height:300px }
+  .office-workforce { height:auto; overflow:visible; padding-bottom:18px }
+  .office-subtitle { display:none }
+}
 @media(prefers-reduced-motion:reduce) { .office-surface { will-change:auto } }
 
-.viewport-controls button,.office-workforce button { padding:9px 13px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text); transition:all 0.15s ease }
+.viewport-controls button,.office-workforce button { padding:8px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text); transition:all 0.15s ease }
 .viewport-controls button:hover,.office-workforce button:hover { border-color:var(--accent); background:var(--surface-3) }
 .office-workforce button .status { display:block;margin-top:5px }
 @media(max-width:600px) { .office-viewport { height:auto;min-height:300px;aspect-ratio:8192/5460 }.viewport-controls { gap:6px;flex-wrap:wrap }.viewport-controls button { padding:8px 10px } }
