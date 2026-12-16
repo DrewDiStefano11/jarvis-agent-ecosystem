@@ -1,4 +1,4 @@
-"""Explicit fixed-endpoint Groq metadata access, never inference or eligibility evidence."""
+"""Explicit fixed-endpoint provider metadata access, never inference or eligibility evidence."""
 
 import asyncio
 import json
@@ -29,70 +29,119 @@ def _profile(service, actor, session, name, revision, expected_digest=None):
     return result
 
 
-async def _catalog(client, credential):
+async def _get(client, url, headers, maximum):
     async with client.stream(
         "GET",
-        "https://api.groq.com/openai/v1/models",
-        headers={
-            "Authorization": f"Bearer {credential.get_secret_value()}",
-            "Accept": "application/json",
-            "Accept-Encoding": "identity",
-        },
+        url,
+        headers={**headers, "Accept": "application/json", "Accept-Encoding": "identity"},
         timeout=5,
         follow_redirects=False,
     ) as response:
         if response.status_code in {401, 403}:
-            return "authentication_failed", []
+            return "authentication_failed", None
         if response.status_code == 429:
-            return "rate_limited", []
+            return "rate_limited", None
         if response.status_code != 200:
-            return "unavailable", []
+            return "unavailable", None
         if response.headers.get("content-encoding", "identity").lower() != "identity":
-            return "invalid_catalog", []
+            return "invalid_catalog", None
         body = bytearray()
         async for chunk in response.aiter_bytes():
-            if len(body) + len(chunk) > 262144:
-                return "invalid_catalog", []
+            if len(body) + len(chunk) > maximum:
+                return "invalid_catalog", None
             body.extend(chunk)
-    decoded = json.loads(body)
-    records = decoded.get("data") if isinstance(decoded, dict) else None
-    if not isinstance(records, list) or len(records) > 256:
+    data = json.loads(body)
+    return (None, data) if isinstance(data, dict) else ("invalid_catalog", None)
+
+
+async def _catalog(client, credential, configuration=None, guard=None):
+    integration = configuration.integration if configuration else "groq"
+    secret = credential.get_secret_value() if credential else None
+    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+    field, key, maximum = "data", "id", 262144
+    if integration == "ollama":
+        url = "http://127.0.0.1:11434/api/tags"
+        field, key = "models", "name"
+        headers = {}
+    elif integration == "groq":
+        url = "https://api.groq.com/openai/v1/models"
+    elif integration == "gemini":
+        url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+        headers = {"x-goog-api-key": secret}
+        field, key, maximum = "models", "name", 2097152
+    elif integration == "cloudflare":
+        account = configuration.cloudflare_account_id or (
+            configuration.allowance.account_id if configuration.allowance else ""
+        )
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", account):
+            raise DomainError(
+                "MODEL_ACCOUNT_REQUIRED", "Save the Cloudflare account ID first.", 409
+            )
+        url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/models/search?task=Text%20Generation"
+        field, key, maximum = "result", "name", 2097152
+    elif integration == "openrouter":
+        # Public listings alone never authenticate a key.
+        state, info = await _get(client, "https://openrouter.ai/api/v1/key", headers, 65536)
+        if state:
+            return state, []
+        if not isinstance(info.get("data"), dict) or not info["data"]:
+            return "invalid_catalog", []
+        guard()
+        url = "https://openrouter.ai/api/v1/models"
+        headers, maximum = {}, 4194304
+    else:
+        raise DomainError("MODEL_METADATA_UNSUPPORTED", "No catalog for this provider.", 409)
+    state, decoded = await _get(client, url, headers, maximum)
+    if state:
+        return state, []
+    records = decoded.get(field)
+    if (
+        not isinstance(records, list)
+        or len(records) > (2048 if integration == "openrouter" else 256)
+        or (integration == "cloudflare" and decoded.get("success") is not True)
+    ):
         return "invalid_catalog", []
-    models = []
+    models = set()
     for record in records:
-        model = record.get("id") if isinstance(record, dict) else None
-        if (
-            not isinstance(model, str)
-            or not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model)
-            or credential.get_secret_value() in model
-        ):
+        model = record.get(key) if isinstance(record, dict) else None
+        if not isinstance(model, str) or (secret and secret in model):
+            return "invalid_catalog", []
+        if integration == "openrouter" and not model.endswith(":free"):
+            continue
+        if integration == "gemini":
+            if not model.startswith("models/") or "generateContent" not in record.get(
+                "supportedGenerationMethods", []
+            ):
+                continue
+            model = model.removeprefix("models/")
+        if integration == "ollama" and model.casefold().endswith(("-cloud", ":cloud")):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model):
             return "invalid_catalog", []
         validate_safe_identifier(model)
-        models.append(model)
-    return "catalog_confirmed", sorted(set(models))
+        models.add(model)
+    if len(models) > 256:
+        return "invalid_catalog", []
+    return "catalog_confirmed", sorted(models)
 
 
-async def check_groq_metadata(service, actor, name, revision, *, client=None):
+async def check_metadata(service, actor, name, revision, *, client=None):
     check_id = uuid4().hex
     with service.app.state.task_leases._write() as session:
         row, configuration = _profile(service, actor, session, name, revision)
-        if configuration.integration != "groq":
-            raise DomainError(
-                "MODEL_METADATA_UNSUPPORTED",
-                "Metadata checking is currently implemented for Groq only.",
-                409,
-            )
-        if not row.encrypted_credential:
-            raise DomainError(
-                "MODEL_CREDENTIAL_UNAVAILABLE", "Store a protected credential first.", 409
-            )
-        credential = unprotect(row.encrypted_credential)
+        credential = None
+        if configuration.integration != "ollama":
+            if not row.encrypted_credential:
+                raise DomainError(
+                    "MODEL_CREDENTIAL_UNAVAILABLE", "Store a protected credential first.", 409
+                )
+            credential = unprotect(row.encrypted_credential)
         expected_digest = row.private_digest
         selected_model = configuration.selected_model
         service.app.state.task_leases._add_event(
             session,
             "model.provider.metadata_requested",
-            "Operator requested Groq model metadata",
+            "Operator requested provider model metadata",
             actor_identity_id=actor.actor_id,
             payload={"checkId": check_id, "providerName": name, "profileRevision": revision},
         )
@@ -104,14 +153,18 @@ async def check_groq_metadata(service, actor, name, revision, *, client=None):
     if owned:
         client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5)
     try:
-        async with asyncio.timeout(8):
+
+        def guard():
             with service.repository.sessions() as session:
                 _profile(service, actor, session, name, revision, expected_digest)
+
+        async with asyncio.timeout(8):
+            guard()
             try:
-                state, models = await _catalog(client, credential)
+                state, models = await _catalog(client, credential, configuration, guard)
             except httpx.HTTPError:
                 state, models = "unavailable", []
-            except (ValueError, RecursionError):
+            except (TypeError, ValueError, RecursionError):
                 state, models = "invalid_catalog", []
     except (TimeoutError, OSError):
         state, models = "unavailable", []
@@ -130,7 +183,7 @@ async def check_groq_metadata(service, actor, name, revision, *, client=None):
         service.app.state.task_leases._add_event(
             session,
             "model.provider.metadata_completed",
-            "Groq model metadata check completed",
+            "Provider model metadata check completed",
             actor_identity_id=actor.actor_id,
             payload={
                 "checkId": check_id,
@@ -138,7 +191,12 @@ async def check_groq_metadata(service, actor, name, revision, *, client=None):
                 "profileRevision": revision,
                 "status": state,
                 "modelCount": len(models),
+                "exactModelAvailable": result.exact_model_available,
             },
         )
     service.app.state.repository.refresh_event_cursor()
     return result
+
+
+# Retain the original internal import for existing callers.
+check_groq_metadata = check_metadata

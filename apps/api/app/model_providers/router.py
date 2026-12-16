@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -20,7 +21,11 @@ from app.model_providers.errors import (
     MalformedProviderResponseError,
     ModelProviderError,
     ProviderExecutionDisabledError,
+    ProviderUnavailableError,
     QuotaExhaustedError,
+    RateLimitError,
+    RequestTimeoutError,
+    TransientProviderError,
     UnknownProviderError,
 )
 from app.model_providers.registry import ProviderRegistry
@@ -104,7 +109,11 @@ class ModelRouter:
         *,
         model_assignments: dict[str, dict[str, str]] | None = None,
         capacity=None,
+        profiles=None,
     ) -> None:
+        self.profiles = profiles or {}
+        self.cooldowns = {}
+        self.failure_counts = {}
         self.capacity = capacity
         self.registry = registry
         self.retry = retry
@@ -121,6 +130,26 @@ class ModelRouter:
             if stage_assignment is not None and stage_assignment in provider.capabilities
             else None
         )
+        profile = self.profiles.get(provider.name)
+        if (
+            profile
+            and not stage_assignment
+            and capability in (None, ModelCapability.CHAT, ModelCapability.TEXT_GENERATION)
+        ):
+            preference = profile.routing_preference
+            preferred = {
+                "coding": ModelCapability.CODE_GENERATION,
+                "reasoning": ModelCapability.REASONING,
+            }.get(preference)
+            if (
+                preference == "conserve"
+                and not request.tools
+                and not request.output_schema
+                and self._size(request) <= 2048
+            ):
+                preferred = ModelCapability.TEXT_GENERATION
+            if preferred in provider.capabilities:
+                assigned_model = assignments.get(preferred.value)
         return (
             requirements.preferred_model
             or request.model
@@ -129,6 +158,47 @@ class ModelRouter:
             or assignments.get("")
             or provider.default_model
         )
+
+    @staticmethod
+    def _size(request):
+        # Conservative routing estimate, never recorded as provider usage.
+        return len(request.model_dump_json(exclude_none=True).encode()) + (
+            request.max_output_tokens or 0
+        )
+
+    def _fits(self, provider, request, requirements):
+        if self.cooldowns.get(provider.name, 0) > monotonic():
+            return False
+        if request.required_capability and request.required_capability not in provider.capabilities:
+            return False
+        # Direct planning uses schemas as hints and validates returned text.
+        # Fallback must not silently downgrade an expected structured response.
+        if (
+            requirements.allow_fallback
+            and request.output_schema
+            and ModelCapability.STRUCTURED_OUTPUT not in provider.capabilities
+        ):
+            return False
+        profile = self.profiles.get(provider.name)
+        if not profile:
+            return True
+        if not profile.enabled:
+            return False
+        if profile.output_limit and (
+            not request.max_output_tokens or request.max_output_tokens > profile.output_limit
+        ):
+            return False
+        if profile.context_limit and (
+            not request.max_output_tokens or self._size(request) > profile.context_limit
+        ):
+            return False
+        if (
+            requirements.requested_provider
+            and requirements.requested_provider != provider.name
+            and not profile.allow_as_fallback
+        ):
+            return False
+        return True
 
     async def eligible(
         self,
@@ -147,7 +217,8 @@ class ModelRouter:
         candidates = [
             provider
             for provider in providers
-            if (capability is None or capability in provider.capabilities)
+            if self._fits(provider, request, requirements)
+            and (capability is None or capability in provider.capabilities)
             and (not request.tools or ModelCapability.TOOL_CALLING in provider.capabilities)
             and (
                 requirements.provider_allowlist is None
@@ -166,8 +237,11 @@ class ModelRouter:
         available: list[ModelProvider] = []
         for provider in candidates:
             effective_model = self.effective_model(provider, request, requirements)
-            known = await provider.model_available(effective_model)
-            if known is not False:
+            try:
+                known = await provider.model_available(effective_model)
+            except ModelProviderError:
+                continue
+            if known is True or (known is None and provider.name not in self.profiles):
                 available.append(provider)
 
         if requirements.requested_provider and not requirements.allow_fallback:
@@ -176,8 +250,29 @@ class ModelRouter:
                     "explicitly requested provider is not eligible",
                     provider=requirements.requested_provider,
                 )
+        if (
+            not requirements.requested_provider
+            and len(available) > 1
+            and all(
+                p.name in self.profiles
+                and self.profiles[p.name].routing_preference == "reliability"
+                for p in available
+            )
+        ):
+            available.sort(
+                key=lambda p: (self.profiles[p.name].priority, health[p.name].latency_ms or 0)
+            )
         if requirements.prefer_local and not requirements.requested_provider:
             available.sort(key=lambda provider: not provider.is_local)
+        if not requirements.requested_provider and available:
+            available = [
+                available[0],
+                *(
+                    p
+                    for p in available[1:]
+                    if p.name not in self.profiles or self.profiles[p.name].allow_as_fallback
+                ),
+            ]
         return available
 
     async def execute(
@@ -258,11 +353,13 @@ class ModelRouter:
                 return await physical()
 
             try:
+                profile = self.profiles.get(provider.name)
                 response = await self.retry.execute(
                     dispatch,
                     request=routed_request,
                     budget=tracker,
                     provider_name=provider.name,
+                    attempt_limit=profile.request_limit if profile else None,
                 )
                 if response.provider != provider.name:
                     raise MalformedProviderResponseError(
@@ -276,6 +373,7 @@ class ModelRouter:
                 response.estimated_cost_usd = tracker.record(response)
                 if not provider.is_local and hasattr(provider, "free_eligible"):
                     response.estimated_cost_usd = 0
+                self.failure_counts.pop(provider.name, None)
                 response.routing_metadata = {
                     "selected_provider": provider.name,
                     "selected_model": response.model,
@@ -295,6 +393,21 @@ class ModelRouter:
                 )
                 return response
             except ModelProviderError as exc:
+                if isinstance(exc, RateLimitError):
+                    self.cooldowns[provider.name] = max(
+                        self.cooldowns.get(provider.name, 0),
+                        monotonic() + max(1, exc.retry_after_seconds or 1),
+                    )
+                if isinstance(
+                    exc, (ProviderUnavailableError, RequestTimeoutError, TransientProviderError)
+                ):
+                    failures_in_row = min(8, self.failure_counts.get(provider.name, 0) + 1)
+                    self.failure_counts[provider.name] = failures_in_row
+                    if failures_in_row >= 3:
+                        self.cooldowns[provider.name] = max(
+                            self.cooldowns.get(provider.name, 0),
+                            monotonic() + min(120, 5 * 2 ** (failures_in_row - 3)),
+                        )
                 failures.append(exc.category.value)
                 logger.info(
                     "model request failed provider=%s model=%s category=%s "

@@ -60,8 +60,10 @@ class RetryExecutor:
         request: ModelExecutionRequest,
         budget: BudgetTracker,
         provider_name: str | None = None,
+        attempt_limit: int | None = None,
     ) -> T:
-        for attempt in range(1, self.policy.maximum_attempts + 1):
+        maximum = min(attempt_limit or self.policy.maximum_attempts, self.policy.maximum_attempts)
+        for attempt in range(1, maximum + 1):
             budget.before_attempt(request, provider=provider_name)
             try:
                 return await operation()
@@ -75,7 +77,7 @@ class RetryExecutor:
                     ),
                 ):
                     budget.fail_closed_after_ambiguous_attempt(request, provider=provider_name)
-                if not exc.retryable or attempt >= self.policy.maximum_attempts:
+                if not exc.retryable or attempt >= maximum:
                     logger.info(
                         "model retry stopped provider=%s model=%s category=%s attempt=%s "
                         "task_id=%s correlation_id=%s",
@@ -98,6 +100,12 @@ class RetryExecutor:
                         request.task_id,
                         request.correlation_id,
                     )
+                    raise
+                # A local wait ceiling cannot shorten a provider's Retry-After.
+                if (
+                    exc.retry_after_seconds is not None
+                    and exc.retry_after_seconds > self.policy.maximum_backoff_seconds
+                ):
                     raise
                 delay = self.policy.delay(attempt, exc.retry_after_seconds)
                 logger.info(

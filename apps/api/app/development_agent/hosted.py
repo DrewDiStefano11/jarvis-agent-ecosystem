@@ -83,6 +83,7 @@ def build_verified_router(settings, existing, application_settings):
         ProviderRegistry([selected]),
         RetryExecutor(RetryPolicy(maximum_attempts=1)),
         capacity=existing.capacity,
+        profiles=existing.profiles,
     )
 
 

@@ -55,6 +55,7 @@ class OllamaProvider(ProviderBase):
         keep_alive: str | None = None,
         execution_mode: str = "disabled",
         client: httpx.AsyncClient | None = None,
+        configuration_guard=None,
     ) -> None:
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ProviderConfigurationError("provider name must contain 1 to 120 characters")
@@ -85,8 +86,11 @@ class OllamaProvider(ProviderBase):
         self.keep_alive = keep_alive
         self.execution_mode = execution_mode
         self._client = client
+        self.configuration_guard = configuration_guard
 
     def _client_or_new(self) -> tuple[httpx.AsyncClient, bool]:
+        if self.configuration_guard is not None and not self.configuration_guard():
+            raise ProviderExecutionDisabledError("Local provider configuration changed")
         if self._client is not None:
             return self._client, False
         return (

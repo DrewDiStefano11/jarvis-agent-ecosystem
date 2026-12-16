@@ -1,6 +1,6 @@
 """Fenced operator writes; no model calls, activation or secret-bearing events."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
 from sqlalchemy import select
@@ -14,6 +14,7 @@ from app.models.provider_configuration import (
     ProviderProfileConfiguration,
     ProviderProfileView,
     SaveProviderProfile,
+    UsageView,
 )
 from app.provider_configuration.protection import protect, unprotect
 from app.provider_configuration.repository import (
@@ -59,10 +60,72 @@ class ProviderConfigurationService:
         else:
             require_allowance(grant, model)
 
+    def usage(self, configuration):
+        grant = configuration.allowance
+        if not grant:
+            return None
+        now = datetime.now(UTC)
+        if grant.integration != "groq":
+            from app.model_providers.free_capacity import (
+                FreeCapacityRepository,
+                bucket_key,
+                window_key,
+            )
+
+            for entry in FreeCapacityRepository(self.repository.sessions).snapshot():
+                if (
+                    entry["bucket"] == bucket_key(grant)
+                    and entry["window"] == window_key(grant)
+                    and now < grant.resets_at
+                ):
+                    return UsageView(
+                        remaining_requests=entry["remaining_requests"], resets_at=grant.resets_at
+                    )
+            return None
+        from app.provider_configuration.groq_repository import rate_scope
+
+        store = self.app.state.groq_capacity.repository
+        with store.sessions() as session:
+            try:
+                _, state = store.rate(
+                    session, rate_scope(grant.account_id, configuration.selected_model)
+                )
+            except DomainError as error:
+                if error.code == "GROQ_CAPACITY_UNINITIALIZED":
+                    return None
+                raise
+            recent = [
+                r
+                for r in state.reservations.values()
+                if now - timedelta(days=1) < r.created_at <= now
+            ]
+            return UsageView(
+                requests_24h=len(recent),
+                reported_tokens_24h=sum(r.actual_tokens or 0 for r in recent),
+                unmeasured_requests=sum(r.actual_tokens is None for r in recent),
+                blocked_until=state.blocked_until
+                if state.blocked_until and state.blocked_until > now
+                else None,
+                remaining_requests=state.remote_rpd_remaining
+                if not state.unknown_provider_capacity
+                and state.remote_rpd_reset
+                and state.remote_rpd_reset > now
+                else None,
+                resets_at=state.remote_rpd_reset,
+            )
+
     def view(self, row, configuration):
         matches = False
         credential_fingerprint = None
-        if not row.encrypted_credential:
+        if configuration.integration == "ollama":
+            state = (
+                "disabled"
+                if not configuration.enabled
+                else "activation_required"
+                if self.app.state.settings.model_execution_mode == "disabled"
+                else "configured"
+            )
+        elif not row.encrypted_credential:
             state = "credential_required"
         else:
             try:
@@ -101,7 +164,23 @@ class ProviderConfigurationService:
                                 )
                             ):
                                 state = "capacity_unavailable"
+        with self.repository.sessions() as session:
+            verified = session.scalar(
+                select(AuditEventRow.timestamp)
+                .where(
+                    AuditEventRow.event_type == "model.provider.metadata_completed",
+                    AuditEventRow.payload["payload"]["providerName"].as_string()
+                    == row.provider_name,
+                    AuditEventRow.payload["payload"]["profileRevision"].as_integer()
+                    == row.revision,
+                    AuditEventRow.payload["payload"]["exactModelAvailable"].as_boolean().is_(True),
+                )
+                .order_by(AuditEventRow.sequence_number.desc())
+                .limit(1)
+            )
         return ProviderProfileView(
+            last_verified_at=verified.replace(tzinfo=UTC) if verified else None,
+            usage=self.usage(configuration) if matches else None,
             **configuration.model_dump(exclude={"allowance"}),
             revision=row.revision,
             credential_configured=bool(row.encrypted_credential),
@@ -139,12 +218,20 @@ class ProviderConfigurationService:
             names = self.repository.names(session)
             settings = self.app.state.settings
             legacy = settings.parsed_free_allowances()
-            if body.provider_name in {
-                settings.model_ollama_name,
-                settings.model_openai_compatible_name,
-            } or any(
-                grant.provider == body.provider_name and grant.integration in {"codex", "chatgpt"}
-                for grant in legacy
+            if existing and existing[1].integration != body.integration:
+                raise DomainError(
+                    "MODEL_INTEGRATION_CHANGED",
+                    "Create a separate profile for a different integration.",
+                    409,
+                )
+            if (
+                (body.integration == "ollama") != (body.provider_name == settings.model_ollama_name)
+                or body.provider_name == settings.model_openai_compatible_name
+                or any(
+                    grant.provider == body.provider_name
+                    and grant.integration in {"codex", "chatgpt"}
+                    for grant in legacy
+                )
             ):
                 raise DomainError(
                     "MODEL_CONFIGURATION_RESERVED_PROVIDER",
@@ -161,9 +248,9 @@ class ProviderConfigurationService:
                 if name != body.provider_name:
                     _, other = self.repository.read(session, name)
                     profiles[name] = other
-                    if other.enabled:
+                    if other.enabled and other.integration != "ollama":
                         effective[name] = other.allowance
-            if configuration.enabled:
+            if configuration.enabled and configuration.integration != "ollama":
                 effective[body.provider_name] = configuration.allowance
             try:
                 from app.provider_configuration.bootstrap import ProviderRuntimeControls
@@ -197,7 +284,7 @@ class ProviderConfigurationService:
                 encrypted = None
             elif body.api_key is not None:
                 encrypted = protect(body.api_key)
-            if configuration.enabled:
+            if configuration.enabled and configuration.integration != "ollama":
                 if not encrypted:
                     raise DomainError(
                         "MODEL_CREDENTIAL_UNAVAILABLE", "A protected credential is required.", 409

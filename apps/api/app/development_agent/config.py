@@ -113,11 +113,13 @@ def build_development_router(settings, local_router, application_settings=None):
         keep_alive=original.keep_alive,
         execution_mode="local_only",
         client=original._client,
+        configuration_guard=original.configuration_guard,
     )
     return ModelRouter(
         ProviderRegistry([selected]),
         RetryExecutor(RetryPolicy(maximum_attempts=1)),
         capacity=local_router.capacity,
+        profiles=local_router.profiles,
     )
 
 

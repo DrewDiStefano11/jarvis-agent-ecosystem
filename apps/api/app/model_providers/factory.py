@@ -34,6 +34,9 @@ def build_provider_registry(
         providers.append(
             OllamaProvider(
                 name=settings.model_ollama_name,
+                configuration_guard=(lambda: configuration_guard(settings.model_ollama_name))
+                if configuration_guard
+                else None,
                 base_url=str(settings.model_ollama_base_url).rstrip("/"),
                 default_model=settings.model_ollama_model,
                 timeout_seconds=settings.model_ollama_timeout_seconds,
@@ -127,6 +130,7 @@ def build_model_router(
     configuration_guard=None,
     model_assignments=None,
     groq_capacity=None,
+    profiles=None,
 ) -> ModelRouter:
     retry = RetryExecutor(
         RetryPolicy(
@@ -160,6 +164,7 @@ def build_model_router(
         retry,
         model_assignments=model_assignments,
         capacity=capacity,
+        profiles=profiles,
     )
 
 

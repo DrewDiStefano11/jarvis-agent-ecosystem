@@ -429,6 +429,7 @@ def create_app(
         credential_resolver=provider_configuration.resolve,
         configuration_guard=provider_configuration.live,
         model_assignments=provider_configuration.assignments(),
+        profiles=provider_configuration.profiles,
         groq_capacity=app.state.groq_capacity,
     )
     app.state.model_execution_repository = ModelExecutionRepository(

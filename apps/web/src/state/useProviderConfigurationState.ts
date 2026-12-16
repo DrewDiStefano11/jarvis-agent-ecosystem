@@ -3,13 +3,17 @@ import { request } from '../api/client'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
 export interface ProviderProfile {
-  provider_name: string; integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare'
+  provider_name: string; integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare' | 'ollama'
   selected_model: string; priority: number; model_assignments: Partial<Record<typeof textCapabilities[number], string>>
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
+  request_limit?: number | null; context_limit?: number | null; output_limit?: number | null; allow_as_fallback?: boolean
+  last_verified_at?: string | null; cloudflare_account_id?: string | null; routing_preference?: string
+  usage?: { remaining_requests?: number | null; resets_at?: string | null; blocked_until?: string | null
+    requests_24h?: number | null; reported_tokens_24h?: number | null; unmeasured_requests?: number | null } | null
   credential_fingerprint?: string | null
 }
 export interface ProviderConfiguration {
-  profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
+  local_provider?: string; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
   cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'unavailable'
 }
 export interface ProviderMetadata {
@@ -55,17 +59,21 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
   }, [selectActor])
   const saveProvider = useCallback(async (body: unknown) => {
     await request<ProviderProfile>('/api/model-configuration/profiles', {
-      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
+      method: 'POST', redirect: 'error', cache: 'no-store', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
     })
     if (currentActor.current === actorId) await refreshProviders()
   }, [actorId, refreshProviders])
   const checkMetadata = useCallback(async (provider: string, revision: number) => {
+    setCatalog(null)
     const ticket = generation.current
     const result = await request<ProviderMetadata>(`/api/model-configuration/profiles/${encodeURIComponent(provider)}/metadata`, {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({ expected_revision: revision }),
     })
-    if (ticket === generation.current && currentActor.current === actorId) setCatalog({ actorId, result })
-  }, [actorId])
+    if (ticket === generation.current && currentActor.current === actorId) {
+      setCatalog({ actorId, result })
+      await refreshProviders()
+    }
+  }, [actorId, refreshProviders])
   const prepareGroqAcceptance = useCallback(async (body: unknown) => {
     const result = await request<GroqAcceptance>('/api/model-configuration/groq/acceptance/prepare', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),

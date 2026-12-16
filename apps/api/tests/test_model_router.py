@@ -640,3 +640,114 @@ def test_factory_defaults_pricing_and_stable_priority() -> None:
     assert build_model_pricing(settings)[
         ("openai-compatible", "m")
     ].output_per_million_usd == Decimal("2.0")
+
+
+async def test_profile_limits_and_conservation_before_health():
+    from app.models.provider_configuration import ProviderProfileConfiguration
+
+    provider = FakeProvider(
+        "local", capabilities=frozenset({ModelCapability.CHAT, ModelCapability.TEXT_GENERATION})
+    )
+    profile = ProviderProfileConfiguration(
+        provider_name="local",
+        integration="ollama",
+        enabled=True,
+        selected_model="qwen3.5:4b",
+        context_limit=2048,
+        output_limit=128,
+        routing_preference="conserve",
+    )
+    router = ModelRouter(
+        ProviderRegistry([provider]),
+        RetryExecutor(RetryPolicy(maximum_attempts=1)),
+        profiles={"local": profile},
+        model_assignments={"local": {"text_generation": "gemma3:270m"}},
+    )
+    requirements = RoutingRequirements(required_capability=ModelCapability.CHAT)
+    for request in [
+        ModelExecutionRequest(prompt="x" * 2048, max_output_tokens=1),
+        ModelExecutionRequest(prompt="x", max_output_tokens=129),
+        ModelExecutionRequest(
+            prompt="x", required_capability=ModelCapability.CODE_GENERATION, max_output_tokens=1
+        ),
+    ]:
+        assert await router.eligible(request, requirements) == []
+    assert provider.health_calls == 0
+    response = await router.execute(
+        request=ModelExecutionRequest(prompt="brief", max_output_tokens=64),
+        requirements=requirements,
+        budget=TaskBudget(maximum_requests=1),
+    )
+    assert response.model == "gemma3:270m"
+
+
+async def test_retry_after_longer_than_wait_budget_cools_provider_and_recovers(monkeypatch):
+    from app.model_providers.errors import RateLimitError
+
+    clock = [10]
+    monkeypatch.setattr("app.model_providers.router.monotonic", lambda: clock[0])
+    first = FakeProvider("first", results=[RateLimitError("limited", retry_after_seconds=60)])
+    backup = FakeProvider("backup")
+    router = ModelRouter(
+        ProviderRegistry([first, backup]),
+        RetryExecutor(RetryPolicy(maximum_attempts=3, maximum_backoff_seconds=1)),
+    )
+    req = ModelExecutionRequest(prompt="bounded")
+    rules = RoutingRequirements(allow_fallback=True, maximum_fallbacks=1)
+    result = await router.execute(
+        request=req, requirements=rules, budget=TaskBudget(maximum_requests=3)
+    )
+    assert result.provider == "backup" and len(first.execute_calls) == 1
+    assert await router.eligible(req, rules) == [backup]
+    clock[0] += 60
+    assert await router.eligible(req, rules) == [first, backup]
+
+
+async def test_failure_circuit_recovers_with_one_attempt_per_call(monkeypatch):
+    from app.models.provider_configuration import ProviderProfileConfiguration
+
+    now = [0]
+    monkeypatch.setattr("app.model_providers.router.monotonic", lambda: now[0])
+    provider = FakeProvider(
+        "local", results=[ProviderUnavailableError("offline") for _ in range(3)]
+    )
+    profile = ProviderProfileConfiguration(
+        provider_name="local",
+        integration="ollama",
+        enabled=True,
+        selected_model="qwen3.5:4b",
+        request_limit=1,
+    )
+    router = ModelRouter(
+        ProviderRegistry([provider]),
+        RetryExecutor(RetryPolicy(maximum_attempts=3)),
+        profiles={"local": profile},
+    )
+    req = ModelExecutionRequest(prompt="brief")
+    rules = RoutingRequirements()
+    for _ in range(3):
+        with pytest.raises(ProviderUnavailableError):
+            await router.execute(
+                request=req, requirements=rules, budget=TaskBudget(maximum_requests=3)
+            )
+    assert len(provider.execute_calls) == 3
+    assert await router.eligible(req, rules) == []
+    now[0] += 6
+    assert await router.eligible(req, rules) == [provider]
+    assert (
+        await router.execute(request=req, requirements=rules, budget=TaskBudget())
+    ).provider == "local"
+    assert not router.failure_counts
+
+
+def test_retry_after_http_date_is_bounded():
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    import httpx
+
+    from app.model_providers.http import retry_after
+
+    date = format_datetime(datetime.now(UTC) + timedelta(minutes=2), usegmt=True)
+    assert 115 <= retry_after(httpx.Response(429, headers={"Retry-After": date})) <= 120
+    assert retry_after(httpx.Response(429, headers={"Retry-After": "nan"})) is None

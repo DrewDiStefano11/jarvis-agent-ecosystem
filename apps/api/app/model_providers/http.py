@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import ipaddress
+import math
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -50,8 +53,12 @@ def retry_after(response: httpx.Response, *, maximum: float = 300) -> float | No
     try:
         parsed = float(value)
     except ValueError:
-        return None
-    return min(maximum, max(0.0, parsed))
+        try:
+            target = parsedate_to_datetime(value)
+            parsed = (target - datetime.now(UTC)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return min(maximum, max(0.0, parsed)) if math.isfinite(parsed) else None
 
 
 def safe_error_signals(response: httpx.Response) -> tuple[str, ...]:

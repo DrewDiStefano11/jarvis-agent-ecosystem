@@ -35,7 +35,7 @@ class ProviderConfigurationSnapshot:
                         continue
                     self.versions[name] = (row.revision, row.private_digest)
                     self.profiles[name] = configuration
-                    if configuration.enabled:
+                    if configuration.enabled and configuration.integration != "ollama":
                         grants[name] = configuration.allowance
         except SQLAlchemyError:
             self.available = False
@@ -97,6 +97,11 @@ def configuration_settings(bootstrap, controls, grants, profiles):
     values["JARVIS_MODEL_FREE_ALLOWANCES_JSON"] = json.dumps(
         [grant.model_dump(mode="json") for grant in grants]
     )
+    local = profiles.get(bootstrap.model_ollama_name)
+    if local and local.integration == "ollama":
+        values["JARVIS_MODEL_OLLAMA_ENABLED"] = local.enabled
+        values["JARVIS_MODEL_OLLAMA_MODEL"] = local.selected_model
+        values["JARVIS_MODEL_OLLAMA_BASE_URL"] = "http://127.0.0.1:11434"
     preferred = [
         item.provider_name
         for item in sorted(profiles.values(), key=lambda item: (item.priority, item.provider_name))

@@ -523,3 +523,152 @@ async def test_provider_rechecks_revocation_after_http_client_preparation():
         with pytest.raises(ProviderExecutionDisabledError):
             await provider.execute(ModelExecutionRequest(prompt="do not send"))
         assert revoked
+
+
+@pytest.mark.parametrize(
+    "integration,model,reply",
+    [
+        ("cloudflare", "@cf/test/model", {"success": True, "result": [{"name": "@cf/test/model"}]}),
+        (
+            "gemini",
+            "gemini-fixture",
+            {
+                "models": [
+                    {
+                        "name": "models/gemini-fixture",
+                        "supportedGenerationMethods": ["generateContent"],
+                    }
+                ]
+            },
+        ),
+        (
+            "openrouter",
+            "test/model:free",
+            {"data": [{"id": "test/model:free"}, {"id": "test/paid"}]},
+        ),
+        ("ollama", "qwen3.5:4b", {"models": [{"name": "qwen3.5:4b"}, {"name": "other:cloud"}]}),
+    ],
+)
+async def test_private_catalogs_use_fixed_authority(profile_app, integration, model, reply):
+    import httpx
+
+    from app.provider_configuration.metadata import check_metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    local = integration == "ollama"
+    service.save(
+        actor,
+        draft(
+            provider_name=integration,
+            integration=integration,
+            selected_model=model,
+            cloudflare_account_id="a" * 32 if integration == "cloudflare" else None,
+            api_key=None if local else SECRET,
+        ),
+    )
+    assert service.list(actor)[0].last_verified_at is None
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.method == "GET" and SECRET not in str(request.url)
+        assert (
+            request.url.host
+            == {
+                "groq": "api.groq.com",
+                "cloudflare": "api.cloudflare.com",
+                "gemini": "generativelanguage.googleapis.com",
+                "openrouter": "openrouter.ai",
+                "ollama": "127.0.0.1",
+            }[integration]
+        )
+        if local or request.url.path == "/api/v1/models":
+            assert "Authorization" not in request.headers
+        elif integration == "gemini":
+            assert request.headers["x-goog-api-key"] == SECRET
+        else:
+            assert request.headers["Authorization"] == "Bearer " + SECRET
+        if request.url.path == "/api/v1/key":
+            return httpx.Response(200, json={"data": {"label": SECRET}})
+        return httpx.Response(200, json=reply)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await check_metadata(service, actor, integration, 1, client=client)
+    assert result.models == [model] and result.exact_model_available
+    assert len(calls) == (2 if integration == "openrouter" else 1)
+    assert SECRET not in result.model_dump_json()
+    current = service.list(actor)[0]
+    assert current.last_verified_at and not current.enabled
+    service.save(
+        actor,
+        draft(
+            provider_name=integration,
+            integration=integration,
+            selected_model=model,
+            api_key=None,
+            expected_revision=1,
+            clear_credential=not local,
+        ),
+    )
+    updated = service.list(actor)[0]
+    assert updated.last_verified_at is None and not updated.credential_configured
+
+
+def test_saved_key_cannot_move_to_another_integration(profile_app):
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    service.save(actor, draft())
+    with pytest.raises(DomainError) as caught:
+        service.save(actor, draft(integration="gemini", api_key=None, expected_revision=1))
+    assert caught.value.code == "MODEL_INTEGRATION_CHANGED"
+    assert service.list(actor)[0].revision == 1
+
+
+@pytest.mark.parametrize(
+    "model", ["qwen3.5:4b", "qwen3.5:0.8b", "qwen2.5-coder:0.5b", "gemma3:270m"]
+)
+def test_local_profile_restart_and_stale_router_revocation(profile_app, model, monkeypatch):
+    from app.model_providers.errors import ProviderExecutionDisabledError
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    values = dict(integration="ollama", provider_name="ollama", api_key=None, selected_model=model)
+    service.save(actor, draft(**values, enabled=True))
+    monkeypatch.setenv("JARVIS_MODEL_EXECUTION_MODE", "local_only")
+    restarted = create_app(database_url=app.state.settings.database_url)
+    try:
+        provider = restarted.state.model_router.registry.get("ollama")
+        assert (
+            provider.is_local and provider.default_model == model and provider.configuration_guard()
+        )
+        service.save(actor, draft(**values, expected_revision=1))
+        with pytest.raises(ProviderExecutionDisabledError):
+            provider._client_or_new()
+    finally:
+        restarted.state.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"selected_model": "all-minilm"},
+        {"selected_model": "unsafe:cloud"},
+        {"api_key": SECRET},
+        {"base_url": "https://example.com"},
+        {"cloudflare_account_id": "../bad"},
+    ],
+)
+def test_ollama_rejects_embedding_cloud_credential_and_endpoint(changes):
+    with pytest.raises(ValidationError):
+        draft(
+            **(
+                dict(
+                    integration="ollama",
+                    provider_name="ollama",
+                    api_key=None,
+                    selected_model="qwen3.5:4b",
+                )
+                | changes
+            )
+        )

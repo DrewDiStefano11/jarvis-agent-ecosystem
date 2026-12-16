@@ -124,6 +124,7 @@ def list_profiles(request: Request):
     return TypedApiResponse(
         data=ModelConfigurationView(
             profiles=request.app.state.provider_configuration_service.list(actor),
+            local_provider=settings.model_ollama_name,
             execution_mode=settings.model_execution_mode,
             cloud_execution_enabled=settings.verified_cloud_execution_allowed,
             credential_storage="windows_dpapi" if os.name == "nt" else "unavailable",
@@ -143,11 +144,11 @@ def save_profile(body: SaveProviderProfile, request: Request):
 async def check_provider_metadata(
     provider_name: str, body: ProviderMetadataRequest, request: Request
 ):
-    from app.provider_configuration.metadata import check_groq_metadata
+    from app.provider_configuration.metadata import check_metadata
 
     actor = configuration_actor(request)
     return TypedApiResponse(
-        data=await check_groq_metadata(
+        data=await check_metadata(
             request.app.state.provider_configuration_service,
             actor,
             provider_name,
