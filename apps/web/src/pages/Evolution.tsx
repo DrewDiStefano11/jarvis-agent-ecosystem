@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { ArrowRight, ChevronDown, GitBranch } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { Status } from '../components/Status'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import { useSelfImprovementState } from '../state/useSelfImprovementState'
 import '../styles/evolution.css'
@@ -93,8 +94,12 @@ export function Evolution() {
   const si = useSelfImprovementState(runtime?.actorId)
   const [filter, setFilter] = useState<FilterKind>('all')
   const [selectedId, setSelectedId] = useState<string>('')
+  const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [activeTrackIdx, setActiveTrackIdx] = useState(0)
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    : false
 
   const capabilityTracks = useMemo<CapabilityTrack[]>(() => {
     const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
@@ -276,7 +281,7 @@ export function Evolution() {
     })
     .join(' ')
 
-  const animateFlow = !isShowcase || Boolean(demoPulse)
+  const animateFlow = (!isShowcase || Boolean(demoPulse)) && !reducedMotion
 
   function nodePositions(count: number, colX: number) {
     const startY = count === 1 ? 136 : count === 2 ? 92 : 52
@@ -287,11 +292,13 @@ export function Evolution() {
   const col1Pos = nodePositions(completedStage.length, 24)
   const col2Pos = nodePositions(activeStage.length, 294)
   const col3Pos = nodePositions(proposedStage.length, 564)
+  const focusMilestoneId = hoveredId ?? selectedItem?.id ?? null
 
   const isDimmed = (kind: EvolutionItem['kind']) => filter !== 'all' && filter !== kind
 
   return (
-    <div className="evolution-workspace">
+    <div className="evolution-workspace ws-obsidian-shell">
+      <WorkspaceAtmosphereCanvas variant="orbital" intensity={0.76} />
       <header className="evo-command-bar">
         <div className="evo-bar-left">
           <div>
@@ -336,6 +343,13 @@ export function Evolution() {
                   <pattern id="evoGrid" width="24" height="24" patternUnits="userSpaceOnUse">
                     <path d="M 24 0 L 0 0 0 24" fill="none" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
                   </pattern>
+                  <filter id="evoNodeGlow" x="-20%" y="-20%" width="140%" height="140%">
+                    <feGaussianBlur stdDeviation="2.5" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
                 </defs>
                 <rect width="820" height="302" fill="url(#evoGrid)" pointerEvents="none" />
 
@@ -357,14 +371,23 @@ export function Evolution() {
                 {/* Dependency Bezier Edges: Verified -> Active */}
                 {col1Pos.map((p1, i) =>
                   col2Pos.map((p2, j) => {
+                    const srcItem = completedStage[i]
+                    const dstItem = activeStage[j]
                     const fromY = p1.y + 32
                     const toY = p2.y + 32
                     const pathD = `M ${p1.x + 230} ${fromY} C ${p1.x + 264} ${fromY}, ${p2.x - 34} ${toY}, ${p2.x} ${toY}`
-                    const isHot = (i === j || i === 0) && (filter === 'all' || filter === 'completed' || filter === 'active')
+                    const focusedEdge = Boolean(focusMilestoneId && (srcItem?.id === focusMilestoneId || dstItem?.id === focusMilestoneId))
+                    const isHot = focusedEdge || ((i === j || i === 0) && (filter === 'all' || filter === 'completed' || filter === 'active'))
                     return (
                       <g key={`v-a-${i}-${j}`} pointerEvents="none">
-                        <path d={pathD} fill="none" stroke={isHot ? '#34d399' : 'rgba(255,255,255,0.12)'} strokeWidth={isHot ? 1.5 : 0.9} strokeOpacity={isHot ? 0.52 : 0.2} />
-                        {isHot && animateFlow && i === j && (
+                        <path
+                          d={pathD}
+                          fill="none"
+                          stroke={isHot ? '#34d399' : 'rgba(255,255,255,0.12)'}
+                          strokeWidth={focusedEdge ? 2.1 : isHot ? 1.5 : 0.9}
+                          strokeOpacity={focusedEdge ? 0.88 : isHot ? 0.52 : 0.2}
+                        />
+                        {isHot && animateFlow && (i === j || focusedEdge) && (
                           <circle r="2.5" fill="#34d399">
                             <animateMotion dur="2.6s" begin={`${i * 0.4}s`} repeatCount="indefinite" path={pathD} />
                           </circle>
@@ -377,18 +400,21 @@ export function Evolution() {
                 {/* Dependency Bezier Edges: Active -> Proposed (Dashed!) */}
                 {col2Pos.map((p2, i) =>
                   col3Pos.map((p3, j) => {
+                    const srcItem = activeStage[i]
+                    const dstItem = proposedStage[j]
                     const fromY = p2.y + 32
                     const toY = p3.y + 32
                     const pathD = `M ${p2.x + 230} ${fromY} C ${p2.x + 264} ${fromY}, ${p3.x - 34} ${toY}, ${p3.x} ${toY}`
-                    const isHot = i === j && (filter === 'all' || filter === 'proposed')
+                    const focusedEdge = Boolean(focusMilestoneId && (srcItem?.id === focusMilestoneId || dstItem?.id === focusMilestoneId))
+                    const isHot = focusedEdge || (i === j && (filter === 'all' || filter === 'proposed'))
                     return (
                       <path
                         key={`a-p-${i}-${j}`}
                         d={pathD}
                         fill="none"
                         stroke={isHot ? '#a78bfa' : 'rgba(255,255,255,0.12)'}
-                        strokeWidth={isHot ? 1.4 : 0.9}
-                        strokeOpacity={isHot ? 0.56 : 0.18}
+                        strokeWidth={focusedEdge ? 1.9 : isHot ? 1.4 : 0.9}
+                        strokeOpacity={focusedEdge ? 0.85 : isHot ? 0.56 : 0.18}
                         strokeDasharray="4 4"
                         pointerEvents="none"
                       />
@@ -403,6 +429,7 @@ export function Evolution() {
                   ...proposedStage.map((item, idx) => ({ item, pos: col3Pos[idx]! })),
                 ].map(({ item, pos }) => {
                   const isSelected = selectedItem?.id === item.id
+                  const isHovered = hoveredId === item.id
                   const accent = item.kind === 'completed' ? '#34d399' : item.kind === 'active' ? '#a78bfa' : '#fbbf24'
                   const shortTitle = item.title.length > 26 ? `${item.title.slice(0, 24)}…` : item.title
                   const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${item.pct}% · ${item.kind}`
@@ -415,6 +442,8 @@ export function Evolution() {
                       tabIndex={0}
                       aria-label={`Inspect evolution milestone ${item.title}`}
                       onClick={() => setSelectedId(item.id)}
+                      onMouseEnter={() => setHoveredId(item.id)}
+                      onMouseLeave={() => setHoveredId(null)}
                       onKeyDown={event => {
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault()
@@ -426,10 +455,11 @@ export function Evolution() {
                         width="230"
                         height="64"
                         rx="12"
-                        fill={isSelected ? 'rgba(28, 28, 48, 0.98)' : 'rgba(15, 16, 28, 0.94)'}
-                        stroke={isSelected ? accent : 'rgba(255,255,255,0.11)'}
-                        strokeWidth={isSelected ? 1.8 : 1}
+                        fill={isSelected ? 'rgba(28, 28, 48, 0.98)' : isHovered ? 'rgba(21, 23, 39, 0.96)' : 'rgba(15, 16, 28, 0.94)'}
+                        stroke={isSelected || isHovered ? accent : 'rgba(255,255,255,0.11)'}
+                        strokeWidth={isSelected ? 1.8 : isHovered ? 1.4 : 1}
                         strokeDasharray={item.kind === 'proposed' ? '5 4' : undefined}
+                        filter={isSelected ? 'url(#evoNodeGlow)' : undefined}
                       />
                       <rect width="230" height="64" rx="12" fill="transparent" />
 
@@ -438,6 +468,7 @@ export function Evolution() {
                         <circle r="15" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="3.2" strokeDasharray={item.kind === 'proposed' ? '3 3' : undefined} />
                         {item.kind !== 'proposed' && (
                           <circle
+                            className="evo-progress-ring"
                             r="15"
                             fill="none"
                             stroke={accent}
@@ -469,7 +500,13 @@ export function Evolution() {
           {/* Bottom Hexagon Capability Maturity Radar & Subsystem Breakdown */}
           <section className="evo-bottom-strip" aria-label="Capability maturity matrix">
             <div className="evo-radar-card">
-              <svg className="evo-radar-svg" viewBox="0 0 128 112" role="img" aria-label="6-axis capability maturity radar">
+              <svg className="evo-radar-svg" viewBox="-22 -12 172 136" role="img" aria-label="6-axis capability maturity radar">
+                <defs>
+                  <radialGradient id="evoRadarGrad" cx="50%" cy="50%" r="55%">
+                    <stop offset="0%" stopColor="rgba(52, 211, 153, 0.34)" />
+                    <stop offset="100%" stopColor="rgba(139, 92, 246, 0.24)" />
+                  </radialGradient>
+                </defs>
                 {[0.35, 0.68, 1].map(scale => (
                   <polygon
                     key={scale}
@@ -478,28 +515,54 @@ export function Evolution() {
                       return `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`
                     }).join(' ')}
                     fill="none"
-                    stroke="rgba(255,255,255,0.08)"
+                    stroke="rgba(255,255,255,0.09)"
                     strokeWidth="0.9"
                   />
                 ))}
-                {capabilityTracks.map((_, idx) => {
+                {capabilityTracks.map((track, idx) => {
                   const pt = radarVertex(idx * 60, 1)
-                  return <line key={idx} x1="64" y1="56" x2={pt.x} y2={pt.y} stroke="rgba(255,255,255,0.07)" strokeWidth="0.8" />
+                  const lblPt = radarVertex(idx * 60, 1.24)
+                  const isHot = idx === activeTrackIdx
+                  return (
+                    <g key={track.id} style={{ cursor: 'pointer' }} onClick={() => setActiveTrackIdx(idx)}>
+                      <line
+                        x1="64"
+                        y1="56"
+                        x2={pt.x}
+                        y2={pt.y}
+                        stroke={isHot ? 'rgba(52, 211, 153, 0.5)' : 'rgba(255,255,255,0.08)'}
+                        strokeWidth={isHot ? 1.15 : 0.8}
+                      />
+                      <text
+                        x={lblPt.x}
+                        y={lblPt.y + 3}
+                        textAnchor="middle"
+                        fill={isHot ? '#6ee7b7' : '#8b8fa6'}
+                        fontSize="7.4"
+                        fontWeight={isHot ? '700' : '500'}
+                        fontFamily="var(--font-mono)"
+                      >
+                        {track.shortLabel}
+                      </text>
+                    </g>
+                  )
                 })}
-                <polygon points={radarPolygon} fill="rgba(139, 92, 246, 0.25)" stroke="#a78bfa" strokeWidth="1.6" />
+                <polygon points={radarPolygon} fill="url(#evoRadarGrad)" stroke="#a78bfa" strokeWidth="1.6" />
                 {capabilityTracks.map((track, idx) => {
                   const pt = radarVertex(idx * 60, track.pct / 100)
                   const isHot = idx === activeTrackIdx
                   return (
-                    <circle
-                      key={track.id}
-                      cx={pt.x}
-                      cy={pt.y}
-                      r={isHot ? 4 : 2.6}
-                      fill={isHot ? '#34d399' : '#c4b5fd'}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => setActiveTrackIdx(idx)}
-                    />
+                    <g key={`dot-${track.id}`} style={{ cursor: 'pointer' }} onClick={() => setActiveTrackIdx(idx)}>
+                      {isHot && (
+                        <circle cx={pt.x} cy={pt.y} r="6.5" fill="rgba(52, 211, 153, 0.22)" />
+                      )}
+                      <circle
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={isHot ? 3.8 : 2.5}
+                        fill={isHot ? '#34d399' : '#c4b5fd'}
+                      />
+                    </g>
                   )
                 })}
               </svg>
