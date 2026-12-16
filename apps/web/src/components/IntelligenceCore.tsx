@@ -1,5 +1,4 @@
-import { useRef, useState } from 'react'
-import { RotateCcw } from 'lucide-react'
+import { useRef } from 'react'
 import type { HomeMotionLevel } from '../state/homePreferences'
 import { JarvisCoreCanvas, type CanonicalCoreState } from './JarvisCoreCanvas'
 
@@ -48,8 +47,6 @@ export function IntelligenceCore({
 }: IntelligenceCoreProps) {
   const canonical: CanonicalCoreState = state === 'active' ? 'working' : state
   const hostRef = useRef<HTMLDivElement | null>(null)
-  const [isManipulated, setIsManipulated] = useState(false)
-  const [resetSeq, setResetSeq] = useState(0)
 
   return (
     <div
@@ -70,20 +67,7 @@ export function IntelligenceCore({
         motionLevel={motionLevel}
         interactive={interactive}
         hostRef={hostRef}
-        resetSeq={resetSeq}
-        onManipulatedChange={setIsManipulated}
       />
-      {interactive && isManipulated && (
-        <button
-          type="button"
-          className="jarvis-core-reset-btn"
-          aria-label="Reset Jarvis core orientation and zoom"
-          onClick={() => setResetSeq(seq => seq + 1)}
-        >
-          <RotateCcw size={11} aria-hidden="true" />
-          <span>Reset view</span>
-        </button>
-      )}
     </div>
   )
 }

@@ -6,7 +6,6 @@ import type { HomeMotionLevel } from '../state/homePreferences'
 import { needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
-import { AgentAvatar } from './AgentAvatar'
 import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
 import { SelectMenu, type SelectOption } from './SelectMenu'
 import { GoalPlanningControls } from './GoalPlanningControls'
@@ -68,7 +67,6 @@ interface Props {
   showPulseStrip?: boolean
   showStarters?: boolean
   showProactiveSignal?: boolean
-  showEcosystemWorkforce?: boolean
   proactiveSignal?: ProactiveSignal | null
   onTypingStateChange?: (typing: boolean) => void
   onBusyStateChange?: (busy: boolean) => void
@@ -89,25 +87,18 @@ export function GoalComposer({
   immersive = false,
   showStarters = true,
   showProactiveSignal = true,
-  showEcosystemWorkforce = false,
   proactiveSignal = null,
   onTypingStateChange,
   onBusyStateChange,
   onAnsweredChange,
   externalQuery = null,
 }: Props) {
-  const { goals, tasks, agents, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
+  const { goals, tasks, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
 
   const activeTasks = (tasks ?? []).filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status))
   const activeWorkCount = activeTasks.length
-
-  const activeAgentIds = new Set(activeTasks.flatMap(t => t.assignedAgentIds ?? []))
-  const featuredAgents = [
-    ...(agents ?? []).filter(agent => activeAgentIds.has(agent.id)),
-    ...(agents ?? []).filter(agent => !activeAgentIds.has(agent.id)),
-  ].slice(0, 4)
 
   const selectedId = goals.selected?.id
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
@@ -531,29 +522,6 @@ export function GoalComposer({
               without creating duplicate work.
             </p>
           )}
-        </div>
-      )}
-
-      {!close && !goals.selected && !answered && !parentId && !goals.pending && !text && !showEcosystemWorkforce && featuredAgents.length > 0 && (
-        <div className="home-workforce-strip" aria-label="Live workforce strip">
-          <div className="home-workforce-agents">
-            {featuredAgents.map((agent, index) => {
-              const isWorking = activeAgentIds.has(agent.id)
-              return (
-                <div key={agent.id} className="workforce-node-wrap">
-                  {index > 0 && <span className="workforce-beam" aria-hidden="true" />}
-                  <Link
-                    to="/agents"
-                    className={`workforce-agent-chip${isWorking ? ' is-working' : ''}`}
-                    title={`${agent.name} — ${agent.role}`}
-                  >
-                    <AgentAvatar id={agent.id} name={agent.name} size="xs" active={isWorking} />
-                    <span>{agent.name}</span>
-                  </Link>
-                </div>
-              )
-            })}
-          </div>
         </div>
       )}
 

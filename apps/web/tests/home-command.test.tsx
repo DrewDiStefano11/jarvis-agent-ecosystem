@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Home } from '../src/pages/Home'
@@ -113,7 +113,7 @@ describe('Home Command Interface', () => {
     vi.mocked(useAppStore).mockReturnValue(makeStore())
   })
 
-  it('renders all 10 pixel specialists, responds to typing with listening state, and surfaces proactive signal', () => {
+  it('renders living digital atmosphere with zero visible agent characters and reactive core state', () => {
     render(
       <MemoryRouter>
         <Home />
@@ -128,57 +128,38 @@ describe('Home Command Interface', () => {
     expect(core).toHaveAttribute('data-engine', 'canvas-3d')
     expect(core).toHaveAttribute('data-interactive', 'true')
 
-    const crewButtons = document.querySelectorAll('.eco-agent-node')
-    expect(crewButtons).toHaveLength(10)
-    expect(screen.getByAltText('Scout pixel specialist')).toHaveAttribute('src', '/sprites/crew/scout.webp')
-    expect(screen.getByAltText('Nova pixel specialist')).toHaveAttribute('src', '/sprites/crew/nova.webp')
+    expect(document.querySelector('.home-atmosphere-canvas')).toBeInTheDocument()
+    expect(document.querySelectorAll('.eco-agent-node')).toHaveLength(0)
+    expect(document.querySelectorAll('.home-workforce-strip')).toHaveLength(0)
+    expect(document.querySelectorAll('img[src*="/sprites/crew/"]')).toHaveLength(0)
 
     const textarea = screen.getByLabelText('Describe your goal')
     fireEvent.change(textarea, { target: { value: 'Check deployment readiness' } })
     expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'listening')
   })
 
-  it('opens Agent Spotlight with acknowledgment and runs Ask Jarvis + profile navigation', () => {
-    const store = makeStore()
-    vi.mocked(useAppStore).mockReturnValue(store)
-
+  it('supports keyboard 3D rotation and zoom without exposing any Reset View control', () => {
     render(
       <MemoryRouter>
         <Home />
       </MemoryRouter>,
     )
 
-    const scoutBtn = screen.getByRole('button', { name: /Inspect Scout specialist/i })
-    fireEvent.click(scoutBtn)
-
-    const spotlight = screen.getByRole('region', { name: 'Scout ecosystem spotlight' })
-    expect(within(spotlight).getByText('Audit FitCore API latency →')).toBeInTheDocument()
-
-    fireEvent.click(within(spotlight).getByRole('button', { name: /Full Profile/i }))
-    expect(store.selectAgent).toHaveBeenCalledWith('scout')
-
-    fireEvent.click(within(spotlight).getByRole('button', { name: /Ask Jarvis/i }))
-    expect(screen.getByRole('heading', { name: 'Status of Scout' })).toBeInTheDocument()
-    expect(screen.getByText(/Audit FitCore API latency/)).toBeInTheDocument()
-  })
-
-  it('supports keyboard 3D rotation, zoom, and Reset view on the Jarvis core', () => {
-    render(
-      <MemoryRouter>
-        <Home />
-      </MemoryRouter>,
-    )
-
+    const core = document.querySelector('.intelligence-core') as HTMLElement
     const interactiveWrap = document.querySelector('.jarvis-core-canvas-wrap.is-interactive') as HTMLElement
     expect(interactiveWrap).toBeInTheDocument()
 
-    // Keyboard manipulation rotates camera & exposes Reset view
     fireEvent.keyDown(interactiveWrap, { key: 'ArrowRight' })
+    fireEvent.keyDown(interactiveWrap, { key: 'ArrowUp' })
     fireEvent.keyDown(interactiveWrap, { key: '+' })
-    expect(screen.getByRole('button', { name: /Reset Jarvis core orientation and zoom/i })).toBeInTheDocument()
+
+    expect(Number(core.getAttribute('data-yaw'))).not.toBe(0)
+    expect(Number(core.getAttribute('data-pitch'))).not.toBe(0)
+    expect(screen.queryByRole('button', { name: /Reset/i })).not.toBeInTheDocument()
+    expect(document.querySelector('.jarvis-core-reset-btn')).not.toBeInTheDocument()
   })
 
-  it('toggles Full-Screen Immersive Mode and exits on Escape', () => {
+  it('toggles Full-Screen Immersive Companion Mode cleanly with zero visible agents and exits on Escape', () => {
     render(
       <MemoryRouter>
         <Home />
@@ -189,17 +170,18 @@ describe('Home Command Interface', () => {
     fireEvent.click(immersiveBtn)
     expect(document.documentElement.dataset.homeImmersive).toBe('true')
     expect(document.querySelector('.chat-shell')).toHaveClass('chat-shell--immersive')
+    expect(document.querySelector('.home-atmosphere-wrap')).toHaveAttribute('data-mode', 'immersive')
     expect(screen.getByRole('button', { name: /Exit Immersive/i })).toBeInTheDocument()
-    expect(document.querySelectorAll('.eco-agent-node')).toHaveLength(10)
+    expect(document.querySelectorAll('.eco-agent-node')).toHaveLength(0)
+    expect(document.querySelectorAll('img[src*="/sprites/crew/"]')).toHaveLength(0)
 
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(document.documentElement.dataset.homeImmersive).toBe('false')
     expect(document.querySelector('.chat-shell')).not.toHaveClass('chat-shell--immersive')
   })
 
-  it('hides customization controls and reflects offline state honestly without inventing agents', () => {
-    const partialAgents = makeStore().agents.slice(0, 5)
-    vi.mocked(useAppStore).mockReturnValue(makeStore({ connection: 'offline', agents: partialAgents }))
+  it('hides customization controls, preserves quick workspace lookup, and reflects offline state honestly', () => {
+    vi.mocked(useAppStore).mockReturnValue(makeStore({ connection: 'offline' }))
     render(
       <MemoryRouter>
         <Home />
@@ -208,6 +190,9 @@ describe('Home Command Interface', () => {
 
     expect(screen.queryByRole('button', { name: /Customize/i })).not.toBeInTheDocument()
     expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'offline')
-    expect(document.querySelectorAll('.eco-agent-node')).toHaveLength(5)
+
+    fireEvent.click(screen.getByRole('button', { name: /What’s running/i }))
+    expect(screen.getByRole('heading', { name: 'What’s running?' })).toBeInTheDocument()
+    expect(screen.getByText(/Audit FitCore API latency/)).toBeInTheDocument()
   })
 })

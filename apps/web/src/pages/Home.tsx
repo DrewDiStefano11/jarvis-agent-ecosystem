@@ -5,7 +5,6 @@ import { AnimatePresence, motion } from 'motion/react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
 import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
-import { buildAtmosphereRelayNodes, HomeEcosystemField } from '../components/HomeEcosystemField'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
 import { NavIcon } from '../components/NavIcon'
 import { PlanningOutput } from '../components/PlanningOutput'
@@ -14,9 +13,7 @@ import { useAppStore } from '../state/AppStore'
 import { readHomePrefs } from '../state/homePreferences'
 import { subjectFor } from '../state/projects'
 import { projectTitle, projectVisual } from '../state/projectVisual'
-import type { LiveAgentPose } from '../state/workforceSimulation'
 import type { SteeringAction } from '../state/workspaceQuestions'
-import type { Agent } from '../types/contracts'
 import '../styles/results.css'
 import '../styles/home.css'
 
@@ -65,8 +62,6 @@ export function Home() {
   const [artifactPaneOpen, setArtifactPaneOpen] = useState(false)
   const [orbitOpen, setOrbitOpen] = useState(false)
   const [immersiveMode, setImmersiveMode] = useState(false)
-  const [spotlightAgentId, setSpotlightAgentId] = useState<string | null>(null)
-  const [hoveredAgentId, setHoveredAgentId] = useState<string | null>(null)
   const [composerTyping, setComposerTyping] = useState(false)
   const [composerBusy, setComposerBusy] = useState(false)
   const [composerAnswered, setComposerAnswered] = useState(false)
@@ -78,7 +73,6 @@ export function Home() {
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   )
   const enteredFullscreenRef = useRef(false)
-  const livePosesRef = useRef<Map<string, LiveAgentPose>>(new Map())
 
   const { refresh } = goals
   const { inspect } = goals.planning
@@ -126,22 +120,16 @@ export function Home() {
   }, [immersiveMode])
 
   useEffect(() => {
-    if (!spotlightAgentId && !immersiveMode) return
+    if (!immersiveMode) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       const otherDialog = document.querySelector('dialog[open], [role="dialog"]')
       if (selectedTaskId || selectedAgentId || otherDialog) return
-      if (spotlightAgentId) {
-        setSpotlightAgentId(null)
-        return
-      }
-      if (immersiveMode) {
-        setImmersiveMode(false)
-      }
+      setImmersiveMode(false)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [spotlightAgentId, immersiveMode, selectedTaskId, selectedAgentId])
+  }, [immersiveMode, selectedTaskId, selectedAgentId])
 
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
   const selectedId = goals.selected?.id
@@ -310,20 +298,7 @@ export function Home() {
     }
   }
 
-  const handleAskAboutAgent = (agent: Agent) => {
-    setSpotlightAgentId(null)
-    setComposerAnswered(true)
-    setExternalQuery(prev => ({
-      id: (prev?.id ?? 0) + 1,
-      text: `Status of ${agent.name}`,
-    }))
-  }
-
-  const showEcosystemBackdrop = !goals.selected && !composerAnswered
   const showSidebarRail = !railCollapsed && !immersiveMode
-  const relayNodes = showEcosystemBackdrop
-    ? buildAtmosphereRelayNodes(agents, tasks, approvals, spotlightAgentId, hoveredAgentId, immersiveMode)
-    : []
 
   return (
     <div
@@ -341,7 +316,6 @@ export function Home() {
                 goals.newConversation()
                 setContinuingId(null)
                 setArtifactPaneOpen(false)
-                setSpotlightAgentId(null)
                 setExternalQuery(null)
                 setSteerFeedback('')
                 setSteerError('')
@@ -406,7 +380,6 @@ export function Home() {
                   aria-current={goal.id === goals.selected?.id ? 'true' : undefined}
                   onClick={() => {
                     setContinuingId(null)
-                    setSpotlightAgentId(null)
                     setExternalQuery(null)
                     setSteerFeedback('')
                     setSteerError('')
@@ -454,10 +427,10 @@ export function Home() {
           mode={goals.selected ? 'conversation' : immersiveMode ? 'immersive' : 'chamber'}
           coreState={canonicalOrbState}
           motionLevel={motionLevel}
+          activeTaskCount={activeTasks.length}
+          pendingGateCount={pendingApprovals.length + reviewItems.length}
           demoPulse={Boolean(demoPulse)}
-          coreAnchor={immersiveMode ? { xPct: 50, yPct: 35 } : { xPct: 50, yPct: 33.5 }}
-          nodes={relayNodes}
-          livePosesRef={livePosesRef}
+          coreAnchor={immersiveMode ? { xPct: 50, yPct: 38 } : { xPct: 50, yPct: 34 }}
         />
 
         {/* Floating Stage HUD / Controls */}
@@ -509,44 +482,23 @@ export function Home() {
         )}
 
         {!goals.selected ? (
-          <>
-            {showEcosystemBackdrop && (
-              <HomeEcosystemField
-                agents={agents}
-                tasks={tasks}
-                approvals={approvals}
-                motionLevel={motionLevel}
-                demoPulse={demoPulse}
-                immersive={immersiveMode}
-                selectedAgentId={spotlightAgentId}
-                hoveredAgentId={hoveredAgentId}
-                livePosesRef={livePosesRef}
-                onHoverAgent={setHoveredAgentId}
-                onSelectAgentSpotlight={setSpotlightAgentId}
-                onAskAboutAgent={handleAskAboutAgent}
-                onInspectTask={taskId => selectTask(taskId)}
-                onOpenAgentProfile={agentId => selectAgent(agentId)}
-              />
-            )}
-            <div className={`chat-welcome-inner${immersiveMode ? ' is-immersive' : ''}`}>
-              <GoalComposer
-                key="new"
-                continuingId={continuingId}
-                cancelFollowUp={() => setContinuingId(null)}
-                coreStateOverride={canonicalOrbState}
-                motionLevel={motionLevel}
-                immersive={immersiveMode}
-                showStarters={!immersiveMode}
-                showProactiveSignal
-                showEcosystemWorkforce={showEcosystemBackdrop}
-                proactiveSignal={proactiveSignal}
-                onTypingStateChange={setComposerTyping}
-                onBusyStateChange={setComposerBusy}
-                onAnsweredChange={setComposerAnswered}
-                externalQuery={externalQuery}
-              />
-            </div>
-          </>
+          <div className={`chat-welcome-inner${immersiveMode ? ' is-immersive' : ''}`}>
+            <GoalComposer
+              key="new"
+              continuingId={continuingId}
+              cancelFollowUp={() => setContinuingId(null)}
+              coreStateOverride={canonicalOrbState}
+              motionLevel={motionLevel}
+              immersive={immersiveMode}
+              showStarters={!immersiveMode}
+              showProactiveSignal
+              proactiveSignal={proactiveSignal}
+              onTypingStateChange={setComposerTyping}
+              onBusyStateChange={setComposerBusy}
+              onAnsweredChange={setComposerAnswered}
+              externalQuery={externalQuery}
+            />
+          </div>
         ) : (
           <>
             <div className="chat-thread-bar">
@@ -607,7 +559,6 @@ export function Home() {
                     goals.newConversation()
                     setContinuingId(null)
                     setArtifactPaneOpen(false)
-                    setSpotlightAgentId(null)
                     setExternalQuery(null)
                   }}
                 >

@@ -11,8 +11,6 @@ interface JarvisCoreCanvasProps {
   motionLevel: HomeMotionLevel
   interactive?: boolean
   hostRef?: RefObject<HTMLDivElement | null>
-  resetSeq?: number
-  onManipulatedChange?: (manipulated: boolean) => void
 }
 
 interface Vec3 {
@@ -45,9 +43,9 @@ interface StateConfig {
 const STATE_CONFIGS: Record<CanonicalCoreState, StateConfig> = {
   idle: {
     primaryRgb: [56, 189, 248],
-    secondaryRgb: [14, 116, 144],
+    secondaryRgb: [67, 56, 202],
     brightRgb: [224, 247, 255],
-    accentRgb: [99, 102, 241],
+    accentRgb: [139, 92, 246],
     spinSpeed: 0.24,
     innerSpinSpeed: -0.38,
     breathSpeed: 1.35,
@@ -75,9 +73,9 @@ const STATE_CONFIGS: Record<CanonicalCoreState, StateConfig> = {
   },
   thinking: {
     primaryRgb: [96, 165, 250],
-    secondaryRgb: [79, 70, 229],
+    secondaryRgb: [91, 33, 182],
     brightRgb: [248, 250, 255],
-    accentRgb: [56, 189, 248],
+    accentRgb: [167, 139, 250],
     spinSpeed: 0.72,
     innerSpinSpeed: -1.18,
     breathSpeed: 2.9,
@@ -297,8 +295,20 @@ const SHELL_PARTICLES = Array.from({ length: 38 }, (_, i) => {
   }
 })
 
+function lerpRgb(
+  cur: [number, number, number],
+  target: [number, number, number],
+  t: number,
+): [number, number, number] {
+  return [
+    cur[0] + (target[0] - cur[0]) * t,
+    cur[1] + (target[1] - cur[1]) * t,
+    cur[2] + (target[2] - cur[2]) * t,
+  ]
+}
+
 function rgba(rgb: [number, number, number], a: number): string {
-  return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${Math.max(0, Math.min(1, a)).toFixed(3)})`
+  return `rgba(${Math.round(rgb[0])},${Math.round(rgb[1])},${Math.round(rgb[2])},${Math.max(0, Math.min(1, a)).toFixed(3)})`
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -353,25 +363,16 @@ export function JarvisCoreCanvas({
   motionLevel,
   interactive = false,
   hostRef,
-  resetSeq = 0,
-  onManipulatedChange,
 }: JarvisCoreCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const propsRef = useRef({ state, activeAgents, size, motionLevel, interactive, hostRef, onManipulatedChange })
+  const propsRef = useRef({ state, activeAgents, size, motionLevel, interactive, hostRef })
   const redrawRef = useRef<(() => void) | null>(null)
-  const resetTriggerRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
-    propsRef.current = { state, activeAgents, size, motionLevel, interactive, hostRef, onManipulatedChange }
+    propsRef.current = { state, activeAgents, size, motionLevel, interactive, hostRef }
     redrawRef.current?.()
-  }, [state, activeAgents, size, motionLevel, interactive, hostRef, onManipulatedChange])
-
-  useEffect(() => {
-    if (resetSeq > 0) {
-      resetTriggerRef.current?.()
-    }
-  }, [resetSeq])
+  }, [state, activeAgents, size, motionLevel, interactive, hostRef])
 
   useEffect(() => {
     const wrap = wrapRef.current
@@ -393,6 +394,11 @@ export function JarvisCoreCanvas({
     let simTime = 0
     let smoothTilt = 1.0
     let smoothEnergy = 0.85
+    const initialCfg = STATE_CONFIGS[propsRef.current.state] ?? STATE_CONFIGS.idle
+    let curPrimary: [number, number, number] = [...initialCfg.primaryRgb]
+    let curSecondary: [number, number, number] = [...initialCfg.secondaryRgb]
+    let curBright: [number, number, number] = [...initialCfg.brightRgb]
+    let curAccent: [number, number, number] = [...initialCfg.accentRgb]
 
     // 3D interactive camera state (zero React rerenders per frame!)
     let userYaw = 0
@@ -402,9 +408,7 @@ export function JarvisCoreCanvas({
     let targetZoom = 1.0
     let currentZoom = 1.0
     let isDragging = false
-    let isResetting = false
     let ambientBlend = 1.0
-    let lastReportedManip = false
     let lastAttrSync = ''
 
     const activePointers = new Map<number, { x: number; y: number }>()
@@ -445,14 +449,6 @@ export function JarvisCoreCanvas({
         host.setAttribute('data-pitch', userPitch.toFixed(2))
         host.setAttribute('data-zoom', currentZoom.toFixed(2))
         host.setAttribute('data-dragging', isDragging ? 'true' : 'false')
-      }
-      const manipulated =
-        Math.abs(userYaw) > 0.08
-        || Math.abs(userPitch) > 0.08
-        || Math.abs(targetZoom - 1.0) > 0.04
-      if (manipulated !== lastReportedManip) {
-        lastReportedManip = manipulated
-        propsRef.current.onManipulatedChange?.(manipulated)
       }
     }
 
@@ -514,26 +510,13 @@ export function JarvisCoreCanvas({
       const isCompact = sz === 'xs' || sz === 'sm'
       const motionMul = reducedMotion ? 0 : mLvl === 'minimal' ? 0.16 : mLvl === 'subtle' ? 0.55 : 1.0
 
-      // Update camera inertia, smooth zoom lerp, and spring-reset physics
+      // Update camera inertia and smooth zoom lerp (no reset control; seamless ambient continuation)
       if (isInter) {
-        if (isResetting) {
-          const spring = Math.min(1, dt * 8.5 + 0.14)
-          userYaw += (0 - userYaw) * spring
-          userPitch += (0 - userPitch) * spring
-          targetZoom += (1.0 - targetZoom) * spring
-          velYaw *= 0.65
-          velPitch *= 0.65
-          if (Math.abs(userYaw) < 0.006 && Math.abs(userPitch) < 0.006 && Math.abs(targetZoom - 1.0) < 0.006) {
-            userYaw = 0
-            userPitch = 0
-            velYaw = 0
-            velPitch = 0
-            targetZoom = 1.0
-            currentZoom = 1.0
-            isResetting = false
-          }
-        } else if (!isDragging) {
+        if (!isDragging) {
           userYaw += velYaw * dt
+          if (Math.abs(userYaw) > Math.PI * 100) {
+            userYaw %= Math.PI * 2
+          }
           userPitch = clamp(userPitch + velPitch * dt, -1.35, 1.35)
           const damping = Math.exp(-3.1 * dt)
           velYaw *= damping
@@ -542,10 +525,16 @@ export function JarvisCoreCanvas({
           if (Math.abs(velPitch) < 0.002) velPitch = 0
         }
         currentZoom += (targetZoom - currentZoom) * Math.min(1, dt * 11.0 + 0.18)
-        const targetBlend = isDragging ? 0.14 : (Math.abs(velYaw) > 0.08 || Math.abs(velPitch) > 0.08 ? 0.45 : 1.0)
+        const targetBlend = isDragging ? 0.18 : (Math.abs(velYaw) > 0.08 || Math.abs(velPitch) > 0.08 ? 0.48 : 1.0)
         ambientBlend += (targetBlend - ambientBlend) * Math.min(1, dt * 3.2 + 0.08)
         syncHostAttributes()
       }
+
+      const colorT = Math.min(1, dt * 5.2 + 0.14)
+      curPrimary = lerpRgb(curPrimary, cfg.primaryRgb, colorT)
+      curSecondary = lerpRgb(curSecondary, cfg.secondaryRgb, colorT)
+      curBright = lerpRgb(curBright, cfg.brightRgb, colorT)
+      curAccent = lerpRgb(curAccent, cfg.accentRgb, colorT)
 
       simTime += dt * motionMul * (isInter ? ambientBlend : 1.0)
       smoothTilt += (cfg.ringTiltScale - smoothTilt) * Math.min(1, dt * 3.5 + 0.12)
@@ -563,13 +552,14 @@ export function JarvisCoreCanvas({
       const breath = 1 + Math.sin(simTime * cfg.breathSpeed) * 0.025 * smoothEnergy
 
       // 1. Tightly localized dark-sanctuary volumetric nebula behind core
-      const glowAlphaScale = cfg.offlineDim ? 0.28 : smoothEnergy * 0.88
+      const glowAlphaScale = cfg.offlineDim ? 0.28 : smoothEnergy * 0.9
       const haloR = Math.min(minDim * 0.495, baseR * 1.92)
       const outerHalo = context.createRadialGradient(cx, cy, baseR * 0.08, cx, cy, haloR)
-      outerHalo.addColorStop(0, rgba(cfg.brightRgb, 0.28 * glowAlphaScale))
-      outerHalo.addColorStop(0.28, rgba(cfg.primaryRgb, 0.19 * glowAlphaScale))
-      outerHalo.addColorStop(0.62, rgba(cfg.secondaryRgb, 0.075 * glowAlphaScale))
-      outerHalo.addColorStop(1, rgba(cfg.secondaryRgb, 0))
+      outerHalo.addColorStop(0, rgba(curBright, 0.28 * glowAlphaScale))
+      outerHalo.addColorStop(0.26, rgba(curPrimary, 0.19 * glowAlphaScale))
+      outerHalo.addColorStop(0.58, rgba(curAccent, 0.085 * glowAlphaScale))
+      outerHalo.addColorStop(0.84, rgba(curSecondary, 0.03 * glowAlphaScale))
+      outerHalo.addColorStop(1, rgba(curSecondary, 0))
       context.fillStyle = outerHalo
       context.beginPath()
       context.arc(cx, cy, haloR, 0, Math.PI * 2)
@@ -579,7 +569,7 @@ export function JarvisCoreCanvas({
       if (!isCompact) {
         const hudR = Math.min(minDim * 0.46, baseR * 1.66)
         context.save()
-        context.strokeStyle = rgba(cfg.primaryRgb, cfg.offlineDim ? 0.08 : 0.17)
+        context.strokeStyle = rgba(curPrimary, cfg.offlineDim ? 0.08 : 0.16)
         context.lineWidth = 1
         context.beginPath()
         context.arc(cx, cy, hudR, 0, Math.PI * 2)
@@ -594,8 +584,8 @@ export function JarvisCoreCanvas({
           const r0 = hudR - (isMajor ? 6.5 : isMid ? 3.5 : 1.5)
           const r1 = hudR + (isMajor ? 2.5 : 0.5)
           context.strokeStyle = rgba(
-            isMajor ? cfg.brightRgb : cfg.primaryRgb,
-            cfg.offlineDim ? 0.08 : isMajor ? 0.38 : isMid ? 0.2 : 0.1,
+            isMajor ? curBright : curPrimary,
+            cfg.offlineDim ? 0.08 : isMajor ? 0.36 : isMid ? 0.19 : 0.09,
           )
           context.beginPath()
           context.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0)
@@ -604,7 +594,7 @@ export function JarvisCoreCanvas({
         }
 
         const vernierRot = simTime * (cfg.blockedLock ? 0.02 : 0.14) - hudYawOffset * 0.65
-        context.strokeStyle = rgba(cfg.accentRgb, cfg.offlineDim ? 0.14 : 0.42)
+        context.strokeStyle = rgba(curAccent, cfg.offlineDim ? 0.14 : 0.44)
         context.lineWidth = 1.6
         for (let q = 0; q < 4; q++) {
           const a0 = vernierRot + (q * Math.PI) / 2 - 0.18
@@ -622,8 +612,8 @@ export function JarvisCoreCanvas({
         for (let w = 0; w < waves; w++) {
           const prog = ((simTime * (st === 'responding' ? 0.65 : 0.48) + w / waves) % 1)
           const ringR = baseR * (1.02 + prog * 0.68)
-          const ringAlpha = Math.sin(prog * Math.PI) * 0.26 * (cfg.offlineDim ? 0.3 : 1)
-          context.strokeStyle = rgba(w % 2 === 0 ? cfg.primaryRgb : cfg.accentRgb, ringAlpha)
+          const ringAlpha = Math.sin(prog * Math.PI) * 0.24 * (cfg.offlineDim ? 0.3 : 1)
+          context.strokeStyle = rgba(w % 2 === 0 ? curPrimary : curAccent, ringAlpha)
           context.lineWidth = 1.3 - prog * 0.6
           context.beginPath()
           context.arc(cx, cy, ringR, 0, Math.PI * 2)
@@ -654,10 +644,10 @@ export function JarvisCoreCanvas({
 
       // 4. BACK HALVES of 3D gyroscopic rings (spatial occlusion)
       if (!isCompact) {
-        drawRing3D(cx, cy, r3, ax3, ay3, az3, camP, camY, false, rgba(cfg.secondaryRgb, cfg.offlineDim ? 0.12 : 0.26), 1.1, 64, true)
+        drawRing3D(cx, cy, r3, ax3, ay3, az3, camP, camY, false, rgba(curSecondary, cfg.offlineDim ? 0.12 : 0.28), 1.1, 64, true)
       }
-      drawRing3D(cx, cy, r1, ax1, ay1, az1, camP, camY, false, rgba(cfg.primaryRgb, cfg.offlineDim ? 0.14 : 0.34), isCompact ? 1 : 1.5, 68, false, waveAmp, simTime)
-      drawRing3D(cx, cy, r2, ax2, ay2, az2, camP, camY, false, rgba(cfg.accentRgb, cfg.offlineDim ? 0.12 : 0.28), isCompact ? 0.85 : 1.3, 64, true)
+      drawRing3D(cx, cy, r1, ax1, ay1, az1, camP, camY, false, rgba(curPrimary, cfg.offlineDim ? 0.14 : 0.32), isCompact ? 1 : 1.5, 68, false, waveAmp, simTime)
+      drawRing3D(cx, cy, r2, ax2, ay2, az2, camP, camY, false, rgba(curAccent, cfg.offlineDim ? 0.12 : 0.28), isCompact ? 0.85 : 1.3, 64, true)
 
       // 5. Geodesic outer shell 3D projection (rotated by ambient spin + camera orientation)
       const sphereR = baseR * breath
@@ -688,24 +678,33 @@ export function JarvisCoreCanvas({
         projInnerZ[i] = oriented.z
       }
 
-      // Draw geodesic edges
+      // Draw back-hemisphere geodesic edges first for genuine 3D occlusion
       context.save()
       context.lineCap = 'round'
       for (let i = 0; i < GEODESIC.edges.length; i++) {
         const e = GEODESIC.edges[i]!
         const zAvg = (projOuterZ[e.a]! + projOuterZ[e.b]!) * 0.5
+        if (zAvg >= 0) continue
         const depth = (zAvg + 1) * 0.5
-        const fire = Math.sin(simTime * 4.4 * cfg.neuralRate + i * 0.93)
-        const isFiring = !cfg.offlineDim && fire > (st === 'thinking' ? 0.55 : 0.86)
-        const baseAlpha = (cfg.offlineDim ? 0.12 : 0.16 + depth * 0.44) * (isCompact ? 1.15 : 1)
-        context.strokeStyle = isFiring
-          ? rgba(cfg.brightRgb, 0.5 + depth * 0.48)
-          : rgba(depth > 0.5 ? cfg.primaryRgb : cfg.secondaryRgb, baseAlpha)
-        context.lineWidth = isCompact ? 0.75 : isFiring ? 1.55 : 0.65 + depth * 0.65
+        const baseAlpha = (cfg.offlineDim ? 0.08 : 0.1 + depth * 0.2) * (isCompact ? 1.1 : 1)
+        context.strokeStyle = rgba(curSecondary, baseAlpha)
+        context.lineWidth = isCompact ? 0.65 : 0.6 + depth * 0.35
         context.beginPath()
         context.moveTo(projOuterX[e.a]!, projOuterY[e.a]!)
         context.lineTo(projOuterX[e.b]!, projOuterY[e.b]!)
         context.stroke()
+      }
+
+      // Subtle obsidian volumetric occlusion core separating rear & front hemispheres
+      if (!isCompact) {
+        const occludeGrad = context.createRadialGradient(cx, cy, sphereR * 0.1, cx, cy, sphereR * 0.94)
+        occludeGrad.addColorStop(0, 'rgba(3, 6, 16, 0.54)')
+        occludeGrad.addColorStop(0.68, 'rgba(2, 4, 12, 0.32)')
+        occludeGrad.addColorStop(1, 'rgba(2, 4, 12, 0)')
+        context.fillStyle = occludeGrad
+        context.beginPath()
+        context.arc(cx, cy, sphereR * 0.94, 0, Math.PI * 2)
+        context.fill()
       }
 
       // Inner crystal nucleus edges
@@ -713,7 +712,7 @@ export function JarvisCoreCanvas({
       for (let i = 0; i < GEODESIC.innerEdges.length; i++) {
         const e = GEODESIC.innerEdges[i]!
         const depth = ((projInnerZ[e.a]! + projInnerZ[e.b]!) * 0.5 + 1) * 0.5
-        context.strokeStyle = rgba(cfg.brightRgb, (cfg.offlineDim ? 0.2 : 0.35 + depth * 0.55) * smoothEnergy)
+        context.strokeStyle = rgba(curBright, (cfg.offlineDim ? 0.2 : 0.34 + depth * 0.56) * smoothEnergy)
         context.lineWidth = isCompact ? 1.0 : 1.45
         context.beginPath()
         context.moveTo(projInnerX[e.a]!, projInnerY[e.a]!)
@@ -722,21 +721,21 @@ export function JarvisCoreCanvas({
       }
 
       // Volumetric plasma core corona + specular crystalline star
-      const coreGrad = context.createRadialGradient(cx, cy, 0, cx, cy, sphereR * 0.62)
-      coreGrad.addColorStop(0, rgba([255, 255, 255], cfg.offlineDim ? 0.38 : 0.92))
-      coreGrad.addColorStop(0.24, rgba(cfg.brightRgb, cfg.offlineDim ? 0.22 : 0.64 * smoothEnergy))
-      coreGrad.addColorStop(0.6, rgba(cfg.primaryRgb, cfg.offlineDim ? 0.08 : 0.24 * smoothEnergy))
-      coreGrad.addColorStop(1, rgba(cfg.primaryRgb, 0))
+      const coreGrad = context.createRadialGradient(cx, cy, 0, cx, cy, sphereR * 0.64)
+      coreGrad.addColorStop(0, rgba([255, 255, 255], cfg.offlineDim ? 0.36 : 0.92))
+      coreGrad.addColorStop(0.24, rgba(curBright, cfg.offlineDim ? 0.22 : 0.62 * smoothEnergy))
+      coreGrad.addColorStop(0.6, rgba(curPrimary, cfg.offlineDim ? 0.08 : 0.24 * smoothEnergy))
+      coreGrad.addColorStop(1, rgba(curAccent, 0))
       context.fillStyle = coreGrad
       context.beginPath()
-      context.arc(cx, cy, sphereR * 0.62, 0, Math.PI * 2)
+      context.arc(cx, cy, sphereR * 0.64, 0, Math.PI * 2)
       context.fill()
 
       // True 3D spherical Lissajous internal plasma ribbons rotated by camera orientation
       if (!isCompact && !cfg.offlineDim) {
         for (let f = 0; f < 3; f++) {
           const offset = f * ((Math.PI * 2) / 3)
-          context.strokeStyle = rgba(f === 1 ? cfg.accentRgb : cfg.brightRgb, 0.28 * smoothEnergy)
+          context.strokeStyle = rgba(f === 1 ? curAccent : curBright, 0.28 * smoothEnergy)
           context.lineWidth = 1.2
           context.beginPath()
           for (let s = 0; s <= 28; s++) {
@@ -757,15 +756,36 @@ export function JarvisCoreCanvas({
         }
       }
 
+      // Draw front-hemisphere geodesic edges with neural synapse firing
+      context.globalCompositeOperation = 'source-over'
+      for (let i = 0; i < GEODESIC.edges.length; i++) {
+        const e = GEODESIC.edges[i]!
+        const zAvg = (projOuterZ[e.a]! + projOuterZ[e.b]!) * 0.5
+        if (zAvg < 0) continue
+        const depth = (zAvg + 1) * 0.5
+        const fire = Math.sin(simTime * 4.4 * cfg.neuralRate + i * 0.93)
+        const isFiring = !cfg.offlineDim && fire > (st === 'thinking' ? 0.55 : 0.86)
+        const baseAlpha = (cfg.offlineDim ? 0.14 : 0.24 + depth * 0.44) * (isCompact ? 1.15 : 1)
+        context.strokeStyle = isFiring
+          ? rgba(curBright, 0.55 + depth * 0.42)
+          : rgba(curPrimary, baseAlpha)
+        context.lineWidth = isCompact ? 0.8 : isFiring ? 1.65 : 0.78 + depth * 0.65
+        context.beginPath()
+        context.moveTo(projOuterX[e.a]!, projOuterY[e.a]!)
+        context.lineTo(projOuterX[e.b]!, projOuterY[e.b]!)
+        context.stroke()
+      }
+
       // Luminous front synaptic vertex nodes
       if (!isCompact) {
+        context.globalCompositeOperation = 'lighter'
         for (let i = 0; i < GEODESIC.vertices.length; i++) {
           const z = projOuterZ[i]!
-          if (z < -0.15) continue
+          if (z < -0.1) continue
           const depth = (z + 1) * 0.5
           const pulse = 0.5 + 0.5 * Math.sin(simTime * 3.8 * cfg.neuralRate + i * 1.37)
           const r = (1.1 + depth * 1.6 + (pulse > 0.88 ? 0.9 : 0)) * (sz === 'xl' ? 1.2 : 1.0)
-          context.fillStyle = rgba(pulse > 0.8 ? cfg.brightRgb : cfg.primaryRgb, (cfg.offlineDim ? 0.25 : 0.4 + depth * 0.55))
+          context.fillStyle = rgba(pulse > 0.8 ? curBright : curPrimary, (cfg.offlineDim ? 0.25 : 0.42 + depth * 0.52))
           context.beginPath()
           context.arc(projOuterX[i]!, projOuterY[i]!, r, 0, Math.PI * 2)
           context.fill()
@@ -773,14 +793,35 @@ export function JarvisCoreCanvas({
       }
       context.restore()
 
-      // 6. FRONT HALVES of 3D gyroscopic armillary rings (overlapping in front of core!)
+      // 6. FRONT HALVES of 3D gyroscopic armillary rings + traveling orbital tracer beads
       context.save()
       context.globalCompositeOperation = 'lighter'
       if (!isCompact) {
-        drawRing3D(cx, cy, r3, ax3, ay3, az3, camP, camY, true, rgba(cfg.secondaryRgb, cfg.offlineDim ? 0.18 : 0.45), 1.35, 64, true)
+        drawRing3D(cx, cy, r3, ax3, ay3, az3, camP, camY, true, rgba(curAccent, cfg.offlineDim ? 0.18 : 0.46), 1.35, 64, true)
       }
-      drawRing3D(cx, cy, r1, ax1, ay1, az1, camP, camY, true, rgba(cfg.brightRgb, cfg.offlineDim ? 0.25 : 0.72), isCompact ? 1.25 : 2.1, 68, false, waveAmp, simTime)
-      drawRing3D(cx, cy, r2, ax2, ay2, az2, camP, camY, true, rgba(cfg.accentRgb, cfg.offlineDim ? 0.2 : 0.56), isCompact ? 1.0 : 1.65, 64, true)
+      drawRing3D(cx, cy, r1, ax1, ay1, az1, camP, camY, true, rgba(curBright, cfg.offlineDim ? 0.25 : 0.72), isCompact ? 1.25 : 2.1, 68, false, waveAmp, simTime)
+      drawRing3D(cx, cy, r2, ax2, ay2, az2, camP, camY, true, rgba(curPrimary, cfg.offlineDim ? 0.2 : 0.58), isCompact ? 1.0 : 1.65, 64, true)
+
+      if (!isCompact && !cfg.offlineDim) {
+        const ringConfigs = [
+          { r: r1, ax: ax1, ay: ay1, az: az1, speed: 0.95, rgb: curBright },
+          { r: r2, ax: ax2, ay: ay2, az: az2, speed: -1.25, rgb: curAccent },
+          { r: r3, ax: ax3, ay: ay3, az: az3, speed: 0.65, rgb: curPrimary },
+        ]
+        for (let b = 0; b < ringConfigs.length; b++) {
+          const rc = ringConfigs[b]!
+          const th = simTime * rc.speed + b * 2.1
+          const p = applyCameraOrientation(rotatePoint({ x: Math.cos(th) * rc.r, y: Math.sin(th) * rc.r, z: 0 }, rc.ax, rc.ay, rc.az), camP, camY)
+          const persp = 1 / (1 - (p.z / (rc.r * 5.2)) * 0.25)
+          const bx = cx + p.x * persp
+          const by = cy + p.y * persp
+          const frontMul = p.z >= 0 ? 1 : 0.35
+          context.fillStyle = rgba(rc.rgb, 0.85 * frontMul * smoothEnergy)
+          context.beginPath()
+          context.arc(bx, by, (p.z >= 0 ? 2.4 : 1.5) * (sz === 'xl' ? 1.15 : 1), 0, Math.PI * 2)
+          context.fill()
+        }
+      }
 
       // 7. Blocked / Stopped vertical containment brackets
       if (cfg.blockedLock && !isCompact) {
@@ -813,7 +854,7 @@ export function JarvisCoreCanvas({
           const persp = 1 / (1 - rot.z * 0.22)
           const mx = cx + rot.x * rr * persp
           const my = cy + rot.y * rr * persp
-          context.fillStyle = rgba(i % 4 === 0 ? cfg.accentRgb : cfg.brightRgb, (0.18 + depth * 0.65) * (cfg.offlineDim ? 0.35 : 1))
+          context.fillStyle = rgba(i % 4 === 0 ? curAccent : curBright, (0.18 + depth * 0.65) * (cfg.offlineDim ? 0.35 : 1))
           context.beginPath()
           context.arc(mx, my, mp.size * (0.65 + depth * 0.55) * (sz === 'xl' ? 1.2 : 1), 0, Math.PI * 2)
           context.fill()
@@ -821,14 +862,6 @@ export function JarvisCoreCanvas({
       }
       context.restore()
     }
-
-    const triggerReset = () => {
-      isResetting = true
-      velYaw = 0
-      velPitch = 0
-      drawFrame(0)
-    }
-    resetTriggerRef.current = triggerReset
 
     redrawRef.current = () => drawFrame(0)
     drawFrame(0)
@@ -871,7 +904,6 @@ export function JarvisCoreCanvas({
     const onPointerDown = (e: PointerEvent) => {
       if (!propsRef.current.interactive) return
       if (e.button !== 0 && e.pointerType === 'mouse') return
-      isResetting = false
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
       wrap.setPointerCapture?.(e.pointerId)
 
@@ -943,32 +975,24 @@ export function JarvisCoreCanvas({
       // Only intercept wheel events inside the circular Jarvis core envelope so page/mobile scrolling stays natural
       if (Math.hypot(e.clientX - cxAbs, e.clientY - cyAbs) > rLimit) return
       e.preventDefault()
-      isResetting = false
       targetZoom = clamp(targetZoom - e.deltaY * 0.00085, 0.72, 1.48)
       drawFrame(0)
-    }
-
-    const onDblClick = () => {
-      if (!propsRef.current.interactive) return
-      triggerReset()
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (!propsRef.current.interactive) return
       if (e.key === 'ArrowLeft') {
-        e.preventDefault(); isResetting = false; userYaw -= 0.14; velYaw = -1.6; drawFrame(0)
+        e.preventDefault(); userYaw -= 0.14; velYaw = -1.6; drawFrame(0)
       } else if (e.key === 'ArrowRight') {
-        e.preventDefault(); isResetting = false; userYaw += 0.14; velYaw = 1.6; drawFrame(0)
+        e.preventDefault(); userYaw += 0.14; velYaw = 1.6; drawFrame(0)
       } else if (e.key === 'ArrowUp') {
-        e.preventDefault(); isResetting = false; userPitch = clamp(userPitch - 0.12, -1.35, 1.35); velPitch = -1.2; drawFrame(0)
+        e.preventDefault(); userPitch = clamp(userPitch - 0.12, -1.35, 1.35); velPitch = -1.2; drawFrame(0)
       } else if (e.key === 'ArrowDown') {
-        e.preventDefault(); isResetting = false; userPitch = clamp(userPitch + 0.12, -1.35, 1.35); velPitch = 1.2; drawFrame(0)
+        e.preventDefault(); userPitch = clamp(userPitch + 0.12, -1.35, 1.35); velPitch = 1.2; drawFrame(0)
       } else if (e.key === '+' || e.key === '=') {
-        e.preventDefault(); isResetting = false; targetZoom = clamp(targetZoom + 0.1, 0.72, 1.48); drawFrame(0)
+        e.preventDefault(); targetZoom = clamp(targetZoom + 0.1, 0.72, 1.48); drawFrame(0)
       } else if (e.key === '-' || e.key === '_') {
-        e.preventDefault(); isResetting = false; targetZoom = clamp(targetZoom - 0.1, 0.72, 1.48); drawFrame(0)
-      } else if (e.key === '0' || e.key === 'r' || e.key === 'R') {
-        e.preventDefault(); triggerReset()
+        e.preventDefault(); targetZoom = clamp(targetZoom - 0.1, 0.72, 1.48); drawFrame(0)
       }
     }
 
@@ -977,7 +1001,6 @@ export function JarvisCoreCanvas({
     wrap.addEventListener('pointerup', endPointer)
     wrap.addEventListener('pointercancel', endPointer)
     wrap.addEventListener('wheel', onWheel, { passive: false })
-    wrap.addEventListener('dblclick', onDblClick)
     wrap.addEventListener('keydown', onKeyDown)
 
     const handleVisibility = () => {
@@ -1023,14 +1046,12 @@ export function JarvisCoreCanvas({
 
     return () => {
       redrawRef.current = null
-      resetTriggerRef.current = null
       stopLoop()
       wrap.removeEventListener('pointerdown', onPointerDown)
       wrap.removeEventListener('pointermove', onPointerMove)
       wrap.removeEventListener('pointerup', endPointer)
       wrap.removeEventListener('pointercancel', endPointer)
       wrap.removeEventListener('wheel', onWheel)
-      wrap.removeEventListener('dblclick', onDblClick)
       wrap.removeEventListener('keydown', onKeyDown)
       document.removeEventListener('visibilitychange', handleVisibility)
       resizeObs?.disconnect()
@@ -1045,7 +1066,7 @@ export function JarvisCoreCanvas({
       className={`jarvis-core-canvas-wrap${interactive ? ' is-interactive' : ''}`}
       tabIndex={interactive ? 0 : undefined}
       role={interactive ? 'group' : undefined}
-      aria-label={interactive ? 'Interactive 3D Jarvis holographic core. Drag to rotate, scroll to zoom, double-click or press 0 to reset.' : undefined}
+      aria-label={interactive ? 'Interactive 3D Jarvis holographic core. Drag to rotate, scroll or pinch to zoom, use arrow keys and plus or minus to adjust.' : undefined}
     >
       <canvas ref={canvasRef} className="jarvis-core-canvas" aria-hidden="true" />
     </div>
