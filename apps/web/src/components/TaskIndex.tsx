@@ -7,6 +7,7 @@ import { projectTitle, projectVisual } from '../state/projectVisual'
 import { AgentAvatar } from './AgentAvatar'
 import { NavIcon } from './NavIcon'
 import { Status } from './Status'
+import { TaskIndexDag } from './TaskIndexDag'
 import '../styles/task-index.css'
 
 const statuses: TaskStatus[] = ['queued', 'planning', 'assigned', 'in_progress', 'waiting', 'waiting_for_approval', 'under_review', 'revision_requested', 'paused', 'failed', 'retrying', 'completed', 'cancelled']
@@ -103,24 +104,17 @@ export function TaskIndex({
   const inspectedProgress = inspectedTask && Number.isFinite(inspectedTask.progress) ? Math.max(0, Math.min(100, inspectedTask.progress)) : 0
   const inspectedParent = inspectedTask?.parentTaskId ? byTask.get(inspectedTask.parentTaskId) : undefined
   const inspectedCorrectable = inspectedTask ? ['under_review', 'failed', 'cancelled', 'completed'].includes(inspectedTask.status) : false
-
-  // Graph DAG coordinates for visible slice (up to 10 nodes to keep DAG readable)
-  const graphNodes = shown.slice(0, 10)
-  const graphNodeIds = new Set(graphNodes.map(t => t.id))
-  const rootNodes = graphNodes.filter(t => !t.parentTaskId || !graphNodeIds.has(t.parentTaskId))
-  const childNodes = graphNodes.filter(t => t.parentTaskId && graphNodeIds.has(t.parentTaskId))
-  const dagPositions = new Map<string, { x: number; y: number; task: Task }>()
-  rootNodes.forEach((task, idx) => {
-    dagPositions.set(task.id, { x: 36, y: 26 + idx * 62, task })
-  })
-  childNodes.forEach((task, idx) => {
-    dagPositions.set(task.id, { x: 344, y: 26 + idx * 62, task })
-  })
-  const dagHeight = Math.max(260, Math.max(rootNodes.length, childNodes.length, 3) * 62 + 24)
+  const totalTasksCount = Math.max(1, tasks.length)
+  const completedTasksCount = tasks.filter(t => t.status === 'completed').length
+  const activeTasksCount = tasks.filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status)).length
+  const attentionTasksCount = tasks.filter(needsAttention).length
+  const completedSegPct = (completedTasksCount / totalTasksCount) * 100
+  const activeSegPct = (activeTasksCount / totalTasksCount) * 100
+  const attentionSegPct = (attentionTasksCount / totalTasksCount) * 100
 
   return (
     <section className="task-record-index" aria-label="Task records">
-      {/* Interactive Summary Filter Strip */}
+      {/* Interactive Summary Filter Strip + Real Execution Spectrum */}
       <div className="task-summary-strip" aria-label="Task snapshot summary">
         {summaries.map(item => (
           <button
@@ -135,13 +129,33 @@ export function TaskIndex({
           >
             <span className={`task-summary-icon summary-${item.target}`}><NavIcon name={item.icon} /></span>
             <span>
-              <small>{item.label}</small>
+              <small>
+                {item.target === 'active' && confirmed && item.count > 0 && (
+                  <span className="ws-live-pulse is-violet" aria-hidden="true" style={{ marginRight: 6 }} />
+                )}
+                {item.label}
+              </small>
               <strong>{confirmed ? item.count : 'Unavailable'}</strong>
               <small>{item.detail}</small>
             </span>
           </button>
         ))}
       </div>
+
+      {confirmed && tasks.length > 0 && (
+        <div className="task-spectrum-bar" title={`Loaded distribution: ${completedTasksCount} completed, ${activeTasksCount} active, ${attentionTasksCount} needing attention`}>
+          <div className="task-spectrum-track" aria-hidden="true">
+            <span className="seg-done" style={{ width: `${completedSegPct}%` }} />
+            <span className="seg-active" style={{ width: `${activeSegPct}%` }} />
+            <span className="seg-attn" style={{ width: `${attentionSegPct}%` }} />
+          </div>
+          <div className="task-spectrum-legend">
+            <span><i className="dot-done" />{completedTasksCount} completed</span>
+            <span><i className="dot-active" />{activeTasksCount} active</span>
+            <span><i className="dot-attn" />{attentionTasksCount} attention</span>
+          </div>
+        </div>
+      )}
 
       {(loading || stale) && (
         <p className="task-index-notice" role="status">
@@ -305,70 +319,14 @@ export function TaskIndex({
             )}
 
             {shown.length > 0 && layout === 'graph' && (
-              <div className="task-graph-view" aria-label="Task dependency graph">
-                <svg viewBox={`0 0 640 ${dagHeight}`} role="img" aria-label="Task dependency and parent hierarchy graph">
-                  <defs>
-                    <pattern id="taskDagGrid" width="24" height="24" patternUnits="userSpaceOnUse">
-                      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="rgba(167,139,250,0.06)" strokeWidth="1" />
-                    </pattern>
-                  </defs>
-                  <rect width="640" height={dagHeight} fill="url(#taskDagGrid)" pointerEvents="none" />
-                  {graphNodes.map(node => {
-                    const targetPos = dagPositions.get(node.id)
-                    if (!targetPos) return null
-                    const edges: string[] = []
-                    if (node.parentTaskId && dagPositions.has(node.parentTaskId)) edges.push(node.parentTaskId)
-                    for (const dep of node.blockedBy) if (dagPositions.has(dep)) edges.push(dep)
-                    return edges.map(srcId => {
-                      const src = dagPositions.get(srcId)
-                      if (!src) return null
-                      const isSameCol = src.x === targetPos.x
-                      const x1 = isSameCol ? src.x + 128 : src.x + 256
-                      const y1 = src.y + 24
-                      const x2 = isSameCol ? targetPos.x + 128 : targetPos.x
-                      const y2 = targetPos.y + 24
-                      const cx = isSameCol ? src.x + 280 : (x1 + x2) / 2
-                      const pathD = `M ${x1} ${y1} Q ${cx} ${(y1 + y2) / 2}, ${x2} ${y2}`
-                      const isBlocked = node.blockedBy.includes(srcId)
-                      return (
-                        <g key={`${srcId}->${node.id}`} pointerEvents="none">
-                          <path d={pathD} fill="none" stroke={isBlocked ? 'rgba(251, 191, 36, 0.5)' : 'rgba(167, 139, 250, 0.4)'} strokeWidth="1.6" strokeDasharray={isBlocked ? '4 4' : undefined} />
-                          {!reducedMotion && node.status === 'in_progress' && (
-                            <circle r="3" fill="#a78bfa">
-                              <animateMotion dur="2.6s" repeatCount="indefinite" path={pathD} />
-                            </circle>
-                          )}
-                        </g>
-                      )
-                    })
-                  })}
-                  {Array.from(dagPositions.values()).map(({ x, y, task }) => {
-                    const isSelected = inspectedTask?.id === task.id
-                    const accent = statusAccent[task.status] ?? '#a78bfa'
-                    return (
-                      <g key={task.id} className="task-dag-node" onClick={() => setSelectedTaskId(task.id)}>
-                        <rect
-                          x={x}
-                          y={y}
-                          width="256"
-                          height="48"
-                          rx="10"
-                          fill={isSelected ? 'rgba(32, 24, 62, 0.96)' : 'rgba(13, 14, 24, 0.94)'}
-                          stroke={isSelected ? '#a78bfa' : 'rgba(255, 255, 255, 0.14)'}
-                          strokeWidth={isSelected ? 1.8 : 1}
-                        />
-                        <circle cx={x + 16} cy={y + 24} r="4.5" fill={accent} pointerEvents="none" />
-                        <text x={x + 28} y={y + 21} fill="#f3f4f6" fontSize="11.5" fontWeight="600" pointerEvents="none">
-                          {task.title.length > 27 ? `${task.title.slice(0, 26)}…` : task.title}
-                        </text>
-                        <text x={x + 28} y={y + 36} fill="#9ca3af" fontSize="9.8" pointerEvents="none">
-                          {task.status.replaceAll('_', ' ')} · {task.progress}% · {task.priority}
-                        </text>
-                      </g>
-                    )
-                  })}
-                </svg>
-              </div>
+              <TaskIndexDag
+                tasks={shown}
+                selectedTaskId={inspectedTask?.id}
+                reducedMotion={reducedMotion}
+                statusAccent={statusAccent}
+                onSelect={id => setSelectedTaskId(id)}
+                onInspect={onInspect}
+              />
             )}
 
             {shown.length > 0 && layout === 'list' && (
@@ -607,6 +565,13 @@ export function TaskIndex({
                         })}
                       </p>
                     )}
+                  </div>
+                )}
+
+                {inspectedTask.statusMessage && (
+                  <div className="task-insp-brief">
+                    <h4>Current State Note</h4>
+                    <p>{inspectedTask.statusMessage}</p>
                   </div>
                 )}
 

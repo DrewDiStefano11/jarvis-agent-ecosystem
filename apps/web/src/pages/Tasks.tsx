@@ -3,6 +3,7 @@ import { motion, useReducedMotion } from 'motion/react'
 import { useSearchParams } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
 import { projectTitle } from '../state/projectVisual'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { TaskIndex } from '../components/TaskIndex'
 import { TaskCreateForm } from '../components/TaskCreateForm'
 import { ActionDrawer } from '../components/ActionDrawer'
@@ -55,11 +56,17 @@ export function Tasks() {
 
   return (
     <motion.div
-      className="tasks-workspace"
+      className="tasks-workspace ws-obsidian-shell"
       initial={reducedMotion ? undefined : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.22 }}
     >
+      <WorkspaceAtmosphereCanvas
+        variant="flow"
+        accentHex={blockedCount > 0 ? '#a78bfa' : '#38bdf8'}
+        secondaryHex="#34d399"
+        intensity={Math.min(1, openCount / 8)}
+      />
       <header className="tasks-command-bar">
         <div className="tasks-bar-left">
           <div>
