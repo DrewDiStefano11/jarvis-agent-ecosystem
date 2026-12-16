@@ -10,7 +10,6 @@ import httpx
 from app.core.errors import DomainError
 from app.model_providers.contracts import validate_safe_identifier
 from app.models.provider_configuration import ProviderMetadataView
-from app.provider_configuration.protection import unprotect
 
 
 def _profile(service, actor, session, name, revision, expected_digest=None):
@@ -54,7 +53,7 @@ async def _get(client, url, headers, maximum):
     return (None, data) if isinstance(data, dict) else ("invalid_catalog", None)
 
 
-async def _catalog(client, credential, configuration=None, guard=None):
+async def _catalog(client, credential, configuration=None, guard=None, *, free_check=False):
     integration = configuration.integration if configuration else "groq"
     secret = credential.get_secret_value() if credential else None
     headers = {"Authorization": f"Bearer {secret}"} if secret else {}
@@ -63,6 +62,12 @@ async def _catalog(client, credential, configuration=None, guard=None):
         url = "http://127.0.0.1:11434/api/tags"
         field, key = "models", "name"
         headers = {}
+    elif integration == "mistral":
+        url = "https://api.mistral.ai/v1/models"
+        maximum = 2097152
+    elif integration == "cohere":
+        url = "https://api.cohere.com/v1/models"
+        field, key, maximum = "models", "name", 2097152
     elif integration == "groq":
         url = "https://api.groq.com/openai/v1/models"
     elif integration == "gemini":
@@ -85,6 +90,8 @@ async def _catalog(client, credential, configuration=None, guard=None):
         if state:
             return state, []
         if not isinstance(info.get("data"), dict) or not info["data"]:
+            return "invalid_catalog", []
+        if free_check and info["data"].get("is_free_tier") is not True:
             return "invalid_catalog", []
         guard()
         url = "https://openrouter.ai/api/v1/models"
@@ -125,7 +132,7 @@ async def _catalog(client, credential, configuration=None, guard=None):
     return "catalog_confirmed", sorted(models)
 
 
-async def check_metadata(service, actor, name, revision, *, client=None):
+async def check_metadata(service, actor, name, revision, *, client=None, free_check=False):
     check_id = uuid4().hex
     with service.app.state.task_leases._write() as session:
         row, configuration = _profile(service, actor, session, name, revision)
@@ -135,7 +142,7 @@ async def check_metadata(service, actor, name, revision, *, client=None):
                 raise DomainError(
                     "MODEL_CREDENTIAL_UNAVAILABLE", "Store a protected credential first.", 409
                 )
-            credential = unprotect(row.encrypted_credential)
+            credential = service.decrypt(row)
         expected_digest = row.private_digest
         selected_model = configuration.selected_model
         service.app.state.task_leases._add_event(
@@ -161,7 +168,9 @@ async def check_metadata(service, actor, name, revision, *, client=None):
         async with asyncio.timeout(8):
             guard()
             try:
-                state, models = await _catalog(client, credential, configuration, guard)
+                state, models = await _catalog(
+                    client, credential, configuration, guard, free_check=free_check
+                )
             except httpx.HTTPError:
                 state, models = "unavailable", []
             except (TypeError, ValueError, RecursionError):

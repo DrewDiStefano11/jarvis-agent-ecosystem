@@ -34,3 +34,5 @@ apps/web/public/assets/office/sprites/generated/agent-sheet-06.png
 
 # Generated design exports; retain application assets in their canonical locations.
 stitch_jarvis_ai_command_center_redesign*.zip
+
+/apps/web/dist-lab/

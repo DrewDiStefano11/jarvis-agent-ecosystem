@@ -1,3 +1,4 @@
+import { GoalInput } from './GoalInput'
 import { Link } from 'react-router-dom'
 import { Mic } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
@@ -355,13 +356,9 @@ export function GoalComposer({
         )}
 
         <div className="compose-input-row">
-          <textarea
-            id="goal-request"
-            aria-label="Describe your goal"
-            aria-describedby="submission-scope"
+          <GoalInput
             placeholder="Ask Jarvis, steer a task, or describe a goal…"
             value={text}
-            maxLength={2000}
             rows={1}
             readOnly={goals.busy || Boolean(goals.pending)}
             onChange={event => {

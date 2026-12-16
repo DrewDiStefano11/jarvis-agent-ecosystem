@@ -92,7 +92,7 @@ export function Models() {
   const catalogEntries = useMemo<ShowcaseProviderCatalogEntry[]>(() => {
     if (!useShowcaseCatalog) {
       return (providers.data?.profiles ?? []).map(profile => {
-        const matchesAcceptance = acceptance?.plan.provider_name === profile.provider_name ? acceptance : null
+        const matchesAcceptance = acceptance?.plan.provider_name === profile.provider_name && acceptance.plan.profile_revision === profile.revision ? acceptance : null
         const obs = matchesAcceptance?.quota_observation
         const limitRpd = matchesAcceptance?.plan.evidence.limits.rpd ?? 0
         const quotaRemainingPct = obs && limitRpd > 0
@@ -103,22 +103,22 @@ export function Models() {
           integration: profile.integration,
           selected_model: profile.selected_model,
           role: profile.enabled ? 'Configured local operator provider profile' : 'Disabled profile awaiting acceptance / activation',
-          state: profile.enabled ? 'ready' : profile.credential_configured ? 'standby' : 'local_offline',
+          state: profile.state === 'configured' && profile.last_verified_at ? 'ready' : 'standby',
           quotaLabel: obs
             ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining`
             : 'Measured after executed requests',
           quotaRemainingPct,
           resetWindow: obs?.rpd_resets_at ?? 'Unmeasured until live request',
-          avgLatencyMs: inference?.meanRecordedLatencyMs ? Math.round(inference.meanRecordedLatencyMs) : 0,
-          reliabilityPct: inference?.successfulExecutionRate != null ? Math.round(inference.successfulExecutionRate * 100) : 0,
-          tokensRecorded: totalTokens,
+          avgLatencyMs: 0,
+          reliabilityPct: 0,
+          tokensRecorded: profile.usage?.reported_tokens_24h ?? 0,
           capabilities: Object.keys(profile.model_assignments).length ? Object.keys(profile.model_assignments) : ['chat'],
           costCeiling: '$0.00 / mo',
         }
       })
     }
     return showcaseProvidersCatalog
-  }, [useShowcaseCatalog, providers.data, acceptance, inference, totalTokens])
+  }, [useShowcaseCatalog, providers.data, acceptance])
 
   const inspectedProvider = useMemo(
     () => catalogEntries.find(item => item.provider_name === selectedProviderId) ?? catalogEntries[0],
@@ -346,7 +346,7 @@ export function Models() {
                     const dimmed = Boolean(activeTier && !tierMatchSet?.has(entry.provider_name))
                     const accent = stateAccent(entry.state)
                     const ringPct = entry.state === 'local_offline' ? 0 : Math.max(0, Math.min(100, entry.quotaRemainingPct))
-                    const metricsText = entry.avgLatencyMs > 0 ? `${entry.avgLatencyMs} ms · ${entry.reliabilityPct}% rel` : 'Host offline · Local bound'
+                    const metricsText = entry.avgLatencyMs > 0 ? `${entry.avgLatencyMs} ms · ${entry.reliabilityPct}% rel` : 'Latency unknown'
                     const shortModel = entry.selected_model.length > 29 ? `${entry.selected_model.slice(0, 27)}…` : entry.selected_model
 
                     return (
@@ -399,7 +399,7 @@ export function Models() {
                             transform="rotate(-90)"
                           />
                           <text x="0" y="3.5" textAnchor="middle" fill="#eef0f6" fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)">
-                            {entry.state === 'local_offline' ? 'OFF' : `${ringPct}%`}
+                            {entry.state === 'local_offline' ? 'OFF' : !useShowcaseCatalog && !entry.quotaLabel.includes('RPD remaining') ? '—' : `${ringPct}%`}
                           </text>
                         </g>
                       </g>
@@ -490,8 +490,8 @@ export function Models() {
                 <div className="res-telemetry-arcs">
                   <SemiGaugeArc
                     title="Mean Latency"
-                    valueText={inspectedProvider.avgLatencyMs ? `${inspectedProvider.avgLatencyMs} ms` : 'Offline'}
-                    sub={inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Host unreachable'}
+                    valueText={inspectedProvider.avgLatencyMs ? `${inspectedProvider.avgLatencyMs} ms` : 'Unknown'}
+                    sub={inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Unmeasured'}
                     pct={inspectedProvider.avgLatencyMs ? Math.max(12, Math.min(100, Math.round(100 - inspectedProvider.avgLatencyMs / 15))) : 0}
                     color="#a78bfa"
                   />
@@ -516,7 +516,7 @@ export function Models() {
 
                 <div className="res-kv-block">
                   <div className="res-kv-row"><span>Role</span><strong>{inspectedProvider.role}</strong></div>
-                  <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'System 24h tokens'}</span><strong>{inspectedProvider.tokensRecorded > 0 ? inspectedProvider.tokensRecorded.toLocaleString() : 'Unmeasured'}</strong></div>
+                  <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'Provider 24h tokens'}</span><strong>{inspectedProvider.tokensRecorded > 0 ? inspectedProvider.tokensRecorded.toLocaleString() : 'Unmeasured'}</strong></div>
                   <div className="res-kv-row"><span>Cost cap</span><strong>{inspectedProvider.costCeiling}</strong></div>
                 </div>
               </>

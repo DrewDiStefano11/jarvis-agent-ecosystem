@@ -5,6 +5,7 @@ import json
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 import httpx
@@ -22,7 +23,6 @@ from app.provider_configuration.groq_repository import (
     GroqRepository,
     rate_scope,
 )
-from app.provider_configuration.protection import unprotect
 from app.self_build.policy import digest
 
 
@@ -123,7 +123,7 @@ class GroqAcceptanceService:
                 "Acceptance policy or exact request changed.",
                 409,
             )
-        key = unprotect(row.encrypted_credential)
+        key = self.configuration.decrypt(row)
         if sha256(key.get_secret_value().encode()).hexdigest() != evidence.credential_fingerprint:
             raise DomainError(
                 "GROQ_ACCEPTANCE_BINDING_CHANGED",
@@ -340,6 +340,7 @@ class GroqAcceptanceService:
             async with asyncio.timeout(30):
                 with self.repository.sessions() as session:
                     self._approved_fence(session, actor, started)
+                sent_at = perf_counter()
                 async with client.stream(
                     "POST",
                     view.plan.endpoint,
@@ -359,6 +360,7 @@ class GroqAcceptanceService:
                         if len(raw) + len(chunk) > 262144:
                             raise ValueError
                         raw.extend(chunk)
+                    latency_ms = (perf_counter() - sent_at) * 1000
                     if response.status_code == 429:
                         state = rejected(state, identifier, observed, response.headers)
                         outcome, code = "failed", "provider_429"
@@ -419,6 +421,10 @@ class GroqAcceptanceService:
                 "result_code": code,
                 "initialized_capacity": initialized,
                 "quota_observation": quota_observation,
+                "input_tokens": numbers[0] if outcome == "succeeded" else None,
+                "output_tokens": numbers[1] if outcome == "succeeded" else None,
+                "verified_response": answer if outcome == "succeeded" else None,
+                "latency_ms": latency_ms if outcome == "succeeded" else None,
             }
         )
         with self.app.state.task_leases._write() as session:

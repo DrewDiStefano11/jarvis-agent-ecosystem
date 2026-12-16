@@ -3,7 +3,7 @@ import { request } from '../api/client'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
 export interface ProviderProfile {
-  provider_name: string; integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare' | 'ollama'
+  provider_name: string; integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare' | 'ollama' | 'mistral' | 'cohere'
   selected_model: string; priority: number; model_assignments: Partial<Record<typeof textCapabilities[number], string>>
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
   request_limit?: number | null; context_limit?: number | null; output_limit?: number | null; allow_as_fallback?: boolean

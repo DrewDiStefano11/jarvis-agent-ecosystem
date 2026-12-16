@@ -90,6 +90,10 @@ class GroqAcceptanceView(StrictRateModel):
         description="Native RPD/TPM header tracking initialized. RPM/TPD track local application usage; this does not assert unused account-wide RPM/TPD.",
     )
     quota_observation: GroqHeaderSnapshot | None = None
+    verified_response: dict[Literal["ok"], Literal[True]] | None = None
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    latency_ms: float | None = Field(default=None, ge=0)
     approved_actor_id: str | None = None
     approved_actor_version: int | None = None
     approval_grant_id: str | None = None

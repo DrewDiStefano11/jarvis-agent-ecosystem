@@ -1,14 +1,58 @@
-.provider-report { color: #c1c9dd; font-size: .92rem; }
-.provider-report p { margin: .45rem 0; }
-.provider-report summary { color: #cdbbff; cursor: pointer; }
-.provider-report ul { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
-.provider-report dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,155px),1fr)); gap: .75rem; }
-.provider-report dl div { border-left: 2px solid #8064bd; padding-left: .8rem; }
-.provider-report dt { font-size: .82rem; }
-.provider-report dd { margin: .35rem 0 0; font-weight: 600; color: #f2efff; }
-.provider-directory { display: flex; flex-wrap: wrap; gap: .6rem; margin-bottom: 1rem; }
-.provider-directory button { display: grid; text-align: left; gap: .35rem; flex: 1 1 155px; }
-.provider-directory small { color: #c1c9dd; }
-.provider-directory button[aria-pressed=true] { border-color:#b599ff; background:#302744; }
-.provider-page fieldset p { grid-column: 1 / -1; }
-.provider-page code { overflow-wrap: anywhere; }
+.provider-report {
+  color: #c1c9dd;
+  font-size: 0.92rem;
+}
+.provider-report p {
+  margin: 0.45rem 0;
+}
+.provider-report summary {
+  color: #cdbbff;
+  cursor: pointer;
+}
+.provider-report ul {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.provider-report dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 0.75rem;
+}
+.provider-report dl div {
+  border-left: 2px solid #8064bd;
+  padding-left: 0.8rem;
+}
+.provider-report dt {
+  font-size: 0.82rem;
+}
+.provider-report dd {
+  margin: 0.35rem 0 0;
+  font-weight: 600;
+  color: #f2efff;
+}
+.provider-directory {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+.provider-directory button {
+  display: grid;
+  text-align: left;
+  gap: 0.35rem;
+  flex: 1 1 155px;
+}
+.provider-directory small {
+  color: #c1c9dd;
+}
+.provider-directory button[aria-pressed='true'] {
+  border-color: #b599ff;
+  background: #302744;
+}
+.provider-page fieldset p {
+  grid-column: 1 / -1;
+}
+.provider-page code {
+  overflow-wrap: anywhere;
+}

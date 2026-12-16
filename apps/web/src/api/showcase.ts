@@ -654,7 +654,7 @@ const showcaseCapabilities: IdentityCapability[] = [
 
 export interface ShowcaseProviderCatalogEntry {
   provider_name: string
-  integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare' | 'ollama'
+  integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare' | 'ollama' | 'cohere' | 'mistral'
   selected_model: string
   role: string
   state: 'ready' | 'standby' | 'local_offline'

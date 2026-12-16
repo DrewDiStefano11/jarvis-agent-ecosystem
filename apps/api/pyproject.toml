@@ -6,6 +6,7 @@ dependencies = [
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
   "h11>=0.16,<1",
+  "cryptography>=43",
   "PyJWT[crypto]>=2.10,<3",
   "pydantic>=2.10,<3",
   "pydantic-settings>=2.7,<3",
@@ -20,6 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+lab = ["psycopg[binary]>=3.2,<4"]
 dev = ["pytest>=8,<9", "pytest-asyncio>=0.25,<1", "pytest-timeout>=2.3,<3", "ruff>=0.9,<1"]
 
 [tool.pytest.ini_options]

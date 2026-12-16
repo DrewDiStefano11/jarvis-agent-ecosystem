@@ -67,7 +67,19 @@ def upgrade():
         ),
         sa.Column("activated_at", sa.DateTime(timezone=True), nullable=False),
     )
-    # SQLite is the supported local persistence engine. Source payloads are
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("""CREATE FUNCTION jarvis_immutable_catalog() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN
+            RAISE EXCEPTION 'catalog provenance is immutable';
+            END; $$""")
+        op.execute("""CREATE TRIGGER catalog_revision_immutable BEFORE UPDATE OF
+            entry_id, source_id, source_path, source_hash, parser_version, normalized,
+            original_definition, imported_at ON catalog_revisions
+            FOR EACH ROW EXECUTE FUNCTION jarvis_immutable_catalog()""")
+        op.execute("""CREATE TRIGGER catalog_source_immutable BEFORE UPDATE ON catalog_sources
+            FOR EACH ROW EXECUTE FUNCTION jarvis_immutable_catalog()""")
+        return
+    # SQLite source payloads are
     # append-only; review status remains independently mutable.
     op.execute("""CREATE TRIGGER catalog_revision_immutable BEFORE UPDATE OF
         entry_id, source_id, source_path, source_hash, parser_version, normalized,
@@ -84,3 +96,5 @@ def downgrade():
     op.drop_table("catalog_revisions")
     op.drop_table("catalog_entries")
     op.drop_table("catalog_sources")
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("DROP FUNCTION jarvis_immutable_catalog()")

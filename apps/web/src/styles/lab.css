@@ -1,0 +1,99 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #0c1019;
+  color: #ecf1ff;
+  font: 16px/1.5 system-ui;
+  color-scheme: dark;
+}
+.lab {
+  width: min(860px, 94vw);
+  margin: 32px auto;
+  overflow-wrap: anywhere;
+}
+.lab header,
+.lab nav {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.lab header {
+  justify-content: space-between;
+  color: #a9c1ff;
+  letter-spacing: 0.08em;
+}
+.lab fieldset {
+  border: 0;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+}
+.lab .panel {
+  background: #141a26;
+  padding: clamp(16px, 4vw, 30px);
+  border: 1px solid #283249;
+  border-radius: 16px;
+  margin: 16px 0;
+}
+.lab label,
+.lab small,
+.lab p {
+  display: block;
+  margin: 14px 0;
+  color: #bdc8df;
+}
+.lab input:not([type='checkbox']),
+.lab select,
+.lab textarea,
+.lab button {
+  font: inherit;
+  border: 1px solid #3a4660;
+  color: inherit;
+  background: #0d1320;
+  border-radius: 9px;
+  padding: 12px;
+  width: 100%;
+  margin-top: 5px;
+}
+.lab textarea {
+  min-height: 110px;
+  resize: vertical;
+}
+.lab button {
+  width: auto;
+  cursor: pointer;
+  margin-right: 6px;
+  background: #202b43;
+}
+.lab button:hover,
+.lab button[aria-pressed='true'],
+.lab form button:first-of-type {
+  background: #b4c8ff;
+  color: #0b1426;
+}
+.lab button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.lab summary {
+  cursor: pointer;
+}
+.lab pre {
+  white-space: pre-wrap;
+  background: #0b111c;
+  padding: 16px;
+}
+.lab section {
+  padding: 16px 0;
+  border-top: 1px solid #323e54;
+}
+.lab [role='status'] {
+  position: sticky;
+  top: 6px;
+  background: #253453;
+  padding: 14px;
+  z-index: 1;
+}

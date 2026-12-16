@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "preview": "vite preview --host 127.0.0.1 --port 5173 --strictPort",
+    "build:lab": "tsc -b && vite build --mode lab",
     "build:showcase": "tsc -b && vite build --mode showcase",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --pretty false",

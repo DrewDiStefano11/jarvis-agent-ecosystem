@@ -1907,5 +1907,5 @@ def _json_snapshot(snapshot: dict[str, object]) -> dict[str, object]:
 if "pytest" in sys.modules:
     _pytest_database = Path(tempfile.gettempdir()) / f"jarvis-import-{uuid4().hex}.db"
     app = create_app(database_url=f"sqlite:///{_pytest_database.as_posix()}")
-else:
+elif os.getenv("JARVIS_PROVIDER_LAB") != "1":
     app = create_app()

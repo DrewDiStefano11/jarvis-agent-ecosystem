@@ -6,7 +6,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 def create_database_engine(url: str, echo: bool = False) -> Engine:
     connect_args = {"check_same_thread": False, "timeout": 5} if url.startswith("sqlite") else {}
-    engine = create_engine(url, echo=echo, connect_args=connect_args, future=True)
+    engine = create_engine(
+        url,
+        echo=echo,
+        connect_args=connect_args,
+        future=True,
+        pool_pre_ping=url.startswith("postgresql"),
+    )
     if url.startswith("sqlite"):
 
         @event.listens_for(engine, "connect")

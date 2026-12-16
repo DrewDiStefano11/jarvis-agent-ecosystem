@@ -281,6 +281,11 @@ class OpenAICompatibleProvider(ProviderBase):
             ],
             "stream": False,
         }
+        if self.free_allowance is not None and self.free_allowance.integration == "openrouter":
+            payload["provider"] = {
+                "allow_fallbacks": False,
+                "max_price": {"prompt": 0, "completion": 0, "request": 0},
+            }
         if request.temperature is not None:
             payload["temperature"] = request.temperature
         if request.max_output_tokens is not None:

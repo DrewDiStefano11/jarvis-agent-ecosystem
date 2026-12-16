@@ -12,7 +12,9 @@ from app.models.ai_capacity import FreeAllowance
 TextCapability = Literal[
     "chat", "text_generation", "code_generation", "code_editing", "reasoning", "structured_output"
 ]
-ModelIntegration = Literal["groq", "gemini", "openrouter", "cloudflare", "ollama"]
+ModelIntegration = Literal[
+    "groq", "gemini", "openrouter", "cloudflare", "ollama", "mistral", "cohere"
+]
 
 
 RoutingPreference = Literal["balanced", "conserve", "coding", "reasoning", "reliability"]
@@ -48,6 +50,10 @@ class ProviderProfileConfiguration(BaseModel):
             or (self.allowance and self.cloudflare_account_id != self.allowance.account_id)
         ):
             raise ValueError("MODEL_ACCOUNT_EVIDENCE_MISMATCH")
+        if self.integration in {"mistral", "cohere"} and (
+            self.enabled or self.allowance or self.model_assignments
+        ):
+            raise ValueError("CATALOG_ONLY")
         if self.integration == "ollama":
             if self.allowance or any(
                 not re.fullmatch(r"[A-Za-z0-9_.:-]+", model)

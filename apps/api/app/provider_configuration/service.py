@@ -27,10 +27,16 @@ from app.provider_configuration.repository import (
 
 
 class ProviderConfigurationService:
-    def __init__(self, app):
+    def __init__(self, app, *, vault=None):
+        self.vault = vault
         self.app = app
         self.identity = app.state.identity_service
         self.repository = ProviderConfigurationRepository(app.state.repository.session_factory)
+
+    def decrypt(self, row):
+        if self.vault is not None:
+            return self.vault.unprotect(row.provider_name, row.encrypted_credential)
+        return unprotect(row.encrypted_credential)
 
     def authorize(self, actor, session):
         if IdentityRuntimeAuthorizer(self.identity).authenticate(actor.actor_id) != actor:
@@ -129,7 +135,7 @@ class ProviderConfigurationService:
             state = "credential_required"
         else:
             try:
-                key = unprotect(row.encrypted_credential)
+                key = self.decrypt(row)
             except DomainError:
                 state = "credential_unavailable"
             else:
@@ -283,14 +289,22 @@ class ProviderConfigurationService:
             if body.clear_credential:
                 encrypted = None
             elif body.api_key is not None:
-                encrypted = protect(body.api_key)
+                encrypted = (
+                    self.vault.protect(body.provider_name, body.api_key)
+                    if self.vault
+                    else protect(body.api_key)
+                )
             if configuration.enabled and configuration.integration != "ollama":
                 if not encrypted:
                     raise DomainError(
                         "MODEL_CREDENTIAL_UNAVAILABLE", "A protected credential is required.", 409
                     )
                 grant = configuration.allowance
-                key = unprotect(encrypted)
+                key = (
+                    self.vault.unprotect(body.provider_name, encrypted)
+                    if self.vault
+                    else unprotect(encrypted)
+                )
                 if (
                     sha256(key.get_secret_value().encode()).hexdigest()
                     != grant.credential_fingerprint
