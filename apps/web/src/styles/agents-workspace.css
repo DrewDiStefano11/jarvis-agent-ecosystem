@@ -4,13 +4,11 @@
   flex-direction: column;
   gap: 12px;
   min-width: 0;
-  height: 100%;
-  max-height: 100%;
+  height: calc(100dvh - var(--topbar-h));
+  max-height: calc(100dvh - var(--topbar-h));
   overflow: hidden;
   padding: 12px 18px 0;
-  background:
-    radial-gradient(ellipse 56% 42% at 32% 38%, rgba(124, 58, 237, 0.08), transparent 72%),
-    #06070c;
+  background: #04050a;
 }
 .agents-page .page-title { margin-bottom: 0; }
 .agents-page h1,
@@ -47,11 +45,16 @@
   justify-content: space-between;
   gap: 12px 16px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   padding: 10px 16px;
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.92), rgba(11, 12, 21, 0.96));
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px rgba(0, 0, 0, 0.3);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.34);
+}
+.agents-ring-arc {
+  transition: stroke-dashoffset 320ms var(--ws-ease, ease);
 }
 .agents-command-title {
   display: flex;
@@ -152,14 +155,15 @@
 .agents-constellation-panel,
 .agents-inspector-panel {
   min-width: 0;
-  background: linear-gradient(180deg, rgba(17, 18, 30, 0.94), rgba(10, 11, 20, 0.98));
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
   border-radius: 16px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 16px 38px rgba(0, 0, 0, 0.35);
-  padding: 16px 18px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 16px 38px rgba(0, 0, 0, 0.36);
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 .agents-constellation-panel {
   flex: 0 0 auto;
@@ -214,8 +218,8 @@
 }
 .agents-constellation-canvas > svg {
   width: 100%;
-  height: auto;
-  max-height: calc(100dvh - var(--topbar-h) - 210px);
+  height: 100%;
+  max-height: calc(100dvh - var(--topbar-h) - 184px);
   min-height: 360px;
   display: block;
 }
@@ -449,6 +453,7 @@
 .inspector-caps {
   display: grid;
   gap: 7px;
+  min-width: 0;
 }
 .inspector-caps > span {
   font-size: 0.72rem;
@@ -503,12 +508,17 @@
 .inspector-assigned-list {
   display: grid;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 .inspector-assigned-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 6px 9px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.07);
@@ -669,15 +679,23 @@
 .demo-form input,
 .demo-form select { width: 100%; }
 
-@media (max-width: 1120px) {
-  .agents-page { height: auto; max-height: none; overflow: visible; padding: 14px; }
-  .agents-viewport-split { grid-template-columns: minmax(0, 1fr); overflow: visible; }
-  .agents-main-scroll,
-  .agents-inspector-panel { overflow: visible; padding-bottom: 18px; margin-bottom: 0; }
-  .agents-constellation-panel { min-height: 0; }
+@media (max-width: 1160px) {
+  .agents-viewport-split { grid-template-columns: minmax(0, 1.45fr) minmax(272px, 0.9fr); gap: 10px; }
 }
-@media (max-width: 900px) {
+@media (max-width: 960px) {
+  .agents-page { height: auto; max-height: none; overflow: visible; padding: 10px 12px 72px; }
+  .agents-viewport-split { flex: none; grid-template-columns: minmax(0, 1fr); overflow: visible; }
+  .agents-main-scroll,
+  .agents-inspector-panel { flex: none; min-height: auto; overflow: visible; padding-bottom: 18px; margin-bottom: 0; }
+  .agents-constellation-panel { min-height: 0; }
+  .agents-constellation-canvas > svg { height: auto; max-height: none; min-height: 280px; }
   .agents-map { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .agents-command-bar { padding: 10px 12px; }
+  .agents-inline-telemetry { border-radius: 12px; }
+  .inspector-rings-row,
+  .inspector-cross-row { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .constellation-packet { display: none; }

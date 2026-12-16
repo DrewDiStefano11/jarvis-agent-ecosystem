@@ -1,8 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { motion } from 'motion/react'
+import { motion, useReducedMotion } from 'motion/react'
 import { AgentAvatar, agentVisual } from '../components/AgentAvatar'
 import { NavIcon } from '../components/NavIcon'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import { projectVisual } from '../state/projectVisual'
 import { Progress, Status } from '../components/Status'
@@ -45,8 +46,10 @@ function MetricDonut({
             strokeWidth="6"
             strokeLinecap="round"
             pathLength="100"
-            strokeDasharray={`${safe} 100`}
+            strokeDasharray="100"
+            strokeDashoffset={100 - safe}
             transform="rotate(-90 44 44)"
+            className="agents-ring-arc"
           />
         </svg>
         <strong>{safe.toFixed(1)}%</strong>
@@ -88,6 +91,7 @@ function stateTone(status: Agent['status']) {
 }
 
 export function Agents() {
+  const reducedMotion = useReducedMotion()
   const { agents = [], departments = [], tasks = [], auditEvents = [], action, selectAgent, selectTask, loading, error, runtime } = useAppStore()
   const [searchParams] = useSearchParams()
   const requestedAgentId = searchParams.get('agent') ?? ''
@@ -139,7 +143,7 @@ export function Agents() {
     ? ((agents.reduce((sum, a) => sum + (a.performance?.reliabilityScore ?? 0), 0) / totalCount) * 100).toFixed(1)
     : '0.0'
 
-  // Position hierarchy up to 3 tiers on 820x460 constellation canvas
+  // Position hierarchy up to 3 tiers cleanly filling 820x408 constellation canvas
   const layoutNodes = useMemo(() => {
     const pos = new Map<string, { x: number; y: number; isRoot: boolean }>()
     if (!agents.length) return pos
@@ -151,16 +155,16 @@ export function Agents() {
 
     const placeRow = (list: Agent[], y: number, isRoot = false) => {
       if (!list.length) return
-      const margin = list.length <= 2 ? 120 : 42
+      const margin = list.length <= 2 ? 104 : 18
       const span = 820 - margin * 2
       const step = span / Math.max(list.length, 1)
       list.forEach((item, idx) => {
         pos.set(item.id, { x: Math.round(margin + step * idx + step / 2), y, isRoot })
       })
     }
-    placeRow(roots, 64, true)
-    placeRow(mid, leaves.length ? 204 : 250)
-    placeRow(leaves, 356)
+    placeRow(roots, 42, true)
+    placeRow(mid, leaves.length ? 168 : 206)
+    placeRow(leaves, 296)
     return pos
   }, [agents])
 
@@ -196,7 +200,13 @@ export function Agents() {
     document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }
 
-  return <div className="agents-page">
+  return <div className="agents-page ws-obsidian-shell">
+    <WorkspaceAtmosphereCanvas
+      variant="lattice"
+      accentHex={focusedVisual?.color ?? '#a78bfa'}
+      secondaryHex="#38bdf8"
+      intensity={totalCount ? Math.min(1, activeAgentsCount / 6) : 0.15}
+    />
     <header className="agents-command-bar">
       <div className="agents-command-title">
         <div>
@@ -204,7 +214,7 @@ export function Agents() {
           <h1>Agents</h1>
         </div>
         <div className="agents-inline-telemetry" aria-label="Workforce telemetry">
-          <span className="agents-telemetry-dot" aria-hidden="true" />
+          <span className={activeAgentsCount > 0 ? 'ws-live-pulse' : 'agents-telemetry-dot'} aria-hidden="true" />
           <span><strong>{totalCount}</strong> operators</span>
           <span aria-hidden="true">·</span>
           <span><strong>{activeAgentsCount}</strong> active</span>
@@ -261,7 +271,7 @@ export function Agents() {
             </div>
 
             <div className="agents-constellation-canvas">
-              <svg viewBox="0 0 820 448" role="img" aria-label="Workforce hierarchy constellation graph">
+              <svg viewBox="0 0 820 388" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Workforce hierarchy constellation graph">
                 <defs>
                   <radialGradient id="constellationAura" cx="50%" cy="46%" r="54%">
                     <stop offset="0%" stopColor="#7c3aed" stopOpacity="0.18" />
@@ -270,20 +280,20 @@ export function Agents() {
                   </radialGradient>
                 </defs>
 
-                <rect width="820" height="448" fill="url(#constellationAura)" />
-                <circle cx="410" cy="224" r="96" fill="none" stroke="rgba(255,255,255,0.05)" strokeWidth="1" />
-                <circle cx="410" cy="224" r="172" fill="none" stroke="rgba(255,255,255,0.04)" strokeWidth="1" />
-                <circle cx="410" cy="224" r="246" fill="none" stroke="rgba(255,255,255,0.03)" strokeWidth="1" />
-                <line x1="410" y1="16" x2="410" y2="432" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
-                <line x1="28" y1="224" x2="792" y2="224" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
+                <rect width="820" height="388" fill="url(#constellationAura)" />
+                <circle cx="410" cy="194" r="88" fill="none" stroke="rgba(255,255,255,0.05)" strokeWidth="1" />
+                <circle cx="410" cy="194" r="160" fill="none" stroke="rgba(255,255,255,0.04)" strokeWidth="1" />
+                <circle cx="410" cy="194" r="236" fill="none" stroke="rgba(255,255,255,0.03)" strokeWidth="1" />
+                <line x1="410" y1="10" x2="410" y2="378" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
+                <line x1="20" y1="194" x2="800" y2="194" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
 
                 {agents.map(agent => {
                   if (!agent.managerId) return null
                   const from = layoutNodes.get(agent.managerId)
                   const to = layoutNodes.get(agent.id)
                   if (!from || !to) return null
-                  const startY = from.y + (from.isRoot ? 64 : 68)
-                  const endY = to.y - (to.isRoot ? 36 : 32)
+                  const startY = from.y + (from.isRoot ? 62 : 66)
+                  const endY = to.y - (to.isRoot ? 34 : 30)
                   const midY = Math.round((startY + endY) / 2)
                   const pathD = `M ${from.x} ${startY} C ${from.x} ${midY}, ${to.x} ${midY}, ${to.x} ${endY}`
                   const vis = agentVisual(agent.id)
@@ -308,7 +318,7 @@ export function Agents() {
                         strokeWidth={highlighted ? 2.2 : 1.5}
                         className="constellation-edge"
                       />
-                      {activeTone && (
+                      {!reducedMotion && activeTone && (
                         <circle r="3.2" fill={vis.color} className="constellation-packet">
                           <animateMotion dur={highlighted ? '2.4s' : '3.8s'} repeatCount="indefinite" path={pathD} />
                         </circle>
@@ -324,9 +334,17 @@ export function Agents() {
                   const Icon = vis.icon
                   const tone = stateTone(agent.status)
                   const isSelected = focusedAgent?.id === agent.id
-                  const dimmed = Boolean(constellationDept && agent.departmentId !== constellationDept)
+                  const hoverRelated =
+                    !hoveredAgentId ||
+                    hoveredAgentId === agent.id ||
+                    hoveredAgentId === agent.managerId ||
+                    agents.find(a => a.id === hoveredAgentId)?.managerId === agent.id
+                  const dimmed = Boolean(
+                    (constellationDept && agent.departmentId !== constellationDept) ||
+                    !hoverRelated,
+                  )
                   const w = 136
-                  const h = 112
+                  const h = 108
                   const discRadius = pt.isRoot ? 30 : 26
                   const medStyle = {
                     '--medallion-color': vis.color,
@@ -338,7 +356,7 @@ export function Agents() {
                     <foreignObject
                       key={agent.id}
                       x={Math.max(4, Math.min(820 - w - 4, pt.x - w / 2))}
-                      y={Math.max(4, Math.min(448 - h - 2, pt.y - discRadius))}
+                      y={Math.max(4, Math.min(388 - h - 2, pt.y - discRadius))}
                       width={w}
                       height={h}
                       className="constellation-node-fo"
