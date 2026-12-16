@@ -55,7 +55,7 @@ def ready_native_fixture(app):
     return actor
 
 
-def allow_planning(client, headers, *, maximum_goals=2):
+def allow_planning(client, headers, *, maximum_goals=2, project_id=None):
     response = client.post(
         "/api/goal-planning/policy",
         headers={**headers, "Idempotency-Key": "configure-policy"},
@@ -63,6 +63,7 @@ def allow_planning(client, headers, *, maximum_goals=2):
             "confirmation": "allow_bounded_goal_planning",
             "expectedRevision": 0,
             "maximumGoals": maximum_goals,
+            **({"projectId": project_id} if project_id else {}),
             "expiresAt": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
             "profile": "direct-v1",
         },
@@ -800,3 +801,64 @@ def test_populated_consent_refuses_downgrade_and_preserves_goal(local):
         client.get("/api/goal-planning/policy", headers=headers).json()["data"]["id"]
         == policy["id"]
     )
+
+
+def test_project_consent_rejects_wrong_scope_and_queues_exact_follow_up(local):
+    from app.core.errors import DomainError
+    from app.db.models import TaskRow
+    from app.goal_planning.guards import require_goal_consent
+
+    app, client, origin = local
+    ready_native_fixture(app)
+    headers = setup_operator(client, origin)
+    policy = allow_planning(client, headers, project_id="FitCore")
+    assert policy["projectId"] == "FitCore"
+    body = {
+        "request": "Prepare release notes for FitCore.",
+        "planningConsent": {"policyId": policy["id"], "policyHash": policy["policyHash"]},
+    }
+    for project in (None, "fitcore", "other"):
+        rejected = client.post(
+            "/api/goals",
+            headers={**headers, "Idempotency-Key": f"wrong-{project}"},
+            json={**body, "projectId": project},
+        )
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["error"]["code"] == "GOAL_PLANNING_PROJECT_MISMATCH"
+    assert client.get("/api/goals").json()["data"] == []
+    assert (
+        client.get("/api/goal-planning/policy", headers=headers).json()["data"]["admittedGoals"]
+        == 0
+    )
+    first = client.post(
+        "/api/goals",
+        headers={**headers, "Idempotency-Key": "scoped-first"},
+        json={**body, "projectId": "FitCore"},
+    )
+    assert first.status_code == 201, first.text
+    follow_body = {
+        **body,
+        "request": "Add risks.",
+        "continuedFromGoalId": first.json()["data"]["id"],
+    }
+    follow_headers = {**headers, "Idempotency-Key": "scoped-follow"}
+    follow = client.post("/api/goals", headers=follow_headers, json=follow_body)
+    assert follow.status_code == 201, follow.text
+    assert (
+        client.post("/api/goals", headers=follow_headers, json=follow_body).json() == follow.json()
+    )
+    with app.state.repository.session_factory() as session:
+        for response in (first, follow):
+            goal = response.json()["data"]
+            assert session.get(TaskRow, goal["taskId"]).project_id == "FitCore"
+            assert require_goal_consent(session, goal["taskId"]) is not None
+            run = session.scalar(
+                select(AgentRuntimeRunRow).where(AgentRuntimeRunRow.task_id == goal["taskId"])
+            )
+            assert run.state == "queued"
+        task_id = follow.json()["data"]["taskId"]
+        session.get(TaskRow, task_id).project_id = "other"
+        session.flush()
+        with pytest.raises(DomainError) as denied:
+            require_goal_consent(session, task_id)
+        assert denied.value.code == "GOAL_PLANNING_PROJECT_MISMATCH"

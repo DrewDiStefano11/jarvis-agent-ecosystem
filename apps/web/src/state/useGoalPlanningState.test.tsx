@@ -19,9 +19,10 @@ test('an exact captured consent retry resolves even after current worker eligibi
   vi.stubGlobal('fetch', fetcher)
   const first = renderHook(() => useGoalPlanningState())
   await act(async () => { await first.result.current.refresh() })
-  await act(async () => { await first.result.current.configure(2) })
+  await act(async () => { await first.result.current.configure(2, 'FitCore') })
   const captured = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')![1]!
-  expect(first.result.current.pending).not.toBeNull()
+  expect(first.result.current.pending?.body.projectId).toBe('FitCore')
+  expect(JSON.parse(captured.body).projectId).toBe('FitCore')
   first.unmount()
   lose = false; unavailable = true
   const restored = renderHook(() => useGoalPlanningState())

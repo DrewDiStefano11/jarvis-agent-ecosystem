@@ -1118,7 +1118,8 @@ def create_app(
             if body.continuedFromGoalId
             else None
         )
-        goal, item = prepare_goal(body, source)
+        source_task = repository.get_task_durable(source.taskId) if source else None
+        goal, item = prepare_goal(body, source, source_task)
         effects = None
         if body.planningConsent is not None:
             effects = app.state.goal_planning_service.prepare_capture(

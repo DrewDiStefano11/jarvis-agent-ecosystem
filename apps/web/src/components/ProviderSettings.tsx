@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { useAppStore } from '../state/AppStore'
 import { textCapabilities } from '../state/useProviderConfigurationState'
 import { modelReferences } from '../state/providerCatalog'
@@ -18,11 +18,9 @@ export function ProviderSettings() {
 
 function LocalProviders() {
   const { providers, runtime } = useAppStore()
-  const { setActive } = providers
   const [selection, setSelection] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
-  useEffect(() => { setActive(true); return () => setActive(false) }, [setActive])
   const selected = providers.data?.profiles.find(profile => profile.provider_name === selection)
   const [draftIntegration, setDraftIntegration] = useState<ProviderProfile['integration']>('groq')
   const integration = selected?.integration ?? draftIntegration

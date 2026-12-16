@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, request } from '../api/client'
 import type { GoalPlanningPolicy, GoalPlanningAdmission } from '../types/goalPlanning'
 
-type Change = { key: string; actorId: string; body: { confirmation: 'allow_bounded_goal_planning'; expectedRevision: number; maximumGoals: number; expiresAt: string; profile: 'direct-v1' } }
+type Change = { key: string; actorId: string; body: { confirmation: 'allow_bounded_goal_planning'; expectedRevision: number; maximumGoals: number; projectId?: string; expiresAt: string; profile: 'direct-v1' } }
 const key = 'jarvis.goal.policy.pending.v1'
 function restore(): Change | null {
   try {
@@ -34,7 +34,7 @@ export function useGoalPlanningState() {
       if (current === generation.current) { setActorId(operator?.actorId ?? null); setPolicy(view); setError('') }
     } catch (caught) { if (current === generation.current) setError(caught instanceof Error ? caught.message : 'Planning configuration is unavailable') }
   }, [])
-  const configure = useCallback(async (maximumGoals: number) => {
+  const configure = useCallback(async (maximumGoals: number, projectId?: string) => {
     if (inflight.current) return
     inflight.current = true; setBusy(true); setError('')
     try {
@@ -42,7 +42,7 @@ export function useGoalPlanningState() {
       if (!change) {
         if (!policy || policy.unavailableReason) throw new Error('An eligible provider and explicitly configured planning worker are required first.')
         const operator = actorId ? { actorId } : await request<{ actorId: string }>('/api/goal-planning/operator/setup', { method: 'POST', body: JSON.stringify({ confirmation: 'configure_bounded_goal_planning' }) })
-        change = { key: crypto.randomUUID(), actorId: operator.actorId, body: { confirmation: 'allow_bounded_goal_planning', expectedRevision: policy.revision, maximumGoals, expiresAt: new Date(Date.now() + 3600000).toISOString(), profile: 'direct-v1' } }
+        change = { key: crypto.randomUUID(), actorId: operator.actorId, body: { confirmation: 'allow_bounded_goal_planning', expectedRevision: policy.revision, maximumGoals, ...(projectId ? { projectId } : {}), expiresAt: new Date(Date.now() + 3600000).toISOString(), profile: 'direct-v1' } }
         try { sessionStorage.setItem(key, JSON.stringify(change)) } catch { throw new Error('Browser recovery storage is unavailable. Planning consent was not sent.') }
         captured.current = change; setPending(change)
       }

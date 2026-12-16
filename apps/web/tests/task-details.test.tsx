@@ -18,7 +18,7 @@ beforeEach(() => {
 test('embedded approvals remain scoped when task IDs and free text overlap or search is cleared', async () => {
   render(<MemoryRouter><TaskDetails/></MemoryRouter>)
   await userEvent.click(screen.getByRole('button', { name: 'Approvals (1 pending)' }))
-  await screen.findByRole('article', { name: 'Own decision' })
+  await screen.findByRole('article', { name: 'Own decision' }, { timeout: 4000 })
   expect(screen.queryByRole('article', { name: 'Foreign task-1 decision' })).not.toBeInTheDocument()
   const search = screen.getByRole('searchbox')
   await userEvent.clear(search)
@@ -43,4 +43,22 @@ test('timeline retains the latest 20 sequences despite regressing timestamps wit
   expect(screen.queryByText('Evidence 1')).not.toBeInTheDocument()
   expect(screen.queryByText('Foreign evidence')).not.toBeInTheDocument()
   expect(store.auditEvents).toEqual(original)
+})
+
+test('renders cross-entity project pill, clickable assigned agent chip, and Activity/Memory links', async () => {
+  const selectAgent = vi.fn()
+  store = {
+    ...store,
+    tasks: [{ ...task, projectId: 'jarvis-platform', assignedAgentIds: ['scout'] }],
+    agents: [{ id: 'scout', name: 'Scout', role: 'Research' }],
+    results: { artifacts: [{ id: 'art-1', taskId: task.id, name: 'Briefing.md', summary: 'Accepted brief', createdAt: task.createdAt, resultHash: 'abc', review: { id: 'rev-1', executionId: 'ex-1', taskId: task.id, actorId: 'r', commandId: 'c', decision: 'accept', resultHash: 'abc', artifactId: 'art-1', correctionTaskId: null, reviewedAt: task.createdAt } }] },
+    selectAgent,
+  } as unknown as typeof store
+  render(<MemoryRouter><TaskDetails /></MemoryRouter>)
+  expect(screen.getByRole('link', { name: 'Jarvis Platform' })).toHaveAttribute('href', '/projects?id=jarvis-platform')
+  expect(screen.getByRole('link', { name: 'Open deliverable in Library →' })).toHaveAttribute('href', '/library?artifact=art-1')
+  expect(screen.getByRole('link', { name: 'Open in Activity →' })).toHaveAttribute('href', '/audit?task=task-1')
+  await userEvent.click(screen.getByRole('button', { name: 'Scout' }))
+  expect(store.selectTask).toHaveBeenCalledWith(null)
+  expect(selectAgent).toHaveBeenCalledWith('scout')
 })

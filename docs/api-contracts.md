@@ -952,3 +952,28 @@ The existing gateway, live source checks and the active watch policy govern
 that read. A missing current receipt returns an empty data value. A receipt
 provides observation evidence and requires independent authorization for any
 subsequent correction.
+
+## Project association on goal intake
+
+`POST /api/goals` accepts optional `projectId` using the native task ID format
+`^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$`. Omission preserves the legacy request fingerprint.
+An explicit value participates in idempotency and is stored on the linked task.
+Read it through the task identified by `taskId`. A follow-up inherits the original
+task's project. A different explicit project returns HTTP 409 with
+`GOAL_PROJECT_MISMATCH` before capture. Start a separate request to change scope.
+Project IDs grant no permissions. Planning still requires valid bounded consent.
+
+### Project-restricted planning consent
+
+`POST /api/goal-planning/policy` accepts an optional exact `projectId` with the
+same format. A missing ID preserves the previous all-project behavior and
+legacy configuration fingerprint. A restricted policy stores the ID in the
+hashed consent scope (internal version 1.1). Older guards reject that version.
+The policy view reports the restriction. Mismatched or unassigned requests
+with restricted consent get HTTP 409 `GOAL_PLANNING_PROJECT_MISMATCH` before
+admission. Consent is checked again inside the native creation transaction
+and on guarded dispatch. A scoped follow-up inherits its parent project but
+still requires fresh matching consent on submission. No existing draft is
+backfilled. Changing consent replaces the previous policy and can block
+dispatch of its outstanding work. The existing one-attempt planning budget,
+expiry, revocation, RBAC, emergency stop and review requirements remain.
