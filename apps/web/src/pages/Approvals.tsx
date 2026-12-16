@@ -3,6 +3,7 @@ import { motion, useReducedMotion } from 'motion/react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import { projectTitle, projectVisual } from '../state/projectVisual'
 import type { Approval } from '../types/contracts'
@@ -14,6 +15,14 @@ const riskPalette: Record<Approval['riskLevel'], string> = {
   orange: '#fb923c',
   yellow: '#fbbf24',
   green: '#34d399',
+}
+
+const riskTierLabel: Record<Approval['riskLevel'], string> = {
+  black: 'Prohibited',
+  red: 'Critical',
+  orange: 'Elevated',
+  yellow: 'Standard',
+  green: 'Low',
 }
 
 export function Approvals({
@@ -125,7 +134,9 @@ export function Approvals({
   const queueContent = (
     <div className="approval-record-list">
       {!visible.length && !loading && (
-        <p>{scoped.length ? 'No approvals match these filters.' : stale || !system ? 'Approval records have not been confirmed.' : 'No demonstration approval records are available.'}</p>
+        <div className="ap-empty-state">
+          <p>{scoped.length ? 'No approvals match these filters.' : stale || !system ? 'Approval records have not been confirmed.' : 'No demonstration approval records are available.'}</p>
+        </div>
       )}
       {visible.map(a => {
         const isExpired = expired(a)
@@ -237,13 +248,24 @@ export function Approvals({
     </div>
   )
 
+  const approvedCount = scoped.filter(a => a.status === 'approved').length
+  const rejectedOrExpiredCount = scoped.filter(a => ['rejected', 'expired', 'cancelled'].includes(a.status)).length
+
   return (
     <motion.div
-      className={`approval-operations ${standalone ? 'approvals-workspace' : ''}`}
+      className={`approval-operations ${standalone ? 'approvals-workspace ws-obsidian-shell' : ''}`}
       initial={reducedMotion ? undefined : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.2 }}
     >
+      {standalone && (
+        <WorkspaceAtmosphereCanvas
+          variant="aura"
+          accentHex={blackCount > 0 ? '#f87171' : pendingCount > 0 ? '#fbbf24' : '#34d399'}
+          secondaryHex="#a78bfa"
+          intensity={Math.min(1, pendingCount / 4)}
+        />
+      )}
       <header className="ap-command-bar">
         <div className="ap-bar-left">
           <div>
@@ -252,7 +274,8 @@ export function Approvals({
           </div>
           <div className="ap-pill-strip" aria-label="Approval queue posture">
             <span className={`ap-pill ${pendingCount > 0 ? 'is-warn' : 'is-emerald'}`}>
-              <i aria-hidden="true" />{pendingCount} Pending
+              {pendingCount > 0 ? <span className="ws-live-pulse is-amber" aria-hidden="true" /> : <i aria-hidden="true" />}
+              {pendingCount} Pending
             </span>
             {blackCount > 0 && <span className="ap-pill is-bad"><i aria-hidden="true" />{blackCount} Prohibited</span>}
             <span className="ap-pill">{scoped.length} Total</span>
@@ -335,6 +358,12 @@ export function Approvals({
 
             <div className="ap-insp-scroll">
               <div className="ap-risk-matrix">
+                <h3>Decision Queue Breakdown</h3>
+                <div className="ap-queue-stats">
+                  <div><small>Pending</small><strong style={{ color: '#fde68a' }}>{pendingCount}</strong></div>
+                  <div><small>Approved</small><strong style={{ color: '#a7f3d0' }}>{approvedCount}</strong></div>
+                  <div><small>Closed</small><strong>{rejectedOrExpiredCount}</strong></div>
+                </div>
                 <h3>Risk Tier Spectrum</h3>
                 <div className="ap-risk-bar" aria-hidden="true">
                   {riskCounts.filter(r => r.count > 0).map(r => (
@@ -349,7 +378,9 @@ export function Approvals({
                       className={`ap-risk-chip ${risk === r.level ? 'is-active' : ''}`}
                       onClick={() => setRisk(risk === r.level ? 'all' : r.level)}
                     >
-                      <span style={{ textTransform: 'capitalize' }}>{r.level} risk</span>
+                      <span style={{ textTransform: 'capitalize' }}>
+                        {r.level} risk · {riskTierLabel[r.level]}
+                      </span>
                       <strong style={{ color: r.color }}>{r.count}</strong>
                     </button>
                   ))}

@@ -11,10 +11,7 @@
   max-height: calc(100dvh - var(--topbar-h));
   overflow: hidden;
   padding: 12px 18px 14px;
-  background:
-    radial-gradient(ellipse 56% 42% at 28% 36%, rgba(124, 58, 237, 0.1), transparent 72%),
-    radial-gradient(ellipse 40% 34% at 78% 72%, rgba(251, 191, 36, 0.05), transparent 68%),
-    #06070c;
+  background: #04050a;
 }
 
 .ap-command-bar {
@@ -24,11 +21,12 @@
   gap: 10px 14px;
   flex-wrap: nowrap;
   flex-shrink: 0;
-  padding: 8px 14px;
+  padding: 9px 14px;
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.92), rgba(11, 12, 21, 0.96));
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px rgba(0, 0, 0, 0.28);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.34);
 }
 
 .ap-bar-left {
@@ -191,12 +189,24 @@
   min-width: 0;
   min-height: 0;
   border-radius: 16px;
-  background: linear-gradient(180deg, rgba(16, 17, 28, 0.94), rgba(10, 11, 20, 0.98));
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
   padding: 12px;
   display: flex;
   flex-direction: column;
 }
+.ap-empty-state {
+  padding: 28px 18px;
+  border-radius: 12px;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  background: rgba(8, 9, 17, 0.72);
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+.ap-empty-state p { margin: 0; }
 .approval-record-list {
   flex: 1 1 0;
   min-height: 0;
@@ -388,13 +398,39 @@
   min-width: 0;
   min-height: 0;
   border-radius: 16px;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.95), rgba(10, 11, 20, 0.98));
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(13, 15, 25, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(12px);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 16px 40px rgba(0, 0, 0, 0.36);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding-bottom: 64px;
+}
+.ap-queue-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  margin-bottom: 6px;
+}
+.ap-queue-stats > div {
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  display: grid;
+  gap: 2px;
+}
+.ap-queue-stats small {
+  font-size: 0.63rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.ap-queue-stats strong {
+  font-size: 1rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 .ap-insp-head {
   flex-shrink: 0;
@@ -475,13 +511,31 @@
 .ap-selected-kv div { display: grid; gap: 2px; }
 .ap-selected-kv small { font-size: 0.64rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 
-@media (max-width: 1120px) {
-  .approvals-workspace { height: auto; max-height: none; overflow: visible; }
+@media (max-width: 1160px) {
   .ap-command-bar { flex-wrap: wrap; }
-  .ap-workspace-grid { grid-template-columns: minmax(0, 1fr); }
-  .ap-inspector-panel { padding-bottom: 12px; }
+  .ap-workspace-grid { grid-template-columns: minmax(0, 1.25fr) minmax(268px, 0.8fr); gap: 10px; }
+}
+@media (max-width: 960px) {
+  .approvals-workspace { height: auto; max-height: none; overflow: visible; padding: 10px 12px 72px; }
+  .ap-bar-left, .ap-pill-strip, .ap-bar-right { flex-wrap: wrap; }
+  .ap-workspace-grid { flex: none; grid-template-columns: minmax(0, 1fr); }
+  .ap-queue-panel,
+  .approval-record-list,
+  .ap-insp-scroll {
+    flex: none;
+    height: auto;
+    min-height: auto;
+    overflow: visible;
+  }
+  .ap-inspector-panel { height: auto; overflow: visible; padding-bottom: 12px; }
 }
 @media (max-width: 820px) {
   .approval-record-layout { grid-template-columns: minmax(0, 1fr); }
   .approval-record aside { border-left: 0; border-top: 1px solid rgba(255, 255, 255, 0.08); padding-left: 0; padding-top: 8px; }
+}
+@media (max-width: 600px) {
+  .approval-record-details { grid-template-columns: minmax(0, 1fr); }
+  .approval-toolbar label { width: 100%; }
+  .approval-scope { margin-left: 0; }
+  .ap-risk-pills { grid-template-columns: minmax(0, 1fr); }
 }
