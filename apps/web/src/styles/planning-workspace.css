@@ -12,10 +12,7 @@
   max-height: calc(100dvh - var(--topbar-h));
   overflow: hidden;
   padding: 12px 18px 14px;
-  background:
-    radial-gradient(ellipse 56% 42% at 28% 36%, rgba(124, 58, 237, 0.1), transparent 72%),
-    radial-gradient(ellipse 40% 34% at 78% 72%, rgba(52, 211, 153, 0.06), transparent 68%),
-    #06070c;
+  background: #04050a;
 }
 
 .plan-command-bar {
@@ -25,11 +22,12 @@
   gap: 10px 14px;
   flex-wrap: nowrap;
   flex-shrink: 0;
-  padding: 8px 14px;
+  padding: 9px 14px;
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.92), rgba(11, 12, 21, 0.96));
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px rgba(0, 0, 0, 0.28);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.34);
 }
 
 .plan-bar-left {
@@ -199,11 +197,12 @@
 }
 
 .planning-workspace .panel {
-  background: linear-gradient(180deg, rgba(17, 18, 30, 0.94), rgba(10, 11, 20, 0.98));
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
   border-radius: 14px;
   padding: 12px 15px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
 }
 .planning-section-heading {
   display: flex;
@@ -359,18 +358,24 @@
 .planning-results .runtime-result h3 { margin: 0 0 6px; font-size: 0.92rem; }
 .planning-results .runtime-result > code { color: var(--muted); font-size: 0.71rem; }
 
-@media (max-width: 1120px) {
-  .planning-studio-shell { height: auto; max-height: none; overflow: visible; padding: 12px 12px 16px; }
-  .plan-command-bar, .plan-bar-left, .plan-pill-strip, .plan-bar-right { flex-wrap: wrap; }
+@media (max-width: 1160px) {
+  .plan-command-bar { flex-wrap: wrap; }
+  .plan-bar-left, .plan-pill-strip, .plan-bar-right { flex-wrap: wrap; }
+  .plan-studio-grid { grid-template-columns: minmax(0, 1.25fr) minmax(268px, 0.85fr); gap: 10px; }
+}
+@media (max-width: 960px) {
+  .planning-studio-shell { height: auto; max-height: none; overflow: visible; padding: 10px 12px 72px; }
   .plan-bar-left h1 { white-space: normal; }
-  .plan-studio-grid { grid-template-columns: minmax(0, 1fr); }
-  .plan-right-rail { padding-bottom: 14px; }
+  .plan-studio-grid { flex: none; grid-template-columns: minmax(0, 1fr); }
+  .plan-left-stage,
+  .plan-right-rail { flex: none; min-height: auto; overflow: visible; padding-bottom: 14px; }
 }
 @media (max-width: 620px) {
   .planning-steps { grid-template-columns: 1fr; }
   .planning-request .filters { grid-template-columns: 1fr; gap: 0; }
   .planning-action-row button,
   .planning-request .callout button { max-width: 100%; white-space: normal; }
+  .plan-guardrail-list > div { flex-wrap: wrap; }
 }
 @container (max-width: 640px) {
   .planning-steps { grid-template-columns: 1fr; }

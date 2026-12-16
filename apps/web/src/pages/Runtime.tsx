@@ -4,6 +4,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { NewTaskButton } from '../components/NewTaskButton'
 import { NavIcon } from '../components/NavIcon'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import '../styles/planning-workspace.css'
 import { RuntimeRunHistory } from '../components/RuntimeRunHistory'
 import { CoordinatedWork } from '../components/CoordinatedWork'
@@ -177,11 +178,19 @@ export function Runtime({
 
   return (
     <motion.div
-      className={`planning-workspace ${standalone ? 'planning-studio-shell' : ''}`}
+      className={`planning-workspace ${standalone ? 'planning-studio-shell ws-obsidian-shell' : ''}`}
       initial={reducedMotion ? undefined : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.2 }}
     >
+      {standalone && (
+        <WorkspaceAtmosphereCanvas
+          variant="flow"
+          accentHex={canQueue ? '#34d399' : '#a78bfa'}
+          secondaryHex="#38bdf8"
+          intensity={Math.min(1, (worker?.activeExecutionCount ?? 0) / 4)}
+        />
+      )}
       <header className="plan-command-bar">
         <div className="plan-bar-left">
           <div>
@@ -190,7 +199,7 @@ export function Runtime({
           </div>
           <div className="plan-pill-strip" aria-label="Planning readiness summary">
             <span className={`plan-pill ${worker?.enabled && worker.providerReady ? 'is-emerald' : 'is-warn'}`}>
-              <i aria-hidden="true" />
+              {worker?.enabled && worker.providerReady ? <span className="ws-live-pulse" aria-hidden="true" /> : <i aria-hidden="true" />}
               {!worker ? 'Status unavailable' : worker.enabled ? worker.status.replaceAll('_', ' ') : 'Local execution disabled'}
             </span>
             <span className="plan-pill">
@@ -270,32 +279,40 @@ export function Runtime({
               <strong>Strategic Decomposition &amp; Authorization Pipeline</strong>
               <span>{mode === 'workspace' ? 'Workspace Actions Mode' : 'Direct Advice Mode ($0.00 bounded)'}</span>
             </div>
-            <svg viewBox="0 0 640 82" role="img" aria-label="Planning admission and execution safety pipeline">
-              <path d="M 145 41 L 210 41 M 345 41 L 410 41 M 530 41 L 570 41" fill="none" stroke="rgba(167, 139, 250, 0.35)" strokeWidth="2" pointerEvents="none" />
-              {!reducedMotion && (canQueue || taskPrepared) && (
-                <circle r="3.5" fill="#34d399" pointerEvents="none">
-                  <animateMotion dur="2.8s" repeatCount="indefinite" path="M 30 41 L 605 41" />
+            <svg viewBox="0 0 660 86" role="img" aria-label="Planning admission and execution safety pipeline">
+              <defs>
+                <marker id="planPipeArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                  <path d="M 0 1 L 8 5 L 0 9 z" fill="rgba(167, 139, 250, 0.72)" />
+                </marker>
+              </defs>
+              <path d="M 152 43 L 172 43" fill="none" stroke={task ? '#34d399' : 'rgba(167, 139, 250, 0.35)'} strokeWidth="2" markerEnd="url(#planPipeArrow)" pointerEvents="none" />
+              <path d="M 330 43 L 350 43" fill="none" stroke={taskPrepared ? '#34d399' : 'rgba(167, 139, 250, 0.35)'} strokeWidth="2" markerEnd="url(#planPipeArrow)" pointerEvents="none" />
+              <path d="M 498 43 L 518 43" fill="none" stroke={canQueue ? '#34d399' : 'rgba(167, 139, 250, 0.35)'} strokeWidth="2" markerEnd="url(#planPipeArrow)" pointerEvents="none" />
+              {!reducedMotion && (canQueue || taskPrepared || (worker?.activeExecutionCount ?? 0) > 0) && (
+                <circle r="3.4" fill="#34d399" pointerEvents="none">
+                  <animateMotion dur="2.6s" repeatCount="indefinite" path="M 30 43 L 628 43" />
                 </circle>
               )}
               {[
-                { x: 10, w: 140, label: '1. Select Request', sub: task ? task.status.replaceAll('_', ' ') : 'No task picked', on: Boolean(task) },
-                { x: 175, w: 155, label: '2. Scoped Planner', sub: taskPrepared ? 'Identity ready' : 'Needs setup', on: Boolean(taskPrepared) },
-                { x: 355, w: 145, label: '3. Plan Queue', sub: canQueue ? 'Eligible' : 'Policy check', on: canQueue },
-                { x: 525, w: 105, label: 'Approval Gate', sub: mode === 'workspace' ? 'Exact confirm' : 'Human review', on: false },
+                { x: 8, w: 144, label: '1. Select Request', sub: task ? task.status.replaceAll('_', ' ') : 'No task picked', on: Boolean(task), current: !task },
+                { x: 174, w: 156, label: '2. Scoped Planner', sub: taskPrepared ? 'Identity ready' : 'Needs setup', on: Boolean(taskPrepared), current: Boolean(task) && !taskPrepared },
+                { x: 352, w: 146, label: '3. Plan Queue', sub: canQueue ? 'Eligible' : 'Policy check', on: canQueue, current: Boolean(taskPrepared) && !canQueue },
+                { x: 520, w: 132, label: 'Approval Gate', sub: mode === 'workspace' ? 'Exact confirm' : 'Human review', on: false, current: false },
               ].map(stage => (
                 <g key={stage.label}>
                   <rect
                     x={stage.x}
                     y="12"
                     width={stage.w}
-                    height="58"
-                    rx="10"
-                    fill={stage.on ? 'rgba(30, 24, 58, 0.96)' : 'rgba(13, 14, 24, 0.94)'}
-                    stroke={stage.on ? '#34d399' : 'rgba(255, 255, 255, 0.14)'}
-                    strokeWidth={stage.on ? 1.5 : 1}
+                    height="62"
+                    rx="11"
+                    fill={stage.on ? 'rgba(16, 42, 36, 0.65)' : stage.current ? 'rgba(30, 24, 58, 0.96)' : 'rgba(13, 14, 24, 0.92)'}
+                    stroke={stage.on ? '#34d399' : stage.current ? '#a78bfa' : 'rgba(255, 255, 255, 0.14)'}
+                    strokeWidth={stage.on || stage.current ? 1.6 : 1}
                   />
-                  <text x={stage.x + 12} y="35" fill="#f3f4f6" fontSize="11.5" fontWeight="600">{stage.label}</text>
-                  <text x={stage.x + 12} y="53" fill={stage.on ? '#a7f3d0' : '#9ca3af'} fontSize="9.8">{stage.sub}</text>
+                  <circle cx={stage.x + 15} cy="34" r="3.5" fill={stage.on ? '#34d399' : stage.current ? '#a78bfa' : '#64748b'} />
+                  <text x={stage.x + 25} y="37" fill="#f3f4f6" fontSize="11.2" fontWeight="600">{stage.label}</text>
+                  <text x={stage.x + 15} y="56" fill={stage.on ? '#a7f3d0' : '#9ca3af'} fontSize="9.8">{stage.sub}</text>
                 </g>
               ))}
             </svg>
