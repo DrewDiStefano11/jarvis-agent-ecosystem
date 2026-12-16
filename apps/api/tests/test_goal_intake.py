@@ -274,3 +274,26 @@ def test_followup_migration_preserves_existing_goals_and_refuses_lost_links(sett
         )
         with app.state.repository.session_factory() as session:
             assert session.execute(text("PRAGMA foreign_key_check")).all() == []
+
+
+def test_goal_project_is_preserved_across_replay_and_follow_up(settings):
+    with TestClient(create_app(database_url=settings)) as client:
+        body = {"request": "Prepare the release notes", "projectId": "fit-core"}
+        headers = {"Idempotency-Key": "release-notes"}
+        first = client.post("/api/goals", json=body, headers=headers).json()["data"]
+        assert client.post("/api/goals", json=body, headers=headers).json()["data"] == first
+        changed = {**body, "projectId": "other"}
+        assert client.post("/api/goals", json=changed, headers=headers).status_code == 409
+        follow = {"continuedFromGoalId": first["id"], "request": "Include known issues"}
+        retry = {"Idempotency-Key": "release-follow"}
+        mismatch = client.post("/api/goals", json={**follow, "projectId": "other"}, headers=retry)
+        assert mismatch.status_code == 409
+        assert mismatch.json()["error"]["code"] == "GOAL_PROJECT_MISMATCH"
+        second = client.post("/api/goals", json=follow, headers=retry).json()["data"]
+        assert len(client.get("/api/goals").json()["data"]) == 2
+        for goal in (first, second):
+            task = client.get(f"/api/tasks/{goal['taskId']}").json()["data"]
+            assert task["projectId"] == "fit-core"
+            assert "planning" not in goal
+        invalid = {**body, "projectId": "../unsafe"}
+        assert client.post("/api/goals", json=invalid, headers=headers).status_code == 422

@@ -59,4 +59,10 @@ describe('AI provider configuration', () => {
     await screen.findByText(/Provider was not saved/)
     expect(document.body.textContent).not.toContain('gsk_error_must_remain_private')
   })
+
+  it('shows honest empty routing state in live mode when no providers are configured', () => {
+    render(<Models />)
+    fireEvent.click(screen.getByRole('button', { name: 'Routing & Capacity' }))
+    expect(screen.getByText('No live provider profiles configured yet')).toBeInTheDocument()
+  })
 })

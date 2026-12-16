@@ -181,3 +181,30 @@ test('a history read overlapping commit cannot remove newly saved work', async (
   await act(async () => { finishRead(reply([])); await refresh })
   expect(result.current.items).toEqual([goal])
 })
+
+test('a retry after reload preserves the original project and key', async () => {
+  const fetcher = vi.fn(async (_url, _init) => { throw new Error('Offline') })
+  vi.stubGlobal('fetch', fetcher)
+  for (const project of ['fit-core', 'other']) {
+    const hook = renderHook(() => useGoalsState())
+    await act(async () => { await hook.result.current.submit('Review the release', false, undefined, project).catch(() => undefined) })
+    hook.unmount()
+  }
+  expect(fetcher).toHaveBeenCalledTimes(2)
+  const first = fetcher.mock.calls[0]![1]
+  expect(JSON.parse(first.body).projectId).toBe('fit-core')
+  expect(fetcher.mock.calls[1]![1]).toEqual(first)
+})
+
+test('older conversation pages deduplicate records shifted by a concurrent insert', async () => {
+  const page = Array.from({ length: 30 }, (_, index) => ({ ...goal, id: 'g' + index }))
+  const fetcher = vi.fn().mockResolvedValueOnce(reply(page)).mockResolvedValueOnce(reply([page[29], goal]))
+  vi.stubGlobal('fetch', fetcher)
+  const { result } = renderHook(() => useGoalsState())
+  await act(() => result.current.refresh())
+  expect(result.current.hasOlder).toBe(true)
+  await act(() => result.current.loadOlder())
+  expect(fetcher.mock.calls[1]?.[0]).toContain('offset=30')
+  expect(result.current.items).toHaveLength(31)
+  expect(result.current.hasOlder).toBe(false)
+})

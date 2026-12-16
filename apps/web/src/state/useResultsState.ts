@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
-import { ApiError, API_BASE, request } from '../api/client'
+import { ApiError, request, requestText } from '../api/client'
 import type { ResultReviewItem, ReviewCommand, ReviewDecision, ReviewedArtifact, ReviewReceipt } from '../types/results'
 import type { ModelExecution, PlanningResult } from '../types/runtime'
 
@@ -95,9 +95,7 @@ export function useResultsState() {
 
   const artifactText = useCallback(async (artifact: ReviewedArtifact) => {
     if (!actorId) throw new Error('Enable local result review first')
-    const response = await fetch(`${API_BASE}/api/results/artifacts/${encodeURIComponent(artifact.id)}/content`, { headers: { 'X-Jarvis-Actor-Id': actorId } })
-    if (!response.ok) throw new Error('Result artifact could not be read with the current reviewer permission')
-    const text = await response.text()
+    const text = await requestText(`/api/results/artifacts/${encodeURIComponent(artifact.id)}/content`, { headers: { 'X-Jarvis-Actor-Id': actorId } })
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
     const digest = [...new Uint8Array(hash)].map(value => value.toString(16).padStart(2, '0')).join('')
     if (digest !== artifact.resultHash) throw new Error('Result artifact hash did not match its saved evidence')

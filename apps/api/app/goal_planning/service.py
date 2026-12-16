@@ -11,7 +11,13 @@ from app.agent_runtime.errors import AgentRuntimeError
 from app.autonomous_worker.provisioning import _find_actor, _find_permission
 from app.core.errors import DomainError
 from app.db.models import ContextAssemblyRow, IdentityPermissionRow, SystemStateRow
-from app.goal_planning.guards import require_goal_consent, require_live_policy, task_input_hash, utc
+from app.goal_planning.guards import (
+    require_goal_consent,
+    require_live_policy,
+    require_project_scope,
+    task_input_hash,
+    utc,
+)
 from app.goal_planning.repository import GoalPlanningAdmissionRow, GoalPlanningPolicyRow
 from app.models.agent_runtime import (
     AgentRunSpecification,
@@ -143,6 +149,7 @@ class GoalPlanningService:
             revision=row.revision,
             enabled=row.enabled and utc(row.expires_at) > datetime.now(UTC),
             policyHash=row.policy_hash,
+            projectId=row.scope_json.get("projectId"),
             maximumGoals=row.maximum_goals,
             admittedGoals=row.admitted_goals,
             expiresAt=utc(row.expires_at),
@@ -167,7 +174,7 @@ class GoalPlanningService:
 
     def configure(self, actor_id, body, key):
         self.authorize(actor_id)
-        payload = {"actorId": actor_id, **body.model_dump(mode="json")}
+        payload = {"actorId": actor_id, **body.model_dump(mode="json", exclude_none=True)}
         command = "goal-planning.configure"
         claim = self.repository.idempotency_claim(key, command, payload)
         if claim.response:
@@ -214,7 +221,8 @@ class GoalPlanningService:
                     latest.enabled = False
                 policy_id = "goal-policy-" + uuid4().hex
                 scope = {
-                    "schemaVersion": "1.0",
+                    "schemaVersion": "1.1" if body.projectId is not None else "1.0",
+                    **({"projectId": body.projectId} if body.projectId is not None else {}),
                     "profile": "direct-v1",
                     "id": policy_id,
                     "revision": body.expectedRevision + 1,
@@ -250,6 +258,7 @@ class GoalPlanningService:
                         "policyId": row.id,
                         "policyHash": row.policy_hash,
                         "maximumGoals": row.maximum_goals,
+                        **({"projectId": body.projectId} if body.projectId is not None else {}),
                         "expiresAt": body.expiresAt.isoformat(),
                     },
                 )
@@ -332,6 +341,7 @@ class GoalPlanningService:
             raise DomainError(
                 "GOAL_PLANNING_UNAVAILABLE", "Explicit planning configuration is unavailable.", 409
             )
+        require_project_scope(policy, task.projectId)
         task.statusMessage = "Saved under bounded planning consent"
         body = CreateContextAssemblyRequest.model_validate(
             {
@@ -413,6 +423,7 @@ class GoalPlanningService:
                 raise DomainError(
                     "EMERGENCY_STOP_ACTIVE", "Emergency stop blocks planning admission.", 423
                 )
+            require_project_scope(policy, task.projectId)
             if policy.admitted_goals >= policy.maximum_goals:
                 raise DomainError(
                     "GOAL_PLANNING_CONSENT_EXHAUSTED",
