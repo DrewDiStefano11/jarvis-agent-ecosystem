@@ -3,7 +3,9 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { motion } from 'motion/react'
 import { ActionDrawer } from '../components/ActionDrawer'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { MilestoneRoadmap } from '../components/MilestoneRoadmap'
 import { NavIcon } from '../components/NavIcon'
+import { ProjectsAtmosphereCanvas } from '../components/ProjectsAtmosphereCanvas'
 import { SelectMenu } from '../components/SelectMenu'
 import { Status } from '../components/Status'
 import { TaskCreateForm } from '../components/TaskCreateForm'
@@ -70,8 +72,10 @@ function ProjectRing({
           strokeWidth="5"
           strokeLinecap="round"
           pathLength="100"
-          strokeDasharray={`${safePct} 100`}
+          strokeDasharray="100"
+          strokeDashoffset={100 - safePct}
           transform="rotate(-90 36 36)"
+          className="projects-ring-arc"
         />
       </svg>
       <span>{safePct}%</span>
@@ -119,6 +123,18 @@ export function Projects() {
 
   const totalPendingApprovals = approvals.filter(a => a.status === 'pending').length
   const totalBlockedTasks = tasks.filter(t => t.status === 'failed' || t.blockedBy.length > 0).length
+  const [reducedMotion, setReducedMotion] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const onChange = () => setReducedMotion(mq.matches)
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
 
   const done = records.filter(task => task.status === 'completed').length
   const pctDone = records.length ? Math.round((done / records.length) * 100) : 0
@@ -215,6 +231,11 @@ export function Projects() {
         '--project-soft': activeVisual.softBg,
       } as CSSProperties}
     >
+      <ProjectsAtmosphereCanvas
+        accentHex={activeVisual.color}
+        activeCount={buildList.length}
+        blockedCount={blocked.length}
+      />
       <header className="projects-top-bar">
         <div className="projects-top-title">
           <h1>Projects</h1>
@@ -268,7 +289,12 @@ export function Projects() {
         </div>
       </header>
 
-      {notice && <p className="callout success" role="status" style={{ margin: 0 }}>{notice}</p>}
+      {notice && <p className="callout success projects-notice-banner" role="status" style={{ margin: 0 }}>{notice}</p>}
+      {stale && !import.meta.env?.VITE_SHOWCASE && (
+        <p className="callout projects-stale-banner" role="status" style={{ margin: 0 }}>
+          {store.error || 'Connection paused — displaying last synchronized project state.'}
+        </p>
+      )}
 
       {showDirectory ? (
         <section className="projects-directory-grid" aria-label="All projects directory">
@@ -324,9 +350,14 @@ export function Projects() {
                   <stop offset="100%" stopColor="#6366f1" stopOpacity="0" />
                 </linearGradient>
               </defs>
-              <path d="M 30 132 Q 560 44 1090 132" fill="none" stroke="url(#projOrbitHorizon)" strokeWidth="1.6" />
+              <path id="projHorizonCurve" d="M 30 132 Q 560 44 1090 132" fill="none" stroke="url(#projOrbitHorizon)" strokeWidth="1.6" />
               <path d="M 110 118 Q 360 36 560 84 T 1010 118" fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="1" strokeDasharray="4 6" />
               <path d="M 150 138 Q 420 170 680 96 T 980 134" fill="none" stroke="rgba(167,139,250,0.16)" strokeWidth="1" strokeDasharray="3 7" />
+              {buildList.length > 0 && !reducedMotion && (
+                <circle r="2.8" fill={activeVisual.color} opacity="0.88">
+                  <animateMotion dur="5.2s" repeatCount="indefinite" path="M 30 132 Q 560 44 1090 132" />
+                </circle>
+              )}
             </svg>
 
             <div className="projects-orbit-planets">
@@ -361,8 +392,10 @@ export function Projects() {
                           strokeWidth="4.2"
                           strokeLinecap="round"
                           pathLength="100"
-                          strokeDasharray={`${Math.max(planet.pct, 6)} 100`}
+                          strokeDasharray="100"
+                          strokeDashoffset={100 - Math.max(planet.pct, 6)}
                           transform="rotate(-90 42 42)"
+                          className="projects-ring-arc"
                         />
                       </svg>
                       <span className="orbit-planet-glyph" aria-hidden="true">
@@ -421,64 +454,22 @@ export function Projects() {
                 </nav>
               </div>
 
-              <div className="capsule-body">
+              <div className={`capsule-body${viewTab === 'roadmap' ? ' is-roadmap' : ''}`}>
                 {viewTab === 'roadmap' && (
-                  <div className="milestone-ribbon" aria-label="Project milestone roadmap">
-                    {[
-                      { key: 'queued', title: 'Discovery', items: queuedList, tone: 'idle' },
-                      { key: 'build', title: 'Build', items: buildList, tone: 'active' },
-                      { key: 'review', title: 'Review', items: blocked, tone: blocked.length ? 'attention' : 'idle' },
-                      { key: 'ship', title: 'Ship', items: completedList, tone: completedList.length ? 'done' : 'idle' },
-                    ].map(stage => (
-                      <div key={stage.key} className={`ribbon-stage stage-${stage.tone}`}>
-                        <div className="ribbon-stage-head">
-                          <span className="ribbon-stage-title">{stage.title}</span>
-                          <span className="ribbon-stage-count">{stage.items.length}</span>
-                        </div>
-                        <div className="ribbon-track" aria-hidden="true">
-                          <span className="ribbon-node" />
-                          <span className="ribbon-line" />
-                        </div>
-                        <div className="ribbon-cards">
-                          {stage.items.length === 0 ? (
-                            <p className="ribbon-empty">No items</p>
-                          ) : (
-                            stage.items.map(task => {
-                              const primaryAgentId = task.assignedAgentIds[0]
-                              const primaryAgent = primaryAgentId ? agents.find(a => a.id === primaryAgentId) : undefined
-                              const isTaskBlocked = task.status === 'failed' || task.blockedBy.length > 0
-                              const isAwaiting = waiting.has(task.id) || task.status === 'waiting_for_approval' || task.status === 'under_review'
-                              return (
-                                <button
-                                  key={task.id}
-                                  type="button"
-                                  className={`ribbon-chip${isTaskBlocked ? ' is-blocked' : isAwaiting ? ' is-awaiting' : ''}`}
-                                  onClick={() => selectTask(task.id)}
-                                >
-                                  <div className="ribbon-chip-row">
-                                    {primaryAgent && (
-                                      <AgentAvatar
-                                        id={primaryAgent.id}
-                                        name={primaryAgent.name}
-                                        size="xs"
-                                        active={task.status === 'in_progress'}
-                                      />
-                                    )}
-                                    <span className="ribbon-chip-title">{task.title}</span>
-                                  </div>
-                                  {(isTaskBlocked || isAwaiting) && (
-                                    <span className={`ribbon-flag ${isTaskBlocked ? 'flag-blocked' : 'flag-approval'}`}>
-                                      {isTaskBlocked ? 'Blocked' : 'Awaiting approval'}
-                                    </span>
-                                  )}
-                                </button>
-                              )
-                            })
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                  <MilestoneRoadmap
+                    key={id || 'unassigned'}
+                    projectId={id}
+                    accentColor={activeVisual.color}
+                    accentGlow={activeVisual.glow}
+                    tasks={records}
+                    agents={agents}
+                    approvals={pending}
+                    artifacts={files}
+                    canCreateTask={!stale && !import.meta.env?.VITE_SHOWCASE}
+                    onSelectTask={selectTask}
+                    onSelectAgent={selectAgent}
+                    onCreateTask={() => { setConfirmed(false); setCreating(groups.has(id) ? id : '') }}
+                  />
                 )}
 
                 {viewTab === 'tasks' && (
@@ -655,6 +646,29 @@ export function Projects() {
                 </div>
               </div>
 
+              <div className="inspector-breakdown" aria-label="Milestone status breakdown">
+                <div className="inspector-breakdown-bar" aria-hidden="true">
+                  {completedList.length > 0 && (
+                    <span className="seg-done" style={{ width: `${(completedList.length / records.length) * 100}%` }} />
+                  )}
+                  {buildList.length > 0 && (
+                    <span className="seg-active" style={{ width: `${(buildList.length / records.length) * 100}%` }} />
+                  )}
+                  {blocked.length > 0 && (
+                    <span className="seg-attention" style={{ width: `${(blocked.length / records.length) * 100}%` }} />
+                  )}
+                  {queuedList.length > 0 && (
+                    <span className="seg-queued" style={{ width: `${(queuedList.length / records.length) * 100}%` }} />
+                  )}
+                </div>
+                <div className="inspector-breakdown-legend">
+                  <span><i className="dot-done" />{completedList.length} done</span>
+                  <span><i className="dot-active" />{buildList.length} active</span>
+                  <span><i className="dot-attention" />{blocked.length} gate/blocked</span>
+                  <span><i className="dot-queued" />{queuedList.length} queued</span>
+                </div>
+              </div>
+
               {pending.length > 0 ? (
                 <div className="inspector-decision-callout tone-attention">
                   <div>
@@ -679,6 +693,20 @@ export function Projects() {
                   </div>
                 </div>
               )}
+
+              {buildList[0] ?? queuedList[0] ? (
+                <button
+                  type="button"
+                  className="inspector-next-focus"
+                  onClick={() => selectTask((buildList[0] ?? queuedList[0])!.id)}
+                >
+                  <div>
+                    <span className="inspector-section-label">{buildList[0] ? 'Active execution' : 'Next in queue'}</span>
+                    <strong>{(buildList[0] ?? queuedList[0])!.title}</strong>
+                  </div>
+                  <span className="inspector-next-pct">{Math.round((buildList[0] ?? queuedList[0])!.progress ?? 0)}% →</span>
+                </button>
+              ) : null}
 
               <div className="inspector-controls-row">
                 <SelectMenu
