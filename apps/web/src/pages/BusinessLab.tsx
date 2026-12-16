@@ -19,6 +19,7 @@ import {
   type ObjectiveLane,
   type ObjectiveSort,
 } from './business-lab/objectives'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import '../styles/business-lab.css'
 
 const MATRIX_COLS = [
@@ -63,26 +64,37 @@ export function BusinessLab() {
     [objectives, visible, focusedId],
   )
 
-  const matrixNodes = useMemo(() => {
+  const matrixData = useMemo(() => {
     const colOffsets: Record<string, number> = {}
-    return objectives.slice(0, 12).map(item => {
+    const rawNodes = objectives.slice(0, 16).map(item => {
       const stage = objectiveLane(item.status)
       const colKey = stage === 'attention' ? 'execution' : stage
       const colMeta = MATRIX_COLS.find(c => c.key === colKey) ?? MATRIX_COLS[0]
       const slot = colOffsets[colKey] ?? 0
       colOffsets[colKey] = slot + 1
-      return {
+      return { item, colMeta, slot }
+    })
+    const maxSlots = Math.max(3, ...Object.values(colOffsets))
+    const rowStep = viewMode === 'matrix' || maxSlots <= 3 ? 54 : Math.max(40, Math.floor(156 / maxSlots))
+    const cardH = Math.min(48, rowStep - 6)
+    const svgHeight = Math.max(198, 38 + maxSlots * rowStep)
+    return {
+      svgHeight,
+      cardH,
+      nodes: rawNodes.map(({ item, colMeta, slot }) => ({
         item,
         colMeta,
         x: colMeta.x,
-        y: 34 + (slot % 3) * 54,
-        hiddenOverlap: slot >= 3,
-      }
-    }).filter(n => !n.hiddenOverlap)
-  }, [objectives])
+        y: 34 + slot * rowStep,
+      })),
+    }
+  }, [objectives, viewMode])
 
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    : false
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
-  const animateFlow = !isShowcase || Boolean(demoPulse)
+  const animateFlow = (!isShowcase || Boolean(demoPulse)) && !reducedMotion
 
   const refreshObjectives = async () => {
     if (refreshPending.current) return
@@ -93,7 +105,8 @@ export function BusinessLab() {
   }
 
   return (
-    <div className="lab-workspace">
+    <div className="lab-workspace ws-obsidian-shell">
+      <WorkspaceAtmosphereCanvas variant="flow" intensity={0.76} />
       <header className="lab-command-bar">
         <div className="lab-bar-left">
           <div>
@@ -146,17 +159,24 @@ export function BusinessLab() {
               </div>
 
               <div className="lab-matrix-svg-wrap">
-                <svg className="lab-matrix-svg" viewBox="0 0 760 198" role="img" aria-label="Business objectives priority vs progress scatter chart">
+                <svg className="lab-matrix-svg" viewBox={`0 0 760 ${matrixData.svgHeight}`} role="img" aria-label="Business objectives priority vs progress scatter chart">
                   <defs>
                     <pattern id="labGrid" width="24" height="24" patternUnits="userSpaceOnUse">
                       <path d="M 24 0 L 0 0 0 24" fill="none" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
                     </pattern>
+                    <filter id="labNodeGlow" x="-20%" y="-20%" width="140%" height="140%">
+                      <feGaussianBlur stdDeviation="2.4" result="blur" />
+                      <feMerge>
+                        <feMergeNode in="blur" />
+                        <feMergeNode in="SourceGraphic" />
+                      </feMerge>
+                    </filter>
                   </defs>
-                  <rect width="760" height="198" fill="url(#labGrid)" pointerEvents="none" />
+                  <rect width="760" height={matrixData.svgHeight} fill="url(#labGrid)" pointerEvents="none" />
 
                   {MATRIX_COLS.map(col => (
                     <g key={col.key} pointerEvents="none">
-                      <line x1={col.x} y1="30" x2={col.x} y2="192" stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+                      <line x1={col.x} y1="30" x2={col.x} y2={matrixData.svgHeight - 6} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
                       <rect x={col.x} y="5" width="166" height="21" rx="6" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.08)" />
                       <circle cx={col.x + 12} cy="15.5" r="3" fill={col.color} />
                       <text x={col.x + 22} y="19" fill="#cbd5e1" fontSize="9.2" fontWeight="650" fontFamily="var(--font-mono)" letterSpacing="0.06em">
@@ -172,7 +192,7 @@ export function BusinessLab() {
                     const pathD = `M ${x1} 58 L ${x2} 58`
                     return (
                       <g key={idx} pointerEvents="none">
-                        <path d={pathD} fill="none" stroke="rgba(167,139,250,0.28)" strokeWidth="1.2" strokeDasharray="4 3" />
+                        <path d={pathD} fill="none" stroke="rgba(167,139,250,0.34)" strokeWidth="1.2" strokeDasharray="4 3" />
                         {animateFlow && (
                           <circle r="2.2" fill="#a78bfa">
                             <animateMotion dur="2.4s" begin={`${idx * 0.4}s`} repeatCount="indefinite" path={pathD} />
@@ -182,9 +202,11 @@ export function BusinessLab() {
                     )
                   })}
 
-                  {matrixNodes.map(({ item, colMeta, x, y }) => {
+                  {matrixData.nodes.map(({ item, colMeta, x, y }) => {
                     const isSelected = inspectedVenture?.id === item.id
                     const shortTitle = item.title.length > 22 ? `${item.title.slice(0, 20)}…` : item.title
+                    const cardH = matrixData.cardH
+                    const barY = Math.max(30, cardH - 9.5)
                     return (
                       <g
                         key={item.id}
@@ -203,22 +225,25 @@ export function BusinessLab() {
                       >
                         <rect
                           width="166"
-                          height="48"
+                          height={cardH}
                           rx="9"
                           fill={isSelected ? 'rgba(28, 28, 48, 0.98)' : 'rgba(15, 16, 28, 0.94)'}
-                          stroke={isSelected ? '#a78bfa' : 'rgba(255,255,255,0.1)'}
+                          stroke={isSelected ? colMeta.color : 'rgba(255,255,255,0.1)'}
                           strokeWidth={isSelected ? 1.7 : 1}
+                          filter={isSelected ? 'url(#labNodeGlow)' : undefined}
                         />
-                        <rect width="166" height="48" rx="9" fill="transparent" />
-                        <circle cx="13" cy="15" r="3.2" fill={colMeta.color} />
-                        <text x="22" y="18" fill="#eef0f6" fontSize="10.4" fontWeight="600" fontFamily="var(--font-sans)">
+                        <rect width="166" height={cardH} rx="9" fill="transparent" />
+                        <circle cx="13" cy="14.5" r="3.2" fill={colMeta.color} />
+                        <text x="22" y="17.5" fill="#eef0f6" fontSize="10.4" fontWeight="600" fontFamily="var(--font-sans)">
                           {shortTitle}
                         </text>
-                        <text x="12" y="32" fill="#8b8fa6" fontSize="8.9" fontFamily="var(--font-mono)">
-                          {item.priority} · {item.progress}%
-                        </text>
-                        <rect x="12" y="38.5" width="142" height="3" rx="2" fill="rgba(255,255,255,0.08)" />
-                        <rect x="12" y="38.5" width={Math.max(4, Math.round((item.progress / 100) * 142))} height="3" rx="2" fill={colMeta.color} />
+                        {cardH >= 42 && (
+                          <text x="12" y="30" fill="#8b8fa6" fontSize="8.8" fontFamily="var(--font-mono)">
+                            {item.priority} · {item.progress}%
+                          </text>
+                        )}
+                        <rect x="12" y={barY} width="142" height="3" rx="2" fill="rgba(255,255,255,0.08)" />
+                        <rect x="12" y={barY} width={Math.max(4, Math.round((item.progress / 100) * 142))} height="3" rx="2" fill={colMeta.color} />
                       </g>
                     )
                   })}
