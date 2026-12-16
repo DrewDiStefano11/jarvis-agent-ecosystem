@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Activity, ChevronDown } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { projectGroups } from '../state/projects'
 import { projectVisual } from '../state/projectVisual'
 import { useAppStore } from '../state/AppStore'
@@ -31,6 +32,9 @@ export function Analytics() {
   const [showAllAgents, setShowAllAgents] = useState(false)
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const stale = Boolean(!isShowcase && (error || resyncRequired || (connection && connection !== 'connected')))
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    : false
 
   const latestTs = useMemo(() => {
     const timestamps = auditEvents.map(e => Date.parse(e.timestamp)).filter(Number.isFinite)
@@ -124,7 +128,8 @@ export function Analytics() {
   const animateFlow = !isShowcase || Boolean(demoPulse)
 
   return (
-    <div className="analytics-workspace">
+    <div className="analytics-workspace ws-obsidian-shell">
+      <WorkspaceAtmosphereCanvas variant="telemetry" intensity={0.78} />
       <header className="ana-command-bar">
         <div className="ana-bar-left">
           <div>
@@ -132,6 +137,7 @@ export function Analytics() {
             <h1>Analytics</h1>
           </div>
           <span className="ana-live-pill">
+            {animateFlow && !stale && <span className="ws-live-pulse" aria-hidden="true" />}
             {tasks.length} tasks · {agents.length} agents · $0.00 spend
           </span>
         </div>
@@ -193,14 +199,37 @@ export function Analytics() {
                 <svg className="ana-svg" viewBox="0 0 770 356" role="img" aria-label="Daily recorded event activity chart">
                   <defs>
                     <linearGradient id="anaAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#8b5cf6" stopOpacity="0.42" />
+                      <stop offset="0%" stopColor="#8b5cf6" stopOpacity="0.44" />
                       <stop offset="100%" stopColor="#8b5cf6" stopOpacity="0.02" />
                     </linearGradient>
                     <linearGradient id="anaBarGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#a78bfa" stopOpacity="0.55" />
-                      <stop offset="100%" stopColor="#5b21b6" stopOpacity="0.18" />
+                      <stop offset="0%" stopColor="#a78bfa" stopOpacity="0.62" />
+                      <stop offset="100%" stopColor="#5b21b6" stopOpacity="0.16" />
                     </linearGradient>
+                    <linearGradient id="anaFocusBand" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#8b5cf6" stopOpacity="0.14" />
+                      <stop offset="100%" stopColor="#34d399" stopOpacity="0.02" />
+                    </linearGradient>
+                    <filter id="anaGlow" x="-25%" y="-25%" width="150%" height="150%">
+                      <feGaussianBlur stdDeviation="2.4" result="blur" />
+                      <feMerge>
+                        <feMergeNode in="blur" />
+                        <feMergeNode in="SourceGraphic" />
+                      </feMerge>
+                    </filter>
                   </defs>
+
+                  {inspectedPt && (
+                    <rect
+                      x={inspectedPt.x - Math.min(28, Math.max(12, 520 / Math.max(1, chartPoints.length * 1.4))) / 2}
+                      y={32}
+                      width={Math.min(28, Math.max(12, 520 / Math.max(1, chartPoints.length * 1.4)))}
+                      height={292}
+                      rx="6"
+                      fill="url(#anaFocusBand)"
+                      pointerEvents="none"
+                    />
+                  )}
 
                   {[0.25, 0.5, 0.75, 1].map(frac => {
                     const y = Math.round(324 - frac * 282)
@@ -238,14 +267,19 @@ export function Analytics() {
                   })}
 
                   {/* Spline lines */}
-                  <path d={totalLinePath} fill="none" stroke="#a78bfa" strokeWidth="2.4" strokeLinecap="round" pointerEvents="none" />
+                  <path d={totalLinePath} fill="none" stroke="#a78bfa" strokeWidth="2.4" strokeLinecap="round" filter="url(#anaGlow)" pointerEvents="none" />
                   <path d={outcomeLinePath} fill="none" stroke="#34d399" strokeWidth="2" strokeLinecap="round" strokeDasharray="5 3" pointerEvents="none" />
 
-                  {/* Animated pulse along velocity spline */}
-                  {animateFlow && chartPoints.length > 1 && (
-                    <circle r="3" fill="#c4b5fd" pointerEvents="none">
-                      <animateMotion dur="3.4s" repeatCount="indefinite" path={totalLinePath} />
-                    </circle>
+                  {/* Animated pulses along velocity splines */}
+                  {animateFlow && !reducedMotion && chartPoints.length > 1 && (
+                    <g pointerEvents="none">
+                      <circle r="3.1" fill="#c4b5fd">
+                        <animateMotion dur="3.4s" repeatCount="indefinite" path={totalLinePath} />
+                      </circle>
+                      <circle r="2.5" fill="#34d399">
+                        <animateMotion dur="4.1s" repeatCount="indefinite" path={outcomeLinePath} />
+                      </circle>
+                    </g>
                   )}
 
                   {/* Active Crosshair */}
@@ -313,6 +347,7 @@ export function Analytics() {
                 <svg viewBox="0 0 48 48" aria-hidden="true">
                   <circle cx="24" cy="24" r="19" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="4.2" />
                   <circle
+                    className="ana-ring-arc"
                     cx="24"
                     cy="24"
                     r="19"
@@ -358,6 +393,7 @@ export function Analytics() {
                 <svg viewBox="0 0 48 48" aria-hidden="true">
                   <circle cx="24" cy="24" r="19" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="4.2" />
                   <circle
+                    className="ana-ring-arc"
                     cx="24"
                     cy="24"
                     r="19"
