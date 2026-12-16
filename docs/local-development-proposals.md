@@ -209,3 +209,7 @@ queue/C/review proof and current operator permissions; rejection cancels them.
 Physical VM capacity, branch merge and current CI/B validity remain separately
 controlled. Exact command replay revalidates original source proof and current
 rights, including after a committed acknowledgement is lost and the app restarts.
+
+The worker rechecks the current route, worker enablement, original task and dispatch,
+workspace authority and remaining budget in the waiting lease write transaction.
+If authorization changes during the scan, renewal fails without extending the lease.
