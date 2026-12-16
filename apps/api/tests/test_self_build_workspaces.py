@@ -50,6 +50,19 @@ def workspace(tmp_path, request):
     app.state.settings.self_build_repositories_json = json.dumps({"jarvis": policy})
     queue_only_demo_task(app)
     task_id = "task-demo"
+    if getattr(request, "param", None) == "development_goal":
+        from tests.test_goal_intake import submit
+
+        goal_text = "Add a reusable value accessor that returns the configured value."
+        with TestClient(app) as client:
+            response = submit(client, goal_text)
+            assert response.status_code == 201, response.text
+            goal = response.json()["data"]
+            assert goal["disposition"] == "draft"
+            assert submit(client, goal_text).json()["data"] == goal
+            task_id = goal["taskId"]
+            assert task_id != "task-demo"
+            assert client.get(f"/api/tasks/{task_id}").json()["data"]["request"] == goal_text
     if getattr(request, "param", None) == "improvement":
         import asyncio
 

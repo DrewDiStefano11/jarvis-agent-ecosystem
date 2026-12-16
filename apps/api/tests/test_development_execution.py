@@ -744,6 +744,15 @@ async def test_development_commit_preparation_binds_real_mutation_and_recovers_l
             restarted.state.engine.dispose()
 
 
+def local_worker(app, client):
+    from app.development_agent.config import build_development_router
+    from tests.test_local_development import local_configuration, planning_router
+
+    settings = local_configuration(worker_enabled=True)
+    router = build_development_router(settings, planning_router(client=client))
+    return DevelopmentExecutor(app, settings, router)
+
+
 async def approved_worker_preparation(development, native_approval_window):
 
     from app.models.git_commit import CommitMetadata, CommitPerson
@@ -759,27 +768,54 @@ async def approved_worker_preparation(development, native_approval_window):
     assert callable(getattr(DevelopmentExecutor, "prepare_commit", None)), (
         "Missing development commit preparation"
     )
-    _, root = admit(development, queued_for_worker=True, maximum_seconds=3600)
+    from app.models.development_dispatch import DevelopmentLimits
+    from tests.test_development_agent import proposal
+
+    endpoint = "http://127.0.0.1:11434"
     calls = []
 
     def transport(request):
+        if request.method == "GET" and request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "coding-model"}]})
+        assert request.method == "POST" and request.url.path == "/api/chat"
+        body = json.loads(request.content)
+        assert body["model"] == "coding-model" and "tools" not in body
+        assert authority.lease_token not in request.content.decode()
+        assert context.context_hash in request.content.decode()
+        assert "Add a reusable value accessor" in request.content.decode()
         calls.append(request)
-        return httpx.Response(200, json=output(request))
+        return httpx.Response(
+            200,
+            json={
+                "model": "coding-model",
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 100,
+                "eval_count": 200,
+                "message": {"role": "assistant", "content": proposal(context).model_dump_json()},
+            },
+        )
 
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(transport), trust_env=False
+        base_url=endpoint, transport=httpx.MockTransport(transport), trust_env=False
     ) as provider:
-        service = executor(app, provider)
-        service.settings.worker_enabled = True
+        service = local_worker(app, provider)
         app.state.development_executor = service
-        iteration = await service.execute(
-            actor,
-            context.workspace_id,
-            authority,
-            context.selection,
-            "queued-" + root.plan.plan_hash,
+        limits = DevelopmentLimits(
+            provider="ollama",
+            model="coding-model",
+            local_endpoint=endpoint,
+            completion_criteria=("The accessor returns the configured value.",),
+            queued_for_worker=True,
+            maximum_seconds=3600,
         )
-        grant_editing(app, actor, operator)
+        args = (actor, context.workspace_id, authority, context.selection, limits)
+        preview = service.dispatches.preview(*args)
+        service.dispatches.admit(operator, *args, preview.plan_hash)
+        iteration = await service.run_once(authority.worker_id, actor)
+        assert iteration.state == "awaiting_source_approval"
+        assert (target / "source.py").read_bytes() == b"value = 1\n"
+        grant_editing(app, actor, operator, iteration.task_id)
         plan = service.mutations.preview(actor, iteration.editing_record_id)
         approval = service.mutations.approve(
             operator,
@@ -885,6 +921,7 @@ async def approved_worker_preparation(development, native_approval_window):
 @pytest.mark.parametrize(
     "native_approval_window", [{"valid_for_seconds": 1500}], ids=["publication"]
 )
+@pytest.mark.parametrize("workspace", ["development_goal"], indirect=True)
 @pytest.mark.timeout(1350)
 @pytest.mark.asyncio
 async def test_approved_worker_commits_and_publishes_once_with_real_validation_journal(
@@ -916,6 +953,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
     from tests.test_validation_evidence import KEY as BKEY
     from tests.test_validation_evidence import receipt
 
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
     c = NS(**await approved_worker_preparation(development, native_approval_window))
     app, actor, operator, authority, workspace = (
         c.app,
@@ -925,7 +963,6 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
         c.context.workspace_id,
     )
     service = c.service
-    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
 
     def grant(key, action):
         permission = app.state.identity_service.create_definition(
@@ -1172,8 +1209,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
                 app.state.identity_service, operator.actor_id, SecretStr("x" * 48)
             )
         )
-        service = executor(app, c.provider)
-        service.settings.worker_enabled = True
+        service = local_worker(app, c.provider)
         app.state.development_executor = service
         native = app.state.self_build_native_commit_service
         journal = configure_commit_validation(
@@ -1350,6 +1386,8 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
     assert await service.run_once(authority.worker_id, actor) is None
     app.state.repository.reload()
     reviewed = app.state.repository.tasks[c.iteration.task_id]
+    assert reviewed.id == development[-1].task_id == pubplan.task_id
+    assert reviewed.request == "Add a reusable value accessor that returns the configured value."
     assert reviewed.status == "under_review"
     assert reviewed.result == "publication:" + second.operation_id
     runtime_snapshot = service.dispatches.runtime.read_run_authorized(
