@@ -4,13 +4,9 @@ This procedure is for the separate permanent computer. Development evidence is i
 [the integration handoff](handoffs/final-integration-20261105.md). It does not
 establish live model quality, protected execution or 24/7 host acceptance.
 
-The current software recovery position and exact candidate revisions are in
-[the campaign checkpoint](handoffs/continuous-campaign.md). Before selecting an
-installation revision, require the completed guest stack to reach main through a
-reviewed integration PR. PRs #172, #173, #175, #177 and #180–#183 were merged into
-feature parents; their closed status does not establish deployment availability.
-Shared inference capacity (#178) and scheduled refill (#179) also require reviewed
-integration. Do not deploy a historical parent merely because its tests passed.
+For an existing installation, start with the [permanent-host return checklist](host-return.md).
+It supersedes earlier branch integration instructions and identifies the
+remaining protected deployment and physical acceptance steps.
 
 ## Install a reviewed revision with safe defaults
 

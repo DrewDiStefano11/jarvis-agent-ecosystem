@@ -2,6 +2,10 @@
 
 Use the existing Python 3.12 API environment and locked frontend dependencies. Start a new installation with the [Windows host procedure](windows-host-setup.md). No script here installs/starts Ollama, downloads a model, enables cloud inference, provisions identities, changes permissions or promotes software. Do not run live-model options on the development computer.
 
+Use the [permanent-host return checklist](host-return.md) for the activation sequence.
+When combined in one invocation, a failed or blocked discovery, runtime diagnostic
+or fixture control blocks both local evaluation and the authorized production task.
+
 ## Start and operate
 
 From the configured installation, build the frontend once with `pnpm --dir apps/web build`. Run `scripts\jarvis.ps1 doctor`, then `scripts\jarvis.ps1 start` and `scripts\jarvis.ps1 status`. Open the loopback dashboard shown by status. Use Planning for explicitly admitted goals and review exact workspace actions before approving them. Use `scripts\jarvis.ps1 backup` before approved maintenance and `scripts\jarvis.ps1 stop` for graceful shutdown. Follow [supervisor configuration](runtime-supervisor.md) for the existing opt-in worker.
