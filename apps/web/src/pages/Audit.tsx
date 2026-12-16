@@ -7,6 +7,7 @@ import { redactEvidenceText } from '../components/activity-evidence'
 import { projectTitle } from '../state/projectVisual'
 import { useAppStore } from '../state/AppStore'
 import type { AuditEvent } from '../types/contracts'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import '../styles/activity.css'
 
 function SafeAuditLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
@@ -149,10 +150,15 @@ export function Audit() {
   const sparkDays = [...dailyMap.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-14)
   const maxSpark = Math.max(...sparkDays.map(([, c]) => c), 1)
   const maxSeq = auditEvents.reduce((m, e) => Math.max(m, e.sequenceNumber), 0)
-  const animatePulse = !isShowcase || Boolean(demoPulse)
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    : false
+  const animatePulse = (!isShowcase || Boolean(demoPulse)) && !reducedMotion
+  const [hoveredDay, setHoveredDay] = useState<string | null>(null)
 
   return (
-    <div className="activity-workspace">
+    <div className="activity-workspace ws-obsidian-shell">
+      <WorkspaceAtmosphereCanvas variant="flow" intensity={0.74} />
       {inRouter && <AuditRouterSync onParams={handleRouterParams} />}
       <header className="act-command-bar">
         <div className="act-bar-left">
@@ -222,15 +228,23 @@ export function Audit() {
                     <stop offset="0%" stopColor="#a78bfa" />
                     <stop offset="100%" stopColor="#34d399" stopOpacity="0.4" />
                   </linearGradient>
+                  <filter id="actBarGlow" x="-30%" y="-30%" width="160%" height="160%">
+                    <feGaussianBlur stdDeviation="2" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
                 </defs>
                 <line x1="12" y1="52" x2="748" y2="52" stroke="rgba(255,255,255,0.08)" />
                 {sparkDays.map(([day, count], idx) => {
                   const slotW = 736 / Math.max(1, sparkDays.length)
                   const barW = Math.min(28, Math.max(10, slotW * 0.45))
-                  const barH = Math.max(6, Math.round((count / maxSpark) * 44))
+                  const barH = Math.max(6, Math.round((count / maxSpark) * 40))
                   const x = Math.round(12 + idx * slotW + (slotW - barW) / 2)
                   const y = 52 - barH
                   const activeDay = dateFilter === day
+                  const hovered = hoveredDay === day
                   const toggleDay = () => { setDateFilter(activeDay ? '' : day); setLimit(50) }
                   return (
                     <g
@@ -240,6 +254,8 @@ export function Audit() {
                       aria-label={`Filter events on ${day} (${count})`}
                       aria-pressed={activeDay}
                       onClick={toggleDay}
+                      onMouseEnter={() => setHoveredDay(day)}
+                      onMouseLeave={() => setHoveredDay(null)}
                       onKeyDown={e => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault()
@@ -250,15 +266,22 @@ export function Audit() {
                     >
                       <rect x={x - 3} y={0} width={barW + 6} height={66} fill="transparent" />
                       <rect
+                        className="act-spark-bar"
                         x={x}
                         y={y}
                         width={barW}
                         height={barH}
                         rx="3"
-                        fill={activeDay ? '#c4b5fd' : 'url(#actSparkBar)'}
-                        opacity={dateFilter && !activeDay ? 0.35 : 0.92}
+                        fill={activeDay || hovered ? '#c4b5fd' : 'url(#actSparkBar)'}
+                        opacity={dateFilter ? (activeDay ? 1 : 0.34) : hoveredDay ? (hovered ? 1 : 0.46) : 0.9}
+                        filter={activeDay || hovered ? 'url(#actBarGlow)' : undefined}
                       />
-                      <text x={x + barW / 2} y="63" textAnchor="middle" fill={activeDay ? '#e2e8f0' : '#70738b'} fontSize="8.5" fontFamily="var(--font-mono)">
+                      {(activeDay || hovered) && (
+                        <text x={x + barW / 2} y={Math.max(9, y - 3)} textAnchor="middle" fill="#e9d5ff" fontSize="8.2" fontWeight="650" fontFamily="var(--font-mono)">
+                          {count}
+                        </text>
+                      )}
+                      <text x={x + barW / 2} y="63" textAnchor="middle" fill={activeDay || hovered ? '#e2e8f0' : '#70738b'} fontSize="8.5" fontFamily="var(--font-mono)">
                         {day.slice(5)}
                       </text>
                     </g>
