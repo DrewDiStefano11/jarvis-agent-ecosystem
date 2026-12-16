@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 import uvicorn
 
@@ -306,6 +307,10 @@ def live_runtime(tmp_path: Path, repository: Path):
         time.sleep(0.05)
     assert server.started, "live API did not start"
     try:
+        # Uvicorn startup precedes the first database-backed office projection.
+        # Exercise cold initialization separately from the doctor's steady-state SLA.
+        with httpx.Client(trust_env=False, timeout=30) as client:
+            client.get(f"http://127.0.0.1:{api_port}/api/office").raise_for_status()
         yield {
             "database": database,
             "api_port": api_port,
@@ -338,7 +343,9 @@ def test_live_end_to_end_healthy_and_exit_codes(
     run_ = run_diagnostics(repository, environ=values, deep=True)
     report = run_.report
     assert report.overall == CheckStatus.HEALTHY, [
-        (item.name, item.status.value, item.reason) for item in report.checks
+        (item.name, item.status.value, item.reason)
+        for item in report.checks
+        if item.status != CheckStatus.HEALTHY
     ]
     assert report.ready_to_run is True
     api = report.check("api")
