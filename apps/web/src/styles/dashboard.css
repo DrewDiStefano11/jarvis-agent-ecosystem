@@ -8,10 +8,7 @@
   gap: 10px;
   padding: 12px 18px 14px;
   color: var(--text);
-  background:
-    radial-gradient(ellipse 56% 42% at 28% 36%, rgba(124, 58, 237, 0.1), transparent 72%),
-    radial-gradient(ellipse 40% 34% at 78% 72%, rgba(52, 211, 153, 0.06), transparent 68%),
-    #06070c;
+  background: #04050a;
 }
 
 .mc-command-bar {
@@ -21,11 +18,12 @@
   gap: 10px 14px;
   flex-wrap: nowrap;
   flex-shrink: 0;
-  padding: 8px 14px;
+  padding: 9px 14px;
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(18, 19, 32, 0.92), rgba(11, 12, 21, 0.96));
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px rgba(0, 0, 0, 0.28);
+  background: rgba(13, 15, 25, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.34);
 }
 .mc-bar-left {
   display: flex;
@@ -196,9 +194,17 @@
 .mission-shell .dashboard-v2 .mc-panel {
   padding: 10px 12px;
   border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: linear-gradient(180deg, rgba(17, 18, 30, 0.94), rgba(10, 11, 20, 0.98));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  background: rgba(13, 15, 25, 0.8);
+  backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  transition: border-color 160ms var(--ws-ease, ease), box-shadow 220ms var(--ws-ease, ease);
+}
+.mission-shell .dashboard-v2 .mc-panel:hover {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+.mc-ring-arc {
+  transition: stroke-dashoffset 320ms var(--ws-ease, ease);
 }
 
 .dashboard-v2 .mc-heading {
@@ -273,7 +279,8 @@
   cursor: pointer;
 }
 .event-bar-column strong { position: absolute; font-size: 0.6rem; color: #ddd6fe; margin-bottom: 2px; }
-.event-bar { width: min(76%, 22px); min-height: 2px; border-radius: 4px 4px 0 0; background: linear-gradient(to top, rgba(96, 64, 183, 0.75), #b790ff); }
+.event-bar { width: min(76%, 22px); min-height: 2px; border-radius: 4px 4px 0 0; background: linear-gradient(to top, rgba(96, 64, 183, 0.72), #c4b5fd); box-shadow: 0 -2px 8px rgba(167, 139, 250, 0.22); transition: transform 150ms ease, filter 150ms ease; }
+.event-bar-column:hover .event-bar { transform: scaleY(1.04); filter: brightness(1.18); }
 .event-bar-column > .event-bar-date { position: absolute; top: 100%; color: var(--muted); font-size: 0.55rem; padding-top: 3px; white-space: nowrap; }
 .chart-data { margin-top: 22px; font-size: 0.68rem; color: var(--muted); }
 .chart-data summary { cursor: pointer; }
@@ -452,15 +459,30 @@
 @media (max-width: 1380px) {
   .dashboard-scope > span:nth-of-type(2) { display: none; }
 }
-@media (max-width: 1120px) {
-  .mc-workspace { height: auto; max-height: none; overflow: visible; }
+@media (max-width: 1160px) {
   .mc-command-bar { flex-wrap: wrap; }
   .dashboard-scope { flex-wrap: wrap; white-space: normal; }
+  .mc-matrix-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(248px, 0.82fr); gap: 9px; }
+  .request-tabs { flex-wrap: wrap; overflow-x: visible; }
+}
+@media (max-width: 960px) {
+  .mc-workspace { height: auto; max-height: none; overflow: visible; padding: 10px 12px 72px; }
+  .mc-bar-left,
+  .mc-bar-right { flex-wrap: wrap; max-width: 100%; min-width: 0; }
   .dashboard-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mc-matrix-grid { grid-template-columns: minmax(0, 1fr); }
+  .mc-matrix-grid { flex: none; grid-template-columns: minmax(0, 1fr); }
+  .mc-col-telemetry,
+  .mc-col-work,
+  .mc-col-decisions { overflow: visible; }
+  .requests-panel,
+  .runtime-panel,
+  .activity-panel,
+  .mc-scroll-region { flex: none; min-height: auto; overflow: visible; }
   .mc-col-decisions { padding-bottom: 12px; }
 }
 @media (max-width: 620px) {
   .dashboard-kpis { grid-template-columns: minmax(0, 1fr); }
-  .mc-quick-jumps { display: none; }
+  .mc-quick-jumps { flex-wrap: wrap; }
+  .readiness-path, .runtime-identity-list { grid-template-columns: minmax(0, 1fr); }
+  .work-distribution { grid-template-columns: minmax(0, 1fr); }
 }

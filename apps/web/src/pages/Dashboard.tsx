@@ -8,6 +8,7 @@ import { NewTaskButton } from '../components/NewTaskButton'
 import { ActionDrawer } from '../components/ActionDrawer'
 import { WorkDistribution, matchesWorkFilter, type WorkFilter } from '../components/WorkDistribution'
 import { SnapshotActivity } from '../components/SnapshotActivity'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import '../styles/dashboard.css'
 
@@ -24,7 +25,20 @@ function ProgressRing({ value }: { value: number }) {
     <div className="task-progress-ring" title={`Reported task progress: ${progress}%`}>
       <svg viewBox="0 0 40 40" aria-hidden="true">
         <circle cx="20" cy="20" r="16" fill="none" stroke="#30394e" strokeWidth="3" />
-        <circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" strokeWidth="3" pathLength="100" strokeDasharray={`${progress} 100`} transform="rotate(-90 20 20)" />
+        <circle
+          cx="20"
+          cy="20"
+          r="16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="3"
+          strokeLinecap="round"
+          pathLength="100"
+          strokeDasharray="100"
+          strokeDashoffset={100 - progress}
+          transform="rotate(-90 20 20)"
+          className="mc-ring-arc"
+        />
       </svg>
       <span>{progress}%</span>
     </div>
@@ -77,11 +91,17 @@ export function Dashboard() {
 
   return (
     <motion.div
-      className="mc-workspace mission-overview dashboard-v2"
+      className="mc-workspace ws-obsidian-shell mission-overview dashboard-v2"
       initial={reducedMotion ? undefined : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.22 }}
     >
+      <WorkspaceAtmosphereCanvas
+        variant="orbital"
+        accentHex={attention.length > 0 ? '#fbbf24' : '#a78bfa'}
+        secondaryHex="#38bdf8"
+        intensity={system ? Math.min(1, openTasks.length / 10) : 0.1}
+      />
       <header className="mc-command-bar">
         <div className="mc-bar-left">
           <div>
@@ -113,7 +133,7 @@ export function Dashboard() {
       <div className="dashboard-kpis" aria-label="Snapshot summary">
         <button type="button" className="dashboard-kpi" onClick={() => { setFilter('open'); setExpanded(true); document.getElementById('requests-heading')?.scrollIntoView?.({ block: 'center' }) }}>
           <span className="kpi-icon"><NavIcon name="tasks" /></span>
-          <span><small>Open requests</small><strong className={system ? undefined : 'kpi-unknown'}>{system ? openTasks.length : 'Unavailable'}</strong><small>Current root requests</small></span>
+          <span><small>{system && openTasks.length > 0 ? <span className="ws-live-pulse is-violet" aria-hidden="true" style={{ marginRight: 5 }} /> : null}Open requests</small><strong className={system ? undefined : 'kpi-unknown'}>{system ? openTasks.length : 'Unavailable'}</strong><small>Current root requests</small></span>
         </button>
         <button type="button" className="dashboard-kpi" onClick={() => { setFilter('completed'); document.getElementById('requests-heading')?.scrollIntoView?.({ block: 'center' }) }}>
           <span className="kpi-icon kpi-success"><NavIcon name="approvals" /></span>
