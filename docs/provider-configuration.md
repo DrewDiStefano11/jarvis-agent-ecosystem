@@ -1,5 +1,7 @@
 # Hosted provider configuration
 
+For the separate temporary testing service see [Provider lab](provider-lab.md).
+
 ## Public candidate evidence — December 3, 2026
 
 This is public documentation research, not verified account allowance or activation
@@ -10,7 +12,7 @@ Cloudflare; a new adapter is not required merely to list another candidate.
 | Candidate | Public evidence | Required decision before activation |
 | --- | --- | --- |
 | Ollama local | [FAQ](https://docs.ollama.com/faq): local prompts remain local; `OLLAMA_NO_CLOUD=1` disables cloud features after restart. Context depends on installed model and configuration. | Accept exact local model/license, installed identity, available RAM/VRAM and measured quality/latency on the permanent host. |
-| Groq | [Limits](https://console.groq.com/docs/rate-limits): Free plan and model-specific RPM/RPD/TPM/TPD. Public GPT-OSS 120B/20B examples currently list 30 RPM, 1,000 RPD, 8,000 TPM and 200,000 TPD. Organization-specific console limits prevail. | Existing native one-request bootstrap, current account/key/model evidence and four independent durable quota windows remain mandatory. |
+| Groq | [Limits](https://console.groq.com/docs/rate-limits): Free plan and model-specific RPM/RPD/TPM/TPD. Public GPT-OSS 120B/20B examples currently list 10 RPM, 100 RPD, 8,000 TPM and 200,000 TPD. Organization-specific console limits prevail. | Existing native one-request bootstrap, current account/key/model evidence and four independent durable quota windows remain mandatory. |
 | Gemini | [Pricing](https://ai.google.dev/gemini-api/docs/pricing) offers selected free models; free-tier content may be used to improve products. [Rate limits](https://ai.google.dev/gemini-api/docs/rate-limits) vary by project/model and must be read in AI Studio. | Verify exact eligible model, project limits, privacy consent and no automatic paid use. Account acceptance composition remains incomplete. |
 | OpenRouter | [Free variants](https://openrouter.ai/collections/free-models): `:free` variants currently allow 20 RPM and 50 RPD without qualifying credit purchases; failed attempts count. Higher public allowances requiring purchased credits are excluded. | Pin the exact approved model and provider route; verify account privacy, quotas and billing restrictions. Random free routing does not grant authority. |
 | Cloudflare Workers AI | [Pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/): Free allowance of 10,000 neurons/day, resetting at 00:00 UTC. Paid accounts can bill excess; some models require paid billing or prepaid credits. | Verify Free account and exact free-eligible model, conservative neuron accounting and refusal at exhaustion. |
@@ -50,7 +52,7 @@ The operator view exposes only the credential's SHA-256 fingerprint to bind
 independently verified evidence without reopening or copying the secret key.
 
 Saving a profile does not activate hosted inference, start a worker, register
-startup or send a provider request. **Check Groq model access** explicitly makes
+startup or send a provider request. **Test connection** for Groq explicitly makes
 one authenticated GET to the official model-catalog endpoint. It reports catalog
 access and whether the selected exact model was listed. It is not an inference
 test or proof of nonbillable use. No automatic retry occurs after an interrupted
@@ -89,7 +91,7 @@ does not make those credentials usable. Migration downgrade refuses to discard a
 populated profile store.
 
 The dashboard does not yet change the global execution mode/activation flags.
-Metadata checks for Gemini/OpenRouter/Cloudflare are not implemented. No live
+Explicit catalog checks also cover Gemini, Cloudflare, OpenRouter, Mistral, Cohere and local Ollama. No live
 provider acceptance, generated-code containment or 24/7 production readiness is
 claimed by this setup feature.
 

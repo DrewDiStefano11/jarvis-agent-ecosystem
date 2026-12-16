@@ -1,0 +1,33 @@
+# Temporary provider testing
+
+The isolated Home on Render serves the testing build. Use the HTTPS link from the Render dashboard. The Windows dashboard and public Vercel showcase have separate purposes. Never enter a credential in the showcase, chat, the goal box, a screenshot, evidence text or Git.
+
+## First test
+
+1. In Render open **jarvis-provider-lab → Environment**. Reveal only `JARVIS_LAB_OPERATOR` in private. Copy it into **Operator token → Unlock** at the service HTTPS origin. The operator token stays in page memory. Lock or reload when finished.
+2. Under **Resources & AI Providers → Groq**, select an exact chat model such as `openai/gpt-oss-120b` if listed for your account. Use the password field for the key. Save, then **Test connection**. Approve the catalog check. Review Test history. A missing model requires a new selection and another check. Saving alone makes no provider request.
+3. In the [Groq console](https://console.groq.com/settings/organization/limits) independently verify account, key association, model, Free plan, billing disabled, no recharge or credit use, and all four ceilings. Open **Verify free access for groq**. Supply account ID, a nonsecret evidence reference, requests per minute/day and tokens per minute/day. The browser hashes this dated operator record. Check the attestation only if true. If any item is unknown, stop after discovery.
+4. Choose **Prepare one Groq test**. Inspect the account, endpoint, revision, policy, token bound, expiry, request and hash. Approving the exact plan authorizes one fixed JSON request with up to 512 completion tokens. Read the returned validated JSON, provider-reported input/output tokens, latency and quota headers. A timeout or uncertain receipt requires investigation. Never retry blindly.
+5. After successful initialization, use **Home → Send exact prompt** and enter a short public test such as “What is 17 plus 25? Return just the number.” Select **Review tests**. Check destinations and request count before approval. Each prompt has a 256-output-token ceiling. Open Test history for the response. Reload and unlock to verify persistence. Reattach fresh account evidence after refresh or expiry. Changed keys and profile revisions invalidate old bindings.
+6. For comparisons, verify each eligible account, then enter “Test all configured free providers and compare coding, reasoning and structured output” on Home. Confirm All configured providers and Compare. Review the three identical prompts per eligible model. Other profiles get catalog checks only. Complete suites rank by exact answers out of three. These are small smoke tests. No generated code runs. A missing token count stays unknown.
+
+## Service boundaries
+
+- Run one Render Free Docker web service with root context, `./ProviderLab.Dockerfile`, manual deployments, health path `/` and an empty dedicated Neon Free Postgres database. Use only a workspace with no payment method and zero additional spend. Check the [Render limits](https://render.com/docs/free) and [Neon limits](https://neon.com/pricing) before another build. Idle instances sleep. Cold starts can delay the first unlock.
+- Configure three secrets in Render. `JARVIS_LAB_POSTGRES` is the direct Neon URL with pooling off. The server enforces certificate and hostname validation and channel binding. `JARVIS_LAB_KEY` is 32 random bytes encoded as 64 hex characters. Preserve it across redeploys. Losing it loses access to encrypted data. `JARVIS_LAB_OPERATOR` is an independent high-entropy URL-safe token, 32–128 characters. Rotate it and redeploy to revoke access. Restrict dashboard collaborators.
+- Public files contain a login shell only. Same-origin JSON POST requests require the operator token. The authenticated operator can manage all testing profiles and read test results. Native admin routes, task execution, workspace tools and shell access are absent. Home uses the shared goal input with an isolated, bounded request runner. Tests execute inline, record encrypted progress through the audit/outbox transaction, and do not resume uncertain calls. The latest ten runs appear after unlock.
+- The lab reuses profile revisions and policies with AES-GCM encryption for keys and reports. Model IDs, quota data and Groq acceptance evidence are administrative metadata. Saved keys never return to the browser. Removing a key clears the active record. Revoke it at the provider too. Destroy the temporary service and dedicated database after retaining needed results and revoking temporary keys.
+- On the permanent host follow [host return](host-return.md). Use the Windows account's DPAPI store and enter fresh credentials locally. Do not import lab secrets, permissions, approvals or the lab database into the host.
+
+## Coverage and audit, December 16, 2026
+
+| Area | State and evidence |
+| --- | --- |
+| Vercel | Working frontend. Production root served HTML. Health, provider configuration and lab routes returned 404. Preview mode disables the API. |
+| Windows listener and workers | Implemented but offline. Native remote monitoring, scoped submission and execution need their host. The lab starts no autonomy worker. |
+| Profiles, history and quotas | Implemented using native RBAC, transactional events, encrypted profile storage, per-request approval and persistent reservations. A key confirms neither free status nor available quota. |
+| Groq | Discovery, native bootstrap and subsequent prompts. Four limits apply. [Official limits](https://console.groq.com/docs/rate-limits) are model and account dependent. |
+| Gemini, Cloudflare Workers AI, OpenRouter | Discovery and exact-model prompts with independent current allowance evidence. Supply the actual window start, reset and verified remaining request count. Cloudflare also needs the account ID. [Gemini](https://ai.google.dev/gemini-api/docs/rate-limits) varies by project. [Cloudflare](https://developers.cloudflare.com/workers-ai/platform/pricing/) meters neurons. Never enter neurons as requests. [OpenRouter](https://openrouter.ai/collections/free-models) requires a free key and an exact :free route. Paid routing and fallback are disabled. |
+| [Mistral](https://docs.mistral.ai/api/endpoint/models) and [Cohere](https://docs.cohere.com/reference/list-models) | Protected credentials and catalog checks. No lab inference. |
+| Ollama, ChatGPT and Codex | Existing host paths preserved. Remote lab access excluded. All other candidate integrations remain unavailable. |
+| Live evidence | Automated tests intercept provider calls. Only a successful authorized live response establishes real inference. |
