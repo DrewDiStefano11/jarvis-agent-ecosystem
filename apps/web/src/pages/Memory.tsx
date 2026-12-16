@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { NavIcon } from '../components/NavIcon'
+import { WorkspaceAtmosphereCanvas } from '../components/WorkspaceAtmosphereCanvas'
 import { useAppStore } from '../state/AppStore'
 import '../styles/memory.css'
 
@@ -275,12 +276,12 @@ export function Memory() {
     for (const n of filteredNodes) byCat.get(n.category)?.push(n)
 
     const sectorConfig: Record<MemoryCategory, { cx: number; cy: number; rx: number; ry: number }> = {
-      project: { cx, cy: cy - 10, rx: 145, ry: 85 },
-      agent: { cx, cy: cy + 165, rx: 175, ry: 72 },
-      task: { cx: cx + 255, cy: cy - 95, rx: 180, ry: 135 },
-      conversation: { cx: cx - 255, cy: cy - 115, rx: 140, ry: 100 },
-      artifact: { cx: cx - 290, cy: cy + 85, rx: 140, ry: 105 },
-      decision: { cx: cx + 265, cy: cy + 145, rx: 155, ry: 95 },
+      project: { cx, cy: cy - 12, rx: 165, ry: 96 },
+      agent: { cx, cy: cy + 172, rx: 225, ry: 80 },
+      task: { cx: cx + 295, cy: cy - 95, rx: 205, ry: 145 },
+      conversation: { cx: cx - 295, cy: cy - 110, rx: 180, ry: 112 },
+      artifact: { cx: cx - 320, cy: cy + 100, rx: 175, ry: 115 },
+      decision: { cx: cx + 300, cy: cy + 148, rx: 185, ry: 105 },
     }
 
     const pts = new Map<string, { x: number; y: number }>()
@@ -317,8 +318,8 @@ export function Memory() {
             b.y += dy * push
           }
         }
-        a.x = Math.max(72, Math.min(W - 88, a.x))
-        a.y = Math.max(54, Math.min(H - 54, a.y))
+        a.x = Math.max(54, Math.min(W - 64, a.x))
+        a.y = Math.max(52, Math.min(H - 42, a.y))
       }
     }
 
@@ -381,12 +382,22 @@ export function Memory() {
 
   const selectedMeta = selectedNode ? CATEGORY_META[selectedNode.category] : null
   const SelectedIcon = selectedMeta?.icon
+  const reducedMotion =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      : false
 
   return (
     <section
-      className={`memory-workspace${expandedGraph ? ' is-graph-expanded' : ''}`}
+      className={`memory-workspace ws-obsidian-shell${expandedGraph ? ' is-graph-expanded' : ''}`}
       aria-labelledby="memory-title"
     >
+      <WorkspaceAtmosphereCanvas
+        variant="lattice"
+        accentHex={selectedMeta?.color ?? '#a78bfa'}
+        secondaryHex="#38bdf8"
+        intensity={Math.min(1, filteredNodes.length / 42)}
+      />
       <header className="memory-command-bar">
         <div className="memory-bar-left">
           <div>
@@ -394,6 +405,7 @@ export function Memory() {
             <h1 id="memory-title">Memory</h1>
           </div>
           <div className="memory-telemetry-pill">
+            {filteredNodes.length > 0 && <span className="ws-live-pulse is-violet" aria-hidden="true" />}
             <span><strong>{filteredNodes.length}</strong> nodes</span>
             <span aria-hidden="true">·</span>
             <span><strong>{filteredEdges.length}</strong> links</span>
@@ -486,8 +498,15 @@ export function Memory() {
                   </defs>
                   <g transform={`translate(${pan.x} ${pan.y}) translate(540 300) scale(${zoom}) translate(-540 -300)`}>
                     <rect width="1080" height="600" fill="url(#memoryNebula)" pointerEvents="none" />
-                    <circle cx="540" cy="300" r="145" fill="none" stroke="rgba(255,255,255,0.035)" strokeWidth="1" pointerEvents="none" />
-                    <circle cx="540" cy="300" r="275" fill="none" stroke="rgba(255,255,255,0.03)" strokeWidth="1" pointerEvents="none" />
+                    <circle cx="540" cy="300" r="165" fill="none" stroke="rgba(255,255,255,0.038)" strokeWidth="1" pointerEvents="none" />
+                    <circle cx="540" cy="300" r="295" fill="none" stroke="rgba(255,255,255,0.032)" strokeWidth="1" pointerEvents="none" />
+                    <circle cx="540" cy="300" r="430" fill="none" stroke="rgba(255,255,255,0.024)" strokeDasharray="4 6" strokeWidth="1" pointerEvents="none" />
+                    <g fill="rgba(148,163,184,0.22)" fontSize="9.5" fontWeight="600" letterSpacing="0.08em" pointerEvents="none">
+                      <text x="150" y="96">CONVERSATIONS</text>
+                      <text x="860" y="96">TASKS</text>
+                      <text x="135" y="538">ARTIFACTS</text>
+                      <text x="860" y="538">DECISIONS</text>
+                    </g>
 
                     {filteredEdges.map(edge => {
                       const from = positioned.get(edge.source)
@@ -509,7 +528,7 @@ export function Memory() {
                             strokeOpacity={highlighted ? 0.9 : activeFocusId ? 0.24 : 0.45}
                             className="memory-edge-path"
                           />
-                          {highlighted && (!import.meta.env.VITE_SHOWCASE || Boolean(demoPulse)) && (
+                          {!reducedMotion && highlighted && (!import.meta.env.VITE_SHOWCASE || Boolean(demoPulse)) && (
                             <circle r="2.6" fill={edgeColor} className="memory-edge-packet">
                               <animateMotion dur="2.6s" repeatCount="indefinite" path={pathD} />
                             </circle>
@@ -560,11 +579,19 @@ export function Memory() {
                             strokeWidth={1.8}
                           />
                           <circle r={Math.max(2, radius * 0.34)} fill="#ffffff" fillOpacity={0.85} />
-                          {showLabel && (
-                            <text className={`memory-node-label${isSelected ? ' is-selected' : ''}`} x={radius + 7} y={4}>
-                              {node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label}
-                            </text>
-                          )}
+                          {showLabel && (() => {
+                            const alignRightEdge = pt.x > 700
+                            return (
+                              <text
+                                className={`memory-node-label${isSelected ? ' is-selected' : ''}`}
+                                x={alignRightEdge ? -(radius + 7) : radius + 7}
+                                y={4}
+                                textAnchor={alignRightEdge ? 'end' : 'start'}
+                              >
+                                {node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label}
+                              </text>
+                            )
+                          })()}
                         </g>
                       )
                     })}
