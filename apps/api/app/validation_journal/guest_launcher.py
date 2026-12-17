@@ -37,10 +37,13 @@ def run_configured_protected_gate(
     start_script_digest,
     boundary_check=None,
     advance_after_settlement=False,
+    recover_attachment=False,
 ):
     """Run one already-prepared gate using only the installed profile and durable IDs."""
     with open_protected_controller() as (root, profile, context):
-        fence, attachment, capsule = context.open_prepared_gate(attachment_id, stop_approval_id)
+        fence, attachment, capsule = context.open_prepared_gate(
+            attachment_id, stop_approval_id, recover_attachment=recover_attachment
+        )
         measured = run_enrolled_protected_gate(
             fence,
             context,
@@ -59,6 +62,7 @@ def run_configured_protected_gate(
             receipt_key_id=profile.receipt_key_id,
             receipt_key_provider=WindowsCollectorKey(),
             attachment=attachment,
+            recover_attachment=recover_attachment,
         )
         if not advance_after_settlement:
             return measured
@@ -326,6 +330,7 @@ def run_enrolled_protected_gate(
     receipt_key_id,
     receipt_key_provider,
     attachment=None,
+    recover_attachment=False,
 ):
     """Run one authorized gate from immutable source custody through verified detach."""
     if type(delivery) is MaintenanceWatchContext:
@@ -381,6 +386,13 @@ def run_enrolled_protected_gate(
         boundary_check=boundary_check,
         authority_check=fence.guard,
     )
+
+    def guard_attachment_recovery(intent):
+        fence.require_unclaimed_attachment(intent, capsule)
+
+    recovery_options = (
+        {"attachment_recovery_guard": guard_attachment_recovery} if recover_attachment else {}
+    )
     with enrolled_source_session(
         registry_root,
         enrollment_digest,
@@ -391,6 +403,7 @@ def run_enrolled_protected_gate(
         image_digest=image_digest,
         image_byte_count=image_byte_count,
         authority_check=fence.guard,
+        **recovery_options,
     ) as (enrollment, intent):
         if enrollment != fence.enrollment:
             refuse()

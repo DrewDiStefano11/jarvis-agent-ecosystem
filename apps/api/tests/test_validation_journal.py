@@ -1040,7 +1040,7 @@ def test_native_media_restart_only_inspects_and_never_repeats_effect(
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from app.validation_runner import media
+    from app.validation_runner import guest_registry, media
 
     _, effects, registration, capsule, plan = native_delivery_bundle
     intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
@@ -1074,18 +1074,55 @@ def test_native_media_restart_only_inspects_and_never_repeats_effect(
         calls.append(operation)
         return {**delivery_observation(intent), "mediaState": native_state}
 
+    @contextmanager
+    def offline(root, digest, candidate, adapter, *, authority_check):
+        assert candidate == registration
+        authority_check()
+        yield "fixture-enrollment"
+
     monkeypatch.setattr(media, "pinned_source_media", pin)
+    monkeypatch.setattr(guest_registry, "pinned_offline_vm", offline)
     delivery = media.NativeMediaDelivery(
         SimpleNamespace(transport=SimpleNamespace(invoke=invoke)),
         root=tmp_path,
         authority_check=guard,
         durable_effect=effects,
     )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An interrupted attachment was mutated")
+
+    monkeypatch.setattr(delivery, "attach", forbidden)
+    monkeypatch.setattr(delivery, "detach", forbidden)
+
+    def guard_attachment_recovery(original):
+        assert original == intent
+
+    def recover():
+        return guest_registry.enrolled_source_session(
+            tmp_path,
+            "f" * 64,
+            delivery,
+            registration,
+            capsule,
+            plan,
+            image_digest=intent.image_digest,
+            image_byte_count=intent.image_byte_count,
+            authority_check=lambda: None,
+            attachment_recovery_guard=guard_attachment_recovery,
+        )
+
     if native_state == "attached":
-        assert delivery.reconcile(intent, capsule, plan)["executionAuthorized"] is False
+        # The recovered custody path reaches the gate without a second attach.
+        # Simulate a subsequent gate failure so custody retains the medium.
+        with pytest.raises(RuntimeError, match="gate failed"), recover() as (enrollment, restored):
+            assert enrollment == "fixture-enrollment" and restored == intent
+            with effects.service.repository.sessions() as session:
+                assert effects._history(session, intent)[-1].kind == "reconciled"
+            raise RuntimeError("gate failed")
     else:
-        with pytest.raises(DomainError):
-            delivery.reconcile(intent, capsule, plan)
+        with pytest.raises(DomainError), recover():
+            pytest.fail("Gate entered with media missing")
     assert calls.count("inspect_media") == 1
     assert "unpin" in calls
     with effects.service.repository.sessions() as session:
@@ -4128,19 +4165,33 @@ def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
 
         monkeypatch.setattr(maintenance_watch, "reopen_source_capsule", read_capsule)
         monkeypatch.setattr(guest_launcher, "run_enrolled_protected_gate", execute)
-        result = guest_launcher.run_configured_protected_gate(
-            intent.effect_id,
-            approval.approval_id,
-            release="release-aaaaaaa",
-            command_key_id="command",
-            observation_key_id="observe",
-            start_script_digest="c" * 64,
-            boundary_check=lambda binding: None,
-        )
-        assert result == "dispatched"
+
+        def launch(*, recover_attachment=False):
+            return guest_launcher.run_configured_protected_gate(
+                intent.effect_id,
+                approval.approval_id,
+                release="release-aaaaaaa",
+                command_key_id="command",
+                observation_key_id="observe",
+                start_script_digest="c" * 64,
+                boundary_check=lambda binding: None,
+                recover_attachment=recover_attachment,
+            )
+
+        assert launch() == "dispatched"
+        with pytest.raises(DomainError):
+            launch(recover_attachment=True)
         delivery.claim(intent)
         with pytest.raises(DomainError):
-            context.open_prepared_gate(intent.effect_id, approval.approval_id)
+            launch()
+        assert launch(recover_attachment=True) == "dispatched"
+        delivery.complete(intent, delivery_observation(intent))
+        bound, original, frozen = context.open_prepared_gate(
+            intent.effect_id, approval.approval_id, recover_attachment=True
+        )
+        bound.claim(original, frozen)
+        with pytest.raises(DomainError):
+            launch(recover_attachment=True)
         return
 
     def fence():

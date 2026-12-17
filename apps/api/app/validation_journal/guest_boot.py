@@ -72,11 +72,16 @@ class GuestBootFence:
         self.enrollment, self.activation = enrollment_id, activation_digest
         self.guard = authority_check
 
-    def _check(self, intent, capsule, existing):
+    def _check(self, intent, capsule, existing, *, recover_attachment=False):
         self.guard()
         delivery = self.delivery
         intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
-        with delivery._started_scope(intent, capsule) as (session, snapshot, step, selected):
+        with delivery._started_scope(intent, capsule, recover_attachment=recover_attachment) as (
+            session,
+            snapshot,
+            step,
+            selected,
+        ):
             stop = self.containment._approved(self.actor, self.request, self.approval, session)
             if (
                 stop.registration_id != self.registration
@@ -127,6 +132,8 @@ class GuestBootFence:
             if existing is None:
                 if seen or len(claims) >= 512:
                     refuse()
+                if recover_attachment:
+                    return claim
                 delivery.service._emit(
                     session,
                     delivery.actor,
@@ -191,6 +198,10 @@ class GuestBootFence:
         return _native_deadline(
             self.delivery.service, self.delivery.request, scope, snapshot, session
         )
+
+    def require_unclaimed_attachment(self, intent, capsule):
+        """Check the original live gate before inspecting an already-claimed attachment."""
+        self._check(intent, capsule, None, recover_attachment=True)
 
     def claim(self, intent, capsule):
         claim = self._check(intent, capsule, None)

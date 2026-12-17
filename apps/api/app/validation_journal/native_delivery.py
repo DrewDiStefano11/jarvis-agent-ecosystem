@@ -266,7 +266,7 @@ class NativeDeliveryJournal:
                 )
 
     @contextmanager
-    def _started_scope(self, intent, capsule, *, preboot=False):
+    def _started_scope(self, intent, capsule, *, preboot=False, recover_attachment=False):
         """Hold the original native lock while checking the exact guest gate."""
         from app.validation_runner.catalog import describe_invocations
 
@@ -280,10 +280,12 @@ class NativeDeliveryJournal:
             states = {"observed", "reconciled"}
             if preboot:
                 states.add("intent")
+            if recover_attachment:
+                states.update({"claimed", "uncertain"})
             if (
                 not history
                 or history[-1].kind not in states
-                or self._checkpoint(intent, history[-1])[0] is None
+                or self._checkpoint(intent, history[0 if recover_attachment else -1])[0] is None
                 or self._history(session, detach)
                 or not snapshot.steps
                 or snapshot.steps[-1].state != "started"

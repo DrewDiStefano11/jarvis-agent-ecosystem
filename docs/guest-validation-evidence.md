@@ -302,6 +302,15 @@ read-only, verifies their native identities and the rebuilt medium digest, and
 acknowledges the original attachment intent. A missing pin or incomplete record
 requires protected reconciliation. Both entry paths perform zero VM effects.
 
+If the controller is interrupted after the attachment claim but before the
+first boot claim, its installed launcher can use `recover_attachment=True`
+with the original attachment and stop-approval IDs. It verifies the current
+source and maintenance authority, pins the original ISO, and inspects the
+stopped VM's current attachment while custody is held. Recovery may then
+proceed through the original first-boot claim and watchdog path. A boot
+claim, detachment intent, active stop, incomplete authority, or changed
+media blocks this entry point.
+
 `enrolled_source_session` also holds the original allocation and the source
 ISO through attachment and confirmed stopped-VM detachment. It requires the
 native delivery journal and current approval checks. A failure retains the
