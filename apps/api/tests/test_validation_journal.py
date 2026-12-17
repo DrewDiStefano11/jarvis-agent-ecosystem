@@ -2913,7 +2913,7 @@ def containment_bundle(native_delivery_bundle):
         transport = NativeHyperVTransport(
             executable=Path("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
             executable_digest="a" * 64,
-            script=Path("C:/protected/control.ps1"),
+            script=mode.get("script", Path("C:/protected/control.ps1")),
             script_digest=mode["script_digest"],
             system_root=Path("C:/Windows"),
             authority_check=guard,
@@ -3799,7 +3799,7 @@ def test_protected_maintenance_opens_fixed_native_registry(
 
 @pytest.mark.parametrize("case", ["pass", "lost", "shared", "stop"])
 def test_protected_controller_single_dispatch(
-    native_delivery_bundle, containment_bundle, monkeypatch, case
+    native_delivery_bundle, containment_bundle, monkeypatch, tmp_path, case
 ):
     from app.validation_runner.catalog import describe_invocations
     from app.validation_runner.guest_channel import NativeGuestObservationChannel
@@ -3827,6 +3827,7 @@ def test_protected_controller_single_dispatch(
     from app.validation_journal.guest_boot import GuestBootFence
 
     b = containment_bundle
+    b.mode["script"] = tmp_path / "control.ps1"
     stop, approval = approve_containment(b)
     b.service.prepare(b.actor, b.request, approval.approval_id)
     fence = GuestBootFence(
@@ -3930,6 +3931,80 @@ def test_protected_controller_single_dispatch(
             exchange()
     assert len(sent) == int(case != "shared")
     assert len(reads) == int(case in {"pass", "lost"})
+
+    if case == "pass":
+        from contextlib import nullcontext
+        from dataclasses import replace
+        from pathlib import Path
+
+        from app.validation_journal import guest_launcher, maintenance_watch
+
+        context = maintenance_watch.MaintenanceWatchContext(
+            containment=b.service,
+            storage_root=Path("registered-storage"),
+            native_identity_verifier=effects.native_verifier,
+            registration_id=fence.registration,
+            enrollment_id=fence.enrollment,
+            activation_digest=fence.activation,
+            authority_check=lambda: None,
+        )
+
+        def resume(worker=context):
+            monkeypatch.setattr(
+                guest_launcher,
+                "open_protected_controller",
+                lambda: nullcontext((None, None, worker)),
+            )
+            return guest_launcher.advance_configured_settled_gate(
+                intent.effect_id, approval.approval_id
+            )
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Recovery attempted to reopen media or run a guest")
+
+        monkeypatch.setattr(maintenance_watch, "reopen_source_capsule", forbidden)
+        monkeypatch.setattr(guest_launcher, "run_enrolled_protected_gate", forbidden)
+
+        with pytest.raises(DomainError):
+            resume()
+        b.service.stop(b.actor, b.request, approval.approval_id)
+        with pytest.raises(DomainError, match="Source detachment has not settled"):
+            resume()
+        detached = effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+        effects.claim(detached)
+        effects.complete(detached, delivery_observation(detached))
+
+        with pytest.raises(DomainError):
+            resume(replace(context, activation_digest="f" * 64))
+        b.mode["state"] = "running"
+        with pytest.raises(DomainError):
+            resume()
+        assert (
+            effects.service.read(effects.actor, effects.workspace_id, effects.journal_id) == result
+        )
+        b.mode["state"] = "off"
+        advance = effects.service.advance
+
+        def lose_next_intent_ack(*args, **kwargs):
+            advanced = advance(*args, **kwargs)
+            assert kwargs["kind"] == "step_intent"
+            assert advanced.steps[-1].state == "intended"
+            raise OSError("next intent response lost")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(effects.service, "advance", lose_next_intent_ack)
+            with pytest.raises(OSError, match="next intent response lost"):
+                resume()
+        intended = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
+        assert intended.steps[-1].state == "intended"
+        resumed = resume()
+        assert resumed.steps[-1].command_run_id == intended.steps[-1].command_run_id
+        assert resumed.steps[-1].state == "started"
+        assert resumed.steps[-1].gate == plan.commands[1].gate
+        assert resumed.steps[0] == result.steps[0]
+        with pytest.raises(DomainError):
+            resume()
+        assert b.calls.count("stop") == 1
 
 
 @pytest.mark.parametrize(

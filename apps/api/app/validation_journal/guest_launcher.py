@@ -62,23 +62,41 @@ def run_configured_protected_gate(
         )
         if not advance_after_settlement:
             return measured
-        delivery = fence.delivery
+        return _advance_settled_gate(fence, attachment, measured)
 
-        def settled(snapshot):
-            if snapshot != measured:
-                refuse()
-            delivery.require_detached(attachment)
-            off = fence.containment.verify_off(fence.actor, fence.request, fence.approval)
-            if off.binding != attachment.registration.binding:
-                refuse()
 
-        return delivery.service.begin_next_gate(
-            delivery.actor,
-            delivery.workspace_id,
-            delivery.request,
-            delivery.journal_id,
-            require_settled=settled,
-        )
+def advance_configured_settled_gate(attachment_id, stop_approval_id):
+    """Resume after measurement, stop and detachment were durably settled."""
+    with open_protected_controller() as (_, _, context):
+        fence, attachment = context.open_settled_gate(attachment_id, stop_approval_id)
+        measured = fence.recover_measurement(attachment)
+        return _advance_settled_gate(fence, attachment, measured)
+
+
+def _advance_settled_gate(fence, attachment, measured):
+    delivery = fence.delivery
+
+    def settled(snapshot):
+        if snapshot != measured:
+            refuse()
+        fence.guard()
+        delivery.require_detached(attachment)
+        off = fence.containment.verify_off(fence.actor, fence.request, fence.approval)
+        if off.binding != attachment.registration.binding:
+            refuse()
+        fence.guard()
+
+    # An interruption can leave the next intent acknowledged but not started.
+    if measured.steps[-1].state == "intended":
+        settled(measured)
+    return delivery.service.begin_next_gate(
+        delivery.actor,
+        delivery.workspace_id,
+        delivery.request,
+        delivery.journal_id,
+        expected_snapshot=measured,
+        require_settled=settled,
+    )
 
 
 def _protected_boundary(delivery, attachment, enrollment, *, additional_check):

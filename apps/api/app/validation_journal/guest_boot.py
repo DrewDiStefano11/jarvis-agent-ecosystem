@@ -121,31 +121,11 @@ class GuestBootFence:
                 or (existing is not None and claim != existing)
             ):
                 refuse()
-            rows = list(
-                session.scalars(
-                    select(AuditEventRow)
-                    .where(
-                        AuditEventRow.task_id == snapshot.intent.owner.task_id,
-                        AuditEventRow.event_type == "development_validation.guest_boot_claim",
-                    )
-                    .limit(513)
-                )
-            )
-            if len(rows) > 512:
-                refuse()
-            seen = []
-            for row in rows:
-                previous = GuestBootClaim.model_validate(row.payload["payload"]["claim"])
-                if (
-                    previous.owner_key == claim.owner_key
-                    or previous.attachment_id == claim.attachment_id
-                    or previous.stop_approval_id == claim.stop_approval_id
-                    or previous.command_run_id == claim.command_run_id
-                ):
-                    seen.append(previous)
+            claims = self._claims(session, snapshot.intent.owner.task_id)
+            seen = [previous for previous in claims if self._same_effect(previous, claim)]
             self.guard()
             if existing is None:
-                if seen or len(rows) >= 512:
+                if seen or len(claims) >= 512:
                     refuse()
                 delivery.service._emit(
                     session,
@@ -157,6 +137,52 @@ class GuestBootFence:
             elif seen != [claim]:
                 refuse()
         return claim
+
+    @staticmethod
+    def _claims(session, task_id):
+        rows = list(
+            session.scalars(
+                select(AuditEventRow)
+                .where(
+                    AuditEventRow.task_id == task_id,
+                    AuditEventRow.event_type == "development_validation.guest_boot_claim",
+                )
+                .limit(513)
+            )
+        )
+        if len(rows) > 512:
+            refuse()
+        return [GuestBootClaim.model_validate(row.payload["payload"]["claim"]) for row in rows]
+
+    @staticmethod
+    def _same_effect(previous, claim):
+        return (
+            previous.owner_key == claim.owner_key
+            or previous.attachment_id == claim.attachment_id
+            or previous.stop_approval_id == claim.stop_approval_id
+            or previous.command_run_id == claim.command_run_id
+        )
+
+    def recover_measurement(self, intent):
+        """Reopen the measurement bound to the original persisted boot claim."""
+        self.guard()
+        with self.delivery.service.repository.leases._write() as session:
+            self.delivery._fence(session, intent)
+            claims = self._claims(session, intent.registration.owner.task_id)
+            matches = [claim for claim in claims if claim.attachment_id == intent.effect_id]
+            if len(matches) != 1:
+                refuse()
+            claim = matches[0]
+            if [previous for previous in claims if self._same_effect(previous, claim)] != [
+                claim
+            ] or (
+                claim.registration_id,
+                claim.enrollment_id,
+                claim.activation_digest,
+                claim.stop_approval_id,
+            ) != (self.registration, self.enrollment, self.activation, self.approval):
+                refuse()
+        return self.measured(intent, claim, allow_next_intent=True)
 
     def _deadline(self, snapshot, selected, session):
         from types import SimpleNamespace
@@ -310,7 +336,7 @@ class GuestBootFence:
         ):
             refuse()
 
-    def measured(self, intent, claim):
+    def measured(self, intent, claim, *, allow_next_intent=False):
         journal = self.delivery
         service = journal.service
         self.guard()
@@ -319,6 +345,8 @@ class GuestBootFence:
             history = service._entries(
                 session, intent.registration.owner.task_id, journal.journal_id
             )
+            pending = allow_next_intent and history and history[-1].kind == "step_intent"
+            offset = 1 if pending else 0
             if (
                 snapshot.intent.owner != intent.registration.owner
                 or snapshot.intent.plan.execution_plan_hash != claim.plan_hash
@@ -326,20 +354,21 @@ class GuestBootFence:
                 or claim.attachment_id != intent.effect_id
                 or claim.capsule_digest != intent.capsule_digest
                 or claim.vm_id != intent.registration.binding.vm_id
-                or len(history) < 2
-                or history[-2].kind != "step_started"
-                or history[-2].entry_digest != claim.started_digest
-                or history[-2].command_run_id != claim.command_run_id
-                or not snapshot.steps
+                or len(history) < 2 + offset
+                or history[-2 - offset].kind != "step_started"
+                or history[-2 - offset].entry_digest != claim.started_digest
+                or history[-2 - offset].command_run_id != claim.command_run_id
+                or len(snapshot.steps) <= offset
             ):
                 refuse()
-            step = snapshot.steps[-1]
+            step = snapshot.steps[-1 - offset]
             if (
                 step.command_run_id != claim.command_run_id
                 or step.state != "measured"
                 or step.receipt is None
                 or step.receipt.measurement.native_observation_digest is None
                 or step.receipt.measurement.guest_binding_digest is None
+                or (pending and step.receipt.measurement.outcome != "passed")
             ):
                 refuse()
             service.verifier.verify(step.receipt)

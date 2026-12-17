@@ -35,10 +35,16 @@ checkpoint. The standalone provider testing PR #201 is separate.
 The ten Ruff formatting failures were addressed. Deploy matched controller and
 guest artifacts together after regenerating the affected implementation pins.
 Ordered gate advancement rechecks the prior measurement signature before it
-accepts physical settlement. This does not resolve a crash between receipt
-persistence, acknowledged stop/detachment and the next journal step, which still
-requires protected reconciliation. The complete multi-gate development,
-committed-head validation and draft-publication cycle still needs acceptance.
+accepts physical settlement. If the controller exits after the signed
+measurement and both native effects were recorded, the protected controller
+can call `guest_launcher.advance_configured_settled_gate` with the original
+attachment and stop-approval IDs. It reopens the original boot claim, verifies
+the measurement and original leases, checks acknowledged detachment, and
+requires a fresh observation that the enrolled VM is Off. It writes only the
+next journal step. Uncertain effects still require protected reconciliation.
+The next physical gate retains its own allocation, activation and stop
+approval. The complete physical multi-gate development, committed-head
+validation and draft-publication cycle still needs acceptance.
 
 For the reported worker degradation, `autonomous_worker_unavailable` is emitted
 when the worker is enabled and the provider is ready but there is no active

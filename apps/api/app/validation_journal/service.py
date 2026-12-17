@@ -552,9 +552,20 @@ class ValidationJournalService:
             receipt=receipt,
         )
 
-    def begin_next_gate(self, actor, workspace_id, request, journal_id, *, require_settled=None):
+    def begin_next_gate(
+        self,
+        actor,
+        workspace_id,
+        request,
+        journal_id,
+        *,
+        require_settled=None,
+        expected_snapshot=None,
+    ):
         """Advance the existing ordered plan, never consume a physical effect claim."""
         snapshot = self.read(actor, workspace_id, journal_id)
+        if expected_snapshot is not None and snapshot != expected_snapshot:
+            fail("VALIDATION_RECOVERY_REQUIRED", "The measured gate changed before advancement.")
         self.acknowledge(actor, workspace_id, request, snapshot)
         if snapshot.state == "finalized":
             return snapshot
