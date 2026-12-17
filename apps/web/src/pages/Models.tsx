@@ -269,7 +269,7 @@ export function Models() {
             <p className="eyebrow">Intelligence capacity &amp; cost boundary</p>
             <h1>Resources &amp; AI Providers</h1>
           </div>
-          <span className="res-zero-pill"><i aria-hidden="true" /> $0.00 Zero-Cost Active</span>
+          <span className="res-zero-pill"><i aria-hidden="true" /> {hostedResources ? '$0 paid ceiling per smoke request' : '$0.00 Zero-Cost Active'}</span>
         </div>
 
         {!hostedResources && <nav className="res-view-switch" aria-label="Resources workspace mode">
@@ -291,12 +291,12 @@ export function Models() {
           </button>
         </nav>}
 
-        <div className="res-bar-right">
+        {!hostedResources && <div className="res-bar-right">
           <span className="res-metric-chip">Slots <strong>{slotLabel}</strong></span>
           <span className="res-metric-chip">Latency <strong>{meanLatencyLabel}</strong></span>
           <span className="res-metric-chip">Vol <strong>{totalTokens > 0 ? `${(totalTokens / 1000).toFixed(1)}k` : '—'}</strong></span>
           <SafeModelsLink to="/system" className="res-system-link">System Health →</SafeModelsLink>
-        </div>
+        </div>}
       </header>
 
       {view === 'routing' ? (
@@ -771,7 +771,7 @@ export function Models() {
               <div className="res-config-col">
                 <section className="panel" aria-label="Zero-cost and credential boundary">
                   <h2>Zero-Cost &amp; Credential Boundary</h2>
-                  <p><strong>Cost limit:</strong> $0.00 / mo hard enforcement — paid inference and billing upgrades remain locked off across all providers.</p>
+                  <p><strong>Cost limit:</strong> {hostedResources ? 'One explicitly approved Groq smoke request with a $0 paid ceiling.' : '$0.00 / mo hard enforcement — paid inference and billing upgrades remain locked off across all providers.'}</p>
                   <p><strong>Credential storage:</strong> {hostedResources ? 'Sign in to configure temporary, encrypted provider credentials.' : 'The local host protects provider keys with Windows DPAPI.'}</p>
                   <p><strong>Activation safety:</strong> Saving a provider profile never triggers inference. Hosted execution stays inactive until independently verified free-tier evidence and explicit approval of the exact one-request plan.</p>
                 </section>
