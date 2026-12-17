@@ -311,6 +311,14 @@ proceed through the original first-boot claim and watchdog path. A boot
 claim, detachment intent, active stop, incomplete authority, or changed
 media blocks this entry point.
 
+After a signed measurement and the original maintenance stop are durable,
+`advance_configured_settled_gate(..., recover_detachment=True)` can resume the
+last media step. It resolves the original measurement and requires a fresh Off
+observation. A detachment with no claim uses the existing one-time detach
+operation. An already claimed detachment is verified by inspection only. If
+the medium remains attached after a claim, the controller stops for
+reconciliation. Only an acknowledged detachment permits journal advancement.
+
 `enrolled_source_session` also holds the original allocation and the source
 ISO through attachment and confirmed stopped-VM detachment. It requires the
 native delivery journal and current approval checks. A failure retains the

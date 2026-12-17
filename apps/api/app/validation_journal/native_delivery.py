@@ -377,20 +377,36 @@ class NativeDeliveryJournal:
                     return
         fail("DELIVERY_CLAIM_REQUIRED", "Native media operation needs its original durable claim.")
 
-    def require_detached(self, attachment):
-        """Check the acknowledged, observed removal of this exact source medium."""
+    def detachment_state(self, attachment, *, expected_snapshot=None):
+        """Resolve the recovery action from the original durable media history."""
         if attachment.operation != "attach_media":
             fail("DELIVERY_AUTHORITY_CHANGED", "Original source attachment required.")
         detach = self.detach_intent(attachment)
         with self.service.repository.leases._write() as session:
-            self._fence(session, attachment)
-            history = self._history(session, detach)
+            _, snapshot = self._fence(session, attachment)
+            if expected_snapshot is not None and snapshot != expected_snapshot:
+                fail("DELIVERY_JOURNAL_CHANGED", "Measured validation checkpoint changed.")
+            attached = self._history(session, attachment)
             if (
-                not history
-                or history[-1].kind not in {"observed", "reconciled"}
-                or self._checkpoint(detach, history[-1])[0] is None
+                not attached
+                or attached[-1].kind not in {"observed", "reconciled"}
+                or self._checkpoint(attachment, attached[-1])[0] is None
             ):
-                fail("DELIVERY_RECONCILIATION_REQUIRED", "Source detachment has not settled.")
+                fail("DELIVERY_ATTACHMENT_REQUIRED", "Acknowledged source attachment required.")
+            history = self._history(session, detach)
+            if not history or history[-1].kind == "intent":
+                return "unclaimed"
+            if (
+                history[-1].kind in {"observed", "reconciled"}
+                and self._checkpoint(detach, history[-1])[0] is not None
+            ):
+                return "settled"
+            return "inspect"
+
+    def require_detached(self, attachment):
+        """Check the acknowledged, observed removal of this exact source medium."""
+        if self.detachment_state(attachment) != "settled":
+            fail("DELIVERY_RECONCILIATION_REQUIRED", "Source detachment has not settled.")
 
     def preboot_files(
         self,

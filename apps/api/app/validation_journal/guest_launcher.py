@@ -24,7 +24,11 @@ from app.validation_runner.guest_registry import (
     read_maintenance_enrollment,
     verify_protected_start,
 )
-from app.validation_runner.media import NativeMediaDelivery
+from app.validation_runner.media import (
+    NativeMediaDelivery,
+    pinned_source_media,
+    reopen_source_capsule,
+)
 
 
 def run_configured_protected_gate(
@@ -69,12 +73,50 @@ def run_configured_protected_gate(
         return _advance_settled_gate(fence, attachment, measured)
 
 
-def advance_configured_settled_gate(attachment_id, stop_approval_id):
-    """Resume after measurement, stop and detachment were durably settled."""
+def advance_configured_settled_gate(attachment_id, stop_approval_id, *, recover_detachment=False):
+    """Advance after verified stop, optionally finishing the original media effect."""
     with open_protected_controller() as (_, _, context):
         fence, attachment = context.open_settled_gate(attachment_id, stop_approval_id)
         measured = fence.recover_measurement(attachment)
+        if recover_detachment:
+            _recover_detachment(context, fence, attachment, measured)
         return _advance_settled_gate(fence, attachment, measured)
+
+
+def _verify_settlement_off(fence, attachment):
+    fence.guard()
+    off = fence.containment.verify_off(fence.actor, fence.request, fence.approval)
+    if off.binding != attachment.registration.binding:
+        refuse()
+    fence.guard()
+
+
+def _recover_detachment(context, fence, attachment, measured):
+    effects = fence.delivery
+    _verify_settlement_off(fence, attachment)
+    state = effects.detachment_state(attachment, expected_snapshot=measured)
+    if state == "settled":
+        return
+    media = context.media_delivery(effects, attachment)
+    capsule = reopen_source_capsule(media.root, attachment, authority_check=fence.guard)
+    plan = measured.intent.plan
+    limits = {
+        "image_digest": attachment.image_digest,
+        "image_byte_count": attachment.image_byte_count,
+    }
+    if state == "inspect":
+        media.reconcile(effects.detach_intent(attachment), capsule, plan)
+        return
+    with pinned_source_media(
+        media.root, attachment.registration, capsule, plan, authority_check=media.guard, **limits
+    ):
+        media.detach(
+            attachment.registration,
+            capsule,
+            plan,
+            expected_snapshot_digest=measured.digest,
+            **limits,
+        )
 
 
 def _advance_settled_gate(fence, attachment, measured):
@@ -83,12 +125,8 @@ def _advance_settled_gate(fence, attachment, measured):
     def settled(snapshot):
         if snapshot != measured:
             refuse()
-        fence.guard()
         delivery.require_detached(attachment)
-        off = fence.containment.verify_off(fence.actor, fence.request, fence.approval)
-        if off.binding != attachment.registration.binding:
-            refuse()
-        fence.guard()
+        _verify_settlement_off(fence, attachment)
 
     # An interruption can leave the next intent acknowledged but not started.
     if measured.steps[-1].state == "intended":

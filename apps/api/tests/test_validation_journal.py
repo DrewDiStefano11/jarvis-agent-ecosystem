@@ -3886,7 +3886,9 @@ def test_protected_maintenance_opens_fixed_native_registry(
     assert captured.value.code == "HYPERV_STORAGE_REGISTRATION_CHANGED"
 
 
-@pytest.mark.parametrize("case", ["pass", "lost", "shared", "stop"])
+@pytest.mark.parametrize(
+    "case", ["pass", "lost", "shared", "stop", "detach_unclaimed", "detach_claimed"]
+)
 def test_protected_controller_single_dispatch(
     native_delivery_bundle, containment_bundle, monkeypatch, tmp_path, case
 ):
@@ -4003,7 +4005,8 @@ def test_protected_controller_single_dispatch(
             collector=collector,
         )
 
-    if case == "pass":
+    passed = case in {"pass", "detach_unclaimed", "detach_claimed"}
+    if passed:
         result = exchange()
         assert result.steps[-1].state == "measured"
         assert result.steps[-1].receipt.measurement.native_observation_digest
@@ -4015,13 +4018,13 @@ def test_protected_controller_single_dispatch(
             exchange()
         state = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
         assert state.steps[-1].state == "started"
-    if case in {"pass", "lost"}:
+    if passed or case == "lost":
         with pytest.raises(DomainError):
             exchange()
     assert len(sent) == int(case != "shared")
-    assert len(reads) == int(case in {"pass", "lost"})
+    assert len(reads) == int(passed or case == "lost")
 
-    if case == "pass":
+    if passed:
         from contextlib import nullcontext
         from dataclasses import replace
         from pathlib import Path
@@ -4038,14 +4041,14 @@ def test_protected_controller_single_dispatch(
             authority_check=lambda: None,
         )
 
-        def resume(worker=context):
+        def resume(worker=context, *, recover_detachment=False):
             monkeypatch.setattr(
                 guest_launcher,
                 "open_protected_controller",
                 lambda: nullcontext((None, None, worker)),
             )
             return guest_launcher.advance_configured_settled_gate(
-                intent.effect_id, approval.approval_id
+                intent.effect_id, approval.approval_id, recover_detachment=recover_detachment
             )
 
         def forbidden(*args, **kwargs):
@@ -4059,6 +4062,70 @@ def test_protected_controller_single_dispatch(
         b.service.stop(b.actor, b.request, approval.approval_id)
         with pytest.raises(DomainError, match="Source detachment has not settled"):
             resume()
+        if case != "pass":
+            from app.validation_runner import media
+            from app.validation_runner.hyper_v import NativeHyperVTransport
+
+            detached = effects.detach_intent(intent)
+            calls = []
+
+            def pin(root, original, frozen, execution_plan, *, authority_check, **kwargs):
+                assert root == context.storage_root
+                assert (original, frozen, execution_plan) == (registration, capsule, plan)
+                assert kwargs == {
+                    "image_digest": intent.image_digest,
+                    "image_byte_count": intent.image_byte_count,
+                }
+                authority_check(root, original, frozen, execution_plan)
+                return nullcontext(root / registration.allocation_name / "source.iso")
+
+            native_state = "attached"
+
+            def native(self, binding, operation, *, media=None):
+                assert binding == registration.binding
+                self.guard(binding, operation)
+                calls.append(operation)
+                if operation == "inspect":
+                    return b.service._adapter(lambda *_: None).transport.invoke(binding, operation)
+                self.media_guard(binding, operation, media)
+                if operation == "detach_media":
+                    assert case == "detach_unclaimed"
+                    return delivery_observation(detached)
+                assert operation == "inspect_media" and case == "detach_claimed"
+                return {**delivery_observation(detached), "mediaState": native_state}
+
+            monkeypatch.setattr(
+                guest_launcher, "reopen_source_capsule", lambda *args, **kwargs: capsule
+            )
+            monkeypatch.setattr(guest_launcher, "pinned_source_media", pin)
+            monkeypatch.setattr(media, "pinned_source_media", pin)
+            monkeypatch.setattr(NativeHyperVTransport, "invoke", native)
+            if case == "detach_claimed":
+                effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+                effects.claim(detached)
+                with pytest.raises(DomainError):
+                    resume(recover_detachment=True)
+                assert calls == ["inspect_media"]
+                native_state = "detached"
+            b.mode["state"] = "running"
+            with pytest.raises(DomainError):
+                resume(recover_detachment=True)
+            b.mode["state"] = "off"
+            resumed = resume(recover_detachment=True)
+            assert resumed.steps[-1].gate == plan.commands[1].gate
+            assert resumed.steps[-1].state == "started"
+            assert b.calls.count("stop") == 1
+            assert calls == (
+                ["inspect", "detach_media"] if case == "detach_unclaimed" else ["inspect_media"] * 2
+            )
+            with effects.service.repository.sessions() as session:
+                assert [entry.kind for entry in effects._history(session, detached)] == [
+                    "intent",
+                    "claimed",
+                    "observed" if case == "detach_unclaimed" else "reconciled",
+                ]
+            return
+
         detached = effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
         effects.claim(detached)
         effects.complete(detached, delivery_observation(detached))
