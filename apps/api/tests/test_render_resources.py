@@ -428,6 +428,11 @@ def test_coding_checks_reject_unsupported_expressions_and_duplicate_fields():
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         ),
         ("openrouter", "vendor/fixture:free", "https://openrouter.ai/api/v1/chat/completions"),
+        (
+            "openrouter",
+            "google/gemma-4-31b-it:free",
+            "https://openrouter.ai/api/v1/chat/completions",
+        ),
     ],
 )
 async def test_gated_standard_suite_through_hosted_adapters(
@@ -607,6 +612,10 @@ async def test_gated_standard_suite_through_hosted_adapters(
             assert request_body["temperature"] == 0 and request_body["stream"] is False
             limit_field = "max_completion_tokens" if integration == "groq" else "max_tokens"
             assert request_body[limit_field] == 256
+            if model == "google/gemma-4-31b-it:free":
+                assert request_body["reasoning"] == {"effort": "none"}
+            else:
+                assert "reasoning" not in request_body
         if integration == "openrouter":
             assert plan["requests"][0]["provider"] == {
                 "allow_fallbacks": False,

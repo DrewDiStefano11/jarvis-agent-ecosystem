@@ -290,6 +290,8 @@ class OpenAICompatibleProvider(ProviderBase):
                 "require_parameters": True,
                 "max_price": {"prompt": 0, "completion": 0, "request": 0},
             }
+            if request.prefer_no_reasoning and payload["model"] == "google/gemma-4-31b-it:free":
+                payload["reasoning"] = {"effort": "none"}
         return payload
 
     async def _execute(self, request, groq_context=None) -> ModelExecutionResponse:
