@@ -512,15 +512,24 @@ class ValidationJournalService:
     def measure_native_integrity(self, actor, workspace_id, request, journal_id, *, collector):
         from app.validation_runner.collector import NativeIntegrityCollector
 
-        if type(collector) is not NativeIntegrityCollector or collector.reader is not self.state_reader:
-            fail("NATIVE_INTEGRITY_UNAVAILABLE", "The current protected native collector is required.")
+        if (
+            type(collector) is not NativeIntegrityCollector
+            or collector.reader is not self.state_reader
+        ):
+            fail(
+                "NATIVE_INTEGRITY_UNAVAILABLE",
+                "The current protected native collector is required.",
+            )
         snapshot = self.read(actor, workspace_id, journal_id)
         if (
             not snapshot.steps
             or snapshot.steps[-1].state != "started"
             or snapshot.steps[-1].gate != "repository_integrity"
         ):
-            fail("NATIVE_INTEGRITY_UNAVAILABLE", "An acknowledged started integrity gate is required.")
+            fail(
+                "NATIVE_INTEGRITY_UNAVAILABLE",
+                "An acknowledged started integrity gate is required.",
+            )
         self.acknowledge(actor, workspace_id, request, snapshot)
         command = snapshot.steps[-1]
         receipt = collector.capture(
@@ -557,6 +566,8 @@ class ValidationJournalService:
                 step.state != "measured" or step.receipt.measurement.outcome != "passed"
             ):
                 fail("VALIDATION_RECOVERY_REQUIRED", "An unsuccessful gate needs review.")
+            if step is not None:
+                self.verifier.verify(step.receipt)
             if step is not None and step.gate != "repository_integrity":
                 # Receipt capture precedes independent stop and ISO detachment.
                 if not callable(require_settled) or require_settled(snapshot) is not None:
@@ -565,21 +576,35 @@ class ValidationJournalService:
             index = len(snapshot.steps)
             if index == len(commands):
                 return self.advance(
-                    actor, workspace_id, request, journal_id,
-                    expected_sequence=snapshot.sequence, kind="finalized",
+                    actor,
+                    workspace_id,
+                    request,
+                    journal_id,
+                    expected_sequence=snapshot.sequence,
+                    kind="finalized",
                 )
             gate = commands[index].gate
             command_run_id = "validation-gate-" + digest([journal_id, index, gate])[:40]
             snapshot = self.advance(
-                actor, workspace_id, request, journal_id,
-                expected_sequence=snapshot.sequence, kind="step_intent",
-                gate=gate, command_run_id=command_run_id,
+                actor,
+                workspace_id,
+                request,
+                journal_id,
+                expected_sequence=snapshot.sequence,
+                kind="step_intent",
+                gate=gate,
+                command_run_id=command_run_id,
             )
             step = snapshot.steps[-1]
         return self.advance(
-            actor, workspace_id, request, journal_id,
-            expected_sequence=snapshot.sequence, kind="step_started",
-            gate=step.gate, command_run_id=step.command_run_id,
+            actor,
+            workspace_id,
+            request,
+            journal_id,
+            expected_sequence=snapshot.sequence,
+            kind="step_started",
+            gate=step.gate,
+            command_run_id=step.command_run_id,
         )
 
     def advance(

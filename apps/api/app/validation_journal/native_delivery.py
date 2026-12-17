@@ -137,8 +137,15 @@ class NativeDeliveryJournal:
         return self._history(session, intent)[-1]
 
     def prepare(
-        self, registration, capsule, plan, operation, image_digest, image_byte_count,
-        *, expected_snapshot_digest=None,
+        self,
+        registration,
+        capsule,
+        plan,
+        operation,
+        image_digest,
+        image_byte_count,
+        *,
+        expected_snapshot_digest=None,
     ):
         registration = StorageRegistration.model_validate(registration.model_dump(mode="json"))
         verify_capsule(
@@ -250,7 +257,10 @@ class NativeDeliveryJournal:
         with self.service.repository.leases._write() as session:
             self._fence(session, intent)
             history = self._history(session, intent)
-            if not history or self._checkpoint(intent, history[0 if original_only else -1])[0] is None:
+            if (
+                not history
+                or self._checkpoint(intent, history[0 if original_only else -1])[0] is None
+            ):
                 fail(
                     "DELIVERY_CHECKPOINT_REQUIRED", "Persisted native intent needs acknowledgment."
                 )
@@ -321,7 +331,9 @@ class NativeDeliveryJournal:
     def authorize_media(self, attachment, operation):
         """Recheck durable authority immediately before and during native media I/O."""
         if attachment.operation != "attach_media" or operation not in {
-            "attach_media", "detach_media", "inspect_media",
+            "attach_media",
+            "detach_media",
+            "inspect_media",
         }:
             fail("DELIVERY_AUTHORITY_CHANGED", "Original source attachment required.")
         detach = self.detach_intent(attachment)
@@ -330,17 +342,20 @@ class NativeDeliveryJournal:
             attach_history = self._history(session, attachment)
             detach_history = self._history(session, detach)
             if operation == "inspect_media":
-                intent, history = (detach, detach_history) if detach_history else (
-                    attachment, attach_history,
+                intent, history = (
+                    (detach, detach_history)
+                    if detach_history
+                    else (
+                        attachment,
+                        attach_history,
+                    )
                 )
-                if (
-                    len(history) >= 2
-                    and self._checkpoint(intent, history[0])[0] is not None
-                ):
+                if len(history) >= 2 and self._checkpoint(intent, history[0])[0] is not None:
                     return
             else:
                 intent, history = (
-                    (attachment, attach_history) if operation == "attach_media"
+                    (attachment, attach_history)
+                    if operation == "attach_media"
                     else (detach, detach_history)
                 )
                 if (

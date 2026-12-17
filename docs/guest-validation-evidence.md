@@ -294,8 +294,8 @@ original volume and file IDs. It reopens the image with the native delivery
 identity checks before writing the SHA-256-pinned storage registration. It then
 acknowledges the attachment intent in the existing delivery journal. Use the
 returned registration pin for the independent watchdog, and use the returned
-attachment intent to prepare the exact guest assignment. Any existing allocation
-for the same journal requires reconciliation. The staging path performs no
+attachment intent to prepare the exact guest assignment. Each started checkpoint has its own allocation. An existing allocation for
+that checkpoint requires reconciliation. The staging path performs no
 attach, boot, or guest command.
 
 `enrolled_source_session` also holds the original allocation and the source

@@ -61,7 +61,10 @@ class MaintenanceWatchContext:
         def native_guard(candidate, operation):
             self.authority_check()
             if candidate != binding or operation not in {
-                "inspect", "attach_media", "detach_media", "inspect_media",
+                "inspect",
+                "attach_media",
+                "detach_media",
+                "inspect_media",
             }:
                 refuse()
 
@@ -135,15 +138,12 @@ class MaintenanceWatchContext:
             if approval is None or approval.event_type != APPROVED:
                 refuse()
             plan = ContainmentPlan.model_validate(approval.payload["payload"]["plan"])
-            if (
-                plan.registration_id != self.registration_id
-                or (
-                    claim is not None
-                    and (
-                        plan.source.journal_id != claim.journal_id
-                        or plan.source.registration.binding.vm_id != claim.vm_id
-                        or plan.execution_plan_hash != claim.plan_hash
-                    )
+            if plan.registration_id != self.registration_id or (
+                claim is not None
+                and (
+                    plan.source.journal_id != claim.journal_id
+                    or plan.source.registration.binding.vm_id != claim.vm_id
+                    or plan.execution_plan_hash != claim.plan_hash
                 )
             ):
                 refuse()
@@ -157,8 +157,7 @@ class MaintenanceWatchContext:
                     .where(
                         AuditEventRow.task_id == source.task_id,
                         AuditEventRow.event_type == "development_validation.native_delivery",
-                        AuditEventRow.payload["payload"]["effectId"].as_string()
-                        == attachment_id,
+                        AuditEventRow.payload["payload"]["effectId"].as_string() == attachment_id,
                     )
                     .order_by(AuditEventRow.sequence_number)
                     .limit(1)

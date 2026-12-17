@@ -274,8 +274,16 @@ def test_controller_offline_registry_fails_closed(change):
 @pytest.mark.parametrize(
     "case",
     [
-        "ok", "digest", "foreign", "disabled", "original_disk", "spend", "foreign_storage",
-        "no_storage", "versioned", "wrong_disk_name",
+        "ok",
+        "digest",
+        "foreign",
+        "disabled",
+        "original_disk",
+        "spend",
+        "foreign_storage",
+        "no_storage",
+        "versioned",
+        "wrong_disk_name",
     ],
 )
 def test_protected_activation_is_bound_to_original_enrollment(case):
@@ -315,10 +323,14 @@ def test_protected_activation_is_bound_to_original_enrollment(case):
     digest = "5" * 64 if case == "digest" else sha256(raw).hexdigest()
     versioned = case in {"versioned", "wrong_disk_name"}
     if case in {"ok", "versioned"}:
-        _check_activation(raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned)
+        _check_activation(
+            raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned
+        )
     else:
         with pytest.raises(DomainError) as error:
-            _check_activation(raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned)
+            _check_activation(
+                raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned
+            )
         assert error.value.code == "HYPERV_ACTIVATION_UNAVAILABLE"
 
 

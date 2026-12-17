@@ -320,7 +320,9 @@ def create_app(
             or protected_settings.model_verified_cloud_enabled
             or protected_settings.autonomous_worker_enabled
         ):
-            raise ValueError("Protected runtime settings require an existing non-inference runtime.")
+            raise ValueError(
+                "Protected runtime settings require an existing non-inference runtime."
+            )
         settings = protected_settings
         controls = ProviderRuntimeControls(
             JARVIS_MODEL_EXECUTION_MODE="disabled",
