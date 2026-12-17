@@ -61,6 +61,7 @@ def stage_native_source(
     binding,
     authority_check,
     resume_registration_digest=None,
+    expected_snapshot_digest=None,
 ):
     """Stage source or recover an independently pinned allocation without VM effects."""
     if (
@@ -83,7 +84,8 @@ def stage_native_source(
     capsule, payload = transfer.freeze(actor, workspace_id, request, journal_id)
     snapshot = journal.read(actor, workspace_id, journal_id)
     if (
-        snapshot.intent.owner != capsule.owner
+        (expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest)
+        or snapshot.intent.owner != capsule.owner
         or snapshot.intent.plan != capsule.execution_plan
         or not snapshot.steps
         or snapshot.steps[-1].state != "started"
@@ -128,19 +130,8 @@ def stage_native_source(
     except (OSError, ValueError):
         refuse()
 
-    def verify_registration(registration, _session):
-        authority_check()
-        with pinned_storage_registration(registry_root, staged.registration_digest) as original:
-            if original != staged.registration or original.registration != registration:
-                refuse()
-
-    delivery = NativeDeliveryJournal(
-        journal,
-        actor,
-        workspace_id,
-        request,
-        journal_id,
-        native_identity_verifier=verify_registration,
+    delivery = staged_source_delivery(
+        journal, actor, workspace_id, request, journal_id, registry_root, staged, authority_check
     )
     intent = delivery.prepare(
         staged.registration.registration,
@@ -152,6 +143,27 @@ def stage_native_source(
         expected_snapshot_digest=snapshot.digest,
     )
     return staged, intent
+
+
+def staged_source_delivery(
+    journal, actor, workspace_id, request, journal_id, registry_root, staged, authority_check
+):
+    """Bind the delivery service to the exact independently pinned successor storage record."""
+
+    def verify_registration(registration, _session):
+        authority_check()
+        with pinned_storage_registration(registry_root, staged.registration_digest) as original:
+            if original != staged.registration or original.registration != registration:
+                refuse()
+
+    return NativeDeliveryJournal(
+        journal,
+        actor,
+        workspace_id,
+        request,
+        journal_id,
+        native_identity_verifier=verify_registration,
+    )
 
 
 def _allocation_name(started_digest):

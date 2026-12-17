@@ -751,8 +751,14 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
             **kwargs,
         )
 
-    staged, intent = allocate()
-    assert allocate(resume_registration_digest=staged.registration_digest) == (staged, intent)
+    with pytest.raises(DomainError, match="requires reconciliation"):
+        allocate(expected_snapshot_digest=initial.digest)
+    assert staged_calls == []
+    staged, intent = allocate(expected_snapshot_digest=current.digest)
+    assert allocate(
+        resume_registration_digest=staged.registration_digest,
+        expected_snapshot_digest=current.digest,
+    ) == (staged, intent)
     with pytest.raises(DomainError, match="requires reconciliation"):
         allocate(resume_registration_digest="d" * 64)
     assert staged_calls == [current.digest]
@@ -3429,6 +3435,17 @@ def test_guest_assignment_requires_observed_media_and_live_original_step(
         package_sha256="e" * 64,
         lockfile_sha256="f" * 64,
     )
+    with pytest.raises(DomainError, match="Guest assignment checkpoint changed"):
+        effects.preboot_bundle(
+            intent,
+            capsule,
+            profile=publication,
+            enrollment_id="fixture-test",
+            command_key_id="command",
+            observation_key_id="result",
+            authority_check=lambda: None,
+            expected_snapshot_digest="d" * 64,
+        )
     bundle = effects.preboot_bundle(
         intent,
         capsule,
@@ -4025,15 +4042,21 @@ def test_protected_controller_single_dispatch(
     assert len(reads) == int(passed or case == "lost")
 
     if passed:
+        import json
         from contextlib import nullcontext
         from dataclasses import replace
-        from pathlib import Path
+        from hashlib import sha256
+        from types import SimpleNamespace
 
+        from app.models.validation_cleanup import RegisteredValidationVm
         from app.validation_journal import guest_launcher, maintenance_watch
+        from app.validation_runner import source_storage
+        from app.validation_runner.guest_backend import PublicationProfile
+        from app.validation_runner.source_transfer import NativeValidationTransfer
 
         context = maintenance_watch.MaintenanceWatchContext(
             containment=b.service,
-            storage_root=Path("registered-storage"),
+            storage_root=tmp_path / "source-storage",
             native_identity_verifier=effects.native_verifier,
             registration_id=fence.registration,
             enrollment_id=fence.enrollment,
@@ -4045,7 +4068,9 @@ def test_protected_controller_single_dispatch(
             monkeypatch.setattr(
                 guest_launcher,
                 "open_protected_controller",
-                lambda: nullcontext((None, None, worker)),
+                lambda: nullcontext(
+                    (tmp_path, SimpleNamespace(enrollment_digest="a" * 64), worker)
+                ),
             )
             return guest_launcher.advance_configured_settled_gate(
                 intent.effect_id, approval.approval_id, recover_detachment=recover_detachment
@@ -4153,11 +4178,102 @@ def test_protected_controller_single_dispatch(
                 resume()
         intended = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
         assert intended.steps[-1].state == "intended"
-        resumed = resume()
+        transfer = object.__new__(NativeValidationTransfer)
+        transfer.journal = effects.service
+        transfer.freeze = lambda *_: (capsule, b"native-fixture-source")
+        monkeypatch.setattr(guest_launcher, "NativeValidationTransfer", lambda **kwargs: transfer)
+        monkeypatch.setattr(source_storage, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(
+            source_storage, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1))
+        )
+        monkeypatch.setattr(source_storage, "read_maintenance_enrollment", lambda *_: None)
+        medium = b"successor-fixture-iso"
+        monkeypatch.setattr(source_storage, "build_source_media", lambda *args, **kwargs: medium)
+        attempts = []
+
+        def stage(
+            storage, registry, binding, journal_id, original, image, sid, guard, *, started_digest
+        ):
+            guard()
+            assert (storage, registry, binding) == (
+                context.storage_root,
+                tmp_path,
+                registration.binding,
+            )
+            assert (journal_id, original, image) == (effects.journal_id, capsule, medium)
+            assert not attempts
+            successor_registration = registration.model_copy(
+                update={
+                    "allocation_name": source_storage._allocation_name(started_digest),
+                    "service_sid": sid,
+                }
+            )
+            attempts.append(
+                RegisteredValidationVm(registration=successor_registration, journal_id=journal_id)
+            )
+            raise OSError("source receipt lost after creating files")
+
+        def open_pin(root, digest):
+            assert root == tmp_path and digest == "f" * 64
+            return nullcontext(attempts[0])
+
+        def reopen_media(
+            storage, registered, original, execution_plan, *, authority_check, **limits
+        ):
+            authority_check(storage, registered, original, execution_plan)
+            assert registered == attempts[0].registration and limits == {
+                "image_digest": sha256(medium).hexdigest(),
+                "image_byte_count": len(medium),
+            }
+            return nullcontext(storage / registered.allocation_name / "source.iso")
+
+        monkeypatch.setattr(source_storage, "_stage_files", stage)
+        monkeypatch.setattr(source_storage, "pinned_storage_registration", open_pin)
+        monkeypatch.setattr(source_storage, "pinned_source_media", reopen_media)
+        with pytest.raises(DomainError, match="requires reconciliation"):
+            guest_launcher.stage_configured_successor_gate(intent.effect_id, approval.approval_id)
+        guest_profile = PublicationProfile(
+            provisioning=delivery_profile(),
+            systemd_run_sha256="a" * 64,
+            systemctl_sha256="b" * 64,
+            python_sha256="c" * 64,
+            optical_device_number=2816,
+            pnpm_sha256="d" * 64,
+            package_sha256="e" * 64,
+            lockfile_sha256="f" * 64,
+        )
+
+        def recover_source():
+            return guest_launcher.stage_configured_successor_gate(
+                intent.effect_id,
+                approval.approval_id,
+                resume_registration_digest="f" * 64,
+                guest_profile=guest_profile,
+                command_key_id="command",
+                observation_key_id="observation",
+            )
+
+        result_source = recover_source()
+        assert recover_source() == result_source
+        resumed = result_source.snapshot
         assert resumed.steps[-1].command_run_id == intended.steps[-1].command_run_id
         assert resumed.steps[-1].state == "started"
         assert resumed.steps[-1].gate == plan.commands[1].gate
         assert resumed.steps[0] == result.steps[0]
+        assert result_source.source.registration == attempts[0]
+        assert result_source.attachment.effect_id != intent.effect_id
+        bundle = json.loads(result_source.preboot_bundle)
+        assignment = bundle["assignment"]
+        assert assignment["preboot_binding"]["started_digest"] == resumed.digest
+        assert assignment["preboot_binding"]["command_run_id"] == intended.steps[-1].command_run_id
+        assert assignment["image_digest"] == result_source.attachment.image_digest
+        assert assignment["command_key_id"] == "command"
+        assert assignment["observation_key_id"] == "observation"
+        assert bundle["profile"] == guest_profile.model_dump(mode="json")
+        with effects.service.repository.sessions() as session:
+            assert [
+                entry.kind for entry in effects._history(session, result_source.attachment)
+            ] == ["intent"]
         with pytest.raises(DomainError):
             resume()
         assert b.calls.count("stop") == 1

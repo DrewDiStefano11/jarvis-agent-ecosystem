@@ -418,6 +418,7 @@ class NativeDeliveryJournal:
         command_key_id,
         observation_key_id,
         authority_check,
+        expected_snapshot_digest=None,
     ):
         """Return the assignment before attachment so the service disk can be sealed."""
         import json
@@ -440,6 +441,8 @@ class NativeDeliveryJournal:
             fail("GUEST_BOOT_UNAVAILABLE", "Original single-VM provisioning required.")
         names = TypeAdapter(Identifier)
         with self._started_scope(intent, capsule, preboot=True) as (_, snapshot, step, selected):
+            if expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest:
+                fail("DELIVERY_JOURNAL_CHANGED", "Guest assignment checkpoint changed.")
             original = self._assignment_fields(
                 intent, snapshot, step, selected, names.validate_python(enrollment_id)
             )
@@ -474,6 +477,7 @@ class NativeDeliveryJournal:
         command_key_id,
         observation_key_id,
         authority_check,
+        expected_snapshot_digest=None,
     ):
         """Serialize the exact assigned guest configuration without credential bytes."""
         import json
@@ -491,6 +495,7 @@ class NativeDeliveryJournal:
             command_key_id=command_key_id,
             observation_key_id=observation_key_id,
             authority_check=authority_check,
+            expected_snapshot_digest=expected_snapshot_digest,
         )
         raw = json.dumps(
             {

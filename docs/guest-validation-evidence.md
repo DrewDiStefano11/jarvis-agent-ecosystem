@@ -319,6 +319,22 @@ operation. An already claimed detachment is verified by inspection only. If
 the medium remains attached after a claim, the controller stops for
 reconciliation. Only an acknowledged detachment permits journal advancement.
 
+For successive guest gates, the installed controller can call
+`stage_configured_successor_gate` with the previous attachment and stop
+approval IDs. It checks the previous passed receipt, confirmed stop and
+acknowledged detachment, advances the exact journal, and stages the new
+source and attachment intent under the original source lease and approval.
+After interruption it can reopen the immediate started successor and use
+its independent storage pin. A successor whose boot is already claimed
+uses the regular protected recovery path. The controller still requires
+sealing, activation and distinct maintenance approval before starting
+the next VM boot. When the caller supplies the independently verified
+`guest_profile` and distinct command and observation key IDs, the same
+entry point builds the secret-free preboot bundle after verifying that
+the staged attachment still belongs to the exact successor checkpoint.
+Repository integrity and finalization produce no source allocation or
+preboot bundle.
+
 `enrolled_source_session` also holds the original allocation and the source
 ISO through attachment and confirmed stopped-VM detachment. It requires the
 native delivery journal and current approval checks. A failure retains the

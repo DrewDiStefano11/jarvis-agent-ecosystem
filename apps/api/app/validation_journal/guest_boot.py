@@ -170,7 +170,7 @@ class GuestBootFence:
             or previous.command_run_id == claim.command_run_id
         )
 
-    def recover_measurement(self, intent):
+    def recover_measurement(self, intent, *, allow_started_successor=False):
         """Reopen the measurement bound to the original persisted boot claim."""
         self.guard()
         with self.delivery.service.repository.leases._write() as session:
@@ -189,7 +189,9 @@ class GuestBootFence:
                 claim.stop_approval_id,
             ) != (self.registration, self.enrollment, self.activation, self.approval):
                 refuse()
-        return self.measured(intent, claim, allow_next_intent=True)
+        return self.measured(
+            intent, claim, allow_next_intent=True, allow_started_successor=allow_started_successor
+        )
 
     def _deadline(self, snapshot, selected, session):
         from types import SimpleNamespace
@@ -347,7 +349,7 @@ class GuestBootFence:
         ):
             refuse()
 
-    def measured(self, intent, claim, *, allow_next_intent=False):
+    def measured(self, intent, claim, *, allow_next_intent=False, allow_started_successor=False):
         journal = self.delivery
         service = journal.service
         self.guard()
@@ -356,8 +358,12 @@ class GuestBootFence:
             history = service._entries(
                 session, intent.registration.owner.task_id, journal.journal_id
             )
-            pending = allow_next_intent and history and history[-1].kind == "step_intent"
-            offset = 1 if pending else 0
+            suffix = tuple(entry.kind for entry in history[-2:])
+            pending = allow_next_intent and suffix == ("step_result", "step_intent")
+            started = allow_started_successor and suffix == ("step_intent", "step_started")
+            finalized = allow_started_successor and suffix == ("step_result", "finalized")
+            history_offset = 2 if started else int(pending or finalized)
+            step_offset = int(pending or started)
             if (
                 snapshot.intent.owner != intent.registration.owner
                 or snapshot.intent.plan.execution_plan_hash != claim.plan_hash
@@ -365,23 +371,29 @@ class GuestBootFence:
                 or claim.attachment_id != intent.effect_id
                 or claim.capsule_digest != intent.capsule_digest
                 or claim.vm_id != intent.registration.binding.vm_id
-                or len(history) < 2 + offset
-                or history[-2 - offset].kind != "step_started"
-                or history[-2 - offset].entry_digest != claim.started_digest
-                or history[-2 - offset].command_run_id != claim.command_run_id
-                or len(snapshot.steps) <= offset
+                or len(history) < 2 + history_offset
+                or history[-2 - history_offset].kind != "step_started"
+                or history[-2 - history_offset].entry_digest != claim.started_digest
+                or history[-2 - history_offset].command_run_id != claim.command_run_id
+                or len(snapshot.steps) <= step_offset
             ):
                 refuse()
-            step = snapshot.steps[-1 - offset]
+            step = snapshot.steps[-1 - step_offset]
             if (
                 step.command_run_id != claim.command_run_id
                 or step.state != "measured"
                 or step.receipt is None
                 or step.receipt.measurement.native_observation_digest is None
                 or step.receipt.measurement.guest_binding_digest is None
-                or (pending and step.receipt.measurement.outcome != "passed")
+                or (history_offset and step.receipt.measurement.outcome != "passed")
             ):
                 refuse()
             service.verifier.verify(step.receipt)
+            if started and any(
+                other.owner_key == (journal.journal_id, snapshot.digest)
+                or other.command_run_id == snapshot.steps[-1].command_run_id
+                for other in self._claims(session, intent.registration.owner.task_id)
+            ):
+                refuse()
         self.guard()
         return snapshot

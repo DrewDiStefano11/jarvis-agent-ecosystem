@@ -6,9 +6,12 @@ import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import FunctionType
+from typing import NamedTuple
 
 from app.models.guest_observation import GuestCommandBinding
 from app.models.native_delivery import NativeDeliveryIntent
+from app.models.validation_execution import Identifier
+from app.models.validation_journal import JournalSnapshot
 from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence, refuse
 from app.validation_journal.guest_cutoff import CutoffClient, watch_boot
 from app.validation_journal.maintenance_entry import (
@@ -18,17 +21,32 @@ from app.validation_journal.maintenance_entry import (
 )
 from app.validation_journal.maintenance_watch import MaintenanceWatchContext
 from app.validation_runner.credentials import WindowsCollectorKey, load_staged_guest_channel_keys
+from app.validation_runner.guest_backend import PublicationProfile
 from app.validation_runner.guest_evidence import GuestEvidenceCollector
 from app.validation_runner.guest_registry import (
     enrolled_source_session,
     read_maintenance_enrollment,
     verify_protected_start,
 )
+from app.validation_runner.isolation import provisioning_digest
 from app.validation_runner.media import (
     NativeMediaDelivery,
     pinned_source_media,
     reopen_source_capsule,
 )
+from app.validation_runner.source_storage import (
+    StagedSource,
+    stage_native_source,
+    staged_source_delivery,
+)
+from app.validation_runner.source_transfer import NativeValidationTransfer
+
+
+class ProtectedSuccessor(NamedTuple):
+    snapshot: JournalSnapshot
+    source: StagedSource | None
+    attachment: NativeDeliveryIntent | None
+    preboot_bundle: bytes | None
 
 
 def run_configured_protected_gate(
@@ -83,6 +101,87 @@ def advance_configured_settled_gate(attachment_id, stop_approval_id, *, recover_
         return _advance_settled_gate(fence, attachment, measured)
 
 
+def stage_configured_successor_gate(
+    attachment_id,
+    stop_approval_id,
+    *,
+    recover_detachment=False,
+    resume_registration_digest=None,
+    guest_profile: PublicationProfile | None = None,
+    command_key_id: str | None = None,
+    observation_key_id: str | None = None,
+):
+    """Advance a settled gate and prepare its exact successor under the same source approval."""
+    if guest_profile is None:
+        if command_key_id is not None or observation_key_id is not None:
+            refuse()
+    else:
+        from pydantic import TypeAdapter
+
+        if type(guest_profile) is not PublicationProfile or command_key_id == observation_key_id:
+            refuse()
+        guest_profile = PublicationProfile.model_validate(guest_profile.model_dump(mode="json"))
+        names = TypeAdapter(Identifier)
+        command_key_id = names.validate_python(command_key_id)
+        observation_key_id = names.validate_python(observation_key_id)
+    with open_protected_controller() as (root, profile, context):
+        fence, attachment = context.open_settled_gate(attachment_id, stop_approval_id)
+        if guest_profile is not None and (
+            provisioning_digest(guest_profile.provisioning)
+            != attachment.registration.binding.provisioning_digest
+        ):
+            refuse()
+        measured = fence.recover_measurement(attachment, allow_started_successor=True)
+        if recover_detachment:
+            _recover_detachment(context, fence, attachment, measured)
+        successor = _advance_settled_gate(fence, attachment, measured)
+        if successor.state == "finalized" or successor.steps[-1].gate == "repository_integrity":
+            if resume_registration_digest is not None:
+                refuse()
+            return ProtectedSuccessor(successor, None, None, None)
+        effects = fence.delivery
+        journal = effects.service
+        transfer = NativeValidationTransfer(journal_service=journal, reader=journal.state_reader)
+        staged, intent = stage_native_source(
+            transfer,
+            effects.actor,
+            effects.workspace_id,
+            effects.request,
+            effects.journal_id,
+            storage_root=context.storage_root,
+            registry_root=root,
+            enrollment_digest=profile.enrollment_digest,
+            enrollment_id=fence.enrollment,
+            binding=attachment.registration.binding,
+            authority_check=fence.guard,
+            resume_registration_digest=resume_registration_digest,
+            expected_snapshot_digest=successor.digest,
+        )
+        bundle = None
+        if guest_profile is not None:
+            delivery = staged_source_delivery(
+                journal,
+                effects.actor,
+                effects.workspace_id,
+                effects.request,
+                effects.journal_id,
+                root,
+                staged,
+                fence.guard,
+            )
+            bundle = delivery.preboot_bundle(
+                intent,
+                staged.capsule,
+                profile=guest_profile,
+                enrollment_id=fence.enrollment,
+                command_key_id=command_key_id,
+                observation_key_id=observation_key_id,
+                authority_check=fence.guard,
+                expected_snapshot_digest=successor.digest,
+            )
+        return ProtectedSuccessor(successor, staged, intent, bundle)
+
+
 def _verify_settlement_off(fence, attachment):
     fence.guard()
     off = fence.containment.verify_off(fence.actor, fence.request, fence.approval)
@@ -128,8 +227,8 @@ def _advance_settled_gate(fence, attachment, measured):
         delivery.require_detached(attachment)
         _verify_settlement_off(fence, attachment)
 
-    # An interruption can leave the next intent acknowledged but not started.
-    if measured.steps[-1].state == "intended":
+    # The journal skips the settlement callback when the successor already exists.
+    if measured.state == "finalized" or measured.steps[-1].state in {"intended", "started"}:
         settled(measured)
     return delivery.service.begin_next_gate(
         delivery.actor,
