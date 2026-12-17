@@ -1,5 +1,6 @@
 """Hosted ingress regression checks. All provider network calls are blocked."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -27,7 +28,7 @@ AUTH = {"Authorization": "Bearer " + OPERATOR, "Origin": ORIGIN}
 
 
 @pytest.fixture
-def hosted(tmp_path, monkeypatch):
+def hosted(tmp_path, monkeypatch, request):
     async def reject_provider(*args, **kwargs):
         raise AssertionError("An unexpected external HTTP request was attempted")
 
@@ -39,7 +40,15 @@ def hosted(tmp_path, monkeypatch):
     core = create_app(database_url=database_url(tmp_path / "resources.db"))
     vault = TemporaryCredentialVault()
     try:
-        yield core, build_resources_deployment(core, assets, ORIGIN, OPERATOR, vault), vault
+        portal = build_resources_deployment(
+            core,
+            assets,
+            ORIGIN,
+            OPERATOR,
+            vault,
+            live_screening_enabled=getattr(request, "param", False),
+        )
+        yield core, portal, vault
     finally:
         vault.close()
         core.state.engine.dispose()
@@ -85,6 +94,9 @@ async def test_only_authenticated_resources_are_mounted_and_native_boundary_surv
         ):
             assert (await client.get(path, headers=AUTH)).status_code == 404
         assert (await client.post(BASE + "/setup", headers=AUTH, json={})).status_code == 404
+        assert (
+            await client.post(BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json={})
+        ).status_code == 404
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=core, client=("203.0.113.20", 50000)),
@@ -376,3 +388,284 @@ def test_coding_checks_reject_unsupported_expressions_and_duplicate_fields():
     ):
         _, outcome = score_expectations(coding.expectations, bad)
         assert outcome == EvalFailureCode.EXPECTATION_FAILED
+
+
+@pytest.mark.parametrize("hosted", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("integration", "model", "endpoint"),
+    [
+        ("groq", "openai/gpt-oss-120b", "https://api.groq.com/openai/v1/chat/completions"),
+        (
+            "gemini",
+            "gemini-fixture",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        ("openrouter", "vendor/fixture:free", "https://openrouter.ai/api/v1/chat/completions"),
+    ],
+)
+async def test_gated_standard_suite_through_hosted_adapters(
+    hosted, monkeypatch, integration, model, endpoint
+):
+    from app.model_evaluation.screening_cases import SCREENING_CASES
+
+    core, portal, _ = hosted
+    monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
+    answers = [
+        '{"expression":"max(lower, min(value, upper))"}',
+        '{"expression":"start <= index < end","cause":"inclusive_end"}',
+        '{"jobs":4,"limiting_budget":"tokens"}',
+        '{"steps":["backup","migrate","deploy","verify"],"on_failed_verification":"stop_and_restore"}',
+        '{"status":"pending","may_deploy":false}',
+    ]
+    calls = []
+    headers = {
+        "x-ratelimit-limit-requests": "1000",
+        "x-ratelimit-remaining-requests": "999",
+        "x-ratelimit-reset-requests": "1m26s",
+        "x-ratelimit-limit-tokens": "20000",
+        "x-ratelimit-remaining-tokens": "19980",
+        "x-ratelimit-reset-tokens": "5s",
+    }
+    throttled = False
+
+    def response(outgoing, content):
+        return httpx.Response(
+            200,
+            headers=headers,
+            json={
+                "model": model,
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            },
+            request=outgoing,
+        )
+
+    async def intercepted(self, outgoing):
+        assert str(outgoing.url) == endpoint
+        assert outgoing.headers["Authorization"] == "Bearer " + KEY
+        body = json.loads(outgoing.content)
+        assert "tools" not in body and "models" not in body
+        assert body["model"] == model
+        calls.append(body)
+        if throttled:
+            return httpx.Response(
+                429, headers={"Retry-After": "30"}, json={"error": "rate limit"}, request=outgoing
+            )
+        if integration == "groq" and body.get("response_format", {}).get("type") == "json_schema":
+            return response(outgoing, '{"ok":true}')
+        index = len(calls) - (2 if integration == "groq" else 1)
+        return response(outgoing, answers[index])
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercepted)
+    benchmark = BASE + "/benchmarks/screening/live"
+    now = datetime.now(UTC)
+    valid_until = (now + timedelta(minutes=10)).isoformat()
+    fingerprint = sha256(KEY.encode()).hexdigest()
+    quota = None if integration == "groq" else 10
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+    ) as client:
+        profile = draft(
+            provider_name=integration,
+            integration=integration,
+            selected_model=model,
+            api_key=KEY,
+        ).model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
+        saved = await client.post(BASE + "/profiles", headers=AUTH, json=profile)
+        assert saved.status_code == 200, saved.text
+        evidence = {
+            "provider": integration,
+            "integration": integration,
+            "models": [model],
+            "account_id": "synthetic-account",
+            "shared_bucket": f"resources-screening:{integration}",
+            "credential_env": "UNUSED_FIXTURE_KEY",
+            "credential_fingerprint": fingerprint,
+            "evidence_reference": "fixture://synthetic-account",
+            "verified_at": now.isoformat(),
+            "valid_until": valid_until,
+            "nonbillable": True,
+            "billing_enabled": False,
+            "credit_consumption": False,
+            "automatic_recharge": False,
+        }
+        if quota is not None:
+            evidence.update(
+                window_start=(now - timedelta(minutes=5)).isoformat(),
+                resets_at=valid_until,
+                remaining_requests=quota,
+            )
+        body = {"provider_name": integration, "expected_revision": 1, "evidence": evidence}
+        assert (
+            await client.post(benchmark + "/prepare", headers={"Origin": ORIGIN}, json=body)
+        ).status_code == 401
+        stale = {
+            **body,
+            "evidence": {**evidence, "verified_at": (now - timedelta(hours=1)).isoformat()},
+        }
+        refused = await client.post(benchmark + "/prepare", headers=AUTH, json=stale)
+        assert refused.status_code in {409, 422}
+        assert calls == []
+        if integration == "openrouter":
+            unverified = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
+            assert unverified.json()["error"]["code"] == "LIVE_SCREENING_OPENROUTER_BYOK_UNVERIFIED"
+            body["openrouter_byok_disabled"] = True
+        if integration == "groq":
+            missing = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
+            assert missing.json()["error"]["code"] == "GROQ_CAPACITY_UNINITIALIZED"
+            smoke = await client.post(
+                BASE + "/groq/acceptance/prepare",
+                headers=AUTH,
+                json={
+                    "provider_name": integration,
+                    "expected_revision": 1,
+                    "account_evidence": {
+                        "account_id": evidence["account_id"],
+                        "model": model,
+                        "credential_fingerprint": fingerprint,
+                        "plan": "Free",
+                        "nonbillable": True,
+                        "billing_enabled": False,
+                        "credit_consumption": False,
+                        "automatic_recharge": False,
+                        "limits": {"rpm": 30, "rpd": 1000, "tpm": 20000, "tpd": 200000},
+                        "verified_at": now.isoformat(),
+                        "valid_until": valid_until,
+                        "evidence_references": ["fixture://synthetic-account"],
+                        "evidence_digest": "b" * 64,
+                        "account_key_association_confirmed": True,
+                    },
+                },
+            )
+            assert smoke.status_code == 200, smoke.text
+            smoke = smoke.json()["data"]
+            path = BASE + "/groq/acceptance/" + smoke["id"]
+            assert (
+                await client.post(
+                    path + "/approve",
+                    headers=AUTH,
+                    json={
+                        "expected_plan_hash": smoke["plan_hash"],
+                        "confirmation": "approve_exactly_one_groq_request",
+                    },
+                )
+            ).status_code == 200
+            accepted = await client.post(
+                path + "/execute", headers=AUTH, json={"expected_plan_hash": smoke["plan_hash"]}
+            )
+            assert accepted.json()["data"]["initialized_capacity"], accepted.text
+
+        prepared = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
+        assert prepared.status_code == 200, prepared.text
+        assert KEY not in prepared.text and evidence["account_id"] not in prepared.text
+        proposal = prepared.json()["data"]
+        plan = proposal["plan"]
+        assert plan["maximum_requests"] == 5 and plan["paid_ceiling_usd"] == 0
+        for request_body, task in zip(plan["requests"], SCREENING_CASES, strict=True):
+            assert request_body["messages"] == [
+                {"role": "system", "content": task.task.instructions},
+                {"role": "user", "content": task.task.prompt},
+            ]
+            assert request_body["temperature"] == 0 and request_body["stream"] is False
+            limit_field = "max_completion_tokens" if integration == "groq" else "max_tokens"
+            assert request_body[limit_field] == 256
+        if integration == "openrouter":
+            assert plan["requests"][0]["provider"] == {
+                "allow_fallbacks": False,
+                "require_parameters": True,
+                "max_price": {"prompt": 0, "completion": 0, "request": 0},
+            }
+
+        approval = {
+            **body,
+            "run_id": plan["run_id"],
+            "expires_at": plan["expires_at"],
+            "expected_plan_hash": proposal["plan_hash"],
+            "plan_signature": proposal["plan_signature"],
+            "confirmation": "approve_exact_live_screening_at_zero_cost",
+        }
+        before = len(calls)
+        unapproved = dict(approval)
+        unapproved.pop("confirmation")
+        assert (
+            await client.post(benchmark + "/execute", headers=AUTH, json=unapproved)
+        ).status_code == 422
+        altered = await client.post(
+            benchmark + "/execute",
+            headers=AUTH,
+            json={
+                **approval,
+                "evidence": {**evidence, "evidence_reference": "fixture://changed"},
+            },
+        )
+        assert altered.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
+        assert len(calls) == before
+
+        report = await client.post(benchmark + "/execute", headers=AUTH, json=approval)
+        assert report.status_code == 200, report.text
+        assert calls[before:] == plan["requests"]
+        assert KEY not in report.text and approval["plan_signature"] not in report.text
+        record = report.json()["data"]
+        assert record["result"]["quality_percent"] == 100
+        assert record["result"]["successful_responses"] == 5
+        assert all(task["attempts"][0]["input_tokens"] == 10 for task in record["result"]["tasks"])
+        assert record["failure_categories"] == {}
+        if integration != "groq":
+            assert (
+                portal.app.state.live_screening_service.free.snapshot()[0]["remaining_requests"]
+                == 5
+            )
+        assert (
+            await client.post(benchmark + "/execute", headers=AUTH, json=approval)
+        ).status_code == 409
+        assert len(calls) == before + 5
+
+        throttled = True
+        next_plan = (await client.post(benchmark + "/prepare", headers=AUTH, json=body)).json()[
+            "data"
+        ]
+        next_run = await client.post(
+            benchmark + "/execute",
+            headers=AUTH,
+            json={
+                **approval,
+                "run_id": next_plan["plan"]["run_id"],
+                "expires_at": next_plan["plan"]["expires_at"],
+                "expected_plan_hash": next_plan["plan_hash"],
+                "plan_signature": next_plan["plan_signature"],
+            },
+        )
+        assert next_run.status_code == 200, next_run.text
+        partial = next_run.json()["data"]
+        assert partial["result"]["quality_percent"] is None
+        assert partial["result"]["failed_responses"] == 5
+        assert len(calls) == before + 6
+        assert partial["failure_categories"]["coding-clamp-001"] == "temporary_rate_limit"
+        assert partial["failure_categories"]["debug-window-001"] == "skipped_after_provider_failure"
+        if integration != "groq":
+            assert portal.app.state.live_screening_service.free.snapshot()[0]["exhausted"]
+
+        unused = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
+        assert unused.status_code == 200, unused.text
+        unused = unused.json()["data"]
+        removed = await client.post(
+            BASE + "/profiles",
+            headers=AUTH,
+            json={**profile, "api_key": None, "clear_credential": True, "expected_revision": 1},
+        )
+        assert removed.status_code == 200
+        revoked = await client.post(
+            benchmark + "/execute",
+            headers=AUTH,
+            json={
+                **approval,
+                "run_id": unused["plan"]["run_id"],
+                "expires_at": unused["plan"]["expires_at"],
+                "expected_plan_hash": unused["plan_hash"],
+                "plan_signature": unused["plan_signature"],
+            },
+        )
+        assert revoked.json()["error"]["code"] == "LIVE_SCREENING_BINDING_CHANGED"
+        assert len(calls) == before + 6
+        assert not core.state.settings.verified_cloud_execution_allowed

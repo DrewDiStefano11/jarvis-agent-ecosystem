@@ -4,7 +4,9 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+from app.models.ai_capacity import FreeAllowance
 
 ScreeningCategory = Literal["coding", "debugging", "reasoning", "planning", "instruction_following"]
 Difficulty = Literal["easy", "intermediate", "difficult"]
@@ -65,6 +67,9 @@ class ScreeningAttempt(BaseModel):
     response: str | None
     result: str
     checks: list[ScreeningCheck]
+    latency_ms: float | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 class ScreeningTaskResult(BaseModel):
@@ -74,7 +79,7 @@ class ScreeningTaskResult(BaseModel):
 
 
 class ScreeningModelResult(BaseModel):
-    model: FixtureModel
+    model: str
     quality_percent: float | None
     successful_responses: int
     failed_responses: int
@@ -103,3 +108,56 @@ class ScreeningRunSummary(BaseModel):
     created_at: datetime
     config: ScreeningConfig
     quality_percent: dict[FixtureModel, float | None]
+
+
+class PrepareLiveScreening(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    provider_name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,120}$")
+    expected_revision: int = Field(ge=1, strict=True)
+    evidence: FreeAllowance = Field(repr=False)
+    openrouter_byok_disabled: StrictBool | None = None
+    paid_ceiling_usd: Literal[0] = 0
+
+
+class LiveScreeningPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    run_id: UUID
+    provider_name: str
+    integration: Literal["groq", "gemini", "openrouter"]
+    model: str
+    endpoint: str
+    expires_at: AwareDatetime
+    dataset_version: Literal["jarvis-screening/1"] = DATASET_VERSION
+    scoring_version: Literal["deterministic/1"] = SCORER_VERSION
+    maximum_requests: Literal[5] = 5
+    maximum_output_tokens_per_request: Literal[256] = 256
+    timeout_seconds_per_request: Literal[5] = 5
+    paid_ceiling_usd: Literal[0] = 0
+    concurrency: Literal[1] = 1
+    requests: list[dict] = Field(min_length=5, max_length=5)
+
+
+class PreparedLiveScreening(BaseModel):
+    plan: LiveScreeningPlan
+    plan_hash: str
+    plan_signature: str
+
+
+class ExecuteLiveScreening(PrepareLiveScreening):
+    run_id: UUID
+    expires_at: AwareDatetime
+    expected_plan_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    plan_signature: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+    confirmation: Literal["approve_exact_live_screening_at_zero_cost"]
+
+
+class LiveScreeningResult(BaseModel):
+    plan: LiveScreeningPlan
+    plan_hash: str
+    source: Literal["provider"] = "provider"
+    mode: Literal["model_only"] = "model_only"
+    started_at: AwareDatetime
+    tasks: list[ScreeningTask]
+    result: ScreeningModelResult
+    failure_categories: dict[str, str]

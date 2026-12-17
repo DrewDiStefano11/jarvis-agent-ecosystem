@@ -45,6 +45,7 @@ async def post_model_response(
     tools_enabled: bool,
     provider: str,
     model: str,
+    maximum_wire_bytes: int | None = None,
     **kwargs,
 ) -> httpx.Response:
     state = _native_dispatch.get()
@@ -52,15 +53,18 @@ async def post_model_response(
         # Set before either streaming or buffered HTTP. Any later error remains
         # ambiguous, regardless of its category or apparent rejection status.
         state["transport_entered"] = True
-    if not tools_enabled:
+    if not tools_enabled and maximum_wire_bytes is None:
         return await client.post(path, **kwargs)
+    limit = MAX_TOOL_WIRE_BYTES if maximum_wire_bytes is None else maximum_wire_bytes
     # Read decompressed chunks with a hard cap before JSON parsing/buffering.
     data = bytearray()
     async with client.stream("POST", path, **kwargs) as response:
         async for chunk in response.aiter_bytes(chunk_size=16_384):
-            if len(data) + len(chunk) > MAX_TOOL_WIRE_BYTES:
+            if len(data) + len(chunk) > limit:
                 raise MalformedProviderResponseError(
-                    "provider tool response exceeds the wire byte limit",
+                    "provider tool response exceeds the wire byte limit"
+                    if tools_enabled
+                    else "provider response exceeds the wire byte limit",
                     provider=provider,
                     model=model,
                 )

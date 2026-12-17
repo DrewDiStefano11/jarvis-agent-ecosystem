@@ -27,6 +27,10 @@ from app.models.provider_configuration import (
     SaveProviderProfile,
 )
 from app.models.screening_benchmark import (
+    ExecuteLiveScreening,
+    LiveScreeningResult,
+    PreparedLiveScreening,
+    PrepareLiveScreening,
     ScreeningComparison,
     ScreeningConfig,
     ScreeningRunSummary,
@@ -177,6 +181,29 @@ def screening_history(request: Request, actor: ConfigurationActor):
 def screening_run(run_id: UUID, request: Request, actor: ConfigurationActor):
     history = request.app.state.provider_configuration_service.screening
     return TypedApiResponse(data=history.get(actor, run_id))
+
+
+def live_screening_service(request: Request):
+    service = getattr(request.app.state, "live_screening_service", None)
+    if service is None:
+        raise DomainError("LIVE_SCREENING_DISABLED", "Live screening is disabled.", 404)
+    return service
+
+
+@configuration_routes.post(
+    "/benchmarks/screening/live/prepare", response_model=TypedApiResponse[PreparedLiveScreening]
+)
+def prepare_live_screening(body: PrepareLiveScreening, request: Request, actor: ConfigurationActor):
+    return TypedApiResponse(data=live_screening_service(request).prepare(actor, body))
+
+
+@configuration_routes.post(
+    "/benchmarks/screening/live/execute", response_model=TypedApiResponse[LiveScreeningResult]
+)
+async def execute_live_screening(
+    body: ExecuteLiveScreening, request: Request, actor: ConfigurationActor
+):
+    return TypedApiResponse(data=await live_screening_service(request).execute(actor, body))
 
 
 @configuration_routes.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])

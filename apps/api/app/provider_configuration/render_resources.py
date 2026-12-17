@@ -19,6 +19,7 @@ from starlette.staticfiles import StaticFiles
 
 from app.core.errors import DomainError
 from app.main import create_app
+from app.model_evaluation.live_screening import LiveScreeningService
 from app.provider_configuration.groq_acceptance import GroqAcceptanceService
 from app.provider_configuration.provisioning import configure_model_operator
 from app.provider_configuration.router import configuration_actor, configuration_routes
@@ -39,6 +40,10 @@ _ROUTES = {
     ("GET", "/groq/acceptance/{identifier}"),
     ("POST", "/groq/acceptance/{identifier}/approve"),
     ("POST", "/groq/acceptance/{identifier}/execute"),
+}
+_LIVE_ROUTES = {
+    ("POST", "/benchmarks/screening/live/prepare"),
+    ("POST", "/benchmarks/screening/live/execute"),
 }
 _SECURITY = {
     "Cache-Control": "no-store",
@@ -160,7 +165,7 @@ class ResourcesIngress:
                 await reject("RESOURCES_REQUEST_FAILED", 500)
 
 
-def build_resources_deployment(core, assets, origin, token, vault):
+def build_resources_deployment(core, assets, origin, token, vault, *, live_screening_enabled=False):
     if not re.fullmatch(r"https://[a-z0-9-]+\.onrender\.com", origin):
         raise ValueError("A fixed Render HTTPS origin is required.")
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
@@ -207,6 +212,8 @@ def build_resources_deployment(core, assets, origin, token, vault):
     deployment.state.settings = settings
     deployment.state.provider_configuration_service = service
     deployment.state.groq_acceptance_service = acceptance
+    if live_screening_enabled is True:
+        deployment.state.live_screening_service = LiveScreeningService(core, service)
 
     def hosted_actor(request: Request):
         # The native dependency remains unchanged on the local app.
@@ -224,12 +231,13 @@ def build_resources_deployment(core, assets, origin, token, vault):
     mounted = {
         (method, route.path) for route in configuration_routes.routes for method in route.methods
     }
-    if not _ROUTES <= mounted:
+    selected_routes = _ROUTES | (_LIVE_ROUTES if live_screening_enabled is True else set())
+    if not selected_routes <= mounted:
         raise ValueError("The hosted Resources route contract is incomplete.")
     allowed = [
         route
         for route in configuration_routes.routes
-        if {(method, route.path) for method in route.methods} <= _ROUTES
+        if {(method, route.path) for method in route.methods} <= selected_routes
     ]
     deployment.include_router(APIRouter(routes=allowed), prefix=_PREFIX)
 
@@ -268,6 +276,7 @@ def main():
     token = os.environ.get("JARVIS_RESOURCES_OPERATOR") or os.environ.get("JARVIS_LAB_OPERATOR", "")
     allowed_environment = {
         "JARVIS_RESOURCES_HOSTED",
+        "JARVIS_RESOURCES_LIVE_SCREENING",
         "JARVIS_RESOURCES_OPERATOR",
         "JARVIS_LAB_OPERATOR",
         "JARVIS_LAB_KEY",
@@ -284,7 +293,12 @@ def main():
         core = create_app(database_url=f"sqlite:///{database}", recover_interrupted_workflow=False)
         try:
             deployment = build_resources_deployment(
-                core, assets, origin, token, TemporaryCredentialVault()
+                core,
+                assets,
+                origin,
+                token,
+                TemporaryCredentialVault(),
+                live_screening_enabled=os.environ.get("JARVIS_RESOURCES_LIVE_SCREENING") == "1",
             )
             uvicorn.run(
                 deployment,
