@@ -294,9 +294,13 @@ original volume and file IDs. It reopens the image with the native delivery
 identity checks before writing the SHA-256-pinned storage registration. It then
 acknowledges the attachment intent in the existing delivery journal. Use the
 returned registration pin for the independent watchdog, and use the returned
-attachment intent to prepare the exact guest assignment. Each started checkpoint has its own allocation. An existing allocation for
-that checkpoint requires reconciliation. The staging path performs no
-attach, boot, or guest command.
+attachment intent to prepare the exact guest assignment. Each started checkpoint has its own allocation. If staging was interrupted after the
+storage record was pinned, pass that independently recorded digest as
+`resume_registration_digest` to `stage_protected_gate_source`. The controller
+revalidates current source and approval, reopens the exact allocation and ISO
+read-only, verifies their native identities and the rebuilt medium digest, and
+acknowledges the original attachment intent. A missing pin or incomplete record
+requires protected reconciliation. Both entry paths perform zero VM effects.
 
 `enrolled_source_session` also holds the original allocation and the source
 ISO through attachment and confirmed stopped-VM detachment. It requires the

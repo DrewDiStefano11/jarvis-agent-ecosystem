@@ -661,7 +661,24 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
 
     monkeypatch.setattr(source_transfer, "export_snapshot", exported)
     transfer = source_transfer.NativeValidationTransfer(journal_service=service, reader=reader)
+    from hashlib import sha256
+
+    registration = registration.model_copy(
+        update={
+            "allocation_name": source_storage._allocation_name(current.digest),
+            "service_sid": source_storage.ADMINISTRATORS,
+        }
+    )
+
+    def verify_registration(expected, session):
+        assert expected == registration
+
+    effects.native_verifier = verify_registration
     registered = RegisteredValidationVm(registration=registration, journal_id=effects.journal_id)
+    digest = sha256(b"fixture-image").hexdigest()
+    size = len(b"fixture-image")
+    staged_calls = []
+    reopened = []
     monkeypatch.setattr(source_storage, "os", NS(name="nt"))
     monkeypatch.setattr(source_storage, "sys", NS(flags=NS(isolated=1)))
     monkeypatch.setattr(source_storage, "read_maintenance_enrollment", lambda *args: None)
@@ -683,28 +700,63 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
             effects.journal_id,
             b"fixture-image",
         )
-        return source_storage.StagedSource(registered, "f" * 64, capsule, "e" * 64, 65536)
+        staged_calls.append(started_digest)
+        return source_storage.StagedSource(registered, "f" * 64, capsule, digest, size)
 
     def pin(registry, digest):
-        assert registry == tmp_path / "registry" and digest == "f" * 64
+        assert registry == tmp_path / "registry"
+        if digest == "d" * 64:
+            previous = registration.model_copy(
+                update={"allocation_name": source_storage._allocation_name(initial.digest)}
+            )
+            return nullcontext(registered.model_copy(update={"registration": previous}))
+        assert digest == "f" * 64
         return nullcontext(registered)
+
+    def reopen(
+        storage,
+        candidate,
+        capsule,
+        execution_plan,
+        *,
+        image_digest,
+        image_byte_count,
+        authority_check,
+    ):
+        authority_check(storage, candidate, capsule, execution_plan)
+        assert storage == tmp_path / "storage" and candidate == registration
+        assert capsule == original and execution_plan == plan
+        assert (image_digest, image_byte_count) == (digest, size)
+        reopened.append(candidate.allocation_name)
+        return nullcontext(storage / candidate.allocation_name / "source.iso")
 
     monkeypatch.setattr(source_storage, "build_source_media", medium)
     monkeypatch.setattr(source_storage, "_stage_files", stage)
     monkeypatch.setattr(source_storage, "pinned_storage_registration", pin)
-    staged, intent = source_storage.stage_native_source(
-        transfer,
-        actor,
-        workspace_id,
-        request,
-        effects.journal_id,
-        storage_root=tmp_path / "storage",
-        registry_root=tmp_path / "registry",
-        enrollment_digest="a" * 64,
-        enrollment_id="fixture-test",
-        binding=registration.binding,
-        authority_check=lambda: None,
-    )
+    monkeypatch.setattr(source_storage, "pinned_source_media", reopen)
+
+    def allocate(**kwargs):
+        return source_storage.stage_native_source(
+            transfer,
+            actor,
+            workspace_id,
+            request,
+            effects.journal_id,
+            storage_root=tmp_path / "storage",
+            registry_root=tmp_path / "registry",
+            enrollment_digest="a" * 64,
+            enrollment_id="fixture-test",
+            binding=registration.binding,
+            authority_check=lambda: None,
+            **kwargs,
+        )
+
+    staged, intent = allocate()
+    assert allocate(resume_registration_digest=staged.registration_digest) == (staged, intent)
+    with pytest.raises(DomainError, match="requires reconciliation"):
+        allocate(resume_registration_digest="d" * 64)
+    assert staged_calls == [current.digest]
+    assert reopened == [registration.allocation_name]
     assert staged.registration == registered
     effects.require_acknowledged(intent)
     assert intent.capsule_digest == original.capsule_digest
@@ -714,8 +766,8 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
             original,
             plan,
             "attach_media",
-            "e" * 64,
-            65536,
+            digest,
+            size,
             expected_snapshot_digest=initial.digest,
         )
     assert stale.value.code == "DELIVERY_JOURNAL_CHANGED"
