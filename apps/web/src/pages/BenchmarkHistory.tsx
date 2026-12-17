@@ -1,12 +1,6 @@
 import { useState } from 'react'
-import { downloadBenchmark } from './benchmarkExport'
+import { downloadBenchmark, quoteCsv } from './benchmarkExport'
 import type { GroqSmokeResult } from '../state/useProviderConfigurationState'
-
-function quoteCsv(value: string | number | null): string {
-  const text = String(value ?? '')
-  const safe = /^[\s]*[=+\-@]|^[\t\r\n]/.test(text) ? "'" + text : text
-  return '"' + safe.replaceAll('"', '""') + '"'
-}
 
 function downloadRuns(runs: GroqSmokeResult[], format: 'json' | 'csv') {
   const rows = runs.map(run => ({

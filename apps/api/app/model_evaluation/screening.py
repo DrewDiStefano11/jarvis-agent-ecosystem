@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from statistics import mean
+from uuid import uuid4
 
 from app.core.errors import DomainError
 from app.model_evaluation.providers import ScriptedFixtureProvider
@@ -132,6 +133,7 @@ async def compare_fixture_models(config: ScreeningConfig) -> ScreeningComparison
             )
         )
     return ScreeningComparison(
+        run_id=uuid4(),
         created_at=started,
         config=config,
         tasks=[item.task for item in selected],

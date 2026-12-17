@@ -11,7 +11,17 @@ export interface ScreeningConfig {
   paid_ceiling_usd: 0
 }
 
+export interface ScreeningRunSummary {
+  run_id: string
+  dataset_version: string
+  scoring_version: string
+  created_at: string
+  config: ScreeningConfig
+  quality_percent: Partial<Record<typeof screeningModels[number], number | null>>
+}
+
 export interface ScreeningComparison {
+  run_id: string
   dataset_version: string
   scoring_version: string
   source: 'fixture'

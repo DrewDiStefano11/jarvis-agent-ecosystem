@@ -806,7 +806,14 @@ export function Models() {
                   </form>
                 </section>
 
-                <ScreeningBenchmarks result={providers.screeningComparison} run={providers.runScreeningFixtures} />
+                <ScreeningBenchmarks
+                  result={providers.screeningComparison}
+                  run={providers.runScreeningFixtures}
+                  runs={providers.screeningRuns}
+                  historyUnavailable={providers.screeningHistoryUnavailable}
+                  openRun={providers.openScreeningRun}
+                  refreshHistory={providers.refreshScreeningHistory}
+                />
                 <BenchmarkHistory runs={providers.benchmarkRuns} refresh={providers.refreshBenchmarkHistory} stale={providers.benchmarkHistoryStale} />
 
                 <section className="panel" aria-label="One-request Groq acceptance">

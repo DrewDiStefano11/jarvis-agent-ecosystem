@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
-import { screeningCategories, screeningDifficulties, screeningModels, type ScreeningComparison, type ScreeningConfig } from '../state/screeningBenchmark'
-import { downloadBenchmark } from './benchmarkExport'
+import { screeningCategories, screeningDifficulties, screeningModels, type ScreeningComparison, type ScreeningConfig, type ScreeningRunSummary } from '../state/screeningBenchmark'
+import { downloadBenchmark, quoteCsv } from './benchmarkExport'
 
 const labels = {
   coding: 'Coding',
@@ -18,13 +18,55 @@ function quality(value: number | null | undefined) {
   return value == null ? 'Unscored' : value.toLocaleString(undefined, { maximumFractionDigits: 2 }) + '%'
 }
 
-export function ScreeningBenchmarks({ result, run }: {
+function screeningCsv(result: ScreeningComparison) {
+  const columns = [
+    'run_id', 'created_at', 'source', 'mode', 'dataset_version', 'scoring_version', 'provider_requests',
+    'model', 'model_quality_percent', 'task_id', 'category', 'difficulty', 'task_quality_percent',
+    'repetition', 'result', 'checks_passed', 'checks_total', 'response',
+  ]
+  const tasks = new Map(result.tasks.map(task => [task.id, task]))
+  const rows = result.results.flatMap(model => model.tasks.flatMap(task => task.attempts.map(attempt => [
+    result.run_id, result.created_at, result.source, result.mode, result.dataset_version,
+    result.scoring_version, result.provider_requests, model.model, model.quality_percent, task.task_id,
+    tasks.get(task.task_id)?.category ?? null, tasks.get(task.task_id)?.difficulty ?? null,
+    task.quality_percent, attempt.repetition, attempt.result, attempt.checks.filter(check => check.passed).length,
+    attempt.checks.length, attempt.response,
+  ])))
+  return [columns.join(','), ...rows.map(row => row.map(quoteCsv).join(','))].join('\r\n')
+}
+
+export function ScreeningBenchmarks({ result, run, runs, historyUnavailable, openRun, refreshHistory }: {
   result: ScreeningComparison | null
   run: (config: ScreeningConfig) => Promise<void>
+  runs?: ScreeningRunSummary[] | null
+  historyUnavailable?: boolean
+  openRun?: (runId: string) => Promise<void>
+  refreshHistory?: () => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const inFlight = useRef(false)
+  const [historyCategory, setHistoryCategory] = useState('')
+  const [historyModel, setHistoryModel] = useState('')
+  const matchingRuns = runs?.filter(item =>
+    (!historyCategory || item.config.categories.some(category => category === historyCategory)) &&
+    (!historyModel || item.config.models.some(model => model === historyModel)),
+  )
+
+  async function reopen(runId: string) {
+    if (!openRun || inFlight.current) return
+    setError('')
+    inFlight.current = true
+    setBusy(true)
+    try {
+      await openRun(runId)
+    } catch {
+      setError('The saved fixture comparison could not be loaded.')
+    } finally {
+      inFlight.current = false
+      setBusy(false)
+    }
+  }
 
   async function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -88,12 +130,43 @@ export function ScreeningBenchmarks({ result, run }: {
         <button type="submit" disabled={busy}>{busy ? 'Scoring fixtures…' : 'Run fixture comparison'}</button>
       </form>
       {error && <p role="alert">{error}</p>}
+      {refreshHistory && (
+        <section aria-label="Saved fixture comparisons">
+          <h3>Saved fixture comparisons</h3>
+          <div className="res-btn-row">
+            <label>Saved category<select value={historyCategory} onChange={event => setHistoryCategory(event.target.value)}>
+              <option value="">All categories</option>
+              {screeningCategories.map(category => <option key={category} value={category}>{labels[category]}</option>)}
+            </select></label>
+            <label>Saved fixture<select value={historyModel} onChange={event => setHistoryModel(event.target.value)}>
+              <option value="">All fixtures</option>
+              {screeningModels.map(model => <option key={model} value={model}>{labels[model]}</option>)}
+            </select></label>
+            <button type="button" onClick={() => void refreshHistory()}>Refresh saved comparisons</button>
+          </div>
+          {historyUnavailable && <p role="alert">Saved fixture comparisons could not be loaded.</p>}
+          {matchingRuns?.length === 0 && <p>{runs?.length ? 'No saved comparisons match these filters.' : 'No saved fixture comparisons.'}</p>}
+          {!!matchingRuns?.length && (
+            <ul>
+              {matchingRuns.map(item => (
+                <li key={item.run_id}>
+                  <button type="button" disabled={busy || result?.run_id === item.run_id} onClick={() => void reopen(item.run_id)}>
+                    <time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time>
+                    {' · '}{item.config.models.map(model => labels[model] + ' ' + quality(item.quality_percent[model])).join(' / ')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
       {result && (
         <>
           <h3>Side-by-side fixture comparison</h3>
           <p>{result.dataset_version} · {result.scoring_version} · {result.config.repetitions} repetition(s) · {result.provider_requests} provider requests</p>
           <div className="res-btn-row">
             <button type="button" className="secondary" onClick={() => downloadBenchmark('jarvis-screening-fixture.json', 'application/json', JSON.stringify(result, null, 2))}>Export fixture JSON</button>
+            <button type="button" className="secondary" onClick={() => downloadBenchmark('jarvis-screening-fixture.csv', 'text/csv;charset=utf-8', screeningCsv(result))}>Export fixture CSV</button>
           </div>
           <div className="res-screening-scroll"><table className="res-screening-table">
             <caption>Quality by task and fixture</caption>

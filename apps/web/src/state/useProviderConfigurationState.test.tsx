@@ -41,7 +41,14 @@ it('prepares without inference and sends only after a separate explicit approval
 it('does not fetch off-page or expose another identity’s saved provider projection', async () => {
   const data: ProviderConfiguration = { integrations: [], profiles: [], execution_mode: 'disabled', cloud_execution_enabled: false, credential_storage: 'windows_dpapi' }
   const pending: Array<(value: ProviderConfiguration) => void> = []
-  vi.mocked(request).mockImplementation(() => new Promise(resolve => { pending.push(resolve as (value: ProviderConfiguration) => void) }))
+  const history = [{ run_id: 'run-a' }]
+  vi.mocked(request).mockImplementation((path, options) => {
+    if (path.endsWith('/benchmarks/screening/fixtures')) {
+      const headers = new Headers(options?.headers)
+      return Promise.resolve(headers.get('X-Jarvis-Actor-Id') === 'operator-a' ? history : [])
+    }
+    return new Promise(resolve => { pending.push(resolve as (value: ProviderConfiguration) => void) })
+  })
   const selectActor = vi.fn()
   const hook = renderHook(({ actor }) => useProviderConfigurationState(actor, selectActor), { initialProps: { actor: 'operator-a' } })
   expect(request).not.toHaveBeenCalled()
@@ -49,8 +56,11 @@ it('does not fetch off-page or expose another identity’s saved provider projec
   await waitFor(() => expect(pending).toHaveLength(1))
   await act(async () => { pending[0]!(data) })
   expect(hook.result.current.data).toEqual(data)
+  await waitFor(() => expect(hook.result.current.screeningRuns).toEqual(history))
   hook.rerender({ actor: 'operator-b' })
   expect(hook.result.current.data).toBeNull()
+  expect(hook.result.current.screeningRuns).toBeNull()
+  await waitFor(() => expect(hook.result.current.screeningRuns).toEqual([]))
   await waitFor(() => expect(pending).toHaveLength(2))
   expect(hook.result.current.data).toBeNull()
   hook.unmount()

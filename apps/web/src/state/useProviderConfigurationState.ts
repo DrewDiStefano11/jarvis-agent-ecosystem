@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
-import type { ScreeningComparison, ScreeningConfig } from './screeningBenchmark'
+import type { ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
 import { hostedResources, setResourcesToken } from '../api/resourcesSession'
+
+const screeningPath = '/api/model-configuration/benchmarks/screening/fixtures'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
 export interface ProviderIntegration {
@@ -55,7 +57,11 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const [acceptanceProjection, setAcceptanceProjection] = useState<{ actorId: string; result: GroqAcceptance } | null>(null)
   const [benchmarkHistory, setBenchmarkHistory] = useState<{ actorId: string; runs: GroqSmokeResult[] } | null>(null)
   const [screening, setScreening] = useState<{ actorId: string; result: ScreeningComparison } | null>(null)
+  const [screeningHistory, setScreeningHistory] = useState<{
+    actorId: string; runs: ScreeningRunSummary[] | null; unavailable: boolean
+  } | null>(null)
   const screeningTicket = useRef(0)
+  const screeningHistoryTicket = useRef(0)
   const historyTicket = useRef(0)
   const [benchmarkHistoryStale, setBenchmarkHistoryStale] = useState(false)
   const currentActor = useRef(actorId)
@@ -97,6 +103,8 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     setAcceptanceProjection(null)
     screeningTicket.current += 1
     setScreening(null)
+    screeningHistoryTicket.current += 1
+    setScreeningHistory(null)
     historyTicket.current += 1
     setBenchmarkHistory(null)
     setBenchmarkHistoryStale(false)
@@ -175,22 +183,58 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     })
     await recordGroqAcceptance(result)
   }, [acceptanceProjection, actorId, recordGroqAcceptance])
-  const runScreeningFixtures = useCallback(async (config: ScreeningConfig) => {
+  const refreshScreeningHistory = useCallback(async () => {
+    if (!actorId) return
+    const ticket = ++screeningHistoryTicket.current
+    try {
+      const runs = await request<ScreeningRunSummary[]>(screeningPath, { headers: { 'X-Jarvis-Actor-Id': actorId } })
+      if (ticket === screeningHistoryTicket.current && currentActor.current === actorId) {
+        setScreeningHistory({ actorId, runs, unavailable: false })
+      }
+    } catch {
+      if (ticket === screeningHistoryTicket.current && currentActor.current === actorId) {
+        setScreeningHistory({ actorId, runs: null, unavailable: true })
+      }
+    }
+  }, [actorId])
+  useEffect(() => {
+    if (!active || !actorId) return
+    let cancelled = false
+    void Promise.resolve().then(() => { if (!cancelled) void refreshScreeningHistory() })
+    return () => {
+      cancelled = true
+      screeningHistoryTicket.current += 1
+    }
+  }, [active, actorId, refreshScreeningHistory])
+  const openScreeningRun = useCallback(async (runId: string) => {
     if (!actorId) return
     const ticket = ++screeningTicket.current
-    const result = await request<ScreeningComparison>('/api/model-configuration/benchmarks/screening/fixtures', {
-      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(config),
+    const result = await request<ScreeningComparison>(screeningPath + '/' + encodeURIComponent(runId), {
+      headers: { 'X-Jarvis-Actor-Id': actorId },
     })
     if (screeningTicket.current === ticket && currentActor.current === actorId) {
       setScreening({ actorId, result })
     }
   }, [actorId])
+  const runScreeningFixtures = useCallback(async (config: ScreeningConfig) => {
+    if (!actorId) return
+    const ticket = ++screeningTicket.current
+    const result = await request<ScreeningComparison>(screeningPath, {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(config),
+    })
+    if (screeningTicket.current === ticket && currentActor.current === actorId) {
+      setScreening({ actorId, result })
+    }
+    if (currentActor.current === actorId) await refreshScreeningHistory()
+  }, [actorId, refreshScreeningHistory])
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
   return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, refreshProviders, checkMetadata, metadata,
     prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
-    runScreeningFixtures,
+    runScreeningFixtures, openScreeningRun, refreshScreeningHistory,
+    screeningRuns: screeningHistory?.actorId === actorId ? screeningHistory.runs : null,
+    screeningHistoryUnavailable: screeningHistory?.actorId === actorId && screeningHistory.unavailable,
     screeningComparison: screening?.actorId === actorId ? screening.result : null,
     benchmarkHistoryStale,
     benchmarkRuns: benchmarkHistory?.actorId === actorId ? benchmarkHistory.runs : null,

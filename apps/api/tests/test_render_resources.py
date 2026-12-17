@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -9,8 +10,11 @@ from pydantic import SecretStr
 
 from app.core.errors import DomainError
 from app.main import create_app
+from app.models.identity import AssignPermissionRequest, CreateAgentRequest
 from app.models.provider_configuration import HostedIntegration
+from app.provider_configuration.provisioning import configure_model_operator
 from app.provider_configuration.render_resources import build_resources_deployment
+from app.provider_configuration.service import ProviderConfigurationService
 from app.provider_configuration.temporary_vault import TemporaryCredentialVault
 from tests.test_provider_configuration import database_url, draft
 
@@ -253,7 +257,7 @@ def test_expired_credentials_fail_closed_and_cannot_be_recovered_by_another_inst
 
 
 async def test_screening_runs_only_authorized_fixtures_and_respects_bounds(hosted):
-    _, portal, _ = hosted
+    core, portal, _ = hosted
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
     ) as client:
@@ -297,8 +301,68 @@ async def test_screening_runs_only_authorized_fixtures_and_respects_bounds(hoste
         assert all(
             len(task["attempts"]) == 2 for run in comparison["results"] for task in run["tasks"]
         )
+        run_id = comparison["run_id"]
+        for url in (route, f"{route}/{run_id}"):
+            assert (await client.get(url)).status_code == 401
+
+        # A forged actor header cannot influence hosted authentication or scoping.
+        saved = await client.get(route, headers={**AUTH, "X-Jarvis-Actor-Id": "other-operator"})
+        assert saved.headers["cache-control"] == "no-store"
+        assert saved.json()["data"] == [
+            {
+                "run_id": run_id,
+                "config": comparison["config"],
+                "created_at": comparison["created_at"],
+                "dataset_version": comparison["dataset_version"],
+                "scoring_version": comparison["scoring_version"],
+                "quality_percent": {
+                    result["model"]: result["quality_percent"] for result in comparison["results"]
+                },
+            }
+        ]
+        reopened = await client.get(f"{route}/{run_id}", headers=AUTH)
+        assert reopened.json()["data"] == comparison
+        assert (await client.get(f"{route}/{uuid4()}", headers=AUTH)).status_code == 404
+        assert (await client.get(f"{route}/not-an-id", headers=AUTH)).status_code == 422
         history = await client.get(BASE + "/benchmarks/groq-smoke", headers=AUTH)
         assert history.json()["data"] == []
+
+        # A new service reads the committed result with the original operator.
+        identify = core.state.agent_runtime_service.authenticate_actor
+        owner = identify(configure_model_operator(core))
+        scoped_history = ProviderConfigurationService(core).screening
+        assert scoped_history.get(owner, UUID(run_id)).model_dump(mode="json") == comparison
+
+        identity = core.state.identity_service
+        record = identity.create_agent(
+            CreateAgentRequest(
+                stable_key="second-operator", display_name="Second operator", agent_type="worker"
+            )
+        )
+        identity.transition(record.id, "active")
+        other = identify(record.id)
+        with pytest.raises(DomainError) as denied:
+            scoped_history.recent(other)
+        assert denied.value.code == "MODEL_CONFIGURATION_PERMISSION_DENIED"
+
+        permission = next(
+            item
+            for item in identity.list_definitions("permission", 0, 100)
+            if item.stable_key == "models.configure"
+        )
+        identity.assign_permission(
+            record.id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                resource_type="administrative_function",
+                resource_id="model_configuration",
+                effect="allow",
+            ),
+        )
+        assert scoped_history.recent(other) == []
+        with pytest.raises(DomainError) as missing:
+            scoped_history.get(other, UUID(run_id))
+        assert missing.value.code == "SCREENING_RUN_NOT_FOUND"
 
 
 def test_coding_checks_reject_unsupported_expressions_and_duplicate_fields():

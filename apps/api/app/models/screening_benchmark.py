@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -81,6 +82,7 @@ class ScreeningModelResult(BaseModel):
 
 
 class ScreeningComparison(BaseModel):
+    run_id: UUID
     dataset_version: Literal["jarvis-screening/1"] = DATASET_VERSION
     scoring_version: Literal["deterministic/1"] = SCORER_VERSION
     source: Literal["fixture"] = "fixture"
@@ -92,3 +94,12 @@ class ScreeningComparison(BaseModel):
     config: ScreeningConfig
     tasks: list[ScreeningTask]
     results: list[ScreeningModelResult]
+
+
+class ScreeningRunSummary(BaseModel):
+    run_id: UUID
+    dataset_version: str
+    scoring_version: str
+    created_at: datetime
+    config: ScreeningConfig
+    quality_percent: dict[FixtureModel, float | None]

@@ -3,12 +3,12 @@
 import ipaddress
 import os
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
 
 from app.agent_runtime.authorization import RuntimeActorContext
 from app.core.errors import DomainError
-from app.model_evaluation.screening import compare_fixture_models
 from app.models.domain import TypedApiResponse
 from app.models.groq_acceptance import (
     ApproveGroqAcceptance,
@@ -26,7 +26,11 @@ from app.models.provider_configuration import (
     ProviderProfileView,
     SaveProviderProfile,
 )
-from app.models.screening_benchmark import ScreeningComparison, ScreeningConfig
+from app.models.screening_benchmark import (
+    ScreeningComparison,
+    ScreeningConfig,
+    ScreeningRunSummary,
+)
 
 
 def private_response(response: Response):
@@ -155,10 +159,24 @@ def groq_smoke_history(request: Request, actor: ConfigurationActor):
 async def run_screening_fixtures(
     body: ScreeningConfig, request: Request, actor: ConfigurationActor
 ):
-    service = request.app.state.provider_configuration_service
-    with service.repository.sessions() as session:
-        service.authorize(actor, session)
-    return TypedApiResponse(data=await compare_fixture_models(body))
+    history = request.app.state.provider_configuration_service.screening
+    return TypedApiResponse(data=await history.run(actor, body))
+
+
+@configuration_routes.get(
+    "/benchmarks/screening/fixtures", response_model=TypedApiResponse[list[ScreeningRunSummary]]
+)
+def screening_history(request: Request, actor: ConfigurationActor):
+    history = request.app.state.provider_configuration_service.screening
+    return TypedApiResponse(data=history.recent(actor))
+
+
+@configuration_routes.get(
+    "/benchmarks/screening/fixtures/{run_id}", response_model=TypedApiResponse[ScreeningComparison]
+)
+def screening_run(run_id: UUID, request: Request, actor: ConfigurationActor):
+    history = request.app.state.provider_configuration_service.screening
+    return TypedApiResponse(data=history.get(actor, run_id))
 
 
 @configuration_routes.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])
