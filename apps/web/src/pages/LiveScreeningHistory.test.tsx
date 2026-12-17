@@ -19,7 +19,7 @@ const partial: LiveScreeningSummary = {
   ...complete, run_id: 'run-test-partial', provider_name: 'gemini', integration: 'gemini', status: 'partial', quality_percent: null,
 }
 const report: NonNullable<LiveScreeningRecord['report']> = {
-  plan: { paid_ceiling_usd: 0, maximum_requests: 5, maximum_output_tokens_per_request: 256 },
+  plan: { paid_ceiling_usd: 0, maximum_requests: 5, maximum_output_tokens_per_request: 256, timeout_seconds_per_request: 30 },
   plan_hash: 'test-hash', source: 'provider', mode: 'model_only', started_at: complete.started_at,
   tasks: [{
     id: 'coding-one', category: 'coding', difficulty: 'easy', title: 'Clamp expression', instructions: 'Return JSON.',
@@ -53,6 +53,7 @@ it('loads two owned runs, shows partial status and exports sanitized attempt row
   const table = within(screen.getByRole('table', { name: 'Live benchmark measurements' }))
   expect(table.getByRole('columnheader', { name: 'groq / sample' })).toBeInTheDocument()
   expect(table.getByRole('row', { name: /Status Completed Partial/ })).toBeInTheDocument()
+  expect(table.getByRole('row', { name: /Timeout per request 30 s 30 s/ })).toBeInTheDocument()
   expect(table.getByRole('row', { name: /Reported output tokens Unavailable Unavailable/ })).toBeInTheDocument()
   expect(table.getByRole('row', { name: /Clamp expression 100% Unscored/ })).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Export live CSV' }))

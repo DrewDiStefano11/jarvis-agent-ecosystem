@@ -97,7 +97,7 @@ async def compare_fixture_models(config: ScreeningConfig) -> ScreeningComparison
 
 
 async def score_screening_provider(
-    provider, cases, repetitions, *, response_for, record_usage=False
+    provider, cases, repetitions, *, response_for, record_usage=False, timeout_seconds=5
 ):
     attempts_per_model = len(cases) * repetitions
     report = await run_evaluation(
@@ -107,7 +107,7 @@ async def score_screening_provider(
         allow_repair=False,
         bounds=EvaluationBounds(
             max_calls=attempts_per_model,
-            per_call_timeout_seconds=5,
+            per_call_timeout_seconds=timeout_seconds,
             max_output_chars=2048,
         ),
     )
@@ -126,11 +126,16 @@ async def score_screening_provider(
                         sum(check.passed for check in attempt.expectations)
                         / len(attempt.expectations)
                     )
+            result = attempt.failure_code.value
+            if attempt.failure_code == EvalFailureCode.EXPECTATION_FAILED and any(
+                check.category == "structure" and not check.passed for check in attempt.expectations
+            ):
+                result = "response_format_invalid"
             attempts.append(
                 ScreeningAttempt(
                     repetition=attempt.repetition,
                     response=response,
-                    result=attempt.failure_code.value,
+                    result=result,
                     latency_ms=attempt.latency_ms if record_usage else None,
                     input_tokens=attempt.input_tokens if record_usage else None,
                     output_tokens=attempt.output_tokens if record_usage else None,

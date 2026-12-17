@@ -29,7 +29,6 @@ from app.self_build.policy import digest
 
 _COMMAND = "screening.live.consume"
 _INTEGRATIONS = {"groq", "gemini", "openrouter"}
-_TIMEOUT_SECONDS = 5
 _RUN_CASES = tuple(item.case for item in SCREENING_CASES)
 
 
@@ -40,6 +39,7 @@ class _ScreeningProvider:
     def __init__(self, adapter, capacity, plan):
         self.adapter = adapter
         self.capacity = capacity
+        self.timeout_seconds = plan.timeout_seconds_per_request
         self.requests = dict(zip((case.case_id for case in _RUN_CASES), plan.requests, strict=True))
         self.name = adapter.name
         self.model_name = adapter.default_model
@@ -53,7 +53,7 @@ class _ScreeningProvider:
             self.failures[case_id] = "skipped_after_provider_failure"
             raise ProviderExecutionDisabledError("screening stopped after a provider failure")
         request = request.model_copy(
-            update={"model": self.model_name, "timeout_seconds": _TIMEOUT_SECONDS}
+            update={"model": self.model_name, "timeout_seconds": self.timeout_seconds}
         )
         expected = self.requests.pop(case_id, None)
         if expected is None or self.adapter.completion_payload(request) != expected:
@@ -62,7 +62,7 @@ class _ScreeningProvider:
             raise ProviderExecutionDisabledError("screening request differs from the approved plan")
         try:
             result = await self.capacity.run(
-                lambda: self.adapter.execute(request), timeout_seconds=_TIMEOUT_SECONDS
+                lambda: self.adapter.execute(request), timeout_seconds=self.timeout_seconds
             )
         except ModelProviderError as error:
             self.failures[case_id] = error.category.value
@@ -215,12 +215,13 @@ class LiveScreeningService:
         grant = body.evidence
         model = next(iter(grant.models))
         base_url = compatible_endpoint(grant)
+        timeout_seconds = self.app.state.settings.resources_screening_timeout_seconds
         adapter = OpenAICompatibleProvider(
             name=grant.provider,
             base_url=base_url,
             api_key=key,
             default_model=model,
-            timeout_seconds=_TIMEOUT_SECONDS,
+            timeout_seconds=timeout_seconds,
             execution_mode="free_only",
             free_allowance=grant,
             free_capacity=self.free,
@@ -235,6 +236,7 @@ class LiveScreeningService:
             model=model,
             endpoint=base_url + "chat/completions",
             expires_at=expires_at,
+            timeout_seconds_per_request=timeout_seconds,
             requests=[
                 adapter.completion_payload(build_request(case, repetition=1, repair=False))
                 for case in _RUN_CASES
@@ -279,6 +281,7 @@ class LiveScreeningService:
             )
 
         started_at = datetime.now(UTC)
+        timeout_seconds = prepared.plan.timeout_seconds_per_request
 
         def authorize(session):
             _, current = self._binding(session, actor, body, body.expires_at)
@@ -293,7 +296,8 @@ class LiveScreeningService:
                 prepared.plan,
                 prepared.plan_hash,
                 started_at,
-                body.expires_at + timedelta(seconds=_TIMEOUT_SECONDS * len(_RUN_CASES)),
+                body.expires_at
+                + timedelta(seconds=timeout_seconds * prepared.plan.maximum_requests),
             )
 
         key = str(body.run_id)
@@ -332,12 +336,16 @@ class LiveScreeningService:
                 1,
                 response_for=provider.response_for,
                 record_usage=True,
+                timeout_seconds=timeout_seconds,
             )
             report = LiveScreeningResult(
                 plan=prepared.plan,
                 plan_hash=prepared.plan_hash,
                 started_at=started_at,
-                tasks=[item.task for item in SCREENING_CASES],
+                tasks=[
+                    item.task.model_copy(update={"timeout_seconds": timeout_seconds})
+                    for item in SCREENING_CASES
+                ],
                 result=scored,
                 failure_categories=provider.failures,
             )

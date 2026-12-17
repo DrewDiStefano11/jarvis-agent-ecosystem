@@ -36,15 +36,15 @@ function measurements(record: LiveScreeningRecord) {
 function exportLiveCsv(records: LiveScreeningRecord[]) {
   const header = ['run_id', 'started_at', 'provider', 'model', 'dataset_version', 'scoring_version', 'status', 'quality_percent',
     'task_id', 'task_quality_percent', 'result', 'failure_category', 'latency_ms', 'input_tokens', 'output_tokens',
-    'checks_passed', 'checks_total', 'response']
+    'checks_passed', 'checks_total', 'response', 'timeout_seconds_per_request']
   const rows = records.flatMap(({ summary, report }) => {
     const identity = [summary.run_id, summary.started_at, summary.provider_name, summary.model, summary.dataset_version,
       summary.scoring_version, summary.status, summary.quality_percent]
-    if (!report) return [[...identity, ...Array<null>(10).fill(null)]]
+    if (!report) return [[...identity, ...Array<null>(11).fill(null)]]
     return report.result.tasks.flatMap(task => task.attempts.map(attempt => [
       ...identity, task.task_id, task.quality_percent, attempt.result, report.failure_categories[task.task_id] ?? null,
       attempt.latency_ms, attempt.input_tokens, attempt.output_tokens, attempt.checks.filter(item => item.passed).length,
-      attempt.checks.length, attempt.response,
+      attempt.checks.length, attempt.response, report.plan.timeout_seconds_per_request,
     ]))
   })
   downloadBenchmark('jarvis-live-screening.csv', 'text/csv;charset=utf-8', [
@@ -78,6 +78,7 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
     ['Status', record => statusText[record.summary.status]],
     ['Quality', record => score(record.summary.quality_percent)],
     ['Responses received', ({ report }) => report ? `${report.result.successful_responses} / ${report.plan.maximum_requests}` : 'Unavailable'],
+    ['Timeout per request', ({ report }) => report ? report.plan.timeout_seconds_per_request + ' s' : 'Unavailable'],
     ['Median response latency', record => metrics.get(record.summary.run_id)?.median],
     ['95th percentile response latency', record => metrics.get(record.summary.run_id)?.tail],
     ['Reported input tokens', record => metrics.get(record.summary.run_id)?.input],
@@ -152,6 +153,7 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
             <p>{task.scoring}</p>
             {report.failure_categories[task.id] && <p>{report.failure_categories[task.id]?.replaceAll('_', ' ')}</p>}
             {report.result.tasks.find(item => item.task_id === task.id)?.attempts.map(attempt => <div key={attempt.repetition}>
+              {attempt.result !== 'ok' && !report.failure_categories[task.id] && <p>{attempt.result.replaceAll('_', ' ')}</p>}
               {attempt.response !== null && <pre>{attempt.response}</pre>}
               <ul>{attempt.checks.map(check => <li key={check.name}>{check.name} · {check.passed ? 'Pass' : 'Fail'}</li>)}</ul>
             </div>)}

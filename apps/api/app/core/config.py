@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.model_providers.contracts import BUILTIN_ADAPTER_CAPABILITIES
 from app.model_providers.http import is_loopback_endpoint
+from app.models.screening_benchmark import ScreeningTimeoutSeconds
 
 
 class Settings(BaseSettings):
@@ -288,6 +289,9 @@ class Settings(BaseSettings):
     )
     model_openai_compatible_health_strategy: Literal["models", "root", "configuration"] = Field(
         "models", alias="JARVIS_MODEL_OPENAI_COMPATIBLE_HEALTH_STRATEGY"
+    )
+    resources_screening_timeout_seconds: ScreeningTimeoutSeconds = Field(
+        30, alias="JARVIS_RESOURCES_SCREENING_TIMEOUT_SECONDS"
     )
     model_provider_priority: str = Field(
         "ollama,openai-compatible",

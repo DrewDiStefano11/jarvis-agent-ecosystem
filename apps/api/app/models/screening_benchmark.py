@@ -1,7 +1,7 @@
 """Operator-facing contract for standardized fixture benchmarks."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
@@ -14,6 +14,7 @@ FixtureModel = Literal["reference-fixture", "mixed-fixture", "format-fixture"]
 CATEGORIES = ("coding", "debugging", "reasoning", "planning", "instruction_following")
 DATASET_VERSION = "jarvis-screening/1"
 SCORER_VERSION = "deterministic/1"
+ScreeningTimeoutSeconds = Annotated[int, Field(ge=5, le=60)]
 
 
 class ScreeningConfig(BaseModel):
@@ -51,7 +52,7 @@ class ScreeningTask(BaseModel):
     output_format: Literal["json_object"] = "json_object"
     capability: Literal["chat"] = "chat"
     maximum_output_tokens: Literal[256] = 256
-    timeout_seconds: Literal[5] = 5
+    timeout_seconds: ScreeningTimeoutSeconds = 5
     weight: Literal[1] = 1
     scoring: str
 
@@ -132,7 +133,7 @@ class LiveScreeningPlan(BaseModel):
     scoring_version: Literal["deterministic/1"] = SCORER_VERSION
     maximum_requests: Literal[5] = 5
     maximum_output_tokens_per_request: Literal[256] = 256
-    timeout_seconds_per_request: Literal[5] = 5
+    timeout_seconds_per_request: ScreeningTimeoutSeconds = 5
     paid_ceiling_usd: Literal[0] = 0
     concurrency: Literal[1] = 1
     requests: list[dict] = Field(min_length=5, max_length=5)

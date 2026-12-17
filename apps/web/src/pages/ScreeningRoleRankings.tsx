@@ -41,7 +41,7 @@ export function ScreeningRoleRankings({ source, datasetVersion, scoringVersion, 
         </tr></thead>
         <tbody>{rankings.map(role => <tr key={role.id}>
           <th scope="row">{role.label}</th>
-          <td>{role.criteria.map(({ metric, weight }) => screeningMetricLabels[metric] + ' ' + weight).join(' · ')}{role.incompatible && <div>Task sets differ</div>}</td>
+          <td>{role.criteria.map(({ metric, weight }) => screeningMetricLabels[metric] + ' ' + weight).join(' · ')}{role.incompatible && <div>Benchmark conditions differ</div>}</td>
           {role.candidates.map(candidate => <td key={candidate.runId + candidate.model}>
             {candidate.score != null ? (candidate.rank == null ? `${candidate.score}%` : `#${candidate.rank} · ${candidate.score}%`)
               : !candidate.completed ? 'Incomplete run'

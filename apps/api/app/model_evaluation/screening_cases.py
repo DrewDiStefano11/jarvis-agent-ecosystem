@@ -127,7 +127,7 @@ def _task(
             user_prompt=task.prompt,
             output_schema_name=None,
             expectations=(
-                ScreeningExpectation(label="Exact JSON fields", keys=keys),
+                ScreeningExpectation(category="structure", label="Exact JSON fields", keys=keys),
                 *(
                     ScreeningExpectation(label=label, keys=keys, rule=rule)
                     for label, rule in checks

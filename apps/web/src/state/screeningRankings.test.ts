@@ -37,6 +37,20 @@ it('withholds rank for incomplete runs, unmatched task coverage and zero total w
   expect(disabled.find(role => role.id === 'planner')?.candidates.every(item => item.score === null)).toBe(true)
 })
 
+it('withholds speed-based ranks when the signed request timeouts differ', () => {
+  const testCandidates = [reference, other].map((candidate, index) => ({
+    ...candidate,
+    speedTimeoutSeconds: index === 0 ? 5 : 30,
+    metrics: { ...candidate.metrics, overall: 100, response_rate: 100, speed: 90 },
+    taskIds: { ...candidate.taskIds, overall: ['code-1'], response_rate: ['code-1'], speed: ['code-1'] },
+  }))
+  const ranked = rankScreening(testCandidates, {})
+  expect(ranked.find(role => role.id === 'worker')).toMatchObject({
+    incompatible: true, candidates: [{ rank: null }, { rank: null }],
+  })
+  expect(ranked.find(role => role.id === 'coder')?.candidates.map(({ rank }) => rank)).toEqual([1, 1])
+})
+
 it('interpolates latency percentiles and distinguishes missing samples', () => {
   expect(percentile([300, 100, 700], 0.5)).toBe(300)
   expect(percentile([100, 200], 0.95)).toBe(195)

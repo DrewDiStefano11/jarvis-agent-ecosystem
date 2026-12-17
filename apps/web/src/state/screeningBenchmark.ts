@@ -114,6 +114,7 @@ export interface LiveScreeningRecord {
       paid_ceiling_usd: 0
       maximum_requests: number
       maximum_output_tokens_per_request: number
+      timeout_seconds_per_request: number
     }
     plan_hash: string
     source: 'provider'

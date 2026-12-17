@@ -77,6 +77,7 @@ from app.model_providers.contracts import (
     ModelMessage,
     ModelOutputSchema,
 )
+from app.model_providers.errors import RequestTimeoutError
 
 REPAIR_SUFFIX = (
     "\n\nYour previous response failed validation. Respond again, carefully "
@@ -206,7 +207,7 @@ async def _generate(
     started = time.perf_counter()
     try:
         response = await asyncio.wait_for(provider.generate(request), timeout=timeout_seconds)
-    except TimeoutError:
+    except (TimeoutError, RequestTimeoutError):
         elapsed = (time.perf_counter() - started) * 1000
         return "", elapsed, None, None, EvalFailureCode.TIMEOUT
     except Exception:  # noqa: BLE001 - provider failures map to a failure code

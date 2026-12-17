@@ -32,6 +32,7 @@ export interface ScreeningCandidate {
   model: string
   label: string
   completed: boolean
+  speedTimeoutSeconds?: number
   metrics: Partial<Record<Metric, number>>
   taskIds: Partial<Record<Metric, string[]>>
 }
@@ -80,10 +81,10 @@ export function liveCandidates(records: LiveScreeningRecord[]): ScreeningCandida
     const evidence = taskEvidence(report?.tasks ?? [], report?.result.tasks ?? [])
     if (report) {
       const taskIds = report.tasks.map(task => task.id).sort()
-      const timeouts = new Map(report.tasks.map(task => [task.id, task.timeout_seconds * 1000]))
-      const attempts = report.result.tasks.flatMap(task => task.attempts.map(attempt => ({ attempt, timeout: timeouts.get(task.task_id) })))
-      const withinBudget = attempts.flatMap(({ attempt, timeout }) =>
-        attempt.response !== null && attempt.latency_ms != null && timeout
+      const timeout = report.plan.timeout_seconds_per_request * 1000
+      const attempts = report.result.tasks.flatMap(task => task.attempts)
+      const withinBudget = attempts.flatMap(attempt =>
+        attempt.response !== null && attempt.latency_ms != null && timeout > 0
           ? [Math.max(0, 100 * (1 - attempt.latency_ms / timeout))]
           : [],
       )
@@ -102,6 +103,7 @@ export function liveCandidates(records: LiveScreeningRecord[]): ScreeningCandida
     return {
       runId: summary.run_id, provider: summary.integration, model: summary.model,
       label: summary.provider_name + ' / ' + summary.model, completed: summary.status === 'completed',
+      speedTimeoutSeconds: report?.plan.timeout_seconds_per_request,
       ...evidence,
     }
   })
@@ -117,7 +119,9 @@ export function rankScreening(candidates: ScreeningCandidate[], edits: Screening
     const weightTotal = criteria.reduce((total, item) => total + item.weight, 0)
     const incompatible = criteria.some(({ metric }) => {
       const measured = candidates.filter(candidate => candidate.completed && candidate.metrics[metric] != null)
-      const signatures = new Set(measured.map(candidate => JSON.stringify(candidate.taskIds[metric])))
+      const signatures = new Set(measured.map(candidate =>
+        JSON.stringify([candidate.taskIds[metric], metric === 'speed' ? candidate.speedTimeoutSeconds : null]),
+      ))
       return signatures.size > 1
     })
     const rows = candidates.map(candidate => {

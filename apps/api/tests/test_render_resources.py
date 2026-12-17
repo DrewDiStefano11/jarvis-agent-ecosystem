@@ -8,8 +8,9 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
+from app.core.config import Settings
 from app.core.errors import DomainError
 from app.main import create_app
 from app.models.identity import AssignPermissionRequest, CreateAgentRequest
@@ -26,6 +27,13 @@ OPERATOR = "mock-operator-" + "A" * 32
 KEY = "test_fixture_service_key"
 REPLACEMENT = "test_fixture_new_key"
 AUTH = {"Authorization": "Bearer " + OPERATOR, "Origin": ORIGIN}
+
+
+@pytest.mark.parametrize("value", ("4", "61", "30.5"))
+def test_hosted_screening_timeout_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setenv("JARVIS_RESOURCES_SCREENING_TIMEOUT_SECONDS", value)
+    with pytest.raises(ValidationError, match="JARVIS_RESOURCES_SCREENING_TIMEOUT_SECONDS"):
+        Settings(_env_file=None)
 
 
 @pytest.fixture
@@ -273,6 +281,19 @@ def test_expired_credentials_fail_closed_and_cannot_be_recovered_by_another_inst
         vault.seal(SecretStr(KEY), "groq", "groq")
 
 
+async def test_screening_reports_output_format_separately_from_task_failures():
+    from app.model_evaluation.screening import compare_fixture_models
+    from app.models.screening_benchmark import ScreeningConfig
+
+    comparison = await compare_fixture_models(
+        ScreeningConfig(models=("format-fixture", "mixed-fixture"), categories=("coding",))
+    )
+    invalid, incorrect = (result.tasks[0] for result in comparison.results)
+    assert invalid.quality_percent == 0
+    assert invalid.attempts[0].result == "response_format_invalid"
+    assert incorrect.attempts[0].result == "expectation_failed"
+
+
 async def test_screening_runs_only_authorized_fixtures_and_respects_bounds(hosted):
     core, portal, _ = hosted
     async with httpx.AsyncClient(
@@ -311,6 +332,7 @@ async def test_screening_runs_only_authorized_fixtures_and_respects_bounds(hoste
         assert reference["quality_percent"] == 100
         assert 0 < mixed["quality_percent"] < reference["quality_percent"]
         assert reference["successful_responses"] == mixed["successful_responses"] == 10
+        assert mixed["tasks"][0]["attempts"][0]["result"] == "expectation_failed"
         failures = mixed["tasks"][0]["attempts"][0]["checks"]
         assert any(
             check["name"] == "Below the lower bound" and not check["passed"] for check in failures
@@ -453,12 +475,19 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert body["model"] == model
         calls.append(body)
         if throttled:
+            if integration == "gemini":
+                assert outgoing.extensions["timeout"]["read"] == 5
+                await asyncio.Future()
             return httpx.Response(
                 429, headers={"Retry-After": "30"}, json={"error": "rate limit"}, request=outgoing
             )
         if integration == "groq" and body.get("response_format", {}).get("type") == "json_schema":
             return response(outgoing, '{"ok":true}')
+        assert outgoing.extensions["timeout"]["read"] == 30
         index = len(calls) - (2 if integration == "groq" else 1)
+        if integration == "gemini" and index == 0:
+            # Exercise the full route with a mock slower than the previous five-second cutoff.
+            await asyncio.sleep(5.05)
         return response(outgoing, answers[index])
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercepted)
@@ -569,6 +598,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
         proposal = prepared.json()["data"]
         plan = proposal["plan"]
         assert plan["maximum_requests"] == 5 and plan["paid_ceiling_usd"] == 0
+        assert plan["timeout_seconds_per_request"] == 30
         for request_body, task in zip(plan["requests"], SCREENING_CASES, strict=True):
             assert request_body["messages"] == [
                 {"role": "system", "content": task.task.instructions},
@@ -609,6 +639,14 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert altered.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
         assert len(calls) == before
 
+        with monkeypatch.context() as changed:
+            changed.setattr(core.state.settings, "resources_screening_timeout_seconds", 45)
+            different_timeout = await client.post(
+                benchmark + "/execute", headers=AUTH, json=approval
+            )
+            assert different_timeout.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
+            assert len(calls) == before
+
         report = await client.post(benchmark + "/execute", headers=AUTH, json=approval)
         assert report.status_code == 200, report.text
         assert calls[before:] == plan["requests"]
@@ -616,6 +654,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
         record = report.json()["data"]
         assert record["result"]["quality_percent"] == 100
         assert record["result"]["successful_responses"] == 5
+        assert all(task["timeout_seconds"] == 30 for task in record["tasks"])
         assert all(task["attempts"][0]["input_tokens"] == 10 for task in record["result"]["tasks"])
         assert record["failure_categories"] == {}
         saved_results = await client.get(benchmark + "/runs", headers=AUTH)
@@ -639,20 +678,26 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert len(calls) == before + 5
 
         throttled = True
-        next_plan = (await client.post(benchmark + "/prepare", headers=AUTH, json=body)).json()[
-            "data"
-        ]
-        next_run = await client.post(
-            benchmark + "/execute",
-            headers=AUTH,
-            json={
-                **approval,
-                "run_id": next_plan["plan"]["run_id"],
-                "expires_at": next_plan["plan"]["expires_at"],
-                "expected_plan_hash": next_plan["plan_hash"],
-                "plan_signature": next_plan["plan_signature"],
-            },
-        )
+        with monkeypatch.context() as shortened:
+            if integration == "gemini":
+                shortened.setattr(core.state.settings, "resources_screening_timeout_seconds", 5)
+            next_plan = (await client.post(benchmark + "/prepare", headers=AUTH, json=body)).json()[
+                "data"
+            ]
+            next_run = await asyncio.wait_for(
+                client.post(
+                    benchmark + "/execute",
+                    headers=AUTH,
+                    json={
+                        **approval,
+                        "run_id": next_plan["plan"]["run_id"],
+                        "expires_at": next_plan["plan"]["expires_at"],
+                        "expected_plan_hash": next_plan["plan_hash"],
+                        "plan_signature": next_plan["plan_signature"],
+                    },
+                ),
+                timeout=10,
+            )
         assert next_run.status_code == 200, next_run.text
         partial = next_run.json()["data"]
         assert partial["result"]["quality_percent"] is None
@@ -661,10 +706,21 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert history[0]["quality_percent"] is None
         assert partial["result"]["failed_responses"] == 5
         assert len(calls) == before + 6
-        assert partial["failure_categories"]["coding-clamp-001"] == "temporary_rate_limit"
+        first_failure = partial["result"]["tasks"][0]["attempts"][0]
+        if integration == "gemini":
+            assert partial["plan"]["timeout_seconds_per_request"] == 5
+            assert first_failure["result"] == "timeout"
+            assert first_failure["latency_ms"] >= 4900
+            assert first_failure["checks"] == []
+        else:
+            assert partial["failure_categories"]["coding-clamp-001"] == "temporary_rate_limit"
         assert partial["failure_categories"]["debug-window-001"] == "skipped_after_provider_failure"
         if integration != "groq":
-            assert portal.app.state.live_screening_service.free.snapshot()[0]["exhausted"]
+            free_state = portal.app.state.live_screening_service.free.snapshot()[0]
+            if integration == "gemini":
+                assert free_state["remaining_requests"] == 4
+            else:
+                assert free_state["exhausted"]
 
         if integration == "gemini":
             from app.model_evaluation import live_screening
