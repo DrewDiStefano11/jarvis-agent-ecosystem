@@ -708,6 +708,38 @@ def test_all_hosted_credentials_coexist_and_remain_ineligible(profile_app):
             "catalog_confirmed",
             True,
         ),
+        (
+            "novita",
+            "api.novita.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
+        (
+            "siliconflow",
+            "api.siliconflow.com",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
+        (
+            "aihubmix",
+            "aihubmix.com",
+            {"data": [{"model_id": "vendor/model"}, {"model_id": "legacy(33)"}]},
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "hyperbolic",
+            "api.hyperbolic.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
         ("mistral", "api.mistral.ai", {}, 429, "rate_limited", None),
         ("mistral", "api.mistral.ai", {}, 401, "authentication_failed", False),
         (
@@ -746,8 +778,18 @@ async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
 
     def respond(request):
         assert request.method == "GET" and request.url.host == host
+        if integration == "novita":
+            assert request.url.path == "/openai/v1/models"
+            assert request.headers["Content-Type"] == "application/json"
+        if integration == "siliconflow":
+            assert request.url.path == "/v1/models"
+            assert request.url.params["sub_type"] == "chat"
+        if integration == "hyperbolic":
+            assert request.url.path == "/inference/v1/models"
+        if integration == "aihubmix":
+            assert request.url.path == "/api/v1/models"
         assert request.headers.get("Authorization") == (
-            None if integration in {"kilo", "aionlabs"} else f"Bearer {key}"
+            None if integration in {"kilo", "aionlabs", "aihubmix"} else f"Bearer {key}"
         )
         return httpx.Response(status, json=payload)
 

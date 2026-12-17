@@ -29,9 +29,13 @@ _CATALOG_ENDPOINTS = {
     "aionlabs": "https://api.aionlabs.ai/v1/models",
     "pollinations": "https://gen.pollinations.ai/v1/models",
     "sentio_gate": "https://api.sentiogate.dev/v1/models",
+    "novita": "https://api.novita.ai/openai/v1/models",
+    "hyperbolic": "https://api.hyperbolic.ai/inference/v1/models",
+    "siliconflow": "https://api.siliconflow.com/v1/models?sub_type=chat",
+    "aihubmix": "https://aihubmix.com/api/v1/models",
 }
-_PUBLIC_CATALOGS = {"kilo", "opencode", "chutes", "aionlabs", "pollinations"}
-_AUTH_REQUIRED_CATALOGS = {"cohere", "mistral"}
+_PUBLIC_CATALOGS = {"kilo", "opencode", "chutes", "aionlabs", "pollinations", "aihubmix"}
+_AUTH_REQUIRED_CATALOGS = {"cohere", "mistral", "novita", "siliconflow", "hyperbolic"}
 _LABELS = {
     "gemini": "Google Gemini",
     "openrouter": "OpenRouter",
@@ -79,12 +83,15 @@ def _profile(service, actor, session, name, revision, expected_digest=None):
     return result
 
 
-async def _metadata_response(client, credential, endpoint, *, max_bytes=262144):
+async def _metadata_response(
+    client, credential, endpoint, *, max_bytes=262144, json_content_type=False
+):
     async with client.stream(
         "GET",
         endpoint,
         headers={
             **({"Authorization": f"Bearer {credential.get_secret_value()}"} if credential else {}),
+            **({"Content-Type": "application/json"} if json_content_type else {}),
             "Accept": "application/json",
             "Accept-Encoding": "identity",
         },
@@ -114,11 +121,13 @@ async def _metadata_response(client, credential, endpoint, *, max_bytes=262144):
 
 
 async def _catalog(client, credential, endpoint, integration):
+    max_bytes = 1048576 if integration in _PUBLIC_CATALOGS or integration == "novita" else 262144
     status, payload = await _metadata_response(
         client,
         credential,
         endpoint,
-        max_bytes=1048576 if integration in _PUBLIC_CATALOGS else 262144,
+        max_bytes=2 * max_bytes if integration == "aihubmix" else max_bytes,
+        json_content_type=integration == "novita",
     )
     if status != "ok":
         return ("unavailable" if status == "not_found" else status), [], False
@@ -127,14 +136,18 @@ async def _catalog(client, credential, endpoint, integration):
     records = payload.get("models" if cohere else "data")
     if not isinstance(records, list) or len(records) > 2048:
         return "invalid_catalog", [], False
+    model_field = {"cohere": "name", "aihubmix": "model_id"}.get(integration, "id")
     models = []
     for record in records:
-        model = record.get("name" if cohere else "id") if isinstance(record, dict) else None
-        if (
-            not isinstance(model, str)
-            or not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model)
-            or (credential is not None and credential.get_secret_value() in model)
-        ):
+        model = record.get(model_field) if isinstance(record, dict) else None
+        if not isinstance(model, str):
+            return "invalid_catalog", [], False
+        if not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model):
+            # The AIHubMix public listing includes legacy IDs with parentheses.
+            if integration == "aihubmix":
+                continue
+            return "invalid_catalog", [], False
+        if credential is not None and credential.get_secret_value() in model:
             return "invalid_catalog", [], False
         validate_safe_identifier(model)
         models.append(model)

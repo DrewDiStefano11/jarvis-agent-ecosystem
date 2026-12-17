@@ -225,13 +225,13 @@ database or Windows protection context has its own credential state.
 | Cohere | DPAPI | Authenticated chat model catalog, first page | Unavailable |
 | Kilo | DPAPI | Public catalog | Unavailable |
 | OpenCode | DPAPI | Public catalog | Unavailable |
-| Novita AI | DPAPI | Unavailable | Unavailable |
-| Hyperbolic | DPAPI | Unavailable | Unavailable |
+| Novita AI | DPAPI | Authenticated catalog | Unavailable |
+| Hyperbolic | DPAPI | Authenticated catalog | Unavailable |
 | Chutes | DPAPI | Public catalog | Unavailable |
 | AionLabs | DPAPI | Public catalog | Unavailable |
 | Typhoon | DPAPI | Unavailable | Unavailable |
-| SiliconFlow | DPAPI | Unavailable | Unavailable |
-| AIHubMix | DPAPI | Unavailable | Unavailable |
+| SiliconFlow | DPAPI | Authenticated international chat model catalog | Unavailable |
+| AIHubMix | DPAPI | Public catalog | Unavailable |
 | Pollinations | DPAPI | Public catalog | Unavailable |
 | Sentio Gate | DPAPI | Credentialed catalog | Unavailable |
 
@@ -250,6 +250,10 @@ Catalog contracts reviewed against [Mistral](https://docs.mistral.ai/api/endpoin
 [Kilo](https://kilo.ai/docs/gateway/api-reference),
 [OpenCode](https://opencode.ai/docs/console/api/models),
 [Chutes](https://chutes.ai/terms/),
+[Novita AI](https://docs.novita.ai/api-reference/model-apis-llm-list-models),
+[SiliconFlow International](https://docs.siliconflow.com/en/api-reference/models/get-model-list),
+[AIHubMix public catalog](https://skills.aihubmix.com/en/s/aihubmixApi/),
+[Hyperbolic](https://www.hyperbolic.ai/docs/inference/text-apis#list-models),
 [Aion Labs](https://api.aionlabs.ai/docs/api-reference/),
 [Pollinations](https://gen.pollinations.ai/docs) and
 [SentioGate](https://sentiogate.app/guides/opencode-claude-code-llm-router-sentiogate).
