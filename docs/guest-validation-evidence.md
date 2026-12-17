@@ -332,8 +332,17 @@ the next VM boot. When the caller supplies the independently verified
 `guest_profile` and distinct command and observation key IDs, the same
 entry point builds the secret-free preboot bundle after verifying that
 the staged attachment still belongs to the exact successor checkpoint.
-Repository integrity and finalization produce no source allocation or
-preboot bundle.
+For sealing, use the approved reservation builder with the returned bundle.
+Resume the same successor with `resume_registration_digest`, the same publication
+profile and key IDs, and a `SuccessorPartition` containing the release, prepared
+partition path, layout bytes, layout SHA-256 and independently pinned inert
+template SHA-256. The controller regenerates the bundle from the durable
+checkpoint and unclaimed attachment intent. It verifies the builder's bundle
+and template digests and rechecks the exact assignment through sealing.
+Use the returned `sealed_partition` path, SHA-256 and byte count for independent
+readback and the approved VHDX overlay procedure. Repository integrity and
+finalization produce no guest artifacts. If sealing is interrupted after output
+creation, preserve the protected output for reconciliation before retrying.
 
 `enrolled_source_session` also holds the original allocation and the source
 ISO through attachment and confirmed stopped-VM detachment. It requires the

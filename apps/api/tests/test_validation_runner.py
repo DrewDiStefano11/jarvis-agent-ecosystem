@@ -1158,7 +1158,11 @@ def test_partition_key_seal_requires_the_exact_assigned_slot_layout(tmp_path, ca
         with pytest.raises(DomainError):
             _assigned_layout(raw, layout_sha, "a" * 64)
         return
-    digest, size, validated = _assigned_layout(raw, layout_sha, "a" * 64)
+    with pytest.raises(DomainError):
+        _assigned_layout(raw, layout_sha, "0" * 64, template_digest="b" * 64)
+    with pytest.raises(DomainError):
+        _assigned_layout(raw, layout_sha, "a" * 64, template_digest="0" * 64)
+    digest, size, validated = _assigned_layout(raw, layout_sha, "a" * 64, template_digest="b" * 64)
     keys = {name: bytes([index + 1]) * KEY_SIZE for index, name in enumerate(CREDENTIAL_NAMES)}
     path = tmp_path / "partition.ext4"
     path.write_bytes(initial)

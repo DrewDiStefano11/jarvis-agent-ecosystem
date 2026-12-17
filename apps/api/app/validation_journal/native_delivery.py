@@ -266,7 +266,9 @@ class NativeDeliveryJournal:
                 )
 
     @contextmanager
-    def _started_scope(self, intent, capsule, *, preboot=False, recover_attachment=False):
+    def _started_scope(
+        self, intent, capsule, *, preboot=False, recover_attachment=False, unclaimed_only=False
+    ):
         """Hold the original native lock while checking the exact guest gate."""
         from app.validation_runner.catalog import describe_invocations
 
@@ -285,6 +287,7 @@ class NativeDeliveryJournal:
             if (
                 not history
                 or history[-1].kind not in states
+                or (unclaimed_only and history[-1].kind != "intent")
                 or self._checkpoint(intent, history[0 if recover_attachment else -1])[0] is None
                 or self._history(session, detach)
                 or not snapshot.steps
@@ -419,6 +422,7 @@ class NativeDeliveryJournal:
         observation_key_id,
         authority_check,
         expected_snapshot_digest=None,
+        unclaimed_only=False,
     ):
         """Return the assignment before attachment so the service disk can be sealed."""
         import json
@@ -440,7 +444,12 @@ class NativeDeliveryJournal:
         ):
             fail("GUEST_BOOT_UNAVAILABLE", "Original single-VM provisioning required.")
         names = TypeAdapter(Identifier)
-        with self._started_scope(intent, capsule, preboot=True) as (_, snapshot, step, selected):
+        with self._started_scope(intent, capsule, preboot=True, unclaimed_only=unclaimed_only) as (
+            _,
+            snapshot,
+            step,
+            selected,
+        ):
             if expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest:
                 fail("DELIVERY_JOURNAL_CHANGED", "Guest assignment checkpoint changed.")
             original = self._assignment_fields(
@@ -478,6 +487,7 @@ class NativeDeliveryJournal:
         observation_key_id,
         authority_check,
         expected_snapshot_digest=None,
+        unclaimed_only=False,
     ):
         """Serialize the exact assigned guest configuration without credential bytes."""
         import json
@@ -496,6 +506,7 @@ class NativeDeliveryJournal:
             observation_key_id=observation_key_id,
             authority_check=authority_check,
             expected_snapshot_digest=expected_snapshot_digest,
+            unclaimed_only=unclaimed_only,
         )
         raw = json.dumps(
             {

@@ -37,7 +37,7 @@ def refuse():
     ) from None
 
 
-def _assigned_layout(raw, expected_digest, bundle_digest):
+def _assigned_layout(raw, expected_digest, bundle_digest, *, template_digest=None):
     if (
         type(raw) is not bytes
         or not 1 <= len(raw) <= 8192
@@ -57,6 +57,7 @@ def _assigned_layout(raw, expected_digest, bundle_digest):
         or not re.fullmatch(r"[a-f0-9]{64}", parsed["imageSha256"])
         or not isinstance(parsed["templateSha256"], str)
         or not re.fullmatch(r"[a-f0-9]{64}", parsed["templateSha256"])
+        or (template_digest is not None and parsed["templateSha256"] != template_digest)
     ):
         refuse()
     size, offsets = parsed["imageByteCount"], parsed["offsets"]
@@ -75,6 +76,7 @@ def seal_assigned_guest_partition(
     layout_digest,
     bundle_digest,
     authority_check,
+    template_digest=None,
 ):
     """Read protected keys only on Windows and write only a new protected disk copy."""
     if (
@@ -91,7 +93,9 @@ def seal_assigned_guest_partition(
             refuse()
     authority_check()
     try:
-        image_digest, size, offsets = _assigned_layout(layout, layout_digest, bundle_digest)
+        image_digest, size, offsets = _assigned_layout(
+            layout, layout_digest, bundle_digest, template_digest=template_digest
+        )
         with ExitStack() as stack:
             for path in reversed(prepared.parents):
                 stack.enter_context(windows_directory(path, internal=True))

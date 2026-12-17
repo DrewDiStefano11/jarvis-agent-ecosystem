@@ -4052,6 +4052,7 @@ def test_protected_controller_single_dispatch(
         from app.validation_journal import guest_launcher, maintenance_watch
         from app.validation_runner import source_storage
         from app.validation_runner.guest_backend import PublicationProfile
+        from app.validation_runner.guest_partition import SealedGuestPartition, _assigned_layout
         from app.validation_runner.source_transfer import NativeValidationTransfer
 
         context = maintenance_watch.MaintenanceWatchContext(
@@ -4243,7 +4244,7 @@ def test_protected_controller_single_dispatch(
             lockfile_sha256="f" * 64,
         )
 
-        def recover_source():
+        def recover_source(partition=None):
             return guest_launcher.stage_configured_successor_gate(
                 intent.effect_id,
                 approval.approval_id,
@@ -4251,6 +4252,7 @@ def test_protected_controller_single_dispatch(
                 guest_profile=guest_profile,
                 command_key_id="command",
                 observation_key_id="observation",
+                partition=partition,
             )
 
         result_source = recover_source()
@@ -4270,10 +4272,76 @@ def test_protected_controller_single_dispatch(
         assert assignment["command_key_id"] == "command"
         assert assignment["observation_key_id"] == "observation"
         assert bundle["profile"] == guest_profile.model_dump(mode="json")
+        assert result_source.sealed_partition is None
+
+        bundle_digest = sha256(result_source.preboot_bundle).hexdigest()
+        prepared_layout = {
+            "state": "assigned-reservations",
+            "imageSha256": "1" * 64,
+            "imageByteCount": 16384,
+            "offsets": {"boot.key": 4096, "command.key": 8192, "observation.key": 12288},
+            "bundleSha256": bundle_digest,
+            "templateSha256": "2" * 64,
+        }
+
+        def prepared(**changes):
+            raw = json.dumps(dict(prepared_layout, **changes)).encode("ascii")
+            return guest_launcher.SuccessorPartition(
+                "release-" + "3" * 7,
+                tmp_path / "prepared.ext4",
+                raw,
+                sha256(raw).hexdigest(),
+                prepared_layout["templateSha256"],
+            )
+
+        sealed = SealedGuestPartition(tmp_path / "protected" / "sealed.ext4", "4" * 64, 16384)
+        seals = []
+
+        def seal(
+            root,
+            release,
+            path,
+            *,
+            layout,
+            layout_digest,
+            bundle_digest,
+            template_digest,
+            authority_check,
+        ):
+            assert (root, release, path) == (tmp_path, prepared().release, prepared().path)
+            authority_check()
+            _assigned_layout(layout, layout_digest, bundle_digest, template_digest=template_digest)
+            seals.append(path)
+            authority_check()
+            return sealed
+
+        monkeypatch.setattr(guest_launcher, "seal_assigned_guest_partition", seal)
+        with pytest.raises(DomainError):
+            recover_source(prepared(bundleSha256="0" * 64))
+        with pytest.raises(DomainError):
+            recover_source(prepared(templateSha256="0" * 64))
+        assert not seals
+        sealed_result = recover_source(prepared())
+        assert sealed_result == result_source._replace(sealed_partition=sealed)
+        assert seals == [prepared().path]
         with effects.service.repository.sessions() as session:
             assert [
                 entry.kind for entry in effects._history(session, result_source.attachment)
             ] == ["intent"]
+        successor_delivery = source_storage.staged_source_delivery(
+            effects.service,
+            effects.actor,
+            effects.workspace_id,
+            effects.request,
+            effects.journal_id,
+            tmp_path,
+            result_source.source,
+            fence.guard,
+        )
+        successor_delivery.claim(result_source.attachment)
+        with pytest.raises(DomainError):
+            recover_source(prepared())
+        assert seals == [prepared().path]
         with pytest.raises(DomainError):
             resume()
         assert b.calls.count("stop") == 1

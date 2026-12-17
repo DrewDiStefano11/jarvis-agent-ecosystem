@@ -4,10 +4,14 @@ import multiprocessing
 import os
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
 from types import FunctionType
 from typing import NamedTuple
 
+from app.models.development_validation import Digest
 from app.models.guest_observation import GuestCommandBinding
 from app.models.native_delivery import NativeDeliveryIntent
 from app.models.validation_execution import Identifier
@@ -23,6 +27,10 @@ from app.validation_journal.maintenance_watch import MaintenanceWatchContext
 from app.validation_runner.credentials import WindowsCollectorKey, load_staged_guest_channel_keys
 from app.validation_runner.guest_backend import PublicationProfile
 from app.validation_runner.guest_evidence import GuestEvidenceCollector
+from app.validation_runner.guest_partition import (
+    SealedGuestPartition,
+    seal_assigned_guest_partition,
+)
 from app.validation_runner.guest_registry import (
     enrolled_source_session,
     read_maintenance_enrollment,
@@ -42,11 +50,23 @@ from app.validation_runner.source_storage import (
 from app.validation_runner.source_transfer import NativeValidationTransfer
 
 
+@dataclass(frozen=True, slots=True)
+class SuccessorPartition:
+    """Offline builder output and independently reviewed inputs for one assignment."""
+
+    release: str
+    path: Path
+    layout: bytes
+    layout_digest: str
+    template_digest: str
+
+
 class ProtectedSuccessor(NamedTuple):
     snapshot: JournalSnapshot
     source: StagedSource | None
     attachment: NativeDeliveryIntent | None
     preboot_bundle: bytes | None
+    sealed_partition: SealedGuestPartition | None = None
 
 
 def run_configured_protected_gate(
@@ -110,14 +130,23 @@ def stage_configured_successor_gate(
     guest_profile: PublicationProfile | None = None,
     command_key_id: str | None = None,
     observation_key_id: str | None = None,
+    partition: SuccessorPartition | None = None,
 ):
-    """Advance a settled gate and prepare its exact successor under the same source approval."""
+    """Advance and stage a successor, or seal its assigned disk on a pinned resume."""
+    from pydantic import TypeAdapter
+
+    if partition is not None:
+        if (
+            type(partition) is not SuccessorPartition
+            or resume_registration_digest is None
+            or guest_profile is None
+        ):
+            refuse()
+        TypeAdapter(Digest).validate_python(partition.template_digest)
     if guest_profile is None:
         if command_key_id is not None or observation_key_id is not None:
             refuse()
     else:
-        from pydantic import TypeAdapter
-
         if type(guest_profile) is not PublicationProfile or command_key_id == observation_key_id:
             refuse()
         guest_profile = PublicationProfile.model_validate(guest_profile.model_dump(mode="json"))
@@ -157,7 +186,7 @@ def stage_configured_successor_gate(
             resume_registration_digest=resume_registration_digest,
             expected_snapshot_digest=successor.digest,
         )
-        bundle = None
+        bundle = sealed = None
         if guest_profile is not None:
             delivery = staged_source_delivery(
                 journal,
@@ -169,17 +198,38 @@ def stage_configured_successor_gate(
                 staged,
                 fence.guard,
             )
-            bundle = delivery.preboot_bundle(
-                intent,
-                staged.capsule,
-                profile=guest_profile,
-                enrollment_id=fence.enrollment,
-                command_key_id=command_key_id,
-                observation_key_id=observation_key_id,
-                authority_check=fence.guard,
-                expected_snapshot_digest=successor.digest,
-            )
-        return ProtectedSuccessor(successor, staged, intent, bundle)
+
+            def exact_bundle():
+                return delivery.preboot_bundle(
+                    intent,
+                    staged.capsule,
+                    profile=guest_profile,
+                    enrollment_id=fence.enrollment,
+                    command_key_id=command_key_id,
+                    observation_key_id=observation_key_id,
+                    authority_check=fence.guard,
+                    expected_snapshot_digest=successor.digest,
+                    unclaimed_only=partition is not None,
+                )
+
+            bundle = exact_bundle()
+            if partition is not None:
+
+                def guard_seal():
+                    if exact_bundle() != bundle:
+                        refuse()
+
+                sealed = seal_assigned_guest_partition(
+                    root,
+                    partition.release,
+                    partition.path,
+                    layout=partition.layout,
+                    layout_digest=partition.layout_digest,
+                    bundle_digest=sha256(bundle).hexdigest(),
+                    template_digest=partition.template_digest,
+                    authority_check=guard_seal,
+                )
+        return ProtectedSuccessor(successor, staged, intent, bundle, sealed)
 
 
 def _verify_settlement_off(fence, attachment):
