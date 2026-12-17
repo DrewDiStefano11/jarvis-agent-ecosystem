@@ -740,6 +740,30 @@ def test_all_hosted_credentials_coexist_and_remain_ineligible(profile_app):
             "catalog_confirmed",
             True,
         ),
+        (
+            "nvidia_nim",
+            "integrate.api.nvidia.com",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "typhoon",
+            "api.opentyphoon.ai",
+            [{"id": "vendor/model", "display_name": "Model"}],
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "typhoon",
+            "api.opentyphoon.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "invalid_catalog",
+            None,
+        ),
         ("mistral", "api.mistral.ai", {}, 429, "rate_limited", None),
         ("mistral", "api.mistral.ai", {}, 401, "authentication_failed", False),
         (
@@ -788,8 +812,12 @@ async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
             assert request.url.path == "/inference/v1/models"
         if integration == "aihubmix":
             assert request.url.path == "/api/v1/models"
+        if integration in {"nvidia_nim", "typhoon"}:
+            assert request.url.path == "/v1/models"
         assert request.headers.get("Authorization") == (
-            None if integration in {"kilo", "aionlabs", "aihubmix"} else f"Bearer {key}"
+            None
+            if integration in {"kilo", "aionlabs", "aihubmix", "nvidia_nim", "typhoon"}
+            else f"Bearer {key}"
         )
         return httpx.Response(status, json=payload)
 

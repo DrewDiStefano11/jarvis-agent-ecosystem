@@ -33,8 +33,19 @@ _CATALOG_ENDPOINTS = {
     "hyperbolic": "https://api.hyperbolic.ai/inference/v1/models",
     "siliconflow": "https://api.siliconflow.com/v1/models?sub_type=chat",
     "aihubmix": "https://aihubmix.com/api/v1/models",
+    "nvidia_nim": "https://integrate.api.nvidia.com/v1/models",
+    "typhoon": "https://api.opentyphoon.ai/v1/models",
 }
-_PUBLIC_CATALOGS = {"kilo", "opencode", "chutes", "aionlabs", "pollinations", "aihubmix"}
+_PUBLIC_CATALOGS = {
+    "kilo",
+    "opencode",
+    "chutes",
+    "aionlabs",
+    "pollinations",
+    "aihubmix",
+    "nvidia_nim",
+    "typhoon",
+}
 _AUTH_REQUIRED_CATALOGS = {"cohere", "mistral", "novita", "siliconflow", "hyperbolic"}
 _LABELS = {
     "gemini": "Google Gemini",
@@ -84,7 +95,7 @@ def _profile(service, actor, session, name, revision, expected_digest=None):
 
 
 async def _metadata_response(
-    client, credential, endpoint, *, max_bytes=262144, json_content_type=False
+    client, credential, endpoint, *, max_bytes=262144, json_content_type=False, array_catalog=False
 ):
     async with client.stream(
         "GET",
@@ -117,6 +128,8 @@ async def _metadata_response(
         decoded = json.loads(body)
     except (ValueError, RecursionError):
         return "invalid_catalog", None
+    if array_catalog:
+        return ("ok", {"data": decoded}) if isinstance(decoded, list) else ("invalid_catalog", None)
     return ("ok", decoded) if isinstance(decoded, dict) else ("invalid_catalog", None)
 
 
@@ -128,6 +141,7 @@ async def _catalog(client, credential, endpoint, integration):
         endpoint,
         max_bytes=2 * max_bytes if integration == "aihubmix" else max_bytes,
         json_content_type=integration == "novita",
+        array_catalog=integration == "typhoon",
     )
     if status != "ok":
         return ("unavailable" if status == "not_found" else status), [], False

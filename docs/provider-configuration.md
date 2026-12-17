@@ -220,7 +220,7 @@ database or Windows protection context has its own credential state.
 | Google Gemini | DPAPI | Credentialed catalog | Existing, evidence and activation gated |
 | OpenRouter | DPAPI | Key authentication and exact model | Existing, evidence and activation gated |
 | Mistral | DPAPI | Authenticated catalog | Unavailable |
-| NVIDIA NIM | DPAPI | Unavailable | Unavailable |
+| NVIDIA NIM | DPAPI | Public NVIDIA Build catalog | Unavailable |
 | SambaNova | DPAPI | Credentialed catalog | Unavailable |
 | Cohere | DPAPI | Authenticated chat model catalog, first page | Unavailable |
 | Kilo | DPAPI | Public catalog | Unavailable |
@@ -229,7 +229,7 @@ database or Windows protection context has its own credential state.
 | Hyperbolic | DPAPI | Authenticated catalog | Unavailable |
 | Chutes | DPAPI | Public catalog | Unavailable |
 | AionLabs | DPAPI | Public catalog | Unavailable |
-| Typhoon | DPAPI | Unavailable | Unavailable |
+| Typhoon | DPAPI | Public model catalog | Unavailable |
 | SiliconFlow | DPAPI | Authenticated international chat model catalog | Unavailable |
 | AIHubMix | DPAPI | Public catalog | Unavailable |
 | Pollinations | DPAPI | Public catalog | Unavailable |
@@ -254,6 +254,8 @@ Catalog contracts reviewed against [Mistral](https://docs.mistral.ai/api/endpoin
 [SiliconFlow International](https://docs.siliconflow.com/en/api-reference/models/get-model-list),
 [AIHubMix public catalog](https://skills.aihubmix.com/en/s/aihubmixApi/),
 [Hyperbolic](https://www.hyperbolic.ai/docs/inference/text-apis#list-models),
+[NVIDIA Build](https://docs.nvidia.com/nemo-helix/latest/documentation/models-and-inference),
+[Typhoon public model catalog](https://api.opentyphoon.ai/v1/models),
 [Aion Labs](https://api.aionlabs.ai/docs/api-reference/),
 [Pollinations](https://gen.pollinations.ai/docs) and
 [SentioGate](https://sentiogate.app/guides/opencode-claude-code-llm-router-sentiogate).
