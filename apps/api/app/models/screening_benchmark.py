@@ -1,0 +1,94 @@
+"""Operator-facing contract for standardized fixture benchmarks."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+ScreeningCategory = Literal["coding", "debugging", "reasoning", "planning", "instruction_following"]
+Difficulty = Literal["easy", "intermediate", "difficult"]
+FixtureModel = Literal["reference-fixture", "mixed-fixture", "format-fixture"]
+CATEGORIES = ("coding", "debugging", "reasoning", "planning", "instruction_following")
+DATASET_VERSION = "jarvis-screening/1"
+SCORER_VERSION = "deterministic/1"
+
+
+class ScreeningConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    models: tuple[FixtureModel, ...] = Field(
+        default=("reference-fixture", "mixed-fixture"), min_length=2, max_length=2
+    )
+    categories: tuple[ScreeningCategory, ...] = Field(
+        default=CATEGORIES, min_length=1, max_length=5
+    )
+    difficulty: Difficulty | None = None
+    repetitions: int = Field(default=1, ge=1, le=3, strict=True)
+    maximum_attempts: int = Field(default=30, ge=2, le=30, strict=True)
+    paid_ceiling_usd: Literal[0] = 0
+
+    @model_validator(mode="after")
+    def unique_selections(self):
+        if len(set(self.models)) != len(self.models) or len(set(self.categories)) != len(
+            self.categories
+        ):
+            raise ValueError("Select distinct models and categories.")
+        return self
+
+
+class ScreeningTask(BaseModel):
+    id: str
+    category: ScreeningCategory
+    difficulty: Difficulty
+    title: str
+    domain: str
+    instructions: str
+    prompt: str
+    prompt_version: Literal["1"] = "1"
+    output_format: Literal["json_object"] = "json_object"
+    capability: Literal["chat"] = "chat"
+    maximum_output_tokens: Literal[256] = 256
+    timeout_seconds: Literal[5] = 5
+    weight: Literal[1] = 1
+    scoring: str
+
+
+class ScreeningCheck(BaseModel):
+    name: str
+    passed: bool
+    detail: str
+
+
+class ScreeningAttempt(BaseModel):
+    repetition: int
+    response: str | None
+    result: str
+    checks: list[ScreeningCheck]
+
+
+class ScreeningTaskResult(BaseModel):
+    task_id: str
+    quality_percent: float | None
+    attempts: list[ScreeningAttempt]
+
+
+class ScreeningModelResult(BaseModel):
+    model: FixtureModel
+    quality_percent: float | None
+    successful_responses: int
+    failed_responses: int
+    tasks: list[ScreeningTaskResult]
+
+
+class ScreeningComparison(BaseModel):
+    dataset_version: Literal["jarvis-screening/1"] = DATASET_VERSION
+    scoring_version: Literal["deterministic/1"] = SCORER_VERSION
+    source: Literal["fixture"] = "fixture"
+    mode: Literal["model_only"] = "model_only"
+    provider_requests: Literal[0] = 0
+    concurrency: Literal[1] = 1
+    temperature: Literal[0] = 0
+    created_at: datetime
+    config: ScreeningConfig
+    tasks: list[ScreeningTask]
+    results: list[ScreeningModelResult]

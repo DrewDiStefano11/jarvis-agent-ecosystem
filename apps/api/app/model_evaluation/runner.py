@@ -166,6 +166,7 @@ def build_request(case: EvaluationCase, *, repetition: int, repair: bool) -> Mod
         output_schema=output_schema,
         prefer_no_reasoning=True,
         temperature=0.0,
+        max_output_tokens=case.max_output_tokens,
         task_id=f"{case.case_id}:rep{repetition}:repair{int(repair)}",
         correlation_id=f"eval-{case.case_id}",
     )

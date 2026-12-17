@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Request, Response
 
 from app.agent_runtime.authorization import RuntimeActorContext
 from app.core.errors import DomainError
+from app.model_evaluation.screening import compare_fixture_models
 from app.models.domain import TypedApiResponse
 from app.models.groq_acceptance import (
     ApproveGroqAcceptance,
@@ -25,6 +26,7 @@ from app.models.provider_configuration import (
     ProviderProfileView,
     SaveProviderProfile,
 )
+from app.models.screening_benchmark import ScreeningComparison, ScreeningConfig
 
 
 def private_response(response: Response):
@@ -145,6 +147,18 @@ async def execute_groq_acceptance(
 )
 def groq_smoke_history(request: Request, actor: ConfigurationActor):
     return TypedApiResponse(data=request.app.state.groq_acceptance_service.benchmark_history(actor))
+
+
+@configuration_routes.post(
+    "/benchmarks/screening/fixtures", response_model=TypedApiResponse[ScreeningComparison]
+)
+async def run_screening_fixtures(
+    body: ScreeningConfig, request: Request, actor: ConfigurationActor
+):
+    service = request.app.state.provider_configuration_service
+    with service.repository.sessions() as session:
+        service.authorize(actor, session)
+    return TypedApiResponse(data=await compare_fixture_models(body))
 
 
 @configuration_routes.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])

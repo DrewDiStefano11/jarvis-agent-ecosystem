@@ -20,6 +20,6 @@ describe('BenchmarkHistory', () => {
     const refresh = vi.fn().mockRejectedValue(new Error('intercepted failure'))
     render(<BenchmarkHistory runs={null} refresh={refresh} />)
     await userEvent.click(screen.getByRole('button', { name: 'Refresh benchmark results' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Benchmark results could not be loaded.')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Benchmark history could not be refreshed.')
   })
 })

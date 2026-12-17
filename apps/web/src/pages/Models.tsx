@@ -1,4 +1,5 @@
 import { BenchmarkHistory } from './BenchmarkHistory'
+import { ScreeningBenchmarks } from './ScreeningBenchmarks'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
 import { ArrowRight, Cpu, Layers, Server, ShieldCheck, Sparkles, Zap } from 'lucide-react'
@@ -805,7 +806,8 @@ export function Models() {
                   </form>
                 </section>
 
-                <BenchmarkHistory runs={providers.benchmarkRuns} refresh={providers.refreshBenchmarkHistory} />
+                <ScreeningBenchmarks result={providers.screeningComparison} run={providers.runScreeningFixtures} />
+                <BenchmarkHistory runs={providers.benchmarkRuns} refresh={providers.refreshBenchmarkHistory} stale={providers.benchmarkHistoryStale} />
 
                 <section className="panel" aria-label="One-request Groq acceptance">
                   <h2>One-request Groq acceptance</h2>

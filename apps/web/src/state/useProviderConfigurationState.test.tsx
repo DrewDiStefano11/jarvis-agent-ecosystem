@@ -23,16 +23,19 @@ it('does not execute under an old operator after approval resolves', async () =>
 it('prepares without inference and sends only after a separate explicit approval action', async () => {
   vi.clearAllMocks()
   const prepared = { id: 'acceptance-1', plan_hash: 'a'.repeat(64), status: 'prepared', plan: { provider_name: 'groq', profile_revision: 2 }, initialized_capacity: false }
-  vi.mocked(request).mockImplementation(async path => path.endsWith('/approve') ? { ...prepared, status: 'approved' } : path.endsWith('/execute') ? { ...prepared, status: 'succeeded' } : prepared)
+  const receipt = { id: 'acceptance-1', status: 'succeeded', score: 1 }
+  vi.mocked(request).mockImplementation(async path => path.endsWith('/approve') ? { ...prepared, status: 'approved' } : path.endsWith('/execute') ? { ...prepared, status: 'succeeded' } : path.endsWith('/benchmarks/groq-smoke') ? [receipt] : prepared)
   const hook = renderHook(() => useProviderConfigurationState('operator-a', vi.fn()))
   await act(async () => { await hook.result.current.prepareGroqAcceptance({ provider_name: 'groq', expected_revision: 2, account_evidence: {} }) })
   expect(vi.mocked(request).mock.calls.map(call => call[0])).toEqual(['/api/model-configuration/groq/acceptance/prepare'])
   await act(async () => { await hook.result.current.approveAndExecuteGroqAcceptance('acceptance-1', 'a'.repeat(64)) })
   expect(vi.mocked(request).mock.calls.map(call => call[0])).toEqual([
     '/api/model-configuration/groq/acceptance/prepare', '/api/model-configuration/groq/acceptance/acceptance-1/approve', '/api/model-configuration/groq/acceptance/acceptance-1/execute',
+    '/api/model-configuration/benchmarks/groq-smoke',
   ])
   expect(vi.mocked(request).mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ expected_plan_hash: 'a'.repeat(64), confirmation: 'approve_exactly_one_groq_request' }))
   expect(hook.result.current.acceptance?.status).toBe('succeeded')
+  expect(hook.result.current.benchmarkRuns).toEqual([receipt])
 })
 
 it('does not fetch off-page or expose another identity’s saved provider projection', async () => {

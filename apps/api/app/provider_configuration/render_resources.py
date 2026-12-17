@@ -32,6 +32,7 @@ _ROUTES = {
     ("POST", "/profiles"),
     ("POST", "/profiles/{provider_name}/metadata"),
     ("GET", "/benchmarks/groq-smoke"),
+    ("POST", "/benchmarks/screening/fixtures"),
     ("POST", "/groq/acceptance/prepare"),
     ("GET", "/groq/acceptance/{identifier}"),
     ("POST", "/groq/acceptance/{identifier}/approve"),

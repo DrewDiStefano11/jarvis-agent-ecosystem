@@ -250,3 +250,65 @@ def test_expired_credentials_fail_closed_and_cannot_be_recovered_by_another_inst
         vault.open(ciphertext, "groq", "groq")
     with pytest.raises(DomainError, match="expired"):
         vault.seal(SecretStr(KEY), "groq", "groq")
+
+
+async def test_screening_runs_only_authorized_fixtures_and_respects_bounds(hosted):
+    _, portal, _ = hosted
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+    ) as client:
+        route = BASE + "/benchmarks/screening/fixtures"
+        assert (await client.post(route, headers={"Origin": ORIGIN}, json={})).status_code == 401
+        assert (
+            await client.post(
+                route, headers=AUTH, json={"models": ["openai/gpt-oss-120b", "mixed-fixture"]}
+            )
+        ).status_code == 422
+        too_many = await client.post(route, headers=AUTH, json={"maximum_attempts": 9})
+        assert too_many.json()["error"]["code"] == "BENCHMARK_ATTEMPT_BUDGET"
+        no_match = await client.post(
+            route, headers=AUTH, json={"categories": ["coding"], "difficulty": "difficult"}
+        )
+        assert no_match.json()["error"]["code"] == "BENCHMARK_EMPTY_SELECTION"
+        response = await client.post(
+            route, headers=AUTH, json={"repetitions": 2, "maximum_attempts": 20}
+        )
+        assert response.status_code == 200, response.text
+        comparison = response.json()["data"]
+        assert comparison["source"] == "fixture"
+        assert comparison["provider_requests"] == 0
+        assert comparison["dataset_version"] == "jarvis-screening/1"
+        assert {task["category"] for task in comparison["tasks"]} == {
+            "coding",
+            "debugging",
+            "reasoning",
+            "planning",
+            "instruction_following",
+        }
+        assert len(comparison["results"]) == 2
+        reference, mixed = comparison["results"]
+        assert reference["quality_percent"] == 100
+        assert 0 < mixed["quality_percent"] < reference["quality_percent"]
+        assert reference["successful_responses"] == mixed["successful_responses"] == 10
+        failures = mixed["tasks"][0]["attempts"][0]["checks"]
+        assert any(
+            check["name"] == "Below the lower bound" and not check["passed"] for check in failures
+        )
+        assert all(
+            len(task["attempts"]) == 2 for run in comparison["results"] for task in run["tasks"]
+        )
+        history = await client.get(BASE + "/benchmarks/groq-smoke", headers=AUTH)
+        assert history.json()["data"] == []
+
+
+def test_coding_checks_reject_unsupported_expressions_and_duplicate_fields():
+    from app.model_evaluation.runner import EvalFailureCode, score_expectations
+    from app.model_evaluation.screening_cases import SCREENING_CASES
+
+    coding = SCREENING_CASES[0].case
+    for bad in (
+        '{"expression":"abs(value)"}',
+        '{"expression":"max(lower, min(value, upper))","expression":"max(lower, min(value, upper))"}',
+    ):
+        _, outcome = score_expectations(coding.expectations, bad)
+        assert outcome == EvalFailureCode.EXPECTATION_FAILED

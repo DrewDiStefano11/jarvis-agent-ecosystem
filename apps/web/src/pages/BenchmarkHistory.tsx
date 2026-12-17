@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { downloadBenchmark } from './benchmarkExport'
 import type { GroqSmokeResult } from '../state/useProviderConfigurationState'
 
 function quoteCsv(value: string | number | null): string {
@@ -26,15 +27,14 @@ function downloadRuns(runs: GroqSmokeResult[], format: 'json' | 'csv') {
   }))
   const csv = rows.length ? [Object.keys(rows[0]!).join(','), ...rows.map(row => Object.values(row).map(quoteCsv).join(','))].join('\r\n') : ''
   const data = format === 'json' ? JSON.stringify(runs, null, 2) : csv
-  const url = URL.createObjectURL(new Blob([data], { type: format === 'json' ? 'application/json' : 'text/csv;charset=utf-8' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = 'jarvis-groq-smoke.' + format
-  link.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  downloadBenchmark(
+    'jarvis-groq-smoke.' + format,
+    format === 'json' ? 'application/json' : 'text/csv;charset=utf-8',
+    data,
+  )
 }
 
-export function BenchmarkHistory({ runs, refresh }: { runs: GroqSmokeResult[] | null; refresh: () => Promise<void> }) {
+export function BenchmarkHistory({ runs, refresh, stale = false }: { runs: GroqSmokeResult[] | null; refresh: () => Promise<void>; stale?: boolean }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(false)
 
@@ -63,8 +63,8 @@ export function BenchmarkHistory({ runs, refresh }: { runs: GroqSmokeResult[] | 
           </>
         )}
       </div>
-      {error && <p role="alert">Benchmark results could not be loaded.</p>}
-      {runs?.length === 0 && <p>No recorded Groq smoke runs.</p>}
+      {(error || stale) && <p role="alert">Benchmark history could not be refreshed.</p>}
+      {!error && !stale && runs?.length === 0 && <p>No recorded Groq smoke runs.</p>}
       {runs?.map(run => (
         <details key={run.id}>
           <summary>{run.model} · {run.status.replaceAll('_', ' ')} · {run.score === 1 ? '1 / 1' : 'Unscored'} · {new Date(run.created_at).toLocaleString()}</summary>

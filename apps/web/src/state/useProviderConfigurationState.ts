@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
+import type { ScreeningComparison, ScreeningConfig } from './screeningBenchmark'
 import { hostedResources, setResourcesToken } from '../api/resourcesSession'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
@@ -53,6 +54,10 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const [catalog, setCatalog] = useState<{ actorId: string; result: ProviderMetadata } | null>(null)
   const [acceptanceProjection, setAcceptanceProjection] = useState<{ actorId: string; result: GroqAcceptance } | null>(null)
   const [benchmarkHistory, setBenchmarkHistory] = useState<{ actorId: string; runs: GroqSmokeResult[] } | null>(null)
+  const [screening, setScreening] = useState<{ actorId: string; result: ScreeningComparison } | null>(null)
+  const screeningTicket = useRef(0)
+  const historyTicket = useRef(0)
+  const [benchmarkHistoryStale, setBenchmarkHistoryStale] = useState(false)
   const currentActor = useRef(actorId)
   useEffect(() => { currentActor.current = actorId }, [actorId])
   const refreshProviders = useCallback(async () => {
@@ -90,7 +95,11 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     setProjection({ actorId: '', data: null, error: null, loading: false })
     setCatalog(null)
     setAcceptanceProjection(null)
+    screeningTicket.current += 1
+    setScreening(null)
+    historyTicket.current += 1
     setBenchmarkHistory(null)
+    setBenchmarkHistoryStale(false)
   }, [])
   const configureOperator = useCallback(async () => {
     const result = await request<{ actor_id: string }>('/api/model-configuration/setup', {
@@ -117,12 +126,38 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     })
     if (currentActor.current === actorId) setAcceptanceProjection({ actorId, result })
   }, [actorId])
+  const refreshBenchmarkHistory = useCallback(async () => {
+    if (!actorId) return
+    const ticket = ++historyTicket.current
+    try {
+      const runs = await request<GroqSmokeResult[]>('/api/model-configuration/benchmarks/groq-smoke', {
+        headers: { 'X-Jarvis-Actor-Id': actorId },
+      })
+      if (historyTicket.current === ticket && currentActor.current === actorId) {
+        setBenchmarkHistory({ actorId, runs })
+        setBenchmarkHistoryStale(false)
+      }
+    } catch (error) {
+      if (historyTicket.current === ticket && currentActor.current === actorId) {
+        setBenchmarkHistoryStale(true)
+      }
+      throw error
+    }
+  }, [actorId])
+  const recordGroqAcceptance = useCallback(async (result: GroqAcceptance) => {
+    if (currentActor.current !== actorId) return
+    setAcceptanceProjection({ actorId, result })
+    if (['succeeded', 'failed', 'uncertain'].includes(result.status)) {
+      // The acceptance outcome has already been recorded. History refresh is read-only.
+      await refreshBenchmarkHistory().catch(() => undefined)
+    }
+  }, [actorId, refreshBenchmarkHistory])
   const refreshGroqAcceptance = useCallback(async (identifier: string) => {
     const result = await request<GroqAcceptance>(`/api/model-configuration/groq/acceptance/${encodeURIComponent(identifier)}`, {
       headers: { 'X-Jarvis-Actor-Id': actorId },
     })
-    if (currentActor.current === actorId) setAcceptanceProjection({ actorId, result })
-  }, [actorId])
+    await recordGroqAcceptance(result)
+  }, [actorId, recordGroqAcceptance])
   const approveAndExecuteGroqAcceptance = useCallback(async (identifier: string, hash: string) => {
     const current = acceptanceProjection?.actorId === actorId ? acceptanceProjection.result : null
     if (!current || current.id !== identifier || current.plan_hash !== hash || !['prepared', 'approved'].includes(current.status)) throw new Error('Review the current acceptance plan first')
@@ -138,19 +173,26 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     const result = await request<GroqAcceptance>(`${base}/execute`, {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({ expected_plan_hash: hash }),
     })
-    if (currentActor.current === actorId) setAcceptanceProjection({ actorId, result })
-  }, [acceptanceProjection, actorId])
-  const refreshBenchmarkHistory = useCallback(async () => {
-    const runs = await request<GroqSmokeResult[]>('/api/model-configuration/benchmarks/groq-smoke', {
-      headers: { 'X-Jarvis-Actor-Id': actorId },
+    await recordGroqAcceptance(result)
+  }, [acceptanceProjection, actorId, recordGroqAcceptance])
+  const runScreeningFixtures = useCallback(async (config: ScreeningConfig) => {
+    if (!actorId) return
+    const ticket = ++screeningTicket.current
+    const result = await request<ScreeningComparison>('/api/model-configuration/benchmarks/screening/fixtures', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(config),
     })
-    if (currentActor.current === actorId) setBenchmarkHistory({ actorId, runs })
+    if (screeningTicket.current === ticket && currentActor.current === actorId) {
+      setScreening({ actorId, result })
+    }
   }, [actorId])
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
   return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, refreshProviders, checkMetadata, metadata,
     prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
+    runScreeningFixtures,
+    screeningComparison: screening?.actorId === actorId ? screening.result : null,
+    benchmarkHistoryStale,
     benchmarkRuns: benchmarkHistory?.actorId === actorId ? benchmarkHistory.runs : null,
     acceptance: acceptanceProjection?.actorId === actorId ? acceptanceProjection.result : null,
     data: projection.actorId === actorId ? projection.data : null,
