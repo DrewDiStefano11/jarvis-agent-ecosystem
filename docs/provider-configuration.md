@@ -50,7 +50,7 @@ The operator view exposes only the credential's SHA-256 fingerprint to bind
 independently verified evidence without reopening or copying the secret key.
 
 Saving a profile makes no provider request. **Check Groq model access** and
-**Check Gemini model access** each make one authenticated GET to the matching
+**Check Google Gemini model access** each make one authenticated GET to the matching
 provider's official model catalog. The result shows catalog access, discovered
 model IDs and whether the exact configured model was listed. Inference and
 nonbillable eligibility require separate verification. An interrupted check
@@ -201,3 +201,55 @@ and accepts 128–4096. An operator may explicitly lower it (for example 512) fo
 small bounded cloud task without changing local defaults. Input/context plus this
 completion reservation must still fit all four Groq limits; reducing a completion
 cap does not create available quota. No setting here activates inference or startup.
+
+
+## Hosted integrations in Resources
+
+The authorized profile response includes `integrations`, the server catalog used
+by the live Resources form. The form accepts a credential before an exact model
+is selected. A saved integration is immutable so a stored credential cannot be
+sent to a different provider by editing its profile. To replace a key, enter
+the new one on the existing profile. To remove it, select Remove stored
+credential and save. Removal disables the profile. Existing audit records and
+the original DPAPI store remain in place. An installation using a different
+database or Windows protection context has its own credential state.
+
+| Provider | Credential management | Model and connection checks | Inference code |
+| --- | --- | --- | --- |
+| Groq | DPAPI | Credentialed catalog | Existing, exact Groq acceptance and capacity gates |
+| Google Gemini | DPAPI | Credentialed catalog | Existing, evidence and activation gated |
+| OpenRouter | DPAPI | Key authentication and exact model | Existing, evidence and activation gated |
+| Mistral | DPAPI | Authenticated catalog | Unavailable |
+| NVIDIA NIM | DPAPI | Unavailable | Unavailable |
+| SambaNova | DPAPI | Credentialed catalog | Unavailable |
+| Cohere | DPAPI | Authenticated chat model catalog, first page | Unavailable |
+| Kilo | DPAPI | Public catalog | Unavailable |
+| OpenCode | DPAPI | Public catalog | Unavailable |
+| Novita AI | DPAPI | Unavailable | Unavailable |
+| Hyperbolic | DPAPI | Unavailable | Unavailable |
+| Chutes | DPAPI | Public catalog | Unavailable |
+| AionLabs | DPAPI | Public catalog | Unavailable |
+| Typhoon | DPAPI | Unavailable | Unavailable |
+| SiliconFlow | DPAPI | Unavailable | Unavailable |
+| AIHubMix | DPAPI | Unavailable | Unavailable |
+| Pollinations | DPAPI | Public catalog | Unavailable |
+| Sentio Gate | DPAPI | Credentialed catalog | Unavailable |
+
+Cloudflare and local Ollama retain their existing configuration paths. Public
+catalog requests omit the saved credential. The catalog adapter uses bounded
+GETs to fixed endpoints and never follows redirects. A credentialed catalog
+reflects use of a key on the request. A successful response establishes
+authentication only for an endpoint documented to require a key. Model discovery
+and authentication confer no inference permission or zero-cost eligibility.
+The existing allowance contract excludes the added integrations, so setting
+`enabled` cannot activate one through a fabricated or mismatched grant.
+
+Catalog contracts reviewed against [Mistral](https://docs.mistral.ai/api/endpoint/models),
+[SambaNova](https://docs-prod.sambanova.ai/docs/api-reference/endpoints/model-list),
+[Cohere](https://docs.cohere.com/reference/list-models),
+[Kilo](https://kilo.ai/docs/gateway/api-reference),
+[OpenCode](https://opencode.ai/docs/console/api/models),
+[Chutes](https://chutes.ai/terms/),
+[Aion Labs](https://api.aionlabs.ai/docs/api-reference/),
+[Pollinations](https://gen.pollinations.ai/docs) and
+[SentioGate](https://sentiogate.app/guides/opencode-claude-code-llm-router-sentiogate).

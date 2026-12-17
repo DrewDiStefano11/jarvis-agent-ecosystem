@@ -577,8 +577,8 @@ async def test_metadata_never_follows_redirects_or_exposes_untrusted_error_bodie
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), follow_redirects=True
     ) as client:
-        state, models = await _catalog(
-            client, SecretStr(SECRET), "https://api.groq.com/openai/v1/models"
+        state, models, _ = await _catalog(
+            client, SecretStr(SECRET), "https://api.groq.com/openai/v1/models", "groq"
         )
     assert state == expected and models == []
     assert calls == ["https://api.groq.com/openai/v1/models"]
@@ -616,3 +616,152 @@ async def test_provider_rechecks_revocation_after_http_client_preparation():
         with pytest.raises(ProviderExecutionDisabledError):
             await provider.execute(ModelExecutionRequest(prompt="do not send"))
         assert revoked
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI profile persistence")
+def test_all_hosted_credentials_coexist_and_remain_ineligible(profile_app):
+    from uuid import uuid4
+
+    from app.provider_configuration.metadata import supported_integrations
+    from app.provider_configuration.service import ProviderConfigurationService
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    expected = {
+        "groq",
+        "gemini",
+        "openrouter",
+        "mistral",
+        "nvidia_nim",
+        "sambanova",
+        "cohere",
+        "kilo",
+        "opencode",
+        "novita",
+        "hyperbolic",
+        "chutes",
+        "aionlabs",
+        "typhoon",
+        "siliconflow",
+        "aihubmix",
+        "pollinations",
+        "sentio_gate",
+        "cloudflare",
+    }
+    assert {item.id for item in supported_integrations()} == expected
+    secrets = {name: uuid4().hex for name in expected}
+    for name, key in secrets.items():
+        result = service.save(
+            actor, draft(provider_name=name, integration=name, selected_model="", api_key=key)
+        )
+        assert result.credential_configured
+        assert not result.enabled
+        assert result.state == "evidence_required"
+        assert key not in result.model_dump_json()
+
+    reopened = ProviderConfigurationService(app)
+    assert {item.provider_name for item in reopened.list(actor)} == expected
+    assert not app.state.settings.verified_cloud_execution_allowed
+    name = "sentio_gate"
+    with pytest.raises(DomainError) as rebound:
+        reopened.save(
+            actor,
+            draft(provider_name=name, integration="mistral", api_key=None, expected_revision=1),
+        )
+    assert rebound.value.code == "MODEL_CONFIGURATION_INTEGRATION_CHANGED"
+    replacement = uuid4().hex
+    reopened.save(
+        actor, draft(provider_name=name, integration=name, api_key=replacement, expected_revision=1)
+    )
+    assert reopened.repository.resolve_key(name).get_secret_value() == replacement
+    removed = reopened.save(
+        actor,
+        draft(
+            provider_name=name,
+            integration=name,
+            api_key=None,
+            clear_credential=True,
+            expected_revision=2,
+        ),
+    )
+    assert not removed.credential_configured
+    for preserved in ("groq", "gemini", "openrouter"):
+        assert reopened.repository.resolve_key(preserved).get_secret_value() == secrets[preserved]
+
+
+@pytest.mark.parametrize(
+    ("integration", "host", "payload", "status", "expected_state", "authenticated"),
+    [
+        (
+            "kilo",
+            "ai-gateway.kilo.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "cohere",
+            "api.cohere.com",
+            {"models": [{"name": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
+        ("mistral", "api.mistral.ai", {}, 429, "rate_limited", None),
+        ("mistral", "api.mistral.ai", {}, 401, "authentication_failed", False),
+        (
+            "aionlabs",
+            "api.aionlabs.ai",
+            {"data": [{"name": "wrong-field"}]},
+            200,
+            "invalid_catalog",
+            None,
+        ),
+    ],
+)
+async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
+    profile_app, monkeypatch, integration, host, payload, status, expected_state, authenticated
+):
+    from uuid import uuid4
+
+    import httpx
+    from pydantic import SecretStr
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    key = uuid4().hex
+    monkeypatch.setattr("app.provider_configuration.service.protect", lambda key: b"opaque")
+    monkeypatch.setattr(
+        "app.provider_configuration.service.unprotect", lambda encrypted: SecretStr(key)
+    )
+    monkeypatch.setattr(
+        "app.provider_configuration.metadata.unprotect", lambda encrypted: SecretStr(key)
+    )
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    profile = service.save(
+        actor, draft(provider_name=integration, integration=integration, api_key=key)
+    )
+
+    def respond(request):
+        assert request.method == "GET" and request.url.host == host
+        assert request.headers.get("Authorization") == (
+            None if integration in {"kilo", "aionlabs"} else f"Bearer {key}"
+        )
+        return httpx.Response(status, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await check_profile_metadata(
+            service, actor, integration, profile.revision, client=client
+        )
+        with pytest.raises(DomainError) as changed:
+            await check_profile_metadata(
+                service, actor, integration, profile.revision + 1, client=client
+            )
+    assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
+    assert result.state == expected_state
+    assert result.credential_authenticated is authenticated
+    assert result.exact_model_available is (True if expected_state == "catalog_confirmed" else None)
+    assert key not in result.model_dump_json()
+    assert not service.list(actor)[0].enabled
