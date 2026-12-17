@@ -2,9 +2,11 @@
 
 import ipaddress
 import os
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response
 
+from app.agent_runtime.authorization import RuntimeActorContext
 from app.core.errors import DomainError
 from app.models.domain import TypedApiResponse
 from app.models.groq_acceptance import (
@@ -72,7 +74,7 @@ def require_local_operator_origin(request):
         )
 
 
-def configuration_actor(request):
+def configuration_actor(request: Request):
     require_local_operator_origin(request)
     actor_id = request.headers.get("X-Jarvis-Actor-Id")
     if not actor_id:
@@ -82,23 +84,39 @@ def configuration_actor(request):
     return request.app.state.agent_runtime_service.authenticate_actor(actor_id)
 
 
-@router.post("/groq/acceptance/prepare", response_model=TypedApiResponse[GroqAcceptanceView])
-def prepare_groq_acceptance(body: PrepareGroqAcceptance, request: Request):
-    actor = configuration_actor(request)
+ConfigurationActor = Annotated[RuntimeActorContext, Depends(configuration_actor)]
+
+
+# Mounted by the native router and, separately, the authenticated Render entry point.
+# The local setup route is intentionally absent from this set.
+configuration_routes = APIRouter(dependencies=[Depends(private_response)])
+
+
+@configuration_routes.post(
+    "/groq/acceptance/prepare", response_model=TypedApiResponse[GroqAcceptanceView]
+)
+def prepare_groq_acceptance(
+    body: PrepareGroqAcceptance, request: Request, actor: ConfigurationActor
+):
     return TypedApiResponse(data=request.app.state.groq_acceptance_service.prepare(actor, body))
 
 
-@router.get("/groq/acceptance/{identifier}", response_model=TypedApiResponse[GroqAcceptanceView])
-def get_groq_acceptance(identifier: str, request: Request):
-    actor = configuration_actor(request)
+@configuration_routes.get(
+    "/groq/acceptance/{identifier}", response_model=TypedApiResponse[GroqAcceptanceView]
+)
+def get_groq_acceptance(identifier: str, request: Request, actor: ConfigurationActor):
     return TypedApiResponse(data=request.app.state.groq_acceptance_service.get(actor, identifier))
 
 
-@router.post(
+@configuration_routes.post(
     "/groq/acceptance/{identifier}/approve", response_model=TypedApiResponse[GroqAcceptanceView]
 )
-def approve_groq_acceptance(identifier: str, body: ApproveGroqAcceptance, request: Request):
-    actor = configuration_actor(request)
+def approve_groq_acceptance(
+    identifier: str,
+    body: ApproveGroqAcceptance,
+    request: Request,
+    actor: ConfigurationActor,
+):
     return TypedApiResponse(
         data=request.app.state.groq_acceptance_service.approve(
             actor, identifier, body.expected_plan_hash
@@ -106,11 +124,15 @@ def approve_groq_acceptance(identifier: str, body: ApproveGroqAcceptance, reques
     )
 
 
-@router.post(
+@configuration_routes.post(
     "/groq/acceptance/{identifier}/execute", response_model=TypedApiResponse[GroqAcceptanceView]
 )
-async def execute_groq_acceptance(identifier: str, body: ExecuteGroqAcceptance, request: Request):
-    actor = configuration_actor(request)
+async def execute_groq_acceptance(
+    identifier: str,
+    body: ExecuteGroqAcceptance,
+    request: Request,
+    actor: ConfigurationActor,
+):
     return TypedApiResponse(
         data=await request.app.state.groq_acceptance_service.execute(
             actor, identifier, body.expected_plan_hash
@@ -118,44 +140,54 @@ async def execute_groq_acceptance(identifier: str, body: ExecuteGroqAcceptance, 
     )
 
 
-@router.get("/benchmarks/groq-smoke", response_model=TypedApiResponse[list[GroqSmokeResult]])
-def groq_smoke_history(request: Request):
-    actor = configuration_actor(request)
+@configuration_routes.get(
+    "/benchmarks/groq-smoke", response_model=TypedApiResponse[list[GroqSmokeResult]]
+)
+def groq_smoke_history(request: Request, actor: ConfigurationActor):
     return TypedApiResponse(data=request.app.state.groq_acceptance_service.benchmark_history(actor))
 
 
-@router.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])
-def list_profiles(request: Request):
+@configuration_routes.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])
+def list_profiles(request: Request, actor: ConfigurationActor):
     from app.provider_configuration.metadata import supported_integrations
 
-    actor = configuration_actor(request)
     settings = request.app.state.settings
+    service = request.app.state.provider_configuration_service
+    vault = service.credential_vault
     return TypedApiResponse(
         data=ModelConfigurationView(
-            profiles=request.app.state.provider_configuration_service.list(actor),
+            profiles=service.list(actor),
             integrations=supported_integrations(),
             execution_mode=settings.model_execution_mode,
             cloud_execution_enabled=settings.verified_cloud_execution_allowed,
-            credential_storage="windows_dpapi" if os.name == "nt" else "unavailable",
+            credential_storage=(
+                "temporary_encrypted"
+                if vault is not None
+                else "windows_dpapi"
+                if os.name == "nt"
+                else "unavailable"
+            ),
+            credential_expires_at=vault.expires_at if vault is not None else None,
         )
     )
 
 
-@router.post("/profiles", response_model=TypedApiResponse[ProviderProfileView])
-def save_profile(body: SaveProviderProfile, request: Request):
-    actor = configuration_actor(request)
+@configuration_routes.post("/profiles", response_model=TypedApiResponse[ProviderProfileView])
+def save_profile(body: SaveProviderProfile, request: Request, actor: ConfigurationActor):
     return TypedApiResponse(data=request.app.state.provider_configuration_service.save(actor, body))
 
 
-@router.post(
+@configuration_routes.post(
     "/profiles/{provider_name}/metadata", response_model=TypedApiResponse[ProviderMetadataView]
 )
 async def check_provider_metadata(
-    provider_name: str, body: ProviderMetadataRequest, request: Request
+    provider_name: str,
+    body: ProviderMetadataRequest,
+    request: Request,
+    actor: ConfigurationActor,
 ):
     from app.provider_configuration.metadata import check_profile_metadata
 
-    actor = configuration_actor(request)
     return TypedApiResponse(
         data=await check_profile_metadata(
             request.app.state.provider_configuration_service,
@@ -164,3 +196,6 @@ async def check_provider_metadata(
             body.expected_revision,
         )
     )
+
+
+router.include_router(configuration_routes)

@@ -28,7 +28,6 @@ from app.provider_configuration.groq_repository import (
     GroqRepository,
     rate_scope,
 )
-from app.provider_configuration.protection import unprotect
 from app.self_build.policy import digest
 
 
@@ -129,7 +128,14 @@ class GroqAcceptanceService:
                 "Acceptance policy or exact request changed.",
                 409,
             )
-        key = unprotect(row.encrypted_credential)
+        key = self.configuration.open_credential(row, configuration)
+        if (
+            self.configuration.credential_vault is not None
+            and key.get_secret_value() in plan.model_dump_json()
+        ):
+            raise DomainError(
+                "MODEL_CREDENTIAL_IN_METADATA", "Keep credentials out of account evidence.", 422
+            )
         if sha256(key.get_secret_value().encode()).hexdigest() != evidence.credential_fingerprint:
             raise DomainError(
                 "GROQ_ACCEPTANCE_BINDING_CHANGED",

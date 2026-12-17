@@ -135,7 +135,11 @@ async def test_durable_capacity_reservations_are_atomic_shared_and_do_not_activa
     assert report["measurement"]["input_tokens"] == 10
     assert report["measurement"]["output_tokens"] == 10
     exported = json.dumps(report)
-    for private in (SECRET, view.plan.evidence.credential_fingerprint, view.plan.evidence.account_id):
+    for private in (
+        SECRET,
+        view.plan.evidence.credential_fingerprint,
+        view.plan.evidence.account_id,
+    ):
         assert private not in exported
 
     now = datetime.now(UTC)

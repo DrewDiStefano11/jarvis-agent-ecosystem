@@ -2,6 +2,7 @@ import { BenchmarkHistory } from './BenchmarkHistory'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
 import { ArrowRight, Cpu, Layers, Server, ShieldCheck, Sparkles, Zap } from 'lucide-react'
+import { hostedResources } from '../api/resourcesSession'
 import { showcaseProvidersCatalog, type ShowcaseProviderCatalogEntry } from '../api/showcase'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
@@ -76,7 +77,7 @@ export function Models() {
   const { providers, runtime, system, demoPulse } = useAppStore()
   const { setActive } = providers
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
-  const [view, setView] = useState<'routing' | 'config'>(() => (!isShowcase && Boolean(providers.data) ? 'config' : 'routing'))
+  const [view, setView] = useState<'routing' | 'config'>(() => (hostedResources || (!isShowcase && Boolean(providers.data)) ? 'config' : 'routing'))
   const [selection, setSelection] = useState('')
   const [activeTier, setActiveTier] = useState<RoutingTierId | null>(null)
   const [selectedProviderId, setSelectedProviderId] = useState(isShowcase ? (showcaseProvidersCatalog[0]?.provider_name ?? '') : '')
@@ -93,6 +94,17 @@ export function Models() {
     && preparedProfile && !preparedProfile.enabled && preparedProfile.revision === acceptance.plan.profile_revision
     && !providers.data?.cloud_execution_enabled,
   )
+
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const input = event.currentTarget.elements.namedItem('operator_token') as HTMLInputElement
+    const token = input.value
+    input.value = ''
+    setBusy(true); setMessage('')
+    try { await providers.signInHosted(token) }
+    catch { setMessage('Resources sign-in failed. Verify the operator token and session availability.') }
+    finally { setBusy(false) }
+  }
 
   async function setup() {
     setBusy(true); setMessage('')
@@ -131,7 +143,7 @@ export function Models() {
         allowance: evidence?.size ? JSON.parse(await evidence.text()) : null,
       })
       setSelection(name)
-      setMessage('Provider saved. Keys are hidden. Activation and live acceptance remain separate; restart services after configuration changes.')
+      setMessage(hostedResources ? 'Provider saved.' : 'Provider saved. Restart local services after configuration changes.')
     } catch {
       setMessage('Provider was not saved. Check the current revision, model, protected credential and verified nonbillable allowance, then refresh and retry.')
     } finally { setBusy(false) }
@@ -260,7 +272,7 @@ export function Models() {
           <span className="res-zero-pill"><i aria-hidden="true" /> $0.00 Zero-Cost Active</span>
         </div>
 
-        <nav className="res-view-switch" aria-label="Resources workspace mode">
+        {!hostedResources && <nav className="res-view-switch" aria-label="Resources workspace mode">
           <button
             type="button"
             className={`res-view-tab${view === 'routing' ? ' is-active' : ''}`}
@@ -277,7 +289,7 @@ export function Models() {
           >
             Operator Config
           </button>
-        </nav>
+        </nav>}
 
         <div className="res-bar-right">
           <span className="res-metric-chip">Slots <strong>{slotLabel}</strong></span>
@@ -666,13 +678,32 @@ export function Models() {
           <div className="res-config-grid">
             <div className="res-config-col">
               <section className="panel" aria-label="Model operator">
-                <h2>Local model operator</h2>
-                <p>Provider setup uses a dedicated permission. It does not grant task execution or activate inference.</p>
-                <p>Selected identity: <strong>{runtime.actorId || 'None'}</strong></p>
-                <div className="res-btn-row">
-                  <button disabled={busy} onClick={() => void setup()}>Configure and select model operator</button>
-                  <button className="secondary" disabled={providers.loading || !runtime.actorId} onClick={() => void providers.refreshProviders()}>Refresh providers</button>
-                </div>
+                {hostedResources ? (
+                  <>
+                    <h2>Resources sign-in</h2>
+                    {providers.hostedActorId ? (
+                      <div className="res-btn-row">
+                        <button type="button" onClick={() => { providers.signOutHosted(); setMessage('') }}>Sign out</button>
+                        <button className="secondary" disabled={providers.loading} onClick={() => void providers.refreshProviders()}>Refresh providers</button>
+                      </div>
+                    ) : (
+                      <form onSubmit={event => void signIn(event)}>
+                        <label>Resources operator token<input name="operator_token" type="password" autoComplete="off" required maxLength={128} /></label>
+                        <button disabled={busy} type="submit">Sign in</button>
+                      </form>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <h2>Local model operator</h2>
+                    <p>Provider setup uses a dedicated permission. It does not grant task execution or activate inference.</p>
+                    <p>Selected identity: <strong>{runtime.actorId || 'None'}</strong></p>
+                    <div className="res-btn-row">
+                      <button disabled={busy} onClick={() => void setup()}>Configure and select model operator</button>
+                      <button className="secondary" disabled={providers.loading || !runtime.actorId} onClick={() => void providers.refreshProviders()}>Refresh providers</button>
+                    </div>
+                  </>
+                )}
                 {providers.error && <p role="alert">{providers.error}</p>}
                 {message && <p role="status">{message}</p>}
               </section>
@@ -682,7 +713,8 @@ export function Models() {
                   <section className="panel" aria-label="Execution configuration">
                     <h2>Execution configuration</h2>
                     <p>Mode: {providers.data.execution_mode}. Hosted execution: {providers.data.cloud_execution_enabled ? 'activated' : 'inactive'}.</p>
-                    <p>Credential storage: {providers.data.credential_storage === 'windows_dpapi' ? 'Windows user-bound encryption' : 'unavailable on this platform'}.</p>
+                    <p>Credential storage: {providers.data.credential_storage === 'temporary_encrypted' ? 'Temporary server-side encryption' : providers.data.credential_storage === 'windows_dpapi' ? 'Windows user-bound encryption' : 'unavailable on this platform'}.</p>
+                    {providers.data.credential_expires_at && <p>Credential session expires {new Date(providers.data.credential_expires_at).toLocaleString()}.</p>}
                     <p>Saving settings makes no inference requests. Account quota and a free label do not establish nonbillable eligibility.</p>
                   </section>
 
@@ -740,8 +772,8 @@ export function Models() {
                 <section className="panel" aria-label="Zero-cost and credential boundary">
                   <h2>Zero-Cost &amp; Credential Boundary</h2>
                   <p><strong>Cost limit:</strong> $0.00 / mo hard enforcement — paid inference and billing upgrades remain locked off across all providers.</p>
-                  <p><strong>Credential storage:</strong> Hosted API keys require Windows user-bound DPAPI encryption on the local host and are never stored or transmitted inside this isolated preview.</p>
-                  <p><strong>Activation safety:</strong> Saving a provider profile never triggers inference. Hosted execution stays inactive until independently verified free-tier evidence and an explicit one-request acceptance approval run locally.</p>
+                  <p><strong>Credential storage:</strong> {hostedResources ? 'Sign in to configure temporary, encrypted provider credentials.' : 'The local host protects provider keys with Windows DPAPI.'}</p>
+                  <p><strong>Activation safety:</strong> Saving a provider profile never triggers inference. Hosted execution stays inactive until independently verified free-tier evidence and explicit approval of the exact one-request plan.</p>
                 </section>
               </div>
             )}
@@ -759,17 +791,17 @@ export function Models() {
                     <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} aria-describedby="key-help" /></label>
                     <p id="key-help">Leave blank to keep the stored key. The field clears when submitted.</p>
                     <label><input name="clear_credential" type="checkbox" />Remove stored credential</label>
-                    <fieldset>
+                    {!hostedResources && <fieldset>
                       <legend>Models by task category (optional)</legend>
                       {textCapabilities.map(capability => (
                         <label key={capability}>{capability.replaceAll('_', ' ')}<input name={capability} maxLength={200} defaultValue={selected?.model_assignments[capability] ?? ''} /></label>
                       ))}
-                    </fieldset>
-                    <label>Verified account and model allowance (JSON)<input name="allowance" type="file" accept=".json,application/json" /></label>
+                    </fieldset>}
+                    {!hostedResources && <><label>Verified account and model allowance (JSON)<input name="allowance" type="file" accept=".json,application/json" /></label>
                     <p>Attach current independently verified nonbillable evidence for every enabled change. Uploaded evidence must contain no API keys.</p>
                     <p>For the first Groq request, keep this allowance empty and save the profile disabled. Prepare the one-request test below using account evidence. Remaining quota comes from the provider response.</p>
-                    <label><input name="enabled" type="checkbox" defaultChecked={selected?.enabled ?? false} disabled={Boolean(selected) && !providers.data.integrations?.find(item => item.id === selected?.integration)?.inference_supported} />Enable this profile when separately activated</label>
-                    <button disabled={busy || providers.data.credential_storage !== 'windows_dpapi'} type="submit">{busy ? 'Saving…' : 'Save provider'}</button>
+                    <label><input name="enabled" type="checkbox" defaultChecked={selected?.enabled ?? false} disabled={Boolean(selected) && !providers.data.integrations?.find(item => item.id === selected?.integration)?.inference_supported} />Enable this profile when separately activated</label></>}
+                    <button disabled={busy || providers.data.credential_storage === 'unavailable'} type="submit">{busy ? 'Saving…' : 'Save provider'}</button>
                   </form>
                 </section>
 

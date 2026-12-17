@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
+import { hostedResources, setResourcesToken } from '../api/resourcesSession'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
 export interface ProviderIntegration {
@@ -16,7 +17,8 @@ export interface ProviderProfile {
 }
 export interface ProviderConfiguration {
   integrations: ProviderIntegration[]; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
-  cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'unavailable'
+  cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'temporary_encrypted' | 'unavailable'
+  credential_expires_at?: string | null
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
@@ -42,7 +44,9 @@ export interface GroqAcceptance {
 }
 
 /** Redacted projection only. Credentials pass directly to fetch and never enter shared state. */
-export function useProviderConfigurationState(actorId: string, selectActor: (id: string) => void) {
+export function useProviderConfigurationState(localActorId: string, selectActor: (id: string) => void) {
+  const [hostedActorId, setHostedActorId] = useState('')
+  const actorId = hostedResources ? hostedActorId : localActorId
   const [active, setActive] = useState(false)
   const [projection, setProjection] = useState<{ actorId: string; data: ProviderConfiguration | null; error: string | null; loading: boolean }>({ actorId: '', data: null, error: null, loading: false })
   const generation = useRef(0)
@@ -59,7 +63,7 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
       const data = await request<ProviderConfiguration>('/api/model-configuration/profiles', { headers: { 'X-Jarvis-Actor-Id': actorId } })
       if (ticket === generation.current) setProjection({ actorId, data, error: null, loading: false })
     } catch {
-      if (ticket === generation.current) setProjection({ actorId, data: null, error: 'Provider settings could not be loaded. Select an authorized local model operator.', loading: false })
+      if (ticket === generation.current) setProjection({ actorId, data: null, error: 'Provider settings could not be loaded. Sign in or select an authorized model operator.', loading: false })
     }
   }, [actorId])
   useEffect(() => {
@@ -67,6 +71,27 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
     if (active) void Promise.resolve().then(() => { if (!cancelled) void refreshProviders() })
     return () => { cancelled = true; generation.current += 1 }
   }, [active, refreshProviders])
+  const signInHosted = useCallback(async (token: string) => {
+    setResourcesToken(token.trim())
+    try {
+      const data = await request<ProviderConfiguration>('/api/model-configuration/profiles')
+      setHostedActorId('hosted-operator')
+      setProjection({ actorId: 'hosted-operator', data, error: null, loading: false })
+    } catch (error) {
+      setResourcesToken('')
+      throw error
+    }
+  }, [])
+  const signOutHosted = useCallback(() => {
+    generation.current += 1
+    currentActor.current = ''
+    setResourcesToken('')
+    setHostedActorId('')
+    setProjection({ actorId: '', data: null, error: null, loading: false })
+    setCatalog(null)
+    setAcceptanceProjection(null)
+    setBenchmarkHistory(null)
+  }, [])
   const configureOperator = useCallback(async () => {
     const result = await request<{ actor_id: string }>('/api/model-configuration/setup', {
       method: 'POST', body: JSON.stringify({ confirmation: 'configure_model_operator' }),
@@ -124,7 +149,7 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
-  return { active, setActive, configureOperator, saveProvider, refreshProviders, checkMetadata, metadata,
+  return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, refreshProviders, checkMetadata, metadata,
     prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
     benchmarkRuns: benchmarkHistory?.actorId === actorId ? benchmarkHistory.runs : null,
     acceptance: acceptanceProjection?.actorId === actorId ? acceptanceProjection.result : null,

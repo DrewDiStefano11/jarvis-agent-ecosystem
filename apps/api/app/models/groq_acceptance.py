@@ -85,6 +85,7 @@ class GroqSmokeResponse(StrictRateModel):
 
 class GroqSmokeMeasurement(StrictRateModel):
     """Only validated, bounded provider data. No raw response body."""
+
     observed_at: datetime
     latency_ms: int = Field(ge=0)
     input_tokens: int = Field(ge=0)
