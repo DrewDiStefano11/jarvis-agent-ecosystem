@@ -28,7 +28,9 @@ from app.models.provider_configuration import (
 )
 from app.models.screening_benchmark import (
     ExecuteLiveScreening,
+    LiveScreeningRecord,
     LiveScreeningResult,
+    LiveScreeningSummary,
     PreparedLiveScreening,
     PrepareLiveScreening,
     ScreeningComparison,
@@ -180,6 +182,22 @@ def screening_history(request: Request, actor: ConfigurationActor):
 )
 def screening_run(run_id: UUID, request: Request, actor: ConfigurationActor):
     history = request.app.state.provider_configuration_service.screening
+    return TypedApiResponse(data=history.get(actor, run_id))
+
+
+@configuration_routes.get(
+    "/benchmarks/screening/live/runs", response_model=TypedApiResponse[list[LiveScreeningSummary]]
+)
+def live_screening_history(request: Request, actor: ConfigurationActor):
+    history = request.app.state.provider_configuration_service.live_screening_history
+    return TypedApiResponse(data=history.recent(actor))
+
+
+@configuration_routes.get(
+    "/benchmarks/screening/live/runs/{run_id}", response_model=TypedApiResponse[LiveScreeningRecord]
+)
+def live_screening_run(run_id: UUID, request: Request, actor: ConfigurationActor):
+    history = request.app.state.provider_configuration_service.live_screening_history
     return TypedApiResponse(data=history.get(actor, run_id))
 
 

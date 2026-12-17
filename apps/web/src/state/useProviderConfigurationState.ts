@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
-import type { ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
+import type { LiveScreeningRecord, LiveScreeningSummary, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
 import { hostedResources, setResourcesToken } from '../api/resourcesSession'
 
+const liveScreeningPath = '/api/model-configuration/benchmarks/screening/live/runs'
 const screeningPath = '/api/model-configuration/benchmarks/screening/fixtures'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
@@ -60,6 +61,10 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const [screeningHistory, setScreeningHistory] = useState<{
     actorId: string; runs: ScreeningRunSummary[] | null; unavailable: boolean
   } | null>(null)
+  const [liveRuns, setLiveRuns] = useState<{ actorId: string; runs: LiveScreeningSummary[] } | null>(null)
+  const [liveReports, setLiveReports] = useState<{ actorId: string; records: LiveScreeningRecord[] } | null>(null)
+  const liveHistoryTicket = useRef(0)
+  const liveReportTicket = useRef(0)
   const screeningTicket = useRef(0)
   const screeningHistoryTicket = useRef(0)
   const historyTicket = useRef(0)
@@ -105,6 +110,10 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     setScreening(null)
     screeningHistoryTicket.current += 1
     setScreeningHistory(null)
+    liveHistoryTicket.current += 1
+    liveReportTicket.current += 1
+    setLiveRuns(null)
+    setLiveReports(null)
     historyTicket.current += 1
     setBenchmarkHistory(null)
     setBenchmarkHistoryStale(false)
@@ -227,12 +236,31 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     }
     if (currentActor.current === actorId) await refreshScreeningHistory()
   }, [actorId, refreshScreeningHistory])
+  const refreshLiveScreening = useCallback(async () => {
+    if (!actorId) return
+    const ticket = ++liveHistoryTicket.current
+    const runs = await request<LiveScreeningSummary[]>(liveScreeningPath, { headers: { 'X-Jarvis-Actor-Id': actorId } })
+    if (ticket === liveHistoryTicket.current && currentActor.current === actorId) setLiveRuns({ actorId, runs })
+  }, [actorId])
+  const openLiveScreening = useCallback(async (runIds: string[]) => {
+    if (!actorId) return
+    const ticket = ++liveReportTicket.current
+    const records = await Promise.all(runIds.map(id =>
+      request<LiveScreeningRecord>(liveScreeningPath + '/' + encodeURIComponent(id), {
+        headers: { 'X-Jarvis-Actor-Id': actorId },
+      }),
+    ))
+    if (ticket === liveReportTicket.current && currentActor.current === actorId) setLiveReports({ actorId, records })
+  }, [actorId])
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
   return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, refreshProviders, checkMetadata, metadata,
     prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
     runScreeningFixtures, openScreeningRun, refreshScreeningHistory,
+    liveScreeningRuns: liveRuns?.actorId === actorId ? liveRuns.runs : null,
+    liveScreeningReports: liveReports?.actorId === actorId ? liveReports.records : [],
+    refreshLiveScreening, openLiveScreening,
     screeningRuns: screeningHistory?.actorId === actorId ? screeningHistory.runs : null,
     screeningHistoryUnavailable: screeningHistory?.actorId === actorId && screeningHistory.unavailable,
     screeningComparison: screening?.actorId === actorId ? screening.result : null,

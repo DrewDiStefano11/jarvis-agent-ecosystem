@@ -1,5 +1,6 @@
 """Hosted ingress regression checks. All provider network calls are blocked."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -97,6 +98,9 @@ async def test_only_authenticated_resources_are_mounted_and_native_boundary_surv
         assert (
             await client.post(BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json={})
         ).status_code == 404
+        assert (await client.get(BASE + "/benchmarks/screening/live/runs")).status_code == 401
+        empty = await client.get(BASE + "/benchmarks/screening/live/runs", headers=AUTH)
+        assert empty.json()["data"] == []
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=core, client=("203.0.113.20", 50000)),
@@ -611,6 +615,16 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert record["result"]["successful_responses"] == 5
         assert all(task["attempts"][0]["input_tokens"] == 10 for task in record["result"]["tasks"])
         assert record["failure_categories"] == {}
+        saved_results = await client.get(benchmark + "/runs", headers=AUTH)
+        assert saved_results.headers["cache-control"] == "no-store"
+        summaries = saved_results.json()["data"]
+        assert len(summaries) == 1
+        assert summaries[0]["run_id"] == plan["run_id"]
+        assert summaries[0]["status"] == "completed"
+        assert summaries[0]["quality_percent"] == 100
+        detail = await client.get(f"{benchmark}/runs/{plan['run_id']}", headers=AUTH)
+        assert detail.json()["data"]["report"] == record
+        assert KEY not in detail.text and approval["plan_signature"] not in detail.text
         if integration != "groq":
             assert (
                 portal.app.state.live_screening_service.free.snapshot()[0]["remaining_requests"]
@@ -639,12 +653,55 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert next_run.status_code == 200, next_run.text
         partial = next_run.json()["data"]
         assert partial["result"]["quality_percent"] is None
+        history = (await client.get(benchmark + "/runs", headers=AUTH)).json()["data"]
+        assert [run["status"] for run in history] == ["partial", "completed"]
+        assert history[0]["quality_percent"] is None
         assert partial["result"]["failed_responses"] == 5
         assert len(calls) == before + 6
         assert partial["failure_categories"]["coding-clamp-001"] == "temporary_rate_limit"
         assert partial["failure_categories"]["debug-window-001"] == "skipped_after_provider_failure"
         if integration != "groq":
             assert portal.app.state.live_screening_service.free.snapshot()[0]["exhausted"]
+
+        if integration == "gemini":
+            from app.model_evaluation import live_screening
+
+            began = asyncio.Event()
+            resumed = asyncio.Event()
+
+            async def pause(*args, **kwargs):
+                began.set()
+                await resumed.wait()
+
+            additional = (
+                await client.post(benchmark + "/prepare", headers=AUTH, json=body)
+            ).json()["data"]
+            identifier = additional["plan"]["run_id"]
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(live_screening, "score_screening_provider", pause)
+                pending = asyncio.create_task(
+                    client.post(
+                        benchmark + "/execute",
+                        headers=AUTH,
+                        json={
+                            **approval,
+                            "run_id": identifier,
+                            "expires_at": additional["plan"]["expires_at"],
+                            "expected_plan_hash": additional["plan_hash"],
+                            "plan_signature": additional["plan_signature"],
+                        },
+                    )
+                )
+                await asyncio.wait_for(began.wait(), timeout=5)
+                running = await client.get(f"{benchmark}/runs/{identifier}", headers=AUTH)
+                assert running.json()["data"]["summary"]["status"] == "running"
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            abandoned = await client.get(f"{benchmark}/runs/{identifier}", headers=AUTH)
+            assert abandoned.json()["data"]["summary"]["status"] == "interrupted"
+            assert abandoned.json()["data"]["report"] is None
+            assert len(calls) == before + 6
 
         unused = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
         assert unused.status_code == 200, unused.text

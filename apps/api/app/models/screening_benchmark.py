@@ -161,3 +161,24 @@ class LiveScreeningResult(BaseModel):
     tasks: list[ScreeningTask]
     result: ScreeningModelResult
     failure_categories: dict[str, str]
+
+
+LiveScreeningState = Literal["running", "completed", "partial", "interrupted"]
+
+
+class LiveScreeningSummary(BaseModel):
+    run_id: UUID
+    provider_name: str
+    integration: Literal["groq", "gemini", "openrouter"]
+    model: str
+    dataset_version: str
+    scoring_version: str
+    started_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+    status: LiveScreeningState
+    quality_percent: float | None = None
+
+
+class LiveScreeningRecord(BaseModel):
+    summary: LiveScreeningSummary
+    report: LiveScreeningResult | None = None

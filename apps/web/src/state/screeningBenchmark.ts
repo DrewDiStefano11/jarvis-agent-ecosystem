@@ -57,3 +57,46 @@ export interface ScreeningComparison {
     }>
   }>
 }
+
+
+export interface LiveScreeningSummary {
+  run_id: string
+  provider_name: string
+  integration: 'groq' | 'gemini' | 'openrouter'
+  model: string
+  dataset_version: string
+  scoring_version: string
+  started_at: string
+  finished_at: string | null
+  status: 'running' | 'completed' | 'partial' | 'interrupted'
+  quality_percent: number | null
+}
+
+type ModelResult = ScreeningComparison['results'][number]
+type TaskResult = ModelResult['tasks'][number]
+type LiveAttempt = TaskResult['attempts'][number] & {
+  latency_ms: number | null
+  input_tokens: number | null
+  output_tokens: number | null
+}
+
+export interface LiveScreeningRecord {
+  summary: LiveScreeningSummary
+  report: {
+    plan: {
+      paid_ceiling_usd: 0
+      maximum_requests: number
+      maximum_output_tokens_per_request: number
+    }
+    plan_hash: string
+    source: 'provider'
+    mode: 'model_only'
+    started_at: string
+    tasks: ScreeningComparison['tasks']
+    result: Omit<ModelResult, 'model' | 'tasks'> & {
+      model: string
+      tasks: Array<Omit<TaskResult, 'attempts'> & { attempts: LiveAttempt[] }>
+    }
+    failure_categories: Partial<Record<string, string>>
+  } | null
+}

@@ -8,7 +8,7 @@ from sqlalchemy import select
 from app.agent_runtime.authorization import IdentityRuntimeAuthorizer
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, SystemStateRow
-from app.model_evaluation.screening_history import ScreeningHistory
+from app.model_evaluation.screening_history import LiveScreeningHistory, ScreeningHistory
 from app.model_providers.errors import ModelProviderError
 from app.model_providers.free_capacity import require_allowance, require_nonbillable_account
 from app.models.provider_configuration import (
@@ -33,6 +33,7 @@ class ProviderConfigurationService:
         self.credential_vault = credential_vault
         self.repository = ProviderConfigurationRepository(app.state.repository.session_factory)
         self.screening = ScreeningHistory(self.repository.sessions, self.authorize)
+        self.live_screening_history = LiveScreeningHistory(self.repository.sessions, self.authorize)
 
     def open_credential(self, row, configuration):
         if self.credential_vault is None:

@@ -93,6 +93,7 @@ class LiveScreeningService:
     def __init__(self, app, configuration):
         self.app = app
         self.configuration = configuration
+        self.history = configuration.live_screening_history
         self.repository = app.state.repository
         self.capacity = app.state.model_router.capacity
         self.groq = app.state.groq_capacity
@@ -277,12 +278,23 @@ class LiveScreeningService:
                 "LIVE_SCREENING_APPROVAL_MISMATCH", "Approve the current exact run plan.", 409
             )
 
+        started_at = datetime.now(UTC)
+
         def authorize(session):
             _, current = self._binding(session, actor, body, body.expires_at)
             if current != binding:
                 raise DomainError(
                     "LIVE_SCREENING_BINDING_CHANGED", "The approved run binding changed.", 409
                 )
+
+            self.history.start(
+                session,
+                actor,
+                prepared.plan,
+                prepared.plan_hash,
+                started_at,
+                body.expires_at + timedelta(seconds=_TIMEOUT_SECONDS * len(_RUN_CASES)),
+            )
 
         key = str(body.run_id)
         claim_payload = {"plan_hash": prepared.plan_hash}
@@ -302,30 +314,35 @@ class LiveScreeningService:
                     "operator_id": actor.actor_id,
                     "provider": prepared.plan.provider_name,
                     "model": prepared.plan.model,
-                    "approved_at": datetime.now(UTC).isoformat(),
+                    "approved_at": started_at.isoformat(),
                 },
                 lease_expires_at=claim.lease_expires_at,
             ),
             authorize=authorize,
         )
-        grant = body.evidence
-        if grant.integration != "groq":
-            require_allowance(grant, prepared.plan.model)
-            self.free.configure([grant])
-        provider = _ScreeningProvider(adapter, self.capacity, prepared.plan)
-        started_at = datetime.now(UTC)
-        scored = await score_screening_provider(
-            provider,
-            _RUN_CASES,
-            1,
-            response_for=provider.response_for,
-            record_usage=True,
-        )
-        return LiveScreeningResult(
-            plan=prepared.plan,
-            plan_hash=prepared.plan_hash,
-            started_at=started_at,
-            tasks=[item.task for item in SCREENING_CASES],
-            result=scored,
-            failure_categories=provider.failures,
-        )
+        try:
+            grant = body.evidence
+            if grant.integration != "groq":
+                require_allowance(grant, prepared.plan.model)
+                self.free.configure([grant])
+            provider = _ScreeningProvider(adapter, self.capacity, prepared.plan)
+            scored = await score_screening_provider(
+                provider,
+                _RUN_CASES,
+                1,
+                response_for=provider.response_for,
+                record_usage=True,
+            )
+            report = LiveScreeningResult(
+                plan=prepared.plan,
+                plan_hash=prepared.plan_hash,
+                started_at=started_at,
+                tasks=[item.task for item in SCREENING_CASES],
+                result=scored,
+                failure_categories=provider.failures,
+            )
+        except (Exception, asyncio.CancelledError):
+            self.history.finish(actor, body.run_id)
+            raise
+        self.history.finish(actor, body.run_id, report)
+        return report

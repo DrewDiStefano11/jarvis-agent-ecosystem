@@ -1,4 +1,5 @@
 import { BenchmarkHistory } from './BenchmarkHistory'
+import { LiveScreeningHistory } from './LiveScreeningHistory'
 import { ScreeningBenchmarks } from './ScreeningBenchmarks'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
@@ -813,6 +814,12 @@ export function Models() {
                   historyUnavailable={providers.screeningHistoryUnavailable}
                   openRun={providers.openScreeningRun}
                   refreshHistory={providers.refreshScreeningHistory}
+                />
+                <LiveScreeningHistory
+                  runs={providers.liveScreeningRuns}
+                  records={providers.liveScreeningReports ?? []}
+                  refresh={providers.refreshLiveScreening}
+                  open={providers.openLiveScreening}
                 />
                 <BenchmarkHistory runs={providers.benchmarkRuns} refresh={providers.refreshBenchmarkHistory} stale={providers.benchmarkHistoryStale} />
 
