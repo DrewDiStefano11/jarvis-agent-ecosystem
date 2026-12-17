@@ -1,3 +1,4 @@
+import { BenchmarkHistory } from './BenchmarkHistory'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
 import { ArrowRight, Cpu, Layers, Server, ShieldCheck, Sparkles, Zap } from 'lucide-react'
@@ -772,6 +773,8 @@ export function Models() {
                   </form>
                 </section>
 
+                <BenchmarkHistory runs={providers.benchmarkRuns} refresh={providers.refreshBenchmarkHistory} />
+
                 <section className="panel" aria-label="One-request Groq acceptance">
                   <h2>One-request Groq acceptance</h2>
                   <p>Preparation validates account evidence. Approval authorizes one fixed request with a $0 paid ceiling and leaves ongoing inference disabled.</p>
@@ -805,6 +808,13 @@ export function Models() {
                         <button className="secondary" disabled={busy} onClick={() => void refreshAcceptance()}>Refresh recorded acceptance</button>
                       </div>
                       {acceptance.result_code && <p role="status">Result: {acceptance.result_code.replaceAll('_', ' ')}. Header tracking initialized: {acceptance.initialized_capacity ? 'yes' : 'no'}.</p>}
+                      {acceptance.status === 'succeeded' && acceptance.smoke_measurement && (
+                        <div>
+                          <p>Smoke score: 1 / 1. Exact JSON response verified.</p>
+                          <pre>{JSON.stringify(acceptance.smoke_measurement.response)}</pre>
+                          <p>{acceptance.smoke_measurement.latency_ms} ms · {acceptance.smoke_measurement.input_tokens} input tokens · {acceptance.smoke_measurement.output_tokens} output tokens</p>
+                        </div>
+                      )}
                       {acceptance.quota_observation && (
                         <p>
                           First response observation ({acceptance.quota_observation.received_at}): RPD remaining {acceptance.quota_observation.rpd_remaining}, reset {acceptance.quota_observation.rpd_resets_at}; TPM remaining {acceptance.quota_observation.tpm_remaining}, reset {acceptance.quota_observation.tpm_resets_at}.

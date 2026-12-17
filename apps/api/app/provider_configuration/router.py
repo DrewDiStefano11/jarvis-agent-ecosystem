@@ -13,6 +13,7 @@ from app.models.groq_acceptance import (
     GroqAcceptanceView,
     PrepareGroqAcceptance,
 )
+from app.models.model_benchmark import GroqSmokeResult
 from app.models.provider_configuration import (
     ModelConfigurationView,
     ModelOperatorSetupRequest,
@@ -115,6 +116,12 @@ async def execute_groq_acceptance(identifier: str, body: ExecuteGroqAcceptance, 
             actor, identifier, body.expected_plan_hash
         )
     )
+
+
+@router.get("/benchmarks/groq-smoke", response_model=TypedApiResponse[list[GroqSmokeResult]])
+def groq_smoke_history(request: Request):
+    actor = configuration_actor(request)
+    return TypedApiResponse(data=request.app.state.groq_acceptance_service.benchmark_history(actor))
 
 
 @router.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])

@@ -22,9 +22,21 @@ export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
   credential_authenticated?: boolean | null; provider_key_usage_usd?: number | null
 }
+export interface GroqSmokeResult {
+  id: string; provider: 'groq'; model: string; dataset_version: string; task_id: string
+  category: string; difficulty: string; prompt_version: string; scoring_version: string
+  prompt: string; mode: string; temperature: number; reasoning_effort: string
+  maximum_output_tokens: number; maximum_requests: number; timeout_seconds: number; paid_ceiling_usd: 0
+  created_at: string; plan_hash: string; policy_digest: string; status: GroqAcceptance['status']
+  result_code: string | null; score: 1 | null
+  measurement: { observed_at: string; latency_ms: number; input_tokens: number; output_tokens: number; response: { ok: true } } | null
+  quota_observation: GroqAcceptance['quota_observation']
+}
+
 export interface GroqAcceptance {
   id: string; plan_hash: string; status: 'prepared' | 'approved' | 'dispatch_started' | 'succeeded' | 'failed' | 'uncertain'
   initialized_capacity: boolean; result_code: string | null
+  smoke_measurement?: GroqSmokeResult['measurement']
   plan: { provider_name: string; profile_revision: number; expires_at: string; endpoint: string; maximum_requests: 1; paid_ceiling_usd: 0; ongoing_activation: false; token_reservation: number; policy_digest: string; request_body: Record<string, unknown>; evidence: { account_id: string; model: string; limits: { rpm: number; rpd: number; tpm: number; tpd: number } } }
   quota_observation: { received_at: string; rpd_remaining: number; rpd_resets_at: string; tpm_remaining: number; tpm_resets_at: string } | null
 }
@@ -36,6 +48,7 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
   const generation = useRef(0)
   const [catalog, setCatalog] = useState<{ actorId: string; result: ProviderMetadata } | null>(null)
   const [acceptanceProjection, setAcceptanceProjection] = useState<{ actorId: string; result: GroqAcceptance } | null>(null)
+  const [benchmarkHistory, setBenchmarkHistory] = useState<{ actorId: string; runs: GroqSmokeResult[] } | null>(null)
   const currentActor = useRef(actorId)
   useEffect(() => { currentActor.current = actorId }, [actorId])
   const refreshProviders = useCallback(async () => {
@@ -102,11 +115,18 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
     })
     if (currentActor.current === actorId) setAcceptanceProjection({ actorId, result })
   }, [acceptanceProjection, actorId])
+  const refreshBenchmarkHistory = useCallback(async () => {
+    const runs = await request<GroqSmokeResult[]>('/api/model-configuration/benchmarks/groq-smoke', {
+      headers: { 'X-Jarvis-Actor-Id': actorId },
+    })
+    if (currentActor.current === actorId) setBenchmarkHistory({ actorId, runs })
+  }, [actorId])
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
   return { active, setActive, configureOperator, saveProvider, refreshProviders, checkMetadata, metadata,
-    prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance,
+    prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
+    benchmarkRuns: benchmarkHistory?.actorId === actorId ? benchmarkHistory.runs : null,
     acceptance: acceptanceProjection?.actorId === actorId ? acceptanceProjection.result : null,
     data: projection.actorId === actorId ? projection.data : null,
     error: projection.actorId === actorId ? projection.error : null,

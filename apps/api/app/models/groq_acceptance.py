@@ -79,6 +79,19 @@ class ExecuteGroqAcceptance(StrictRateModel):
     expected_plan_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class GroqSmokeResponse(StrictRateModel):
+    ok: Literal[True]
+
+
+class GroqSmokeMeasurement(StrictRateModel):
+    """Only validated, bounded provider data. No raw response body."""
+    observed_at: datetime
+    latency_ms: int = Field(ge=0)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    response: GroqSmokeResponse
+
+
 class GroqAcceptanceView(StrictRateModel):
     id: str
     plan_hash: str
@@ -90,6 +103,7 @@ class GroqAcceptanceView(StrictRateModel):
         description="Native RPD/TPM header tracking initialized. RPM/TPD track local application usage; this does not assert unused account-wide RPM/TPD.",
     )
     quota_observation: GroqHeaderSnapshot | None = None
+    smoke_measurement: GroqSmokeMeasurement | None = None
     approved_actor_id: str | None = None
     approved_actor_version: int | None = None
     approval_grant_id: str | None = None
