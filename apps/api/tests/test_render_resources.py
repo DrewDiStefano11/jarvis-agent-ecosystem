@@ -83,6 +83,7 @@ async def test_only_authenticated_resources_are_mounted_and_native_boundary_surv
             integration.value for integration in HostedIntegration
         }
         assert response.json()["data"]["credential_storage"] == "temporary_encrypted"
+        assert response.json()["data"]["live_screening_available"] is False
         smoke = await client.get(BASE + "/benchmarks/groq-smoke", headers=AUTH)
         assert smoke.status_code == 200 and smoke.json()["data"] == []
         for path in (
@@ -476,6 +477,8 @@ async def test_gated_standard_suite_through_hosted_adapters(
             selected_model=model,
             api_key=KEY,
         ).model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
+        configuration = await client.get(BASE + "/profiles", headers=AUTH)
+        assert configuration.json()["data"]["live_screening_available"] is True
         saved = await client.post(BASE + "/profiles", headers=AUTH, json=profile)
         assert saved.status_code == 200, saved.text
         evidence = {

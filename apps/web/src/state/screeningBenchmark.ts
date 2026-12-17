@@ -80,6 +80,33 @@ type LiveAttempt = TaskResult['attempts'][number] & {
   output_tokens: number | null
 }
 
+export interface LiveScreeningApprovalProposal {
+  plan: {
+    run_id: string
+    provider_name: string
+    model: string
+    endpoint: string
+    dataset_version: string
+    scoring_version: string
+    expires_at: string
+    maximum_requests: number
+    maximum_output_tokens_per_request: number
+    timeout_seconds_per_request: number
+    concurrency: number
+    paid_ceiling_usd: 0
+    requests: Record<string, unknown>[]
+  }
+  plan_hash: string
+}
+
+export interface LiveScreeningEvidenceInput {
+  provider_name: string
+  expected_revision: number
+  evidence: Record<string, unknown>
+  openrouter_byok_disabled?: true
+  paid_ceiling_usd: 0
+}
+
 export interface LiveScreeningRecord {
   summary: LiveScreeningSummary
   report: {

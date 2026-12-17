@@ -136,6 +136,7 @@ class ModelConfigurationView(BaseModel):
     integrations: list[ProviderIntegrationView]
     execution_mode: Literal["disabled", "local_only", "free_only"]
     cloud_execution_enabled: bool
+    live_screening_available: bool = False
     credential_storage: Literal["windows_dpapi", "temporary_encrypted", "unavailable"]
     credential_expires_at: datetime | None = None
 

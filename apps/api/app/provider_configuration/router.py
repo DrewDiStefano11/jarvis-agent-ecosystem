@@ -237,6 +237,8 @@ def list_profiles(request: Request, actor: ConfigurationActor):
             integrations=supported_integrations(),
             execution_mode=settings.model_execution_mode,
             cloud_execution_enabled=settings.verified_cloud_execution_allowed,
+            live_screening_available=getattr(request.app.state, "live_screening_service", None)
+            is not None,
             credential_storage=(
                 "temporary_encrypted"
                 if vault is not None

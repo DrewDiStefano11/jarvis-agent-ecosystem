@@ -1,4 +1,5 @@
 import { BenchmarkHistory } from './BenchmarkHistory'
+import { LiveScreeningApproval } from './LiveScreeningApproval'
 import { LiveScreeningHistory } from './LiveScreeningHistory'
 import { ScreeningBenchmarks } from './ScreeningBenchmarks'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
@@ -815,6 +816,15 @@ export function Models() {
                   openRun={providers.openScreeningRun}
                   refreshHistory={providers.refreshScreeningHistory}
                 />
+                {providers.data.live_screening_available === true && (
+                  <LiveScreeningApproval
+                    profiles={providers.data.profiles}
+                    proposal={providers.liveScreeningProposal}
+                    prepare={providers.prepareLiveScreening}
+                    execute={providers.executeLiveScreening}
+                    discard={providers.discardLiveProposal}
+                  />
+                )}
                 <LiveScreeningHistory
                   runs={providers.liveScreeningRuns}
                   records={providers.liveScreeningReports ?? []}

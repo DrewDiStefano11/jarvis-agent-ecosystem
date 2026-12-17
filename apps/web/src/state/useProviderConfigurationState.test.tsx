@@ -66,3 +66,37 @@ it('does not fetch off-page or expose another identity’s saved provider projec
   hook.unmount()
   await act(async () => { pending[1]!(data) })
 })
+
+
+it('prepares a live plan without inference and spends its signed approval once', async () => {
+  const profile = { provider_name: 'groq', selected_model: 'sample', revision: 3, enabled: false, credential_configured: true }
+  const evidence = { provider_name: 'groq', expected_revision: 3, evidence: {}, paid_ceiling_usd: 0 as const }
+  const plan = { run_id: 'run-signed', provider_name: 'groq', model: 'sample', expires_at: new Date(Date.now() + 60_000).toISOString() }
+  const approval = { plan, plan_hash: 'reviewed-hash', plan_signature: 'private-signature' }
+  vi.mocked(request).mockImplementation(async path => {
+    if (path.endsWith('/profiles')) return { profiles: [profile], live_screening_available: true }
+    if (path.endsWith('/prepare')) return approval
+    if (path.endsWith('/execute')) return { result: { quality_percent: 100 } }
+    return []
+  })
+  const hook = renderHook(() => useProviderConfigurationState('operator-a', vi.fn()))
+  await act(async () => { await hook.result.current.refreshProviders() })
+  await act(async () => { await hook.result.current.prepareLiveScreening(evidence) })
+  expect(hook.result.current.liveScreeningProposal).toEqual({ plan, plan_hash: approval.plan_hash })
+  expect(vi.mocked(request).mock.calls.some(([path]) => path.endsWith('/execute'))).toBe(false)
+  await act(async () => {
+    await expect(hook.result.current.executeLiveScreening('wrong-hash', evidence)).rejects.toThrow()
+    const send = hook.result.current.executeLiveScreening(approval.plan_hash, evidence)
+    await expect(hook.result.current.executeLiveScreening(approval.plan_hash, evidence)).rejects.toThrow()
+    await expect(send).resolves.toBe('completed')
+  })
+  const dispatched = vi.mocked(request).mock.calls.filter(([path]) => path.endsWith('/execute'))
+  expect(dispatched).toHaveLength(1)
+  expect(JSON.parse(String(dispatched[0]?.[1]?.body))).toEqual({
+    ...evidence, run_id: plan.run_id, expires_at: plan.expires_at,
+    expected_plan_hash: approval.plan_hash, plan_signature: approval.plan_signature,
+    confirmation: 'approve_exact_live_screening_at_zero_cost',
+  })
+  expect(hook.result.current.liveScreeningProposal).toBeNull()
+  expect(vi.mocked(request).mock.calls.some(([path]) => path.endsWith('/runs/run-signed'))).toBe(true)
+})

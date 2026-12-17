@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
-import type { LiveScreeningRecord, LiveScreeningSummary, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
+import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, LiveScreeningRecord, LiveScreeningSummary, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
 import { hostedResources, setResourcesToken } from '../api/resourcesSession'
 
-const liveScreeningPath = '/api/model-configuration/benchmarks/screening/live/runs'
+const liveScreeningPath = '/api/model-configuration/benchmarks/screening/live'
+const liveScreeningRunsPath = liveScreeningPath + '/runs'
+type SignedScreeningProposal = LiveScreeningApprovalProposal & { plan_signature: string }
 const screeningPath = '/api/model-configuration/benchmarks/screening/fixtures'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
@@ -22,6 +24,7 @@ export interface ProviderProfile {
 export interface ProviderConfiguration {
   integrations: ProviderIntegration[]; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
   cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'temporary_encrypted' | 'unavailable'
+  live_screening_available?: boolean
   credential_expires_at?: string | null
 }
 export interface ProviderMetadata {
@@ -63,6 +66,11 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   } | null>(null)
   const [liveRuns, setLiveRuns] = useState<{ actorId: string; runs: LiveScreeningSummary[] } | null>(null)
   const [liveReports, setLiveReports] = useState<{ actorId: string; records: LiveScreeningRecord[] } | null>(null)
+  const [liveProposal, setLiveProposal] = useState<{
+    actorId: string; proposal: LiveScreeningApprovalProposal; revision: number
+  } | null>(null)
+  const signedProposal = useRef<{ actorId: string; approval: SignedScreeningProposal; revision: number } | null>(null)
+  const liveProposalTicket = useRef(0)
   const liveHistoryTicket = useRef(0)
   const liveReportTicket = useRef(0)
   const screeningTicket = useRef(0)
@@ -110,6 +118,9 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     setScreening(null)
     screeningHistoryTicket.current += 1
     setScreeningHistory(null)
+    liveProposalTicket.current += 1
+    signedProposal.current = null
+    setLiveProposal(null)
     liveHistoryTicket.current += 1
     liveReportTicket.current += 1
     setLiveRuns(null)
@@ -239,19 +250,67 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const refreshLiveScreening = useCallback(async () => {
     if (!actorId) return
     const ticket = ++liveHistoryTicket.current
-    const runs = await request<LiveScreeningSummary[]>(liveScreeningPath, { headers: { 'X-Jarvis-Actor-Id': actorId } })
+    const runs = await request<LiveScreeningSummary[]>(liveScreeningRunsPath, { headers: { 'X-Jarvis-Actor-Id': actorId } })
     if (ticket === liveHistoryTicket.current && currentActor.current === actorId) setLiveRuns({ actorId, runs })
   }, [actorId])
   const openLiveScreening = useCallback(async (runIds: string[]) => {
     if (!actorId) return
     const ticket = ++liveReportTicket.current
     const records = await Promise.all(runIds.map(id =>
-      request<LiveScreeningRecord>(liveScreeningPath + '/' + encodeURIComponent(id), {
+      request<LiveScreeningRecord>(liveScreeningRunsPath + '/' + encodeURIComponent(id), {
         headers: { 'X-Jarvis-Actor-Id': actorId },
       }),
     ))
     if (ticket === liveReportTicket.current && currentActor.current === actorId) setLiveReports({ actorId, records })
   }, [actorId])
+  const discardLiveProposal = useCallback(() => {
+    liveProposalTicket.current += 1
+    signedProposal.current = null
+    setLiveProposal(null)
+  }, [])
+  const prepareLiveScreening = useCallback(async (body: LiveScreeningEvidenceInput) => {
+    if (!actorId || currentActor.current !== actorId) throw new Error('Operator changed')
+    discardLiveProposal()
+    const ticket = liveProposalTicket.current
+    const approval = await request<SignedScreeningProposal>(liveScreeningPath + '/prepare', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
+    })
+    if (ticket !== liveProposalTicket.current || currentActor.current !== actorId) return
+    signedProposal.current = { actorId, approval, revision: body.expected_revision }
+    setLiveProposal({ actorId, proposal: { plan: approval.plan, plan_hash: approval.plan_hash }, revision: body.expected_revision })
+  }, [actorId, discardLiveProposal])
+  const executeLiveScreening = useCallback(async (hash: string, body: LiveScreeningEvidenceInput) => {
+    const review = signedProposal.current
+    if (!review || review.actorId !== actorId || currentActor.current !== actorId ||
+        hash !== review.approval.plan_hash || body.provider_name !== review.approval.plan.provider_name ||
+        body.expected_revision !== review.revision || Date.now() >= Date.parse(review.approval.plan.expires_at)) {
+      throw new Error('Review a current screening plan first')
+    }
+    const { approval } = review
+    // Consume the local approval before sending, including if transport fails.
+    discardLiveProposal()
+    try {
+      const report = await request<NonNullable<LiveScreeningRecord['report']>>(liveScreeningPath + '/execute', {
+        method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({
+          ...body, run_id: approval.plan.run_id, expires_at: approval.plan.expires_at,
+          expected_plan_hash: approval.plan_hash, plan_signature: approval.plan_signature,
+          confirmation: 'approve_exact_live_screening_at_zero_cost',
+        }),
+      })
+      return report.result.quality_percent != null ? 'completed' : 'partial'
+    } finally {
+      if (currentActor.current === actorId) {
+        // Reconcile the saved run after success or an uncertain transport outcome using reads only.
+        await Promise.allSettled([refreshLiveScreening(), openLiveScreening([approval.plan.run_id])])
+      }
+    }
+  }, [actorId, discardLiveProposal, openLiveScreening, refreshLiveScreening])
+  const visibleLiveProposal = liveProposal?.actorId === actorId && projection.actorId === actorId &&
+    projection.data?.live_screening_available && projection.data.profiles.some(profile =>
+      !profile.enabled && profile.credential_configured &&
+      profile.provider_name === liveProposal.proposal.plan.provider_name &&
+      profile.selected_model === liveProposal.proposal.plan.model && profile.revision === liveProposal.revision)
+    ? liveProposal.proposal : null
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
@@ -261,6 +320,8 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     liveScreeningRuns: liveRuns?.actorId === actorId ? liveRuns.runs : null,
     liveScreeningReports: liveReports?.actorId === actorId ? liveReports.records : [],
     refreshLiveScreening, openLiveScreening,
+    liveScreeningProposal: visibleLiveProposal,
+    prepareLiveScreening, executeLiveScreening, discardLiveProposal,
     screeningRuns: screeningHistory?.actorId === actorId ? screeningHistory.runs : null,
     screeningHistoryUnavailable: screeningHistory?.actorId === actorId && screeningHistory.unavailable,
     screeningComparison: screening?.actorId === actorId ? screening.result : null,
