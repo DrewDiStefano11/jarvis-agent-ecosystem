@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from 'react'
 import type { LiveScreeningRecord, LiveScreeningSummary } from '../state/screeningBenchmark'
 import { downloadBenchmark, quoteCsv } from './benchmarkExport'
+import { liveCandidates, percentile } from '../state/screeningRankings'
+import { ScreeningRoleRankings } from './ScreeningRoleRankings'
 
 const statusText = {
   running: 'Running',
@@ -19,19 +21,16 @@ function score(value: number | null | undefined) {
 
 function measurements(record: LiveScreeningRecord) {
   const attempts = record.report?.result.tasks.flatMap(task => task.attempts) ?? []
-  const latency = attempts.flatMap(attempt => attempt.latency_ms !== null && attempt.response !== null ? [attempt.latency_ms] : []).sort((a, b) => a - b)
-  const percentile = (quantile: number) => {
-    if (!latency.length) return 'Unavailable'
-    const position = (latency.length - 1) * quantile
-    const lower = Math.floor(position)
-    const value = latency[lower]! + (latency[Math.ceil(position)]! - latency[lower]!) * (position - lower)
-    return Math.round(value) + ' ms'
+  const latency = attempts.flatMap(attempt => attempt.latency_ms !== null && attempt.response !== null ? [attempt.latency_ms] : [])
+  const formatLatency = (quantile: number) => {
+    const value = percentile(latency, quantile)
+    return value == null ? 'Unavailable' : Math.round(value) + ' ms'
   }
   function tokens(field: 'input_tokens' | 'output_tokens') {
     const reported = attempts.flatMap(attempt => attempt[field] == null ? [] : [attempt[field]])
     return reported.length ? `${reported.reduce((sum, value) => sum + value, 0)} (${reported.length}/${attempts.length} reported)` : 'Unavailable'
   }
-  return { median: percentile(0.5), tail: percentile(0.95), input: tokens('input_tokens'), output: tokens('output_tokens') }
+  return { median: formatLatency(0.5), tail: formatLatency(0.95), input: tokens('input_tokens'), output: tokens('output_tokens') }
 }
 
 function exportLiveCsv(records: LiveScreeningRecord[]) {
@@ -72,6 +71,7 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
     record.summary.dataset_version === records[0]?.summary.dataset_version &&
     record.summary.scoring_version === records[0]?.summary.scoring_version,
   )
+  const distinctModels = comparable && new Set(records.map(({ summary }) => JSON.stringify([summary.integration, summary.model]))).size > 1
   const taskDefinitions = (comparable ? records.find(record => record.report) : records[0])?.report?.tasks ?? []
   const metrics = new Map(records.map(record => [record.summary.run_id, measurements(record)]))
   const metricRows: Array<[string, (record: LiveScreeningRecord) => ReactNode]> = [
@@ -139,6 +139,8 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
           </tbody>
         </table>
       </div> : null}
+      {distinctModels && records[0] && <ScreeningRoleRankings source="provider" datasetVersion={records[0].summary.dataset_version}
+        scoringVersion={records[0].summary.scoring_version} candidates={liveCandidates(records)} />}
       {records.map(({ summary, report }) => <details key={summary.run_id}>
         <summary>{name(summary)} · {summary.dataset_version} · {summary.scoring_version}</summary>
         <p>{statusText[summary.status]} · {score(summary.quality_percent)}</p>

@@ -2,6 +2,8 @@ import { useRef, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import { screeningCategories, screeningDifficulties, screeningModels, type ScreeningComparison, type ScreeningConfig, type ScreeningRunSummary } from '../state/screeningBenchmark'
 import { downloadBenchmark, quoteCsv } from './benchmarkExport'
+import { fixtureCandidates } from '../state/screeningRankings'
+import { ScreeningRoleRankings } from './ScreeningRoleRankings'
 
 const labels = {
   coding: 'Coding',
@@ -184,6 +186,7 @@ export function ScreeningBenchmarks({ result, run, runs, historyUnavailable, ope
             </tbody>
           </table></div>
           <p>Overall quality weights each task equally. Each task score is the average share of deterministic checks passed per repetition.</p>
+          <ScreeningRoleRankings source="fixture" datasetVersion={result.dataset_version} scoringVersion={result.scoring_version} candidates={fixtureCandidates(result, labels)} />
           {result.tasks.map(task => (
             <details key={task.id}>
               <summary>{task.title} · {task.difficulty}</summary>

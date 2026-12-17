@@ -25,3 +25,9 @@ Each run uses all five existing tasks, the same deterministic checks, temperatur
 The read endpoints are `GET /api/resources/model-configuration/benchmarks/screening/live/runs` and `GET /api/resources/model-configuration/benchmarks/screening/live/runs/{run_id}`. Reading or exporting history never prepares or executes an inference request.
 
 Controlled integration tests intercept HTTP and exercise Groq, Gemini and OpenRouter with synthetic account evidence. These tests verify request construction, exact approval, scoring, quota consumption and failure handling. Actual account eligibility and provider behavior must be verified independently before an authorized live run.
+
+## Role screening
+
+Open **Fixture role screening** below a fixture comparison or **Jarvis role screening** after selecting two different live models with matching dataset and scorer versions. Planning, coding, debugging and orchestration use task-level deterministic scores. Lightweight-worker screening also requires live response counts and latency for every approved task. The speed component is the median share of each task's approved timeout still available when its response arrived. Each category averages the scores for its tasks, and a role score is the weighted mean of its documented measurements. The weight controls and role JSON export make the calculation reproducible.
+
+Missing measurements leave the role unscored. Incomplete runs have no role score. A single measured result or differing task sets shows scores without ranks, and equal scores share a rank. Review, research and self-improvement remain unscored until the benchmark supplies their required evidence. These are model-only screening results for the selected runs. Production routing and local qualification are independent of these scores.
