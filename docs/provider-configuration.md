@@ -49,12 +49,15 @@ storage, response views, audit or outbox events.
 The operator view exposes only the credential's SHA-256 fingerprint to bind
 independently verified evidence without reopening or copying the secret key.
 
-Saving a profile does not activate hosted inference, start a worker, register
-startup or send a provider request. **Check Groq model access** explicitly makes
-one authenticated GET to the official model-catalog endpoint. It reports catalog
-access and whether the selected exact model was listed. It is not an inference
-test or proof of nonbillable use. No automatic retry occurs after an interrupted
-check. Credentials and provider response/error bodies are never displayed.
+Saving a profile makes no provider request. **Check Groq model access** and
+**Check Gemini model access** each make one authenticated GET to the matching
+provider's official model catalog. The result shows catalog access, discovered
+model IDs and whether the exact configured model was listed. Inference and
+nonbillable eligibility require separate verification. An interrupted check
+requires a new operator request. The dashboard displays only normalized status
+and validated model IDs.
+[Groq model catalog](https://console.groq.com/docs/api-reference#models)
+[Gemini model catalog](https://ai.google.dev/gemini-api/docs/openai#list-models)
 
 Before enabling a profile, attach current independently verified account/model
 allowance JSON matching `FreeAllowance` in OpenAPI. Account IDs, exact models,
@@ -89,7 +92,15 @@ does not make those credentials usable. Migration downgrade refuses to discard a
 populated profile store.
 
 The dashboard does not yet change the global execution mode/activation flags.
-Metadata checks for Gemini/OpenRouter/Cloudflare are not implemented. No live
+**Check OpenRouter model access** uses the current key endpoint for authentication
+and provider-reported cumulative key usage in USD. It then looks up the exact
+configured model by author and slug. A successful key response can coexist
+with an unavailable, missing or rate-limited model response. Key usage reflects
+the provider's reported history and cannot establish authorized spend, remaining
+free quota, or eligibility for inference. The Cloudflare catalog check remains
+unavailable.
+[OpenRouter current key](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key)
+[OpenRouter model lookup](https://openrouter.ai/docs/api/api-reference/models/get-model) No live
 provider acceptance, generated-code containment or 24/7 production readiness is
 claimed by this setup feature.
 

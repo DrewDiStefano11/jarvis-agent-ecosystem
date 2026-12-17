@@ -19,7 +19,7 @@ from app.models.validation_cleanup import StorageRegistration
 from app.tool_execution.filesystem import open_directory, read_bytes
 from app.validation_runner.cleanup import deletion_handle, refuse
 from app.validation_runner.isolation import verify_capsule
-from app.validation_runner.source_transfer import MAX_PAYLOAD, receive_payload
+from app.validation_runner.source_transfer import MAX_PAYLOAD, capsule_from_payload, receive_payload
 
 SECTOR = 2048
 DATA_SECTOR = 21
@@ -160,17 +160,42 @@ def pinned_source_media(
     )
     if registration.binding.capsule_digest != capsule.capsule_digest:
         refuse()
+    def guard():
+        authority_check(Path(root), registration, capsule, plan)
+
+    with _pinned_registered_image(root, registration, image_digest, image_byte_count, guard) as (
+        path,
+        medium,
+    ):
+        receive_source_media(capsule, medium, authority_check=guard)
+        guard()
+        yield path
+        guard()
+
+
+def reopen_source_capsule(root, intent, *, authority_check):
+    """Recover the capsule from an independently authenticated delivery intent."""
+    with _pinned_registered_image(
+        root, intent.registration, intent.image_digest, intent.image_byte_count, authority_check
+    ) as (_, medium):
+        payload = source_payload_from_media(medium, authority_check=authority_check)
+        capsule = capsule_from_payload(
+            payload, intent.capsule_digest, authority_check=authority_check
+        )
+        authority_check()
+        return capsule
+
+
+@contextmanager
+def _pinned_registered_image(root, registration, image_digest, image_byte_count, guard):
     root = Path(root)
-    if not root.is_absolute() or str(root).startswith("\\\\"):
+    if os.name != "nt" or not root.is_absolute() or str(root).startswith("\\\\"):
         refuse()
     if type(image_byte_count) is not int or not 1 <= image_byte_count <= MAX_MEDIUM:
         refuse()
     entry = next((item for item in registration.entries if item.path == "source.iso"), None)
     if entry is None or entry.kind != "file":
         refuse()
-
-    def guard():
-        authority_check(root, registration, capsule, plan)
 
     guard()
     with ExitStack() as stack:
@@ -208,10 +233,7 @@ def pinned_source_media(
         medium = read_bytes(opened.fd, image_byte_count)
         if len(medium) != image_byte_count or sha256(medium).hexdigest() != image_digest:
             refuse()
-        receive_source_media(capsule, medium, authority_check=guard)
-        guard()
-        yield path
-        guard()
+        yield path, medium
 
 
 def import_optical_source(

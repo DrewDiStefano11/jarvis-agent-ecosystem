@@ -271,6 +271,57 @@ def test_controller_offline_registry_fails_closed(change):
             verify()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok", "digest", "foreign", "disabled", "original_disk", "spend", "foreign_storage",
+        "no_storage", "versioned", "wrong_disk_name",
+    ],
+)
+def test_protected_activation_is_bound_to_original_enrollment(case):
+    import json
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from app.validation_runner.guest_registry import _check_activation
+
+    enrollment = SimpleNamespace(enrollmentId="guest-" + "4" * 32, childSha256="1" * 64)
+    record = {
+        "role": "protected-validation",
+        "enrollmentId": enrollment.enrollmentId,
+        "enrollmentSha256": "2" * 64,
+        "executionEnabled": True,
+        "additionalSpendingCents": 0,
+        "serviceDiskSha256": "3" * 64,
+        "storageSha256": "6" * 64,
+    }
+    if case == "foreign":
+        record["enrollmentId"] = "guest-" + "9" * 32
+    if case == "disabled":
+        record["executionEnabled"] = False
+    if case == "original_disk":
+        record["serviceDiskSha256"] = enrollment.childSha256
+    if case == "spend":
+        record["additionalSpendingCents"] = 1
+    if case == "foreign_storage":
+        record["storageSha256"] = "7" * 64
+    if case == "no_storage":
+        del record["storageSha256"]
+    if case == "versioned":
+        record["serviceDiskName"] = "service-" + "6" * 64 + ".vhdx"
+    if case == "wrong_disk_name":
+        record["serviceDiskName"] = "service-" + "7" * 64 + ".vhdx"
+    raw = json.dumps(record).encode()
+    digest = "5" * 64 if case == "digest" else sha256(raw).hexdigest()
+    versioned = case in {"versioned", "wrong_disk_name"}
+    if case in {"ok", "versioned"}:
+        _check_activation(raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned)
+    else:
+        with pytest.raises(DomainError) as error:
+            _check_activation(raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned)
+        assert error.value.code == "HYPERV_ACTIVATION_UNAVAILABLE"
+
+
 @pytest.mark.parametrize("case", ["ok", "uncertain", "running", "revoked"])
 def test_enrolled_media_lifetime_excludes_uncertain_detach(case, monkeypatch):
     from contextlib import contextmanager

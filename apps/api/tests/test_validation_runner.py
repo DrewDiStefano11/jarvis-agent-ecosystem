@@ -987,6 +987,207 @@ def test_optical_source_media_fixed_filesystem_and_integrity(isolation_bundle, d
         receive_source_media(capsule, bytes(data), authority_check=lambda: None)
 
 
+def test_watchdog_reopens_capsule_from_authenticated_media(isolation_bundle, monkeypatch):
+    from contextlib import contextmanager
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from app.validation_runner import media
+    from app.validation_runner.source_transfer import freeze_payload
+
+    _, _, capsule, content = isolation_bundle
+
+    def guard():
+        return None
+
+    payload = freeze_payload(
+        capsule, [(capsule.files[0].path, "100644", content)], authority_check=guard
+    )
+    image = media.build_source_media(capsule, payload, authority_check=guard)
+    intent = SimpleNamespace(
+        registration=object(),
+        image_digest=sha256(image).hexdigest(),
+        image_byte_count=len(image),
+        capsule_digest=capsule.capsule_digest,
+    )
+
+    @contextmanager
+    def pin(root, registration, digest, size, authority_check):
+        assert root == "protected-root" and registration is intent.registration
+        assert (digest, size) == (intent.image_digest, len(image))
+        assert authority_check is guard
+        yield "source.iso", image
+
+    monkeypatch.setattr(media, "_pinned_registered_image", pin)
+    assert media.reopen_source_capsule("protected-root", intent, authority_check=guard) == capsule
+    intent.capsule_digest = "0" * 64
+    with pytest.raises(ValueError, match="CAPSULE_CONTEXT_BINDING_MISMATCH"):
+        media.reopen_source_capsule("protected-root", intent, authority_check=guard)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp_path, revoked):
+    import csv
+    import ctypes
+    import os
+    import subprocess
+    from hashlib import sha256
+    from pathlib import Path
+
+    from app.models.hyper_v_control import HyperVBinding
+    from app.models.native_delivery import NativeDeliveryIntent
+    from app.models.validation_cleanup import RegisteredValidationVm
+    from app.validation_runner import source_storage
+    from app.validation_runner.media import build_source_media, reopen_source_capsule
+    from app.validation_runner.source_transfer import freeze_payload
+
+    if os.name != "nt":
+        pytest.skip("Windows native source staging")
+    whoami = Path(os.environ["SystemRoot"]) / "System32/whoami.exe"
+    result = subprocess.run(
+        [str(whoami), "/user", "/fo", "csv", "/nh"], check=True, capture_output=True, text=True
+    )
+    ((_, sid),) = csv.reader(result.stdout.splitlines())
+    registry, storage = tmp_path / "registry", tmp_path / "storage"
+    with source_storage._private_creation(sid) as (create_directory, _, security, _):
+        for root in (registry, storage):
+            assert create_directory(str(root), ctypes.byref(security))
+
+    plan, _, capsule, content = isolation_bundle
+    binding = HyperVBinding(
+        host_identity="fixture-host",
+        host_machine_guid="aaaaaaaa-1234-1234-1234-123456789abc",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        ownership_digest="a" * 64,
+        provisioning_digest="b" * 64,
+        capsule_digest=capsule.capsule_digest,
+    )
+
+    def guard():
+        return None
+
+    payload = freeze_payload(
+        capsule, [(capsule.files[0].path, "100644", content)], authority_check=guard
+    )
+    medium = build_source_media(capsule, payload, authority_check=guard)
+    calls = 0
+
+    def live_guard():
+        nonlocal calls
+        calls += 1
+        if revoked and calls == 3:
+            raise DomainError("TEST_REVOKED", "Staging authority ended.", 409)
+
+    args = (storage, registry, binding, "journal-fixture", capsule, medium, sid, live_guard)
+    if revoked:
+        with pytest.raises(DomainError) as denied:
+            source_storage._stage_files(*args, started_digest="c" * 64)
+        assert denied.value.code == "TEST_REVOKED"
+        assert not list(registry.iterdir())
+        (allocation,) = storage.iterdir()
+        assert (allocation / "source.iso").read_bytes() == medium
+        with pytest.raises(OSError):
+            source_storage._stage_files(*args, started_digest="c" * 64)
+        return
+
+    staged = source_storage._stage_files(*args, started_digest="c" * 64)
+    registered = staged.registration.registration
+    record = registry / f"controller-storage-{staged.registration_digest}.json"
+    raw = record.read_bytes()
+    assert sha256(raw).hexdigest() == staged.registration_digest
+    assert RegisteredValidationVm.model_validate_json(raw) == staged.registration
+    assert registered.execution_authorized is False
+    assert len(registered.entries) == 1
+    intent = NativeDeliveryIntent(
+        effect_id="delivery-fixture",
+        registration=registered,
+        validation_journal_id=staged.registration.journal_id,
+        execution_plan_hash=plan.execution_plan_hash,
+        capsule_digest=capsule.capsule_digest,
+        operation="attach_media",
+        image_digest=staged.image_digest,
+        image_byte_count=staged.image_byte_count,
+    )
+    assert reopen_source_capsule(storage, intent, authority_check=guard) == capsule
+    with pytest.raises(OSError):
+        source_storage._stage_files(*args, started_digest="c" * 64)
+    assert record.read_bytes() == raw
+    assert len(list(storage.iterdir())) == 1
+    assert len(list(registry.iterdir())) == 1
+    next_gate = source_storage._stage_files(*args, started_digest="d" * 64)
+    assert next_gate.registration.registration.journal_digest == registered.journal_digest
+    assert next_gate.registration.registration.allocation_name != registered.allocation_name
+    assert next_gate.registration_digest != staged.registration_digest
+
+
+@pytest.mark.parametrize("case", ["valid", "swapped", "inert"])
+def test_partition_key_seal_requires_the_exact_assigned_slot_layout(tmp_path, case):
+    import json
+    from hashlib import sha256
+
+    from app.validation_runner.guest_image_slots import (
+        BLOCK_SIZE,
+        CREDENTIAL_NAMES,
+        KEY_SIZE,
+        seal_key_slots,
+        slot_marker,
+    )
+    from app.validation_runner.guest_partition import _assigned_layout
+
+    offsets = {name: BLOCK_SIZE * (index + 1) for index, name in enumerate(CREDENTIAL_NAMES)}
+    initial = bytearray(4 * BLOCK_SIZE + 512)
+    for name, offset in offsets.items():
+        initial[offset : offset + KEY_SIZE] = slot_marker(name)
+    input_sha = sha256(initial).hexdigest()
+    requested = dict(offsets)
+    if case == "swapped":
+        first, second, _ = CREDENTIAL_NAMES
+        requested[first], requested[second] = requested[second], requested[first]
+    raw = json.dumps(
+        {
+            "state": "inert-reservations" if case == "inert" else "assigned-reservations",
+            "imageSha256": input_sha,
+            "imageByteCount": len(initial),
+            "offsets": requested,
+            "bundleSha256": "a" * 64,
+            "templateSha256": "b" * 64,
+        }
+    ).encode("ascii")
+    layout_sha = sha256(raw).hexdigest()
+    if case == "inert":
+        with pytest.raises(DomainError):
+            _assigned_layout(raw, layout_sha, "a" * 64)
+        return
+    digest, size, validated = _assigned_layout(raw, layout_sha, "a" * 64)
+    keys = {name: bytes([index + 1]) * KEY_SIZE for index, name in enumerate(CREDENTIAL_NAMES)}
+    path = tmp_path / "partition.ext4"
+    path.write_bytes(initial)
+
+    def seal():
+        with path.open("r+b") as image:
+            return seal_key_slots(
+                image,
+                offsets=validated,
+                image_length=size,
+                image_sha256=digest,
+                keys=keys,
+                authority_check=lambda: None,
+            )
+
+    if case == "swapped":
+        with pytest.raises(ValueError, match="marker changed"):
+            seal()
+        assert path.read_bytes() == initial
+        return
+    expected = bytearray(initial)
+    for name, offset in offsets.items():
+        expected[offset : offset + KEY_SIZE] = keys[name]
+    assert seal() == sha256(expected).hexdigest()
+    assert path.read_bytes() == expected
+    with pytest.raises(ValueError, match="digest changed"):
+        seal()
+
+
 def test_guest_unit_user_preserves_all_identity_bits():
     import base64
     import re
@@ -2035,6 +2236,64 @@ def test_collector_windows_key_fixed_target_and_native_buffer_release(monkeypatc
     monkeypatch.setattr(credentials.ctypes, "WinDLL", load, raising=False)
     assert credentials.WindowsCollectorKey()() == b"x" * 32
     assert targets == [(credentials.TARGET, 1, 0)] and freed == [True]
+
+
+@pytest.mark.parametrize("case", ["ok", "duplicate", "missing", "unsafe_acl", "wrong_release"])
+def test_staged_guest_keys_use_fixed_private_files(monkeypatch, tmp_path, case):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app.validation_runner import credentials
+
+    names = {"boot.key": b"a" * 32, "command.key": b"b" * 32, "observation.key": b"c" * 32}
+    if case == "duplicate":
+        names["observation.key"] = names["boot.key"]
+    events = []
+    monkeypatch.setattr(credentials, "os", SimpleNamespace(name="nt", O_RDONLY=0))
+
+    def directory(path, *, internal):
+        assert internal
+        return nullcontext(202 if path.name == "release-abc1234" else 101)
+
+    def directory_acl(handle, sid):
+        assert handle == 202 and sid == "S-1-5-32-544"
+
+    def file(directory, name, flags, *, internal):
+        assert directory.path == tmp_path / "release-abc1234" and flags == 0 and internal
+        events.append(name)
+        if case == "missing" and name == "observation.key":
+            raise FileNotFoundError
+        return nullcontext(name)
+
+    def acl(fd, sid):
+        assert sid == "S-1-5-32-544"
+        if case == "unsafe_acl" and fd == "command.key":
+            raise DomainError("TEST_ACL", "denied", 409)
+
+    monkeypatch.setattr(credentials, "windows_directory", directory)
+    monkeypatch.setattr(credentials, "private_windows_acl", directory_acl)
+    monkeypatch.setattr(credentials, "open_file", file)
+    monkeypatch.setattr(credentials, "private_acl", acl)
+    monkeypatch.setattr(credentials, "read_bytes", lambda fd, limit: names[fd][:limit])
+
+    def load():
+        return credentials.load_staged_guest_channel_keys(
+            tmp_path,
+            "../foreign" if case == "wrong_release" else "release-abc1234",
+            authority_check=lambda: events.append("authority"),
+        )
+
+    if case == "ok":
+        keys = load()
+        assert (keys.boot, keys.command, keys.observation) == tuple(names.values())
+        assert repr(keys.boot) not in repr(keys)
+        assert events == ["authority", *names, "authority"]
+    else:
+        with pytest.raises(DomainError) as rejected:
+            load()
+        assert rejected.value.code == "GUEST_KEYS_UNAVAILABLE"
+        if case == "wrong_release":
+            assert not events
 
 
 @pytest.mark.parametrize(

@@ -7,9 +7,121 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import FunctionType
 
+from app.models.guest_observation import GuestCommandBinding
+from app.models.native_delivery import NativeDeliveryIntent
 from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence, refuse
 from app.validation_journal.guest_cutoff import CutoffClient, watch_boot
+from app.validation_journal.maintenance_entry import (
+    open_protected_controller,
+    preflight_protected_maintenance,
+    reopen_protected_maintenance,
+)
+from app.validation_journal.maintenance_watch import MaintenanceWatchContext
+from app.validation_runner.credentials import WindowsCollectorKey, load_staged_guest_channel_keys
+from app.validation_runner.guest_evidence import GuestEvidenceCollector
+from app.validation_runner.guest_registry import (
+    enrolled_source_session,
+    read_maintenance_enrollment,
+    verify_protected_start,
+)
 from app.validation_runner.media import NativeMediaDelivery
+
+
+def run_configured_protected_gate(
+    attachment_id,
+    stop_approval_id,
+    *,
+    release,
+    command_key_id,
+    observation_key_id,
+    start_script_digest,
+    boundary_check=None,
+    advance_after_settlement=False,
+):
+    """Run one already-prepared gate using only the installed profile and durable IDs."""
+    with open_protected_controller() as (root, profile, context):
+        fence, attachment, capsule = context.open_prepared_gate(attachment_id, stop_approval_id)
+        measured = run_enrolled_protected_gate(
+            fence,
+            context,
+            attachment.registration,
+            capsule,
+            registry_root=root,
+            enrollment_digest=profile.enrollment_digest,
+            start_script_digest=start_script_digest,
+            image_digest=attachment.image_digest,
+            image_byte_count=attachment.image_byte_count,
+            release=release,
+            command_key_id=command_key_id,
+            observation_key_id=observation_key_id,
+            boundary_check=boundary_check,
+            collector_id=profile.collector_id,
+            receipt_key_id=profile.receipt_key_id,
+            receipt_key_provider=WindowsCollectorKey(),
+            attachment=attachment,
+        )
+        if not advance_after_settlement:
+            return measured
+        delivery = fence.delivery
+
+        def settled(snapshot):
+            if snapshot != measured:
+                refuse()
+            delivery.require_detached(attachment)
+            off = fence.containment.verify_off(fence.actor, fence.request, fence.approval)
+            if off.binding != attachment.registration.binding:
+                refuse()
+
+        return delivery.service.begin_next_gate(
+            delivery.actor,
+            delivery.workspace_id,
+            delivery.request,
+            delivery.journal_id,
+            require_settled=settled,
+        )
+
+
+def _protected_boundary(delivery, attachment, enrollment, *, additional_check):
+    """Pair a guest command proof with a current observation of its enrolled VM."""
+    if additional_check is not None and not callable(additional_check):
+        refuse()
+    registration = attachment.registration
+    native_binding = registration.binding
+
+    def verify(command):
+        if type(command) is not GuestCommandBinding or (
+            command.vm_id,
+            command.enrollment_id,
+            command.owner,
+            command.journal_id,
+            command.capsule_digest,
+            command.execution_plan_hash,
+        ) != (
+            native_binding.vm_id,
+            enrollment.enrollmentId,
+            registration.owner,
+            attachment.validation_journal_id,
+            attachment.capsule_digest,
+            attachment.execution_plan_hash,
+        ):
+            refuse()
+        observed = delivery.adapter.inspect(native_binding)
+        if (
+            observed.binding != native_binding
+            or observed.state != "running"
+            or observed.connected_network_adapters
+            or observed.checkpoint_count
+            or observed.dynamic_memory
+            or observed.automatic_start != "nothing"
+            or observed.cpu_count != enrollment.cpuCount
+            or observed.memory_startup_bytes != enrollment.memoryBytes
+            or not 0 < observed.memory_assigned_bytes <= enrollment.memoryBytes
+        ):
+            refuse()
+        if additional_check is not None:
+            additional_check(command)
+
+    return verify
 
 
 def _monitor(pipe, ready, encoded, reopen):
@@ -18,24 +130,33 @@ def _monitor(pipe, ready, encoded, reopen):
     try:
         with pipe:
             claim = GuestBootClaim.model_validate_json(encoded)
-            with reopen(claim) as (fence, intent, capsule):
+            with reopen(claim) as context:
+                if type(context) is not MaintenanceWatchContext:
+                    refuse()
+                fence, intent, capsule = context.reopen(claim)
                 watch_boot(pipe, fence, intent, capsule, claim, ready=ready)
     except BaseException:
         # Never expose deployment paths, authorization context or credentials.
         raise SystemExit(1) from None
 
 
-@contextmanager
-def _watchdog(claim, reopen):
+def _require_maintenance_entry(reopen):
     if (
-        os.name != "nt"
-        or type(claim) is not GuestBootClaim
-        or type(reopen) is not FunctionType
+        type(reopen) is not FunctionType
         or reopen.__closure__
         or reopen.__qualname__ != reopen.__name__
+        or not reopen.__module__
         or reopen.__module__ == "__main__"
+        or getattr(sys.modules.get(reopen.__module__), reopen.__name__, None) is not reopen
     ):
         refuse()
+
+
+@contextmanager
+def _watchdog(claim, reopen):
+    if os.name != "nt" or type(claim) is not GuestBootClaim:
+        refuse()
+    _require_maintenance_entry(reopen)
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe(duplex=True)
     with parent, child:
@@ -66,6 +187,45 @@ def _watchdog(claim, reopen):
                 refuse()
 
 
+def _preflight(
+    fence,
+    delivery,
+    registration,
+    registry_root,
+    enrollment_digest,
+    start_script_digest,
+    reopen_maintenance,
+):
+    if (
+        os.name != "nt"
+        or not sys.flags.isolated
+        or type(fence) is not GuestBootFence
+        or type(delivery) is not NativeMediaDelivery
+        or delivery.effects is not fence.delivery
+    ):
+        refuse()
+    _require_maintenance_entry(reopen_maintenance)
+    fence.guard()
+    activation_scope = {}
+    if reopen_maintenance is reopen_protected_maintenance:
+        activation_scope["storage_digest"] = preflight_protected_maintenance(
+            registry_root=registry_root,
+            enrollment_digest=enrollment_digest,
+            fence=fence,
+            registration=registration,
+        )
+    verify_protected_start(
+        registry_root,
+        enrollment_digest,
+        registration,
+        fence.enrollment,
+        fence.activation,
+        start_script_digest,
+        **activation_scope,
+    )
+    fence.guard()
+
+
 def run_protected_gate(
     fence,
     delivery,
@@ -84,15 +244,15 @@ def run_protected_gate(
     collector,
 ):
     """Inside enrolled_source_session, after independent deployment and stop approval."""
-    if (
-        os.name != "nt"
-        or not sys.flags.isolated
-        or type(fence) is not GuestBootFence
-        or type(delivery) is not NativeMediaDelivery
-        or delivery.effects is not fence.delivery
-    ):
-        refuse()
-    fence.guard()
+    _preflight(
+        fence,
+        delivery,
+        getattr(intent, "registration", None),
+        registry_root,
+        enrollment_digest,
+        start_script_digest,
+        reopen_maintenance,
+    )
     claim = fence.claim(intent, capsule)
     with _watchdog(claim, reopen_maintenance) as cutoff:
         with fence.running_gate(
@@ -126,3 +286,111 @@ def run_protected_gate(
     if current != snapshot:
         refuse()
     return current
+
+
+def run_enrolled_protected_gate(
+    fence,
+    delivery,
+    registration,
+    capsule,
+    *,
+    registry_root,
+    enrollment_digest,
+    start_script_digest,
+    image_digest,
+    image_byte_count,
+    reopen_maintenance=reopen_protected_maintenance,
+    release,
+    command_key_id,
+    observation_key_id,
+    boundary_check,
+    collector_id,
+    receipt_key_id,
+    receipt_key_provider,
+    attachment=None,
+):
+    """Run one authorized gate from immutable source custody through verified detach."""
+    if type(delivery) is MaintenanceWatchContext:
+        if type(fence) is not GuestBootFence or fence.containment is not delivery.containment:
+            refuse()
+        if (
+            type(attachment) is not NativeDeliveryIntent
+            or attachment.registration != registration
+            or attachment.capsule_digest != capsule.capsule_digest
+            or (attachment.image_digest, attachment.image_byte_count)
+            != (image_digest, image_byte_count)
+        ):
+            refuse()
+        delivery = delivery.media_delivery(fence.delivery, attachment)
+        enrollment = read_maintenance_enrollment(
+            registry_root, enrollment_digest, registration.binding, fence.enrollment
+        )
+        boundary_check = _protected_boundary(
+            delivery, attachment, enrollment, additional_check=boundary_check
+        )
+    _preflight(
+        fence,
+        delivery,
+        registration,
+        registry_root,
+        enrollment_digest,
+        start_script_digest,
+        reopen_maintenance,
+    )
+    ids = (command_key_id, observation_key_id, receipt_key_id)
+    if (
+        any(not isinstance(key_id, str) or not key_id for key_id in ids)
+        or len(set(ids)) != 3
+        or not callable(receipt_key_provider)
+        or not callable(boundary_check)
+    ):
+        refuse()
+    keys = load_staged_guest_channel_keys(registry_root, release, authority_check=fence.guard)
+    receipt_key = receipt_key_provider()
+    if (
+        type(receipt_key) is not bytes
+        or not 32 <= len(receipt_key) <= 64
+        or not any(receipt_key)
+        or receipt_key in (keys.boot, keys.command, keys.observation)
+    ):
+        refuse()
+    fence.guard()
+    collector = GuestEvidenceCollector(
+        collector_id=collector_id,
+        key_id=receipt_key_id,
+        key_provider=receipt_key_provider,
+        guest_keys={(fence.enrollment, observation_key_id): keys.observation},
+        boundary_check=boundary_check,
+        authority_check=fence.guard,
+    )
+    with enrolled_source_session(
+        registry_root,
+        enrollment_digest,
+        delivery,
+        registration,
+        capsule,
+        capsule.execution_plan,
+        image_digest=image_digest,
+        image_byte_count=image_byte_count,
+        authority_check=fence.guard,
+    ) as (enrollment, intent):
+        if enrollment != fence.enrollment:
+            refuse()
+        measured = run_protected_gate(
+            fence,
+            delivery,
+            intent,
+            capsule,
+            registry_root=registry_root,
+            enrollment_digest=enrollment_digest,
+            start_script_digest=start_script_digest,
+            reopen_maintenance=reopen_maintenance,
+            boot_key_provider=lambda: keys.boot,
+            command_key_id=command_key_id,
+            command_key_provider=lambda: keys.command,
+            observation_key_id=observation_key_id,
+            boundary_check=boundary_check,
+            collector=collector,
+        )
+    fence.delivery.require_detached(intent)
+    return measured

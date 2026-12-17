@@ -136,7 +136,10 @@ class NativeDeliveryJournal:
         # Re-read and validate the complete chain in the same transaction.
         return self._history(session, intent)[-1]
 
-    def prepare(self, registration, capsule, plan, operation, image_digest, image_byte_count):
+    def prepare(
+        self, registration, capsule, plan, operation, image_digest, image_byte_count,
+        *, expected_snapshot_digest=None,
+    ):
         registration = StorageRegistration.model_validate(registration.model_dump(mode="json"))
         verify_capsule(
             capsule,
@@ -157,6 +160,8 @@ class NativeDeliveryJournal:
         intent = NativeDeliveryIntent(effect_id="delivery-" + digest(fields)[:40], **fields)
         with self.service.repository.leases._write() as session:
             _, snapshot = self._fence(session, intent)
+            if expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest:
+                fail("DELIVERY_JOURNAL_CHANGED", "Started validation checkpoint changed.")
             origin = self.service._entries(session, registration.owner.task_id, self.journal_id)[0]
             if registration.journal_digest != origin.entry_digest:
                 fail(
@@ -240,35 +245,34 @@ class NativeDeliveryJournal:
                 "Native delivery checkpoint acknowledgment is missing.",
             )
 
-    def require_acknowledged(self, intent):
+    def require_acknowledged(self, intent, *, original_only=False):
         intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
         with self.service.repository.leases._write() as session:
             self._fence(session, intent)
             history = self._history(session, intent)
-            if not history or self._checkpoint(intent, history[-1])[0] is None:
+            if not history or self._checkpoint(intent, history[0 if original_only else -1])[0] is None:
                 fail(
                     "DELIVERY_CHECKPOINT_REQUIRED", "Persisted native intent needs acknowledgment."
                 )
 
     @contextmanager
-    def _started_scope(self, intent, capsule):
+    def _started_scope(self, intent, capsule, *, preboot=False):
         """Hold the original native lock while checking the exact guest gate."""
         from app.validation_runner.catalog import describe_invocations
 
         intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
         if intent.operation != "attach_media" or intent.capsule_digest != capsule.capsule_digest:
             fail("DELIVERY_ATTACHMENT_REQUIRED", "Original source attachment required.")
-        detach_fields = intent.model_dump(mode="json", exclude={"effect_id"})
-        detach_fields["operation"] = "detach_media"
-        detach = NativeDeliveryIntent(
-            effect_id="delivery-" + digest(detach_fields)[:40], **detach_fields
-        )
+        detach = self.detach_intent(intent)
         with self.service.repository.leases._write() as session:
             _, snapshot = self._fence(session, intent)
             history = self._history(session, intent)
+            states = {"observed", "reconciled"}
+            if preboot:
+                states.add("intent")
             if (
                 not history
-                or history[-1].kind not in {"observed", "reconciled"}
+                or history[-1].kind not in states
                 or self._checkpoint(intent, history[-1])[0] is None
                 or self._history(session, detach)
                 or not snapshot.steps
@@ -308,6 +312,69 @@ class NativeDeliveryJournal:
             )
             yield session, snapshot, step, selected
 
+    @staticmethod
+    def detach_intent(attachment):
+        fields = attachment.model_dump(mode="json", exclude={"effect_id"})
+        fields["operation"] = "detach_media"
+        return NativeDeliveryIntent(effect_id="delivery-" + digest(fields)[:40], **fields)
+
+    def authorize_media(self, attachment, operation):
+        """Recheck durable authority immediately before and during native media I/O."""
+        if attachment.operation != "attach_media" or operation not in {
+            "attach_media", "detach_media", "inspect_media",
+        }:
+            fail("DELIVERY_AUTHORITY_CHANGED", "Original source attachment required.")
+        detach = self.detach_intent(attachment)
+        with self.service.repository.leases._write() as session:
+            self._fence(session, attachment)
+            attach_history = self._history(session, attachment)
+            detach_history = self._history(session, detach)
+            if operation == "inspect_media":
+                intent, history = (detach, detach_history) if detach_history else (
+                    attachment, attach_history,
+                )
+                if (
+                    len(history) >= 2
+                    and self._checkpoint(intent, history[0])[0] is not None
+                ):
+                    return
+            else:
+                intent, history = (
+                    (attachment, attach_history) if operation == "attach_media"
+                    else (detach, detach_history)
+                )
+                if (
+                    history
+                    and history[-1].kind == "claimed"
+                    and self._checkpoint(intent, history[-1])[0] is not None
+                    and (
+                        (operation == "attach_media" and not detach_history)
+                        or (
+                            operation == "detach_media"
+                            and attach_history
+                            and attach_history[-1].kind in {"observed", "reconciled"}
+                            and self._checkpoint(attachment, attach_history[-1])[0] is not None
+                        )
+                    )
+                ):
+                    return
+        fail("DELIVERY_CLAIM_REQUIRED", "Native media operation needs its original durable claim.")
+
+    def require_detached(self, attachment):
+        """Check the acknowledged, observed removal of this exact source medium."""
+        if attachment.operation != "attach_media":
+            fail("DELIVERY_AUTHORITY_CHANGED", "Original source attachment required.")
+        detach = self.detach_intent(attachment)
+        with self.service.repository.leases._write() as session:
+            self._fence(session, attachment)
+            history = self._history(session, detach)
+            if (
+                not history
+                or history[-1].kind not in {"observed", "reconciled"}
+                or self._checkpoint(detach, history[-1])[0] is None
+            ):
+                fail("DELIVERY_RECONCILIATION_REQUIRED", "Source detachment has not settled.")
+
     def preboot_files(
         self,
         intent,
@@ -319,7 +386,7 @@ class NativeDeliveryJournal:
         observation_key_id,
         authority_check,
     ):
-        """Return assignment bytes and slice definitions only. Never write or enroll keys."""
+        """Return the assignment before attachment so the service disk can be sealed."""
         import json
 
         from pydantic import TypeAdapter
@@ -339,7 +406,7 @@ class NativeDeliveryJournal:
         ):
             fail("GUEST_BOOT_UNAVAILABLE", "Original single-VM provisioning required.")
         names = TypeAdapter(Identifier)
-        with self._started_scope(intent, capsule) as (_, snapshot, step, selected):
+        with self._started_scope(intent, capsule, preboot=True) as (_, snapshot, step, selected):
             original = self._assignment_fields(
                 intent, snapshot, step, selected, names.validate_python(enrollment_id)
             )
@@ -363,6 +430,50 @@ class NativeDeliveryJournal:
             )
         authority_check()
         return raw, units
+
+    def preboot_bundle(
+        self,
+        intent,
+        capsule,
+        *,
+        profile,
+        enrollment_id,
+        command_key_id,
+        observation_key_id,
+        authority_check,
+    ):
+        """Serialize the exact assigned guest configuration without credential bytes."""
+        import json
+
+        from app.validation_runner.guest_backend import PublicationProfile
+
+        if type(profile) is not PublicationProfile:
+            fail("GUEST_BOOT_UNAVAILABLE", "A trusted guest publication profile is required.")
+        profile = PublicationProfile.model_validate(profile.model_dump(mode="json"))
+        assignment, units = self.preboot_files(
+            intent,
+            capsule,
+            provisioning=profile.provisioning,
+            enrollment_id=enrollment_id,
+            command_key_id=command_key_id,
+            observation_key_id=observation_key_id,
+            authority_check=authority_check,
+        )
+        raw = json.dumps(
+            {
+                "assignment": json.loads(assignment),
+                "profile": profile.model_dump(mode="json"),
+                "units": {name: content.decode("ascii") for name, content in units.items()},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
+        if len(raw) > 131072:
+            fail("GUEST_BOOT_UNAVAILABLE", "Oversized guest preparation bundle.")
+        authority_check()
+        return raw
 
     def _assignment_fields(self, intent, snapshot, step, selected, enrollment_id):
         return dict(
