@@ -89,3 +89,42 @@ it('reviews a single prompt, then displays the response and usage', async () => 
     fileText.mockRestore()
   }
 })
+
+
+it('offers only exact Kilo free variants in manual mode and requires external billing evidence', async () => {
+  const profile: ProviderProfile = {
+    provider_name: 'kilo-operator', integration: 'kilo', selected_model: 'vendor/sample:free',
+    priority: 50, model_assignments: {}, enabled: false, revision: 3,
+    credential_configured: true, credential_evidence_matches: false, state: 'disabled',
+  }
+  const profiles = [profile, { ...profile, provider_name: 'auto', selected_model: 'kilo-auto/free' },
+    { ...profile, provider_name: 'paid', selected_model: 'vendor/paid' }]
+  const prepare = vi.fn().mockResolvedValue(undefined)
+  const { rerender } = render(<LiveScreeningApproval profiles={profiles} prepare={prepare}
+    execute={vi.fn()} proposal={null} discard={vi.fn()} />)
+  expect(screen.queryByRole('option', { name: /kilo-operator/ })).not.toBeInTheDocument()
+  rerender(<LiveScreeningApproval mode="manual" profiles={profiles} prepare={prepare}
+    execute={vi.fn()} proposal={null} result={null} discard={vi.fn()} />)
+  expect(screen.getByRole('option', { name: /kilo-operator/ })).toBeInTheDocument()
+  expect(screen.queryByRole('option', { name: /auto/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('option', { name: /paid/ })).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Saved provider and model'), { target: { value: 'kilo-operator' } })
+  fireEvent.change(screen.getByLabelText('Test prompt'), { target: { value: 'Test prompt.' } })
+  const evidence = { provider: 'kilo-operator', integration: 'kilo', models: ['vendor/sample:free'] }
+  const control = screen.getByLabelText('Verified free-tier evidence (JSON)')
+  const form = screen.getByRole('button', { name: 'Prepare one-request model test' }).closest('form')!
+  const fileText = vi.spyOn(File.prototype, 'text').mockResolvedValue(JSON.stringify(evidence))
+  try {
+    await userEvent.upload(control, new File([JSON.stringify(evidence)], 'evidence.json', { type: 'application/json' }))
+    fireEvent.submit(form)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/no upstream keys or linked billing/)
+    expect(prepare).not.toHaveBeenCalled()
+    const verifiedEvidence = { ...evidence, external_billing_enabled: false }
+    fileText.mockResolvedValue(JSON.stringify(verifiedEvidence))
+    await userEvent.upload(control, new File([JSON.stringify(verifiedEvidence)], 'verified.json', { type: 'application/json' }))
+    fireEvent.submit(form)
+    await waitFor(() => expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ evidence: verifiedEvidence })))
+  } finally {
+    fileText.mockRestore()
+  }
+})

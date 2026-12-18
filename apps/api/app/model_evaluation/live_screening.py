@@ -32,6 +32,7 @@ from app.models.screening_benchmark import (
     ManualModelTestResult,
     PreparedLiveScreening,
     PreparedManualModelTest,
+    PrepareManualModelTest,
 )
 from app.provider_configuration.groq_repository import rate_scope
 from app.repositories.sqlalchemy import IdempotencyResult
@@ -128,6 +129,9 @@ class LiveScreeningService:
                 "LIVE_SCREENING_DISABLED", "Isolated benchmark admission is unavailable.", 409
             )
         grant = body.evidence
+        integrations = (
+            _INTEGRATIONS | {"kilo"} if isinstance(body, PrepareManualModelTest) else _INTEGRATIONS
+        )
         existing = self.configuration.repository.read(session, body.provider_name)
         if (
             not existing
@@ -135,7 +139,7 @@ class LiveScreeningService:
             or existing[1].enabled
             or not existing[0].encrypted_credential
             or grant.provider != body.provider_name
-            or grant.integration not in _INTEGRATIONS
+            or grant.integration not in integrations
             or grant.integration != existing[1].integration
             or grant.models != {existing[1].selected_model}
             or "chat" not in grant.capabilities

@@ -42,6 +42,7 @@ class ProviderIntegrationView(BaseModel):
     label: str
     metadata_check: Literal["unavailable", "public_catalog", "credentialed"]
     inference_supported: bool
+    manual_test_supported: bool = False
 
 
 class ProviderProfileConfiguration(BaseModel):

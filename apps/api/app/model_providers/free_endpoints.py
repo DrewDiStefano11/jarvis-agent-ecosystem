@@ -1,6 +1,6 @@
 import re
 
-from app.models.ai_capacity import FreeAllowance
+from app.models.ai_capacity import FreeAllowance, KiloManualAllowance
 
 
 def compatible_endpoint(grant: FreeAllowance) -> str:
@@ -9,6 +9,8 @@ def compatible_endpoint(grant: FreeAllowance) -> str:
         "groq": "https://api.groq.com/openai/v1/",
         "openrouter": "https://openrouter.ai/api/v1/",
     }
+    if isinstance(grant, KiloManualAllowance):
+        return "https://ai-gateway.kilo.ai/api/v1/"
     if grant.integration == "cloudflare":
         if not re.fullmatch(r"[a-fA-F0-9]{32}", grant.account_id):
             raise ValueError("Cloudflare requires the verified account identifier")

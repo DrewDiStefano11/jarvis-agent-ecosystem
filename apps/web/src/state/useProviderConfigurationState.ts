@@ -17,6 +17,7 @@ export interface ProviderIntegration {
   label: string
   metadata_check: 'unavailable' | 'public_catalog' | 'credentialed'
   inference_supported: boolean
+  manual_test_supported?: boolean
 }
 export interface ProviderProfile {
   provider_name: string; integration: string

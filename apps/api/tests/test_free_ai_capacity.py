@@ -1186,3 +1186,51 @@ async def test_all_failed_dispatches_keep_distinct_durable_evidence(tmp_path):
         for adapter in adapters:
             await adapter._client.aclose()
         client.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize("reported_model", [None, "vendor/unapproved"])
+async def test_kilo_requires_isolated_guard_and_exact_response_model(capacity, reported_model):
+    from app.model_providers.errors import ProviderConfigurationError
+    from app.models.ai_capacity import KiloManualAllowance
+
+    model = "vendor/fixture:free"
+    grant = KiloManualAllowance.model_validate(
+        {
+            **allowance(provider="kilo", models={model}).model_dump(),
+            "integration": "kilo",
+            "external_billing_enabled": False,
+        }
+    )
+    capacity.configure([grant])
+    base_url = "https://ai-gateway.kilo.ai/api/v1/"
+
+    def respond(request):
+        assert str(request.url) == base_url + "chat/completions"
+        data = {"choices": [{"message": {"content": "fixture answer"}}]}
+        if reported_model is not None:
+            data["model"] = reported_model
+        return httpx.Response(200, json=data)
+
+    async with httpx.AsyncClient(
+        base_url=base_url, transport=httpx.MockTransport(respond), trust_env=False
+    ) as client:
+        options = {
+            "name": "kilo",
+            "base_url": base_url,
+            "api_key": SecretStr("test-key"),
+            "default_model": model,
+            "execution_mode": "free_only",
+            "free_allowance": grant,
+            "free_capacity": capacity,
+            "client": client,
+        }
+        with pytest.raises(ProviderConfigurationError, match="isolated manual"):
+            OpenAICompatibleProvider(**options)
+        provider = OpenAICompatibleProvider(
+            **options, strict_screening=True, configuration_guard=lambda: True
+        )
+        with pytest.raises(MalformedProviderResponseError):
+            await provider.execute(
+                ModelExecutionRequest(prompt="Synthetic test.", model=model, max_output_tokens=32)
+            )
+    assert capacity.snapshot()[0]["remaining_requests"] == grant.remaining_requests - 1
