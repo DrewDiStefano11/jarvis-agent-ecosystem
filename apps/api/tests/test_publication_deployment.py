@@ -120,8 +120,8 @@ def test_stock_observer_startup_only_exposes_scoped_metadata(tmp_path, monkeypat
     from app.agent_runtime.authorization import RuntimeActorContext
     from app.autonomous_worker.router import actor as local_actor
     from app.db.models import AuditEventRow, OutboxEventRow
-    from app.github_publication.credentials import WindowsCredentialBroker
     from app.github_publication.lifecycle import fold
+    from app.github_publication.windows_credential_reader import WindowsCredentialBroker
     from app.main import create_app
     from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
     from app.result_review import post_publication

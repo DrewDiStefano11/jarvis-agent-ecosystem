@@ -1057,6 +1057,49 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
         assert replay.status_code == 200, replay.text
         assert replay.json()["data"] == queued.model_dump(mode="json")
         assert authority.lease_token not in replay.text
+
+        validation_path = queue_path.removesuffix("queue") + "validation/approve"
+        validation_body = {
+            "queue_id": queued.queue_id,
+            "expected_execution_plan_hash": preview.validation.execution_plan_hash,
+        }
+        operator_headers = {"Authorization": "Bearer " + "x" * 48}
+        assert client.post(validation_path, json=validation_body).status_code == 401
+        wrong_actor = client.post(
+            validation_path,
+            json=validation_body,
+            headers={**operator_headers, "X-Jarvis-Actor-Id": actor.actor_id},
+        )
+        assert wrong_actor.status_code == 403
+        for field in validation_body:
+            rejected = client.post(
+                validation_path,
+                json={**validation_body, field: "0" * 64},
+                headers=operator_headers,
+            )
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["error"]["code"] == "DEVELOPMENT_NATIVE_VALIDATION_CONFLICT"
+        approval_started = datetime.now(UTC)
+        response = client.post(validation_path, json=validation_body, headers=operator_headers)
+        assert response.status_code == 200, response.text
+        assert authority.lease_token not in response.text
+        from app.db.models import AuditEventRow
+        from app.models.validation_journal import JournalApproval
+
+        source_approval = JournalApproval.model_validate(response.json()["data"])
+        assert source_approval.workspace_id == workspace
+        assert source_approval.plan == preview.validation
+        assert source_approval.approved_by == operator.actor_id
+        assert (
+            300
+            <= (source_approval.expires_at - approval_started).total_seconds()
+            <= (datetime.now(UTC) - approval_started).total_seconds() + 300
+        )
+        with app.state.repository.session_factory() as session:
+            event = session.get(AuditEventRow, source_approval.approval_id)
+            assert event.event_type == "development_validation.approved"
+            assert event.actor == operator.actor_id
+            assert event.task_id == queued.task_id
     for _ in range(5):
         assert await service.run_once(authority.worker_id, actor) is None
     assert not (c.target / ".git").is_dir()
