@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from app.runtime_supervisor import api_child, autostart, cli
@@ -743,6 +744,30 @@ def test_process_port_ownership_rejects_bound_socket_without_listener() -> None:
         listener.bind(("127.0.0.1", 0))
         port = int(listener.getsockname()[1])
         assert process_owns_port(os.getpid(), port) is False
+
+
+@pytest.mark.parametrize("status", [psutil.CONN_LISTEN, psutil.CONN_NONE])
+def test_process_port_ownership_checks_private_tls_without_connecting(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    def unexpected_connection(*_args, **_kwargs):
+        pytest.fail("the connected-socket fallback must stay loopback-only")
+
+    listener = SimpleNamespace(
+        status=status, laddr=SimpleNamespace(ip="192.168.1.20", port=8443), raddr=()
+    )
+    process = SimpleNamespace(
+        is_running=lambda: True,
+        children=lambda: [],
+        net_connections=lambda *, kind: [listener],
+    )
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.psutil.Process", lambda _: process)
+    monkeypatch.setattr(
+        "app.runtime_supervisor.supervisor._owns_connected_loopback", unexpected_connection
+    )
+
+    assert process_owns_port(123, 8443, "192.168.1.20") is (status == psutil.CONN_LISTEN)
+    assert process_owns_port(123, 8443, "192.168.1.21") is False
 
 
 @pytest.mark.parametrize("boundary", ["unchanged", "parent_reused", "child_reused", "reparented"])
