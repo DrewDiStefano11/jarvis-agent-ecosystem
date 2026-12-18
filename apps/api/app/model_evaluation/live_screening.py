@@ -22,9 +22,10 @@ from app.model_providers.errors import (
     QuotaExhaustedError,
 )
 from app.model_providers.free_capacity import FreeCapacityRepository, require_allowance
-from app.model_providers.free_endpoints import compatible_endpoint
+from app.model_providers.free_endpoints import MANUAL_ONLY_ENDPOINTS, compatible_endpoint
 from app.model_providers.openai_compatible import OpenAICompatibleProvider
 from app.model_providers.security import redact_secrets
+from app.models.ai_capacity import request_quota_units
 from app.models.screening_benchmark import (
     LiveScreeningPlan,
     LiveScreeningResult,
@@ -130,7 +131,9 @@ class LiveScreeningService:
             )
         grant = body.evidence
         integrations = (
-            _INTEGRATIONS | {"kilo"} if isinstance(body, PrepareManualModelTest) else _INTEGRATIONS
+            _INTEGRATIONS | MANUAL_ONLY_ENDPOINTS.keys()
+            if isinstance(body, PrepareManualModelTest)
+            else _INTEGRATIONS
         )
         existing = self.configuration.repository.read(session, body.provider_name)
         if (
@@ -206,7 +209,10 @@ class LiveScreeningService:
                     "Use the fixed Resources quota scope for this integration.",
                     422,
                 )
-            if grant.remaining_requests < request_count or expires_at > grant.resets_at:
+            if (
+                grant.remaining_requests < request_count * request_quota_units(grant)
+                or expires_at > grant.resets_at
+            ):
                 raise DomainError(
                     "LIVE_SCREENING_QUOTA_UNAVAILABLE",
                     "Verified quota must cover the approved requests and plan window.",

@@ -128,3 +128,21 @@ it('offers only exact Kilo free variants in manual mode and requires external bi
     fileText.mockRestore()
   }
 })
+
+
+it.each([
+  ['typhoon', 'typhoon-v2.1-12b-instruct'],
+  ['cohere', 'command-a-03-2025'],
+  ['aihubmix', 'sample-free'],
+])('uses the manual provider registry to offer %s only in the individual test form', (integration, model) => {
+  const profile: ProviderProfile = {
+    provider_name: integration, integration, selected_model: model, priority: 50,
+    model_assignments: {}, enabled: false, revision: 1, credential_configured: true,
+    credential_evidence_matches: false, state: 'disabled',
+  }
+  const props = { profiles: [profile], prepare: vi.fn(), execute: vi.fn(), proposal: null, discard: vi.fn() }
+  const { rerender } = render(<LiveScreeningApproval {...props} />)
+  expect(screen.queryByRole('option', { name: new RegExp(integration) })).not.toBeInTheDocument()
+  rerender(<LiveScreeningApproval {...props} mode="manual" result={null} manualIntegrations={[integration]} />)
+  expect(screen.getByRole('option', { name: new RegExp(integration) })).toBeInTheDocument()
+})

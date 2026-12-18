@@ -842,6 +842,7 @@ export function Models() {
                 {providers.data.live_screening_available === true && (
                   <LiveScreeningApproval
                     mode="manual"
+                    manualIntegrations={providers.data.integrations.filter(item => item.manual_test_supported).map(item => item.id)}
                     profiles={providers.data.profiles}
                     proposal={providers.manualTestProposal}
                     result={providers.manualTestResult}

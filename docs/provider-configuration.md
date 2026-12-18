@@ -222,16 +222,16 @@ database or Windows protection context has its own credential state.
 | Mistral | DPAPI | Authenticated catalog | Unavailable |
 | NVIDIA NIM | DPAPI | Public NVIDIA Build catalog | Unavailable |
 | SambaNova | DPAPI | Credentialed catalog | Unavailable |
-| Cohere | DPAPI | Authenticated chat model catalog, first page | Unavailable |
+| Cohere | DPAPI | Authenticated chat model catalog, first page | Manual tests with a verified trial or evaluation key |
 | Kilo | DPAPI | Public catalog | Manual tests of exact free variants through authenticated Resources |
 | OpenCode | DPAPI | Public catalog | Unavailable |
 | Novita AI | DPAPI | Authenticated catalog | Unavailable |
 | Hyperbolic | DPAPI | Authenticated catalog | Unavailable |
 | Chutes | DPAPI | Public catalog | Unavailable |
 | AionLabs | DPAPI | Public catalog | Unavailable |
-| Typhoon | DPAPI | Public model catalog | Unavailable |
+| Typhoon | DPAPI | Public model catalog | Manual tests on the documented free text endpoint |
 | SiliconFlow | DPAPI | Authenticated international chat model catalog | Unavailable |
-| AIHubMix | DPAPI | Public catalog | Unavailable |
+| AIHubMix | DPAPI | Public catalog | Manual tests against its bounded no-top-up trial |
 | Pollinations | DPAPI | Public catalog | Unavailable |
 | Sentio Gate | DPAPI | Credentialed catalog | Unavailable |
 
@@ -286,3 +286,40 @@ are required separately.
 Resources rejects a newly entered or readable stored API key in profile
 metadata, including edits that leave the API key field blank. Enter or replace
 the key in its dedicated credential field.
+
+
+## Manual inference compatibility
+
+The Resources catalog accepts credentials for the 18 providers below. Each
+enabled manual path still requires current account and exact-model evidence
+and separate one-use approval. Compatibility was checked against provider
+documentation on 2026-12-18. Protocol compatibility is independent of
+billing eligibility. No live credentials or provider inference were used
+to verify the batch.
+
+| Provider | API family and authentication | Manual inference and billing boundary |
+| --- | --- | --- |
+| Groq | OpenAI Chat Completions, bearer | Existing manual path, current native acceptance and rate-window evidence required. |
+| Google Gemini | Gemini OpenAI compatibility, bearer | Existing manual path on the compatibility endpoint, exact model and verified free account required. |
+| OpenRouter | OpenAI Chat Completions, bearer | Existing manual path for exact `:free` IDs, upstream keys disabled and zero-price routing enforced. |
+| Kilo | OpenAI Chat Completions, bearer | Existing manual path for exact `:free` IDs, upstream billing disabled. |
+| Typhoon | [OpenAI Chat Completions, bearer](https://docs.opentyphoon.ai/en/api-reference/) | Added for the two [free research text models](https://docs.opentyphoon.ai/en/models/). Excludes the paid partner API, OCR and ASR. |
+| Cohere | [OpenAI compatibility API, bearer](https://docs.cohere.com/docs/compatibility-api) | Added with [free trial or evaluation key](https://docs.cohere.com/v2/docs/rate-limits) evidence. The native v2 chat protocol is different. The compatibility endpoint avoids a dedicated wire adapter. |
+| AIHubMix | [OpenAI Chat Completions, bearer](https://docs.aihubmix.com/en/quick-start) | Added for exact `-free` IDs on the [no-top-up trial](https://aihubmix.com/models/free). Shared lifetime quota is weighted. Key-level model mapping and fallbacks must be disabled. |
+| NVIDIA NIM | [OpenAI-compatible hosted endpoint, bearer](https://docs.nvidia.com/nemo/microservices/25.10.0/design-synthetic-data-from-scratch-or-seeds/configure-models.html) | Catalog only. [Build evaluation can consume credits](https://docs.nvidia.com/learning/physical-ai/getting-started-with-isaac-sim/latest/generating-synthetic-data-for-perception-in-isaac-sim/O7-captioning-frames-with-a-vlm.html). A credit-independent hosted text entitlement is unverified. |
+| SambaNova | OpenAI-compatible API, bearer | Catalog only. The [current Free plan](https://cloud.sambanova.ai/plans) directs users to purchase credits before sending requests. |
+| Mistral | [OpenAI compatibility API](https://docs.mistral.ai/inference/conversations/chat-completion), bearer | Catalog only. [Free mode excludes model API usage](https://docs.mistral.ai/admin/billing-usage/usage-limits/). |
+| SiliconFlow | OpenAI-compatible international API, bearer | Catalog only. The [international pricing page](https://www.siliconflow.com/pricing) describes usage-based billing and introductory credits. A credit-independent text allowance on the configured endpoint remains unverified. |
+| Novita | OpenAI-compatible LLM API, bearer | Catalog only. [LLM pricing](https://novita.ai/pricing) is usage-based. Trial credits and sandbox allowances do not establish credit-independent text inference. |
+| Chutes | [OpenAI-compatible model endpoint, bearer](https://chutes.ai/docs/api-reference/overview/) | Catalog only. [Current inference pricing](https://chutes.ai/pricing/) requires prepaid balance for metered models. Legacy allowances remain unverified. |
+| Hyperbolic | OpenAI-compatible inference, bearer | Catalog only. [Current inference pricing](https://www.hyperbolic.ai/inference) is metered per token. |
+| OpenCode | [Multiple protocol endpoints](https://opencode.ai/docs/console/harnesses), bearer | Catalog only. [Free chat is restricted to the OpenCode client](https://opencode.ai/docs/console/api/inference). |
+| Pollinations | [OpenAI Chat Completions, bearer secret key](https://gen.pollinations.ai/docs/tag/text/POST/v1/chat/completions) | Catalog only. [Free models depend on eligible balance](https://gen.pollinations.ai/docs/tag/models) and [required safety checks can charge](https://gen.pollinations.ai/docs/tag/safety). Needs a provider-specific admission check that prevents all charge paths for the exact model and key. |
+| Sentio Gate | [OpenAI-compatible gateway, bearer](https://sentiogate.app/faq) | Catalog only. The documented free community path uses `auto` with variable model identity. Exact named access uses upstream keys and can incur upstream billing. |
+| AionLabs | [OpenAI Chat Completions, bearer](https://www.aionlabs.ai/docs/) | Catalog only. The [free plan uses a daily credit allowance](https://www.aionlabs.ai/pricing/). The current no-credit-consumption gate excludes it. |
+
+The batch reuses OpenAI Chat Completions for Typhoon, Cohere, and AIHubMix.
+The existing native provider settings and standardized screening accept their
+previous integration lists. Pollinations and Sentio Gate share JSON formats
+with the adapter, but require different checks before any inference request
+can satisfy Resources' zero-cost and exact-model rules.

@@ -10,6 +10,7 @@ import httpx
 
 from app.core.errors import DomainError
 from app.model_providers.contracts import validate_safe_identifier
+from app.model_providers.free_endpoints import MANUAL_ONLY_ENDPOINTS
 from app.models.provider_configuration import (
     HostedIntegration,
     ProviderIntegrationView,
@@ -72,7 +73,8 @@ def supported_integrations():
                 else "unavailable"
             ),
             inference_supported=identifier in {"groq", "gemini", "openrouter", "cloudflare"},
-            manual_test_supported=identifier in {"groq", "gemini", "openrouter", "kilo"},
+            manual_test_supported=identifier in {"groq", "gemini", "openrouter"}
+            or identifier in MANUAL_ONLY_ENDPOINTS,
         )
         for identifier in HostedIntegration
     ]

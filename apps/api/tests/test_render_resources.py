@@ -812,6 +812,9 @@ async def test_gated_standard_suite_through_hosted_adapters(
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         ),
         ("kilo", "vendor/model:free", "https://ai-gateway.kilo.ai/api/v1/chat/completions"),
+        ("typhoon", "typhoon-v2.1-12b-instruct", "https://api.opentyphoon.ai/v1/chat/completions"),
+        ("cohere", "command-a-03-2025", "https://api.cohere.ai/compatibility/v1/chat/completions"),
+        ("aihubmix", "sample-free", "https://aihubmix.com/v1/chat/completions"),
     ],
 )
 async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacity(
@@ -861,6 +864,16 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
     }
     if integration == "kilo":
         evidence["external_billing_enabled"] = False
+    if integration == "cohere":
+        evidence["key_tier"] = "trial"
+    if integration == "aihubmix":
+        evidence.update(
+            fallback_disabled=True,
+            request_weight=2,
+            remaining_requests=4,
+            window_start="1970-01-01T00:00:00Z",
+            resets_at="2100-01-01T00:00:00Z",
+        )
     request = {
         "provider_name": integration,
         "expected_revision": 1,
@@ -920,6 +933,41 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
                     _env_file=None, JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([evidence])
                 ).parsed_free_allowances()
             assert calls == []
+        invalid_changes = {
+            "typhoon": [{"models": ["typhoon-ocr"]}, {"models": ["partner/typhoon-paid"]}],
+            "cohere": [
+                {"key_tier": "production"},
+                {"key_tier": None},
+                {"remaining_requests": 1001},
+            ],
+            "aihubmix": [
+                {"fallback_disabled": False},
+                {"models": ["sample-paid"]},
+                {"request_weight": 0},
+                {"resets_at": until},
+                {"remaining_requests": 11},
+            ],
+        }.get(integration, [])
+        for updates in invalid_changes:
+            rejected = await client.post(
+                path + "/prepare",
+                headers=AUTH,
+                json={**request, "evidence": {**evidence, **updates}},
+            )
+            assert rejected.status_code == 422
+        if invalid_changes:
+            screening_input = {key: value for key, value in request.items() if key != "prompt"}
+            assert (
+                await client.post(
+                    BASE + "/benchmarks/screening/live/prepare",
+                    headers=AUTH,
+                    json=screening_input,
+                )
+            ).status_code == 422
+            with pytest.raises(ValueError, match="invalid nonbillable allowance configuration"):
+                Settings(
+                    _env_file=None, JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([evidence])
+                ).parsed_free_allowances()
         secret = await client.post(path + "/prepare", headers=AUTH, json={**request, "prompt": KEY})
         assert secret.status_code == 422
         assert KEY not in secret.text
@@ -959,6 +1007,9 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
         assert "tools" not in calls[0]
         assert calls[0]["max_tokens"] == 256
         assert calls[0]["model"] == model and calls[0]["stream"] is False
+        if integration == "aihubmix":
+            [usage] = portal.app.state.live_screening_service.free.snapshot()
+            assert usage["remaining_requests"] == 2
         assert "models" not in calls[0]
         assert (
             await client.post(path + "/execute", headers=AUTH, json=approved)

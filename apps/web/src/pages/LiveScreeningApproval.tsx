@@ -14,6 +14,7 @@ type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void } & (
     }
   | {
       mode: 'manual'
+      manualIntegrations?: string[]
       proposal: ManualModelTestProposal | null
       result: ManualModelTestResult | null
       prepare: (input: LiveScreeningEvidenceInput & { prompt: string }) => Promise<void>
@@ -40,11 +41,17 @@ export function LiveScreeningApproval(props: ApprovalProps) {
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
   const active = useRef(false)
-  const eligible = profiles.filter(profile =>
-    (supported.has(profile.integration) ||
-      manual && profile.integration === 'kilo' && /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+:free$/.test(profile.selected_model) &&
-      !profile.selected_model.startsWith('kilo-auto/')) &&
-    profile.selected_model && !profile.enabled && profile.credential_configured)
+  const manualIntegrations = manual ? props.manualIntegrations ?? [...supported, 'kilo'] : []
+  const eligible = profiles.filter(profile => {
+    if (!profile.selected_model || profile.enabled || !profile.credential_configured) return false
+    if (!manual) return supported.has(profile.integration)
+    if (!manualIntegrations.includes(profile.integration)) return false
+    if (profile.integration === 'kilo') {
+      return /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+:free$/.test(profile.selected_model) &&
+        !profile.selected_model.startsWith('kilo-auto/')
+    }
+    return profile.integration !== 'aihubmix' || profile.selected_model.endsWith('-free')
+  })
   const selected = eligible.find(profile => profile.provider_name === selection)
 
   function resetPlan() {
@@ -77,6 +84,12 @@ export function LiveScreeningApproval(props: ApprovalProps) {
     }
     if (selected.integration === 'kilo' && evidence.external_billing_enabled !== false) {
       throw new Error('Kilo evidence must confirm that the account has no upstream keys or linked billing.')
+    }
+    if (selected.integration === 'cohere' && evidence.key_tier !== 'trial' && evidence.key_tier !== 'evaluation') {
+      throw new Error('Cohere requires evidence for a trial or evaluation key.')
+    }
+    if (selected.integration === 'aihubmix' && evidence.fallback_disabled !== true) {
+      throw new Error('AIHubMix requires evidence that API key model mapping and fallback are disabled.')
     }
     return {
       provider_name: selected.provider_name, expected_revision: selected.revision, evidence, paid_ceiling_usd: 0,
@@ -137,7 +150,7 @@ export function LiveScreeningApproval(props: ApprovalProps) {
   const title = manual ? 'Test an individual model' : 'Live benchmark approval'
   return <section className="panel" aria-label={title}>
     <h2>{title}</h2>
-    {!eligible.length ? <p>Save a credential and exact model in a disabled {manual ? 'Groq, Gemini, OpenRouter, or Kilo' : 'Groq, Gemini, or OpenRouter'} profile.</p> :
+    {!eligible.length ? <p>Save a credential and exact model in a disabled profile {manual ? 'that supports individual model tests' : 'for Groq, Gemini, or OpenRouter'}.</p> :
       <form ref={form} onSubmit={preparePlan}>
         <label>Saved provider and model
           <select required value={selection} disabled={phase !== null} onChange={event => {
@@ -163,6 +176,8 @@ export function LiveScreeningApproval(props: ApprovalProps) {
         {selected?.integration === 'kilo' && <p>
           Use an exact Kilo :free model and account evidence with external_billing_enabled set to false after checking for upstream keys and linked billing.
         </p>}
+        {selected?.integration === 'cohere' && <p>Use a confirmed free Cohere trial or evaluation key.</p>}
+        {selected?.integration === 'aihubmix' && <p>Use a free trial model with key fallback and model mapping disabled. Enter the remaining weighted quota and the selected model’s request weight.</p>}
         {manual && <label>Test prompt
           <textarea name="prompt" required maxLength={2000} disabled={phase !== null} onChange={resetPlan} />
         </label>}

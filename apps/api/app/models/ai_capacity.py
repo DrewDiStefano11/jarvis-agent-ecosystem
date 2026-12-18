@@ -1,7 +1,7 @@
 """Operator-owned eligibility evidence, never accepted from model output."""
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -112,11 +112,18 @@ class FreeAllowance(BaseModel):
         return self
 
 
-class KiloManualAllowance(FreeAllowance):
+ManualOnlyIntegration = Literal["kilo", "typhoon", "cohere", "aihubmix"]
+
+
+class ManualOnlyAllowance(FreeAllowance):
     """Account evidence accepted by the isolated manual test routes only."""
 
-    integration: Literal["kilo"]
+    integration: ManualOnlyIntegration
     credential_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class KiloManualAllowance(ManualOnlyAllowance):
+    integration: Literal["kilo"]
     external_billing_enabled: Literal[False]
 
     @field_validator("models")
@@ -129,3 +136,46 @@ class KiloManualAllowance(FreeAllowance):
         ):
             raise ValueError("Kilo manual tests require exact :free models")
         return value
+
+
+class TyphoonManualAllowance(ManualOnlyAllowance):
+    integration: Literal["typhoon"]
+    models: frozenset[Literal["typhoon-v2.5-30b-a3b-instruct", "typhoon-v2.1-12b-instruct"]] = (
+        Field(min_length=1, max_length=1)
+    )
+
+
+class CohereManualAllowance(ManualOnlyAllowance):
+    integration: Literal["cohere"]
+    key_tier: Literal["trial", "evaluation"]
+
+    @model_validator(mode="after")
+    def bound_trial_calls(self) -> "CohereManualAllowance":
+        if self.key_tier == "trial" and self.remaining_requests > 1000:
+            raise ValueError("Cohere trial evidence cannot exceed the monthly request allowance")
+        return self
+
+
+AIHUBMIX_TRIAL_START = datetime(1970, 1, 1, tzinfo=UTC)
+AIHUBMIX_TRIAL_END = datetime(2100, 1, 1, tzinfo=UTC)
+
+
+class AIHubMixManualAllowance(ManualOnlyAllowance):
+    integration: Literal["aihubmix"]
+    fallback_disabled: Literal[True]
+    request_weight: int = Field(ge=1, le=10, strict=True)
+    remaining_requests: int = Field(ge=0, le=10, strict=True)
+    window_start: datetime = AIHUBMIX_TRIAL_START
+    resets_at: datetime = AIHUBMIX_TRIAL_END
+
+    @model_validator(mode="after")
+    def verify_trial_quota(self) -> "AIHubMixManualAllowance":
+        if self.window_start != AIHUBMIX_TRIAL_START or self.resets_at != AIHUBMIX_TRIAL_END:
+            raise ValueError("AIHubMix trial quota must use the fixed nonrenewing window")
+        if any(not re.fullmatch(r"[A-Za-z0-9_.-]+-free", model) for model in self.models):
+            raise ValueError("AIHubMix manual tests require exact -free model IDs")
+        return self
+
+
+def request_quota_units(grant: FreeAllowance) -> int:
+    return grant.request_weight if isinstance(grant, AIHubMixManualAllowance) else 1
