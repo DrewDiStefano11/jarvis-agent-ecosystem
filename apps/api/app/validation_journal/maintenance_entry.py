@@ -100,9 +100,7 @@ def _configured_profile():
         yield root, profile
 
 
-def preflight_protected_maintenance(
-    *, registry_root, enrollment_digest, fence, registration
-):
+def preflight_protected_maintenance(*, registry_root, enrollment_digest, fence, registration):
     """Check the installed profile and exact storage pin before changing VM media."""
     with _configured_profile() as (root, profile):
         if root != Path(registry_root) or (
@@ -136,7 +134,9 @@ def open_protected_controller(*, claim=None):
         try:
             root, profile = stack.enter_context(_configured_profile())
             if claim is not None and (
-                claim.registration_id, claim.enrollment_id, claim.activation_digest
+                claim.registration_id,
+                claim.enrollment_id,
+                claim.activation_digest,
             ) != (profile.registration_id, profile.enrollment_id, profile.activation_digest):
                 refuse()
             environment = (os.environ.get(ROOT_ENV), os.environ.get(PROFILE_ENV))
@@ -146,7 +146,8 @@ def open_protected_controller(*, claim=None):
 
             def require_current():
                 if not current or environment != (
-                    os.environ.get(ROOT_ENV), os.environ.get(PROFILE_ENV)
+                    os.environ.get(ROOT_ENV),
+                    os.environ.get(PROFILE_ENV),
                 ):
                     refuse()
 

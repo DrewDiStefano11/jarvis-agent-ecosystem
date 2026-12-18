@@ -131,8 +131,14 @@ def _check_activation(
 
 
 def verify_protected_start(
-    root, enrollment_digest, registration, enrollment_id, activation_digest, start_script_digest,
-    *, storage_digest=None,
+    root,
+    enrollment_digest,
+    registration,
+    enrollment_id,
+    activation_digest,
+    start_script_digest,
+    *,
+    storage_digest=None,
 ):
     """Check protected deployment records before consuming a boot claim."""
     if os.name != "nt":
@@ -166,8 +172,12 @@ def verify_protected_start(
                 raw = read_record(_ACTIVATION)
                 versioned = False
             _check_activation(
-                raw, activation_digest, enrollment_digest, enrollment,
-                storage_digest=storage_digest, versioned=versioned,
+                raw,
+                activation_digest,
+                enrollment_digest,
+                enrollment,
+                storage_digest=storage_digest,
+                versioned=versioned,
             )
             with pinned_image(root / _START, start_script_digest):
                 pass

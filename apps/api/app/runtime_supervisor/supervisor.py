@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import queue
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -76,19 +78,47 @@ class ManagedProcess:
 ProcessFactory = Callable[..., subprocess.Popen[str]]
 Clock = Callable[[], float]
 Probe = Callable[..., HealthResult]
-PortOwner = Callable[[int, int], bool]
+PortOwner = Callable[[int, int, str], bool]
 FORCED_TERMINATION_SECONDS = 5
 SHUTDOWN_CONFIRMATION_OVERHEAD_SECONDS = 10
 
 
-def process_owns_port(pid: int, port: int) -> bool:
+def _owns_connected_loopback(
+    process: psutil.Process, addresses: tuple[str, ...], port: int
+) -> bool:
+    # A Windows TCP row can show a bound socket (NONE) for the actual listener.
+    # Prove ownership using the server side of a fresh TCP connection instead.
+    for address in addresses:
+        try:
+            with socket.create_connection((address, port), timeout=0.25) as client:
+                local = client.getsockname()[:2]
+                peer = client.getpeername()[:2]
+                return any(
+                    connection.status == psutil.CONN_ESTABLISHED
+                    and connection.laddr == peer
+                    and connection.raddr == local
+                    for connection in process.net_connections(kind="tcp")
+                )
+        except OSError:
+            continue
+    return False
+
+
+def process_owns_port(pid: int, port: int, host: str = "127.0.0.1") -> bool:
     try:
+        if host.lower() == "localhost":
+            addresses = ("::1", "127.0.0.1")
+        else:
+            address = ipaddress.ip_address(host)
+            if not address.is_loopback:
+                return False
+            addresses = (str(address),)
         process = psutil.Process(pid)
         # Windows virtual-environment launchers keep the interpreter in a direct
         # child. psutil binds each Process to its PID and creation time; check
         # that identity and the direct parent again after inspecting the socket.
         candidates = [process, *process.children()]
-    except (psutil.Error, OSError):
+    except (psutil.Error, OSError, ValueError):
         return False
     for candidate in candidates:
         try:
@@ -96,12 +126,23 @@ def process_owns_port(pid: int, port: int) -> bool:
                 continue
             if candidate != process and candidate.parent() != process:
                 continue
-            owns_port = any(
-                connection.status == psutil.CONN_LISTEN
-                and connection.laddr
-                and connection.laddr.port == port
+            connections = [
+                connection
                 for connection in candidate.net_connections(kind="tcp")
-            )
+                if connection.laddr
+                and connection.laddr.port == port
+                and connection.laddr.ip in addresses
+            ]
+            owns_port = any(connection.status == psutil.CONN_LISTEN for connection in connections)
+            if (
+                not owns_port
+                and os.name == "nt"
+                and any(
+                    connection.status == psutil.CONN_NONE and not connection.raddr
+                    for connection in connections
+                )
+            ):
+                owns_port = _owns_connected_loopback(candidate, addresses, port)
             if (
                 owns_port
                 and process.is_running()
@@ -472,13 +513,16 @@ class RuntimeSupervisor:
             return HealthResult(managed.process is not None, "healthy")
         result = self.probe(url, expect_json=managed.definition.health_json, timeout=2)
         process = managed.process
-        port = urlsplit(url).port
+        endpoint = urlsplit(url)
+        port = endpoint.port
+        host = endpoint.hostname
         if result.available and (
             process is None
             or port is None
+            or host is None
             or managed.process_identity is None
             or process_identity(process.pid) != managed.process_identity
-            or not self.port_owner(process.pid, port)
+            or not self.port_owner(process.pid, port, host)
             or process_identity(process.pid) != managed.process_identity
         ):
             result = HealthResult(False, "unavailable", "endpoint not owned by managed process")
@@ -488,11 +532,13 @@ class RuntimeSupervisor:
             if result.available and listener is not None:
                 from app.runtime_supervisor.remote_listener import probe_remote
 
-                if process is None or not self.port_owner(process.pid, listener.port):
+                if process is None or not self.port_owner(
+                    process.pid, listener.port, listener.host
+                ):
                     return HealthResult(False, "unavailable", "TLS endpoint not owned by API")
                 remote = probe_remote(listener)
                 if process_identity(process.pid) != managed.process_identity or not self.port_owner(
-                    process.pid, listener.port
+                    process.pid, listener.port, listener.host
                 ):
                     return HealthResult(False, "unavailable", "TLS endpoint ownership changed")
                 if not remote.available:

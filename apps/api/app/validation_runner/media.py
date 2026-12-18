@@ -160,6 +160,7 @@ def pinned_source_media(
     )
     if registration.binding.capsule_digest != capsule.capsule_digest:
         refuse()
+
     def guard():
         authority_check(Path(root), registration, capsule, plan)
 

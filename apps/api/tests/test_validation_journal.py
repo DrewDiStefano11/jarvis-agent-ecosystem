@@ -672,7 +672,9 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
         assert payload == b"frozen-native-payload"
         return b"fixture-image"
 
-    def stage(storage, registry, binding, journal_id, capsule, image, sid, guard, *, started_digest):
+    def stage(
+        storage, registry, binding, journal_id, capsule, image, sid, guard, *, started_digest
+    ):
         guard()
         assert started_digest == current.digest
         assert (storage, registry) == (tmp_path / "storage", tmp_path / "registry")
@@ -708,7 +710,12 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
     assert intent.capsule_digest == original.capsule_digest
     with pytest.raises(DomainError) as stale:
         effects.prepare(
-            registration, original, plan, "attach_media", "e" * 64, 65536,
+            registration,
+            original,
+            plan,
+            "attach_media",
+            "e" * 64,
+            65536,
             expected_snapshot_digest=initial.digest,
         )
     assert stale.value.code == "DELIVERY_JOURNAL_CHANGED"
@@ -766,7 +773,11 @@ def test_native_delivery_real_checkpoint_and_outbox_unmeasured_observation(nativ
 def test_next_gate_reuses_started_step_and_checks_physical_settlement(native_delivery_bundle):
     _, effects, _, _, plan = native_delivery_bundle
     service, actor, workspace, request, journal_id = (
-        effects.service, effects.actor, effects.workspace_id, effects.request, effects.journal_id,
+        effects.service,
+        effects.actor,
+        effects.workspace_id,
+        effects.request,
+        effects.journal_id,
     )
     started = service.begin_next_gate(actor, workspace, request, journal_id)
     assert service.begin_next_gate(actor, workspace, request, journal_id) == started
@@ -784,9 +795,15 @@ def test_next_gate_reuses_started_step_and_checks_physical_settlement(native_del
         gate=step.gate,
         command_run_id=step.command_run_id,
         receipt=receipt(
-            plan, plan.commands[0], task_id=owner.task_id, runtime_run_id=owner.runtime_run_id,
-            attempt_id=owner.attempt_id, command_run_id=step.command_run_id, started_at=now,
-            finished_at=now, resources={"wall_time_ms": 0},
+            plan,
+            plan.commands[0],
+            task_id=owner.task_id,
+            runtime_run_id=owner.runtime_run_id,
+            attempt_id=owner.attempt_id,
+            command_run_id=step.command_run_id,
+            started_at=now,
+            finished_at=now,
+            resources={"wall_time_ms": 0},
         ),
     )
     assert step.gate != "repository_integrity"
@@ -794,7 +811,9 @@ def test_next_gate_reuses_started_step_and_checks_physical_settlement(native_del
         service.begin_next_gate(actor, workspace, request, journal_id)
     assert denied.value.code == "VALIDATION_RECOVERY_REQUIRED"
     settled = []
-    resumed = service.begin_next_gate(actor, workspace, request, journal_id, require_settled=settled.append)
+    resumed = service.begin_next_gate(
+        actor, workspace, request, journal_id, require_settled=settled.append
+    )
     assert settled == [measured]
     assert resumed.steps[-1].state == "started"
     assert resumed.steps[-1].gate == plan.commands[1].gate
@@ -3366,7 +3385,7 @@ def test_default_asgi_app_is_not_created_by_factory_import(tmp_path):
             sys.executable,
             "-I",
             "-c",
-            'import sys; sys.path.insert(0, sys.argv[1]); import app.main; '
+            "import sys; sys.path.insert(0, sys.argv[1]); import app.main; "
             'assert "app" not in vars(app.main)',
             str(Path(__file__).resolve().parents[1]),
         ],
@@ -3446,7 +3465,9 @@ def test_protected_maintenance_reopens_runtime_without_starting_server(
         activation_digest=profile.activation_digest,
         deadline=datetime.now(UTC) + timedelta(minutes=1),
     )
-    monkeypatch.setattr(maintenance_entry, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1)))
+    monkeypatch.setattr(
+        maintenance_entry, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1))
+    )
     monkeypatch.setenv(maintenance_entry.ROOT_ENV, str(tmp_path))
     monkeypatch.setenv(maintenance_entry.PROFILE_ENV, digest)
     monkeypatch.setenv("JARVIS_AUTO_MIGRATE", "true")
@@ -3454,7 +3475,9 @@ def test_protected_maintenance_reopens_runtime_without_starting_server(
     monkeypatch.setenv("JARVIS_DEVELOPMENT_PROVIDER", "verified")
     acls = []
     monkeypatch.setattr(maintenance_entry, "private_acl", lambda fd, sid: acls.append(sid))
-    monkeypatch.setattr(maintenance_entry, "private_windows_acl", lambda handle, sid: acls.append(sid))
+    monkeypatch.setattr(
+        maintenance_entry, "private_windows_acl", lambda handle, sid: acls.append(sid)
+    )
     monkeypatch.setattr(maintenance_entry, "WindowsCollectorKey", lambda: lambda: b"v" * 32)
     opened = []
 
@@ -3504,18 +3527,21 @@ def test_protected_maintenance_reopens_runtime_without_starting_server(
 
     monkeypatch.setattr(maintenance_entry, "stage_native_source", stage)
     monkeypatch.delenv(maintenance_entry.PROFILE_ENV)
-    assert maintenance_entry.stage_protected_gate_source(
-        source_profile,
-        operator.actor_id,
-        "workspace",
-        source_request,
-        "journal",
-        registry_root=tmp_path,
-        enrollment_digest=profile.enrollment_digest,
-        enrollment_id=profile.enrollment_id,
-        binding=source_binding,
-        authority_check=lambda: None,
-    ) == "staged"
+    assert (
+        maintenance_entry.stage_protected_gate_source(
+            source_profile,
+            operator.actor_id,
+            "workspace",
+            source_request,
+            "journal",
+            registry_root=tmp_path,
+            enrollment_digest=profile.enrollment_digest,
+            enrollment_id=profile.enrollment_id,
+            binding=source_binding,
+            authority_check=lambda: None,
+        )
+        == "staged"
+    )
     assert not (tmp_path / "controller-activation-v1.json").exists()
     monkeypatch.setenv(maintenance_entry.PROFILE_ENV, digest)
     registration = object()
@@ -3655,7 +3681,9 @@ def test_protected_maintenance_opens_fixed_native_registry(
         powershell_digest="e" * 64,
     )
     seen = []
-    monkeypatch.setattr(maintenance_watch, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1)))
+    monkeypatch.setattr(
+        maintenance_watch, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1))
+    )
     monkeypatch.setattr(guest_registry, "private_acl", lambda fd, sid: seen.append(sid))
 
     def enrollment_record(root, enrollment, original, enrollment_id):
@@ -3687,7 +3715,11 @@ def test_protected_maintenance_opens_fixed_native_registry(
         native = watch.media_delivery(delivery, attachment)
         media = native.adapter.transport.media_guard
         binding = registration.binding
-        original = (pins.storage_root / registration.allocation_name / "source.iso", "e" * 64, 65536)
+        original = (
+            pins.storage_root / registration.allocation_name / "source.iso",
+            "e" * 64,
+            65536,
+        )
         with pytest.raises(DomainError) as denied:
             media(binding, "attach_media", original)
         assert denied.value.code == "DELIVERY_CLAIM_REQUIRED"
@@ -4560,7 +4592,11 @@ def test_enrolled_gate_preserves_media_custody(monkeypatch, case):
         events
         == {
             "ok": [
-                "preflight", "keys", "attached", "gate", "detached after verified stop",
+                "preflight",
+                "keys",
+                "attached",
+                "gate",
+                "detached after verified stop",
                 "detachment acknowledged",
             ],
             "unstaged": ["preflight"],

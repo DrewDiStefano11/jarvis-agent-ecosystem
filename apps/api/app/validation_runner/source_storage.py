@@ -101,8 +101,15 @@ def stage_native_source(
     guard()
     try:
         staged = _stage_files(
-            storage_root, registry_root, binding, journal_id, capsule, medium, ADMINISTRATORS,
-            guard, started_digest=snapshot.digest,
+            storage_root,
+            registry_root,
+            binding,
+            journal_id,
+            capsule,
+            medium,
+            ADMINISTRATORS,
+            guard,
+            started_digest=snapshot.digest,
         )
     except (OSError, ValueError):
         refuse()
@@ -114,7 +121,12 @@ def stage_native_source(
                 refuse()
 
     delivery = NativeDeliveryJournal(
-        journal, actor, workspace_id, request, journal_id, native_identity_verifier=verify_registration
+        journal,
+        actor,
+        workspace_id,
+        request,
+        journal_id,
+        native_identity_verifier=verify_registration,
     )
     intent = delivery.prepare(
         staged.registration.registration,
