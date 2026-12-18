@@ -377,20 +377,27 @@ async def test_cancelled_acquisition_releases_late_claim(native, monkeypatch):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_expired_admission_does_not_hold_an_unused_committed_slot(native, monkeypatch):
+@pytest.mark.parametrize("commit_before_timeout", [False, True])
+async def test_expired_admission_does_not_hold_unused_capacity(
+    native, monkeypatch, commit_before_timeout
+):
     from threading import Event
 
     sessions, _ = native
-    gate = capacity(sessions, wait_seconds=0.5)
+    wall_clock = datetime.now(UTC)
+    gate = capacity(sessions, wait_seconds=0.5, clock=lambda: wall_clock)
     original = gate.try_acquire
-    committed, proceed, returned = Event(), Event(), Event()
+    entered, proceed, returned = Event(), Event(), Event()
 
     def paused(seconds, **kwargs):
-        claim = original(seconds, **kwargs)
-        assert claim is not None
-        committed.set()
         try:
+            claim = original(seconds, **kwargs) if commit_before_timeout else None
+            if commit_before_timeout:
+                assert claim is not None
+            entered.set()
             assert proceed.wait(5)
+            if not commit_before_timeout:
+                assert original(seconds, **kwargs) is None
             return claim
         finally:
             returned.set()
@@ -402,7 +409,8 @@ async def test_expired_admission_does_not_hold_an_unused_committed_slot(native, 
         scoped.setattr(gate, "try_acquire", paused)
         task = asyncio.create_task(gate.run(forbidden, timeout_seconds=30))
         try:
-            assert await asyncio.to_thread(committed.wait, 3)
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert gate.snapshot().occupiedSlots == int(commit_before_timeout)
             with pytest.raises(BudgetExceededError):
                 await asyncio.wait_for(asyncio.shield(task), 3)
             assert gate.snapshot().occupiedSlots == 0
@@ -411,6 +419,7 @@ async def test_expired_admission_does_not_hold_an_unused_committed_slot(native, 
             await asyncio.gather(task, return_exceptions=True)
             assert await asyncio.to_thread(returned.wait, 3)
 
+    assert gate.snapshot().occupiedSlots == 0
     assert await gate.run(lambda: asyncio.sleep(0, result="next"), timeout_seconds=1) == "next"
 
 
