@@ -132,6 +132,32 @@ class ProviderConfigurationService:
                 for name in self.repository.names(session)
             ]
 
+    def _reject_credentials_in_metadata(self, configuration, supplied_key, saved):
+        serialized = configuration.model_dump_json()
+
+        def reject_match(key):
+            if key is not None and key.get_secret_value() in serialized:
+                raise DomainError(
+                    "MODEL_CREDENTIAL_IN_METADATA",
+                    "Enter the credential only in the API key field.",
+                    422,
+                )
+
+        reject_match(supplied_key)
+        for row, current in saved:
+            if row.encrypted_credential:
+                try:
+                    key = self.open_credential(row, current)
+                except DomainError as error:
+                    if error.code not in {
+                        "MODEL_CREDENTIAL_UNAVAILABLE",
+                        "MODEL_CREDENTIAL_PLATFORM_UNSUPPORTED",
+                    }:
+                        raise
+                    # Allow correction when a stale wrapping key prevents decryption.
+                    continue
+                reject_match(key)
+
     def save(self, actor, body: SaveProviderProfile):
         body = SaveProviderProfile.model_validate(body.model_dump())
         configuration = ProviderProfileConfiguration.model_validate(
@@ -145,19 +171,12 @@ class ProviderConfigurationService:
                 "Remote Resources accepts disabled profiles with no routing assignments.",
                 403,
             )
-        if (
-            self.credential_vault is not None
-            and body.api_key
-            and body.api_key.get_secret_value() in configuration.model_dump_json()
-        ):
-            raise DomainError(
-                "MODEL_CREDENTIAL_IN_METADATA",
-                "Enter the credential only in the API key field.",
-                422,
-            )
         with self.app.state.task_leases._write() as session:
             self.authorize(actor, session)
-            existing = self.repository.read(session, body.provider_name)
+            names = self.repository.names(session)
+            saved = {name: self.repository.read(session, name) for name in names}
+            self._reject_credentials_in_metadata(configuration, body.api_key, saved.values())
+            existing = saved.get(body.provider_name)
             row = existing[0] if existing else None
             if body.expected_revision != (row.revision if row else 0):
                 raise DomainError(
@@ -171,7 +190,6 @@ class ProviderConfigurationService:
                     "Create a separate profile to use a different integration.",
                     409,
                 )
-            names = self.repository.names(session)
             settings = self.app.state.settings
             legacy = settings.parsed_free_allowances()
             if body.provider_name in {
@@ -192,9 +210,8 @@ class ProviderConfigurationService:
                 if grant.provider not in {*names, body.provider_name}
             }
             profiles = {body.provider_name: configuration}
-            for name in names:
+            for name, (_, other) in saved.items():
                 if name != body.provider_name:
-                    _, other = self.repository.read(session, name)
                     profiles[name] = other
                     if other.enabled:
                         effective[name] = other.allowance

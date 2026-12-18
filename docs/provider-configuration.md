@@ -282,3 +282,7 @@ check to browse bounded text-model candidates ending in `:free`. Once a model
 is selected the check verifies that exact identifier. The [OpenRouter catalog API](https://openrouter.ai/docs/api/api-reference/models/get-models)
 provides discovery. Account-specific zero-cost eligibility and quota evidence
 are required separately.
+
+Resources rejects a newly entered or readable stored API key in profile
+metadata, including edits that leave the API key field blank. Enter or replace
+the key in its dedicated credential field.

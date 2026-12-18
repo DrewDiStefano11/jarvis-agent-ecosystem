@@ -990,3 +990,35 @@ async def test_persistent_resources_credentials_survive_restarts_and_removal(tmp
             vault.close()
             core.state.engine.dispose()
     assert KEY.encode() not in (tmp_path / "resources.db").read_bytes()
+
+
+async def test_saved_credential_cannot_be_reused_as_profile_metadata(hosted):
+    _, portal, _ = hosted
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+    ) as client:
+        profile = draft().model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
+        assert (
+            await client.post(BASE + "/profiles", headers=AUTH, json=profile)
+        ).status_code == 200
+        attempted = [
+            {**profile, "expected_revision": 1, "selected_model": f"vendor/{KEY}", "api_key": None},
+            {**profile, "expected_revision": 1, "selected_model": KEY, "api_key": REPLACEMENT},
+            {
+                **profile,
+                "expected_revision": 1,
+                "selected_model": KEY,
+                "api_key": None,
+                "clear_credential": True,
+            },
+            {**profile, "provider_name": KEY, "api_key": None},
+        ]
+        for payload in attempted:
+            reply = await client.post(BASE + "/profiles", headers=AUTH, json=payload)
+            assert reply.status_code == 422
+            assert reply.json()["error"]["code"] == "MODEL_CREDENTIAL_IN_METADATA"
+            assert KEY not in reply.text
+        listed = await client.get(BASE + "/profiles", headers=AUTH)
+        [saved] = listed.json()["data"]["profiles"]
+        assert saved["revision"] == 1 and saved["selected_model"] == profile["selected_model"]
+        assert KEY not in listed.text
