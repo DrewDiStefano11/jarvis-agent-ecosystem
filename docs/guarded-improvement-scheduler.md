@@ -18,6 +18,7 @@ The API lifespan checks for one due cycle every 60 seconds only when the operato
 | configuration_fingerprint | required 64-character lowercase digest when enabled |
 | safety_fingerprint | required 64-character lowercase digest when enabled |
 | auto_admit | false; optionally select one advisory native task |
+| queue_planning | false. Reconcile current-policy admission receipts into bounded local planning runs |
 
 The three evidence fingerprints are operator assertions about the installation and configuration. They do not prove deployment identity or independently verify a host. Runtime-history provenance retains its original `repo_sha=unknown`; the scheduler never relabels it as independently verified code/model evidence.
 
@@ -48,3 +49,23 @@ The scheduler analyzes existing evidence and optionally queues advisory work. It
 The API cancels the scheduler before broker/database shutdown. Actual unattended boot/logon, extended idle/resource behavior and permanent-host recovery still require acceptance on the chosen host. The permanent-host matrix remains partial. Executable experiments require the separately verified isolation and protected validation collector; no fixture result substitutes for that evidence.
 
 The acceptance/runtime branch contains the separate free-capacity control taxonomy fix. Integrate that reviewed change before operational rollout so unavailable free capacity remains a control condition rather than a repair target.
+
+## Bounded planning handoff
+
+An enabled policy with both `auto_admit` and `queue_planning` explicitly
+authorizes the scheduler to queue text planning for its own admitted tasks.
+The configured scheduler identity must also be the enabled native worker
+identity, with `JARVIS_MODEL_EXECUTION_MODE=local_only` and a compatible
+loopback adapter. Native task-scoped runtime permissions still apply.
+An operator can grant those permissions for an admitted task. The scheduler
+creates no permission assignments.
+
+Each admission binds one immutable task input and native run specification
+to the current scheduler policy. The worker rechecks that binding and
+scheduler permission before dispatch. The run allows one structured request
+with at most 1,536 output tokens and no repair calls. It pauses for operator
+review even when the model marks the output ready. Workspace actions, source
+changes, commits and publication require their own existing authorization.
+A committed admission or created run can be reconciled on the next tick.
+Disabling or changing the scheduling policy defers its pending runs. Use
+native cancellation to retire them when the prior policy will not be restored.

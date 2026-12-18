@@ -203,10 +203,25 @@ async def _lifespan(app: FastAPI):
                 reachable, current = repository.health_probe(DATABASE_REVISION)
                 if reachable and current:
                     await tick()
-            except (DomainError, ValueError, OSError, SQLAlchemyError, RuntimeError):
+            except (
+                AgentRuntimeError,
+                DomainError,
+                ValueError,
+                OSError,
+                SQLAlchemyError,
+                RuntimeError,
+            ):
                 # No exception content: source evidence can contain sensitive data.
                 logging.getLogger(__name__).warning(warning_message)
             await asyncio.sleep(60)
+
+    async def tick_improvement_schedule() -> None:
+        scheduler = app.state.improvement_scheduler
+        await scheduler.tick()
+        if scheduler.policy.queue_planning:
+            from app.self_improvement.scheduled_planning import queue_scheduled_planning
+
+            queue_scheduled_planning(app, scheduler)
 
     async def tick_publication_watch() -> None:
         pending = asyncio.create_task(
@@ -242,7 +257,7 @@ async def _lifespan(app: FastAPI):
         if settings.improvement_schedule_policy.enabled:
             improvement_schedule_task = asyncio.create_task(
                 run_scheduled_work(
-                    app.state.improvement_scheduler.tick,
+                    tick_improvement_schedule,
                     "Scheduled improvement deferred. Inspect operator policy and native state.",
                 )
             )

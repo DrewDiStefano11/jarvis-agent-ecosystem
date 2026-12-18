@@ -1047,6 +1047,47 @@ async def test_cancellation_wins_during_failure_pause_recovery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lose_acknowledgement", [False, True])
+async def test_cancelled_task_settles_queued_planning_without_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose_acknowledgement: bool
+) -> None:
+    router = FakeRouter([])
+    run_id = "run-cancel-before-planning"
+    app, client, _, worker = worker_fixture(tmp_path, router=router, run_id=run_id)
+    service = app.state.autonomous_worker_service
+    runtime = app.state.agent_runtime_service.repository
+    original_handle = service._handle
+
+    def lose_cancellation_acknowledgement(command_type, snapshot, actor, suffix, **fields):
+        result = original_handle(command_type, snapshot, actor, suffix, **fields)
+        if command_type is RequestCancellationCommand:
+            raise RuntimeError("lost cancellation acknowledgement")
+        return result
+
+    try:
+        app.state.task_leases.cancel_task("task-demo")
+        assert runtime.load_run(run_id).state == "queued"
+        if lose_acknowledgement:
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(service, "_handle", lose_cancellation_acknowledgement)
+                with pytest.raises(RuntimeError, match="lost cancellation acknowledgement"):
+                    await service.run_once(worker.id)
+            assert runtime.load_run(run_id).state == "cancelled"
+
+        assert await service.run_once(worker.id) is None
+        assert runtime.load_run(run_id).state == "cancelled"
+        settled_events = runtime.list_events(run_id)
+        assert await service.run_once(worker.id) is None
+        assert runtime.list_events(run_id) == settled_events
+        assert app.state.model_execution_repository.get_by_run(run_id) is None
+        with app.state.model_execution_repository.sessions() as session:
+            assert session.get(TaskLeaseRow, "task-demo") is None
+        assert router.requests == []
+    finally:
+        client.__exit__(None, None, None)
+
+
+@pytest.mark.asyncio
 async def test_worker_completes_one_queued_planning_result_once(tmp_path: Path) -> None:
     router = FakeRouter([json.dumps(VALID_RESULT)])
     app, client, actor_id, worker = worker_fixture(tmp_path, router=router)

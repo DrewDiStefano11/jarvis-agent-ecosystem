@@ -304,3 +304,11 @@ returned candidate stale immediately after the read; use its baseline ID with
 `POST /api/self-improvement/backlog/select`, whose native transaction rechecks
 current permission, stop state and duplicate admission. Discovery is unavailable
 through the remote gateway's allowlist.
+
+
+For an explicitly queued autonomous planning run, cancellation of its native
+task before the first attempt is reconciled by the authorized worker. The
+worker closes the queued run in one native cancellation transaction without
+acquiring a planning lease or invoking a model. If that transaction commits
+but its acknowledgement is lost, a later poll sees the terminal run. This uses the existing
+task-scoped runtime cancellation permission.

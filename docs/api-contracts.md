@@ -718,6 +718,9 @@ admission rather than workers, inference or protected validation. Setting the cy
 behavior. Scheduling and auto_admit remain disabled by default. Existing schedule
 status preserves its original immutable result and adds maximum_admissions_per_cycle,
 refills (bounded native selection history) and pending_refill (original durable intent).
+Schedule status also reports the default-off queue_planning flag. When enabled,
+it allows the scheduler to queue one bounded native loopback planning run per
+current-policy admission, subject to existing runtime permissions and operator review.
 Each result refers to the same frozen capture/baseline; task.created audit/outbox,
 Task HTTP/snapshot/event contracts and source/development approvals are reused.
 Protected validation result transport has no new HTTP endpoint. Internal

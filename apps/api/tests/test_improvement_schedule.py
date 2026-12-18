@@ -1063,3 +1063,129 @@ async def test_refill_corruption_does_not_create_more_work(schedule_app, damage)
     with pytest.raises(ValueError):
         await scheduler.tick(now + timedelta(seconds=2))
     assert len(scheduler.backlog.backlog.entries()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "disabled", "different_actor", "remote_mode"])
+async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
+    schedule_app, monkeypatch, change
+):
+    import json
+
+    import httpx
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.model_providers.contracts import ModelCapability
+    from app.model_providers.ollama import OllamaProvider
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+    from tests.test_autonomous_worker import VALID_RESULT
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    scheduler.policy = policy.model_copy(update={"queue_planning": True})
+    settings = app.state.settings
+    settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    settings.autonomous_worker_actor_id = actor.actor_id
+    settings.autonomous_worker_enabled = True
+    settings.model_execution_mode = "local_only"
+    provider = OllamaProvider(
+        name="fixture",
+        default_model="fixture-model",
+        base_url="http://127.0.0.1:9",
+        execution_mode="local_only",
+        capabilities=frozenset({ModelCapability.CHAT, ModelCapability.STRUCTURED_OUTPUT}),
+    )
+    app.state.model_router.registry._providers = {provider.name: provider}
+
+    now = datetime.now(UTC)
+    result = await scheduler.tick(now)
+    run_id = RUN_PREFIX + result.task_id
+    runtime = app.state.agent_runtime_service
+    queue_scheduled_planning(app, scheduler)
+    assert runtime.repository.load_run(run_id) is None  # Scheduler grants alone are insufficient.
+    assert configure_task_actor(app, result.task_id, actor.stable_key) == actor.actor_id
+
+    handle = runtime.handle_authorized
+
+    def interrupt(command, *args, **kwargs):
+        if command.command_type == "queue":
+            raise OSError("interrupted after creation")
+        return handle(command, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, "handle_authorized", interrupt)
+    with pytest.raises(OSError, match="interrupted after creation"):
+        queue_scheduled_planning(app, scheduler)
+    assert runtime.repository.load_run(run_id).state == "created"
+
+    monkeypatch.setattr(runtime, "handle_authorized", handle)
+    await scheduler.tick(now)
+    queue_scheduled_planning(app, scheduler)
+    queued = runtime.repository.load_run(run_id)
+    assert queued.state == "queued"
+    queue_scheduled_planning(app, scheduler)
+    assert runtime.repository.load_run(run_id).version == queued.version
+
+    if change == "disabled":
+        settings.improvement_schedule_json = policy.model_dump_json()
+    elif change == "different_actor":
+        settings.improvement_schedule_json = scheduler.policy.model_copy(
+            update={"actor_id": "different-actor"}
+        ).model_dump_json()
+    elif change == "remote_mode":
+        settings.model_execution_mode = "free_only"
+
+    calls = []
+
+    def transport(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": [{"name": "fixture-model"}]})
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture-model",
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(VALID_RESULT | {"requiresHumanReview": False}),
+                },
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 20,
+                "eval_count": 40,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9", transport=httpx.MockTransport(transport)
+    ) as client:
+        provider._client = client
+        worker = app.state.task_leases.register_worker("schedule-fixture", "schedule-fixture", 60)
+        result = await app.state.autonomous_worker_service.run_once(
+            worker.id, task_id=result.task_id
+        )
+
+    if change is None:
+        assert result.stage == "human_review_required"
+        assert result.requiresHumanReview is False
+        assert len(calls) == 1
+        assert calls[0]["options"]["num_predict"] == 1536
+
+        from app.models.result_review import ReviewResultCommand
+        from app.result_review.provisioning import configure_result_reviewer
+        from tests.test_result_review import decision_body
+
+        settings.improvement_schedule_json = policy.model_dump_json()
+        reviewer = configure_result_reviewer(app.state.identity_service)
+        review = app.state.result_review_service
+        (item,) = review.pending(reviewer)
+        command = ReviewResultCommand.model_validate(
+            decision_body(item.model_dump(mode="json"), reviewer)
+        )
+        receipt = review.decide(reviewer, command)
+        assert receipt.taskId == result.taskId
+        assert receipt.artifactId is not None
+        assert review.decide(reviewer, command) == receipt
+        assert app.state.repository.get_task_durable(result.taskId).status == "completed"
+    else:
+        assert calls == []
+        assert result is None
+        assert runtime.repository.load_run(run_id).state == "queued"
