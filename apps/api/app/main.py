@@ -9,7 +9,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import Annotated
 from uuid import uuid4
 
@@ -152,6 +152,8 @@ def _upgrade_database(settings: Settings) -> None:
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
+    if getattr(app.state, "protected_maintenance_only", False):
+        raise RuntimeError("Protected maintenance cannot start the application server.")
     repository = app.state.repository
     broker = app.state.broker
     simulator = app.state.simulator
@@ -315,13 +317,33 @@ def create_app(
     database_url: str | None = None,
     *,
     recover_interrupted_workflow: bool = True,
+    protected_settings: Settings | None = None,
 ) -> FastAPI:
     from app.provider_configuration.bootstrap import ProviderRuntimeControls, bootstrap_settings
     from app.provider_configuration.runtime import ProviderConfigurationSnapshot
 
-    controls = ProviderRuntimeControls()
-    settings = bootstrap_settings(database_url)
-    settings.ensure_runtime_directory()
+    if protected_settings is None:
+        controls = ProviderRuntimeControls()
+        settings = bootstrap_settings(database_url)
+        settings.ensure_runtime_directory()
+    else:
+        if (
+            database_url is not None
+            or recover_interrupted_workflow
+            or protected_settings.auto_migrate
+            or protected_settings.model_execution_mode != "disabled"
+            or protected_settings.model_verified_cloud_enabled
+            or protected_settings.autonomous_worker_enabled
+        ):
+            raise ValueError(
+                "Protected runtime settings require an existing non-inference runtime."
+            )
+        settings = protected_settings
+        controls = ProviderRuntimeControls(
+            JARVIS_MODEL_EXECUTION_MODE="disabled",
+            JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=False,
+            JARVIS_AUTONOMOUS_WORKER_ENABLED=False,
+        )
     if settings.auto_migrate:
         _upgrade_database(settings)
     engine = create_database_engine(settings.database_url, settings.sql_echo)
@@ -332,6 +354,7 @@ def create_app(
         session_factory,
         settings.idempotency_lease_seconds,
         settings.outbox_max_attempts,
+        require_initialized=protected_settings is not None,
     )
     task_leases = TaskLeaseRepository(
         repository, session_factory, settings.task_lease_seconds, goal_settings=settings
@@ -382,6 +405,7 @@ def create_app(
     app.state.simulator = simulator
     app.state.context_assembler = context_assembler
     app.state.settings = settings
+    app.state.protected_maintenance_only = protected_settings is not None
     from app.services.host_resources import HostResourceProbe
 
     app.state.host_resources = HostResourceProbe(settings.data_directory)
@@ -541,7 +565,19 @@ def create_app(
     app.state.development_baseline_service = DevelopmentBaselineService(app)
     app.state.development_lineage_service = DevelopmentLineageService(app)
     app.state.development_review_service = DevelopmentReviewService(app)
-    app.state.development_provider_settings = DevelopmentProviderSettings()
+    app.state.development_provider_settings = (
+        DevelopmentProviderSettings()
+        if protected_settings is None
+        else DevelopmentProviderSettings(
+            enabled=False,
+            worker_enabled=False,
+            provider="local",
+            model="",
+            local_provider="ollama",
+            hosted_provider="",
+            timeout_seconds=120,
+        )
+    )
     app.state.development_model_router = build_development_router(
         app.state.development_provider_settings, app.state.model_router, settings
     )
@@ -1918,8 +1954,20 @@ def _json_snapshot(snapshot: dict[str, object]) -> dict[str, object]:
     return result
 
 
-if "pytest" in sys.modules:
-    _pytest_database = Path(tempfile.gettempdir()) / f"jarvis-import-{uuid4().hex}.db"
-    app = create_app(database_url=f"sqlite:///{_pytest_database.as_posix()}")
-else:
-    app = create_app()
+_APP_LOCK = Lock()
+
+
+def __getattr__(name: str) -> FastAPI:
+    """Create the default ASGI app on demand while keeping factory imports inert."""
+    if name != "app":
+        raise AttributeError(name)
+    with _APP_LOCK:
+        application = globals().get("app")
+        if application is None:
+            if "pytest" in sys.modules:
+                database = Path(tempfile.gettempdir()) / f"jarvis-import-{uuid4().hex}.db"
+                application = create_app(database_url=f"sqlite:///{database.as_posix()}")
+            else:
+                application = create_app()
+            globals()["app"] = application
+        return application

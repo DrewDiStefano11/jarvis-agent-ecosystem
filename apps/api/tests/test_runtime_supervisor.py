@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from app.runtime_supervisor import api_child, autostart, cli
@@ -735,6 +736,38 @@ def test_process_port_ownership_identifies_current_listener() -> None:
         listener.listen()
         port = int(listener.getsockname()[1])
         assert process_owns_port(os.getpid(), port) is True
+        assert process_owns_port(os.getpid(), port, "127.0.0.2") is False
+
+
+def test_process_port_ownership_rejects_bound_socket_without_listener() -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = int(listener.getsockname()[1])
+        assert process_owns_port(os.getpid(), port) is False
+
+
+@pytest.mark.parametrize("status", [psutil.CONN_LISTEN, psutil.CONN_NONE])
+def test_process_port_ownership_checks_private_tls_without_connecting(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    def unexpected_connection(*_args, **_kwargs):
+        pytest.fail("the connected-socket fallback must stay loopback-only")
+
+    listener = SimpleNamespace(
+        status=status, laddr=SimpleNamespace(ip="192.168.1.20", port=8443), raddr=()
+    )
+    process = SimpleNamespace(
+        is_running=lambda: True,
+        children=lambda: [],
+        net_connections=lambda *, kind: [listener],
+    )
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.psutil.Process", lambda _: process)
+    monkeypatch.setattr(
+        "app.runtime_supervisor.supervisor._owns_connected_loopback", unexpected_connection
+    )
+
+    assert process_owns_port(123, 8443, "192.168.1.20") is (status == psutil.CONN_LISTEN)
+    assert process_owns_port(123, 8443, "192.168.1.21") is False
 
 
 @pytest.mark.parametrize("boundary", ["unchanged", "parent_reused", "child_reused", "reparented"])
@@ -765,7 +798,9 @@ def test_process_port_ownership_validates_launcher_child_identity(
                 self.running = False
             elif boundary == "reparented":
                 self.owner = None
-            return [SimpleNamespace(status="LISTEN", laddr=SimpleNamespace(port=8123))]
+            return [
+                SimpleNamespace(status="LISTEN", laddr=SimpleNamespace(ip="127.0.0.1", port=8123))
+            ]
 
     parent = Process()
     child = Process(parent)
@@ -780,7 +815,7 @@ def test_managed_health_rejects_reused_launcher_pid(
 ) -> None:
     identity = ["original"]
 
-    def port_owner(_pid: int, _port: int) -> bool:
+    def port_owner(_pid: int, _port: int, _host: str) -> bool:
         identity[0] = "replacement"
         return True
 
@@ -1347,7 +1382,7 @@ def test_doctor_attributes_occupied_ports_to_each_managed_child(
     )
     monkeypatch.setattr(
         "app.runtime_supervisor.doctor.process_owns_port",
-        lambda pid, port: pid == 222 and port == config.web_port,
+        lambda pid, port, host: pid == 222 and port == config.web_port and host == config.web_host,
     )
 
     checks = {item["name"]: item for item in run_doctor(config)["checks"]}
@@ -1377,7 +1412,7 @@ def test_doctor_rejects_live_child_that_does_not_own_occupied_port(
     )
     monkeypatch.setattr("app.runtime_supervisor.doctor.process_identity", lambda _pid: "web-child")
     monkeypatch.setattr(
-        "app.runtime_supervisor.doctor.process_owns_port", lambda _pid, _port: False
+        "app.runtime_supervisor.doctor.process_owns_port", lambda _pid, _port, _host: False
     )
 
     checks = {item["name"]: item for item in run_doctor(config)["checks"]}
