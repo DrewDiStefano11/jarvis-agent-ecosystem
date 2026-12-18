@@ -276,6 +276,9 @@ The deployment requires a dedicated volume and the same authenticated HTTPS
 ingress. Existing host and native JARVIS databases belong outside that volume.
 Switching the storage key makes credentials encrypted under the previous key
 unavailable. Provider keys can still be replaced or deleted through Resources.
+Manual testing becomes available for a repaired profile while unrelated
+credentials still need replacement. The selected credential must be readable,
+and the prompt and response are checked against readable saved credentials.
 
 For OpenRouter, save the profile with an empty exact model and run the metadata
 check to browse bounded text-model candidates ending in `:free`. Once a model
