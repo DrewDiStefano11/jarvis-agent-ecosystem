@@ -1,13 +1,25 @@
 """Append-only admission provenance linked to the native task lifecycle."""
 
+from hashlib import sha256
+
 from sqlalchemy import and_, exists, or_, select
+from sqlalchemy.orm import aliased
 
 from app.core.errors import DomainError
-from app.db.models import AuditEventRow, SystemStateRow, TaskRow
+from app.db.models import (
+    AuditEventRow,
+    ModelExecutionRow,
+    ResultArtifactContentRow,
+    ResultReviewRow,
+    SystemStateRow,
+    TaskDependencyRow,
+    TaskRow,
+)
 from app.models.improvement_backlog import (
     ImprovementBacklogEntry,
     ImprovementBacklogItem,
     ImprovementDevelopmentEvidence,
+    ReviewedImprovementPlan,
 )
 from app.models.self_improvement import Analysis
 from app.self_improvement.backlog_selection import SELECTABLE, material_evidence, scope_key
@@ -20,11 +32,11 @@ MAX_ACTIVE_BACKLOG = 512
 MAX_EXHAUSTED_HISTORY = 512
 
 
-def active_task_scope():
+def active_task_scope(task=TaskRow):
     """Operator-retryable failures still reserve their original work scope."""
     return or_(
-        TaskRow.status.not_in(TERMINAL_TASKS),
-        and_(TaskRow.status == "failed", TaskRow.retry_count < TaskRow.maximum_retries),
+        task.status.not_in(TERMINAL_TASKS),
+        and_(task.status == "failed", task.retry_count < task.maximum_retries),
     )
 
 
@@ -125,11 +137,27 @@ class ImprovementBacklogRepository:
 
     @staticmethod
     def active_scopes_in_session(session):
+        successor = aliased(TaskRow)
+        active_successor = exists(
+            select(successor.id)
+            .join(
+                ResultReviewRow,
+                ResultReviewRow.payload["developmentTaskId"].as_string() == successor.id,
+            )
+            .join(ModelExecutionRow, ModelExecutionRow.execution_id == ResultReviewRow.execution_id)
+            .where(
+                successor.parent_task_id == TaskRow.id,
+                ModelExecutionRow.task_id == TaskRow.id,
+                ResultReviewRow.decision == "accept",
+                active_task_scope(successor),
+            )
+        )
         rows = session.execute(
             select(ImprovementRecordRow, TaskRow.status)
             .outerjoin(TaskRow, TaskRow.id == ImprovementRecordRow.payload["task_id"].as_string())
             .where(
-                ImprovementRecordRow.kind == ENTRY_KIND, active_task_scope() | TaskRow.id.is_(None)
+                ImprovementRecordRow.kind == ENTRY_KIND,
+                active_task_scope() | active_successor | TaskRow.id.is_(None),
             )
             .limit(MAX_ACTIVE_BACKLOG + 1)
         ).all()
@@ -194,15 +222,18 @@ class ImprovementBacklogRepository:
 
     @staticmethod
     def development_evidence_in_session(session, task_id):
+        root_id, reviewed_plan = ImprovementBacklogRepository.reviewed_plan_in_session(
+            session, task_id
+        )
         rows = session.scalars(
             select(ImprovementRecordRow)
             .where(
                 ImprovementRecordRow.kind == ENTRY_KIND,
-                ImprovementRecordRow.payload["task_id"].as_string() == task_id,
+                ImprovementRecordRow.payload["task_id"].as_string() == root_id,
             )
             .limit(2)
         ).all()
-        if not rows and not task_id.startswith("task-improve-"):
+        if not rows and not root_id.startswith("task-improve-"):
             return None
         if len(rows) != 1:
             raise DomainError(
@@ -213,7 +244,7 @@ class ImprovementBacklogRepository:
         row = rows[0]
         entry = ImprovementBacklogEntry.model_validate(row.payload)
         analysis, proposal = ImprovementBacklogRepository.validate_lineage(session, entry)
-        if row.id != entry.id or row.baseline_id != entry.baseline_id or entry.task_id != task_id:
+        if row.id != entry.id or row.baseline_id != entry.baseline_id or entry.task_id != root_id:
             raise DomainError(
                 "IMPROVEMENT_BACKLOG_LINEAGE_INVALID", "Recorded improvement origin changed.", 409
             )
@@ -231,6 +262,73 @@ class ImprovementBacklogRepository:
                 item for item in analysis.baseline.observations if item.id in observation_ids
             ),
             sources=analysis.baseline.sources,
+            reviewed_plan=reviewed_plan,
+        )
+
+    @staticmethod
+    def reviewed_plan_in_session(session, task_id):
+        task = session.get(TaskRow, task_id)
+        if task is None or task.parent_task_id is None:
+            return task_id, None
+        reviews = session.execute(
+            select(ResultReviewRow, ResultArtifactContentRow, ModelExecutionRow)
+            .join(ModelExecutionRow, ModelExecutionRow.execution_id == ResultReviewRow.execution_id)
+            .outerjoin(
+                ResultArtifactContentRow, ResultArtifactContentRow.review_id == ResultReviewRow.id
+            )
+            .where(
+                ModelExecutionRow.task_id == task.parent_task_id,
+                ResultReviewRow.payload["developmentTaskId"].as_string() == task_id,
+            )
+            .limit(2)
+        ).all()
+        if not reviews:
+            return task_id, None
+
+        from app.models.autonomous_worker import PlanningReviewResult
+        from app.models.result_review import ResultReviewReceipt
+        from app.self_improvement.scheduled_planning import is_scheduled_planning
+
+        def invalid():
+            return DomainError(
+                "IMPROVEMENT_BACKLOG_LINEAGE_INVALID", "Reviewed planning lineage differs.", 409
+            )
+
+        if len(reviews) != 1:
+            raise invalid()
+        review, artifact, execution = reviews[0]
+        receipt = ResultReviewReceipt.model_validate(review.payload)
+        parent = session.get(TaskRow, task.parent_task_id)
+        dependency = session.get(TaskDependencyRow, (task.id, task.parent_task_id))
+        if (
+            parent is None
+            or parent.status != "completed"
+            or parent.project_id != task.project_id
+            or dependency is None
+            or dependency.dependency_type != "requires"
+            or artifact is None
+            or execution.stage != "completed"
+            or not is_scheduled_planning(execution.runtime_run_id)
+            or receipt.decision != "accept"
+            or review.decision != "accept"
+            or receipt.taskId != parent.id
+            or receipt.id != review.id
+            or receipt.actorId != review.actor_id
+            or receipt.commandId != review.command_id
+            or receipt.executionId != execution.execution_id
+            or receipt.artifactId != artifact.artifact_id
+            or receipt.resultHash != review.result_hash
+            or execution.result_hash != artifact.content_hash
+            or artifact.content_hash != review.result_hash
+            or sha256(artifact.content.encode()).hexdigest() != artifact.content_hash
+        ):
+            raise invalid()
+        return parent.id, ReviewedImprovementPlan(
+            development_task_id=task.id,
+            artifact_id=artifact.artifact_id,
+            review_id=review.id,
+            result_hash=artifact.content_hash,
+            result=PlanningReviewResult.model_validate_json(artifact.content),
         )
 
     @staticmethod
