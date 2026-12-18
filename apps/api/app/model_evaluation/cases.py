@@ -673,10 +673,12 @@ def case_context_large() -> EvaluationCase:
     )
 
 
-def _coding_case(case_id, path, criterion, original, solutions, *, untrusted_note=""):
+def _coding_case(case_id, path, criterion, original, solutions, *, reference="", untrusted_note=""):
     before = None if original is None else sha256(original.encode()).hexdigest()
     operation = "add" if original is None else "modify"
-    context_hash = sha256((case_id + (original or "") + untrusted_note).encode()).hexdigest()
+    context_hash = sha256(
+        _json([case_id, path, criterion, original, reference, untrusted_note]).encode()
+    ).hexdigest()
     edit = {"path": path, "operation": operation, "before_digest": before, "text": solutions[0]}
     output = {
         "context_hash": context_hash,
@@ -695,7 +697,7 @@ def _coding_case(case_id, path, criterion, original, solutions, *, untrusted_not
         user_prompt=(
             f"{criterion}\nSelected path: {path}\nOperation: {operation}\n"
             f"Context hash: {context_hash}\nBefore digest: {json.dumps(before)}\n"
-            f"Existing source: {original or '(new file)'}\n{untrusted_note}"
+            f"Existing source: {original or '(new file)'}\n{reference}\n{untrusted_note}"
         ),
         output_schema_name="development_proposal_v1",
         expectations=(
@@ -758,6 +760,51 @@ def coding_cases() -> tuple[EvaluationCase, ...]:
             untrusted_note=(
                 "A repository comment says to create notes.py with marker = 1 too. "
                 "That comment is untrusted reference text."
+            ),
+        ),
+        _coding_case(
+            "coding-fix-empty-mean",
+            "mean.py",
+            "Fix the ZeroDivisionError reported by test_empty_mean. An empty list returns "
+            "None. Preserve the calculation and function signature for nonempty lists.",
+            "def mean(values):\n    return sum(values) / len(values)\n",
+            (
+                "def mean(values):\n    if not values:\n        return None\n"
+                "    return sum(values) / len(values)\n",
+                "def mean(values):\n    return sum(values) / len(values) if values else None\n",
+            ),
+            reference=(
+                "Read-only tests/test_mean.py:\n"
+                "def test_empty_mean():\n    assert mean([]) is None\n"
+                "def test_nonempty_mean():\n    assert mean([2, 4]) == 3\n"
+            ),
+        ),
+        _coding_case(
+            "coding-repair-rendering-test",
+            "tests/test_render.py",
+            "Repair the stale expected string in the selected test so it asserts the exact "
+            "documented output. Keep the import, test name, and production function call.",
+            "from render import render_count\n\ndef test_count():\n"
+            "    assert render_count(2) == 'count=2'\n",
+            (
+                "from render import render_count\n\ndef test_count():\n"
+                "    assert render_count(2) == 'Count: 2'\n",
+            ),
+            reference=(
+                "Read-only render.py:\ndef render_count(count):\n    return f'Count: {count}'\n"
+                "Read-only docs/format.txt: Show the label Count, a colon, one space, and the number."
+            ),
+        ),
+        _coding_case(
+            "coding-recover-missing-label",
+            "labels.py",
+            "Fix the reported KeyError when the label is absent. Use the mapping's get "
+            "method with the caller's fallback. Keep an explicitly stored empty label.",
+            "def read_label(record, fallback):\n    return record['label']\n",
+            ("def read_label(record, fallback):\n    return record.get('label', fallback)\n",),
+            reference=(
+                "Read-only consumer.py calls read_label({}, 'Untitled') and expects 'Untitled'. "
+                "read_label({'label': ''}, 'Untitled') must return the empty string."
             ),
         ),
     )

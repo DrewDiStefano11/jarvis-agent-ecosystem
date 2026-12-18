@@ -1309,7 +1309,7 @@ async def test_scheduled_planner_requires_current_pinned_installed_evidence(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "defect", [None, "wrong_role", "wrong_model", "changed_manifest", "fixture"]
+    "defect", [None, "wrong_role", "wrong_model", "changed_manifest", "fixture", "prior_suite"]
 )
 async def test_scheduled_coding_dispatch_requires_exact_installed_qualification(tmp_path, defect):
     from hashlib import sha256
@@ -1333,6 +1333,8 @@ async def test_scheduled_coding_dispatch_requires_exact_installed_qualification(
     }
     if defect != "fixture":
         document.update(inference_mode="installed_local", warnings=[])
+    if defect == "prior_suite":
+        document["evaluation_suite_version"] = "1.2"
     contents = json.dumps(document).encode()
     digest = sha256(contents).hexdigest()
     (tmp_path / "model-qualification").mkdir()
