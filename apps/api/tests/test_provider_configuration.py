@@ -791,9 +791,6 @@ async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
     monkeypatch.setattr(
         "app.provider_configuration.service.unprotect", lambda encrypted: SecretStr(key)
     )
-    monkeypatch.setattr(
-        "app.provider_configuration.metadata.unprotect", lambda encrypted: SecretStr(key)
-    )
     app, actor = profile_app
     service = app.state.provider_configuration_service
     profile = service.save(
