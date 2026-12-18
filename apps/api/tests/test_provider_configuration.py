@@ -523,3 +523,58 @@ async def test_provider_rechecks_revocation_after_http_client_preparation():
         with pytest.raises(ProviderExecutionDisabledError):
             await provider.execute(ModelExecutionRequest(prompt="do not send"))
         assert revoked
+
+
+async def test_local_qualification_review_is_exact_redacted_and_operator_scoped(
+    profile_app, tmp_path, monkeypatch
+):
+    from hashlib import sha256
+
+    import httpx
+
+    from app.model_qualification.runner import run_fixture_qualification
+
+    app, actor = profile_app
+    monkeypatch.setattr(app.state.settings, "data_directory", str(tmp_path))
+    (fixture,) = await run_fixture_qualification(
+        personas=("fixture-model/qualified",), roles=["planner", "coding"]
+    )
+    evidence = fixture.model_dump(mode="json") | {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "inference_mode": "installed_local",
+        "warnings": [],
+        "run": {"local_model_digest": "c" * 64, "private_notes": SECRET},
+    }
+    contents = json.dumps(evidence).encode()
+    digest = sha256(contents).hexdigest()
+    folder = tmp_path / "model-qualification"
+    folder.mkdir()
+    profile = folder / f"{digest}.json"
+    profile.write_bytes(contents)
+    monkeypatch.setattr(
+        app.state.settings,
+        "improvement_schedule_json",
+        json.dumps({"planner_profile_sha256": digest}),
+    )
+    path = "/api/local-model-qualification/" + digest
+    headers = {"Origin": app.state.settings.web_origin, "X-Jarvis-Actor-Id": actor.actor_id}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        assert (await client.get(path, headers={"Origin": headers["Origin"]})).status_code == 403
+        assert (
+            await client.get(path, headers={**headers, "Forwarded": "host=untrusted.example"})
+        ).status_code == 403
+        response = await client.get(path, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert SECRET not in response.text
+        proof = response.json()["data"]
+        assert proof["profile_sha256"] == digest
+        assert proof["model_digest"] == "c" * 64
+        assert proof["roles"][0]["approval"] == "scheduler_pin"
+        assert proof["roles"][1]["approval"] == "development_admission_required"
+        assert all(role["meets_current_policy"] for role in proof["roles"])
+        profile.write_bytes(contents + b" ")
+        assert (await client.get(path, headers=headers)).status_code == 404

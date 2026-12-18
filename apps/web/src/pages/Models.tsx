@@ -1,3 +1,4 @@
+import { LocalQualificationReview } from './LocalQualificationReview'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
 import { ArrowRight, Cpu, Layers, Server, ShieldCheck, Sparkles, Zap } from 'lucide-react'
@@ -724,6 +725,9 @@ export function Models() {
 
             {providers.data && (
               <div className="res-config-col">
+                {import.meta.env?.VITE_RESOURCES_HOSTED !== '1' && (
+                  <LocalQualificationReview key={runtime.actorId} actorId={runtime.actorId} />
+                )}
                 <section className="panel" aria-label="Provider settings">
                   <h2>{selected ? `Edit ${selected.provider_name}` : 'Add provider'}</h2>
                   <form key={selection} onSubmit={event => void save(event)}>

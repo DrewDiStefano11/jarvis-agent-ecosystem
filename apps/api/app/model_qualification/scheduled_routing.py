@@ -30,7 +30,7 @@ def planner_unavailable():
     )
 
 
-def _load_profile(settings, profile_hash, qualification_role, unavailable):
+def _read_profile(settings, profile_hash, unavailable):
     if profile_hash is None:
         raise unavailable()
     path = Path(settings.data_directory) / "model-qualification" / f"{profile_hash}.json"
@@ -43,6 +43,11 @@ def _load_profile(settings, profile_hash, qualification_role, unavailable):
     except (OSError, ValueError):
         raise unavailable() from None
 
+    return profile
+
+
+def _load_profile(settings, profile_hash, qualification_role, unavailable):
+    profile = _read_profile(settings, profile_hash, unavailable)
     now = datetime.now(UTC)
     role = profile.roles.get(qualification_role.value)
     model_digest = profile.run.get("local_model_digest")

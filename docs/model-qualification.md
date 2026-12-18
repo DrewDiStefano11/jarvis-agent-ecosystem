@@ -555,3 +555,9 @@ directory. Existing planner profiles must be refreshed for suite 1.3 before new
 scheduled inference. The dispatcher checks the approved provider and model,
 current suite and policy, and installed Ollama manifest before a request.
 Source mutation and publication still have their own independent approvals.
+
+In the local Resources settings, enter the saved profile SHA-256 under
+**Local model qualifications**. The review displays the exact model and
+manifest digest, suite and policy versions, measured operating data, and the
+planner pin or development admission required for use. Benchmark review
+does not write the host policy or approve a development plan.
