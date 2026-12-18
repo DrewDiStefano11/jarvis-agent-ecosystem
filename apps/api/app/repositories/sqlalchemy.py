@@ -70,10 +70,13 @@ class SqlAlchemyRepository:
         session_factory: sessionmaker[Session],
         idempotency_lease_seconds: int = 30,
         outbox_max_attempts: int = 10,
+        *,
+        require_initialized: bool = False,
     ) -> None:
         self.session_factory = session_factory
         self.idempotency_lease_seconds = idempotency_lease_seconds
         self.outbox_max_attempts = outbox_max_attempts
+        self._require_initialized = require_initialized
         self._pending_checkpoint: dict[str, Any] | None = None
         self._pending_workflow_run: dict[str, Any] | None = None
         self._audit_session_ids: dict[str, str] = {}
@@ -83,6 +86,8 @@ class SqlAlchemyRepository:
         with self.session_factory() as session:
             has_seed = session.scalar(select(func.count()).select_from(DepartmentRow)) or 0
         if not has_seed:
+            if self._require_initialized:
+                raise ValueError("The existing runtime database must already be initialized.")
             self._load_seed_memory()
             self._system = SystemStateRow(
                 id=1,
@@ -156,6 +161,8 @@ class SqlAlchemyRepository:
             }
             self._system = session.get(SystemStateRow, 1)
             if self._system is None:
+                if self._require_initialized:
+                    raise ValueError("The existing runtime database is missing its system state.")
                 self._system = SystemStateRow(
                     id=1,
                     emergency_stop=False,

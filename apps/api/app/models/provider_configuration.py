@@ -125,3 +125,5 @@ class ProviderMetadataView(BaseModel):
     ]
     exact_model_available: bool | None = None
     models: list[str] = Field(default_factory=list, max_length=256)
+    credential_authenticated: bool | None = None
+    provider_key_usage_usd: float | None = Field(default=None, ge=0, le=10**12)

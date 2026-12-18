@@ -286,6 +286,18 @@ The enrollment describes the offline baseline only. The recorded child disk
 digest is a baseline measurement. A boot controller must independently verify
 the selected disk chain and boot image immediately before each authorized start.
 
+On Windows the protected host can use `stage_native_source` with the trusted
+native source reader, the original approval and lease, and separate preprotected
+registry and source-storage directories. It freezes the full approved inventory,
+creates a protected allocation and `source.iso` exclusively, and records their
+original volume and file IDs. It reopens the image with the native delivery
+identity checks before writing the SHA-256-pinned storage registration. It then
+acknowledges the attachment intent in the existing delivery journal. Use the
+returned registration pin for the independent watchdog, and use the returned
+attachment intent to prepare the exact guest assignment. Any existing allocation
+for the same journal requires reconciliation. The staging path performs no
+attach, boot, or guest command.
+
 `enrolled_source_session` also holds the original allocation and the source
 ISO through attachment and confirmed stopped-VM detachment. It requires the
 native delivery journal and current approval checks. A failure retains the
@@ -294,10 +306,30 @@ result permits deleting storage or releasing quarantined capacity.
 
 ### One protected boot
 
-The controller derives the preboot assignment and accounting units from an
-acknowledged attachment and the original started journal step. The registered
-provisioning digest fixes the limits. The drop-in belongs in the separately
-reviewed systemd image. It does not supply an executable, secrets or authority.
+The controller can derive the preboot assignment and accounting units from an
+acknowledged attachment intent and the original started journal step. This lets
+deployment seal the service disk before attaching the source media. A claimed
+but unobserved attachment blocks assignment preparation until it is reconciled.
+The registered provisioning digest fixes the limits. Install the drop-in in
+the separately reviewed systemd image. Boot and command dispatch require an
+acknowledged attachment observation or reconciliation.
+
+`NativeDeliveryJournal.preboot_bundle` produces the assignment, pinned publication
+profile and systemd units without credential bytes. From the approved inert
+template, `scripts/prepare-guest-key-reservations.py` verifies the exact bundle
+digest, installs and reads back those files, and makes a separate partition
+with three fixed 32-byte credential markers. The builder records the marker
+offsets, full image digest and bundle digest after filesystem verification.
+With no bundle it produces an inert, disabled reservation image.
+
+The protected Windows process uses `seal_assigned_guest_partition` with the exact
+bundle and layout digests. It exclusively creates the output in the protected
+release folder, verifies the partition and markers before writing, then verifies
+and hashes the sealed result. The offline Linux builder handles only non-secret
+inputs. Do not open a production sealed partition in that builder. Hand the
+sealed result's digest to the approved VHDX overlay procedure. Only the verified
+assigned candidate can proceed to controller activation and the separate
+watchdog-gated start.
 
 Before startup, a distinct maintenance actor needs an approved and checkpointed
 stop intent. A transactional audit and outbox claim binds the gate, attachment,
@@ -323,12 +355,53 @@ importing these modules.
 
 ### Protected launcher
 
-Only the isolated protected host process may call
-`guest_launcher.run_protected_gate` from an enrolled source session.
+The launcher checks the protected enrollment and activation records and the
+pinned startup script before it consumes a one-shot boot claim or spawns the
+watchdog. An incomplete deployment returns HYPERV_ACTIVATION_UNAVAILABLE at
+that point. The native start script still rechecks disk, media and the final
+VM state before boot.
+
+An installed controller can enter through
+`guest_launcher.run_configured_protected_gate` with the persisted attachment
+and stop approval IDs. It reopens the pinned maintenance profile and original
+source and maintenance leases. Both intents must be acknowledged. It then
+uses the same enrolled launcher and separate watchdog process. The trusted
+deployment supplies the enrolled release, channel key IDs, startup script
+digest and physical boundary check. The controller reads the receipt key from
+its own Windows credential store.
+
+The media transport accepts only the registered ISO path, digest and size.
+Attach and detach require their respective current acknowledged claims.
+After a lost acknowledgement, the controller may inspect the originally
+claimed medium for reconciliation. A missing acknowledgement never grants
+another media mutation.
+
+An isolated protected host process can use
+`guest_launcher.run_enrolled_protected_gate` to check activation and the
+maintenance entry point before preparing a media attachment. It holds the
+original enrolled source session through the verified gate and stops before
+detachment on an uncertain result. The lower-level `run_protected_gate` entry
+point still requires an open enrolled source session.
+The combined entry point opens the protected release's fixed `boot.key`,
+`command.key` and `observation.key` files, checks owner and ACL on open handles,
+and requires a separately supplied, distinct host receipt credential before
+media attachment. The keys remain in the protected host process.
 The caller supplies a deployment-owned module function that opens the original
-maintenance assignment from protected storage in a new Windows process. It
-must construct its own engine, sessions, authorization checks and native VM
-adapter. The launcher sends the non-secret boot claim to that process at
+maintenance context from protected storage in a new Windows process. It must
+construct its own engine, sessions, authorization checks and native VM adapter
+and yield a `MaintenanceWatchContext`. The watchdog resolves the original stop
+approval, source and maintenance leases, and attachment intent in its own
+sessions. It checks the fingerprints and protected deployment pins and reads
+the capsule from the original registered read-only ISO before arming.
+The protected entry can use `pinned_maintenance_watch` with its independently
+opened journal and configured pins. This holds the original
+`controller-storage-<sha256>.json` in the protected enrollment directory and
+binds the inspection and stop transport to the enrolled management script and
+pinned Windows PowerShell image. Its configuration guard must remain independent
+of source execution authority. Inspecting or stopping the enrolled VM does not
+depend on the activation record. The launcher still requires that record before
+allowing a start.
+The launcher sends the non-secret boot claim to that process at
 creation. Do not pass a session, lease token, credential, application object,
 model value or serialized request through the pipe.
 
