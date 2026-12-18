@@ -13,8 +13,8 @@ from pathlib import Path
 
 from app.tool_execution.filesystem import windows_directory
 from app.validation_runner.cleanup import private_windows_acl
-from app.validation_runner.credentials import TARGET, WindowsCollectorKey
 from app.validation_runner.source_storage import _private_creation, _write_new
+from app.validation_runner.windows_credential_store import TARGET, WindowsCollectorKey
 
 GENERIC = 1
 LOCAL_MACHINE = 2
