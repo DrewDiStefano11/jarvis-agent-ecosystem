@@ -1951,6 +1951,31 @@ async def test_ranked_coding_preview_pins_the_only_current_model(development, mo
             preview.limits,
             preview.plan_hash,
         )
+        settings.coding_profile_pool = (stale,)
+        assert await service.run_once(authority.worker_id, actor) is None
+        assert await service.run_once(authority.worker_id, actor) is None
+        assert not writes
+        with service.dispatches.repository.sessions() as session:
+            assert (
+                session.scalar(
+                    select(DevelopmentDispatchRow).where(
+                        DevelopmentDispatchRow.task_id == context.task_id
+                    )
+                )
+                is None
+            )
+            deferrals = session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.task_id == context.task_id,
+                    AuditEventRow.event_type == "development.admission.route_deferred",
+                )
+            ).all()
+            assert len(deferrals) == 1
+            assert deferrals[0].payload["payload"] == {
+                "planHash": preview.plan_hash,
+                "code": "DEVELOPMENT_PROVIDER_CHANGED",
+            }
+        settings.coding_profile_pool = (stale, eligible)
         result = await service.run_once(authority.worker_id, actor)
         assert result.state == "awaiting_source_approval"
         assert len(writes) == 1

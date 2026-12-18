@@ -87,6 +87,7 @@ class DevelopmentExecutor:
 
         await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor)
         renewals = []
+        deferrals = []
         with self.dispatches.repository.sessions() as session:
             rows = session.execute(
                 select(DevelopmentAdmissionRow, DevelopmentWorkspaceRow, TaskLeaseRow)
@@ -186,10 +187,25 @@ class DevelopmentExecutor:
                                 )
                             )
                         continue
+                try:
+                    self.route(root)
+                except DomainError as error:
+                    if error.code != "DEVELOPMENT_PROVIDER_CHANGED":
+                        raise
+                    if not self.dispatches.route_deferral_recorded(
+                        session, root.plan.task_id, root.plan.plan_hash
+                    ):
+                        deferrals.append((workspace.id, authority, root.plan.plan_hash))
+                    continue
                 selected = (workspace.id, authority, root.plan.selection, command_id)
                 break
         if not self.settings.worker_enabled:
             return None
+        for workspace_id, authority, plan_hash in deferrals:
+            # The scan's read transaction is closed. Native authorization and
+            # the exact admission are checked again before recording evidence.
+            with suppress(DomainError):
+                self.dispatches.defer_changed_route(actor, workspace_id, authority, plan_hash)
         for renewal in renewals:
             self._renew_waiting(*renewal)
         if selected is None:

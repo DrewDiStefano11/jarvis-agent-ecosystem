@@ -233,3 +233,10 @@ plan hash through the existing admission approval. Preview performs bounded
 metadata checks. The approved run retains one exact model and the runner
 rechecks qualification and pool membership at dispatch. This option leaves
 existing single-model configuration available when no pool is configured.
+
+
+If a queued admission no longer matches the development route or its approved
+profile pin is removed, the worker records an admission deferral and checks
+other queued work. The deferral does not reserve a model dispatch or substitute
+a different model. Restoring the exact route lets the worker reconsider the
+still-valid admission, subject to its existing lease and time budget.

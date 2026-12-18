@@ -157,6 +157,7 @@ def policy_digest():
 
 
 POLICY_DIGEST = policy_digest()
+ROUTE_DEFERRED_EVENT = "development.admission.route_deferred"
 
 
 def protected_storage(method):
@@ -966,6 +967,40 @@ class DevelopmentDispatchService:
             return self.check_in_session(
                 actor, workspace_id, authority, dispatch_id, session, advancing=advancing
             )
+
+    @protected_storage
+    def route_deferral_recorded(self, session, task_id, plan_hash):
+        return (
+            session.scalar(
+                select(AuditEventRow.id)
+                .where(
+                    AuditEventRow.task_id == task_id,
+                    AuditEventRow.event_type == ROUTE_DEFERRED_EVENT,
+                    AuditEventRow.payload["payload"]["planHash"].as_string() == plan_hash,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    @protected_storage
+    def defer_changed_route(self, actor, workspace_id, authority, plan_hash):
+        with self.repository.leases._write() as session:
+            row, _, _ = self.creation.fence(actor, workspace_id, authority, session)
+            root, _ = self.root(session, actor, row, authority)
+            self.require_acknowledged(actor, root, root=True)
+            if root.plan.plan_hash != plan_hash or not root.plan.limits.queued_for_worker:
+                refuse("DEVELOPMENT_ADMISSION_CONFLICT")
+            if self.route_deferral_recorded(session, row.task_id, plan_hash):
+                return
+            self.creation.git.event(
+                session,
+                row,
+                actor,
+                ROUTE_DEFERRED_EVENT,
+                dict(planHash=plan_hash, code="DEVELOPMENT_PROVIDER_CHANGED"),
+            )
+        self.repository.leases.repository.refresh_event_cursor()
 
     @protected_storage
     def record_failure(self, actor, workspace_id, authority, dispatch_id, category):
