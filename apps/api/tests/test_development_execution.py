@@ -1772,7 +1772,7 @@ def assert_fixture_accessor(target):
         assert result.returncode == 0, result.stderr
 
 
-async def fixture_coding_profile(app, target, manifest):
+async def fixture_coding_profile(app, target, manifest, *, model="coding-model"):
     from hashlib import sha256
 
     from app.model_qualification.runner import run_fixture_qualification
@@ -1785,7 +1785,7 @@ async def fixture_coding_profile(app, target, manifest):
         "inference_mode": "installed_local",
         "warnings": [],
         "provider": "ollama",
-        "model": "coding-model",
+        "model": model,
         "run": {"local_model_digest": manifest},
     }
     contents = json.dumps(profile).encode()
@@ -1872,3 +1872,85 @@ async def finish_scheduled_cycle(app, reviewer, workspace, publication_id, revie
     next_work = await scheduler.tick(now + timedelta(hours=2))
     assert next_work.outcome == "selected"
     assert next_work.task_id not in {reviewed_task.id, reviewed_task.parentTaskId}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+async def test_ranked_coding_preview_pins_the_only_current_model(development, monkeypatch):
+    from app.development_agent.config import build_development_router
+    from app.models.development_dispatch import DevelopmentLimits
+    from app.models.development_review import PreviewDevelopmentAdmission
+    from tests.test_development_agent import proposal
+    from tests.test_local_development import local_configuration, planning_router
+
+    app, actor, operator, authority, _, target, _, context = development
+    stale = await fixture_coding_profile(app, target, "a" * 64)
+    eligible = await fixture_coding_profile(app, target, "b" * 64, model="fixture-alternate")
+    settings = local_configuration(worker_enabled=True, coding_profile_pool=(stale, eligible))
+    endpoint = "http://127.0.0.1:11434"
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+    writes = []
+
+    def transport(request):
+        if request.method == "GET" and request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "coding-model", "digest": "c" * 64},
+                        {"name": "fixture-alternate", "digest": "b" * 64},
+                    ]
+                },
+            )
+        assert request.method == "POST" and request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        assert payload["model"] == "fixture-alternate" and "tools" not in payload
+        writes.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture-alternate",
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 100,
+                "eval_count": 200,
+                "message": {"role": "assistant", "content": proposal(context).model_dump_json()},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url=endpoint, transport=httpx.MockTransport(transport), trust_env=False
+    ) as client:
+        router = build_development_router(settings, planning_router(client=client))
+        monkeypatch.setattr(app.state, "development_provider_settings", settings)
+        monkeypatch.setattr(app.state, "development_model_router", router)
+        service = DevelopmentExecutor(app, settings, router)
+        limits = DevelopmentLimits(
+            provider="ollama",
+            model="coding-model",
+            local_endpoint=endpoint,
+            completion_criteria=("The accessor returns the configured value.",),
+            queued_for_worker=True,
+        )
+        preview = await app.state.development_review_service.preview_qualified(
+            actor,
+            context.workspace_id,
+            PreviewDevelopmentAdmission(
+                authority=authority, selection=context.selection, limits=limits
+            ),
+        )
+        assert preview.limits.coding_profile_sha256 == eligible
+        assert preview.limits.model == "fixture-alternate"
+        assert not writes
+        service.dispatches.admit(
+            operator,
+            actor,
+            context.workspace_id,
+            authority,
+            context.selection,
+            preview.limits,
+            preview.plan_hash,
+        )
+        result = await service.run_once(authority.worker_id, actor)
+        assert result.state == "awaiting_source_approval"
+        assert len(writes) == 1

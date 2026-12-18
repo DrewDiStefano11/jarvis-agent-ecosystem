@@ -114,8 +114,8 @@ def load_qualified_planner(settings, policy):
     )
 
 
-def _planner_measurements(profile):
-    record = profile.roles["planner"]
+def _measurements(profile, role):
+    record = profile.roles[role.value]
     metrics = record.evidence.get("metrics")
     operational = record.evidence.get("operational")
     observed = metrics.get("case_pass_rate") if isinstance(metrics, dict) else None
@@ -130,6 +130,12 @@ def _planner_measurements(profile):
 
 
 async def ranked_installed_planners(settings, policy, providers):
+    return await ranked_installed_profiles(
+        settings, policy.planner_profile_pool, QualificationRole.PLANNER, providers
+    )
+
+
+async def ranked_installed_profiles(settings, pins, role, providers):
     """Rank only current, explicitly pinned profiles whose installed manifest matches."""
     installed = {
         provider.name: provider
@@ -139,10 +145,10 @@ async def ranked_installed_planners(settings, policy, providers):
 
     async def check(profile_hash):
         try:
-            profile = _load_profile(
-                settings, profile_hash, QualificationRole.PLANNER, planner_unavailable
-            )
+            profile = _load_profile(settings, profile_hash, role, planner_unavailable)
         except DomainError:
+            return None
+        if profile.model.casefold().endswith(("-cloud", ":cloud")):
             return None
         provider = installed.get(profile.provider)
         if provider is None:
@@ -156,7 +162,7 @@ async def ranked_installed_planners(settings, policy, providers):
             return None
         return profile_hash, profile
 
-    examined = await asyncio.gather(*(check(pin) for pin in sorted(policy.planner_profile_pool)))
+    examined = await asyncio.gather(*(check(pin) for pin in sorted(pins)))
     available = {}
     for entry in examined:
         if entry is None:
@@ -164,13 +170,11 @@ async def ranked_installed_planners(settings, policy, providers):
         _, profile = entry
         identity = profile.provider, profile.model
         previous = available.get(identity)
-        if previous is None or _planner_measurements(profile) < _planner_measurements(previous[1]):
+        if previous is None or _measurements(profile, role) < _measurements(previous[1], role):
             available[identity] = entry
-    ranked = candidates_for_role(
-        QualificationRole.PLANNER, tuple(profile for _, profile in available.values())
-    )
+    ranked = candidates_for_role(role, tuple(profile for _, profile in available.values()))
     ordered = (available[(item.provider, item.model)] for item in ranked)
-    return tuple(sorted(ordered, key=lambda entry: _planner_measurements(entry[1])))
+    return tuple(sorted(ordered, key=lambda entry: _measurements(entry[1], role)))
 
 
 def coding_unavailable():

@@ -56,6 +56,19 @@ def preview(
     )
 
 
+@router.post(
+    "/{workspace_id}/admission/preview-qualified", response_model=TypedApiResponse[AdmissionPlan]
+)
+async def preview_qualified(
+    workspace_id: str, body: PreviewDevelopmentAdmission, request: Request, principal: Actor
+):
+    return TypedApiResponse(
+        data=await request.app.state.development_review_service.preview_qualified(
+            principal, workspace_id, body
+        )
+    )
+
+
 @operator_router.post(
     "/{workspace_id}/admission/approve", response_model=TypedApiResponse[DevelopmentAdmission]
 )

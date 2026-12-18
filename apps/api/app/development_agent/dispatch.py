@@ -16,7 +16,7 @@ from app.development_agent.coordination import require_independent_scope
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.contracts import ModelExecutionResponse, UsageQuality
 from app.model_providers.tool_calls import decode_model_response
-from app.model_qualification.scheduled_routing import load_qualified_coder
+from app.model_qualification.scheduled_routing import coding_unavailable, load_qualified_coder
 from app.models.agent_runtime import RecordCheckpointCommand
 from app.models.development_agent import DevelopmentProposal
 from app.models.development_dispatch import (
@@ -225,6 +225,10 @@ class DevelopmentDispatchService:
         if (
             evidence is not None and evidence.reviewed_plan is not None
         ) or limits.coding_profile_sha256:
+            configuration = getattr(self.app.state, "development_provider_settings", None)
+            pool = getattr(configuration, "coding_profile_pool", ())
+            if pool and limits.coding_profile_sha256 not in pool:
+                raise coding_unavailable()
             load_qualified_coder(self.app.state.settings, limits)
         payload = dict(
             schema_version="1.0",

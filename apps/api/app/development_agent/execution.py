@@ -230,6 +230,19 @@ class DevelopmentExecutor:
     def route(self, root):
         self.enabled()
         requirements = development_routing(self.settings)
+        limits = root.plan.limits
+        pooled = (
+            self.settings.provider == "local"
+            and bool(self.settings.coding_profile_pool)
+            and limits.coding_profile_sha256 is not None
+        )
+        if pooled:
+            if (
+                limits.coding_profile_sha256 not in self.settings.coding_profile_pool
+                or limits.model.casefold().endswith(("-cloud", ":cloud"))
+            ):
+                refuse("DEVELOPMENT_PROVIDER_CHANGED")
+            requirements.preferred_model = limits.model
         if (
             requirements.requested_provider != root.plan.limits.provider
             or requirements.preferred_model != root.plan.limits.model
@@ -238,7 +251,7 @@ class DevelopmentExecutor:
         ):
             refuse("DEVELOPMENT_PROVIDER_CHANGED")
         provider = self.router.registry.get(requirements.requested_provider)
-        if provider.default_model != root.plan.limits.model or provider.is_local != (
+        if (not pooled and provider.default_model != limits.model) or provider.is_local != (
             self.settings.provider == "local"
         ):
             refuse("DEVELOPMENT_PROVIDER_CHANGED")
