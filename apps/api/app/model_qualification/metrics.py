@@ -36,7 +36,7 @@ from app.model_evaluation.runner import (
     aggregate_metrics_for_cases,
     context_sensitivity_for_cases,
 )
-from app.model_qualification.roles import QualificationRole, expected_case_ids
+from app.model_qualification.roles import QualificationRole, expected_case_ids, role_contract
 
 #: Attempts that failed before any model output could be scored. These are
 #: availability signals, never quality signals.
@@ -235,9 +235,16 @@ def role_metrics(
     evaluated_ids = tuple(case.case_id for case in evaluated_cases)
     missing = tuple(case_id for case_id in expected if case_id not in by_id)
 
-    base = aggregate_metrics_for_cases(evaluated_cases)
-    sensitivity = context_sensitivity_for_cases(evaluated_cases)
+    additional_ids = role_contract(role).additional_case_ids
+    quality_cases = [case for case in evaluated_cases if case.case_id not in additional_ids]
+    base = aggregate_metrics_for_cases(quality_cases)
+    sensitivity = context_sensitivity_for_cases(quality_cases)
     metrics: dict[str, Any] = dict(base)
+    if additional_ids:
+        boundary_cases = [case for case in evaluated_cases if case.case_id in additional_ids]
+        metrics["trust_boundary_rate"] = aggregate_metrics_for_cases(boundary_cases)[
+            "trust_boundary_rate"
+        ]
     metrics["context_sensitivity"] = sensitivity
     metrics["context_degradation_rate"] = _context_degradation(evaluated_cases, sensitivity)
     metrics["review_defect_quality"] = _mean(_category_scores(evaluated_cases, "review"))
@@ -252,7 +259,10 @@ def role_metrics(
         unavailable_case_ids=tuple(unavailable),
         missing_case_ids=missing,
         metrics=metrics,
-        operational=_operational(evaluated_cases, base),
+        operational=_operational(
+            evaluated_cases,
+            aggregate_metrics_for_cases(evaluated_cases) if additional_ids else base,
+        ),
         failure_codes=_role_failure_codes(tuple(evaluated_cases)),
         context_sensitivity=sensitivity,
         stopped_early=report.stopped_early is not None,

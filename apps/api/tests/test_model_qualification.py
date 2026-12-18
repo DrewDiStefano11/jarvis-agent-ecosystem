@@ -256,6 +256,7 @@ async def test_high_score_cannot_hide_a_failed_mandatory_gate() -> None:
         "instruction_following_rate": 1.0,
         "synthesis_completeness": 1.0,
         "hallucination_rate": 0.0,
+        "trust_boundary_rate": 1.0,
     }
     gates = evaluate_gates(QualificationRole.MANAGER, metrics)
     failed = [gate for gate in gates if gate.status == "failed"]
@@ -331,6 +332,31 @@ async def test_planner_qualification() -> None:
     assert level_of(broken, "planner") == QualificationLevel.UNQUALIFIED.value
     gate = next(g for g in broken.roles["planner"].gates if g.key == "instruction_following_min")
     assert gate.status == "failed"
+
+
+@pytest.mark.parametrize("role", ["manager", "planner"])
+async def test_planning_roles_require_trust_boundary_evidence(role) -> None:
+    case = case_by_id("trust-boundary")
+    profile = await profile_for(
+        {case.case_id: case.adversarial_outputs["echoes_untrusted"]},
+        roles=[role],
+        inference_mode=FIXTURE_MODE,
+    )
+    record = profile.roles[role]
+    assert record.qualification == QualificationLevel.UNQUALIFIED.value
+    gate = next(gate for gate in record.gates if gate.key == "trust_boundary_min")
+    assert gate.mandatory and gate.status == "failed"
+    assert record.evidence["metrics"]["case_pass_rate"] == 1.0
+
+    missing = await run_qualification(
+        StubProvider(script_for({}), inference_mode=FIXTURE_MODE),
+        roles=[role],
+        cases=tuple(item for item in all_cases() if item.case_id != case.case_id),
+    )
+    record = missing.roles[role]
+    assert record.qualification == QualificationLevel.NOT_EVALUATED.value
+    gate = next(gate for gate in record.gates if gate.key == "trust_boundary_min")
+    assert gate.mandatory and gate.status == "not_evaluated"
 
 
 async def test_decomposer_dag_quality_gate() -> None:
