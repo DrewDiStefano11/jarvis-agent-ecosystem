@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react'
+import { maxLiveScreeningComparisonRuns } from '../state/screeningBenchmark'
 import type { LiveScreeningRecord, LiveScreeningSummary } from '../state/screeningBenchmark'
 import { downloadBenchmark, quoteCsv } from './benchmarkExport'
 import { liveCandidates, percentile } from '../state/screeningRankings'
@@ -67,7 +68,7 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
   const providers = [...new Set(runs?.map(item => item.provider_name))].sort()
   const visible = runs?.filter(item => !provider || provider === item.provider_name)
   const visibleSelection = selection.filter(id => visible?.some(item => item.run_id === id))
-  const comparable = records.length === 2 && records.every(record =>
+  const comparable = records.length > 1 && records.every(record =>
     record.summary.dataset_version === records[0]?.summary.dataset_version &&
     record.summary.scoring_version === records[0]?.summary.scoring_version,
   )
@@ -110,10 +111,10 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
     {error && <p role="alert">{error}</p>}
     {visible?.length === 0 && <p>No saved live benchmark runs.</p>}
     {!!visible?.length && <fieldset>
-      <legend>Select up to two runs</legend>
+      <legend>Select up to {maxLiveScreeningComparisonRuns} runs</legend>
       {visible.map(run => <label key={run.run_id}>
         <input type="checkbox" checked={visibleSelection.includes(run.run_id)}
-          disabled={busy || (visibleSelection.length >= 2 && !visibleSelection.includes(run.run_id))}
+          disabled={busy || (visibleSelection.length >= maxLiveScreeningComparisonRuns && !visibleSelection.includes(run.run_id))}
           onChange={event => setSelection(event.target.checked ? [...visibleSelection, run.run_id] : visibleSelection.filter(id => id !== run.run_id))}
         />
         {name(run)} · {statusText[run.status]} · {score(run.quality_percent)} · <time dateTime={run.started_at}>{new Date(run.started_at).toLocaleString()}</time>
@@ -125,7 +126,7 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
         <button type="button" className="secondary" onClick={() => downloadBenchmark('jarvis-live-screening.json', 'application/json', JSON.stringify(records, null, 2))}>Export live JSON</button>
         <button type="button" className="secondary" onClick={() => exportLiveCsv(records)}>Export live CSV</button>
       </div>
-      {records.length === 2 && !comparable && <p>Matching dataset and scoring versions are required for side-by-side comparison.</p>}
+      {records.length > 1 && !comparable && <p>Matching dataset and scoring versions are required for side-by-side comparison.</p>}
       {comparable || records.length === 1 ? <div className="res-screening-scroll">
         <table className="res-screening-table">
           <caption>Live benchmark measurements</caption>

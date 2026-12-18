@@ -40,6 +40,7 @@ _ROUTES = {
     ("GET", "/benchmarks/screening/fixtures/{run_id}"),
     ("POST", "/benchmarks/screening/fixtures"),
     ("GET", "/benchmarks/screening/live/runs"),
+    ("GET", "/benchmarks/manual/runs"),
     ("GET", "/benchmarks/screening/live/runs/{run_id}"),
     ("POST", "/groq/acceptance/prepare"),
     ("GET", "/groq/acceptance/{identifier}"),

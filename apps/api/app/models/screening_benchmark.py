@@ -240,12 +240,28 @@ class ExecuteManualModelTest(PrepareManualModelTest):
     confirmation: Literal["approve_exact_manual_model_test_at_zero_cost"]
 
 
-class ManualModelTestResult(BaseModel):
-    provider_name: str
-    model: str
-    response: str | None = Field(default=None, max_length=8192)
+class ManualModelTestMeasurement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     latency_ms: float = Field(ge=0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     usage_quality: UsageQuality = UsageQuality.UNKNOWN
     error_category: ErrorCategory | None = None
+
+
+class ManualModelTestResult(ManualModelTestMeasurement):
+    provider_name: str
+    model: str
+    response: str | None = Field(default=None, max_length=8192)
+
+
+class ManualModelTestSummary(BaseModel):
+    run_id: UUID
+    provider_name: str
+    integration: Literal["groq", "gemini", "openrouter"] | ManualOnlyIntegration
+    model: str
+    started_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+    status: Literal["running", "completed", "failed", "interrupted"]
+    measurement: ManualModelTestMeasurement | None = None

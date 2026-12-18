@@ -1,5 +1,6 @@
 import { BenchmarkHistory } from './BenchmarkHistory'
 import { LiveScreeningApproval } from './LiveScreeningApproval'
+import { ManualModelTestHistory } from './ManualModelTestHistory'
 import { LiveScreeningHistory } from './LiveScreeningHistory'
 import { ScreeningBenchmarks } from './ScreeningBenchmarks'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
@@ -851,6 +852,7 @@ export function Models() {
                     discard={providers.discardManualTest}
                   />
                 )}
+                <ManualModelTestHistory runs={providers.manualTestRuns} refresh={providers.refreshManualTestHistory} />
                 <LiveScreeningHistory
                   runs={providers.liveScreeningRuns}
                   records={providers.liveScreeningReports ?? []}

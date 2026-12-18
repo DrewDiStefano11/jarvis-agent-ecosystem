@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
-import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, LiveScreeningRecord, LiveScreeningSummary, ManualModelTestProposal, ManualModelTestResult, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
+import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, LiveScreeningRecord, LiveScreeningSummary, ManualModelTestProposal, ManualModelTestResult, ManualModelTestSummary, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
+import { maxLiveScreeningComparisonRuns } from './screeningBenchmark'
 import { hostedResources, setResourcesToken } from '../api/resourcesSession'
 
 const liveScreeningPath = '/api/model-configuration/benchmarks/screening/live'
@@ -76,6 +77,8 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const signedProposal = useRef<{ actorId: string; approval: SignedScreeningProposal; revision: number } | null>(null)
   const manualApproval = useRef<SignedManualProposal | null>(null)
   const manualTicket = useRef(0)
+  const manualHistoryTicket = useRef(0)
+  const [manualRuns, setManualRuns] = useState<{ actorId: string; runs: ManualModelTestSummary[] } | null>(null)
   const [manualProjection, setManualProjection] = useState<{
     actorId: string; proposal: ManualModelTestProposal; revision: number
   } | null>(null)
@@ -117,6 +120,8 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     }
   }, [])
   const signOutHosted = useCallback(() => {
+    manualHistoryTicket.current += 1
+    setManualRuns(null)
     manualTicket.current += 1
     manualApproval.current = null
     setManualProjection(null)
@@ -269,6 +274,7 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   }, [actorId])
   const openLiveScreening = useCallback(async (runIds: string[]) => {
     if (!actorId) return
+    if (runIds.length > maxLiveScreeningComparisonRuns) throw new Error('Too many runs selected')
     const ticket = ++liveReportTicket.current
     const records = await Promise.all(runIds.map(id =>
       request<LiveScreeningRecord>(liveScreeningRunsPath + '/' + encodeURIComponent(id), {
@@ -319,6 +325,12 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
       }
     }
   }, [actorId, discardLiveProposal, openLiveScreening, refreshLiveScreening])
+  const refreshManualTestHistory = useCallback(async () => {
+    if (!actorId || currentActor.current !== actorId) return
+    const ticket = ++manualHistoryTicket.current
+    const runs = await request<ManualModelTestSummary[]>(manualTestPath + '/runs', { headers: { 'X-Jarvis-Actor-Id': actorId } })
+    if (ticket === manualHistoryTicket.current && currentActor.current === actorId) setManualRuns({ actorId, runs })
+  }, [actorId])
   const discardManualTest = useCallback(() => {
     manualTicket.current += 1
     manualApproval.current = null
@@ -382,6 +394,8 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     liveScreeningProposal: visibleLiveProposal,
     prepareLiveScreening, executeLiveScreening, discardLiveProposal,
     manualTestProposal, prepareManualTest, executeManualTest, discardManualTest,
+    manualTestRuns: manualRuns?.actorId === actorId ? manualRuns.runs : null,
+    refreshManualTestHistory,
     manualTestResult: manualResponse?.actorId === actorId && projection.actorId === actorId
       ? manualResponse.result : null,
     screeningRuns: screeningHistory?.actorId === actorId ? screeningHistory.runs : null,

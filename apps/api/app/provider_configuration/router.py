@@ -33,6 +33,7 @@ from app.models.screening_benchmark import (
     LiveScreeningResult,
     LiveScreeningSummary,
     ManualModelTestResult,
+    ManualModelTestSummary,
     PreparedLiveScreening,
     PreparedManualModelTest,
     PrepareLiveScreening,
@@ -226,6 +227,14 @@ async def execute_live_screening(
     body: ExecuteLiveScreening, request: Request, actor: ConfigurationActor
 ):
     return TypedApiResponse(data=await live_screening_service(request).execute(actor, body))
+
+
+@configuration_routes.get(
+    "/benchmarks/manual/runs", response_model=TypedApiResponse[list[ManualModelTestSummary]]
+)
+def manual_model_test_history(request: Request, actor: ConfigurationActor):
+    history = request.app.state.provider_configuration_service.manual_test_history
+    return TypedApiResponse(data=history.recent(actor))
 
 
 @configuration_routes.post(

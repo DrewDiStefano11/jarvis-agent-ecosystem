@@ -61,3 +61,26 @@ it('loads two owned runs, shows partial status and exports sanitized attempt row
   fireEvent.click(screen.getByRole('button', { name: 'Export live JSON' }))
   expect(JSON.parse(vi.mocked(downloadBenchmark).mock.lastCall![2])).toHaveLength(2)
 })
+
+it('compares four matching saved runs across providers and rejects mismatched scoring', async () => {
+  const runs = Array.from({ length: 5 }, (_, index) => ({
+    ...(index % 2 ? complete : partial),
+    run_id: 'comparison-' + index,
+    model: 'model-' + index,
+  }))
+  const props = { runs, refresh: vi.fn(), open: vi.fn().mockResolvedValue(undefined) }
+  const { rerender } = render(<LiveScreeningHistory {...props} records={[]} />)
+  const boxes = screen.getAllByRole('checkbox')
+  boxes.slice(0, 4).forEach(box => fireEvent.click(box))
+  expect(boxes[4]).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'View selected runs' }))
+  expect(props.open).toHaveBeenCalledWith(runs.slice(0, 4).map(run => run.run_id))
+  await waitFor(() => expect(screen.getByRole('button', { name: 'View selected runs' })).toBeEnabled())
+  const records = runs.slice(0, 4).map(summary => ({ summary, report }))
+  rerender(<LiveScreeningHistory {...props} records={records} />)
+  expect(within(screen.getByRole('table', { name: 'Live benchmark measurements' })).getAllByRole('columnheader')).toHaveLength(5)
+  records[0] = { ...records[0]!, summary: { ...records[0]!.summary, scoring_version: 'deterministic/2' } }
+  rerender(<LiveScreeningHistory {...props} records={records} />)
+  expect(screen.queryByRole('table', { name: 'Live benchmark measurements' })).not.toBeInTheDocument()
+  expect(screen.getByText(/Matching dataset and scoring versions/)).toBeInTheDocument()
+})

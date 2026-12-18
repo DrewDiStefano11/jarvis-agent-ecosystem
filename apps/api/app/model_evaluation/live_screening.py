@@ -107,6 +107,7 @@ class LiveScreeningService:
         self.app = app
         self.configuration = configuration
         self.history = configuration.live_screening_history
+        self.manual_history = configuration.manual_test_history
         self.repository = app.state.repository
         self.capacity = app.state.model_router.capacity
         self.groq = app.state.groq_capacity
@@ -466,6 +467,8 @@ class LiveScreeningService:
                     "LIVE_SCREENING_BINDING_CHANGED", "The approved run binding changed.", 409
                 )
             self._require_safe_prompt(session, body.prompt)
+            self._require_safe_prompt(session, prepared.plan.model)
+            self.manual_history.start(session, actor, prepared.plan, datetime.now(UTC))
 
         key = str(body.run_id)
         payload = {"plan_hash": prepared.plan_hash}
@@ -487,12 +490,20 @@ class LiveScreeningService:
         finally:
             self.repository.idempotency_abandon(key, _MANUAL_COMMAND, claim.lease_expires_at)
 
-        plan = prepared.plan
+        try:
+            result = await self._run_manual(prepared.plan, body.evidence, adapter, request)
+        except (Exception, asyncio.CancelledError):
+            self.manual_history.finish(actor, body.run_id)
+            raise
+        self.manual_history.finish(actor, body.run_id, result)
+        return result
+
+    async def _run_manual(self, plan, evidence, adapter, request):
         started = perf_counter()
         try:
-            if body.evidence.integration != "groq":
-                self.free.configure([body.evidence])
-                if not self.free.available(body.evidence, plan.model):
+            if evidence.integration != "groq":
+                self.free.configure([evidence])
+                if not self.free.available(evidence, plan.model):
                     raise QuotaExhaustedError("The verified request window is exhausted.")
             result = await self.capacity.run(
                 lambda: adapter.execute(request), timeout_seconds=plan.timeout_seconds_per_request

@@ -134,6 +134,19 @@ export type ManualModelTestProposal = {
   plan_hash: string
 }
 
+export const maxLiveScreeningComparisonRuns = 4
+
+export interface ManualModelTestSummary {
+  run_id: string
+  provider_name: string
+  integration: string
+  model: string
+  started_at: string
+  finished_at: string | null
+  status: 'running' | 'completed' | 'failed' | 'interrupted'
+  measurement: Omit<ManualModelTestResult, 'provider_name' | 'model' | 'response'> | null
+}
+
 export interface ManualModelTestResult {
   provider_name: string
   model: string

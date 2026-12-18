@@ -442,7 +442,7 @@ def test_coding_checks_reject_unsupported_expressions_and_duplicate_fields():
     ],
 )
 async def test_gated_standard_suite_through_hosted_adapters(
-    hosted, monkeypatch, integration, model, endpoint
+    hosted, monkeypatch, integration, model, endpoint, tmp_path
 ):
     from app.model_evaluation.screening_cases import SCREENING_CASES
 
@@ -818,7 +818,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
     ],
 )
 async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacity(
-    hosted, monkeypatch, integration, model, endpoint
+    hosted, monkeypatch, integration, model, endpoint, tmp_path
 ):
     core, portal, _ = hosted
     monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
@@ -1015,6 +1015,27 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
             await client.post(path + "/execute", headers=AUTH, json=approved)
         ).status_code == 409
         assert len(calls) == 1
+        history = await client.get(path + "/runs", headers=AUTH)
+        assert history.status_code == 200, history.text
+        assert history.headers["cache-control"] == "no-store"
+        assert (await client.get(path + "/runs")).status_code == 401
+        assert all(
+            fragment not in history.text
+            for fragment in (
+                KEY,
+                request["prompt"],
+                approved["plan_signature"],
+                "Fixture answer",
+            )
+        )
+        [saved] = history.json()["data"]
+        assert saved["run_id"] == approved["run_id"]
+        assert saved["status"] == "completed"
+        assert saved["measurement"] == {
+            key: value
+            for key, value in data.items()
+            if key not in {"provider_name", "model", "response"}
+        }
         secondary = await approve()
         response_status = 429
         failed = await client.post(path + "/execute", headers=AUTH, json=secondary)
@@ -1026,6 +1047,27 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
         exhausted = await client.post(path + "/execute", headers=AUTH, json=final)
         assert exhausted.json()["data"]["error_category"] == "hard_quota_exhausted"
         assert len(calls) == 2
+        history = (await client.get(path + "/runs", headers=AUTH)).json()["data"]
+        assert {row["run_id"]: row["status"] for row in history} == {
+            approved["run_id"]: "completed",
+            secondary["run_id"]: "failed",
+            final["run_id"]: "failed",
+        }
+        assert history[0]["measurement"]["error_category"] == "hard_quota_exhausted"
+
+    if integration == "gemini":
+        reopened = create_app(database_url=database_url(tmp_path / "resources.db"))
+        vault = TemporaryCredentialVault()
+        try:
+            restarted = build_resources_deployment(
+                reopened, tmp_path / "web", ORIGIN, OPERATOR, vault
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=restarted), base_url=ORIGIN
+            ) as client:
+                assert (await client.get(path + "/runs", headers=AUTH)).json()["data"] == history
+        finally:
+            vault.close()
 
 
 async def test_persistent_resources_credentials_survive_restarts_and_removal(tmp_path):
