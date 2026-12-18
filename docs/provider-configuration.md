@@ -334,6 +334,8 @@ across restarts. Prompt and response text, keys, and approval signatures are
 excluded from the history. An interrupted request retains its consumed approval.
 Refresh the history to see its final state.
 
+In **Live benchmark approval**, shortlist up to four saved provider/model profiles.
+Prepare and approve each model's run separately using its own current account evidence.
 In **Live benchmark history**, select up to four saved runs to compare quality,
 per-task scores, response times, and reported token use. Runs must share the
 same dataset and scoring versions for side-by-side comparison. Each new live

@@ -146,3 +146,24 @@ it.each([
   rerender(<LiveScreeningApproval {...props} mode="manual" result={null} manualIntegrations={[integration]} />)
   expect(screen.getByRole('option', { name: new RegExp(integration) })).toBeInTheDocument()
 })
+
+it('shortlists several exact profiles without preparing or running any model', () => {
+  const profiles: ProviderProfile[] = ['groq', 'gemini', 'openrouter'].map(integration => ({
+    provider_name: integration, integration, selected_model: integration + '-sample',
+    priority: 50, model_assignments: {}, enabled: false, revision: 4,
+    credential_configured: true, credential_evidence_matches: false, state: 'disabled',
+  }))
+  const props = { profiles, prepare: vi.fn(), execute: vi.fn(), discard: vi.fn(), proposal: null }
+  render(<LiveScreeningApproval {...props} />)
+  fireEvent.click(screen.getByRole('checkbox', { name: /groq-sample/ }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /gemini-sample/ }))
+  expect(screen.queryByRole('option', { name: /openrouter-sample/ })).not.toBeInTheDocument()
+  const select = screen.getByRole('combobox', { name: 'Saved provider and model' })
+  fireEvent.change(select, { target: { value: 'groq' } })
+  props.discard.mockClear()
+  fireEvent.click(screen.getByRole('checkbox', { name: /groq-sample/ }))
+  expect(select).toHaveValue('')
+  expect(props.discard).toHaveBeenCalledOnce()
+  expect(props.prepare).not.toHaveBeenCalled()
+  expect(props.execute).not.toHaveBeenCalled()
+})
