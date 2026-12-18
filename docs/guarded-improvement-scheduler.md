@@ -69,3 +69,15 @@ changes, commits and publication require their own existing authorization.
 A committed admission or created run can be reconciled on the next tick.
 Disabling or changing the scheduling policy defers its pending runs. Use
 native cancellation to retire them when the prior policy will not be restored.
+
+Scheduled planning accepts an installed Ollama planner that passed the current
+qualification policy and evaluation suite within the preceding 30 days. The
+operator pins the exact approved profile file SHA-256 in
+`planner_profile_sha256` and stores that file under
+`JARVIS_DATA_DIRECTORY/model-qualification/<sha256>.json`. Use the existing
+installed-local qualification CLI to produce the profile. The runner records
+the Ollama model manifest digest only when it matches before and after
+evaluation. The worker binds the exact provider and model and compares the
+manifest again immediately before inference. A missing, changed, expired,
+fixture, or unqualified profile blocks dispatch. The scheduler defers
+planning when evidence is absent and continues advisory analysis.

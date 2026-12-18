@@ -57,6 +57,7 @@ from app.model_providers.errors import (
     UnknownProviderError,
 )
 from app.model_providers.router import ModelRouter, RoutingRequirements
+from app.model_qualification.scheduled_routing import verify_planner_dispatch
 from app.models.agent_runtime import (
     AbandonAttemptCommand,
     AgentRunSnapshot,
@@ -373,6 +374,7 @@ class AutonomousWorkerService:
                 "MODEL_EXECUTION_DISABLED",
                 "LOCAL_PROVIDER_REQUIRED",
                 "FREE_CAPACITY_UNAVAILABLE",
+                "SCHEDULED_PLANNER_NOT_QUALIFIED",
             }:
                 return self._safe_pause_after_failure(
                     snapshot,
@@ -1017,13 +1019,14 @@ class AutonomousWorkerService:
             except ValueError:
                 raise AutonomousWorkerError("MODEL_EXECUTION_BUDGET_EXCEEDED") from None
         free_mode = self.settings.model_execution_mode == "free_only"
+        scheduled = is_scheduled_planning(snapshot.specification.run_id)
         if not free_mode and request.correction_policy is not None:
             if execution.requestCount >= request_count:
                 raise AutonomousWorkerError("MODEL_DISPATCH_OUTCOME_UNKNOWN")
             self.reserve_planning_dispatch(
                 snapshot, execution, actor, worker_id, lease_token, "worker", request_count
             )
-        if not free_mode:
+        if not free_mode and not scheduled:
             self.executions.record_call_started(
                 execution_id,
                 worker_id=worker_id,
@@ -1084,12 +1087,29 @@ class AutonomousWorkerService:
                     or bound - (request_payload.max_output_tokens or 0) > stage.maximumInputTokens
                 ):
                     raise AutonomousWorkerError("MODEL_EXECUTION_BUDGET_EXCEEDED")
+            if scheduled:
+                try:
+                    await verify_planner_dispatch(self.settings, self.router, provider_name, model)
+                except DomainError as exc:
+                    raise AutonomousWorkerError("SCHEDULED_PLANNER_NOT_QUALIFIED") from exc
+                # Metadata I/O can outlive the lease or an operator decision.
+                self._assert_live_policy(snapshot, actor, worker_id, lease_token)
             if free_mode:
                 await before_dispatch(provider_name, model)
             else:
                 if physical_count >= request.maximum_provider_requests:
                     raise AutonomousWorkerError("MODEL_EXECUTION_BUDGET_EXCEEDED")
                 physical_count += 1
+                if scheduled:
+                    self.executions.record_call_started(
+                        execution_id,
+                        worker_id=worker_id,
+                        lease_token=lease_token,
+                        request_count=physical_count,
+                        provider=provider_name,
+                        model=model,
+                        dispatch_kind="initial",
+                    )
 
         async def after_failure(provider_name: str, model: str, category: str) -> None:
             self._assert_live_policy(snapshot, actor, worker_id, lease_token)

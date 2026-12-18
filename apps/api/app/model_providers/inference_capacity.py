@@ -3,6 +3,8 @@
 import asyncio
 import math
 from contextlib import suppress
+from datetime import timedelta
+from functools import partial
 from time import monotonic
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -14,7 +16,7 @@ from app.model_providers.errors import (
 )
 from app.model_providers.tool_calls import track_native_dispatch
 from app.models.inference_capacity import InferenceCapacityStatus
-from app.repositories.process_slots import DurableProcessSlots
+from app.repositories.process_slots import DurableProcessSlots, SlotAcquisition
 
 COMMAND = "model.inference.capacity"
 PREFIX = "model-inference-slot-"
@@ -74,21 +76,32 @@ class InferenceCapacity(DurableProcessSlots):
 
     async def run(self, operation, *, timeout_seconds, before_dispatch=None):
         self._seconds(timeout_seconds)
+        reservation_deadline = self.clock() + timedelta(seconds=self.wait_seconds)
         deadline = monotonic() + self.wait_seconds
         claim = None
         while monotonic() < deadline:
             # Sampling/SQLite never blocks the API event loop; unknown resources
             # cannot turn into capacity or permit provider fallback.
             if await asyncio.to_thread(self.resources) is True:
-                pending = asyncio.create_task(asyncio.to_thread(self.try_acquire, timeout_seconds))
+                acquisition = SlotAcquisition(reservation_deadline)
+                pending = asyncio.get_running_loop().run_in_executor(
+                    None, partial(self.try_acquire, timeout_seconds, acquisition=acquisition)
+                )
                 try:
                     remaining = max(0.001, deadline - monotonic())
                     claim = await asyncio.wait_for(asyncio.shield(pending), remaining)
                 except asyncio.CancelledError:
+                    acquisition.cancelled.set()
                     self.abandon_acquisition(pending)
                     raise
                 except TimeoutError:
-                    self.abandon_acquisition(pending)
+                    acquisition.cancelled.set()
+                    pending.add_done_callback(
+                        lambda result: result.exception() if not result.cancelled() else None
+                    )
+                    # The write lock serializes revocation with a concurrent commit.
+                    # A queued writer observes cancellation before reserving.
+                    await asyncio.to_thread(self.release_abandoned, acquisition)
                     break
                 if claim is not None:
                     if monotonic() >= deadline:
