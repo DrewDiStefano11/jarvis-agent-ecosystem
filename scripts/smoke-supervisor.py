@@ -21,6 +21,7 @@ from pathlib import Path
 
 import psutil
 from app.runtime_supervisor.ownership import process_identity
+from app.runtime_supervisor.supervisor import process_owns_port
 
 ROOT = Path(__file__).resolve().parents[1]
 if os.name != "nt":
@@ -142,10 +143,7 @@ try:
         for child in launcher.children()
         if child.parent() == launcher
         and child.is_running()
-        and any(
-            connection.status == psutil.CONN_LISTEN and connection.laddr.port == 18763
-            for connection in child.net_connections(kind="tcp")
-        )
+        and process_owns_port(child.pid, 18763, "127.0.0.1")
     ]
     assert len(listeners) == 1, listeners
     assert process_identity(managed_api["pid"]) == managed_api["processIdentity"]
