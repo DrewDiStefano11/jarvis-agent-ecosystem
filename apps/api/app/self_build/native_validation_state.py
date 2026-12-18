@@ -7,6 +7,7 @@ state, receipt, signing key, command execution or approval is imported here.
 from app.models.development_validation import CodeState, FileChange
 from app.self_build.commit_process import refuse
 from app.self_build.commit_recovery_read import inspect_recovery
+from app.self_build.policy import digest
 
 
 class NativeValidationStateReader:
@@ -61,3 +62,31 @@ class NativeValidationStateReader:
         command_id = self.command_for_workspace(row, session)
         actor = RuntimeActorContext(actor_id=row.actor_id, stable_key="native-validation-owner")
         return self.capture(actor, row.id, command_id)
+
+    def source_command(self, actor, row, session):
+        return self.command_for_workspace(row, session)
+
+    def capture_source(self, actor, workspace_id, command_id, *, finalize):
+        def measured(state, history, _preview, guard):
+            lineage = history.current.plan.preparation.plan.proposal.lineage
+            return finalize(state, lineage, history.source_snapshot.current_inventory, guard)
+
+        return self.capture(actor, workspace_id, command_id, finalize=measured)
+
+    def capture_integrity(self, actor, workspace_id, command_id, *, finalize):
+        def measured(state, history, preview, guard):
+            return finalize(
+                state,
+                history.current.plan.preparation.plan.proposal.lineage,
+                digest(
+                    {
+                        "source": history.source_snapshot.model_dump(mode="json"),
+                        "native_commit": history.current.model_dump(mode="json"),
+                        "native_recovery": preview.model_dump(mode="json"),
+                        "code_state": state.model_dump(mode="json"),
+                    }
+                ),
+                guard,
+            )
+
+        return self.capture(actor, workspace_id, command_id, finalize=measured)

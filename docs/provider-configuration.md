@@ -49,12 +49,15 @@ storage, response views, audit or outbox events.
 The operator view exposes only the credential's SHA-256 fingerprint to bind
 independently verified evidence without reopening or copying the secret key.
 
-Saving a profile does not activate hosted inference, start a worker, register
-startup or send a provider request. **Check Groq model access** explicitly makes
-one authenticated GET to the official model-catalog endpoint. It reports catalog
-access and whether the selected exact model was listed. It is not an inference
-test or proof of nonbillable use. No automatic retry occurs after an interrupted
-check. Credentials and provider response/error bodies are never displayed.
+Saving a profile makes no provider request. **Check Groq model access** and
+**Check Google Gemini model access** each make one authenticated GET to the matching
+provider's official model catalog. The result shows catalog access, discovered
+model IDs and whether the exact configured model was listed. Inference and
+nonbillable eligibility require separate verification. An interrupted check
+requires a new operator request. The dashboard displays only normalized status
+and validated model IDs.
+[Groq model catalog](https://console.groq.com/docs/api-reference#models)
+[Gemini model catalog](https://ai.google.dev/gemini-api/docs/openai#list-models)
 
 Before enabling a profile, attach current independently verified account/model
 allowance JSON matching `FreeAllowance` in OpenAPI. Account IDs, exact models,
@@ -89,7 +92,15 @@ does not make those credentials usable. Migration downgrade refuses to discard a
 populated profile store.
 
 The dashboard does not yet change the global execution mode/activation flags.
-Metadata checks for Gemini/OpenRouter/Cloudflare are not implemented. No live
+**Check OpenRouter model access** uses the current key endpoint for authentication
+and provider-reported cumulative key usage in USD. It then looks up the exact
+configured model by author and slug. A successful key response can coexist
+with an unavailable, missing or rate-limited model response. Key usage reflects
+the provider's reported history and cannot establish authorized spend, remaining
+free quota, or eligibility for inference. The Cloudflare catalog check remains
+unavailable.
+[OpenRouter current key](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key)
+[OpenRouter model lookup](https://openrouter.ai/docs/api/api-reference/models/get-model) No live
 provider acceptance, generated-code containment or 24/7 production readiness is
 claimed by this setup feature.
 
@@ -190,3 +201,61 @@ and accepts 128–4096. An operator may explicitly lower it (for example 512) fo
 small bounded cloud task without changing local defaults. Input/context plus this
 completion reservation must still fit all four Groq limits; reducing a completion
 cap does not create available quota. No setting here activates inference or startup.
+
+
+## Hosted integrations in Resources
+
+The authorized profile response includes `integrations`, the server catalog used
+by the live Resources form. The form accepts a credential before an exact model
+is selected. A saved integration is immutable so a stored credential cannot be
+sent to a different provider by editing its profile. To replace a key, enter
+the new one on the existing profile. To remove it, select Remove stored
+credential and save. Removal disables the profile. Existing audit records and
+the original DPAPI store remain in place. An installation using a different
+database or Windows protection context has its own credential state.
+
+| Provider | Credential management | Model and connection checks | Inference code |
+| --- | --- | --- | --- |
+| Groq | DPAPI | Credentialed catalog | Existing, exact Groq acceptance and capacity gates |
+| Google Gemini | DPAPI | Credentialed catalog | Existing, evidence and activation gated |
+| OpenRouter | DPAPI | Key authentication and exact model | Existing, evidence and activation gated |
+| Mistral | DPAPI | Authenticated catalog | Unavailable |
+| NVIDIA NIM | DPAPI | Public NVIDIA Build catalog | Unavailable |
+| SambaNova | DPAPI | Credentialed catalog | Unavailable |
+| Cohere | DPAPI | Authenticated chat model catalog, first page | Unavailable |
+| Kilo | DPAPI | Public catalog | Unavailable |
+| OpenCode | DPAPI | Public catalog | Unavailable |
+| Novita AI | DPAPI | Authenticated catalog | Unavailable |
+| Hyperbolic | DPAPI | Authenticated catalog | Unavailable |
+| Chutes | DPAPI | Public catalog | Unavailable |
+| AionLabs | DPAPI | Public catalog | Unavailable |
+| Typhoon | DPAPI | Public model catalog | Unavailable |
+| SiliconFlow | DPAPI | Authenticated international chat model catalog | Unavailable |
+| AIHubMix | DPAPI | Public catalog | Unavailable |
+| Pollinations | DPAPI | Public catalog | Unavailable |
+| Sentio Gate | DPAPI | Credentialed catalog | Unavailable |
+
+Cloudflare and local Ollama retain their existing configuration paths. Public
+catalog requests omit the saved credential. The catalog adapter uses bounded
+GETs to fixed endpoints and never follows redirects. A credentialed catalog
+reflects use of a key on the request. A successful response establishes
+authentication only for an endpoint documented to require a key. Model discovery
+and authentication confer no inference permission or zero-cost eligibility.
+The existing allowance contract excludes the added integrations, so setting
+`enabled` cannot activate one through a fabricated or mismatched grant.
+
+Catalog contracts reviewed against [Mistral](https://docs.mistral.ai/api/endpoint/models),
+[SambaNova](https://docs-prod.sambanova.ai/docs/api-reference/endpoints/model-list),
+[Cohere](https://docs.cohere.com/reference/list-models),
+[Kilo](https://kilo.ai/docs/gateway/api-reference),
+[OpenCode](https://opencode.ai/docs/console/api/models),
+[Chutes](https://chutes.ai/terms/),
+[Novita AI](https://docs.novita.ai/api-reference/model-apis-llm-list-models),
+[SiliconFlow International](https://docs.siliconflow.com/en/api-reference/models/get-model-list),
+[AIHubMix public catalog](https://skills.aihubmix.com/en/s/aihubmixApi/),
+[Hyperbolic](https://www.hyperbolic.ai/docs/inference/text-apis#list-models),
+[NVIDIA Build](https://docs.nvidia.com/nemo-helix/latest/documentation/models-and-inference),
+[Typhoon public model catalog](https://api.opentyphoon.ai/v1/models),
+[Aion Labs](https://api.aionlabs.ai/docs/api-reference/),
+[Pollinations](https://gen.pollinations.ai/docs) and
+[SentioGate](https://sentiogate.app/guides/opencode-claude-code-llm-router-sentiogate).
