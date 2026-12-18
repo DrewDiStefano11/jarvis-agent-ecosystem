@@ -58,6 +58,21 @@ def test_browser_workspace_preview_approval_rechecks_hash_and_stop(
             "Origin": "https://remote.test:8443",
             "X-Jarvis-CSRF": signed.json()["data"]["csrfToken"],
         }
+        source_approval_path = (
+            "/api/remote/development/workspaces/missing/iterations/"
+            + "0" * 64
+            + "/native-commit/validation/approve"
+        )
+        source_approval = {"queue_id": "0" * 64, "expected_execution_plan_hash": "1" * 64}
+        rejected = client.post(
+            source_approval_path, json=source_approval, headers={"Origin": headers["Origin"]}
+        )
+        assert rejected.status_code == 403, rejected.text
+        assert rejected.json()["error"]["code"] == "REMOTE_CSRF_REQUIRED"
+        missing = client.post(source_approval_path, json=source_approval, headers=headers)
+        assert missing.status_code == 404, missing.text
+        assert missing.json()["error"]["code"] == "VALIDATION_WORKSPACE_NOT_FOUND"
+
         intent = {
             name: getattr(reservation, name)
             for name in ("repository_id", "runtime_run_id", "base_sha")
