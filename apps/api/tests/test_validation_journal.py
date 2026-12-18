@@ -590,12 +590,14 @@ def test_native_delivery_durable_claim_blocks_restart_replay(native_delivery_bun
 
 
 def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
-    native_delivery_bundle, monkeypatch
+    native_delivery_bundle, monkeypatch, tmp_path
 ):
+    from contextlib import nullcontext
     from types import SimpleNamespace as NS
 
+    from app.models.validation_cleanup import RegisteredValidationVm
     from app.self_build.native_validation_state import NativeValidationStateReader
-    from app.validation_runner import source_transfer
+    from app.validation_runner import source_storage, source_transfer
 
     app, effects, registration, original, plan = native_delivery_bundle
     service, actor, workspace_id, request = (
@@ -659,12 +661,124 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
 
     monkeypatch.setattr(source_transfer, "export_snapshot", exported)
     transfer = source_transfer.NativeValidationTransfer(journal_service=service, reader=reader)
-    capsule, payload = transfer.freeze(actor, workspace_id, request, effects.journal_id)
-    assert capsule.journal_digest == initial.digest and capsule == original
-    assert payload == b"frozen-native-payload"
-    intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+    from hashlib import sha256
+
+    registration = registration.model_copy(
+        update={
+            "allocation_name": source_storage._allocation_name(current.digest),
+            "service_sid": source_storage.ADMINISTRATORS,
+        }
+    )
+
+    def verify_registration(expected, session):
+        assert expected == registration
+
+    effects.native_verifier = verify_registration
+    registered = RegisteredValidationVm(registration=registration, journal_id=effects.journal_id)
+    digest = sha256(b"fixture-image").hexdigest()
+    size = len(b"fixture-image")
+    staged_calls = []
+    reopened = []
+    monkeypatch.setattr(source_storage, "os", NS(name="nt"))
+    monkeypatch.setattr(source_storage, "sys", NS(flags=NS(isolated=1)))
+    monkeypatch.setattr(source_storage, "read_maintenance_enrollment", lambda *args: None)
+
+    def medium(capsule, payload, *, authority_check):
+        authority_check()
+        assert capsule == original and capsule.journal_digest == initial.digest
+        assert payload == b"frozen-native-payload"
+        return b"fixture-image"
+
+    def stage(
+        storage, registry, binding, journal_id, capsule, image, sid, guard, *, started_digest
+    ):
+        guard()
+        assert started_digest == current.digest
+        assert (storage, registry) == (tmp_path / "storage", tmp_path / "registry")
+        assert (binding, journal_id, image) == (
+            registration.binding,
+            effects.journal_id,
+            b"fixture-image",
+        )
+        staged_calls.append(started_digest)
+        return source_storage.StagedSource(registered, "f" * 64, capsule, digest, size)
+
+    def pin(registry, digest):
+        assert registry == tmp_path / "registry"
+        if digest == "d" * 64:
+            previous = registration.model_copy(
+                update={"allocation_name": source_storage._allocation_name(initial.digest)}
+            )
+            return nullcontext(registered.model_copy(update={"registration": previous}))
+        assert digest == "f" * 64
+        return nullcontext(registered)
+
+    def reopen(
+        storage,
+        candidate,
+        capsule,
+        execution_plan,
+        *,
+        image_digest,
+        image_byte_count,
+        authority_check,
+    ):
+        authority_check(storage, candidate, capsule, execution_plan)
+        assert storage == tmp_path / "storage" and candidate == registration
+        assert capsule == original and execution_plan == plan
+        assert (image_digest, image_byte_count) == (digest, size)
+        reopened.append(candidate.allocation_name)
+        return nullcontext(storage / candidate.allocation_name / "source.iso")
+
+    monkeypatch.setattr(source_storage, "build_source_media", medium)
+    monkeypatch.setattr(source_storage, "_stage_files", stage)
+    monkeypatch.setattr(source_storage, "pinned_storage_registration", pin)
+    monkeypatch.setattr(source_storage, "pinned_source_media", reopen)
+
+    def allocate(**kwargs):
+        return source_storage.stage_native_source(
+            transfer,
+            actor,
+            workspace_id,
+            request,
+            effects.journal_id,
+            storage_root=tmp_path / "storage",
+            registry_root=tmp_path / "registry",
+            enrollment_digest="a" * 64,
+            enrollment_id="fixture-test",
+            binding=registration.binding,
+            authority_check=lambda: None,
+            **kwargs,
+        )
+
+    with pytest.raises(DomainError, match="requires reconciliation"):
+        allocate(expected_snapshot_digest=initial.digest)
+    assert staged_calls == []
+    staged, intent = allocate(expected_snapshot_digest=current.digest)
+    assert allocate(
+        resume_registration_digest=staged.registration_digest,
+        expected_snapshot_digest=current.digest,
+    ) == (staged, intent)
+    with pytest.raises(DomainError, match="requires reconciliation"):
+        allocate(resume_registration_digest="d" * 64)
+    assert staged_calls == [current.digest]
+    assert reopened == [registration.allocation_name]
+    assert staged.registration == registered
     effects.require_acknowledged(intent)
     assert intent.capsule_digest == original.capsule_digest
+    with pytest.raises(DomainError) as stale:
+        effects.prepare(
+            registration,
+            original,
+            plan,
+            "attach_media",
+            digest,
+            size,
+            expected_snapshot_digest=initial.digest,
+        )
+    assert stale.value.code == "DELIVERY_JOURNAL_CHANGED"
+    with effects.service.repository.sessions() as session:
+        assert [entry.kind for entry in effects._history(session, intent)] == ["intent"]
 
 
 def test_native_delivery_real_checkpoint_and_outbox_unmeasured_observation(native_delivery_bundle):
@@ -712,6 +826,71 @@ def test_native_delivery_real_checkpoint_and_outbox_unmeasured_observation(nativ
             is not None
             for row in audit
         )
+
+
+def test_next_gate_reuses_started_step_and_checks_physical_settlement(
+    native_delivery_bundle, monkeypatch
+):
+    _, effects, _, _, plan = native_delivery_bundle
+    service, actor, workspace, request, journal_id = (
+        effects.service,
+        effects.actor,
+        effects.workspace_id,
+        effects.request,
+        effects.journal_id,
+    )
+    started = service.begin_next_gate(actor, workspace, request, journal_id)
+    assert service.begin_next_gate(actor, workspace, request, journal_id) == started
+    step = started.steps[-1]
+    assert step.state == "started" and step.gate == plan.commands[0].gate
+    owner = started.intent.owner
+    now = datetime.now(UTC)
+    measured = service.advance(
+        actor,
+        workspace,
+        request,
+        journal_id,
+        expected_sequence=started.sequence,
+        kind="step_result",
+        gate=step.gate,
+        command_run_id=step.command_run_id,
+        receipt=receipt(
+            plan,
+            plan.commands[0],
+            task_id=owner.task_id,
+            runtime_run_id=owner.runtime_run_id,
+            attempt_id=owner.attempt_id,
+            command_run_id=step.command_run_id,
+            started_at=now,
+            finished_at=now,
+            resources={"wall_time_ms": 0},
+        ),
+    )
+    assert step.gate != "repository_integrity"
+    with pytest.raises(DomainError) as denied:
+        service.begin_next_gate(actor, workspace, request, journal_id)
+    assert denied.value.code == "VALIDATION_RECOVERY_REQUIRED"
+    settled = []
+
+    def reject_receipt(receipt):
+        raise DomainError("TEST_RECEIPT_REJECTED", "Receipt verification failed.", 409)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.verifier, "verify", reject_receipt)
+        with pytest.raises(DomainError) as rejected:
+            service.begin_next_gate(
+                actor, workspace, request, journal_id, require_settled=settled.append
+            )
+        assert rejected.value.code == "TEST_RECEIPT_REJECTED"
+        assert not settled
+        assert service.read(actor, workspace, journal_id) == measured
+
+    resumed = service.begin_next_gate(
+        actor, workspace, request, journal_id, require_settled=settled.append
+    )
+    assert settled == [measured]
+    assert resumed.steps[-1].state == "started"
+    assert resumed.steps[-1].gate == plan.commands[1].gate
 
 
 def test_native_delivery_source_change_cannot_claim_stale_intent(native_delivery_bundle):
@@ -867,7 +1046,7 @@ def test_native_media_restart_only_inspects_and_never_repeats_effect(
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from app.validation_runner import media
+    from app.validation_runner import guest_registry, media
 
     _, effects, registration, capsule, plan = native_delivery_bundle
     intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
@@ -901,18 +1080,55 @@ def test_native_media_restart_only_inspects_and_never_repeats_effect(
         calls.append(operation)
         return {**delivery_observation(intent), "mediaState": native_state}
 
+    @contextmanager
+    def offline(root, digest, candidate, adapter, *, authority_check):
+        assert candidate == registration
+        authority_check()
+        yield "fixture-enrollment"
+
     monkeypatch.setattr(media, "pinned_source_media", pin)
+    monkeypatch.setattr(guest_registry, "pinned_offline_vm", offline)
     delivery = media.NativeMediaDelivery(
         SimpleNamespace(transport=SimpleNamespace(invoke=invoke)),
         root=tmp_path,
         authority_check=guard,
         durable_effect=effects,
     )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An interrupted attachment was mutated")
+
+    monkeypatch.setattr(delivery, "attach", forbidden)
+    monkeypatch.setattr(delivery, "detach", forbidden)
+
+    def guard_attachment_recovery(original):
+        assert original == intent
+
+    def recover():
+        return guest_registry.enrolled_source_session(
+            tmp_path,
+            "f" * 64,
+            delivery,
+            registration,
+            capsule,
+            plan,
+            image_digest=intent.image_digest,
+            image_byte_count=intent.image_byte_count,
+            authority_check=lambda: None,
+            attachment_recovery_guard=guard_attachment_recovery,
+        )
+
     if native_state == "attached":
-        assert delivery.reconcile(intent, capsule, plan)["executionAuthorized"] is False
+        # The recovered custody path reaches the gate without a second attach.
+        # Simulate a subsequent gate failure so custody retains the medium.
+        with pytest.raises(RuntimeError, match="gate failed"), recover() as (enrollment, restored):
+            assert enrollment == "fixture-enrollment" and restored == intent
+            with effects.service.repository.sessions() as session:
+                assert effects._history(session, intent)[-1].kind == "reconciled"
+            raise RuntimeError("gate failed")
     else:
-        with pytest.raises(DomainError):
-            delivery.reconcile(intent, capsule, plan)
+        with pytest.raises(DomainError), recover():
+            pytest.fail("Gate entered with media missing")
     assert calls.count("inspect_media") == 1
     assert "unpin" in calls
     with effects.service.repository.sessions() as session:
@@ -2792,7 +3008,7 @@ def containment_bundle(native_delivery_bundle):
         transport = NativeHyperVTransport(
             executable=Path("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
             executable_digest="a" * 64,
-            script=Path("C:/protected/control.ps1"),
+            script=mode.get("script", Path("C:/protected/control.ps1")),
             script_digest=mode["script_digest"],
             system_root=Path("C:/Windows"),
             authority_check=guard,
@@ -3152,7 +3368,13 @@ def test_owned_containment_missing_global_sequence_row_refuses_before_effect(con
     assert not b.calls
 
 
-def test_guest_assignment_requires_observed_media_and_live_original_step(native_delivery_bundle):
+def test_guest_assignment_requires_observed_media_and_live_original_step(
+    native_delivery_bundle, tmp_path
+):
+    import json
+
+    from app.validation_runner.guest_backend import PublicationProfile
+
     _, effects, registration, capsule, plan = native_delivery_bundle
     intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
     checked = []
@@ -3171,10 +3393,6 @@ def test_guest_assignment_requires_observed_media_and_live_original_step(native_
             bind()
 
     refused()
-    effects.claim(intent)
-    refused()
-    effects.complete(intent, delivery_observation(intent))
-    refused()
     current = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
     for kind in ("step_intent", "step_started"):
         current = effects.service.advance(
@@ -3187,12 +3405,6 @@ def test_guest_assignment_requires_observed_media_and_live_original_step(native_
             gate=plan.commands[0].gate,
             command_run_id="first-guest-assignment",
         )
-    assert checked == []
-    binding = bind()
-    assert checked == [binding]
-    assert binding.vm_id == registration.binding.vm_id
-    assert binding.started_digest == current.digest
-    assert binding.command_run_id == "first-guest-assignment"
     from app.validation_runner.catalog import describe_invocations
     from app.validation_runner.guest_service import _decode
     from app.validation_runner.guest_systemd import invocation_unit, unit_slice
@@ -3211,7 +3423,56 @@ def test_guest_assignment_requires_observed_media_and_live_original_step(native_
     profile = delivery_profile()
     with pytest.raises(DomainError):
         prepare_files(profile.model_copy(update={"image_digest": "c" * 64}))
+    refused()
     raw, units = prepare_files(profile)
+    publication = PublicationProfile(
+        provisioning=profile,
+        systemd_run_sha256="a" * 64,
+        systemctl_sha256="b" * 64,
+        python_sha256="c" * 64,
+        optical_device_number=2816,
+        pnpm_sha256="d" * 64,
+        package_sha256="e" * 64,
+        lockfile_sha256="f" * 64,
+    )
+    with pytest.raises(DomainError, match="Guest assignment checkpoint changed"):
+        effects.preboot_bundle(
+            intent,
+            capsule,
+            profile=publication,
+            enrollment_id="fixture-test",
+            command_key_id="command",
+            observation_key_id="result",
+            authority_check=lambda: None,
+            expected_snapshot_digest="d" * 64,
+        )
+    bundle = effects.preboot_bundle(
+        intent,
+        capsule,
+        profile=publication,
+        enrollment_id="fixture-test",
+        command_key_id="command",
+        observation_key_id="result",
+        authority_check=lambda: None,
+    )
+    assert json.loads(bundle) == {
+        "assignment": json.loads(raw),
+        "profile": publication.model_dump(mode="json"),
+        "units": {name: content.decode("ascii") for name, content in units.items()},
+    }
+    (tmp_path / "fixture-preboot.json").write_bytes(bundle)
+    assert checked == []
+    effects.claim(intent)
+    refused()
+    with pytest.raises(DomainError, match="acknowledged attachment"):
+        prepare_files(profile)
+    effects.complete(intent, delivery_observation(intent))
+    assert prepare_files(profile) == (raw, units)
+    binding = bind()
+    assert checked == [binding]
+    assert binding.vm_id == registration.binding.vm_id
+    assert binding.started_digest == current.digest
+    assert binding.command_run_id == "first-guest-assignment"
     assigned = _decode(raw, b"a" * 32, b"b" * 32, str(binding.boot_id), b"c" * 32)
     assert assigned.assignment.binding == binding
     assert assigned.assignment.provisioning_digest == registration.binding.provisioning_digest
@@ -3229,12 +3490,424 @@ def test_guest_assignment_requires_observed_media_and_live_original_step(native_
         )
     effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
     refused()
+    with pytest.raises(DomainError, match="acknowledged attachment"):
+        prepare_files(profile)
     assert checked == [binding]
 
 
-@pytest.mark.parametrize("case", ["pass", "lost", "shared", "stop"])
+def test_default_asgi_app_is_not_created_by_factory_import(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    database = tmp_path / "must-not-be-created.db"
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import app.main; "
+            'assert "app" not in vars(app.main)',
+            str(Path(__file__).resolve().parents[1]),
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "JARVIS_DATABASE_URL": f"sqlite:///{database.as_posix()}",
+            "JARVIS_DATA_DIRECTORY": str(tmp_path),
+        },
+        capture_output=True,
+        check=True,
+    )
+    assert not database.exists()
+
+
+def test_protected_maintenance_reopens_runtime_without_starting_server(
+    journal, tmp_path, monkeypatch
+):
+    import os
+    from contextlib import contextmanager, nullcontext
+    from datetime import timedelta
+    from hashlib import sha256
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.development_agent.native_validation import QueuedCommitStateReader
+    from app.validation_journal import maintenance_entry
+    from app.validation_journal.guest_boot import GuestBootClaim
+    from app.validation_journal.guest_launcher import _require_maintenance_entry
+
+    if os.name != "nt":
+        pytest.skip("Windows protected maintenance profile")
+    app, _, operator, _, _, _ = journal
+    settings = app.state.settings
+    database = Path(make_url(settings.database_url).database).resolve()
+    profile = maintenance_entry.MaintenanceProfile(
+        database=database,
+        database_owner="S-1-5-32-544",
+        operator_id=operator.actor_id,
+        repositories={
+            "fixture": {
+                "repository_identity": "github.com/fixture/repo",
+                "primary_root": str(tmp_path / "repo"),
+                "worktree_root": str(tmp_path / "worktrees"),
+            }
+        },
+        git_executable=tmp_path / "git.exe",
+        git_sha256="a" * 64,
+        collector_id="collector",
+        receipt_key_id="key",
+        system_root=Path(os.environ["SystemRoot"]),
+        registration_id="registration",
+        enrollment_id="enrollment",
+        storage_digest="b" * 64,
+        enrollment_digest="c" * 64,
+        activation_digest="d" * 64,
+        powershell_digest="e" * 64,
+    )
+    raw = profile.model_dump_json().encode()
+    digest = sha256(raw).hexdigest()
+    (tmp_path / f"controller-maintenance-{digest}.json").write_bytes(raw)
+    claim = GuestBootClaim(
+        journal_id="journal",
+        started_digest="a" * 64,
+        attachment_id="attachment",
+        registration_id=profile.registration_id,
+        enrollment_id=profile.enrollment_id,
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        command_run_id="command",
+        capsule_digest="b" * 64,
+        plan_hash="c" * 64,
+        stop_approval_id="approval",
+        activation_digest=profile.activation_digest,
+        deadline=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    monkeypatch.setattr(
+        maintenance_entry, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1))
+    )
+    monkeypatch.setenv(maintenance_entry.ROOT_ENV, str(tmp_path))
+    monkeypatch.setenv(maintenance_entry.PROFILE_ENV, digest)
+    monkeypatch.setenv("JARVIS_AUTO_MIGRATE", "true")
+    monkeypatch.setenv("JARVIS_DEVELOPMENT_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_DEVELOPMENT_PROVIDER", "verified")
+    acls = []
+    monkeypatch.setattr(maintenance_entry, "private_acl", lambda fd, sid: acls.append(sid))
+    monkeypatch.setattr(
+        maintenance_entry, "private_windows_acl", lambda handle, sid: acls.append(sid)
+    )
+    monkeypatch.setattr(maintenance_entry, "WindowsCollectorKey", lambda: lambda: b"v" * 32)
+    opened = []
+
+    @contextmanager
+    def watch(reopened, pins, *, authority_check):
+        authority_check()
+        opened.append(reopened.app)
+        assert reopened.app.state.engine is not app.state.engine
+        assert isinstance(reopened.state_reader, QueuedCommitStateReader)
+        assert pins.storage_root == tmp_path / "source-storage"
+        assert reopened.app.state.remote_control_service.access.actor_id == operator.actor_id
+        assert reopened.app.state.settings.model_execution_mode == "disabled"
+        assert not reopened.app.state.development_provider_settings.enabled
+        assert not reopened.app.state.settings.auto_migrate
+        yield reopened
+
+    monkeypatch.setattr(maintenance_entry, "pinned_maintenance_watch", watch)
+    _require_maintenance_entry(maintenance_entry.reopen_protected_maintenance)
+    with maintenance_entry.reopen_protected_maintenance(claim) as reopened:
+        with pytest.raises(RuntimeError, match="cannot start the application server"):
+            with TestClient(reopened.app):
+                pass
+    assert len(acls) == 3
+    with pytest.raises(DomainError):
+        with maintenance_entry.reopen_protected_maintenance(
+            claim.model_copy(update={"activation_digest": "f" * 64})
+        ):
+            pytest.fail("The mismatched activation reached the watchdog.")
+    assert len(opened) == 1
+    source_profile = maintenance_entry.ProtectedRuntimeProfile.model_validate(
+        profile.model_dump(include=set(maintenance_entry.ProtectedRuntimeProfile.model_fields))
+    )
+    source_request, source_binding = object(), object()
+
+    def stage(transfer, actor, workspace_id, request, journal_id, **options):
+        assert isinstance(transfer.reader, QueuedCommitStateReader)
+        assert transfer.journal.app.state.engine is not app.state.engine
+        assert not transfer.journal.app.state.settings.auto_migrate
+        assert actor.actor_id == operator.actor_id
+        assert (workspace_id, request, journal_id) == ("workspace", source_request, "journal")
+        assert options["registry_root"] == tmp_path
+        assert options["storage_root"] == tmp_path / "source-storage"
+        assert options["binding"] is source_binding
+        assert options["enrollment_digest"] == profile.enrollment_digest
+        options["authority_check"]()
+        return "staged"
+
+    monkeypatch.setattr(maintenance_entry, "stage_native_source", stage)
+    monkeypatch.delenv(maintenance_entry.PROFILE_ENV)
+    assert (
+        maintenance_entry.stage_protected_gate_source(
+            source_profile,
+            operator.actor_id,
+            "workspace",
+            source_request,
+            "journal",
+            registry_root=tmp_path,
+            enrollment_digest=profile.enrollment_digest,
+            enrollment_id=profile.enrollment_id,
+            binding=source_binding,
+            authority_check=lambda: None,
+        )
+        == "staged"
+    )
+    assert not (tmp_path / "controller-activation-v1.json").exists()
+    monkeypatch.setenv(maintenance_entry.PROFILE_ENV, digest)
+    registration = object()
+    fence = SimpleNamespace(
+        registration=claim.registration_id,
+        enrollment=claim.enrollment_id,
+        activation=claim.activation_digest,
+        delivery=SimpleNamespace(journal_id=claim.journal_id),
+    )
+    monkeypatch.setattr(
+        maintenance_entry,
+        "pinned_storage_registration",
+        lambda root, digest: nullcontext(
+            SimpleNamespace(registration=registration, journal_id=claim.journal_id)
+        ),
+    )
+    maintenance_entry.preflight_protected_maintenance(
+        registry_root=tmp_path,
+        enrollment_digest=profile.enrollment_digest,
+        fence=fence,
+        registration=registration,
+    )
+    fence.delivery.journal_id = "foreign"
+    with pytest.raises(DomainError):
+        maintenance_entry.preflight_protected_maintenance(
+            registry_root=tmp_path,
+            enrollment_digest=profile.enrollment_digest,
+            fence=fence,
+            registration=registration,
+        )
+    missing = profile.model_copy(update={"database": tmp_path / "missing.sqlite"})
+    with pytest.raises(SQLAlchemyError):
+        maintenance_entry._open_runtime(missing)
+    assert not missing.database.exists()
+
+
+def test_configured_guest_boundary_requires_running_enrolled_vm(native_delivery_bundle):
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from app.models.guest_observation import GuestCommandBinding
+    from app.models.hyper_v_control import HyperVObservation
+    from app.validation_journal.guest_launcher import _protected_boundary
+
+    _, delivery, registration, capsule, plan = native_delivery_bundle
+    attachment = delivery.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+    enrollment = SimpleNamespace(enrollmentId="guest-test", cpuCount=2, memoryBytes=4294967296)
+    command = GuestCommandBinding(
+        enrollment_id=enrollment.enrollmentId,
+        vm_id=registration.binding.vm_id,
+        boot_id=UUID("11111111-1111-1111-1111-111111111111"),
+        owner=registration.owner,
+        journal_id=delivery.journal_id,
+        started_digest="a" * 64,
+        capsule_digest=attachment.capsule_digest,
+        execution_plan_hash=attachment.execution_plan_hash,
+        command_run_id="command-test",
+        gate=plan.commands[0].gate,
+        invocation_digest="b" * 64,
+    )
+    clean = HyperVObservation(
+        binding=registration.binding,
+        observed_at=datetime.now(UTC),
+        state="running",
+        memory_assigned_bytes=enrollment.memoryBytes,
+        memory_startup_bytes=enrollment.memoryBytes,
+        cpu_count=enrollment.cpuCount,
+        host_vm_uptime_seconds=2,
+        host_cpu_usage_percent=0,
+        connected_network_adapters=0,
+        checkpoint_count=0,
+        dynamic_memory=False,
+        automatic_start="nothing",
+    )
+    current, inspected, checked = clean, [], []
+
+    def inspect(binding):
+        inspected.append(binding)
+        return current
+
+    guard = _protected_boundary(
+        SimpleNamespace(adapter=SimpleNamespace(inspect=inspect)),
+        attachment,
+        enrollment,
+        additional_check=checked.append,
+    )
+    with pytest.raises(DomainError):
+        guard(command.model_copy(update={"journal_id": "unrelated-journal"}))
+    assert not inspected
+    guard(command)
+    for change in (
+        {"state": "off"},
+        {"connected_network_adapters": 1},
+        {"checkpoint_count": 1},
+        {"dynamic_memory": True},
+        {"automatic_start": "other"},
+        {"cpu_count": 3},
+        {"memory_assigned_bytes": enrollment.memoryBytes + 1},
+        {"memory_startup_bytes": enrollment.memoryBytes // 2},
+    ):
+        current = clean.model_copy(update=change)
+        with pytest.raises(DomainError):
+            guard(command)
+    assert inspected == [registration.binding] * 9
+    assert checked == [command]
+
+
+def test_protected_maintenance_opens_fixed_native_registry(
+    native_delivery_bundle, tmp_path, monkeypatch
+):
+    import os
+    from dataclasses import replace
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from app.models.validation_cleanup import RegisteredValidationVm
+    from app.validation_journal import maintenance_watch
+    from app.validation_runner import guest_registry
+
+    if os.name != "nt":
+        pytest.skip("Windows handle pinning")
+
+    _, delivery, registration, _, _ = native_delivery_bundle
+    registered = RegisteredValidationVm(registration=registration, journal_id=delivery.journal_id)
+    raw = registered.model_dump_json().encode()
+    storage_digest = sha256(raw).hexdigest()
+    (tmp_path / f"controller-storage-{storage_digest}.json").write_bytes(raw)
+    pins = maintenance_watch.MaintenanceDeploymentPins(
+        registry_root=tmp_path,
+        storage_root=tmp_path / "storage",
+        system_root=tmp_path / "system",
+        registration_id="registered",
+        enrollment_id="enrolled",
+        storage_digest=storage_digest,
+        enrollment_digest="b" * 64,
+        activation_digest="c" * 64,
+        powershell_digest="e" * 64,
+    )
+    seen = []
+    monkeypatch.setattr(
+        maintenance_watch, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1))
+    )
+    monkeypatch.setattr(guest_registry, "private_acl", lambda fd, sid: seen.append(sid))
+
+    def enrollment_record(root, enrollment, original, enrollment_id):
+        assert (root, enrollment, original, enrollment_id) == (
+            tmp_path,
+            pins.enrollment_digest,
+            registration.binding,
+            pins.enrollment_id,
+        )
+        return SimpleNamespace(records={"hyper-v-validation-control.ps1": "f" * 64})
+
+    monkeypatch.setattr(maintenance_watch, "read_maintenance_enrollment", enrollment_record)
+
+    def guard(*args):
+        return None
+
+    with maintenance_watch.pinned_maintenance_watch(
+        delivery.service, pins, authority_check=guard
+    ) as watch:
+        service = watch.containment
+        assert service.registration_lookup(pins.registration_id, None) == registered
+        watch.native_identity_verifier(registration, None)
+        adapter = service._adapter(guard)
+        assert adapter.transport.media_guard is None
+        assert adapter.transport.script_digest == "f" * 64
+        assert adapter.transport.executable_digest == pins.powershell_digest
+        _, _, _, capsule, plan = native_delivery_bundle
+        attachment = delivery.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
+        native = watch.media_delivery(delivery, attachment)
+        media = native.adapter.transport.media_guard
+        binding = registration.binding
+        original = (
+            pins.storage_root / registration.allocation_name / "source.iso",
+            "e" * 64,
+            65536,
+        )
+        with pytest.raises(DomainError) as denied:
+            media(binding, "attach_media", original)
+        assert denied.value.code == "DELIVERY_CLAIM_REQUIRED"
+        delivery.claim(attachment)
+        media(binding, "attach_media", original)
+        media(binding, "inspect_media", original)
+        checkpoint = delivery._checkpoint
+
+        def without_claim_ack(intent, entry):
+            persisted, identifier, metadata = checkpoint(intent, entry)
+            if intent == attachment and entry.kind == "claimed":
+                persisted = None
+            return persisted, identifier, metadata
+
+        with monkeypatch.context() as lost:
+            lost.setattr(delivery, "_checkpoint", without_claim_ack)
+            recovered = watch.media_delivery(delivery, attachment)
+            recovered.adapter.transport.media_guard(binding, "inspect_media", original)
+            with pytest.raises(DomainError):
+                recovered.adapter.transport.media_guard(binding, "attach_media", original)
+        with pytest.raises(DomainError):
+            media(binding, "attach_media", (original[0], "0" * 64, 65536))
+        with pytest.raises(DomainError):
+            native.adapter.guard(binding, "stop")
+        observation = dict(
+            vmId=str(binding.vm_id),
+            hostMachineGuid=str(binding.host_machine_guid),
+            ownershipDigest=binding.ownership_digest,
+            mediaDigest="e" * 64,
+            mediaBytes=65536,
+            mediaState="attached",
+            commandOutcome="unmeasured",
+            executionAuthorized=False,
+        )
+        delivery.complete(attachment, observation)
+        with pytest.raises(DomainError):
+            media(binding, "attach_media", original)
+        detach = delivery.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+        with pytest.raises(DomainError):
+            media(binding, "detach_media", original)
+        delivery.claim(detach)
+        media(binding, "detach_media", original)
+        with pytest.raises(DomainError):
+            service.registration_lookup("foreign", None)
+        with pytest.raises(DomainError):
+            changed = registration.model_copy(update={"journal_digest": "a" * 64})
+            watch.native_identity_verifier(changed, None)
+    assert seen == ["S-1-5-32-544"]
+    with pytest.raises(DomainError):
+        service.registration_lookup(pins.registration_id, None)
+    with pytest.raises(DomainError):
+        media(binding, "detach_media", original)
+    (tmp_path / f"controller-storage-{'0' * 64}.json").write_bytes(raw)
+    with pytest.raises(DomainError, match="required safety check") as captured:
+        with maintenance_watch.pinned_maintenance_watch(
+            delivery.service, replace(pins, storage_digest="0" * 64), authority_check=guard
+        ):
+            pytest.fail("Changed storage registration was accepted")
+    assert captured.value.code == "HYPERV_STORAGE_REGISTRATION_CHANGED"
+
+
+@pytest.mark.parametrize(
+    "case", ["pass", "lost", "shared", "stop", "detach_unclaimed", "detach_claimed"]
+)
 def test_protected_controller_single_dispatch(
-    native_delivery_bundle, containment_bundle, monkeypatch, case
+    native_delivery_bundle, containment_bundle, monkeypatch, tmp_path, case
 ):
     from app.validation_runner.catalog import describe_invocations
     from app.validation_runner.guest_channel import NativeGuestObservationChannel
@@ -3262,6 +3935,7 @@ def test_protected_controller_single_dispatch(
     from app.validation_journal.guest_boot import GuestBootFence
 
     b = containment_bundle
+    b.mode["script"] = tmp_path / "control.ps1"
     stop, approval = approve_containment(b)
     b.service.prepare(b.actor, b.request, approval.approval_id)
     fence = GuestBootFence(
@@ -3348,7 +4022,8 @@ def test_protected_controller_single_dispatch(
             collector=collector,
         )
 
-    if case == "pass":
+    passed = case in {"pass", "detach_unclaimed", "detach_claimed"}
+    if passed:
         result = exchange()
         assert result.steps[-1].state == "measured"
         assert result.steps[-1].receipt.measurement.native_observation_digest
@@ -3360,15 +4035,320 @@ def test_protected_controller_single_dispatch(
             exchange()
         state = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
         assert state.steps[-1].state == "started"
-    if case in {"pass", "lost"}:
+    if passed or case == "lost":
         with pytest.raises(DomainError):
             exchange()
     assert len(sent) == int(case != "shared")
-    assert len(reads) == int(case in {"pass", "lost"})
+    assert len(reads) == int(passed or case == "lost")
+
+    if passed:
+        import json
+        from contextlib import nullcontext
+        from dataclasses import replace
+        from hashlib import sha256
+        from types import SimpleNamespace
+
+        from app.models.validation_cleanup import RegisteredValidationVm
+        from app.validation_journal import guest_launcher, maintenance_watch
+        from app.validation_runner import source_storage
+        from app.validation_runner.guest_backend import PublicationProfile
+        from app.validation_runner.guest_partition import SealedGuestPartition, _assigned_layout
+        from app.validation_runner.source_transfer import NativeValidationTransfer
+
+        context = maintenance_watch.MaintenanceWatchContext(
+            containment=b.service,
+            storage_root=tmp_path / "source-storage",
+            native_identity_verifier=effects.native_verifier,
+            registration_id=fence.registration,
+            enrollment_id=fence.enrollment,
+            activation_digest=fence.activation,
+            authority_check=lambda: None,
+        )
+
+        def resume(worker=context, *, recover_detachment=False):
+            monkeypatch.setattr(
+                guest_launcher,
+                "open_protected_controller",
+                lambda: nullcontext(
+                    (tmp_path, SimpleNamespace(enrollment_digest="a" * 64), worker)
+                ),
+            )
+            return guest_launcher.advance_configured_settled_gate(
+                intent.effect_id, approval.approval_id, recover_detachment=recover_detachment
+            )
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Recovery attempted to reopen media or run a guest")
+
+        monkeypatch.setattr(maintenance_watch, "reopen_source_capsule", forbidden)
+        monkeypatch.setattr(guest_launcher, "run_enrolled_protected_gate", forbidden)
+
+        with pytest.raises(DomainError):
+            resume()
+        b.service.stop(b.actor, b.request, approval.approval_id)
+        with pytest.raises(DomainError, match="Source detachment has not settled"):
+            resume()
+        if case != "pass":
+            from app.validation_runner import media
+            from app.validation_runner.hyper_v import NativeHyperVTransport
+
+            detached = effects.detach_intent(intent)
+            calls = []
+
+            def pin(root, original, frozen, execution_plan, *, authority_check, **kwargs):
+                assert root == context.storage_root
+                assert (original, frozen, execution_plan) == (registration, capsule, plan)
+                assert kwargs == {
+                    "image_digest": intent.image_digest,
+                    "image_byte_count": intent.image_byte_count,
+                }
+                authority_check(root, original, frozen, execution_plan)
+                return nullcontext(root / registration.allocation_name / "source.iso")
+
+            native_state = "attached"
+
+            def native(self, binding, operation, *, media=None):
+                assert binding == registration.binding
+                self.guard(binding, operation)
+                calls.append(operation)
+                if operation == "inspect":
+                    return b.service._adapter(lambda *_: None).transport.invoke(binding, operation)
+                self.media_guard(binding, operation, media)
+                if operation == "detach_media":
+                    assert case == "detach_unclaimed"
+                    return delivery_observation(detached)
+                assert operation == "inspect_media" and case == "detach_claimed"
+                return {**delivery_observation(detached), "mediaState": native_state}
+
+            monkeypatch.setattr(
+                guest_launcher, "reopen_source_capsule", lambda *args, **kwargs: capsule
+            )
+            monkeypatch.setattr(guest_launcher, "pinned_source_media", pin)
+            monkeypatch.setattr(media, "pinned_source_media", pin)
+            monkeypatch.setattr(NativeHyperVTransport, "invoke", native)
+            if case == "detach_claimed":
+                effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+                effects.claim(detached)
+                with pytest.raises(DomainError):
+                    resume(recover_detachment=True)
+                assert calls == ["inspect_media"]
+                native_state = "detached"
+            b.mode["state"] = "running"
+            with pytest.raises(DomainError):
+                resume(recover_detachment=True)
+            b.mode["state"] = "off"
+            resumed = resume(recover_detachment=True)
+            assert resumed.steps[-1].gate == plan.commands[1].gate
+            assert resumed.steps[-1].state == "started"
+            assert b.calls.count("stop") == 1
+            assert calls == (
+                ["inspect", "detach_media"] if case == "detach_unclaimed" else ["inspect_media"] * 2
+            )
+            with effects.service.repository.sessions() as session:
+                assert [entry.kind for entry in effects._history(session, detached)] == [
+                    "intent",
+                    "claimed",
+                    "observed" if case == "detach_unclaimed" else "reconciled",
+                ]
+            return
+
+        detached = effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+        effects.claim(detached)
+        effects.complete(detached, delivery_observation(detached))
+
+        with pytest.raises(DomainError):
+            resume(replace(context, activation_digest="f" * 64))
+        b.mode["state"] = "running"
+        with pytest.raises(DomainError):
+            resume()
+        assert (
+            effects.service.read(effects.actor, effects.workspace_id, effects.journal_id) == result
+        )
+        b.mode["state"] = "off"
+        advance = effects.service.advance
+
+        def lose_next_intent_ack(*args, **kwargs):
+            advanced = advance(*args, **kwargs)
+            assert kwargs["kind"] == "step_intent"
+            assert advanced.steps[-1].state == "intended"
+            raise OSError("next intent response lost")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(effects.service, "advance", lose_next_intent_ack)
+            with pytest.raises(OSError, match="next intent response lost"):
+                resume()
+        intended = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
+        assert intended.steps[-1].state == "intended"
+        transfer = object.__new__(NativeValidationTransfer)
+        transfer.journal = effects.service
+        transfer.freeze = lambda *_: (capsule, b"native-fixture-source")
+        monkeypatch.setattr(guest_launcher, "NativeValidationTransfer", lambda **kwargs: transfer)
+        monkeypatch.setattr(source_storage, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(
+            source_storage, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1))
+        )
+        monkeypatch.setattr(source_storage, "read_maintenance_enrollment", lambda *_: None)
+        medium = b"successor-fixture-iso"
+        monkeypatch.setattr(source_storage, "build_source_media", lambda *args, **kwargs: medium)
+        attempts = []
+
+        def stage(
+            storage, registry, binding, journal_id, original, image, sid, guard, *, started_digest
+        ):
+            guard()
+            assert (storage, registry, binding) == (
+                context.storage_root,
+                tmp_path,
+                registration.binding,
+            )
+            assert (journal_id, original, image) == (effects.journal_id, capsule, medium)
+            assert not attempts
+            successor_registration = registration.model_copy(
+                update={
+                    "allocation_name": source_storage._allocation_name(started_digest),
+                    "service_sid": sid,
+                }
+            )
+            attempts.append(
+                RegisteredValidationVm(registration=successor_registration, journal_id=journal_id)
+            )
+            raise OSError("source receipt lost after creating files")
+
+        def open_pin(root, digest):
+            assert root == tmp_path and digest == "f" * 64
+            return nullcontext(attempts[0])
+
+        def reopen_media(
+            storage, registered, original, execution_plan, *, authority_check, **limits
+        ):
+            authority_check(storage, registered, original, execution_plan)
+            assert registered == attempts[0].registration and limits == {
+                "image_digest": sha256(medium).hexdigest(),
+                "image_byte_count": len(medium),
+            }
+            return nullcontext(storage / registered.allocation_name / "source.iso")
+
+        monkeypatch.setattr(source_storage, "_stage_files", stage)
+        monkeypatch.setattr(source_storage, "pinned_storage_registration", open_pin)
+        monkeypatch.setattr(source_storage, "pinned_source_media", reopen_media)
+        with pytest.raises(DomainError, match="requires reconciliation"):
+            guest_launcher.stage_configured_successor_gate(intent.effect_id, approval.approval_id)
+        guest_profile = PublicationProfile(
+            provisioning=delivery_profile(),
+            systemd_run_sha256="a" * 64,
+            systemctl_sha256="b" * 64,
+            python_sha256="c" * 64,
+            optical_device_number=2816,
+            pnpm_sha256="d" * 64,
+            package_sha256="e" * 64,
+            lockfile_sha256="f" * 64,
+        )
+
+        def recover_source(partition=None):
+            return guest_launcher.stage_configured_successor_gate(
+                intent.effect_id,
+                approval.approval_id,
+                resume_registration_digest="f" * 64,
+                guest_profile=guest_profile,
+                command_key_id="command",
+                observation_key_id="observation",
+                partition=partition,
+            )
+
+        result_source = recover_source()
+        assert recover_source() == result_source
+        resumed = result_source.snapshot
+        assert resumed.steps[-1].command_run_id == intended.steps[-1].command_run_id
+        assert resumed.steps[-1].state == "started"
+        assert resumed.steps[-1].gate == plan.commands[1].gate
+        assert resumed.steps[0] == result.steps[0]
+        assert result_source.source.registration == attempts[0]
+        assert result_source.attachment.effect_id != intent.effect_id
+        bundle = json.loads(result_source.preboot_bundle)
+        assignment = bundle["assignment"]
+        assert assignment["preboot_binding"]["started_digest"] == resumed.digest
+        assert assignment["preboot_binding"]["command_run_id"] == intended.steps[-1].command_run_id
+        assert assignment["image_digest"] == result_source.attachment.image_digest
+        assert assignment["command_key_id"] == "command"
+        assert assignment["observation_key_id"] == "observation"
+        assert bundle["profile"] == guest_profile.model_dump(mode="json")
+        assert result_source.sealed_partition is None
+
+        bundle_digest = sha256(result_source.preboot_bundle).hexdigest()
+        prepared_layout = {
+            "state": "assigned-reservations",
+            "imageSha256": "1" * 64,
+            "imageByteCount": 16384,
+            "offsets": {"boot.key": 4096, "command.key": 8192, "observation.key": 12288},
+            "bundleSha256": bundle_digest,
+            "templateSha256": "2" * 64,
+        }
+
+        def prepared(**changes):
+            raw = json.dumps(dict(prepared_layout, **changes)).encode("ascii")
+            return guest_launcher.SuccessorPartition(
+                "release-" + "3" * 7,
+                tmp_path / "prepared.ext4",
+                raw,
+                sha256(raw).hexdigest(),
+                prepared_layout["templateSha256"],
+            )
+
+        sealed = SealedGuestPartition(tmp_path / "protected" / "sealed.ext4", "4" * 64, 16384)
+        seals = []
+
+        def seal(
+            root,
+            release,
+            path,
+            *,
+            layout,
+            layout_digest,
+            bundle_digest,
+            template_digest,
+            authority_check,
+        ):
+            assert (root, release, path) == (tmp_path, prepared().release, prepared().path)
+            authority_check()
+            _assigned_layout(layout, layout_digest, bundle_digest, template_digest=template_digest)
+            seals.append(path)
+            authority_check()
+            return sealed
+
+        monkeypatch.setattr(guest_launcher, "seal_assigned_guest_partition", seal)
+        with pytest.raises(DomainError):
+            recover_source(prepared(bundleSha256="0" * 64))
+        with pytest.raises(DomainError):
+            recover_source(prepared(templateSha256="0" * 64))
+        assert not seals
+        sealed_result = recover_source(prepared())
+        assert sealed_result == result_source._replace(sealed_partition=sealed)
+        assert seals == [prepared().path]
+        with effects.service.repository.sessions() as session:
+            assert [
+                entry.kind for entry in effects._history(session, result_source.attachment)
+            ] == ["intent"]
+        successor_delivery = source_storage.staged_source_delivery(
+            effects.service,
+            effects.actor,
+            effects.workspace_id,
+            effects.request,
+            effects.journal_id,
+            tmp_path,
+            result_source.source,
+            fence.guard,
+        )
+        successor_delivery.claim(result_source.attachment)
+        with pytest.raises(DomainError):
+            recover_source(prepared())
+        assert seals == [prepared().path]
+        with pytest.raises(DomainError):
+            resume()
+        assert b.calls.count("stop") == 1
 
 
 @pytest.mark.parametrize(
-    "case", ["restart", "stop_claimed", "no_checkpoint", "lost_ack", "changed_profile"]
+    "case", ["prepared", "restart", "stop_claimed", "no_checkpoint", "lost_ack", "changed_profile"]
 )
 def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
     case, containment_bundle, native_delivery_bundle, monkeypatch
@@ -3378,8 +4358,9 @@ def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
     _, delivery, registration, capsule, plan = native_delivery_bundle
     b = containment_bundle
     intent = delivery.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
-    delivery.claim(intent)
-    delivery.complete(intent, delivery_observation(intent))
+    if case != "prepared":
+        delivery.claim(intent)
+        delivery.complete(intent, delivery_observation(intent))
     current = delivery.service.read(delivery.actor, delivery.workspace_id, delivery.journal_id)
     for kind in ("step_intent", "step_started"):
         current = delivery.service.advance(
@@ -3395,6 +4376,74 @@ def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
     stop, approval = approve_containment(b)
     if case != "no_checkpoint":
         b.service.prepare(b.actor, b.request, approval.approval_id)
+
+    if case == "prepared":
+        from contextlib import nullcontext
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from app.validation_journal import guest_launcher, maintenance_watch
+
+        context = maintenance_watch.MaintenanceWatchContext(
+            containment=b.service,
+            storage_root=Path("registered-storage"),
+            native_identity_verifier=delivery.native_verifier,
+            registration_id="enrolled-1",
+            enrollment_id="guest-test",
+            activation_digest="b" * 64,
+            authority_check=lambda: None,
+        )
+        profile = SimpleNamespace(
+            enrollment_digest="a" * 64, collector_id="collector", receipt_key_id="receipt"
+        )
+        monkeypatch.setattr(
+            guest_launcher,
+            "open_protected_controller",
+            lambda: nullcontext((context.storage_root.parent, profile, context)),
+        )
+
+        def read_capsule(root, original, *, authority_check):
+            assert root == context.storage_root and original == intent
+            authority_check()
+            return capsule
+
+        def execute(fence, watch, registered, frozen, **kwargs):
+            assert fence.containment is b.service
+            assert fence.request == b.request and fence.approval == approval.approval_id
+            assert (watch, registered, frozen) == (context, registration, capsule)
+            assert kwargs["attachment"] == intent and kwargs["receipt_key_id"] == "receipt"
+            return "dispatched"
+
+        monkeypatch.setattr(maintenance_watch, "reopen_source_capsule", read_capsule)
+        monkeypatch.setattr(guest_launcher, "run_enrolled_protected_gate", execute)
+
+        def launch(*, recover_attachment=False):
+            return guest_launcher.run_configured_protected_gate(
+                intent.effect_id,
+                approval.approval_id,
+                release="release-aaaaaaa",
+                command_key_id="command",
+                observation_key_id="observe",
+                start_script_digest="c" * 64,
+                boundary_check=lambda binding: None,
+                recover_attachment=recover_attachment,
+            )
+
+        assert launch() == "dispatched"
+        with pytest.raises(DomainError):
+            launch(recover_attachment=True)
+        delivery.claim(intent)
+        with pytest.raises(DomainError):
+            launch()
+        assert launch(recover_attachment=True) == "dispatched"
+        delivery.complete(intent, delivery_observation(intent))
+        bound, original, frozen = context.open_prepared_gate(
+            intent.effect_id, approval.approval_id, recover_attachment=True
+        )
+        bound.claim(original, frozen)
+        with pytest.raises(DomainError):
+            launch(recover_attachment=True)
+        return
 
     def fence():
         return GuestBootFence(
@@ -3426,7 +4475,52 @@ def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
         claim = fence().claim(intent, capsule)
         assert claim.vm_id == registration.binding.vm_id and claim.started_digest == current.digest
         assert claim.deadline < stop.deadline
-        if case == "stop_claimed":
+        if case == "restart":
+            from contextlib import nullcontext
+            from dataclasses import replace
+            from pathlib import Path
+
+            from app.validation_journal import guest_launcher, maintenance_watch
+            from app.validation_journal.maintenance_watch import MaintenanceWatchContext
+
+            context = MaintenanceWatchContext(
+                containment=b.service,
+                storage_root=Path("registered-storage"),
+                native_identity_verifier=delivery.native_verifier,
+                registration_id="enrolled-1",
+                enrollment_id="guest-test",
+                activation_digest="b" * 64,
+                authority_check=lambda: None,
+            )
+            peers = []
+
+            def reopen(original):
+                assert original == claim
+                return nullcontext(context)
+
+            def read_capsule(root, original, *, authority_check):
+                assert original == intent and root == context.storage_root
+                authority_check()
+                return capsule
+
+            def watch(pipe, fence, source, contents, original, *, ready):
+                assert source == intent and contents == capsule and original == claim
+                peers.append(fence)
+
+            monkeypatch.setattr(guest_launcher, "watch_boot", watch)
+            monkeypatch.setattr(maintenance_watch, "reopen_source_capsule", read_capsule)
+            guest_launcher._monitor(nullcontext(), None, claim.model_dump_json(), reopen)
+            (reopened,) = peers
+            assert reopened.actor.actor_id == b.actor.actor_id
+            assert reopened.request == b.request
+            assert reopened.approval == approval.approval_id
+            with pytest.raises(DomainError):
+                replace(context, activation_digest="c" * 64).reopen(claim)
+            with b.app.state.repository.session_factory.begin() as session:
+                session.get(TaskLeaseRow, b.request.task_id).lease_token = "replacement-lease"
+            with pytest.raises(DomainError):
+                context.reopen(claim)
+        elif case == "stop_claimed":
             closed = []
             monkeypatch.setattr(
                 "app.validation_journal.guest_interlock.close_start",
@@ -3676,10 +4770,12 @@ def test_independent_boot_cutoff(case):
 
 def _reopen_launcher_fixture(claim):
     """Spawn fixture. Never touches a real database, VM, or credential."""
-    from contextlib import nullcontext
+    from contextlib import contextmanager
+    from pathlib import Path
     from types import SimpleNamespace as NS
 
     from app.validation_journal.guest_boot import GuestBootFence
+    from app.validation_journal.maintenance_watch import MaintenanceWatchContext
 
     fence = object.__new__(GuestBootFence)
     fence.require_current = lambda *a: None
@@ -3689,11 +4785,34 @@ def _reopen_launcher_fixture(claim):
             raise PermissionError
 
     fence.stop_owned = stop
-    return nullcontext((fence, NS(registration=NS(binding=claim.vm_id)), None))
+    context = MaintenanceWatchContext(
+        containment=None,
+        storage_root=Path("fixture-storage"),
+        native_identity_verifier=lambda *_: None,
+        registration_id=claim.registration_id,
+        enrollment_id=claim.enrollment_id,
+        activation_digest=claim.activation_digest,
+        authority_check=lambda: None,
+    )
+
+    def resolve(self, received):
+        assert self is context and received == claim
+        return fence, NS(registration=NS(binding=claim.vm_id)), None
+
+    @contextmanager
+    def opened():
+        original = MaintenanceWatchContext.reopen
+        try:
+            MaintenanceWatchContext.reopen = resolve
+            yield context
+        finally:
+            MaintenanceWatchContext.reopen = original
+
+    return opened()
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Private Windows message pipe")
-@pytest.mark.parametrize("case", ["ok", "fail", "mismatch", "lost", "untrusted"])
+@pytest.mark.parametrize("case", ["ok", "fail", "mismatch", "lost", "untrusted", "unstaged"])
 def test_protected_single_gate_launcher(monkeypatch, case):
     from contextlib import contextmanager
     from datetime import timedelta
@@ -3723,7 +4842,21 @@ def test_protected_single_gate_launcher(monkeypatch, case):
     media = object.__new__(NativeMediaDelivery)
     result = object()
     fence.guard = lambda: None
-    fence.claim = lambda *a: claim
+    fence.enrollment, fence.activation = claim.enrollment_id, claim.activation_digest
+
+    def preflight(*args):
+        assert args[2] == "registration"
+        assert args[3:5] == (claim.enrollment_id, claim.activation_digest)
+        events.append("preflight")
+        if case == "unstaged":
+            launcher.refuse()
+
+    def issue_claim(*_):
+        events.append("claim")
+        return claim
+
+    monkeypatch.setattr(launcher, "verify_protected_start", preflight)
+    fence.claim = issue_claim
 
     @contextmanager
     def run(*a, cutoff, **kw):
@@ -3751,13 +4884,15 @@ def test_protected_single_gate_launcher(monkeypatch, case):
     fence.running_gate = run
     fence.measured = measured
     fence.delivery = media.effects = NS(exchange_started_gate=exchange)
-    monkeypatch.setattr(launcher, "sys", NS(flags=NS(isolated=case != "untrusted")))
+    monkeypatch.setattr(
+        launcher, "sys", NS(flags=NS(isolated=case != "untrusted"), modules=launcher.sys.modules)
+    )
 
     def execute():
         return launcher.run_protected_gate(
             fence,
             media,
-            None,
+            NS(registration="registration"),
             None,
             registry_root=None,
             enrollment_digest=None,
@@ -3778,10 +4913,143 @@ def test_protected_single_gate_launcher(monkeypatch, case):
             execute()
     if case == "untrusted":
         assert not events
+    elif case == "unstaged":
+        assert events == ["preflight"]
     else:
-        assert events == ["start", "exchange", "unknown" if case == "fail" else "stopped"] + (
-            ["verified"] if case in {"ok", "mismatch"} else []
+        assert events == [
+            "preflight",
+            "claim",
+            "start",
+            "exchange",
+            "unknown" if case == "fail" else "stopped",
+        ] + (["verified"] if case in {"ok", "mismatch"} else [])
+
+
+@pytest.mark.parametrize("case", ["ok", "unstaged", "unbound_monitor", "foreign", "failed"])
+def test_enrolled_gate_preserves_media_custody(monkeypatch, case):
+    from contextlib import contextmanager
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal import guest_launcher as launcher
+    from app.validation_journal.guest_boot import GuestBootFence
+    from app.validation_runner.media import NativeMediaDelivery
+    from app.validation_runner.windows_credential_store import StagedGuestChannelKeys
+
+    events = []
+    fence = object.__new__(GuestBootFence)
+    fence.enrollment, fence.activation = "enrollment", "activation"
+    fence.guard = lambda: None
+    delivery = object.__new__(NativeMediaDelivery)
+    registration, snapshot = object(), object()
+    capsule = NS(execution_plan=object())
+    intent = NS(registration=registration)
+
+    def verify_detachment(detached):
+        assert detached is intent
+        events.append("detachment acknowledged")
+
+    fence.delivery = delivery.effects = NS(require_detached=verify_detachment)
+    monkeypatch.setattr(launcher, "os", NS(name="nt"))
+    monkeypatch.setattr(launcher, "sys", NS(flags=NS(isolated=True), modules=launcher.sys.modules))
+
+    def preflight(root, enrollment, target, enrollment_id, activation, script):
+        assert args_match(root, enrollment, target, enrollment_id, activation, script)
+        events.append("preflight")
+        if case == "unstaged":
+            launcher.refuse()
+
+    def args_match(root, enrollment, target, enrollment_id, activation, script):
+        return (
+            root == "registry"
+            and enrollment == "enrollment hash"
+            and target is registration
+            and enrollment_id == "enrollment"
+            and activation == "activation"
+            and script == "start hash"
         )
+
+    @contextmanager
+    def media(root, digest, hardware, native_registration, source, plan, **kwargs):
+        assert (root, digest) == ("registry", "enrollment hash")
+        assert hardware is delivery and native_registration is registration
+        assert source is capsule and plan is capsule.execution_plan
+        assert kwargs == {
+            "image_digest": "media hash",
+            "image_byte_count": 512,
+            "authority_check": fence.guard,
+        }
+        events.append("attached")
+        yield "other" if case == "foreign" else "enrollment", intent
+        events.append("detached after verified stop")
+
+    def load_keys(root, release, *, authority_check):
+        assert (root, release) == ("registry", "release-abc1234")
+        assert authority_check is fence.guard
+        events.append("keys")
+        return StagedGuestChannelKeys(b"a" * 32, b"b" * 32, b"c" * 32)
+
+    def run(bound_fence, hardware, attached, source, **kwargs):
+        assert bound_fence is fence and hardware is delivery and attached is intent
+        assert source is capsule and kwargs["reopen_maintenance"] is _reopen_launcher_fixture
+        assert kwargs["boot_key_provider"]() == b"a" * 32
+        assert kwargs["command_key_provider"]() == b"b" * 32
+        assert kwargs["collector"].keys == {("enrollment", "observation"): b"c" * 32}
+        assert kwargs["collector"].key_provider() == b"d" * 32
+        events.append("gate")
+        if case == "failed":
+            launcher.refuse()
+        return snapshot
+
+    monkeypatch.setattr(launcher, "verify_protected_start", preflight)
+    monkeypatch.setattr(launcher, "enrolled_source_session", media)
+    monkeypatch.setattr(launcher, "run_protected_gate", run)
+    monkeypatch.setattr(launcher, "load_staged_guest_channel_keys", load_keys)
+
+    def execute():
+        return launcher.run_enrolled_protected_gate(
+            fence,
+            delivery,
+            registration,
+            capsule,
+            registry_root="registry",
+            enrollment_digest="enrollment hash",
+            start_script_digest="start hash",
+            image_digest="media hash",
+            image_byte_count=512,
+            reopen_maintenance=(lambda _: None)
+            if case == "unbound_monitor"
+            else _reopen_launcher_fixture,
+            release="release-abc1234",
+            command_key_id="command",
+            observation_key_id="observation",
+            boundary_check=lambda _: None,
+            collector_id="collector",
+            receipt_key_id="receipt",
+            receipt_key_provider=lambda: b"d" * 32,
+        )
+
+    if case == "ok":
+        assert execute() is snapshot
+    else:
+        with pytest.raises(DomainError):
+            execute()
+    assert (
+        events
+        == {
+            "ok": [
+                "preflight",
+                "keys",
+                "attached",
+                "gate",
+                "detached after verified stop",
+                "detachment acknowledged",
+            ],
+            "unstaged": ["preflight"],
+            "unbound_monitor": [],
+            "foreign": ["preflight", "keys", "attached"],
+            "failed": ["preflight", "keys", "attached", "gate"],
+        }[case]
+    )
 
 
 @pytest.mark.parametrize(

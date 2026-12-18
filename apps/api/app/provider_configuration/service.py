@@ -136,6 +136,12 @@ class ProviderConfigurationService:
                     "Refresh the current provider configuration before saving.",
                     409,
                 )
+            if existing and existing[1].integration != body.integration:
+                raise DomainError(
+                    "MODEL_CONFIGURATION_INTEGRATION_CHANGED",
+                    "Create a separate profile to use a different integration.",
+                    409,
+                )
             names = self.repository.names(session)
             settings = self.app.state.settings
             legacy = settings.parsed_free_allowances()

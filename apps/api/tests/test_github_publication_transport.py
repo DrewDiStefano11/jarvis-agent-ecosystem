@@ -3,8 +3,8 @@ import pytest
 from pydantic import SecretStr
 
 from app.core.errors import DomainError
-from app.github_publication.credentials import WindowsCredentialBroker
 from app.github_publication.transport import GitHubReader, GitHubRetry, RepositoryTarget
+from app.github_publication.windows_credential_reader import WindowsCredentialBroker
 
 TARGET = RepositoryTarget(1, "operator", "repository", "main", "codex/jarvis/")
 
