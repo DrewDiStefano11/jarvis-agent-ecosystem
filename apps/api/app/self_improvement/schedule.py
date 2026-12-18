@@ -34,6 +34,7 @@ COMMAND = "improvement.schedule"
 # Changes to capture, analysis, authority or native admission invalidate policy identity.
 POLICY_SOURCES = (
     "self_improvement/schedule.py",
+    "self_improvement/scheduled_planning.py",
     "models/improvement_schedule.py",
     "self_improvement/service.py",
     "self_improvement/repository.py",
@@ -540,6 +541,7 @@ class ImprovementScheduler:
         return ImprovementScheduleStatus(
             enabled=self.policy.enabled,
             auto_admit=self.policy.auto_admit,
+            queue_planning=self.policy.queue_planning,
             interval_seconds=self.policy.interval_seconds,
             capture_id=capture.id if capture else None,
             window_end=capture.window_end if capture else None,
