@@ -6,7 +6,7 @@ import type { ProviderProfile } from '../state/useProviderConfigurationState'
 
 const supported = new Set(['groq', 'gemini', 'openrouter'])
 
-type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void } & (
+type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void; testIntegrations?: string[] } & (
   | {
       mode?: 'screening'
       proposal: LiveScreeningApprovalProposal | null
@@ -15,7 +15,6 @@ type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void } & (
     }
   | {
       mode: 'manual'
-      manualIntegrations?: string[]
       proposal: ManualModelTestProposal | null
       result: ManualModelTestResult | null
       prepare: (input: LiveScreeningEvidenceInput & { prompt: string }) => Promise<void>
@@ -43,11 +42,10 @@ export function LiveScreeningApproval(props: ApprovalProps) {
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
   const active = useRef(false)
-  const manualIntegrations = manual ? props.manualIntegrations ?? [...supported, 'kilo'] : []
+  const testIntegrations = props.testIntegrations ?? (manual ? [...supported, 'kilo'] : [...supported])
   const eligible = profiles.filter(profile => {
     if (!profile.selected_model || profile.enabled || !profile.credential_configured) return false
-    if (!manual) return supported.has(profile.integration)
-    if (!manualIntegrations.includes(profile.integration)) return false
+    if (!testIntegrations.includes(profile.integration)) return false
     if (profile.integration === 'kilo') {
       return /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+:free$/.test(profile.selected_model) &&
         !profile.selected_model.startsWith('kilo-auto/')
@@ -152,6 +150,8 @@ export function LiveScreeningApproval(props: ApprovalProps) {
           ? 'Complete the separately approved Groq smoke test for this saved key before screening.'
           : code === 'LIVE_SCREENING_EVIDENCE_EXPIRED'
             ? 'The evidence expired. Verify the account and quota again before preparing a run.'
+            : code === 'LIVE_SCREENING_QUOTA_UNAVAILABLE'
+              ? 'The verified remaining quota must cover every request in this plan, including the model’s request weight.'
             : code === 'MANUAL_MODEL_TEST_SECRET'
               ? 'Remove credentials from the prompt.'
               : 'The server could not prepare the run. Verify the saved profile, free-tier evidence, and quota.')
@@ -185,7 +185,7 @@ export function LiveScreeningApproval(props: ApprovalProps) {
         </label>
       })}
     </fieldset>}
-    {!eligible.length ? <p>Save a credential and exact model in a disabled profile {manual ? 'that supports individual model tests' : 'for Groq, Gemini, or OpenRouter'}.</p> :
+    {!eligible.length ? <p>Save a credential and exact model in a disabled profile {manual ? 'that supports individual model tests' : 'that supports live benchmarks'}.</p> :
       <form ref={form} onSubmit={preparePlan}>
         <label>Saved provider and model
           <select required value={selected?.provider_name ?? ''} disabled={phase !== null} onChange={event => selectProfile(event.target.value)}>

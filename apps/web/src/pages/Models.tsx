@@ -834,6 +834,7 @@ export function Models() {
                 {providers.data.live_screening_available === true && (
                   <LiveScreeningApproval
                     profiles={providers.data.profiles}
+                    testIntegrations={providers.data.integrations.filter(item => item.manual_test_supported).map(item => item.id)}
                     proposal={providers.liveScreeningProposal}
                     prepare={providers.prepareLiveScreening}
                     execute={providers.executeLiveScreening}
@@ -843,7 +844,7 @@ export function Models() {
                 {providers.data.live_screening_available === true && (
                   <LiveScreeningApproval
                     mode="manual"
-                    manualIntegrations={providers.data.integrations.filter(item => item.manual_test_supported).map(item => item.id)}
+                    testIntegrations={providers.data.integrations.filter(item => item.manual_test_supported).map(item => item.id)}
                     profiles={providers.data.profiles}
                     proposal={providers.manualTestProposal}
                     result={providers.manualTestResult}

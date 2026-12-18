@@ -442,7 +442,7 @@ def test_coding_checks_reject_unsupported_expressions_and_duplicate_fields():
     ],
 )
 async def test_gated_standard_suite_through_hosted_adapters(
-    hosted, monkeypatch, integration, model, endpoint, tmp_path
+    hosted, monkeypatch, integration, model, endpoint
 ):
     from app.model_evaluation.screening_cases import SCREENING_CASES
 
@@ -927,7 +927,7 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
             denied = await client.post(
                 BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json=screening_input
             )
-            assert denied.status_code == 422
+            assert denied.json()["error"]["code"] == "LIVE_SCREENING_QUOTA_UNAVAILABLE"
             with pytest.raises(ValueError, match="invalid nonbillable allowance configuration"):
                 Settings(
                     _env_file=None, JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([evidence])
@@ -957,13 +957,10 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
             assert rejected.status_code == 422
         if invalid_changes:
             screening_input = {key: value for key, value in request.items() if key != "prompt"}
-            assert (
-                await client.post(
-                    BASE + "/benchmarks/screening/live/prepare",
-                    headers=AUTH,
-                    json=screening_input,
-                )
-            ).status_code == 422
+            denied = await client.post(
+                BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json=screening_input
+            )
+            assert denied.json()["error"]["code"] == "LIVE_SCREENING_QUOTA_UNAVAILABLE"
             with pytest.raises(ValueError, match="invalid nonbillable allowance configuration"):
                 Settings(
                     _env_file=None, JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([evidence])
@@ -1036,13 +1033,58 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
             for key, value in data.items()
             if key not in {"provider_name", "model", "response"}
         }
+        if integration != "gemini":
+            screen_path = BASE + "/benchmarks/screening/live"
+            screening_input = {key: value for key, value in request.items() if key != "prompt"}
+            screening_input["evidence"] = {
+                **evidence,
+                "account_id": "synthetic-benchmark-account",
+                "remaining_requests": 5 * evidence.get("request_weight", 1),
+            }
+            manual_request = calls.pop()
+            prepared = await client.post(
+                screen_path + "/prepare", headers=AUTH, json=screening_input
+            )
+            assert prepared.status_code == 200, prepared.text
+            proposal = prepared.json()["data"]
+            assert proposal["plan"]["maximum_requests"] == 5
+            assert proposal["plan"]["integration"] == integration
+            assert calls == []
+            screen_approval = {
+                **screening_input,
+                "run_id": proposal["plan"]["run_id"],
+                "expires_at": proposal["plan"]["expires_at"],
+                "expected_plan_hash": proposal["plan_hash"],
+                "plan_signature": proposal["plan_signature"],
+                "confirmation": "approve_exact_live_screening_at_zero_cost",
+            }
+            benchmark = await client.post(
+                screen_path + "/execute", headers=AUTH, json=screen_approval
+            )
+            assert benchmark.status_code == 200, benchmark.text
+            assert calls == proposal["plan"]["requests"], benchmark.json()["data"][
+                "failure_categories"
+            ]
+            assert len(calls) == 5
+            assert KEY not in benchmark.text
+            assert (
+                await client.post(screen_path + "/execute", headers=AUTH, json=screen_approval)
+            ).status_code == 409
+            [saved_screening] = (await client.get(screen_path + "/runs", headers=AUTH)).json()[
+                "data"
+            ]
+            assert saved_screening["integration"] == integration
+            assert saved_screening["run_id"] == screen_approval["run_id"]
+            calls[:] = [manual_request]
         secondary = await approve()
         response_status = 429
         failed = await client.post(path + "/execute", headers=AUTH, json=secondary)
         assert failed.status_code == 200, failed.text
         assert failed.json()["data"]["error_category"] == "temporary_rate_limit"
         assert len(calls) == 2
-        assert portal.app.state.live_screening_service.free.snapshot()[0]["exhausted"]
+        assert any(
+            item["exhausted"] for item in portal.app.state.live_screening_service.free.snapshot()
+        )
         final = await approve()
         exhausted = await client.post(path + "/execute", headers=AUTH, json=final)
         assert exhausted.json()["data"]["error_category"] == "hard_quota_exhausted"

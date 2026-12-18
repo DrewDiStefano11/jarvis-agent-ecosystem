@@ -62,7 +62,7 @@ export interface ScreeningComparison {
 export interface LiveScreeningSummary {
   run_id: string
   provider_name: string
-  integration: 'groq' | 'gemini' | 'openrouter'
+  integration: 'groq' | 'gemini' | 'openrouter' | 'kilo' | 'typhoon' | 'cohere' | 'aihubmix'
   model: string
   dataset_version: string
   scoring_version: string

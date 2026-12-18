@@ -125,7 +125,13 @@ class PrepareLiveScreening(BaseModel):
 
     provider_name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,120}$")
     expected_revision: int = Field(ge=1, strict=True)
-    evidence: FreeAllowance = Field(repr=False)
+    evidence: (
+        FreeAllowance
+        | KiloManualAllowance
+        | TyphoonManualAllowance
+        | CohereManualAllowance
+        | AIHubMixManualAllowance
+    ) = Field(discriminator="integration", repr=False)
     openrouter_byok_disabled: StrictBool | None = None
     paid_ceiling_usd: Literal[0] = 0
 
@@ -134,7 +140,7 @@ class LiveScreeningPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     run_id: UUID
     provider_name: str
-    integration: Literal["groq", "gemini", "openrouter"]
+    integration: Literal["groq", "gemini", "openrouter"] | ManualOnlyIntegration
     model: str
     endpoint: str
     expires_at: AwareDatetime
@@ -179,7 +185,7 @@ LiveScreeningState = Literal["running", "completed", "partial", "interrupted"]
 class LiveScreeningSummary(BaseModel):
     run_id: UUID
     provider_name: str
-    integration: Literal["groq", "gemini", "openrouter"]
+    integration: Literal["groq", "gemini", "openrouter"] | ManualOnlyIntegration
     model: str
     dataset_version: str
     scoring_version: str
@@ -195,13 +201,6 @@ class LiveScreeningRecord(BaseModel):
 
 
 class PrepareManualModelTest(PrepareLiveScreening):
-    evidence: (
-        FreeAllowance
-        | KiloManualAllowance
-        | TyphoonManualAllowance
-        | CohereManualAllowance
-        | AIHubMixManualAllowance
-    ) = Field(discriminator="integration", repr=False)
     prompt: str = Field(min_length=1, max_length=2000, repr=False)
 
     @model_validator(mode="after")
