@@ -9,8 +9,8 @@ from urllib.parse import quote
 import httpx
 
 from app.core.errors import DomainError
-from app.github_publication.credentials import CredentialBroker
 from app.github_publication.reviewer_app import ReviewerApp
+from app.github_publication.windows_credential_reader import CredentialBroker
 
 
 @dataclass(frozen=True)

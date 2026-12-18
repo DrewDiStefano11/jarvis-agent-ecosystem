@@ -33,12 +33,13 @@ class NativeValidationTransfer:
     """
 
     def __init__(self, *, journal_service, reader):
+        from app.development_agent.native_validation import QueuedCommitStateReader
         from app.self_build.native_validation_state import NativeValidationStateReader
         from app.validation_journal.service import ValidationJournalService
 
         if (
             type(journal_service) is not ValidationJournalService
-            or type(reader) is not NativeValidationStateReader
+            or type(reader) not in {NativeValidationStateReader, QueuedCommitStateReader}
             or journal_service.state_reader is not reader
             or journal_service.app is not reader.service.app
             or journal_service.workspace is not reader.service.preparation.workspace
@@ -82,13 +83,12 @@ class NativeValidationTransfer:
                 owner.lease_fingerprint,
             ):
                 refuse()
-            native_command = self.reader.command_for_workspace(row, session)
+            native_command = self.reader.source_command(actor, row, session)
             repository_id = row.repository_id
             policy = self.journal.workspace.policies.get(repository_id).checked()
         root = Path(policy.worktree_root) / workspace_id
 
-        def measured(state, history, preview, native_guard):
-            lineage = history.current.plan.preparation.plan.proposal.lineage
+        def measured(state, lineage, native_inventory, native_guard):
             if state != plan.code_state or (
                 lineage.actor_id,
                 lineage.runtime_run_id,
@@ -103,7 +103,7 @@ class NativeValidationTransfer:
                     content_digest=item.identity.sha256,
                     byte_count=item.identity.byte_count,
                 )
-                for item in history.source_snapshot.current_inventory
+                for item in native_inventory
             )
             inventory = digest([item.model_dump(mode="json") for item in files])
             capsule = build_capsule(
@@ -136,7 +136,7 @@ class NativeValidationTransfer:
             native_guard()
             return capsule, payload
 
-        result = self.reader.capture(actor, workspace_id, native_command, finalize=measured)
+        result = self.reader.capture_source(actor, workspace_id, native_command, finalize=measured)
         # No data leaves this composer unless original validation approval,
         # current source, lease/attempt/stop and native acknowledgement still hold.
         self.journal.acknowledge(actor, workspace_id, request, snapshot)

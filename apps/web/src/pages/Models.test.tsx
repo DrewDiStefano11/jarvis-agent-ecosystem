@@ -7,7 +7,10 @@ vi.mock('../state/AppStore', () => ({ useAppStore: vi.fn() }))
 const providers = {
   setActive: vi.fn(), configureOperator: vi.fn(), saveProvider: vi.fn(), refreshProviders: vi.fn(),
   loading: false, error: null,
-  data: { profiles: [], execution_mode: 'disabled', cloud_execution_enabled: false, credential_storage: 'windows_dpapi' },
+  data: { integrations: [
+    { id: 'groq', label: 'Groq', metadata_check: 'credentialed', inference_supported: true },
+    { id: 'sentio_gate', label: 'Sentio Gate', metadata_check: 'credentialed', inference_supported: false },
+  ], profiles: [], execution_mode: 'disabled', cloud_execution_enabled: false, credential_storage: 'windows_dpapi' },
 }
 
 beforeEach(() => {
@@ -50,6 +53,18 @@ describe('AI provider configuration', () => {
     expect(document.body.textContent).not.toContain('gsk_synthetic_secret_for_form')
     expect(providers.configureOperator).not.toHaveBeenCalled()
     await screen.findByText(/Provider saved/)
+  })
+
+  it('uses the server catalog and saves a credential without guessing a model', async () => {
+    render(<Models />)
+    fireEvent.change(screen.getByLabelText('Integration'), { target: { value: 'sentio_gate' } })
+    const key = screen.getByLabelText('API key') as HTMLInputElement
+    fireEvent.change(key, { target: { value: 'synthetic-form-input' } })
+    fireEvent.submit(key.form!)
+    await waitFor(() => expect(providers.saveProvider).toHaveBeenCalledWith(expect.objectContaining({
+      provider_name: 'sentio_gate', integration: 'sentio_gate', selected_model: '', enabled: false,
+    })))
+    expect(key.value).toBe('')
   })
 
   it('does not echo secret-bearing request errors', async () => {
