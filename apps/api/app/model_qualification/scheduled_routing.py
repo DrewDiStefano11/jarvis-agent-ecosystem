@@ -207,23 +207,29 @@ async def _matches_installed_model(profile, router, provider_name, model):
     )
 
 
-async def verify_planner_dispatch(settings, router, provider_name, model, profile_hash=None):
+def _planner_dispatch_pin(settings, profile_hash):
     policy = settings.improvement_schedule_policy
     if policy.planner_profile_pool:
-        if profile_hash not in policy.planner_profile_pool:
-            raise planner_unavailable()
-        profile = _load_profile(
-            settings, profile_hash, QualificationRole.PLANNER, planner_unavailable
-        )
-    else:
-        if profile_hash is not None:
-            raise planner_unavailable()
-        profile = load_qualified_planner(settings, policy)
+        if profile_hash in policy.planner_profile_pool:
+            return profile_hash
+    elif profile_hash is None:
+        return policy.planner_profile_sha256
+    raise planner_unavailable()
+
+
+async def verify_planner_dispatch(settings, router, provider_name, model, profile_hash=None):
+    pin = _planner_dispatch_pin(settings, profile_hash)
+    profile = _load_profile(settings, pin, QualificationRole.PLANNER, planner_unavailable)
     if not await _matches_installed_model(profile, router, provider_name, model):
         raise planner_unavailable()
+    # A model catalog lookup may outlive an operator pin or approval.
+    if _planner_dispatch_pin(settings, profile_hash) != pin:
+        raise planner_unavailable()
+    _load_profile(settings, pin, QualificationRole.PLANNER, planner_unavailable)
 
 
 async def verify_coding_dispatch(settings, router, limits, provider_name, model):
     profile = load_qualified_coder(settings, limits)
     if not await _matches_installed_model(profile, router, provider_name, model):
         raise coding_unavailable()
+    load_qualified_coder(settings, limits)

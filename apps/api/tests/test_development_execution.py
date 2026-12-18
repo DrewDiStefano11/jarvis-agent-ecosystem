@@ -1799,19 +1799,36 @@ async def fixture_coding_profile(app, target, manifest, *, model="coding-model")
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
-async def test_changed_coding_manifest_blocks_physical_development_request(
-    development, monkeypatch
+@pytest.mark.parametrize("defect", ["changed_manifest", "revoked_approval"])
+async def test_changed_coding_manifest_or_revocation_blocks_physical_development_request(
+    development, monkeypatch, defect
 ):
+    from app.model_providers.ollama import OllamaProvider
     from app.models.development_dispatch import DevelopmentLimits
 
     app, actor, operator, authority, _, target, _, context = development
     endpoint = "http://127.0.0.1:11434"
     profile_sha = await fixture_coding_profile(app, target, "c" * 64)
+    profile_path = target.parent.parent / "model-qualification" / f"{profile_sha}.json"
+    if defect == "revoked_approval":
+        approved = profile_path.parent / "approved" / "coding" / profile_path.name
+        approved.parent.mkdir(parents=True)
+        profile_path.rename(approved)
+        read_digest = OllamaProvider.local_model_digest
+
+        async def revoke_during_lookup(provider, model):
+            manifest = await read_digest(provider, model)
+            approved.unlink()
+            return manifest
+
+        monkeypatch.setattr(OllamaProvider, "local_model_digest", revoke_during_lookup)
+
     monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
 
     def catalog(request):
         assert request.method == "GET" and request.url.path == "/api/tags"
-        return httpx.Response(200, json={"models": [{"name": "coding-model", "digest": "d" * 64}]})
+        manifest = "d" * 64 if defect == "changed_manifest" else "c" * 64
+        return httpx.Response(200, json={"models": [{"name": "coding-model", "digest": manifest}]})
 
     async with httpx.AsyncClient(
         base_url=endpoint, transport=httpx.MockTransport(catalog), trust_env=False

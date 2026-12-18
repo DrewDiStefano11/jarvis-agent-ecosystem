@@ -589,9 +589,15 @@ async def test_local_qualification_review_is_exact_redacted_and_operator_scoped(
         local_router = SimpleNamespace(registry={"ollama": model})
         monkeypatch.setattr(app.state, "model_router", local_router)
         manifest = "a" * 64
+        revoke = None
+        approved = folder / "approved" / "planner" / f"{digest}.json"
 
         async def installed(name):
             assert name == "fixture-model"
+            if revoke == "profile":
+                approved.unlink()
+            elif revoke == "pin":
+                app.state.settings.improvement_schedule_json = "{}"
             return manifest
 
         monkeypatch.setattr(model, "local_model_digest", installed)
@@ -619,6 +625,21 @@ async def test_local_qualification_review_is_exact_redacted_and_operator_scoped(
         assert not granted.json()["data"]["roles"][1]["role_approved"]
         assert (await client.get(path, headers=headers)).json() == granted.json()
         await verify_planner_dispatch(app.state.settings, local_router, "ollama", "fixture-model")
+        revoke = "pin"
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )
+        app.state.settings.improvement_schedule_json = json.dumps(
+            {"planner_profile_sha256": digest}
+        )
+        revoke = "profile"
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )
+        revoke = None
+        assert (await client.post(grant_path, headers=headers, json=body)).status_code == 200
         manifest = "b" * 64
         with pytest.raises(DomainError, match="operator-pinned"):
             await verify_planner_dispatch(

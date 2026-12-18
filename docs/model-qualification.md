@@ -554,6 +554,7 @@ review its evidence, and use its exact SHA-256 and the existing
 directory. Existing planner profiles must be refreshed for suite 1.3 before new
 scheduled inference. The dispatcher checks the approved provider and model,
 current suite and policy, and installed Ollama manifest before a request.
+It rechecks the exact role approval and planner pin after the Ollama metadata lookup.
 Source mutation and publication still have their own independent approvals.
 
 In the local Resources settings, enter the saved profile SHA-256 under
