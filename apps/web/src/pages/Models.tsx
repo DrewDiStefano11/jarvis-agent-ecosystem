@@ -716,7 +716,7 @@ export function Models() {
                   <section className="panel" aria-label="Execution configuration">
                     <h2>Execution configuration</h2>
                     <p>Mode: {providers.data.execution_mode}. Hosted execution: {providers.data.cloud_execution_enabled ? 'activated' : 'inactive'}.</p>
-                    <p>Credential storage: {providers.data.credential_storage === 'temporary_encrypted' ? 'Temporary server-side encryption' : providers.data.credential_storage === 'windows_dpapi' ? 'Windows user-bound encryption' : 'unavailable on this platform'}.</p>
+                    <p>Credential storage: {providers.data.credential_storage === 'temporary_encrypted' ? 'Temporary server-side encryption' : providers.data.credential_storage === 'persistent_encrypted' ? 'Persistent server-side encryption' : providers.data.credential_storage === 'windows_dpapi' ? 'Windows user-bound encryption' : 'unavailable on this platform'}.</p>
                     {providers.data.credential_expires_at && <p>Credential session expires {new Date(providers.data.credential_expires_at).toLocaleString()}.</p>}
                     <p>Saving settings makes no inference requests. Account quota and a free label do not establish nonbillable eligibility.</p>
                   </section>
@@ -747,6 +747,18 @@ export function Models() {
                             <p role="status">
                               Model metadata: {providers.metadata.state.replaceAll('_', ' ')}. Selected model available: {providers.metadata.exact_model_available === null ? 'unknown' : providers.metadata.exact_model_available ? 'yes' : 'no'}. Inference and nonbillable eligibility require separate verification.
                             </p>
+                            {providers.metadata.state === 'authentication_failed' && <p>
+                              {integration?.label ?? profile.integration} rejected the saved credential. Check its model access or replace it.
+                            </p>}
+                            {providers.metadata.state === 'rate_limited' && <p>
+                              {integration?.label ?? profile.integration} rate-limited the metadata request. Try again after its reset window.
+                            </p>}
+                            {providers.metadata.state === 'invalid_catalog' && <p>
+                              {integration?.label ?? profile.integration} returned a catalog that Resources could not validate.
+                            </p>}
+                            {providers.metadata.state === 'unavailable' && <p>
+                              Check {integration?.label ?? profile.integration} availability and try the metadata check again.
+                            </p>}
                             {typeof providers.metadata.credential_authenticated === 'boolean' && (
                               <p>Credential authentication: {providers.metadata.credential_authenticated ? 'verified' : 'failed'}.</p>
                             )}
@@ -775,7 +787,7 @@ export function Models() {
                 <section className="panel" aria-label="Zero-cost and credential boundary">
                   <h2>Zero-Cost &amp; Credential Boundary</h2>
                   <p><strong>Cost limit:</strong> {hostedResources ? 'One explicitly approved Groq smoke request with a $0 paid ceiling.' : '$0.00 / mo hard enforcement — paid inference and billing upgrades remain locked off across all providers.'}</p>
-                  <p><strong>Credential storage:</strong> {hostedResources ? 'Sign in to configure temporary, encrypted provider credentials.' : 'The local host protects provider keys with Windows DPAPI.'}</p>
+                  <p><strong>Credential storage:</strong> {hostedResources ? 'The authenticated Resources service encrypts saved provider credentials.' : 'The local host protects provider keys with Windows DPAPI.'}</p>
                   <p><strong>Activation safety:</strong> Saving a provider profile never triggers inference. Hosted execution stays inactive until independently verified free-tier evidence and explicit approval of the exact one-request plan.</p>
                 </section>
               </div>
@@ -823,6 +835,17 @@ export function Models() {
                     prepare={providers.prepareLiveScreening}
                     execute={providers.executeLiveScreening}
                     discard={providers.discardLiveProposal}
+                  />
+                )}
+                {providers.data.live_screening_available === true && (
+                  <LiveScreeningApproval
+                    mode="manual"
+                    profiles={providers.data.profiles}
+                    proposal={providers.manualTestProposal}
+                    result={providers.manualTestResult}
+                    prepare={providers.prepareManualTest}
+                    execute={providers.executeManualTest}
+                    discard={providers.discardManualTest}
                   />
                 )}
                 <LiveScreeningHistory

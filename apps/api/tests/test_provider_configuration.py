@@ -521,6 +521,46 @@ async def test_openrouter_checks_current_key_and_exact_model_separately(
     assert not app.state.settings.verified_cloud_execution_allowed
 
 
+async def test_openrouter_discovers_free_variants_without_a_selected_model(profile_app):
+    import httpx
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    service.save(
+        actor, draft(provider_name="openrouter", integration="openrouter", selected_model="")
+    )
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        assert request.method == "GET" and request.url.host == "openrouter.ai"
+        if request.url.path == "/api/v1/key":
+            return httpx.Response(200, json={"data": {"is_free_tier": True, "usage": 0}})
+        assert request.url.path == "/api/v1/models"
+        assert request.url.params["output_modalities"] == "text"
+        assert request.url.params["max_price"] == "0"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "vendor/fixture:free"},
+                    {"id": "vendor/other"},
+                    {"id": "openrouter/free"},
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await check_profile_metadata(service, actor, "openrouter", 1, client=client)
+    assert paths == ["/api/v1/key", "/api/v1/models"]
+    assert result.models == ["vendor/fixture:free"]
+    assert result.credential_authenticated is True and result.exact_model_available is None
+    assert not service.list(actor)[0].enabled
+    assert not app.state.settings.verified_cloud_execution_allowed
+
+
 async def test_openrouter_rotation_between_reads_stops_model_lookup(profile_app):
     import httpx
 

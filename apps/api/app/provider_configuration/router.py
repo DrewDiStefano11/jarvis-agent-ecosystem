@@ -28,11 +28,15 @@ from app.models.provider_configuration import (
 )
 from app.models.screening_benchmark import (
     ExecuteLiveScreening,
+    ExecuteManualModelTest,
     LiveScreeningRecord,
     LiveScreeningResult,
     LiveScreeningSummary,
+    ManualModelTestResult,
     PreparedLiveScreening,
+    PreparedManualModelTest,
     PrepareLiveScreening,
+    PrepareManualModelTest,
     ScreeningComparison,
     ScreeningConfig,
     ScreeningRunSummary,
@@ -224,6 +228,24 @@ async def execute_live_screening(
     return TypedApiResponse(data=await live_screening_service(request).execute(actor, body))
 
 
+@configuration_routes.post(
+    "/benchmarks/manual/prepare", response_model=TypedApiResponse[PreparedManualModelTest]
+)
+def prepare_manual_model_test(
+    body: PrepareManualModelTest, request: Request, actor: ConfigurationActor
+):
+    return TypedApiResponse(data=live_screening_service(request).prepare_manual(actor, body))
+
+
+@configuration_routes.post(
+    "/benchmarks/manual/execute", response_model=TypedApiResponse[ManualModelTestResult]
+)
+async def execute_manual_model_test(
+    body: ExecuteManualModelTest, request: Request, actor: ConfigurationActor
+):
+    return TypedApiResponse(data=await live_screening_service(request).execute_manual(actor, body))
+
+
 @configuration_routes.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])
 def list_profiles(request: Request, actor: ConfigurationActor):
     from app.provider_configuration.metadata import supported_integrations
@@ -240,7 +262,7 @@ def list_profiles(request: Request, actor: ConfigurationActor):
             live_screening_available=getattr(request.app.state, "live_screening_service", None)
             is not None,
             credential_storage=(
-                "temporary_encrypted"
+                vault.storage
                 if vault is not None
                 else "windows_dpapi"
                 if os.name == "nt"

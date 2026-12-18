@@ -133,7 +133,11 @@ async def _metadata_response(
 
 
 async def _catalog(client, credential, endpoint, integration):
-    max_bytes = 1048576 if integration in _PUBLIC_CATALOGS or integration == "novita" else 262144
+    allows_larger_listing = integration in _PUBLIC_CATALOGS or integration in {
+        "novita",
+        "openrouter",
+    }
+    max_bytes = 1048576 if allows_larger_listing else 262144
     status, payload = await _metadata_response(
         client,
         credential,
@@ -184,6 +188,25 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
     result = {"state": "unavailable", "credential_authenticated": True}
     if type(usage) in (int, float) and 0 <= usage <= 10**12 and isfinite(usage):
         result["provider_key_usage_usd"] = usage
+
+    if not selected_model:
+        recheck()
+        try:
+            state, models, _ = await _catalog(
+                client,
+                credential,
+                "https://openrouter.ai/api/v1/models?output_modalities=text&max_price=0",
+                "openrouter",
+            )
+        except httpx.HTTPError:
+            return result
+        except (ValueError, RecursionError):
+            return {**result, "state": "invalid_catalog"}
+        return {
+            **result,
+            "state": state,
+            "models": [model for model in models if model.endswith(":free")][:256],
+        }
 
     # Only canonical author/slug paths are accepted. The API may resolve an alias,
     # but an alias response cannot establish that the configured ID was returned.

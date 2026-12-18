@@ -128,3 +128,19 @@ export interface LiveScreeningRecord {
     failure_categories: Partial<Record<string, string>>
   } | null
 }
+
+export type ManualModelTestProposal = {
+  plan: Omit<LiveScreeningApprovalProposal['plan'], 'requests' | 'dataset_version' | 'scoring_version'>
+  plan_hash: string
+}
+
+export interface ManualModelTestResult {
+  provider_name: string
+  model: string
+  response: string | null
+  latency_ms: number
+  input_tokens: number | null
+  output_tokens: number | null
+  usage_quality: string
+  error_category: string | null
+}

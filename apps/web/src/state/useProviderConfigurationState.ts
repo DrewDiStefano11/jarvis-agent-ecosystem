@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
-import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, LiveScreeningRecord, LiveScreeningSummary, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
+import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, LiveScreeningRecord, LiveScreeningSummary, ManualModelTestProposal, ManualModelTestResult, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
 import { hostedResources, setResourcesToken } from '../api/resourcesSession'
 
 const liveScreeningPath = '/api/model-configuration/benchmarks/screening/live'
+const manualTestPath = '/api/model-configuration/benchmarks/manual'
+type ManualTestInput = LiveScreeningEvidenceInput & { prompt: string }
+type SignedManualProposal = ManualModelTestProposal & { plan_signature: string }
 const liveScreeningRunsPath = liveScreeningPath + '/runs'
 type SignedScreeningProposal = LiveScreeningApprovalProposal & { plan_signature: string }
 const screeningPath = '/api/model-configuration/benchmarks/screening/fixtures'
@@ -23,7 +26,7 @@ export interface ProviderProfile {
 }
 export interface ProviderConfiguration {
   integrations: ProviderIntegration[]; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
-  cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'temporary_encrypted' | 'unavailable'
+  cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'temporary_encrypted' | 'persistent_encrypted' | 'unavailable'
   live_screening_available?: boolean
   credential_expires_at?: string | null
 }
@@ -70,6 +73,12 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     actorId: string; proposal: LiveScreeningApprovalProposal; revision: number
   } | null>(null)
   const signedProposal = useRef<{ actorId: string; approval: SignedScreeningProposal; revision: number } | null>(null)
+  const manualApproval = useRef<SignedManualProposal | null>(null)
+  const manualTicket = useRef(0)
+  const [manualProjection, setManualProjection] = useState<{
+    actorId: string; proposal: ManualModelTestProposal; revision: number
+  } | null>(null)
+  const [manualResponse, setManualResponse] = useState<{ actorId: string; result: ManualModelTestResult } | null>(null)
   const liveProposalTicket = useRef(0)
   const liveHistoryTicket = useRef(0)
   const liveReportTicket = useRef(0)
@@ -107,6 +116,10 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     }
   }, [])
   const signOutHosted = useCallback(() => {
+    manualTicket.current += 1
+    manualApproval.current = null
+    setManualProjection(null)
+    setManualResponse(null)
     generation.current += 1
     currentActor.current = ''
     setResourcesToken('')
@@ -305,6 +318,51 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
       }
     }
   }, [actorId, discardLiveProposal, openLiveScreening, refreshLiveScreening])
+  const discardManualTest = useCallback(() => {
+    manualTicket.current += 1
+    manualApproval.current = null
+    setManualProjection(null)
+    setManualResponse(null)
+  }, [])
+  const prepareManualTest = useCallback(async (body: ManualTestInput) => {
+    if (!actorId || currentActor.current !== actorId) throw new Error('Operator changed')
+    discardManualTest()
+    const ticket = manualTicket.current
+    const approval = await request<SignedManualProposal>(manualTestPath + '/prepare', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
+    })
+    if (ticket !== manualTicket.current || currentActor.current !== actorId) return
+    manualApproval.current = approval
+    setManualProjection({ actorId, proposal: { plan: approval.plan, plan_hash: approval.plan_hash }, revision: body.expected_revision })
+  }, [actorId, discardManualTest])
+  const manualTestProposal = manualProjection?.actorId === actorId && projection.actorId === actorId &&
+    projection.data?.live_screening_available && projection.data.profiles.some(profile =>
+      !profile.enabled && profile.credential_configured && profile.revision === manualProjection.revision &&
+      profile.provider_name === manualProjection.proposal.plan.provider_name &&
+      profile.selected_model === manualProjection.proposal.plan.model)
+    ? manualProjection.proposal : null
+  const executeManualTest = useCallback(async (hash: string, body: ManualTestInput) => {
+    const approval = manualApproval.current
+    if (!actorId || currentActor.current !== actorId || !manualTestProposal ||
+        !approval || hash !== approval.plan_hash || hash !== manualTestProposal.plan_hash ||
+        body.provider_name !== approval.plan.provider_name ||
+        body.expected_revision !== manualProjection?.revision ||
+        Date.now() >= Date.parse(approval.plan.expires_at)) {
+      throw new Error('Review a current model test plan first')
+    }
+    discardManualTest()
+    const ticket = manualTicket.current
+    const result = await request<ManualModelTestResult>(manualTestPath + '/execute', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({
+        ...body, run_id: approval.plan.run_id, expires_at: approval.plan.expires_at,
+        expected_plan_hash: hash, plan_signature: approval.plan_signature,
+        confirmation: 'approve_exact_manual_model_test_at_zero_cost',
+      }),
+    })
+    if (ticket === manualTicket.current && currentActor.current === actorId) {
+      setManualResponse({ actorId, result })
+    }
+  }, [actorId, discardManualTest, manualProjection, manualTestProposal])
   const visibleLiveProposal = liveProposal?.actorId === actorId && projection.actorId === actorId &&
     projection.data?.live_screening_available && projection.data.profiles.some(profile =>
       !profile.enabled && profile.credential_configured &&
@@ -322,6 +380,9 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     refreshLiveScreening, openLiveScreening,
     liveScreeningProposal: visibleLiveProposal,
     prepareLiveScreening, executeLiveScreening, discardLiveProposal,
+    manualTestProposal, prepareManualTest, executeManualTest, discardManualTest,
+    manualTestResult: manualResponse?.actorId === actorId && projection.actorId === actorId
+      ? manualResponse.result : null,
     screeningRuns: screeningHistory?.actorId === actorId ? screeningHistory.runs : null,
     screeningHistoryUnavailable: screeningHistory?.actorId === actorId && screeningHistory.unavailable,
     screeningComparison: screening?.actorId === actorId ? screening.result : null,

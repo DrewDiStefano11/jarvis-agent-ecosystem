@@ -18,7 +18,10 @@ from app.models.provider_configuration import HostedIntegration
 from app.provider_configuration.provisioning import configure_model_operator
 from app.provider_configuration.render_resources import build_resources_deployment
 from app.provider_configuration.service import ProviderConfigurationService
-from app.provider_configuration.temporary_vault import TemporaryCredentialVault
+from app.provider_configuration.temporary_vault import (
+    ResourcesCredentialVault,
+    TemporaryCredentialVault,
+)
 from tests.test_provider_configuration import database_url, draft
 
 ORIGIN = "https://resources-fixture.onrender.com"
@@ -106,6 +109,9 @@ async def test_only_authenticated_resources_are_mounted_and_native_boundary_surv
         assert (await client.post(BASE + "/setup", headers=AUTH, json={})).status_code == 404
         assert (
             await client.post(BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json={})
+        ).status_code == 404
+        assert (
+            await client.post(BASE + "/benchmarks/manual/prepare", headers=AUTH, json={})
         ).status_code == 404
         assert (await client.get(BASE + "/benchmarks/screening/live/runs")).status_code == 401
         empty = await client.get(BASE + "/benchmarks/screening/live/runs", headers=AUTH)
@@ -794,3 +800,193 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert revoked.json()["error"]["code"] == "LIVE_SCREENING_BINDING_CHANGED"
         assert len(calls) == before + 6
         assert not core.state.settings.verified_cloud_execution_allowed
+
+
+@pytest.mark.parametrize("hosted", [True], indirect=True)
+async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacity(
+    hosted, monkeypatch
+):
+    core, portal, _ = hosted
+    monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
+    model = "gemini-fixture"
+    calls = []
+    response_status = 200
+
+    async def intercepted(self, outgoing):
+        assert (
+            str(outgoing.url)
+            == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        assert outgoing.headers["Authorization"] == "Bearer " + KEY
+        calls.append(json.loads(outgoing.content))
+        return httpx.Response(
+            response_status,
+            json={
+                "model": model,
+                "choices": [{"finish_reason": "stop", "message": {"content": "Fixture answer"}}],
+                "usage": {"prompt_tokens": 6, "completion_tokens": 2, "total_tokens": 8},
+            },
+            request=outgoing,
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercepted)
+    path = BASE + "/benchmarks/manual"
+    now = datetime.now(UTC)
+    until = (now + timedelta(minutes=10)).isoformat()
+    evidence = {
+        "provider": "gemini",
+        "integration": "gemini",
+        "models": [model],
+        "account_id": "synthetic-account",
+        "shared_bucket": "resources-screening:gemini",
+        "credential_env": "UNUSED_FIXTURE_KEY",
+        "credential_fingerprint": sha256(KEY.encode()).hexdigest(),
+        "evidence_reference": "fixture://synthetic-account",
+        "verified_at": now.isoformat(),
+        "valid_until": until,
+        "nonbillable": True,
+        "billing_enabled": False,
+        "credit_consumption": False,
+        "automatic_recharge": False,
+        "window_start": (now - timedelta(minutes=1)).isoformat(),
+        "resets_at": until,
+        "remaining_requests": 2,
+    }
+    request = {
+        "provider_name": "gemini",
+        "expected_revision": 1,
+        "evidence": evidence,
+        "prompt": "Reply with a short greeting.",
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+    ) as client:
+        profile = draft(
+            provider_name="gemini",
+            integration="gemini",
+            selected_model=model,
+            api_key=KEY,
+        ).model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
+        assert (
+            await client.post(BASE + "/profiles", headers=AUTH, json=profile)
+        ).status_code == 200
+        assert (
+            await client.post(path + "/prepare", headers={"Origin": ORIGIN}, json=request)
+        ).status_code == 401
+        unknown = {**evidence, "remaining_requests": 0}
+        assert (
+            await client.post(
+                path + "/prepare", headers=AUTH, json={**request, "evidence": unknown}
+            )
+        ).status_code in {409, 422}
+        paid = {**evidence, "billing_enabled": True}
+        assert (
+            await client.post(path + "/prepare", headers=AUTH, json={**request, "evidence": paid})
+        ).status_code in {409, 422}
+        secret = await client.post(path + "/prepare", headers=AUTH, json={**request, "prompt": KEY})
+        assert secret.status_code == 422
+        assert KEY not in secret.text
+
+        async def approve():
+            prepared = await client.post(path + "/prepare", headers=AUTH, json=request)
+            assert prepared.status_code == 200, prepared.text
+            assert request["prompt"] not in prepared.text and KEY not in prepared.text
+            assert prepared.headers["cache-control"] == "no-store"
+            data = prepared.json()["data"]
+            assert data["plan"]["maximum_requests"] == 1
+            return {
+                **request,
+                "run_id": data["plan"]["run_id"],
+                "expires_at": data["plan"]["expires_at"],
+                "expected_plan_hash": data["plan_hash"],
+                "plan_signature": data["plan_signature"],
+                "confirmation": "approve_exact_manual_model_test_at_zero_cost",
+            }
+
+        approved = await approve()
+        changed = await client.post(
+            path + "/execute",
+            headers=AUTH,
+            json={**approved, "prompt": "Different prompt"},
+        )
+        assert changed.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
+        assert calls == []
+        finished = await client.post(path + "/execute", headers=AUTH, json=approved)
+        assert finished.status_code == 200, finished.text
+        assert KEY not in finished.text and approved["plan_signature"] not in finished.text
+        data = finished.json()["data"]
+        assert data["response"] == "Fixture answer"
+        assert data["latency_ms"] >= 0
+        assert (data["input_tokens"], data["output_tokens"]) == (6, 2)
+        assert calls[0]["messages"] == [{"role": "user", "content": request["prompt"]}]
+        assert "tools" not in calls[0]
+        assert calls[0]["max_tokens"] == 256
+        assert (
+            await client.post(path + "/execute", headers=AUTH, json=approved)
+        ).status_code == 409
+        assert len(calls) == 1
+        secondary = await approve()
+        response_status = 429
+        failed = await client.post(path + "/execute", headers=AUTH, json=secondary)
+        assert failed.status_code == 200, failed.text
+        assert failed.json()["data"]["error_category"] == "temporary_rate_limit"
+        assert len(calls) == 2
+        assert portal.app.state.live_screening_service.free.snapshot()[0]["exhausted"]
+        final = await approve()
+        exhausted = await client.post(path + "/execute", headers=AUTH, json=final)
+        assert exhausted.json()["data"]["error_category"] == "hard_quota_exhausted"
+        assert len(calls) == 2
+
+
+async def test_persistent_resources_credentials_survive_restarts_and_removal(tmp_path):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    assets = tmp_path / "web"
+    (assets / "assets").mkdir(parents=True)
+    (assets / "index.html").write_text("<title>Resources</title>", encoding="utf-8")
+    database = database_url(tmp_path / "resources.db")
+    storage_key = AESGCM.generate_key(bit_length=256)
+    for revision in range(3):
+        core = create_app(database_url=database)
+        vault = ResourcesCredentialVault(storage_key=storage_key)
+        try:
+            portal = build_resources_deployment(core, assets, ORIGIN, OPERATOR, vault)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+            ) as client:
+                info = (await client.get(BASE + "/profiles", headers=AUTH)).json()["data"]
+                assert info["credential_storage"] == "persistent_encrypted"
+                assert info["credential_expires_at"] is None
+                if revision == 0:
+                    payload = draft(
+                        provider_name="typhoon",
+                        integration="typhoon",
+                        selected_model="",
+                        api_key=KEY,
+                    ).model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
+                    saved = await client.post(BASE + "/profiles", headers=AUTH, json=payload)
+                    assert saved.status_code == 200, saved.text
+                    assert KEY not in saved.text
+                elif revision == 1:
+                    [profile] = info["profiles"]
+                    assert profile["credential_configured"]
+                    assert profile["credential_fingerprint"] == sha256(KEY.encode()).hexdigest()
+                    payload = draft(
+                        provider_name="typhoon",
+                        integration="typhoon",
+                        selected_model="",
+                        expected_revision=1,
+                        api_key=None,
+                        clear_credential=True,
+                    ).model_dump(mode="json")
+                    removed = await client.post(BASE + "/profiles", headers=AUTH, json=payload)
+                    assert removed.status_code == 200, removed.text
+                    assert not removed.json()["data"]["credential_configured"]
+                else:
+                    [profile] = info["profiles"]
+                    assert not profile["credential_configured"] and profile["revision"] == 2
+        finally:
+            vault.close()
+            core.state.engine.dispose()
+    assert KEY.encode() not in (tmp_path / "resources.db").read_bytes()

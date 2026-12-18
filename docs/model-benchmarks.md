@@ -20,3 +20,18 @@ Use **Export JSON** for the full result projection or **Export CSV** for summary
 - The evaluator under `app/model_evaluation` already provides deterministic fixtures, local-only model routing, comparison and reports. This first smoke result reuses native Groq dispatch instead of admitting cloud providers into the local evaluator. Screening, multi-model comparison and tool-assisted evaluation have no measured results yet.
 
 [Groq organization limits](https://console.groq.com/settings/organization/limits) · [Groq rate limit documentation](https://console.groq.com/docs/rate-limits)
+
+
+## Test an individual model
+
+Resources offers an individual prompt alongside the standardized screenings.
+Choose a saved disabled Groq, Gemini, or OpenRouter profile with an exact model.
+Select current verified account evidence, enter a prompt of up to 2,000 characters,
+and prepare the one-request plan. Approve the exact plan to dispatch. Review the
+response, latency, and reported token usage or the normalized provider error.
+The API consumes approval before dispatch and shares quota with live screening.
+It stores neither the prompt nor the answer in benchmark history. Only the plan
+digest and the consumed marker are retained for replay protection.
+
+The separate benchmark continues to measure standardized cases. A manual answer
+and a screening result confer no runtime role or provider activation.

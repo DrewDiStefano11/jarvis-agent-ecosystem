@@ -259,3 +259,26 @@ Catalog contracts reviewed against [Mistral](https://docs.mistral.ai/api/endpoin
 [Aion Labs](https://api.aionlabs.ai/docs/api-reference/),
 [Pollinations](https://gen.pollinations.ai/docs) and
 [SentioGate](https://sentiogate.app/guides/opencode-claude-code-llm-router-sentiogate).
+
+
+## Persistent hosted Resources storage
+
+The authenticated Resources deployment can use an existing persistent volume.
+Set `JARVIS_RESOURCES_STATE_DIRECTORY` to a dedicated absolute directory on
+that volume and supply a separate 256-bit hex value through the deployment
+secret `JARVIS_RESOURCES_STORAGE_KEY`. The isolated `resources.db` database
+retains encrypted provider credentials and quota state. Keep the storage key
+stable across restarts and separate from the operator sign-in token. Configure
+both settings together. With neither setting, the existing temporary mode
+uses a process key that expires after eight hours.
+
+The deployment requires a dedicated volume and the same authenticated HTTPS
+ingress. Existing host and native JARVIS databases belong outside that volume.
+Switching the storage key makes credentials encrypted under the previous key
+unavailable. Provider keys can still be replaced or deleted through Resources.
+
+For OpenRouter, save the profile with an empty exact model and run the metadata
+check to browse bounded text-model candidates ending in `:free`. Once a model
+is selected the check verifies that exact identifier. The [OpenRouter catalog API](https://openrouter.ai/docs/api/api-reference/models/get-models)
+provides discovery. Account-specific zero-cost eligibility and quota evidence
+are required separately.

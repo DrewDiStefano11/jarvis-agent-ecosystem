@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
 
+from app.model_providers.contracts import UsageQuality
+from app.model_providers.errors import ErrorCategory
 from app.models.ai_capacity import FreeAllowance
 
 ScreeningCategory = Literal["coding", "debugging", "reasoning", "planning", "instruction_following"]
@@ -183,3 +185,53 @@ class LiveScreeningSummary(BaseModel):
 class LiveScreeningRecord(BaseModel):
     summary: LiveScreeningSummary
     report: LiveScreeningResult | None = None
+
+
+class PrepareManualModelTest(PrepareLiveScreening):
+    prompt: str = Field(min_length=1, max_length=2000, repr=False)
+
+    @model_validator(mode="after")
+    def require_prompt(self):
+        if not self.prompt.strip():
+            raise ValueError("Enter a prompt.")
+        return self
+
+
+class ManualModelTestPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    run_id: UUID
+    provider_name: str
+    integration: Literal["groq", "gemini", "openrouter"]
+    model: str
+    endpoint: str
+    expires_at: AwareDatetime
+    maximum_requests: Literal[1] = 1
+    maximum_output_tokens_per_request: Literal[256] = 256
+    timeout_seconds_per_request: ScreeningTimeoutSeconds
+    paid_ceiling_usd: Literal[0] = 0
+    concurrency: Literal[1] = 1
+
+
+class PreparedManualModelTest(BaseModel):
+    plan: ManualModelTestPlan
+    plan_hash: str
+    plan_signature: str
+
+
+class ExecuteManualModelTest(PrepareManualModelTest):
+    run_id: UUID
+    expires_at: AwareDatetime
+    expected_plan_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    plan_signature: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+    confirmation: Literal["approve_exact_manual_model_test_at_zero_cost"]
+
+
+class ManualModelTestResult(BaseModel):
+    provider_name: str
+    model: str
+    response: str | None = Field(default=None, max_length=8192)
+    latency_ms: float = Field(ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    usage_quality: UsageQuality = UsageQuality.UNKNOWN
+    error_category: ErrorCategory | None = None
