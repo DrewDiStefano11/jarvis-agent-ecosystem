@@ -420,27 +420,44 @@ def test_aggregate_startup_bounds_reject_a_save_without_losing_prior_profiles(
     assert len(service.list(actor)) == count
 
 
-async def test_groq_metadata_check_is_audited_bounded_and_does_not_activate(profile_app):
+@pytest.mark.parametrize(
+    ("integration", "model", "endpoint"),
+    [
+        ("groq", "vendor/model", "https://api.groq.com/openai/v1/models"),
+        (
+            "gemini",
+            "gemini-fixture",
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        ),
+    ],
+)
+async def test_metadata_check_is_audited_bounded_and_does_not_activate(
+    profile_app, integration, model, endpoint
+):
     import httpx
 
-    from app.provider_configuration.metadata import check_groq_metadata
+    from app.provider_configuration.metadata import check_profile_metadata
     from app.provider_configuration.service import ProviderConfigurationService
 
     app, actor = profile_app
     service = ProviderConfigurationService(app)
-    service.save(actor, draft())
+    service.save(
+        actor, draft(provider_name=integration, integration=integration, selected_model=model)
+    )
     calls = []
 
     def respond(request):
         calls.append((request.method, str(request.url)))
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
-        return httpx.Response(200, json={"data": [{"id": "vendor/model"}]})
+        return httpx.Response(200, json={"data": [{"id": model}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        result = await check_groq_metadata(service, actor, "groq", 1, client=client)
-        with pytest.raises(DomainError):
-            await check_groq_metadata(service, actor, "groq", 2, client=client)
-    assert calls == [("GET", "https://api.groq.com/openai/v1/models")]
+        result = await check_profile_metadata(service, actor, integration, 1, client=client)
+        with pytest.raises(DomainError) as changed:
+            await check_profile_metadata(service, actor, integration, 2, client=client)
+    assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
+    assert calls == [("GET", endpoint)]
+    assert result.models == [model]
     assert result.state == "catalog_confirmed" and result.exact_model_available is True
     assert not app.state.settings.verified_cloud_execution_allowed
     assert SECRET not in result.model_dump_json()
@@ -454,6 +471,80 @@ async def test_groq_metadata_check_is_audited_bounded_and_does_not_activate(prof
         ).all()
         assert len(audit) == 2
         assert SECRET not in str([event.payload for event in audit])
+
+
+@pytest.mark.parametrize(
+    ("key_status", "model_status", "state", "authenticated", "model_available"),
+    [
+        (200, 200, "catalog_confirmed", True, True),
+        (200, 404, "catalog_confirmed", True, False),
+        (200, 429, "rate_limited", True, None),
+        (401, None, "authentication_failed", False, None),
+    ],
+)
+async def test_openrouter_checks_current_key_and_exact_model_separately(
+    profile_app, key_status, model_status, state, authenticated, model_available
+):
+    import httpx
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    model = "vendor/model:free"
+    service.save(
+        actor, draft(provider_name="openrouter", integration="openrouter", selected_model=model)
+    )
+    paths = []
+
+    def respond(request):
+        assert request.method == "GET" and request.url.host == "openrouter.ai"
+        assert request.headers["Authorization"] == f"Bearer {SECRET}"
+        paths.append(request.url.path)
+        if request.url.path == "/api/v1/key":
+            return httpx.Response(
+                key_status,
+                json={"data": {"is_free_tier": True, "usage": 0.125, "label": SECRET}},
+            )
+        assert request.url.path == f"/api/v1/model/{model}"
+        assert model_status is not None
+        return httpx.Response(model_status, json={"data": {"id": model, "description": SECRET}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await check_profile_metadata(service, actor, "openrouter", 1, client=client)
+    assert paths == ["/api/v1/key"] + ([f"/api/v1/model/{model}"] if key_status == 200 else [])
+    assert result.state == state
+    assert result.credential_authenticated is authenticated
+    assert result.exact_model_available is model_available
+    assert result.provider_key_usage_usd == (0.125 if authenticated else None)
+    assert SECRET not in result.model_dump_json()
+    assert not app.state.settings.verified_cloud_execution_allowed
+
+
+async def test_openrouter_rotation_between_reads_stops_model_lookup(profile_app):
+    import httpx
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    profile = dict(
+        provider_name="openrouter", integration="openrouter", selected_model="vendor/model"
+    )
+    service.save(actor, draft(**profile))
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.url.path == "/api/v1/key"
+        service.save(actor, draft(**profile, expected_revision=1, api_key="rotated-test-only"))
+        return httpx.Response(200, json={"data": {"is_free_tier": True, "usage": 0}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(DomainError) as changed:
+            await check_profile_metadata(service, actor, "openrouter", 1, client=client)
+    assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
+    assert calls == ["/api/v1/key"]
 
 
 @pytest.mark.parametrize(
@@ -486,7 +577,9 @@ async def test_metadata_never_follows_redirects_or_exposes_untrusted_error_bodie
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), follow_redirects=True
     ) as client:
-        state, models = await _catalog(client, SecretStr(SECRET))
+        state, models = await _catalog(
+            client, SecretStr(SECRET), "https://api.groq.com/openai/v1/models"
+        )
     assert state == expected and models == []
     assert calls == ["https://api.groq.com/openai/v1/models"]
 

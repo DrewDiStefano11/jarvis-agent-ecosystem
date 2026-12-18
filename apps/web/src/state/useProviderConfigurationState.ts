@@ -14,6 +14,7 @@ export interface ProviderConfiguration {
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
+  credential_authenticated?: boolean | null; provider_key_usage_usd?: number | null
 }
 export interface GroqAcceptance {
   id: string; plan_hash: string; status: 'prepared' | 'approved' | 'dispatch_started' | 'succeeded' | 'failed' | 'uncertain'

@@ -692,16 +692,32 @@ export function Models() {
                         {profile.credential_fingerprint && <p>Stored credential SHA-256 (for matching verified evidence): <code>{profile.credential_fingerprint}</code></p>}
                         <div className="res-btn-row">
                           <button className="secondary" onClick={() => { setSelection(profile.provider_name); setMessage('') }}>Edit {profile.provider_name}</button>
-                          {profile.integration === 'groq' && (
+                          {(['groq', 'gemini', 'openrouter'].includes(profile.integration)) && (
                             <button className="secondary" disabled={busy || !profile.credential_configured} onClick={() => void checkMetadata(profile.provider_name, profile.revision)}>
-                              Check Groq model access
+                              {profile.integration === 'openrouter'
+                                ? 'Check OpenRouter model access'
+                                : profile.integration === 'groq' ? 'Check Groq model access' : 'Check Gemini model access'}
                             </button>
                           )}
                         </div>
                         {providers.metadata?.provider_name === profile.provider_name && (
-                          <p role="status">
-                            Model metadata: {providers.metadata.state.replaceAll('_', ' ')}. Selected model available: {providers.metadata.exact_model_available === null ? 'unknown' : providers.metadata.exact_model_available ? 'yes' : 'no'}. This check does not establish nonbillable eligibility or test inference.
-                          </p>
+                          <>
+                            <p role="status">
+                              Model metadata: {providers.metadata.state.replaceAll('_', ' ')}. Selected model available: {providers.metadata.exact_model_available === null ? 'unknown' : providers.metadata.exact_model_available ? 'yes' : 'no'}. Inference and nonbillable eligibility require separate verification.
+                            </p>
+                            {typeof providers.metadata.credential_authenticated === 'boolean' && (
+                              <p>Credential authentication: {providers.metadata.credential_authenticated ? 'verified' : 'failed'}.</p>
+                            )}
+                            {typeof providers.metadata.provider_key_usage_usd === 'number' && (
+                              <p>Provider-reported key usage: {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }).format(providers.metadata.provider_key_usage_usd)}.</p>
+                            )}
+                            {providers.metadata.models.length > 0 && (
+                              <details>
+                                <summary>Discovered models ({providers.metadata.models.length})</summary>
+                                <ul>{providers.metadata.models.map(model => <li key={model}><code>{model}</code></li>)}</ul>
+                              </details>
+                            )}
+                          </>
                         )}
                       </article>
                     ))}

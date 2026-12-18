@@ -137,9 +137,10 @@ class NativeIntegrityCollector:
     """The fixed host-native gate; never executes repository tests or scripts."""
 
     def __init__(self, *, reader, collector_id, key_id, key_provider, authority_check):
+        from app.development_agent.native_validation import QueuedCommitStateReader
         from app.self_build.native_validation_state import NativeValidationStateReader
 
-        if type(reader) is not NativeValidationStateReader:
+        if type(reader) not in {NativeValidationStateReader, QueuedCommitStateReader}:
             raise ValueError("native integrity requires the existing protected state reader")
         self.reader, self.collector_id, self.key_id = reader, collector_id, key_id
         self.key_provider, self.guard = key_provider, authority_check
@@ -148,7 +149,6 @@ class NativeIntegrityCollector:
         from datetime import UTC, datetime
 
         from app.development_validation.evidence import verify_plan
-        from app.development_validation.planner import digest
         from app.models.validation_execution import ResourceMeasurements
         from app.models.validation_journal import JournalOwner
 
@@ -184,10 +184,9 @@ class NativeIntegrityCollector:
                 raise DomainError(
                     "NATIVE_INTEGRITY_OWNER_CHANGED", "Original native owner is required.", 409
                 )
-            native_command = self.reader.command_for_workspace(row, session)
+            native_command = self.reader.source_command(actor, row, session)
 
-        def measured(state, history, preview, native_guard):
-            lineage = history.current.plan.preparation.plan.proposal.lineage
+        def measured(state, lineage, observation_digest, native_guard):
             if state != plan.code_state or (
                 lineage.actor_id,
                 lineage.runtime_run_id,
@@ -228,14 +227,7 @@ class NativeIntegrityCollector:
                 stderr_digest=sha256(b"").hexdigest(),
                 output_bytes=0,
                 output_truncated=False,
-                native_observation_digest=digest(
-                    {
-                        "source": history.source_snapshot.model_dump(mode="json"),
-                        "native_commit": history.current.model_dump(mode="json"),
-                        "native_recovery": preview.model_dump(mode="json"),
-                        "code_state": state.model_dump(mode="json"),
-                    }
-                ),
+                native_observation_digest=observation_digest,
             )
             return sign_measurement(
                 measurement,
@@ -245,4 +237,4 @@ class NativeIntegrityCollector:
                 authority_check=guard,
             )
 
-        return self.reader.capture(actor, workspace_id, native_command, finalize=measured)
+        return self.reader.capture_integrity(actor, workspace_id, native_command, finalize=measured)
