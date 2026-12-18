@@ -17,7 +17,6 @@ from app.validation_journal.maintenance_entry import (
     reopen_protected_maintenance,
 )
 from app.validation_journal.maintenance_watch import MaintenanceWatchContext
-from app.validation_runner.credentials import WindowsCollectorKey, load_staged_guest_channel_keys
 from app.validation_runner.guest_evidence import GuestEvidenceCollector
 from app.validation_runner.guest_registry import (
     enrolled_source_session,
@@ -25,6 +24,10 @@ from app.validation_runner.guest_registry import (
     verify_protected_start,
 )
 from app.validation_runner.media import NativeMediaDelivery
+from app.validation_runner.windows_credential_store import (
+    WindowsCollectorKey,
+    load_staged_guest_channel_keys,
+)
 
 
 def run_configured_protected_gate(

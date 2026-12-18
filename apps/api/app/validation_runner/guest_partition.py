@@ -12,7 +12,6 @@ from pathlib import Path
 from app.core.errors import DomainError
 from app.tool_execution.filesystem import Directory, open_file, windows_directory
 from app.validation_runner.cleanup import private_windows_acl
-from app.validation_runner.credentials import load_staged_guest_channel_keys
 from app.validation_runner.guest_channel import _object
 from app.validation_runner.guest_image_slots import seal_key_slots, validate_slots
 from app.validation_runner.source_storage import (
@@ -20,6 +19,7 @@ from app.validation_runner.source_storage import (
     _open_new_private_file,
     _private_creation,
 )
+from app.validation_runner.windows_credential_store import load_staged_guest_channel_keys
 
 
 @dataclass(frozen=True, slots=True)
