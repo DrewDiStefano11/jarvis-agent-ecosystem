@@ -91,6 +91,7 @@ from app.models.goals import CreateGoalRequest, Goal
 from app.models.inference_capacity import InferenceCapacityStatus
 from app.office.router import router as office_router
 from app.office.service import OfficeService
+from app.provider_configuration.bootstrap import ProviderRuntimeControls, bootstrap_settings
 from app.remote_control.access import RemoteControlAccess
 from app.remote_control.gateway import RemoteGateway
 from app.remote_control.router import router as remote_control_router
@@ -118,7 +119,7 @@ from app.team_selection.router import router as team_selection_router
 from app.tool_execution.router import router as tool_execution_router
 from app.tool_execution.service import ToolExecutionService
 
-DATABASE_REVISION = "20261202_followups"
+DATABASE_REVISION = "20261217_live_screening"
 IdempotencyKeyHeader = Annotated[
     str | None,
     Header(
@@ -319,17 +320,18 @@ def create_app(
     *,
     recover_interrupted_workflow: bool = True,
     protected_settings: Settings | None = None,
+    provider_runtime_controls: ProviderRuntimeControls | None = None,
 ) -> FastAPI:
-    from app.provider_configuration.bootstrap import ProviderRuntimeControls, bootstrap_settings
     from app.provider_configuration.runtime import ProviderConfigurationSnapshot
 
     if protected_settings is None:
-        controls = ProviderRuntimeControls()
+        controls = provider_runtime_controls or ProviderRuntimeControls()
         settings = bootstrap_settings(database_url)
         settings.ensure_runtime_directory()
     else:
         if (
             database_url is not None
+            or provider_runtime_controls is not None
             or recover_interrupted_workflow
             or protected_settings.auto_migrate
             or protected_settings.model_execution_mode != "disabled"

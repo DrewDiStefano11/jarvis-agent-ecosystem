@@ -53,6 +53,10 @@ async def test_concurrent_execute_cannot_send_a_second_physical_request(acceptan
             await service.execute(actor, view.id, view.plan_hash, client=client)
         ).status == "uncertain"
     assert calls == [True]
+    history = service.benchmark_history(actor)
+    assert len(history) == 1
+    assert history[0].status == "uncertain"
+    assert history[0].score is None and history[0].measurement is None
 
 
 async def test_revoked_exact_approval_refuses_before_http(acceptance):
@@ -106,6 +110,38 @@ async def test_durable_capacity_reservations_are_atomic_shared_and_do_not_activa
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
         result = await service.execute(actor, view.id, view.plan_hash, client=client)
     assert result.initialized_capacity
+    history = service.benchmark_history(actor)
+    assert len(history) == 1
+    path = "/api/model-configuration/benchmarks/groq-smoke"
+    async with httpx.AsyncClient(
+        base_url="http://testserver",
+        transport=httpx.ASGITransport(app=app, client=("testclient", 50000)),
+    ) as dashboard:
+        headers = {"Origin": app.state.settings.web_origin}
+        denied = await dashboard.get(path, headers=headers)
+        report_response = await dashboard.get(
+            path, headers={**headers, "X-Jarvis-Actor-Id": actor.actor_id}
+        )
+    assert denied.status_code == 403
+    assert report_response.status_code == 200
+    assert report_response.headers["Cache-Control"] == "no-store"
+    report = report_response.json()["data"][0]
+    assert report == history[0].model_dump(mode="json")
+    assert report["score"] == 1
+    assert report["dataset_version"] == "groq-smoke/1"
+    assert report["plan_hash"] == view.plan_hash
+    assert report["measurement"]["response"] == {"ok": True}
+    assert report["measurement"]["latency_ms"] >= 0
+    assert report["measurement"]["input_tokens"] == 10
+    assert report["measurement"]["output_tokens"] == 10
+    exported = json.dumps(report)
+    for private in (
+        SECRET,
+        view.plan.evidence.credential_fingerprint,
+        view.plan.evidence.account_id,
+    ):
+        assert private not in exported
+
     now = datetime.now(UTC)
     grant = FreeAllowance(
         provider="groq",
