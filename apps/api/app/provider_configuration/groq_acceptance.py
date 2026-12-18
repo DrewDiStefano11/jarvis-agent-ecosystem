@@ -5,6 +5,7 @@ import json
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 import httpx
@@ -14,15 +15,19 @@ from app.autonomous_worker.provisioning import _find_permission
 from app.core.errors import DomainError
 from app.db.models import AgentPermissionAssignmentRow, IdentityAgentRow, SystemStateRow
 from app.model_providers.groq_rate_limits import bootstrap_state, complete, parse_headers, rejected
-from app.models.groq_acceptance import GroqAcceptancePlan, GroqAcceptanceView
+from app.models.groq_acceptance import (
+    GroqAcceptancePlan,
+    GroqAcceptanceView,
+    GroqSmokeMeasurement,
+)
 from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+from app.models.model_benchmark import GroqSmokeResult
 from app.provider_configuration.groq_repository import (
     GroqAcceptanceRow,
     GroqRateStateRow,
     GroqRepository,
     rate_scope,
 )
-from app.provider_configuration.protection import unprotect
 from app.self_build.policy import digest
 
 
@@ -123,7 +128,14 @@ class GroqAcceptanceService:
                 "Acceptance policy or exact request changed.",
                 409,
             )
-        key = unprotect(row.encrypted_credential)
+        key = self.configuration.open_credential(row, configuration)
+        if (
+            self.configuration.credential_vault is not None
+            and key.get_secret_value() in plan.model_dump_json()
+        ):
+            raise DomainError(
+                "MODEL_CREDENTIAL_IN_METADATA", "Keep credentials out of account evidence.", 422
+            )
         if sha256(key.get_secret_value().encode()).hexdigest() != evidence.credential_fingerprint:
             raise DomainError(
                 "GROQ_ACCEPTANCE_BINDING_CHANGED",
@@ -203,6 +215,32 @@ class GroqAcceptanceService:
         with self.repository.sessions() as session:
             self.configuration.authorize(actor, session)
             return self.repository.acceptance(session, identifier)[1]
+
+    def benchmark_history(self, actor) -> list[GroqSmokeResult]:
+        with self.repository.sessions() as session:
+            self.configuration.authorize(actor, session)
+            runs = []
+            for identifier in self.repository.recent_acceptance_ids(session, limit=50):
+                _, run = self.repository.acceptance(session, identifier)
+                model = run.plan.evidence.model
+                if run.plan.request_body != request_body(model):
+                    continue
+                measurement = run.smoke_measurement if run.status == "succeeded" else None
+                runs.append(
+                    GroqSmokeResult(
+                        id=identifier,
+                        model=model,
+                        created_at=run.plan.created_at,
+                        plan_hash=run.plan_hash,
+                        policy_digest=run.plan.policy_digest,
+                        status=run.status,
+                        result_code=run.result_code,
+                        score=1 if measurement is not None else None,
+                        measurement=measurement,
+                        quota_observation=run.quota_observation,
+                    )
+                )
+            return runs
 
     def approve(self, actor, identifier, expected_hash):
         with self.repository.sessions() as session:
@@ -336,10 +374,12 @@ class GroqAcceptanceService:
         code = "outcome_unknown"
         initialized = False
         quota_observation = None
+        measurement = None
         try:
             async with asyncio.timeout(30):
                 with self.repository.sessions() as session:
                     self._approved_fence(session, actor, started)
+                request_started = perf_counter()
                 async with client.stream(
                     "POST",
                     view.plan.endpoint,
@@ -359,6 +399,7 @@ class GroqAcceptanceService:
                         if len(raw) + len(chunk) > 262144:
                             raise ValueError
                         raw.extend(chunk)
+                    latency_ms = round((perf_counter() - request_started) * 1000)
                     if response.status_code == 429:
                         state = rejected(state, identifier, observed, response.headers)
                         outcome, code = "failed", "provider_429"
@@ -386,11 +427,15 @@ class GroqAcceptanceService:
                             or body["choices"][0]["finish_reason"] != "stop"
                         ):
                             raise ValueError
-                        answer = json.loads(body["choices"][0]["message"]["content"])
+                        answer = json.loads(
+                            body["choices"][0]["message"]["content"],
+                            object_pairs_hook=tuple,
+                        )
                         if (
-                            not isinstance(answer, dict)
-                            or set(answer) != {"ok"}
-                            or answer["ok"] is not True
+                            not isinstance(answer, tuple)
+                            or len(answer) != 1
+                            or answer[0][0] != "ok"
+                            or answer[0][1] is not True
                         ):
                             raise ValueError
                         try:
@@ -399,6 +444,13 @@ class GroqAcceptanceService:
                         except ValueError:
                             headers = None
                         state = complete(state, identifier, observed, numbers[2], headers)
+                        measurement = GroqSmokeMeasurement(
+                            observed_at=observed,
+                            latency_ms=latency_ms,
+                            input_tokens=numbers[0],
+                            output_tokens=numbers[1],
+                            response={"ok": answer[0][1]},
+                        )
                         initialized = not state.unknown_provider_capacity
                         outcome, code = (
                             "succeeded",
@@ -419,6 +471,7 @@ class GroqAcceptanceService:
                 "result_code": code,
                 "initialized_capacity": initialized,
                 "quota_observation": quota_observation,
+                "smoke_measurement": measurement,
             }
         )
         with self.app.state.task_leases._write() as session:

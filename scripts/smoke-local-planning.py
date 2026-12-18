@@ -247,9 +247,13 @@ const web = process.env.SMOKE_WEB;
 const ts = require(path.join(web, 'node_modules/typescript'));
 const base = process.env.SMOKE_BASE;
 const out = __dirname;
-for (const name of ['client', 'planning']) {
+for (const name of ['client', 'planning', 'resourcesSession']) {
  let source = fs.readFileSync(path.join(web, 'src/api', name+'.ts'), 'utf8');
- source = source.replaceAll('import.meta.env.VITE_API_BASE_URL', JSON.stringify(base)).replaceAll('import.meta.env.VITE_WS_URL', 'undefined').replace("'./client'", "'./client.mjs'");
+ source = source.replaceAll('import.meta.env.VITE_API_BASE_URL', JSON.stringify(base))
+  .replaceAll('import.meta.env.VITE_WS_URL', 'undefined')
+  .replaceAll('import.meta.env.VITE_RESOURCES_HOSTED', "''")
+  .replace("'./client'", "'./client.mjs'")
+  .replace("'./resourcesSession'", "'./resourcesSession.mjs'");
  fs.writeFileSync(path.join(out, name+'.mjs'), ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
 }
 (async()=>{

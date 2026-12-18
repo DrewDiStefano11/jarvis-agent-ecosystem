@@ -89,6 +89,16 @@ class GroqRepository:
             )
         return row, view
 
+    def recent_acceptance_ids(self, session, limit: int) -> list[str]:
+        return list(
+            session.scalars(
+                select(GroqAcceptanceRow.id)
+                .join(AuditEventRow, AuditEventRow.id == GroqAcceptanceRow.last_audit_id)
+                .order_by(AuditEventRow.timestamp.desc(), GroqAcceptanceRow.id)
+                .limit(limit)
+            )
+        )
+
     def rate(self, session, scope):
         row = self._read(session, session.get(GroqRateStateRow, scope), "rate")
         if row is None:

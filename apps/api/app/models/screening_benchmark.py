@@ -1,0 +1,185 @@
+"""Operator-facing contract for standardized fixture benchmarks."""
+
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+from app.models.ai_capacity import FreeAllowance
+
+ScreeningCategory = Literal["coding", "debugging", "reasoning", "planning", "instruction_following"]
+Difficulty = Literal["easy", "intermediate", "difficult"]
+FixtureModel = Literal["reference-fixture", "mixed-fixture", "format-fixture"]
+CATEGORIES = ("coding", "debugging", "reasoning", "planning", "instruction_following")
+DATASET_VERSION = "jarvis-screening/1"
+SCORER_VERSION = "deterministic/1"
+ScreeningTimeoutSeconds = Annotated[int, Field(ge=5, le=60)]
+
+
+class ScreeningConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    models: tuple[FixtureModel, ...] = Field(
+        default=("reference-fixture", "mixed-fixture"), min_length=2, max_length=2
+    )
+    categories: tuple[ScreeningCategory, ...] = Field(
+        default=CATEGORIES, min_length=1, max_length=5
+    )
+    difficulty: Difficulty | None = None
+    repetitions: int = Field(default=1, ge=1, le=3, strict=True)
+    maximum_attempts: int = Field(default=30, ge=2, le=30, strict=True)
+    paid_ceiling_usd: Literal[0] = 0
+
+    @model_validator(mode="after")
+    def unique_selections(self):
+        if len(set(self.models)) != len(self.models) or len(set(self.categories)) != len(
+            self.categories
+        ):
+            raise ValueError("Select distinct models and categories.")
+        return self
+
+
+class ScreeningTask(BaseModel):
+    id: str
+    category: ScreeningCategory
+    difficulty: Difficulty
+    title: str
+    domain: str
+    instructions: str
+    prompt: str
+    prompt_version: Literal["1"] = "1"
+    output_format: Literal["json_object"] = "json_object"
+    capability: Literal["chat"] = "chat"
+    maximum_output_tokens: Literal[256] = 256
+    timeout_seconds: ScreeningTimeoutSeconds = 5
+    weight: Literal[1] = 1
+    scoring: str
+
+
+class ScreeningCheck(BaseModel):
+    name: str
+    passed: bool
+    detail: str
+
+
+class ScreeningAttempt(BaseModel):
+    repetition: int
+    response: str | None
+    result: str
+    checks: list[ScreeningCheck]
+    latency_ms: float | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+class ScreeningTaskResult(BaseModel):
+    task_id: str
+    quality_percent: float | None
+    attempts: list[ScreeningAttempt]
+
+
+class ScreeningModelResult(BaseModel):
+    model: str
+    quality_percent: float | None
+    successful_responses: int
+    failed_responses: int
+    tasks: list[ScreeningTaskResult]
+
+
+class ScreeningComparison(BaseModel):
+    run_id: UUID
+    dataset_version: Literal["jarvis-screening/1"] = DATASET_VERSION
+    scoring_version: Literal["deterministic/1"] = SCORER_VERSION
+    source: Literal["fixture"] = "fixture"
+    mode: Literal["model_only"] = "model_only"
+    provider_requests: Literal[0] = 0
+    concurrency: Literal[1] = 1
+    temperature: Literal[0] = 0
+    created_at: datetime
+    config: ScreeningConfig
+    tasks: list[ScreeningTask]
+    results: list[ScreeningModelResult]
+
+
+class ScreeningRunSummary(BaseModel):
+    run_id: UUID
+    dataset_version: str
+    scoring_version: str
+    created_at: datetime
+    config: ScreeningConfig
+    quality_percent: dict[FixtureModel, float | None]
+
+
+class PrepareLiveScreening(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    provider_name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,120}$")
+    expected_revision: int = Field(ge=1, strict=True)
+    evidence: FreeAllowance = Field(repr=False)
+    openrouter_byok_disabled: StrictBool | None = None
+    paid_ceiling_usd: Literal[0] = 0
+
+
+class LiveScreeningPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    run_id: UUID
+    provider_name: str
+    integration: Literal["groq", "gemini", "openrouter"]
+    model: str
+    endpoint: str
+    expires_at: AwareDatetime
+    dataset_version: Literal["jarvis-screening/1"] = DATASET_VERSION
+    scoring_version: Literal["deterministic/1"] = SCORER_VERSION
+    maximum_requests: Literal[5] = 5
+    maximum_output_tokens_per_request: Literal[256] = 256
+    timeout_seconds_per_request: ScreeningTimeoutSeconds = 5
+    paid_ceiling_usd: Literal[0] = 0
+    concurrency: Literal[1] = 1
+    requests: list[dict] = Field(min_length=5, max_length=5)
+
+
+class PreparedLiveScreening(BaseModel):
+    plan: LiveScreeningPlan
+    plan_hash: str
+    plan_signature: str
+
+
+class ExecuteLiveScreening(PrepareLiveScreening):
+    run_id: UUID
+    expires_at: AwareDatetime
+    expected_plan_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    plan_signature: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+    confirmation: Literal["approve_exact_live_screening_at_zero_cost"]
+
+
+class LiveScreeningResult(BaseModel):
+    plan: LiveScreeningPlan
+    plan_hash: str
+    source: Literal["provider"] = "provider"
+    mode: Literal["model_only"] = "model_only"
+    started_at: AwareDatetime
+    tasks: list[ScreeningTask]
+    result: ScreeningModelResult
+    failure_categories: dict[str, str]
+
+
+LiveScreeningState = Literal["running", "completed", "partial", "interrupted"]
+
+
+class LiveScreeningSummary(BaseModel):
+    run_id: UUID
+    provider_name: str
+    integration: Literal["groq", "gemini", "openrouter"]
+    model: str
+    dataset_version: str
+    scoring_version: str
+    started_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+    status: LiveScreeningState
+    quality_percent: float | None = None
+
+
+class LiveScreeningRecord(BaseModel):
+    summary: LiveScreeningSummary
+    report: LiveScreeningResult | None = None

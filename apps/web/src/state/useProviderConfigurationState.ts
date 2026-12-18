@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
+import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, LiveScreeningRecord, LiveScreeningSummary, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
+import { hostedResources, setResourcesToken } from '../api/resourcesSession'
+
+const liveScreeningPath = '/api/model-configuration/benchmarks/screening/live'
+const liveScreeningRunsPath = liveScreeningPath + '/runs'
+type SignedScreeningProposal = LiveScreeningApprovalProposal & { plan_signature: string }
+const screeningPath = '/api/model-configuration/benchmarks/screening/fixtures'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
 export interface ProviderIntegration {
@@ -16,26 +23,60 @@ export interface ProviderProfile {
 }
 export interface ProviderConfiguration {
   integrations: ProviderIntegration[]; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
-  cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'unavailable'
+  cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'temporary_encrypted' | 'unavailable'
+  live_screening_available?: boolean
+  credential_expires_at?: string | null
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
   credential_authenticated?: boolean | null; provider_key_usage_usd?: number | null
 }
+export interface GroqSmokeResult {
+  id: string; provider: 'groq'; model: string; dataset_version: string; task_id: string
+  category: string; difficulty: string; prompt_version: string; scoring_version: string
+  prompt: string; mode: string; temperature: number; reasoning_effort: string
+  maximum_output_tokens: number; maximum_requests: number; timeout_seconds: number; paid_ceiling_usd: 0
+  created_at: string; plan_hash: string; policy_digest: string; status: GroqAcceptance['status']
+  result_code: string | null; score: 1 | null
+  measurement: { observed_at: string; latency_ms: number; input_tokens: number; output_tokens: number; response: { ok: true } } | null
+  quota_observation: GroqAcceptance['quota_observation']
+}
+
 export interface GroqAcceptance {
   id: string; plan_hash: string; status: 'prepared' | 'approved' | 'dispatch_started' | 'succeeded' | 'failed' | 'uncertain'
   initialized_capacity: boolean; result_code: string | null
+  smoke_measurement?: GroqSmokeResult['measurement']
   plan: { provider_name: string; profile_revision: number; expires_at: string; endpoint: string; maximum_requests: 1; paid_ceiling_usd: 0; ongoing_activation: false; token_reservation: number; policy_digest: string; request_body: Record<string, unknown>; evidence: { account_id: string; model: string; limits: { rpm: number; rpd: number; tpm: number; tpd: number } } }
   quota_observation: { received_at: string; rpd_remaining: number; rpd_resets_at: string; tpm_remaining: number; tpm_resets_at: string } | null
 }
 
 /** Redacted projection only. Credentials pass directly to fetch and never enter shared state. */
-export function useProviderConfigurationState(actorId: string, selectActor: (id: string) => void) {
+export function useProviderConfigurationState(localActorId: string, selectActor: (id: string) => void) {
+  const [hostedActorId, setHostedActorId] = useState('')
+  const actorId = hostedResources ? hostedActorId : localActorId
   const [active, setActive] = useState(false)
   const [projection, setProjection] = useState<{ actorId: string; data: ProviderConfiguration | null; error: string | null; loading: boolean }>({ actorId: '', data: null, error: null, loading: false })
   const generation = useRef(0)
   const [catalog, setCatalog] = useState<{ actorId: string; result: ProviderMetadata } | null>(null)
   const [acceptanceProjection, setAcceptanceProjection] = useState<{ actorId: string; result: GroqAcceptance } | null>(null)
+  const [benchmarkHistory, setBenchmarkHistory] = useState<{ actorId: string; runs: GroqSmokeResult[] } | null>(null)
+  const [screening, setScreening] = useState<{ actorId: string; result: ScreeningComparison } | null>(null)
+  const [screeningHistory, setScreeningHistory] = useState<{
+    actorId: string; runs: ScreeningRunSummary[] | null; unavailable: boolean
+  } | null>(null)
+  const [liveRuns, setLiveRuns] = useState<{ actorId: string; runs: LiveScreeningSummary[] } | null>(null)
+  const [liveReports, setLiveReports] = useState<{ actorId: string; records: LiveScreeningRecord[] } | null>(null)
+  const [liveProposal, setLiveProposal] = useState<{
+    actorId: string; proposal: LiveScreeningApprovalProposal; revision: number
+  } | null>(null)
+  const signedProposal = useRef<{ actorId: string; approval: SignedScreeningProposal; revision: number } | null>(null)
+  const liveProposalTicket = useRef(0)
+  const liveHistoryTicket = useRef(0)
+  const liveReportTicket = useRef(0)
+  const screeningTicket = useRef(0)
+  const screeningHistoryTicket = useRef(0)
+  const historyTicket = useRef(0)
+  const [benchmarkHistoryStale, setBenchmarkHistoryStale] = useState(false)
   const currentActor = useRef(actorId)
   useEffect(() => { currentActor.current = actorId }, [actorId])
   const refreshProviders = useCallback(async () => {
@@ -46,7 +87,7 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
       const data = await request<ProviderConfiguration>('/api/model-configuration/profiles', { headers: { 'X-Jarvis-Actor-Id': actorId } })
       if (ticket === generation.current) setProjection({ actorId, data, error: null, loading: false })
     } catch {
-      if (ticket === generation.current) setProjection({ actorId, data: null, error: 'Provider settings could not be loaded. Select an authorized local model operator.', loading: false })
+      if (ticket === generation.current) setProjection({ actorId, data: null, error: 'Provider settings could not be loaded. Sign in or select an authorized model operator.', loading: false })
     }
   }, [actorId])
   useEffect(() => {
@@ -54,6 +95,40 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
     if (active) void Promise.resolve().then(() => { if (!cancelled) void refreshProviders() })
     return () => { cancelled = true; generation.current += 1 }
   }, [active, refreshProviders])
+  const signInHosted = useCallback(async (token: string) => {
+    setResourcesToken(token.trim())
+    try {
+      const data = await request<ProviderConfiguration>('/api/model-configuration/profiles')
+      setHostedActorId('hosted-operator')
+      setProjection({ actorId: 'hosted-operator', data, error: null, loading: false })
+    } catch (error) {
+      setResourcesToken('')
+      throw error
+    }
+  }, [])
+  const signOutHosted = useCallback(() => {
+    generation.current += 1
+    currentActor.current = ''
+    setResourcesToken('')
+    setHostedActorId('')
+    setProjection({ actorId: '', data: null, error: null, loading: false })
+    setCatalog(null)
+    setAcceptanceProjection(null)
+    screeningTicket.current += 1
+    setScreening(null)
+    screeningHistoryTicket.current += 1
+    setScreeningHistory(null)
+    liveProposalTicket.current += 1
+    signedProposal.current = null
+    setLiveProposal(null)
+    liveHistoryTicket.current += 1
+    liveReportTicket.current += 1
+    setLiveRuns(null)
+    setLiveReports(null)
+    historyTicket.current += 1
+    setBenchmarkHistory(null)
+    setBenchmarkHistoryStale(false)
+  }, [])
   const configureOperator = useCallback(async () => {
     const result = await request<{ actor_id: string }>('/api/model-configuration/setup', {
       method: 'POST', body: JSON.stringify({ confirmation: 'configure_model_operator' }),
@@ -79,12 +154,38 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
     })
     if (currentActor.current === actorId) setAcceptanceProjection({ actorId, result })
   }, [actorId])
+  const refreshBenchmarkHistory = useCallback(async () => {
+    if (!actorId) return
+    const ticket = ++historyTicket.current
+    try {
+      const runs = await request<GroqSmokeResult[]>('/api/model-configuration/benchmarks/groq-smoke', {
+        headers: { 'X-Jarvis-Actor-Id': actorId },
+      })
+      if (historyTicket.current === ticket && currentActor.current === actorId) {
+        setBenchmarkHistory({ actorId, runs })
+        setBenchmarkHistoryStale(false)
+      }
+    } catch (error) {
+      if (historyTicket.current === ticket && currentActor.current === actorId) {
+        setBenchmarkHistoryStale(true)
+      }
+      throw error
+    }
+  }, [actorId])
+  const recordGroqAcceptance = useCallback(async (result: GroqAcceptance) => {
+    if (currentActor.current !== actorId) return
+    setAcceptanceProjection({ actorId, result })
+    if (['succeeded', 'failed', 'uncertain'].includes(result.status)) {
+      // The acceptance outcome has already been recorded. History refresh is read-only.
+      await refreshBenchmarkHistory().catch(() => undefined)
+    }
+  }, [actorId, refreshBenchmarkHistory])
   const refreshGroqAcceptance = useCallback(async (identifier: string) => {
     const result = await request<GroqAcceptance>(`/api/model-configuration/groq/acceptance/${encodeURIComponent(identifier)}`, {
       headers: { 'X-Jarvis-Actor-Id': actorId },
     })
-    if (currentActor.current === actorId) setAcceptanceProjection({ actorId, result })
-  }, [actorId])
+    await recordGroqAcceptance(result)
+  }, [actorId, recordGroqAcceptance])
   const approveAndExecuteGroqAcceptance = useCallback(async (identifier: string, hash: string) => {
     const current = acceptanceProjection?.actorId === actorId ? acceptanceProjection.result : null
     if (!current || current.id !== identifier || current.plan_hash !== hash || !['prepared', 'approved'].includes(current.status)) throw new Error('Review the current acceptance plan first')
@@ -100,13 +201,132 @@ export function useProviderConfigurationState(actorId: string, selectActor: (id:
     const result = await request<GroqAcceptance>(`${base}/execute`, {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({ expected_plan_hash: hash }),
     })
-    if (currentActor.current === actorId) setAcceptanceProjection({ actorId, result })
-  }, [acceptanceProjection, actorId])
+    await recordGroqAcceptance(result)
+  }, [acceptanceProjection, actorId, recordGroqAcceptance])
+  const refreshScreeningHistory = useCallback(async () => {
+    if (!actorId) return
+    const ticket = ++screeningHistoryTicket.current
+    try {
+      const runs = await request<ScreeningRunSummary[]>(screeningPath, { headers: { 'X-Jarvis-Actor-Id': actorId } })
+      if (ticket === screeningHistoryTicket.current && currentActor.current === actorId) {
+        setScreeningHistory({ actorId, runs, unavailable: false })
+      }
+    } catch {
+      if (ticket === screeningHistoryTicket.current && currentActor.current === actorId) {
+        setScreeningHistory({ actorId, runs: null, unavailable: true })
+      }
+    }
+  }, [actorId])
+  useEffect(() => {
+    if (!active || !actorId) return
+    let cancelled = false
+    void Promise.resolve().then(() => { if (!cancelled) void refreshScreeningHistory() })
+    return () => {
+      cancelled = true
+      screeningHistoryTicket.current += 1
+    }
+  }, [active, actorId, refreshScreeningHistory])
+  const openScreeningRun = useCallback(async (runId: string) => {
+    if (!actorId) return
+    const ticket = ++screeningTicket.current
+    const result = await request<ScreeningComparison>(screeningPath + '/' + encodeURIComponent(runId), {
+      headers: { 'X-Jarvis-Actor-Id': actorId },
+    })
+    if (screeningTicket.current === ticket && currentActor.current === actorId) {
+      setScreening({ actorId, result })
+    }
+  }, [actorId])
+  const runScreeningFixtures = useCallback(async (config: ScreeningConfig) => {
+    if (!actorId) return
+    const ticket = ++screeningTicket.current
+    const result = await request<ScreeningComparison>(screeningPath, {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(config),
+    })
+    if (screeningTicket.current === ticket && currentActor.current === actorId) {
+      setScreening({ actorId, result })
+    }
+    if (currentActor.current === actorId) await refreshScreeningHistory()
+  }, [actorId, refreshScreeningHistory])
+  const refreshLiveScreening = useCallback(async () => {
+    if (!actorId) return
+    const ticket = ++liveHistoryTicket.current
+    const runs = await request<LiveScreeningSummary[]>(liveScreeningRunsPath, { headers: { 'X-Jarvis-Actor-Id': actorId } })
+    if (ticket === liveHistoryTicket.current && currentActor.current === actorId) setLiveRuns({ actorId, runs })
+  }, [actorId])
+  const openLiveScreening = useCallback(async (runIds: string[]) => {
+    if (!actorId) return
+    const ticket = ++liveReportTicket.current
+    const records = await Promise.all(runIds.map(id =>
+      request<LiveScreeningRecord>(liveScreeningRunsPath + '/' + encodeURIComponent(id), {
+        headers: { 'X-Jarvis-Actor-Id': actorId },
+      }),
+    ))
+    if (ticket === liveReportTicket.current && currentActor.current === actorId) setLiveReports({ actorId, records })
+  }, [actorId])
+  const discardLiveProposal = useCallback(() => {
+    liveProposalTicket.current += 1
+    signedProposal.current = null
+    setLiveProposal(null)
+  }, [])
+  const prepareLiveScreening = useCallback(async (body: LiveScreeningEvidenceInput) => {
+    if (!actorId || currentActor.current !== actorId) throw new Error('Operator changed')
+    discardLiveProposal()
+    const ticket = liveProposalTicket.current
+    const approval = await request<SignedScreeningProposal>(liveScreeningPath + '/prepare', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
+    })
+    if (ticket !== liveProposalTicket.current || currentActor.current !== actorId) return
+    signedProposal.current = { actorId, approval, revision: body.expected_revision }
+    setLiveProposal({ actorId, proposal: { plan: approval.plan, plan_hash: approval.plan_hash }, revision: body.expected_revision })
+  }, [actorId, discardLiveProposal])
+  const executeLiveScreening = useCallback(async (hash: string, body: LiveScreeningEvidenceInput) => {
+    const review = signedProposal.current
+    if (!review || review.actorId !== actorId || currentActor.current !== actorId ||
+        hash !== review.approval.plan_hash || body.provider_name !== review.approval.plan.provider_name ||
+        body.expected_revision !== review.revision || Date.now() >= Date.parse(review.approval.plan.expires_at)) {
+      throw new Error('Review a current screening plan first')
+    }
+    const { approval } = review
+    // Consume the local approval before sending, including if transport fails.
+    discardLiveProposal()
+    try {
+      const report = await request<NonNullable<LiveScreeningRecord['report']>>(liveScreeningPath + '/execute', {
+        method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({
+          ...body, run_id: approval.plan.run_id, expires_at: approval.plan.expires_at,
+          expected_plan_hash: approval.plan_hash, plan_signature: approval.plan_signature,
+          confirmation: 'approve_exact_live_screening_at_zero_cost',
+        }),
+      })
+      return report.result.quality_percent != null ? 'completed' : 'partial'
+    } finally {
+      if (currentActor.current === actorId) {
+        // Reconcile the saved run after success or an uncertain transport outcome using reads only.
+        await Promise.allSettled([refreshLiveScreening(), openLiveScreening([approval.plan.run_id])])
+      }
+    }
+  }, [actorId, discardLiveProposal, openLiveScreening, refreshLiveScreening])
+  const visibleLiveProposal = liveProposal?.actorId === actorId && projection.actorId === actorId &&
+    projection.data?.live_screening_available && projection.data.profiles.some(profile =>
+      !profile.enabled && profile.credential_configured &&
+      profile.provider_name === liveProposal.proposal.plan.provider_name &&
+      profile.selected_model === liveProposal.proposal.plan.model && profile.revision === liveProposal.revision)
+    ? liveProposal.proposal : null
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
-  return { active, setActive, configureOperator, saveProvider, refreshProviders, checkMetadata, metadata,
-    prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance,
+  return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, refreshProviders, checkMetadata, metadata,
+    prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
+    runScreeningFixtures, openScreeningRun, refreshScreeningHistory,
+    liveScreeningRuns: liveRuns?.actorId === actorId ? liveRuns.runs : null,
+    liveScreeningReports: liveReports?.actorId === actorId ? liveReports.records : [],
+    refreshLiveScreening, openLiveScreening,
+    liveScreeningProposal: visibleLiveProposal,
+    prepareLiveScreening, executeLiveScreening, discardLiveProposal,
+    screeningRuns: screeningHistory?.actorId === actorId ? screeningHistory.runs : null,
+    screeningHistoryUnavailable: screeningHistory?.actorId === actorId && screeningHistory.unavailable,
+    screeningComparison: screening?.actorId === actorId ? screening.result : null,
+    benchmarkHistoryStale,
+    benchmarkRuns: benchmarkHistory?.actorId === actorId ? benchmarkHistory.runs : null,
     acceptance: acceptanceProjection?.actorId === actorId ? acceptanceProjection.result : null,
     data: projection.actorId === actorId ? projection.data : null,
     error: projection.actorId === actorId ? projection.error : null,

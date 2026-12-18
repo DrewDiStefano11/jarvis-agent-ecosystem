@@ -66,6 +66,7 @@ class EvaluationCase:
     adversarial_outputs: dict[str, str] = field(default_factory=dict)
     context_variant_of: str | None = None
     max_output_chars: int = 20000
+    max_output_tokens: int | None = None
 
 
 def _json(payload: object) -> str:
