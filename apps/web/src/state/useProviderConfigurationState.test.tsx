@@ -36,7 +36,7 @@ it('prepares without inference and sends only after a separate explicit approval
 })
 
 it('does not fetch off-page or expose another identity’s saved provider projection', async () => {
-  const data: ProviderConfiguration = { profiles: [], execution_mode: 'disabled', cloud_execution_enabled: false, credential_storage: 'windows_dpapi' }
+  const data: ProviderConfiguration = { integrations: [], profiles: [], execution_mode: 'disabled', cloud_execution_enabled: false, credential_storage: 'windows_dpapi' }
   const pending: Array<(value: ProviderConfiguration) => void> = []
   vi.mocked(request).mockImplementation(() => new Promise(resolve => { pending.push(resolve as (value: ProviderConfiguration) => void) }))
   const selectActor = vi.fn()

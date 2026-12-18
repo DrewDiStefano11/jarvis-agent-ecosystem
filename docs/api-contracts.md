@@ -840,6 +840,16 @@ are `native-commit/queue` (`QueueDevelopmentCommit`) and `publication/queue`
 (`QueueDevelopmentPublication`), returning `NativeQueueSelection`. OpenAPI remains
 authoritative. These routes require separately enabled remote operator authority.
 
+After reviewing the native commit preview and queuing that exact revision, the
+configured operator can submit
+`POST /api/remote/development/workspaces/{workspace_id}/iterations/{dispatch_id}/native-commit/validation/approve`.
+The request carries the active `queue_id` and `expected_execution_plan_hash`.
+The journal rechecks the operator, acknowledged selection, original lease and
+native source before writing the approval. The resulting `JournalApproval`
+expires after five minutes. The operation issues source validation authority
+only. Protected source staging, receipts, commit execution and VM operations
+retain their existing gates.
+
 Queue selectors freeze explicit native command/approval/plan references, original
 dispatch/editing/run/attempt and, for commits, exact future B journal/execution
 hashes. The independent operator selects each stage; model output and task

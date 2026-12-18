@@ -61,7 +61,10 @@ try {
     Assert-PrivateObject $PSScriptRoot
     Assert-PrivateObject $PSCommandPath
     $enrolled=Read-PinnedRecord 'controller-enrollment-v1.json' $EnrollmentDigest
-    $active=Read-PinnedRecord 'controller-activation-v1.json' $ActivationDigest
+    $activationName="controller-activation-$ActivationDigest.json"
+    $versioned=Test-Path -LiteralPath (Join-Path $PSScriptRoot $activationName)
+    if (!$versioned) { $activationName='controller-activation-v1.json' }
+    $active=Read-PinnedRecord $activationName $ActivationDigest
     if ($enrolled.vmId -ne "$VmId" -or $enrolled.hostMachineGuid -ne "$HostGuid" -or
         $enrolled.ownershipDigest -cne $OwnerDigest -or $enrolled.vmName -cnotmatch '^jarvis-validation-[a-f0-9]{32}$' -or
         $HostGuid -ne [guid](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid -or
@@ -70,7 +73,13 @@ try {
         $active.serviceDiskSha256 -cnotmatch '^[a-f0-9]{64}$' -or $active.serviceDiskSha256 -eq $enrolled.childSha256 -or
         $active.additionalSpendingCents -isnot [int] -or $active.additionalSpendingCents -ne 0) { throw 'Protected activation required' }
     $base=Join-Path $PSScriptRoot 'noble.vhdx'
-    $osDisk=Join-Path (Join-Path $PSScriptRoot $enrolled.vmName) 'service.vhdx'
+    $serviceDiskName='service.vhdx'
+    if ($versioned) {
+        if ($active.storageSha256 -isnot [string] -or $active.storageSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            $active.serviceDiskName -cne "service-$($active.storageSha256).vhdx") { throw 'Protected service disk required' }
+        $serviceDiskName=$active.serviceDiskName
+    }
+    $osDisk=Join-Path (Join-Path $PSScriptRoot $enrolled.vmName) $serviceDiskName
     $source=(Get-VMDvdDrive -VM (Get-VM -Id $VmId)).Path
     if (!$source -or $source -ne $SourcePath -or $source -isnot [string] -or $source -notmatch '^[a-zA-Z]:\\.+\\source\.iso$') { throw 'Missing optical source' }
     foreach ($path in @($base,(Split-Path $osDisk -Parent),$osDisk,$source)) {
