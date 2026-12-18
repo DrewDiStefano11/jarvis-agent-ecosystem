@@ -63,6 +63,7 @@ export interface ImprovementCandidate {
 export interface ImprovementScheduleStatus {
   enabled: boolean
   auto_admit: boolean
+  queue_planning?: boolean
   interval_seconds: number
   capture_id?: string | null
   window_end?: string | null

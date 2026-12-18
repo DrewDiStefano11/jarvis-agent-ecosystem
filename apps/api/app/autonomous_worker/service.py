@@ -89,6 +89,10 @@ from app.models.coordination import CoordinationRecord
 from app.models.development_dispatch import DevelopmentIteration
 from app.models.tool_execution import ToolExecutionResult
 from app.repositories.task_leases import TaskLeaseRepository
+from app.self_improvement.scheduled_planning import (
+    is_scheduled_planning,
+    require_scheduled_planning,
+)
 from app.services.execution_budget import (
     direct_providers,
     direct_request_bound,
@@ -482,6 +486,8 @@ class AutonomousWorkerService:
                         )
                 except RuntimePermissionDeniedError:
                     continue
+                if not self._scheduled_planning_available(snapshot):
+                    continue
                 request = snapshot.specification.autonomous_execution
                 if request is None:
                     continue
@@ -589,6 +595,8 @@ class AutonomousWorkerService:
                         self.runtime.authorizer.authorize(actor, "claim", snapshot=snapshot)
                 except RuntimePermissionDeniedError:
                     continue
+                if not self._scheduled_planning_available(snapshot):
+                    continue
                 request = snapshot.specification.autonomous_execution
                 if request is None:
                     continue
@@ -641,6 +649,8 @@ class AutonomousWorkerService:
                 "start_attempt",
                 snapshot=snapshot,
             )
+        if not self._scheduled_planning_available(snapshot):
+            return None
         request = snapshot.specification.autonomous_execution
         if request is None:
             return None
@@ -1196,6 +1206,22 @@ class AutonomousWorkerService:
                 self.settings.autonomous_worker_lease_seconds,
             )
 
+    def _require_scheduled_planning(self, snapshot):
+        if is_scheduled_planning(snapshot.specification.run_id):
+            with self.executions.sessions() as session:
+                require_scheduled_planning(
+                    session, self.settings, self.runtime.authorizer.identity, snapshot.specification
+                )
+
+    def _scheduled_planning_available(self, snapshot):
+        try:
+            self._require_scheduled_planning(snapshot)
+        except DomainError as exc:
+            if exc.code != "SCHEDULED_PLANNING_UNAVAILABLE":
+                raise
+            return False
+        return True
+
     def _assert_live_policy(
         self,
         snapshot: AgentRunSnapshot,
@@ -1205,6 +1231,7 @@ class AutonomousWorkerService:
     ) -> None:
         self.validate_enabled()
         current = self.runtime.read_run_authorized(snapshot.specification.run_id, actor)
+        self._require_scheduled_planning(current)
         if not self.executions.target_identity_active(current.specification.agent_id):
             raise AutonomousWorkerError("RUNTIME_EXECUTION_NOT_ELIGIBLE")
         if current.state in {
@@ -1727,7 +1754,7 @@ class AutonomousWorkerService:
             worker_id=worker_id,
             lease_token=lease_token,
         )
-        if self.coordinator is not None:
+        if self.coordinator is not None and not is_scheduled_planning(execution.runtimeRunId):
             graph = self.coordinator.decomposition.current(
                 execution.taskId, actor_id=actor.actor_id
             )
@@ -2097,8 +2124,10 @@ class AutonomousWorkerService:
         return snapshot
 
     def _requires_operator_review(self, execution):
-        return execution.requiresHumanReview or self.executions.goal_review_required(
-            execution.taskId
+        return (
+            is_scheduled_planning(execution.runtimeRunId)
+            or execution.requiresHumanReview
+            or self.executions.goal_review_required(execution.taskId)
         )
 
     async def _recover_finalization(
@@ -2176,6 +2205,8 @@ class AutonomousWorkerService:
         if self._reconcile_completed_elsewhere_recovery(snapshot, actor, execution):
             return None
         if self._reconcile_failed_recovery(snapshot, actor, execution):
+            return None
+        if not self._scheduled_planning_available(snapshot):
             return None
         if review is not None and review.outcome is PlanReviewOutcome.REVISION_REQUESTED:
             # The committed review record is authoritative: resume the bounded
