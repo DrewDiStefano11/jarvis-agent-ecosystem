@@ -602,3 +602,26 @@
     animation: none !important;
   }
 }
+
+.res-screening-scroll {
+  overflow-x: auto;
+  margin-block: 0.75rem;
+}
+
+.res-screening-table {
+  width: 100%;
+  min-width: 26rem;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.res-screening-table caption,
+.res-screening-table th,
+.res-screening-table td {
+  padding: 0.55rem 0.65rem;
+  border-bottom: 1px solid rgb(148 163 184 / 22%);
+}
+
+.res-screening-table caption {
+  text-align: left;
+}

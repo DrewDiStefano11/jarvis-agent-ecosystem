@@ -1,6 +1,7 @@
 """Write-only credentials and safe operator provider projections."""
 
 import re
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
@@ -135,7 +136,9 @@ class ModelConfigurationView(BaseModel):
     integrations: list[ProviderIntegrationView]
     execution_mode: Literal["disabled", "local_only", "free_only"]
     cloud_execution_enabled: bool
-    credential_storage: Literal["windows_dpapi", "unavailable"]
+    live_screening_available: bool = False
+    credential_storage: Literal["windows_dpapi", "temporary_encrypted", "unavailable"]
+    credential_expires_at: datetime | None = None
 
 
 class ProviderMetadataRequest(BaseModel):

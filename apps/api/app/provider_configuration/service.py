@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.agent_runtime.authorization import IdentityRuntimeAuthorizer
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, SystemStateRow
+from app.model_evaluation.screening_history import LiveScreeningHistory, ScreeningHistory
 from app.model_providers.errors import ModelProviderError
 from app.model_providers.free_capacity import require_allowance, require_nonbillable_account
 from app.models.provider_configuration import (
@@ -26,10 +27,20 @@ from app.provider_configuration.repository import (
 
 
 class ProviderConfigurationService:
-    def __init__(self, app):
+    def __init__(self, app, *, credential_vault=None):
         self.app = app
         self.identity = app.state.identity_service
+        self.credential_vault = credential_vault
         self.repository = ProviderConfigurationRepository(app.state.repository.session_factory)
+        self.screening = ScreeningHistory(self.repository.sessions, self.authorize)
+        self.live_screening_history = LiveScreeningHistory(self.repository.sessions, self.authorize)
+
+    def open_credential(self, row, configuration):
+        if self.credential_vault is None:
+            return unprotect(row.encrypted_credential)
+        return self.credential_vault.open(
+            row.encrypted_credential, configuration.provider_name, configuration.integration
+        )
 
     def authorize(self, actor, session):
         if IdentityRuntimeAuthorizer(self.identity).authenticate(actor.actor_id) != actor:
@@ -66,7 +77,7 @@ class ProviderConfigurationService:
             state = "credential_required"
         else:
             try:
-                key = unprotect(row.encrypted_credential)
+                key = self.open_credential(row, configuration)
             except DomainError:
                 state = "credential_unavailable"
             else:
@@ -126,6 +137,24 @@ class ProviderConfigurationService:
         configuration = ProviderProfileConfiguration.model_validate(
             body.model_dump(exclude={"api_key", "clear_credential", "expected_revision"})
         )
+        if self.credential_vault is not None and (
+            configuration.enabled or configuration.allowance or configuration.model_assignments
+        ):
+            raise DomainError(
+                "MODEL_REMOTE_DISABLED_PROFILES_ONLY",
+                "Remote Resources accepts disabled profiles with no routing assignments.",
+                403,
+            )
+        if (
+            self.credential_vault is not None
+            and body.api_key
+            and body.api_key.get_secret_value() in configuration.model_dump_json()
+        ):
+            raise DomainError(
+                "MODEL_CREDENTIAL_IN_METADATA",
+                "Enter the credential only in the API key field.",
+                422,
+            )
         with self.app.state.task_leases._write() as session:
             self.authorize(actor, session)
             existing = self.repository.read(session, body.provider_name)
@@ -202,7 +231,13 @@ class ProviderConfigurationService:
             if body.clear_credential:
                 encrypted = None
             elif body.api_key is not None:
-                encrypted = protect(body.api_key)
+                encrypted = (
+                    protect(body.api_key)
+                    if self.credential_vault is None
+                    else self.credential_vault.seal(
+                        body.api_key, configuration.provider_name, configuration.integration
+                    )
+                )
             if configuration.enabled:
                 if not encrypted:
                     raise DomainError(

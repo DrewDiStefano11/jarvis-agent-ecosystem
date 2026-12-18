@@ -15,7 +15,6 @@ from app.models.provider_configuration import (
     ProviderIntegrationView,
     ProviderMetadataView,
 )
-from app.provider_configuration.protection import unprotect
 
 _CATALOG_ENDPOINTS = {
     "groq": "https://api.groq.com/openai/v1/models",
@@ -235,7 +234,7 @@ async def check_profile_metadata(service, actor, name, revision, *, client=None)
             raise DomainError(
                 "MODEL_CREDENTIAL_UNAVAILABLE", "Store a protected credential first.", 409
             )
-        credential = None if public_catalog else unprotect(row.encrypted_credential)
+        credential = None if public_catalog else service.open_credential(row, configuration)
         expected_digest = row.private_digest
         selected_model = configuration.selected_model
         service.app.state.task_leases._add_event(

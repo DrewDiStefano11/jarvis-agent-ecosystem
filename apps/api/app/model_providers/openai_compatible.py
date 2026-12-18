@@ -29,6 +29,7 @@ from app.model_providers.errors import (
     ProviderConfigurationError,
     ProviderExecutionDisabledError,
     QuotaExhaustedError,
+    RateLimitError,
 )
 from app.model_providers.free_capacity import FreeCapacityRepository, require_allowance
 from app.model_providers.groq_rate_limits import RateBlocked
@@ -77,6 +78,7 @@ class OpenAICompatibleProvider(ProviderBase):
         free_capacity: FreeCapacityRepository | None = None,
         configuration_guard=None,
         groq_capacity=None,
+        strict_screening: bool = False,
     ) -> None:
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ProviderConfigurationError("provider name must contain 1 to 120 characters")
@@ -138,6 +140,11 @@ class OpenAICompatibleProvider(ProviderBase):
         self.free_capacity = free_capacity
         self.configuration_guard = configuration_guard
         self.groq_capacity = groq_capacity
+        self.strict_screening = strict_screening
+        if strict_screening and (
+            free_allowance is None or execution_mode != "free_only" or configuration_guard is None
+        ):
+            raise ProviderConfigurationError("screening requires a guarded free allowance")
         if free_allowance is not None:
             from app.model_providers.free_endpoints import compatible_endpoint
 
@@ -235,6 +242,58 @@ class OpenAICompatibleProvider(ProviderBase):
                     error.retryable = False
             raise
 
+    def completion_payload(self, request: ModelExecutionRequest) -> dict[str, Any]:
+        model = request.model or self.default_model
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    key: value
+                    for key, value in {
+                        "role": message.role.value,
+                        "content": message.content,
+                        "name": message.name,
+                    }.items()
+                    if value is not None
+                }
+                for message in request.messages
+            ],
+            "stream": False,
+        }
+        if request.temperature is not None:
+            payload["temperature"] = request.temperature
+        if request.max_output_tokens is not None:
+            payload["max_tokens"] = request.max_output_tokens
+        if self.free_allowance is not None and self.free_allowance.integration == "groq":
+            if request.max_output_tokens is None:
+                raise ProviderExecutionDisabledError(
+                    "Groq requires a bounded completion", provider=self.name
+                )
+            payload.pop("max_tokens", None)
+            payload["max_completion_tokens"] = request.max_output_tokens
+        if request.tools:
+            payload["tools"] = [tool.wire_definition() for tool in request.tools]
+        if (
+            request.output_schema is not None
+            and ModelCapability.STRUCTURED_OUTPUT in self.capabilities
+        ):
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": request.output_schema.name,
+                    "schema": request.output_schema.json_schema,
+                },
+            }
+        if self.strict_screening and self.free_allowance.integration == "openrouter":
+            payload["provider"] = {
+                "allow_fallbacks": False,
+                "require_parameters": True,
+                "max_price": {"prompt": 0, "completion": 0, "request": 0},
+            }
+            if request.prefer_no_reasoning and payload["model"] == "google/gemma-4-31b-it:free":
+                payload["reasoning"] = {"effort": "none"}
+        return payload
+
     async def _execute(self, request, groq_context=None) -> ModelExecutionResponse:
         self._require_current_configuration()
         request = ModelExecutionRequest.model_validate(request.model_dump())
@@ -265,46 +324,7 @@ class OpenAICompatibleProvider(ProviderBase):
         if verified and groq_context is None:
             assert self.free_capacity is not None and self.free_allowance is not None
             self.free_capacity.reserve(self.free_allowance, model)
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {
-                    key: value
-                    for key, value in {
-                        "role": message.role.value,
-                        "content": message.content,
-                        "name": message.name,
-                    }.items()
-                    if value is not None
-                }
-                for message in request.messages
-            ],
-            "stream": False,
-        }
-        if request.temperature is not None:
-            payload["temperature"] = request.temperature
-        if request.max_output_tokens is not None:
-            payload["max_tokens"] = request.max_output_tokens
-        if groq_context is not None:
-            if request.max_output_tokens is None:
-                raise ProviderExecutionDisabledError(
-                    "Groq requires a bounded completion", provider=self.name
-                )
-            payload.pop("max_tokens", None)
-            payload["max_completion_tokens"] = request.max_output_tokens
-        if request.tools:
-            payload["tools"] = [tool.wire_definition() for tool in request.tools]
-        if (
-            request.output_schema is not None
-            and ModelCapability.STRUCTURED_OUTPUT in self.capabilities
-        ):
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": request.output_schema.name,
-                    "schema": request.output_schema.json_schema,
-                },
-            }
+        payload = self.completion_payload(request)
         if groq_context is not None:
             # UTF-8 bytes bound byte-level tokenization; retain conservative
             # message framing and a fixed envelope margin in addition to output.
@@ -343,6 +363,7 @@ class OpenAICompatibleProvider(ProviderBase):
                 client,
                 "chat/completions",
                 tools_enabled=bool(request.tools),
+                maximum_wire_bytes=65536 if self.strict_screening else None,
                 provider=self.name,
                 model=model,
                 json=payload,
@@ -379,7 +400,11 @@ class OpenAICompatibleProvider(ProviderBase):
                 await client.aclose()
         if translated_error is not None:
             if (
-                isinstance(translated_error, QuotaExhaustedError)
+                (
+                    isinstance(translated_error, QuotaExhaustedError)
+                    or self.strict_screening
+                    and isinstance(translated_error, RateLimitError)
+                )
                 and self.free_allowance is not None
                 and groq_context is None
             ):
