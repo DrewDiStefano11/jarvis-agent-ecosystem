@@ -44,7 +44,7 @@ Default-off `auto_admit` records analysis only. Empty evidence creates no invent
 
 ## Limits and host acceptance
 
-The scheduler analyzes existing evidence and optionally queues advisory work. It performs no model calls, source mutation, candidate command execution, workspace integration, experiment validation, publication, merge or promotion. Existing reviewed-plan/runtime/source approvals remain necessary for later work.
+The scheduler analyzes existing evidence and can queue bounded planning on the native worker. Development, protected validation, and publication each retain their existing exact approvals.
 
 The API cancels the scheduler before broker/database shutdown. Actual unattended boot/logon, extended idle/resource behavior and permanent-host recovery still require acceptance on the chosen host. The permanent-host matrix remains partial. Executable experiments require the separately verified isolation and protected validation collector; no fixture result substitutes for that evidence.
 
@@ -90,3 +90,9 @@ pins the reviewed artifact and original improvement evidence, and checks the
 actor's result-read permission before using that material as reference data.
 The draft still needs the normal workspace, exact source plan, validation,
 commit and publication approvals.
+
+A retry-exhausted development successor or an independently reviewed native
+draft delivery settles the original finding for admission purposes. The
+scheduler can use the freed slot for other work and reconsider the same scope
+when materially new evidence appears. Delivery review records the disposition
+of the draft and carries no merge or experiment validation authority.

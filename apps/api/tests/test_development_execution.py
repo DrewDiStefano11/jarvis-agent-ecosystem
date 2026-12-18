@@ -1423,6 +1423,8 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
     assert runtime_snapshot.state == "paused"
     assert counts == {"git": 1, "pr": 1} and len(c.calls) == 1
     assert await service.run_once(authority.worker_id, actor) is None
+    await finish_scheduled_cycle(app, operator, workspace, operation_id, reviewed)
+    assert counts == {"git": 1, "pr": 1}
     for restarted in restarted_apps:
         restarted.state.engine.dispose()
 
@@ -1832,3 +1834,41 @@ async def test_changed_coding_manifest_blocks_physical_development_request(
         assert (target / "source.py").read_bytes() == b"value = 1\n"
         assert not (target / "new.py").exists()
         assert await service.run_once(authority.worker_id, actor) is None
+
+
+async def finish_scheduled_cycle(app, reviewer, workspace, publication_id, reviewed_task):
+    from datetime import UTC, datetime, timedelta
+
+    from app.autonomous_worker.provisioning import _find_permission
+    from tests.test_improvement_schedule import scheduler_after_development
+    from tests.test_native_publication_review import command_from_item
+
+    for permission_key in ("results.read", "results.review"):
+        permission = _find_permission(app.state.identity_service, permission_key)
+        app.state.identity_service.assign_permission(
+            reviewer.actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=reviewed_task.id,
+            ),
+        )
+    now = datetime(2026, 10, 27, 12, tzinfo=UTC)
+    scheduler = scheduler_after_development(app, reviewed_task.id, now)
+    pending = await scheduler.tick(now)
+    assert pending.outcome == "blocked" and pending.task_id is None
+
+    reviews = app.state.native_publication_review_service
+    item = reviews.preview(reviewer, workspace, publication_id)
+    command = command_from_item(item, reviewer)
+    receipt = reviews.decide(reviewer, command)
+    assert receipt.decision == "accept" and not receipt.automatic_merge_allowed
+    assert reviews.decide(reviewer, command) == receipt
+    assert app.state.repository.get_task_durable(reviewed_task.id).status == "completed"
+
+    unchanged = await scheduler.tick(now + timedelta(hours=1))
+    assert unchanged.outcome == "blocked" and unchanged.task_id is None
+    next_work = await scheduler.tick(now + timedelta(hours=2))
+    assert next_work.outcome == "selected"
+    assert next_work.task_id not in {reviewed_task.id, reviewed_task.parentTaskId}

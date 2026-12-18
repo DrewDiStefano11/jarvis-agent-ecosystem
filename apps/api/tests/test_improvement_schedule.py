@@ -1367,3 +1367,86 @@ async def accepted_scheduled_development(app, tmp_path, operator_request):
             settings.improvement_schedule_json,
             app.state.model_router.registry._providers,
         ) = previous
+
+
+def scheduler_after_development(app, successor_id, first_window):
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+    from app.self_improvement.backlog_repository import ImprovementBacklogRepository
+    from app.self_improvement.schedule import ImprovementScheduler
+    from tests.test_self_improvement import baseline, source
+
+    with app.state.repository.session_factory() as session:
+        evidence = ImprovementBacklogRepository.development_evidence_in_session(
+            session, successor_id
+        )
+    assert evidence.reviewed_plan.development_task_id == successor_id
+    actor = app.state.agent_runtime_service.authenticate_actor(evidence.entry.selected_by)
+    policy = ImprovementSchedulePolicy(
+        enabled=True,
+        actor_id=actor.actor_id,
+        repo_sha="a" * 40,
+        configuration_fingerprint="b" * 64,
+        safety_fingerprint="c" * 64,
+        auto_admit=True,
+    )
+
+    class Window:
+        def __init__(self, start, end):
+            self.end = end
+
+        def collect(self):
+            measured = baseline(
+                values=(0.25, 1) if self.end >= first_window + timedelta(hours=2) else (0, 1),
+                provenance=source(source_id="reconcile-" + self.end.isoformat()),
+            )
+            return measured.sources[0], measured.observations
+
+    return ImprovementScheduler(
+        app.state.repository,
+        app.state.broker,
+        app.state.identity_service,
+        policy,
+        source_factory=Window,
+        resources=lambda: True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled_after_exhaustion", [False, True])
+async def test_exhausted_reviewed_successor_requires_new_material_evidence(
+    tmp_path, cancelled_after_exhaustion
+):
+    from app.main import create_app
+    from app.self_improvement.candidate_repository import CandidateRepository
+    from tests.test_improvement_backlog import exhaust_native_task
+    from tests.test_persistence import database_url
+
+    app = create_app(database_url=database_url(tmp_path / "successor-outcomes.db"))
+    try:
+        review = await accepted_scheduled_development(
+            app, tmp_path, "Implement a bounded change for this finding."
+        )
+        now = datetime(2026, 10, 27, 12, tzinfo=UTC)
+        scheduler = scheduler_after_development(app, review.developmentTaskId, now)
+        active = await scheduler.tick(now)
+        assert active.outcome == "blocked" and active.task_id is None
+        exhaust_native_task(app, review.developmentTaskId)
+        if cancelled_after_exhaustion:
+            app.state.task_leases.cancel_task(review.developmentTaskId)
+
+        repeated = await scheduler.tick(now + timedelta(hours=1))
+        assert repeated.baseline_id != active.baseline_id
+        assert repeated.outcome == "blocked" and repeated.task_id is None
+        available = CandidateRepository(app.state.repository.session_factory).get_candidates()
+        assert all(item.baseline_id != repeated.baseline_id for item in available)
+
+        reconstructed = scheduler_after_development(app, review.developmentTaskId, now)
+        next_work = await reconstructed.tick(now + timedelta(hours=2))
+        assert next_work.outcome == "selected" and next_work.task_id not in {
+            review.taskId,
+            review.developmentTaskId,
+        }
+        assert await reconstructed.tick(now + timedelta(hours=2)) == next_work
+        assert len(reconstructed.backlog.backlog.entries()) == 2
+    finally:
+        app.state.engine.dispose()

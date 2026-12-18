@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, exists, literal, or_, select
 from sqlalchemy.orm import aliased
 
 from app.core.errors import DomainError
@@ -37,6 +37,60 @@ def active_task_scope(task=TaskRow):
     return or_(
         task.status.not_in(TERMINAL_TASKS),
         and_(task.status == "failed", task.retry_count < task.maximum_retries),
+    )
+
+
+def _reviewed_successors(successor):
+    return (
+        select(successor.id)
+        .join(
+            ResultReviewRow,
+            ResultReviewRow.payload["developmentTaskId"].as_string() == successor.id,
+        )
+        .join(ModelExecutionRow, ModelExecutionRow.execution_id == ResultReviewRow.execution_id)
+        .where(
+            successor.parent_task_id == TaskRow.id,
+            ModelExecutionRow.task_id == TaskRow.id,
+            ResultReviewRow.decision == "accept",
+        )
+        .correlate(TaskRow)
+    )
+
+
+def _exhausted_task(task):
+    # An operator can cancel a failed task after the native attempt was exhausted.
+    terminal_failure = exists(
+        select(AuditEventRow.id)
+        .where(
+            AuditEventRow.task_id == task.id,
+            AuditEventRow.new_state == "failed",
+            AuditEventRow.event_type.in_(("task.failed", "task.lease.expired")),
+            AuditEventRow.payload["payload"]["attemptNumber"].as_integer() >= task.maximum_retries,
+        )
+        .correlate(task)
+    )
+    return and_(
+        task.retry_count >= task.maximum_retries,
+        or_(task.status == "failed", and_(task.status == "cancelled", terminal_failure)),
+    )
+
+
+def _reviewed_delivery(task):
+    receipt = AuditEventRow.payload["payload"]["receipt"]
+    return exists(
+        select(AuditEventRow.id)
+        .where(
+            AuditEventRow.task_id == task.id,
+            AuditEventRow.event_type == "publication.result_reviewed",
+            AuditEventRow.new_state == task.status,
+            receipt["task_id"].as_string() == task.id,
+            task.result == literal("publication:") + receipt["publication_id"].as_string(),
+            or_(
+                and_(task.status == "completed", receipt["decision"].as_string() == "accept"),
+                and_(task.status == "cancelled", receipt["decision"].as_string() == "reject"),
+            ),
+        )
+        .correlate(task)
     )
 
 
@@ -92,14 +146,12 @@ class ImprovementBacklogRepository:
     def exhausted_evidence_in_session(session, scopes):
         if not scopes:
             return {}
-        # Cancellation can close a failed task, without undoing a native terminal attempt.
-        terminal_failure = exists(
-            select(AuditEventRow.id).where(
-                AuditEventRow.task_id == TaskRow.id,
-                AuditEventRow.new_state == "failed",
-                AuditEventRow.event_type.in_(("task.failed", "task.lease.expired")),
-                AuditEventRow.payload["payload"]["attemptNumber"].as_integer()
-                >= TaskRow.maximum_retries,
+        # A finalized delivery settles these findings for scheduling purposes only.
+        # It contributes no performance measurements or promotion evidence.
+        successor = aliased(TaskRow)
+        settled_successor = exists(
+            _reviewed_successors(successor).where(
+                or_(_exhausted_task(successor), _reviewed_delivery(successor))
             )
         )
         rows = session.execute(
@@ -108,11 +160,7 @@ class ImprovementBacklogRepository:
             .where(
                 ImprovementRecordRow.kind == ENTRY_KIND,
                 ImprovementRecordRow.payload["scope_key"].as_string().in_(sorted(scopes)),
-                TaskRow.retry_count >= TaskRow.maximum_retries,
-                or_(
-                    TaskRow.status == "failed",
-                    and_(TaskRow.status == "cancelled", terminal_failure),
-                ),
+                or_(_exhausted_task(TaskRow), settled_successor),
             )
             .limit(MAX_EXHAUSTED_HISTORY + 1)
         ).all()
@@ -139,18 +187,7 @@ class ImprovementBacklogRepository:
     def active_scopes_in_session(session):
         successor = aliased(TaskRow)
         active_successor = exists(
-            select(successor.id)
-            .join(
-                ResultReviewRow,
-                ResultReviewRow.payload["developmentTaskId"].as_string() == successor.id,
-            )
-            .join(ModelExecutionRow, ModelExecutionRow.execution_id == ResultReviewRow.execution_id)
-            .where(
-                successor.parent_task_id == TaskRow.id,
-                ModelExecutionRow.task_id == TaskRow.id,
-                ResultReviewRow.decision == "accept",
-                active_task_scope(successor),
-            )
+            _reviewed_successors(successor).where(active_task_scope(successor))
         )
         rows = session.execute(
             select(ImprovementRecordRow, TaskRow.status)
