@@ -38,9 +38,9 @@ def native(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def capacity(sessions, limit=1, **kwargs):
+def capacity(sessions, limit=1, *, wait_seconds=5, **kwargs):
     return InferenceCapacity(
-        sessions, maximum=limit, resources=lambda: True, wait_seconds=0.05, **kwargs
+        sessions, maximum=limit, resources=lambda: True, wait_seconds=wait_seconds, **kwargs
     )
 
 
@@ -177,7 +177,7 @@ async def test_failure_and_cancellation_hold_capacity_until_bound(native):
 
 async def test_capacity_wait_does_not_checkpoint_or_fallback(native):
     sessions, _ = native
-    gate = capacity(sessions)
+    gate = capacity(sessions, wait_seconds=0.05)
     assert gate.try_acquire(1) is not None
     first, second = FakeProvider("first"), FakeProvider("second")
     first.timeout_seconds = second.timeout_seconds = 1
@@ -347,10 +347,10 @@ async def test_cancelled_acquisition_releases_late_claim(native, monkeypatch):
     original = gate.try_acquire
     calls = []
 
-    def paused(seconds):
+    def paused(seconds, **kwargs):
         entered.set()
         assert proceed.wait(3)
-        result = original(seconds)
+        result = original(seconds, **kwargs)
         committed.set()
         return result
 
@@ -375,6 +375,52 @@ async def test_cancelled_acquisition_releases_late_claim(native, monkeypatch):
     finally:
         proceed.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("commit_before_timeout", [False, True])
+async def test_expired_admission_does_not_hold_unused_capacity(
+    native, monkeypatch, commit_before_timeout
+):
+    from threading import Event
+
+    sessions, _ = native
+    wall_clock = datetime.now(UTC)
+    gate = capacity(sessions, wait_seconds=0.5, clock=lambda: wall_clock)
+    original = gate.try_acquire
+    entered, proceed, returned = Event(), Event(), Event()
+
+    def paused(seconds, **kwargs):
+        try:
+            claim = original(seconds, **kwargs) if commit_before_timeout else None
+            if commit_before_timeout:
+                assert claim is not None
+            entered.set()
+            assert proceed.wait(5)
+            if not commit_before_timeout:
+                assert original(seconds, **kwargs) is None
+            return claim
+        finally:
+            returned.set()
+
+    async def forbidden():
+        pytest.fail("An expired admission must never reach model dispatch")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(gate, "try_acquire", paused)
+        task = asyncio.create_task(gate.run(forbidden, timeout_seconds=30))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert gate.snapshot().occupiedSlots == int(commit_before_timeout)
+            with pytest.raises(BudgetExceededError):
+                await asyncio.wait_for(asyncio.shield(task), 3)
+            assert gate.snapshot().occupiedSlots == 0
+        finally:
+            proceed.set()
+            await asyncio.gather(task, return_exceptions=True)
+            assert await asyncio.to_thread(returned.wait, 3)
+
+    assert gate.snapshot().occupiedSlots == 0
+    assert await gate.run(lambda: asyncio.sleep(0, result="next"), timeout_seconds=1) == "next"
 
 
 async def test_busy_inference_gate_preserves_real_nonbillable_provider_quota(native):
@@ -411,7 +457,7 @@ async def test_busy_inference_gate_preserves_real_nonbillable_provider_quota(nat
             free_capacity=quota,
             client=client,
         )
-        gate = capacity(sessions)
+        gate = capacity(sessions, wait_seconds=0.05)
         assert gate.try_acquire(1) is not None
         before = quota.snapshot()
         router = ModelRouter(
@@ -476,7 +522,8 @@ async def test_native_predispatch_refusal_releases_only_unused_capacity(
         gate = capacity(sessions)
         from app.model_providers.errors import ModelProviderError
 
-        with pytest.raises(ModelProviderError):
+        expected = QuotaExhaustedError if failure == "quota" else ModelProviderError
+        with pytest.raises(expected):
             await gate.run(
                 lambda: provider.execute(
                     ModelExecutionRequest(prompt="fixture", max_output_tokens=64)
@@ -539,11 +586,11 @@ async def test_native_preflight_cancellation_and_timeout_remain_quarantined(
     gate = InferenceCapacity(sessions, resources=lambda: True, wait_seconds=5)
     acquire = gate.try_acquire
 
-    def delayed_acquisition(seconds):
+    def delayed_acquisition(seconds, **kwargs):
         # Model realistic SQLite/thread scheduling separately from the short
         # provider deadline. This test must reach preflight before exercising it.
         time.sleep(0.1)
-        return acquire(seconds)
+        return acquire(seconds, **kwargs)
 
     monkeypatch.setattr(gate, "try_acquire", delayed_acquisition)
     provider = OpenAICompatibleProvider(
