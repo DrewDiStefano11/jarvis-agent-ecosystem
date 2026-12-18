@@ -1168,6 +1168,23 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
         assert result.requiresHumanReview is False
         assert len(calls) == 1
         assert calls[0]["options"]["num_predict"] == 1536
+
+        from app.models.result_review import ReviewResultCommand
+        from app.result_review.provisioning import configure_result_reviewer
+        from tests.test_result_review import decision_body
+
+        settings.improvement_schedule_json = policy.model_dump_json()
+        reviewer = configure_result_reviewer(app.state.identity_service)
+        review = app.state.result_review_service
+        (item,) = review.pending(reviewer)
+        command = ReviewResultCommand.model_validate(
+            decision_body(item.model_dump(mode="json"), reviewer)
+        )
+        receipt = review.decide(reviewer, command)
+        assert receipt.taskId == result.taskId
+        assert receipt.artifactId is not None
+        assert review.decide(reviewer, command) == receipt
+        assert app.state.repository.get_task_durable(result.taskId).status == "completed"
     else:
         assert calls == []
         assert result is None

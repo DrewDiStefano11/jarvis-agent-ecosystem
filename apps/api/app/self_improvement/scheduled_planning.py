@@ -82,6 +82,16 @@ def _binding(specification, task):
     }
 
 
+def has_scheduled_review_binding(session, specification, task):
+    """Keep already saved results reviewable after the scheduling policy changes."""
+    binding = session.get(ImprovementRecordRow, digest(specification.run_id))
+    return (
+        binding is not None
+        and binding.kind == BINDING_KIND
+        and binding.payload == _binding(specification, task)
+    )
+
+
 def _candidates(expected):
     capture = aliased(ImprovementRecordRow)
     receipt = aliased(ImprovementRecordRow)
