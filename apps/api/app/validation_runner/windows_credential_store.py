@@ -1,11 +1,17 @@
-"""Fixed operator Credential Manager target; no workspace file or environment key."""
+"""Protected Windows validation credentials, scoped to their provisioned roles."""
 
 import base64
 import ctypes
 import os
+import re
+from contextlib import ExitStack
 from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
 
 from app.core.errors import DomainError
+from app.tool_execution.filesystem import Directory, open_file, read_bytes, windows_directory
+from app.validation_runner.cleanup import private_acl, private_windows_acl
 
 TARGET = "Jarvis.ValidationCollector.v1"
 
@@ -83,3 +89,46 @@ class WindowsCollectorKey:
         finally:
             if api is not None and pointer:
                 api.CredFree(pointer)
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class StagedGuestChannelKeys:
+    boot: bytes
+    command: bytes
+    observation: bytes
+
+
+def load_staged_guest_channel_keys(registry_root, release, *, authority_check):
+    """Open only the three preprovisioned files from the protected enrollment release."""
+    root = Path(registry_root)
+    if (
+        os.name != "nt"
+        or not root.is_absolute()
+        or root.drive.startswith("\\\\")
+        or ".." in root.parts
+        or not isinstance(release, str)
+        or not re.fullmatch(r"release-[a-f0-9]{7,40}", release)
+    ):
+        raise DomainError(
+            "GUEST_KEYS_UNAVAILABLE", "Protected guest channel credentials are unavailable.", 409
+        )
+    authority_check()
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(windows_directory(root, internal=True))
+            directory = Directory(root / release, None)
+            handle = stack.enter_context(windows_directory(directory.path, internal=True))
+            private_windows_acl(handle, "S-1-5-32-544")
+            values = []
+            for name in ("boot.key", "command.key", "observation.key"):
+                with open_file(directory, name, os.O_RDONLY, internal=True) as fd:
+                    private_acl(fd, "S-1-5-32-544")
+                    values.append(read_bytes(fd, 32))
+            if len(set(values)) != 3 or any(len(value) != 32 or not any(value) for value in values):
+                raise ValueError("invalid staged channel keys")
+    except (OSError, ValueError, DomainError):
+        raise DomainError(
+            "GUEST_KEYS_UNAVAILABLE", "Protected guest channel credentials are unavailable.", 409
+        ) from None
+    authority_check()
+    return StagedGuestChannelKeys(*values)

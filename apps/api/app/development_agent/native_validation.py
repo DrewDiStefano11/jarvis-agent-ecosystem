@@ -85,7 +85,9 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
                 plan.preparation.plan.proposal.prospective_commit_sha,
             }:
                 refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
-            return state if finalize is None else finalize(state, plan, guard)
+            if finalize is None:
+                return state
+            return finalize(state, plan, history.source_snapshot.current_inventory, guard)
 
         return NativeValidationStateReader(native, lambda row, session: request.command_id).capture(
             actor, workspace_id, request.command_id, finalize=measured
@@ -126,7 +128,9 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
         authority()
         guard()
         state = original_state(plan)
-        return state if finalize is None else finalize(state, plan, guard)
+        if finalize is None:
+            return state
+        return finalize(state, plan, observation.current_inventory, guard)
 
     from app.self_build.native_artifacts import mutation_artifacts
 
@@ -149,6 +153,39 @@ class QueuedCommitStateReader:
     def __call__(self, row, session):
         actor, authority, value, request = workspace_binding(self.app, row, session)
         return capture(self.app, actor, row.id, request)
+
+    @property
+    def service(self):
+        return self.app.state.self_build_native_commit_service
+
+    def source_command(self, actor, row, session):
+        current, _, _, request = workspace_binding(self.app, row, session)
+        if current.actor_id != actor.actor_id:
+            refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+        return request
+
+    def capture_source(self, actor, workspace_id, request, *, finalize):
+        def measured(state, plan, inventory, guard):
+            return finalize(state, plan.preparation.plan.proposal.lineage, inventory, guard)
+
+        return capture(self.app, actor, workspace_id, request, finalize=measured)
+
+    def capture_integrity(self, actor, workspace_id, request, *, finalize):
+        def measured(state, plan, inventory, guard):
+            return finalize(
+                state,
+                plan.preparation.plan.proposal.lineage,
+                digest(
+                    {
+                        "native_plan": plan.model_dump(mode="json"),
+                        "source_inventory": [item.model_dump(mode="json") for item in inventory],
+                        "code_state": state.model_dump(mode="json"),
+                    }
+                ),
+                guard,
+            )
+
+        return capture(self.app, actor, workspace_id, request, finalize=measured)
 
 
 class JournalNativeCommitConsumer:
@@ -202,7 +239,7 @@ class JournalNativeCommitConsumer:
     def _proof(self, actor, workspace_id, request):
         snapshot, approved = self._evidence(actor, workspace_id, request)
 
-        def assess(state, plan, guard):
+        def assess(state, plan, _inventory, guard):
             self._assess(snapshot, approved, state, plan, guard)
             return original_state(plan), plan
 

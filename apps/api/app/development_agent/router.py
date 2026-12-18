@@ -38,6 +38,8 @@ from app.models.development_review import (
 from app.models.domain import TypedApiResponse
 from app.models.git_applied_source import AppliedCommitPreparation
 from app.models.source_edit_planning import EditingPlanRecord
+from app.models.source_validation_approval import ApproveQueuedSourceValidation
+from app.models.validation_journal import JournalApproval
 from app.remote_control.router import Actor as Operator
 from app.self_build.router import Actor
 
@@ -261,6 +263,26 @@ def queue_native_commit(
             dispatch_id,
             body,
             kind="commit",
+        )
+    )
+
+
+@operator_router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/native-commit/validation/approve",
+    response_model=TypedApiResponse[JournalApproval],
+)
+def approve_source_validation(
+    workspace_id: str,
+    dispatch_id: str,
+    body: ApproveQueuedSourceValidation,
+    request: Request,
+    principal: Operator,
+):
+    from app.development_agent.source_validation_approval import approve_queued_source_validation
+
+    return TypedApiResponse(
+        data=approve_queued_source_validation(
+            request.app, principal, workspace_id, dispatch_id, body
         )
     )
 

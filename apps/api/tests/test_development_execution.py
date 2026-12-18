@@ -1084,6 +1084,49 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
         assert replay.status_code == 200, replay.text
         assert replay.json()["data"] == queued.model_dump(mode="json")
         assert authority.lease_token not in replay.text
+
+        validation_path = queue_path.removesuffix("queue") + "validation/approve"
+        validation_body = {
+            "queue_id": queued.queue_id,
+            "expected_execution_plan_hash": preview.validation.execution_plan_hash,
+        }
+        operator_headers = {"Authorization": "Bearer " + "x" * 48}
+        assert client.post(validation_path, json=validation_body).status_code == 401
+        wrong_actor = client.post(
+            validation_path,
+            json=validation_body,
+            headers={**operator_headers, "X-Jarvis-Actor-Id": actor.actor_id},
+        )
+        assert wrong_actor.status_code == 403
+        for field in validation_body:
+            rejected = client.post(
+                validation_path,
+                json={**validation_body, field: "0" * 64},
+                headers=operator_headers,
+            )
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["error"]["code"] == "DEVELOPMENT_NATIVE_VALIDATION_CONFLICT"
+        approval_started = datetime.now(UTC)
+        response = client.post(validation_path, json=validation_body, headers=operator_headers)
+        assert response.status_code == 200, response.text
+        assert authority.lease_token not in response.text
+        from app.db.models import AuditEventRow
+        from app.models.validation_journal import JournalApproval
+
+        source_approval = JournalApproval.model_validate(response.json()["data"])
+        assert source_approval.workspace_id == workspace
+        assert source_approval.plan == preview.validation
+        assert source_approval.approved_by == operator.actor_id
+        assert (
+            300
+            <= (source_approval.expires_at - approval_started).total_seconds()
+            <= (datetime.now(UTC) - approval_started).total_seconds() + 300
+        )
+        with app.state.repository.session_factory() as session:
+            event = session.get(AuditEventRow, source_approval.approval_id)
+            assert event.event_type == "development_validation.approved"
+            assert event.actor == operator.actor_id
+            assert event.task_id == queued.task_id
     for _ in range(5):
         assert await service.run_once(authority.worker_id, actor) is None
     assert not (c.target / ".git").is_dir()
@@ -1095,12 +1138,8 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
     )
     checked = journal.preview(actor, workspace)
     assert checked == preview.validation
-    # Physical runner is unavailable: retain its verified immutable source snapshot
-    # for fixture publication of signed measurements, never execute candidate code.
-    state = [checked.code_state]
-    journal.state_reader = lambda row, session: state[0]
 
-    def finish_validation(expected):
+    def prepare_validation(expected):
         approved = journal.approve(
             operator, workspace, expected.execution_plan_hash, valid_for_seconds=3600
         )
@@ -1110,7 +1149,26 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
             worker_id=authority.worker_id,
             lease_token=authority.lease_token,
         )
-        snapshot = journal.prepare(actor, workspace, request)
+        return request, journal.prepare(actor, workspace, request)
+
+    from app.validation_runner.source_transfer import NativeValidationTransfer, receive_payload
+
+    initial = prepare_validation(checked)
+    transfer = NativeValidationTransfer(journal_service=journal, reader=journal.state_reader)
+    capsule, payload = transfer.freeze(actor, workspace, initial[0], initial[1].intent.journal_id)
+    assert capsule.owner == initial[1].intent.owner
+    assert capsule.execution_plan == checked
+    records = receive_payload(capsule, payload, authority_check=lambda: None)
+    assert all((c.target / path).read_bytes() == content for path, _, content in records)
+    from app.validation_runner.collector import NativeIntegrityCollector
+
+    # Guest results remain fixtures. Source freeze and native integrity use real Git.
+    native_reader = journal.state_reader
+    state = [checked.code_state]
+    journal.state_reader = lambda row, session: state[0]
+
+    def finish_validation(expected, prepared=None):
+        request, snapshot = prepared if prepared is not None else prepare_validation(expected)
         for index, command in enumerate(expected.commands):
             command_id = f"fixture-{expected.execution_plan_hash[:16]}-{index}"
             snapshot = journal.advance(
@@ -1133,6 +1191,27 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
                 gate=command.gate,
                 command_run_id=command_id,
             )
+            if command.gate == "repository_integrity":
+                with monkeypatch.context() as evidence_fixture:
+                    # Keep the fixture's inexpensive journal state reads. The integrity
+                    # collector separately captures and verifies the real pinned Git state.
+                    evidence_fixture.setattr(journal, "state_reader", native_reader)
+                    evidence_fixture.setattr(type(native_reader), "__call__", lambda *_: state[0])
+                    snapshot = journal.measure_native_integrity(
+                        actor,
+                        workspace,
+                        request,
+                        snapshot.intent.journal_id,
+                        collector=NativeIntegrityCollector(
+                            reader=native_reader,
+                            collector_id="fixture",
+                            key_id="key-1",
+                            key_provider=lambda: BKEY,
+                            authority_check=lambda: None,
+                        ),
+                    )
+                assert snapshot.steps[-1].receipt.measurement.native_observation_digest
+                continue
             started = datetime.now(UTC)
             signed = receipt(
                 expected,
@@ -1171,7 +1250,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
         assert not session.scalars(
             select(AuditEventRow).where(AuditEventRow.event_type == "development.native.attempted")
         ).all()
-    evidence = finish_validation(checked)
+    evidence = finish_validation(checked, initial)
     assert evidence.intent.journal_id == preview.journal_id
     # Revocation inside the real receipt/source guard must prevent the next effect.
     journal_consumer = app.state.development_commit_validation_consumer
@@ -1218,7 +1297,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
     restarted_apps = []
 
     def restart_pipeline():
-        nonlocal app, service, native, journal
+        nonlocal app, service, native, journal, native_reader
         from app.main import create_app
         from app.remote_control.access import RemoteControlAccess
 
@@ -1244,6 +1323,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
             receipt_verifier=ReceiptVerifier({("fixture", "key-1"): BKEY}),
             verified_boundary_guard=lambda: None,
         )
+        native_reader = journal.state_reader
         journal.state_reader = lambda row, session: state[0]
 
     restart_pipeline()

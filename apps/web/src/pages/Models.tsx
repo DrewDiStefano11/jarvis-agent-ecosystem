@@ -105,6 +105,9 @@ export function Models() {
     event.preventDefault()
     const form = event.currentTarget
     const fields = new FormData(form)
+    const integration = selected?.integration ?? String(fields.get('integration'))
+    const name = String(fields.get('provider_name') || integration)
+    const removeCredential = fields.get('clear_credential') === 'on'
     const keyInput = form.elements.namedItem('api_key') as HTMLInputElement
     keyInput.value = ''
     setBusy(true); setMessage('')
@@ -113,21 +116,21 @@ export function Models() {
       if (evidence && evidence.size > 65536) throw new Error('Oversized evidence')
       const apiKey = fields.get('api_key')?.toString() ?? ''
       await providers.saveProvider({
-        provider_name: fields.get('provider_name'),
-        integration: fields.get('integration'),
+        provider_name: name,
+        integration,
         selected_model: fields.get('selected_model'),
         priority: Number(fields.get('priority')),
         model_assignments: Object.fromEntries(textCapabilities.flatMap(capability => {
           const model = fields.get(capability)?.toString().trim()
           return model ? [[capability, model]] : []
         })),
-        enabled: fields.get('enabled') === 'on',
-        clear_credential: fields.get('clear_credential') === 'on',
+        enabled: !removeCredential && fields.get('enabled') === 'on',
+        clear_credential: removeCredential,
         expected_revision: selected?.revision ?? 0,
         ...(apiKey ? { api_key: apiKey } : {}),
         allowance: evidence?.size ? JSON.parse(await evidence.text()) : null,
       })
-      setSelection(fields.get('provider_name')?.toString() ?? '')
+      setSelection(name)
       setMessage('Provider saved. Keys are hidden. Activation and live acceptance remain separate; restart services after configuration changes.')
     } catch {
       setMessage('Provider was not saved. Check the current revision, model, protected credential and verified nonbillable allowance, then refresh and retry.')
@@ -186,7 +189,7 @@ export function Models() {
   const totalTokens = (inference?.recordedInputTokens ?? 0) + (inference?.recordedOutputTokens ?? 0)
   const useShowcaseCatalog = isShowcase
 
-  const catalogEntries = useMemo<ShowcaseProviderCatalogEntry[]>(() => {
+  const catalogEntries = useMemo<(Omit<ShowcaseProviderCatalogEntry, 'integration'> & { integration: string })[]>(() => {
     if (!useShowcaseCatalog) {
       return (providers.data?.profiles ?? []).map(profile => {
         const matchesAcceptance = acceptance?.plan.provider_name === profile.provider_name ? acceptance : null
@@ -200,7 +203,7 @@ export function Models() {
           integration: profile.integration,
           selected_model: profile.selected_model,
           role: profile.enabled ? 'Configured local operator provider profile' : 'Disabled profile awaiting acceptance / activation',
-          state: profile.enabled ? 'ready' : profile.credential_configured ? 'standby' : 'local_offline',
+          state: profile.state === 'configured' ? 'ready' : profile.credential_configured ? 'standby' : 'local_offline',
           quotaLabel: obs
             ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining`
             : 'Measured after executed requests',
@@ -209,7 +212,7 @@ export function Models() {
           avgLatencyMs: inference?.meanRecordedLatencyMs ? Math.round(inference.meanRecordedLatencyMs) : 0,
           reliabilityPct: inference?.successfulExecutionRate != null ? Math.round(inference.successfulExecutionRate * 100) : 0,
           tokensRecorded: totalTokens,
-          capabilities: Object.keys(profile.model_assignments).length ? Object.keys(profile.model_assignments) : ['chat'],
+          capabilities: Object.keys(profile.model_assignments),
           costCeiling: '$0.00 / mo',
         }
       })
@@ -686,26 +689,46 @@ export function Models() {
                   <section className="panel" aria-label="Saved providers">
                     <h2>Saved providers</h2>
                     {providers.data.profiles.length === 0 && <p>No providers configured.</p>}
-                    {providers.data.profiles.map(profile => (
+                    {providers.data.profiles.map(profile => {
+                      const integration = providers.data?.integrations?.find(item => item.id === profile.integration)
+                      const check = integration?.metadata_check
+                      return (
                       <article className="res-saved-card" key={profile.provider_name}>
                         <h3>{profile.provider_name}</h3>
-                        <p>{profile.selected_model} · {profile.state.replaceAll('_', ' ')} · Credential {profile.credential_configured ? 'stored' : 'missing'}</p>
+                        <p>{integration?.label ?? profile.integration} · {profile.selected_model || 'No model selected'} · {profile.state.replaceAll('_', ' ')} · Credential {profile.credential_configured ? 'stored' : 'missing'}</p>
+                        {integration && !integration.inference_supported && <p>Hosted inference unavailable for this integration.</p>}
+                        {check === 'unavailable' && <p>Connection and model discovery checks unavailable.</p>}
                         {profile.credential_fingerprint && <p>Stored credential SHA-256 (for matching verified evidence): <code>{profile.credential_fingerprint}</code></p>}
                         <div className="res-btn-row">
                           <button className="secondary" onClick={() => { setSelection(profile.provider_name); setMessage('') }}>Edit {profile.provider_name}</button>
-                          {profile.integration === 'groq' && (
-                            <button className="secondary" disabled={busy || !profile.credential_configured} onClick={() => void checkMetadata(profile.provider_name, profile.revision)}>
-                              Check Groq model access
+                          {check && check !== 'unavailable' && (
+                            <button className="secondary" disabled={busy || (check === 'credentialed' && !profile.credential_configured)} onClick={() => void checkMetadata(profile.provider_name, profile.revision)}>
+                              {check === 'public_catalog' ? 'Browse ' + integration?.label + ' public models' : 'Check ' + integration?.label + ' model access'}
                             </button>
                           )}
                         </div>
                         {providers.metadata?.provider_name === profile.provider_name && (
-                          <p role="status">
-                            Model metadata: {providers.metadata.state.replaceAll('_', ' ')}. Selected model available: {providers.metadata.exact_model_available === null ? 'unknown' : providers.metadata.exact_model_available ? 'yes' : 'no'}. This check does not establish nonbillable eligibility or test inference.
-                          </p>
+                          <>
+                            <p role="status">
+                              Model metadata: {providers.metadata.state.replaceAll('_', ' ')}. Selected model available: {providers.metadata.exact_model_available === null ? 'unknown' : providers.metadata.exact_model_available ? 'yes' : 'no'}. Inference and nonbillable eligibility require separate verification.
+                            </p>
+                            {typeof providers.metadata.credential_authenticated === 'boolean' && (
+                              <p>Credential authentication: {providers.metadata.credential_authenticated ? 'verified' : 'failed'}.</p>
+                            )}
+                            {typeof providers.metadata.provider_key_usage_usd === 'number' && (
+                              <p>Provider-reported key usage: {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }).format(providers.metadata.provider_key_usage_usd)}.</p>
+                            )}
+                            {providers.metadata.models.length > 0 && (
+                              <details>
+                                <summary>Discovered models ({providers.metadata.models.length})</summary>
+                                <ul>{providers.metadata.models.map(model => <li key={model}><code>{model}</code></li>)}</ul>
+                              </details>
+                            )}
+                          </>
                         )}
                       </article>
-                    ))}
+                      )
+                    })}
                     <button className="secondary" onClick={() => { setSelection(''); setMessage('') }}>Add provider</button>
                   </section>
                 </>
@@ -731,9 +754,10 @@ export function Models() {
                 <section className="panel" aria-label="Provider settings">
                   <h2>{selected ? `Edit ${selected.provider_name}` : 'Add provider'}</h2>
                   <form key={selection} onSubmit={event => void save(event)}>
-                    <label>Provider name<input name="provider_name" required pattern={'[A-Za-z0-9_\\-]+'} maxLength={120} defaultValue={selected?.provider_name ?? 'groq'} readOnly={Boolean(selected)} /></label>
-                    <label>Integration<select name="integration" defaultValue={selected?.integration ?? 'groq'}>{['groq', 'gemini', 'openrouter', 'cloudflare'].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
-                    <label>Exact model<input name="selected_model" required maxLength={200} defaultValue={selected?.selected_model ?? 'openai/gpt-oss-120b'} /></label>
+                    <label>Integration<select name="integration" defaultValue={selected?.integration ?? 'groq'} disabled={Boolean(selected)}>{providers.data.integrations?.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
+                    <label>Profile name<input name="provider_name" pattern={'[A-Za-z0-9_\\-]+'} maxLength={120} defaultValue={selected?.provider_name ?? ''} placeholder="Defaults to the integration ID" readOnly={Boolean(selected)} /></label>
+                    <label>Exact model<input name="selected_model" maxLength={200} defaultValue={selected?.selected_model ?? ''} placeholder="Optional for credential storage" list="provider-model-catalog" /></label>
+                    <datalist id="provider-model-catalog">{providers.metadata?.provider_name === selected?.provider_name && providers.metadata?.models.map(model => <option key={model} value={model} />)}</datalist>
                     <label>Priority (lower first)<input name="priority" type="number" min={0} max={100} required defaultValue={selected?.priority ?? 50} /></label>
                     <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} aria-describedby="key-help" /></label>
                     <p id="key-help">Leave blank to keep the stored key. The field clears when submitted.</p>
@@ -747,7 +771,7 @@ export function Models() {
                     <label>Verified account and model allowance (JSON)<input name="allowance" type="file" accept=".json,application/json" /></label>
                     <p>Attach current independently verified nonbillable evidence for every enabled change. Uploaded evidence must contain no API keys.</p>
                     <p>For the first Groq request, keep this allowance empty and save the profile disabled. Prepare the one-request test below using account evidence. Remaining quota comes from the provider response.</p>
-                    <label><input name="enabled" type="checkbox" defaultChecked={selected?.enabled ?? false} />Enable this profile when separately activated</label>
+                    <label><input name="enabled" type="checkbox" defaultChecked={selected?.enabled ?? false} disabled={Boolean(selected) && !providers.data.integrations?.find(item => item.id === selected?.integration)?.inference_supported} />Enable this profile when separately activated</label>
                     <button disabled={busy || providers.data.credential_storage !== 'windows_dpapi'} type="submit">{busy ? 'Saving…' : 'Save provider'}</button>
                   </form>
                 </section>
