@@ -1,7 +1,9 @@
 """Consume an operator-pinned installed model qualification for scheduled work."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 
 from app.core.errors import DomainError
@@ -13,6 +15,7 @@ from app.model_qualification.profile import (
     PROFILE_SCHEMA_VERSION,
     ModelProfile,
 )
+from app.model_qualification.ranking import candidates_for_role
 from app.model_qualification.roles import QualificationRole
 
 PROFILE_MAX_BYTES = 256 * 1024
@@ -80,6 +83,65 @@ def load_qualified_planner(settings, policy):
     )
 
 
+def _planner_measurements(profile):
+    record = profile.roles["planner"]
+    metrics = record.evidence.get("metrics")
+    operational = record.evidence.get("operational")
+    observed = metrics.get("case_pass_rate") if isinstance(metrics, dict) else None
+    latency = operational.get("latency_ms_p95") if isinstance(operational, dict) else None
+    reliability_key = -observed if type(observed) in {float, int} and 0 <= observed <= 1 else 1
+    latency_key = (
+        latency
+        if type(latency) in {float, int} and latency >= 0 and isfinite(latency)
+        else float("inf")
+    )
+    return -record.score, reliability_key, latency_key
+
+
+async def ranked_installed_planners(settings, policy, providers):
+    """Rank only current, explicitly pinned profiles whose installed manifest matches."""
+    installed = {
+        provider.name: provider
+        for provider in providers
+        if type(provider) is OllamaProvider and provider.is_local
+    }
+
+    async def check(profile_hash):
+        try:
+            profile = _load_profile(
+                settings, profile_hash, QualificationRole.PLANNER, planner_unavailable
+            )
+        except DomainError:
+            return None
+        provider = installed.get(profile.provider)
+        if provider is None:
+            return None
+        try:
+            async with asyncio.timeout(5):
+                manifest = await provider.local_model_digest(profile.model)
+        except TimeoutError:
+            return None
+        if manifest != profile.run["local_model_digest"]:
+            return None
+        return profile_hash, profile
+
+    examined = await asyncio.gather(*(check(pin) for pin in sorted(policy.planner_profile_pool)))
+    available = {}
+    for entry in examined:
+        if entry is None:
+            continue
+        _, profile = entry
+        identity = profile.provider, profile.model
+        previous = available.get(identity)
+        if previous is None or _planner_measurements(profile) < _planner_measurements(previous[1]):
+            available[identity] = entry
+    ranked = candidates_for_role(
+        QualificationRole.PLANNER, tuple(profile for _, profile in available.values())
+    )
+    ordered = (available[(item.provider, item.model)] for item in ranked)
+    return tuple(sorted(ordered, key=lambda entry: _planner_measurements(entry[1])))
+
+
 def coding_unavailable():
     return DomainError(
         "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED",
@@ -110,8 +172,18 @@ async def _matches_installed_model(profile, router, provider_name, model):
     )
 
 
-async def verify_planner_dispatch(settings, router, provider_name, model):
-    profile = load_qualified_planner(settings, settings.improvement_schedule_policy)
+async def verify_planner_dispatch(settings, router, provider_name, model, profile_hash=None):
+    policy = settings.improvement_schedule_policy
+    if policy.planner_profile_pool:
+        if profile_hash not in policy.planner_profile_pool:
+            raise planner_unavailable()
+        profile = _load_profile(
+            settings, profile_hash, QualificationRole.PLANNER, planner_unavailable
+        )
+    else:
+        if profile_hash is not None:
+            raise planner_unavailable()
+        profile = load_qualified_planner(settings, policy)
     if not await _matches_installed_model(profile, router, provider_name, model):
         raise planner_unavailable()
 
