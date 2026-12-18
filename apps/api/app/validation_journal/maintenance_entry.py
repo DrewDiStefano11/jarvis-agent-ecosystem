@@ -28,11 +28,11 @@ from app.validation_journal.maintenance_watch import (
 )
 from app.validation_runner.cleanup import private_acl, private_windows_acl
 from app.validation_runner.collector import NativeIntegrityCollector
-from app.validation_runner.credentials import WindowsCollectorKey
 from app.validation_runner.guest_channel import _object
 from app.validation_runner.guest_registry import pinned_storage_registration
 from app.validation_runner.source_storage import stage_native_source
 from app.validation_runner.source_transfer import NativeValidationTransfer
+from app.validation_runner.windows_credential_store import WindowsCollectorKey
 
 ADMINISTRATORS = "S-1-5-32-544"
 ROOT_ENV = "JARVIS_PROTECTED_ENROLLMENT_ROOT"

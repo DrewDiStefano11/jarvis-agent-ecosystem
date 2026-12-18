@@ -209,7 +209,7 @@ def build_execution_plan(state, **derivation):
                         "validation_journal/maintenance_watch.py",
                         "validation_journal/maintenance_entry.py",
                         "validation_runner/collector.py",
-                        "validation_runner/credentials.py",
+                        "validation_runner/windows_credential_store.py",
                         "self_build/native_validation_state.py",
                         "development_agent/native_queue.py",
                         "development_agent/execution.py",

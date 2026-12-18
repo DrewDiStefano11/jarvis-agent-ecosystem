@@ -5,7 +5,6 @@ from inspect import iscoroutine
 
 from app.core.errors import DomainError
 from app.github_publication.capacity import PublicationSlots
-from app.github_publication.credentials import WindowsCredentialBroker
 from app.github_publication.observation_profile import (
     GitHubObservationProfileSettings,
     ReadOnlyObservationProfile,
@@ -13,6 +12,7 @@ from app.github_publication.observation_profile import (
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.source_link import DeploymentSourceReader
 from app.github_publication.validation_consumer import PublicationValidationConsumer
+from app.github_publication.windows_credential_reader import WindowsCredentialBroker
 
 
 def configure_observation(
