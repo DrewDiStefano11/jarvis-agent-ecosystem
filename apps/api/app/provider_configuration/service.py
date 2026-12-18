@@ -47,6 +47,18 @@ class ProviderConfigurationService:
             row.encrypted_credential, configuration.provider_name, configuration.integration
         )
 
+    def readable_credential(self, row, configuration):
+        """Return a saved credential when its wrapping key still permits comparison."""
+        try:
+            return self.open_credential(row, configuration)
+        except DomainError as error:
+            if error.code not in {
+                "MODEL_CREDENTIAL_UNAVAILABLE",
+                "MODEL_CREDENTIAL_PLATFORM_UNSUPPORTED",
+            }:
+                raise
+            return None
+
     def authorize(self, actor, session):
         if IdentityRuntimeAuthorizer(self.identity).authenticate(actor.actor_id) != actor:
             raise DomainError(
@@ -151,17 +163,7 @@ class ProviderConfigurationService:
         reject_match(supplied_key)
         for row, current in saved:
             if row.encrypted_credential:
-                try:
-                    key = self.open_credential(row, current)
-                except DomainError as error:
-                    if error.code not in {
-                        "MODEL_CREDENTIAL_UNAVAILABLE",
-                        "MODEL_CREDENTIAL_PLATFORM_UNSUPPORTED",
-                    }:
-                        raise
-                    # Allow correction when a stale wrapping key prevents decryption.
-                    continue
-                reject_match(key)
+                reject_match(self.readable_credential(row, current))
 
     def save(self, actor, body: SaveProviderProfile):
         body = SaveProviderProfile.model_validate(body.model_dump())

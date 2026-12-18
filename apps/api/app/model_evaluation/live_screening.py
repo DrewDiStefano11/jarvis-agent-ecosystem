@@ -34,6 +34,7 @@ from app.models.screening_benchmark import (
     PreparedLiveScreening,
     PreparedManualModelTest,
 )
+from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_repository import rate_scope
 from app.repositories.sqlalchemy import IdempotencyResult
 from app.self_build.policy import digest
@@ -102,8 +103,9 @@ class _ScreeningProvider:
 
 
 class LiveScreeningService:
-    def __init__(self, app, configuration):
+    def __init__(self, app, configuration, activation: ProviderRuntimeControls):
         self.app = app
+        self.activation = activation
         self.configuration = configuration
         self.history = configuration.live_screening_history
         self.manual_history = configuration.manual_test_history
@@ -119,7 +121,8 @@ class LiveScreeningService:
         system = session.get(SystemStateRow, 1)
         now = datetime.now(UTC)
         if (
-            self.configuration.credential_vault is None
+            not self.activation.verified_cloud_requested
+            or self.configuration.credential_vault is None
             or self.app.state.settings.verified_cloud_execution_allowed
             or system is None
             or system.emergency_stop
@@ -222,7 +225,7 @@ class LiveScreeningService:
             with self.configuration.repository.sessions() as session:
                 _, binding = self._binding(session, actor, body, expires_at, request_count)
                 if prompt is not None:
-                    self._require_safe_prompt(session, prompt)
+                    self._require_safe_prompt(session, prompt, body.provider_name)
                 return binding == expected_binding
         except DomainError:
             return False
@@ -231,7 +234,7 @@ class LiveScreeningService:
         with self.configuration.repository.sessions() as session:
             key, binding = self._binding(session, actor, body, expires_at, request_count)
             if prompt is not None:
-                self._require_safe_prompt(session, prompt)
+                self._require_safe_prompt(session, prompt, body.provider_name)
         grant = body.evidence
         model = next(iter(grant.models))
         base_url = compatible_endpoint(grant)
@@ -391,7 +394,7 @@ class LiveScreeningService:
         self.history.finish(actor, body.run_id, report)
         return report
 
-    def _require_safe_prompt(self, session, prompt):
+    def _require_safe_prompt(self, session, prompt, selected_provider):
         if redact_secrets(prompt) != prompt:
             raise DomainError(
                 "MANUAL_MODEL_TEST_SECRET", "Remove credentials from the prompt.", 422
@@ -399,8 +402,12 @@ class LiveScreeningService:
         for name in self.configuration.repository.names(session):
             row, profile = self.configuration.repository.read(session, name)
             if row.encrypted_credential:
-                key = self.configuration.open_credential(row, profile)
-                if key.get_secret_value() in prompt:
+                key = (
+                    self.configuration.open_credential(row, profile)
+                    if name == selected_provider
+                    else self.configuration.readable_credential(row, profile)
+                )
+                if key is not None and key.get_secret_value() in prompt:
                     raise DomainError(
                         "MANUAL_MODEL_TEST_SECRET", "Remove credentials from the prompt.", 422
                     )
@@ -460,8 +467,8 @@ class LiveScreeningService:
                 raise DomainError(
                     "LIVE_SCREENING_BINDING_CHANGED", "The approved run binding changed.", 409
                 )
-            self._require_safe_prompt(session, body.prompt)
-            self._require_safe_prompt(session, prepared.plan.model)
+            self._require_safe_prompt(session, body.prompt, body.provider_name)
+            self._require_safe_prompt(session, prepared.plan.model, body.provider_name)
             self.manual_history.start(session, actor, prepared.plan, datetime.now(UTC))
 
         key = str(body.run_id)
@@ -516,7 +523,7 @@ class LiveScreeningService:
                 content = redact_secrets(result.content)
                 try:
                     with self.configuration.repository.sessions() as session:
-                        self._require_safe_prompt(session, content)
+                        self._require_safe_prompt(session, content, plan.provider_name)
                 except DomainError:
                     category = ErrorCategory.MALFORMED_PROVIDER_RESPONSE
                 else:

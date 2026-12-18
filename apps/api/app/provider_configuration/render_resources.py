@@ -20,6 +20,7 @@ from starlette.staticfiles import StaticFiles
 from app.core.errors import DomainError
 from app.main import create_app
 from app.model_evaluation.live_screening import LiveScreeningService
+from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_acceptance import GroqAcceptanceService
 from app.provider_configuration.provisioning import configure_model_operator
 from app.provider_configuration.router import configuration_actor, configuration_routes
@@ -173,7 +174,16 @@ class ResourcesIngress:
                 await reject("RESOURCES_REQUEST_FAILED", 500)
 
 
-def build_resources_deployment(core, assets, origin, token, vault, *, live_screening_enabled=False):
+def build_resources_deployment(
+    core,
+    assets,
+    origin,
+    token,
+    vault,
+    *,
+    live_screening_enabled=False,
+    live_screening_controls: ProviderRuntimeControls | None = None,
+):
     if not re.fullmatch(r"https://[a-z0-9-]+\.onrender\.com", origin):
         raise ValueError("A fixed Render HTTPS origin is required.")
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
@@ -222,8 +232,15 @@ def build_resources_deployment(core, assets, origin, token, vault, *, live_scree
     deployment.state.settings = settings
     deployment.state.provider_configuration_service = service
     deployment.state.groq_acceptance_service = acceptance
-    if live_screening_enabled is True:
-        deployment.state.live_screening_service = LiveScreeningService(core, service)
+    live_screening_available = (
+        live_screening_enabled is True
+        and live_screening_controls is not None
+        and live_screening_controls.verified_cloud_requested
+    )
+    if live_screening_available:
+        deployment.state.live_screening_service = LiveScreeningService(
+            core, service, live_screening_controls
+        )
 
     def hosted_actor(request: Request):
         # The native dependency remains unchanged on the local app.
@@ -241,7 +258,7 @@ def build_resources_deployment(core, assets, origin, token, vault, *, live_scree
     mounted = {
         (method, route.path) for route in configuration_routes.routes for method in route.methods
     }
-    selected_routes = _ROUTES | (_LIVE_ROUTES if live_screening_enabled is True else set())
+    selected_routes = _ROUTES | (_LIVE_ROUTES if live_screening_available else set())
     if not selected_routes <= mounted:
         raise ValueError("The hosted Resources route contract is incomplete.")
     allowed = [
@@ -287,6 +304,8 @@ def main():
     allowed_environment = {
         "JARVIS_RESOURCES_HOSTED",
         "JARVIS_RESOURCES_LIVE_SCREENING",
+        "JARVIS_MODEL_EXECUTION_MODE",
+        "JARVIS_MODEL_VERIFIED_CLOUD_ENABLED",
         "JARVIS_RESOURCES_SCREENING_TIMEOUT_SECONDS",
         "JARVIS_RESOURCES_OPERATOR",
         "JARVIS_RESOURCES_STATE_DIRECTORY",
@@ -299,6 +318,15 @@ def main():
         name.startswith("JARVIS_") and name not in allowed_environment for name in os.environ
     ):
         raise ValueError("Use only the isolated Resources deployment configuration.")
+    # Hosted activation applies only to the exact-plan Resources service. The
+    # isolated core remains in disabled mode, including its native model router.
+    live_screening_controls = ProviderRuntimeControls(_env_file=None)
+    disabled_core_controls = ProviderRuntimeControls(
+        _env_file=None,
+        JARVIS_MODEL_EXECUTION_MODE="disabled",
+        JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=False,
+        JARVIS_AUTONOMOUS_WORKER_ENABLED=False,
+    )
     assets = Path("/srv/apps/web/dist")
     directory = os.environ.get("JARVIS_RESOURCES_STATE_DIRECTORY")
     storage_key = os.environ.get("JARVIS_RESOURCES_STORAGE_KEY")
@@ -325,7 +353,11 @@ def main():
     with storage as home:
         os.environ["JARVIS_DATA_DIRECTORY"] = home
         database = (Path(home) / "resources.db").as_posix()
-        core = create_app(database_url=f"sqlite:///{database}", recover_interrupted_workflow=False)
+        core = create_app(
+            database_url=f"sqlite:///{database}",
+            recover_interrupted_workflow=False,
+            provider_runtime_controls=disabled_core_controls,
+        )
         try:
             deployment = build_resources_deployment(
                 core,
@@ -334,6 +366,7 @@ def main():
                 token,
                 vault,
                 live_screening_enabled=os.environ.get("JARVIS_RESOURCES_LIVE_SCREENING") == "1",
+                live_screening_controls=live_screening_controls,
             )
             uvicorn.run(
                 deployment,

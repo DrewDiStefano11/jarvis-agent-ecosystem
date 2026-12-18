@@ -24,7 +24,6 @@ from app.validation_journal.maintenance_entry import (
     reopen_protected_maintenance,
 )
 from app.validation_journal.maintenance_watch import MaintenanceWatchContext
-from app.validation_runner.credentials import WindowsCollectorKey, load_staged_guest_channel_keys
 from app.validation_runner.guest_backend import PublicationProfile
 from app.validation_runner.guest_evidence import GuestEvidenceCollector
 from app.validation_runner.guest_partition import (
@@ -48,6 +47,10 @@ from app.validation_runner.source_storage import (
     staged_source_delivery,
 )
 from app.validation_runner.source_transfer import NativeValidationTransfer
+from app.validation_runner.windows_credential_store import (
+    WindowsCollectorKey,
+    load_staged_guest_channel_keys,
+)
 
 
 @dataclass(frozen=True, slots=True)
