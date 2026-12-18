@@ -420,27 +420,44 @@ def test_aggregate_startup_bounds_reject_a_save_without_losing_prior_profiles(
     assert len(service.list(actor)) == count
 
 
-async def test_groq_metadata_check_is_audited_bounded_and_does_not_activate(profile_app):
+@pytest.mark.parametrize(
+    ("integration", "model", "endpoint"),
+    [
+        ("groq", "vendor/model", "https://api.groq.com/openai/v1/models"),
+        (
+            "gemini",
+            "gemini-fixture",
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        ),
+    ],
+)
+async def test_metadata_check_is_audited_bounded_and_does_not_activate(
+    profile_app, integration, model, endpoint
+):
     import httpx
 
-    from app.provider_configuration.metadata import check_groq_metadata
+    from app.provider_configuration.metadata import check_profile_metadata
     from app.provider_configuration.service import ProviderConfigurationService
 
     app, actor = profile_app
     service = ProviderConfigurationService(app)
-    service.save(actor, draft())
+    service.save(
+        actor, draft(provider_name=integration, integration=integration, selected_model=model)
+    )
     calls = []
 
     def respond(request):
         calls.append((request.method, str(request.url)))
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
-        return httpx.Response(200, json={"data": [{"id": "vendor/model"}]})
+        return httpx.Response(200, json={"data": [{"id": model}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        result = await check_groq_metadata(service, actor, "groq", 1, client=client)
-        with pytest.raises(DomainError):
-            await check_groq_metadata(service, actor, "groq", 2, client=client)
-    assert calls == [("GET", "https://api.groq.com/openai/v1/models")]
+        result = await check_profile_metadata(service, actor, integration, 1, client=client)
+        with pytest.raises(DomainError) as changed:
+            await check_profile_metadata(service, actor, integration, 2, client=client)
+    assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
+    assert calls == [("GET", endpoint)]
+    assert result.models == [model]
     assert result.state == "catalog_confirmed" and result.exact_model_available is True
     assert not app.state.settings.verified_cloud_execution_allowed
     assert SECRET not in result.model_dump_json()
@@ -454,6 +471,80 @@ async def test_groq_metadata_check_is_audited_bounded_and_does_not_activate(prof
         ).all()
         assert len(audit) == 2
         assert SECRET not in str([event.payload for event in audit])
+
+
+@pytest.mark.parametrize(
+    ("key_status", "model_status", "state", "authenticated", "model_available"),
+    [
+        (200, 200, "catalog_confirmed", True, True),
+        (200, 404, "catalog_confirmed", True, False),
+        (200, 429, "rate_limited", True, None),
+        (401, None, "authentication_failed", False, None),
+    ],
+)
+async def test_openrouter_checks_current_key_and_exact_model_separately(
+    profile_app, key_status, model_status, state, authenticated, model_available
+):
+    import httpx
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    model = "vendor/model:free"
+    service.save(
+        actor, draft(provider_name="openrouter", integration="openrouter", selected_model=model)
+    )
+    paths = []
+
+    def respond(request):
+        assert request.method == "GET" and request.url.host == "openrouter.ai"
+        assert request.headers["Authorization"] == f"Bearer {SECRET}"
+        paths.append(request.url.path)
+        if request.url.path == "/api/v1/key":
+            return httpx.Response(
+                key_status,
+                json={"data": {"is_free_tier": True, "usage": 0.125, "label": SECRET}},
+            )
+        assert request.url.path == f"/api/v1/model/{model}"
+        assert model_status is not None
+        return httpx.Response(model_status, json={"data": {"id": model, "description": SECRET}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await check_profile_metadata(service, actor, "openrouter", 1, client=client)
+    assert paths == ["/api/v1/key"] + ([f"/api/v1/model/{model}"] if key_status == 200 else [])
+    assert result.state == state
+    assert result.credential_authenticated is authenticated
+    assert result.exact_model_available is model_available
+    assert result.provider_key_usage_usd == (0.125 if authenticated else None)
+    assert SECRET not in result.model_dump_json()
+    assert not app.state.settings.verified_cloud_execution_allowed
+
+
+async def test_openrouter_rotation_between_reads_stops_model_lookup(profile_app):
+    import httpx
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    profile = dict(
+        provider_name="openrouter", integration="openrouter", selected_model="vendor/model"
+    )
+    service.save(actor, draft(**profile))
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.url.path == "/api/v1/key"
+        service.save(actor, draft(**profile, expected_revision=1, api_key="rotated-test-only"))
+        return httpx.Response(200, json={"data": {"is_free_tier": True, "usage": 0}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(DomainError) as changed:
+            await check_profile_metadata(service, actor, "openrouter", 1, client=client)
+    assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
+    assert calls == ["/api/v1/key"]
 
 
 @pytest.mark.parametrize(
@@ -486,7 +577,9 @@ async def test_metadata_never_follows_redirects_or_exposes_untrusted_error_bodie
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), follow_redirects=True
     ) as client:
-        state, models = await _catalog(client, SecretStr(SECRET))
+        state, models, _ = await _catalog(
+            client, SecretStr(SECRET), "https://api.groq.com/openai/v1/models", "groq"
+        )
     assert state == expected and models == []
     assert calls == ["https://api.groq.com/openai/v1/models"]
 
@@ -523,3 +616,222 @@ async def test_provider_rechecks_revocation_after_http_client_preparation():
         with pytest.raises(ProviderExecutionDisabledError):
             await provider.execute(ModelExecutionRequest(prompt="do not send"))
         assert revoked
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI profile persistence")
+def test_all_hosted_credentials_coexist_and_remain_ineligible(profile_app):
+    from uuid import uuid4
+
+    from app.provider_configuration.metadata import supported_integrations
+    from app.provider_configuration.service import ProviderConfigurationService
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    expected = {
+        "groq",
+        "gemini",
+        "openrouter",
+        "mistral",
+        "nvidia_nim",
+        "sambanova",
+        "cohere",
+        "kilo",
+        "opencode",
+        "novita",
+        "hyperbolic",
+        "chutes",
+        "aionlabs",
+        "typhoon",
+        "siliconflow",
+        "aihubmix",
+        "pollinations",
+        "sentio_gate",
+        "cloudflare",
+    }
+    assert {item.id for item in supported_integrations()} == expected
+    secrets = {name: uuid4().hex for name in expected}
+    for name, key in secrets.items():
+        result = service.save(
+            actor, draft(provider_name=name, integration=name, selected_model="", api_key=key)
+        )
+        assert result.credential_configured
+        assert not result.enabled
+        assert result.state == "evidence_required"
+        assert key not in result.model_dump_json()
+
+    reopened = ProviderConfigurationService(app)
+    assert {item.provider_name for item in reopened.list(actor)} == expected
+    assert not app.state.settings.verified_cloud_execution_allowed
+    name = "sentio_gate"
+    with pytest.raises(DomainError) as rebound:
+        reopened.save(
+            actor,
+            draft(provider_name=name, integration="mistral", api_key=None, expected_revision=1),
+        )
+    assert rebound.value.code == "MODEL_CONFIGURATION_INTEGRATION_CHANGED"
+    replacement = uuid4().hex
+    reopened.save(
+        actor, draft(provider_name=name, integration=name, api_key=replacement, expected_revision=1)
+    )
+    assert reopened.repository.resolve_key(name).get_secret_value() == replacement
+    removed = reopened.save(
+        actor,
+        draft(
+            provider_name=name,
+            integration=name,
+            api_key=None,
+            clear_credential=True,
+            expected_revision=2,
+        ),
+    )
+    assert not removed.credential_configured
+    for preserved in ("groq", "gemini", "openrouter"):
+        assert reopened.repository.resolve_key(preserved).get_secret_value() == secrets[preserved]
+
+
+@pytest.mark.parametrize(
+    ("integration", "host", "payload", "status", "expected_state", "authenticated"),
+    [
+        (
+            "kilo",
+            "ai-gateway.kilo.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "cohere",
+            "api.cohere.com",
+            {"models": [{"name": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
+        (
+            "novita",
+            "api.novita.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
+        (
+            "siliconflow",
+            "api.siliconflow.com",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
+        (
+            "aihubmix",
+            "aihubmix.com",
+            {"data": [{"model_id": "vendor/model"}, {"model_id": "legacy(33)"}]},
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "hyperbolic",
+            "api.hyperbolic.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            True,
+        ),
+        (
+            "nvidia_nim",
+            "integrate.api.nvidia.com",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "typhoon",
+            "api.opentyphoon.ai",
+            [{"id": "vendor/model", "display_name": "Model"}],
+            200,
+            "catalog_confirmed",
+            None,
+        ),
+        (
+            "typhoon",
+            "api.opentyphoon.ai",
+            {"data": [{"id": "vendor/model"}]},
+            200,
+            "invalid_catalog",
+            None,
+        ),
+        ("mistral", "api.mistral.ai", {}, 429, "rate_limited", None),
+        ("mistral", "api.mistral.ai", {}, 401, "authentication_failed", False),
+        (
+            "aionlabs",
+            "api.aionlabs.ai",
+            {"data": [{"name": "wrong-field"}]},
+            200,
+            "invalid_catalog",
+            None,
+        ),
+    ],
+)
+async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
+    profile_app, monkeypatch, integration, host, payload, status, expected_state, authenticated
+):
+    from uuid import uuid4
+
+    import httpx
+    from pydantic import SecretStr
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    key = uuid4().hex
+    monkeypatch.setattr("app.provider_configuration.service.protect", lambda key: b"opaque")
+    monkeypatch.setattr(
+        "app.provider_configuration.service.unprotect", lambda encrypted: SecretStr(key)
+    )
+    monkeypatch.setattr(
+        "app.provider_configuration.metadata.unprotect", lambda encrypted: SecretStr(key)
+    )
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    profile = service.save(
+        actor, draft(provider_name=integration, integration=integration, api_key=key)
+    )
+
+    def respond(request):
+        assert request.method == "GET" and request.url.host == host
+        if integration == "novita":
+            assert request.url.path == "/openai/v1/models"
+            assert request.headers["Content-Type"] == "application/json"
+        if integration == "siliconflow":
+            assert request.url.path == "/v1/models"
+            assert request.url.params["sub_type"] == "chat"
+        if integration == "hyperbolic":
+            assert request.url.path == "/inference/v1/models"
+        if integration == "aihubmix":
+            assert request.url.path == "/api/v1/models"
+        if integration in {"nvidia_nim", "typhoon"}:
+            assert request.url.path == "/v1/models"
+        assert request.headers.get("Authorization") == (
+            None
+            if integration in {"kilo", "aionlabs", "aihubmix", "nvidia_nim", "typhoon"}
+            else f"Bearer {key}"
+        )
+        return httpx.Response(status, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await check_profile_metadata(
+            service, actor, integration, profile.revision, client=client
+        )
+        with pytest.raises(DomainError) as changed:
+            await check_profile_metadata(
+                service, actor, integration, profile.revision + 1, client=client
+            )
+    assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
+    assert result.state == expected_state
+    assert result.credential_authenticated is authenticated
+    assert result.exact_model_available is (True if expected_state == "catalog_confirmed" else None)
+    assert key not in result.model_dump_json()
+    assert not service.list(actor)[0].enabled

@@ -81,7 +81,7 @@ during capture and before/after signing. **All receipts are quarantined as
 unmeasured**, with no exit/resource success claims, so they cannot qualify a gate.
 There is no isolated process telemetry adapter or passing-receipt producer yet.
 
-`validation_runner/credentials.py` reads only the fixed generic Credential Manager
+`validation_runner/windows_credential_store.py` reads only the fixed generic Credential Manager
 target `Jarvis.ValidationCollector.v1`, as base64 encoding of a 32-byte key, under
 the intended separate collector service logon identity. No environment variable,
 workspace file, arbitrary target, default key or enrollment endpoint exists.

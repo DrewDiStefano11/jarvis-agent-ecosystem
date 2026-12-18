@@ -192,7 +192,7 @@ def windows_directory(path, *, internal=False):
     try:
         # The handle prevents replacement while this path-based metadata check runs.
         check_stat(os.lstat(windows_native_path(path)), directory=True, internal=internal)
-        yield
+        yield handle
     finally:
         close(handle)
 

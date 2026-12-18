@@ -26,6 +26,12 @@ def refuse():
 def private_acl(fd, service_sid):
     """Inspect the opened object's protected owner/DACL; never change permissions."""
     import msvcrt
+
+    private_windows_acl(msvcrt.get_osfhandle(fd), service_sid)
+
+
+def private_windows_acl(handle, service_sid):
+    """Inspect a native file or directory handle without changing its ACL."""
     from ctypes import wintypes
 
     advapi = ctypes.WinDLL("advapi32", use_last_error=True, winmode=0x800)
@@ -64,7 +70,7 @@ def private_acl(fd, service_sid):
     try:
         # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
         if get(
-            msvcrt.get_osfhandle(fd),
+            handle,
             1,
             5,
             ctypes.byref(owner),
