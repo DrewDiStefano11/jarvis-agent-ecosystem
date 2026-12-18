@@ -6,6 +6,7 @@ import re
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from secrets import token_hex
+from threading import Event
 
 import psutil
 from sqlalchemy import select, text
@@ -22,6 +23,15 @@ def aware(value):
 
 class CapacityUnavailable(Exception):
     pass
+
+
+class SlotAcquisition:
+    """Identity and cancellation for a single bounded reservation attempt."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.token = token_hex(32)
+        self.cancelled = Event()
 
 
 class DurableProcessSlots:
@@ -118,7 +128,7 @@ class DurableProcessSlots:
     def _valid_scope(scope):
         return isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) is not None
 
-    def try_acquire(self, seconds, *, scope=None, reservation_deadline=None):
+    def try_acquire(self, seconds, *, scope=None, acquisition=None):
         self._seconds(seconds)
         if scope is not None and not self._valid_scope(scope):
             self._refuse()
@@ -126,7 +136,9 @@ class DurableProcessSlots:
             self._state(session)
             rows = self._rows(session)
             now = self.clock()
-            if reservation_deadline is not None and now >= reservation_deadline:
+            if acquisition is not None and (
+                acquisition.cancelled.is_set() or now >= acquisition.deadline
+            ):
                 return None
             held = [row for row in rows if self._held(row, now)]
             if len(held) >= self.maximum or (
@@ -141,7 +153,7 @@ class DurableProcessSlots:
                     if row is None:
                         row = IdempotencyRecordRow(idempotency_key=key, command_type=self.command)
                         session.add(row)
-                    token = token_hex(32)
+                    token = acquisition.token if acquisition is not None else token_hex(32)
                     row.canonical_request_hash = token
                     row.response_status = 0
                     row.response_body = {"phase": "reserved", "slot": index}
@@ -149,8 +161,8 @@ class DurableProcessSlots:
                         row.response_body = {**row.response_body, "scope": scope}
                     row.created_at = now
                     expiration = now + timedelta(seconds=seconds + GRACE_SECONDS)
-                    if reservation_deadline is not None:
-                        expiration = min(expiration, reservation_deadline)
+                    if acquisition is not None:
+                        expiration = min(expiration, acquisition.deadline)
                     row.expiration_at = expiration
                     return key, token
         return None
@@ -181,6 +193,17 @@ class DurableProcessSlots:
         with self._write() as session:
             row = self._owned(session, claim)
             self._release_in_session(row)
+
+    def release_abandoned(self, acquisition):
+        """Release only the reservation made by the abandoned admission attempt."""
+        with self._write() as session:
+            for row in self._rows(session):
+                if (
+                    row.canonical_request_hash == acquisition.token
+                    and row.response_body["phase"] == "reserved"
+                ):
+                    self._release_in_session(row)
+                    return
 
     def release_settled(self, claim):
         """Reconcile a finished operation after a failed or ambiguous release commit."""
