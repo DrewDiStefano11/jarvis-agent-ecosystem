@@ -2189,7 +2189,7 @@ def test_collector_output_flood_is_bounded_before_signing(isolation_bundle, chun
 
 @pytest.mark.parametrize("blob", [b"", b"not base64!", b"eA==", b"x" * 129])
 def test_collector_key_invalid_bytes_never_leak(blob):
-    from app.validation_runner.credentials import decode_key
+    from app.validation_runner.windows_credential_store import decode_key
 
     with pytest.raises(ValueError, match="COLLECTOR_KEY_UNAVAILABLE"):
         decode_key(blob)
@@ -2200,7 +2200,7 @@ def test_collector_windows_key_fixed_target_and_native_buffer_release(monkeypatc
     import ctypes
     from types import SimpleNamespace
 
-    from app.validation_runner import credentials
+    from app.validation_runner import windows_credential_store as credentials
 
     held, freed, targets = [], [], []
 
@@ -2247,7 +2247,7 @@ def test_staged_guest_keys_use_fixed_private_files(monkeypatch, tmp_path, case):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
-    from app.validation_runner import credentials
+    from app.validation_runner import windows_credential_store as credentials
 
     names = {"boot.key": b"a" * 32, "command.key": b"b" * 32, "observation.key": b"c" * 32}
     if case == "duplicate":
