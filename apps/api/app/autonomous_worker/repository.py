@@ -159,6 +159,21 @@ class ModelExecutionRepository:
             if len(rows) < page_size:
                 return
 
+    def iter_cancelled_before_dispatch_pages(
+        self, task_id: str | None = None
+    ) -> Iterator[list[AgentRunSnapshot]]:
+        filters = (
+            AgentRuntimeRunRow.active_attempt_id.is_(None),
+            exists().where(
+                TaskRow.id == AgentRuntimeRunRow.task_id,
+                TaskRow.status == "cancelled",
+            ),
+            ~exists().where(ModelExecutionRow.runtime_run_id == AgentRuntimeRunRow.run_id),
+        )
+        if task_id is not None:
+            filters += (AgentRuntimeRunRow.task_id == task_id,)
+        yield from self._iter_runtime_recovery_pages({AgentRunState.QUEUED}, filters=filters)
+
     def iter_pre_execution_pause_recovery_pages(
         self,
     ) -> Iterator[list[AgentRunSnapshot]]:

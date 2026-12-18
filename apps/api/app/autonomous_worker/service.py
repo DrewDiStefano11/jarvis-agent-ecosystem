@@ -11,7 +11,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from app.agent_runtime.authorization import RuntimeActorContext
-from app.agent_runtime.errors import RuntimePermissionDeniedError
+from app.agent_runtime.errors import (
+    RuntimePermissionDeniedError,
+    TerminalRunImmutableError,
+    VersionConflictError,
+)
 from app.agent_runtime.recovery import derive_recovery_plan
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.agent_runtime.service import AgentRuntimeService
@@ -67,6 +71,7 @@ from app.models.agent_runtime import (
     FailureClassification,
     RecordCheckpointCommand,
     RecoveryStatus,
+    RequestCancellationCommand,
     RequestPauseCommand,
     RequestRecoveryPlanCommand,
     RuntimeCommand,
@@ -169,6 +174,7 @@ class AutonomousWorkerService:
         self.validate_enabled()
         actor = self.runtime.authenticate_actor(self.settings.autonomous_worker_actor_id)
         try:
+            self._recover_cancelled_before_dispatch(actor, task_id)
             if self.development_executor is not None and task_id is None:
                 development = await self.development_executor.run_once(worker_id, actor)
                 if development is not None:
@@ -408,6 +414,30 @@ class AutonomousWorkerService:
             raise
         except RuntimePermissionDeniedError:
             raise AutonomousWorkerError("EXECUTION_AUTHORIZATION_REVOKED") from None
+
+    def _recover_cancelled_before_dispatch(
+        self, actor: RuntimeActorContext, task_id: str | None
+    ) -> None:
+        """Settle one queued cancellation without taking a lease or using inference."""
+        for page in self.executions.iter_cancelled_before_dispatch_pages(task_id):
+            for candidate in page:
+                try:
+                    self._handle(
+                        RequestCancellationCommand,
+                        candidate,
+                        actor,
+                        "cancel-request",
+                        reason_code="task_cancelled",
+                        detail="Authoritative task cancellation observed before planning dispatch",
+                        requester_reference=actor.actor_id,
+                    )
+                except (
+                    RuntimePermissionDeniedError,
+                    TerminalRunImmutableError,
+                    VersionConflictError,
+                ):
+                    continue
+                return
 
     def _acquire_work(
         self,
@@ -2664,7 +2694,6 @@ class AutonomousWorkerService:
         from app.models.agent_runtime import (
             ConfirmCancellationCommand,
             ConfirmCancellationStartCommand,
-            RequestCancellationCommand,
         )
 
         current = self.runtime.read_run_authorized(snapshot.specification.run_id, actor)
