@@ -118,14 +118,16 @@ class DurableProcessSlots:
     def _valid_scope(scope):
         return isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) is not None
 
-    def try_acquire(self, seconds, *, scope=None):
+    def try_acquire(self, seconds, *, scope=None, reservation_deadline=None):
         self._seconds(seconds)
         if scope is not None and not self._valid_scope(scope):
             self._refuse()
-        now = self.clock()
         with self._write() as session:
             self._state(session)
             rows = self._rows(session)
+            now = self.clock()
+            if reservation_deadline is not None and now >= reservation_deadline:
+                return None
             held = [row for row in rows if self._held(row, now)]
             if len(held) >= self.maximum or (
                 scope is not None and any(row.response_body.get("scope") == scope for row in held)
@@ -146,7 +148,10 @@ class DurableProcessSlots:
                     if scope is not None:
                         row.response_body = {**row.response_body, "scope": scope}
                     row.created_at = now
-                    row.expiration_at = now + timedelta(seconds=seconds + GRACE_SECONDS)
+                    expiration = now + timedelta(seconds=seconds + GRACE_SECONDS)
+                    if reservation_deadline is not None:
+                        expiration = min(expiration, reservation_deadline)
+                    row.expiration_at = expiration
                     return key, token
         return None
 

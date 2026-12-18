@@ -29,9 +29,10 @@ Ended uncertain failure/cancellation holds a
 bounded reservation through its deadline plus5-second grace. On expiry a still-live
 started owner's native PID/creationtime prevents replacement; elapsed wall time alone
 cannot prove a process stopped its call. After owner exit, expired reservations are
-reclaimed without replaying requests. Cancelled/timed-out acquisition retains its
-thread result and releases late unused claims. DB ownership or dialect corruption
-fails closed. Automatic worker/process termination is not supplied here.
+reclaimed without replaying requests. An unused reservation expires at the
+admission deadline even if the database result reaches the caller late. Earlier
+cancellation releases its unused claim when the database attempt completes.
+DB ownership or dialect corruption fails closed. Automatic worker/process termination is not supplied here.
 
 System status and the existing shared AppStore show configured/held slots; held
 includes uncertain requests awaiting safe recovery. These are client-call admission
