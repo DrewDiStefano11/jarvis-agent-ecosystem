@@ -4932,8 +4932,8 @@ def test_enrolled_gate_preserves_media_custody(monkeypatch, case):
 
     from app.validation_journal import guest_launcher as launcher
     from app.validation_journal.guest_boot import GuestBootFence
-    from app.validation_runner.credentials import StagedGuestChannelKeys
     from app.validation_runner.media import NativeMediaDelivery
+    from app.validation_runner.windows_credential_store import StagedGuestChannelKeys
 
     events = []
     fence = object.__new__(GuestBootFence)

@@ -41,9 +41,13 @@ directory under local application data even when the configurable runtime home c
 commands cannot lose or duplicate a running installation.
 
 Health probes verify that the listening socket belongs to the managed process or its live direct
-child, accommodating the Windows virtual-environment Python launcher. Parent and child creation
-identities and the direct lineage are checked again after socket inspection; a reused PID or
-unrelated healthy endpoint does not establish ownership.
+child, accommodating the Windows virtual-environment Python launcher. When Windows attributes
+only a bound socket to the process, the supervisor opens a short connection to the configured
+loopback address and checks that the process owns the server side of that exact connection.
+It sends no application data. A configured private TLS endpoint is verified against its exact
+listening address and port in the process socket table. The supervisor rechecks parent and child
+creation identities and direct lineage after inspecting the socket. An unrelated healthy endpoint or a
+bound socket that cannot accept connections fails the ownership check.
 
 On Windows, the detached supervisor allocates a hidden console for process-group shutdown signals,
 and children enter a kill-on-close Job Object. Normal stop is still graceful: the supervisor signals

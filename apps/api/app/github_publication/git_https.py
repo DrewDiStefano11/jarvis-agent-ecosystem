@@ -18,7 +18,6 @@ import httpx
 from pydantic import SecretStr
 
 from app.core.errors import DomainError
-from app.github_publication.credentials import CredentialBroker
 from app.github_publication.git_protocol import (
     MAX_OBJECTS,
     MAX_PACK_BYTES,
@@ -30,6 +29,7 @@ from app.github_publication.git_protocol import (
     receive_result,
 )
 from app.github_publication.transport import GitHubRetry, RepositoryTarget
+from app.github_publication.windows_credential_reader import CredentialBroker
 
 
 class PublicationFence(Protocol):
