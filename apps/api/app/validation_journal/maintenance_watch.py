@@ -118,14 +118,33 @@ class MaintenanceWatchContext:
         return fence, intent, capsule
 
     @checked
-    def open_prepared_gate(self, attachment_id, stop_approval_id):
-        """Resolve a stopped gate from the two original acknowledged intents."""
-        fence, intent, capsule = self._resolve(attachment_id, stop_approval_id)
-        with fence.delivery._started_scope(intent, capsule, preboot=True):
-            pass
+    def open_prepared_gate(self, attachment_id, stop_approval_id, *, recover_attachment=False):
+        """Resolve a stopped gate from its original attachment and maintenance approval."""
+        fence, intent, capsule = self._resolve(
+            attachment_id, stop_approval_id, recover_attachment=recover_attachment
+        )
+        if recover_attachment:
+            fence.require_unclaimed_attachment(intent, capsule)
+        else:
+            with fence.delivery._started_scope(intent, capsule, preboot=True):
+                pass
         return fence, intent, capsule
 
-    def _resolve(self, attachment_id, stop_approval_id, *, claim=None):
+    @checked
+    def open_settled_gate(self, attachment_id, stop_approval_id):
+        """Reopen settled journal effects without preparing any native operation."""
+        fence, intent, _ = self._resolve(attachment_id, stop_approval_id, settled=True)
+        return fence, intent
+
+    def _resolve(
+        self,
+        attachment_id,
+        stop_approval_id,
+        *,
+        claim=None,
+        settled=False,
+        recover_attachment=False,
+    ):
         if (
             type(self.containment) is not OwnedVmContainmentService
             or not callable(self.authority_check)
@@ -216,18 +235,29 @@ class MaintenanceWatchContext:
             )
             delivery._fence(session, intent)
             attached = delivery._history(session, intent)
+            stop_ready = (
+                history[-1].kind in {"observed", "reconciled"}
+                if settled
+                else len(history) == 1 and history[0].kind == "intent"
+            )
+            attachment_states = {"observed", "reconciled"} if settled or claim else {"intent"}
+            if recover_attachment:
+                attachment_states = {"claimed", "uncertain", "observed", "reconciled"}
             if (
                 current != plan
-                or len(history) != 1
-                or history[0].kind != "intent"
+                or not stop_ready
                 or not attached
-                or attached[-1].kind
-                not in ({"observed", "reconciled"} if claim is not None else {"intent"})
-                or delivery._checkpoint(intent, attached[-1])[0] is None
+                or attached[-1].kind not in attachment_states
+                or delivery._checkpoint(intent, attached[0 if recover_attachment else -1])[0]
+                is None
             ):
                 refuse()
 
-        capsule = reopen_source_capsule(self.storage_root, intent, authority_check=media_guard)
+        capsule = (
+            None
+            if settled
+            else reopen_source_capsule(self.storage_root, intent, authority_check=media_guard)
+        )
         fence = GuestBootFence(
             delivery,
             self.containment,

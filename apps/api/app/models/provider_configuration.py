@@ -1,6 +1,7 @@
 """Write-only credentials and safe operator provider projections."""
 
 import re
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
@@ -11,14 +12,42 @@ from app.models.ai_capacity import FreeAllowance
 TextCapability = Literal[
     "chat", "text_generation", "code_generation", "code_editing", "reasoning", "structured_output"
 ]
-HostedIntegration = Literal["groq", "gemini", "openrouter", "cloudflare"]
+
+
+class HostedIntegration(StrEnum):
+    GROQ = "groq"
+    GEMINI = "gemini"
+    OPENROUTER = "openrouter"
+    MISTRAL = "mistral"
+    NVIDIA_NIM = "nvidia_nim"
+    SAMBANOVA = "sambanova"
+    COHERE = "cohere"
+    KILO = "kilo"
+    OPENCODE = "opencode"
+    NOVITA = "novita"
+    HYPERBOLIC = "hyperbolic"
+    CHUTES = "chutes"
+    AIONLABS = "aionlabs"
+    TYPHOON = "typhoon"
+    SILICONFLOW = "siliconflow"
+    AIHUBMIX = "aihubmix"
+    POLLINATIONS = "pollinations"
+    SENTIO_GATE = "sentio_gate"
+    CLOUDFLARE = "cloudflare"
+
+
+class ProviderIntegrationView(BaseModel):
+    id: HostedIntegration
+    label: str
+    metadata_check: Literal["unavailable", "public_catalog", "credentialed"]
+    inference_supported: bool
 
 
 class ProviderProfileConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     provider_name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,120}$")
     integration: HostedIntegration
-    selected_model: str = Field(pattern=r"^[A-Za-z0-9_.:/@-]{1,200}$")
+    selected_model: str = Field(pattern=r"^[A-Za-z0-9_.:/@-]{0,200}$")
     priority: int = Field(default=50, ge=0, le=100, strict=True)
     model_assignments: dict[TextCapability, str] = Field(default_factory=dict, max_length=6)
     enabled: bool = False
@@ -32,7 +61,7 @@ class ProviderProfileConfiguration(BaseModel):
             if not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model):
                 raise ValueError("MODEL_ASSIGNMENT_INVALID")
             validate_safe_identifier(model)
-        if self.enabled and self.allowance is None:
+        if self.enabled and (self.allowance is None or not self.selected_model):
             raise ValueError("MODEL_ACCOUNT_EVIDENCE_REQUIRED")
         if self.allowance is not None and (
             self.allowance.provider != self.provider_name
@@ -103,6 +132,7 @@ class ModelOperatorSetupView(BaseModel):
 
 class ModelConfigurationView(BaseModel):
     profiles: list[ProviderProfileView]
+    integrations: list[ProviderIntegrationView]
     execution_mode: Literal["disabled", "local_only", "free_only"]
     cloud_execution_enabled: bool
     credential_storage: Literal["windows_dpapi", "unavailable"]

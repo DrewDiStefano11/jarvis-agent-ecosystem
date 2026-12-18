@@ -2,14 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
 
 export const textCapabilities = ['chat', 'text_generation', 'code_generation', 'code_editing', 'reasoning', 'structured_output'] as const
+export interface ProviderIntegration {
+  id: string
+  label: string
+  metadata_check: 'unavailable' | 'public_catalog' | 'credentialed'
+  inference_supported: boolean
+}
 export interface ProviderProfile {
-  provider_name: string; integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare'
+  provider_name: string; integration: string
   selected_model: string; priority: number; model_assignments: Partial<Record<typeof textCapabilities[number], string>>
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
   credential_fingerprint?: string | null
 }
 export interface ProviderConfiguration {
-  profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
+  integrations: ProviderIntegration[]; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
   cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'unavailable'
 }
 export interface ProviderMetadata {

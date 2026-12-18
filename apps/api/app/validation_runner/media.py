@@ -378,9 +378,23 @@ class NativeMediaDelivery:
     def _verify(self, result, binding, state, image_digest, image_byte_count):
         verify_media_observation(result, binding, state, image_digest, image_byte_count)
 
-    def detach(self, registration, capsule, plan, *, image_digest, image_byte_count):
+    def detach(
+        self,
+        registration,
+        capsule,
+        plan,
+        *,
+        image_digest,
+        image_byte_count,
+        expected_snapshot_digest=None,
+    ):
+        scope = (
+            {"expected_snapshot_digest": expected_snapshot_digest}
+            if expected_snapshot_digest is not None
+            else {}
+        )
         intent = self.effects.prepare(
-            registration, capsule, plan, "detach_media", image_digest, image_byte_count
+            registration, capsule, plan, "detach_media", image_digest, image_byte_count, **scope
         )
         self.effects.require_acknowledged(intent)
         self.effects.claim(intent)

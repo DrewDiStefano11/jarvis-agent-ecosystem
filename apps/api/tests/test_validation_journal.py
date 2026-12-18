@@ -661,7 +661,24 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
 
     monkeypatch.setattr(source_transfer, "export_snapshot", exported)
     transfer = source_transfer.NativeValidationTransfer(journal_service=service, reader=reader)
+    from hashlib import sha256
+
+    registration = registration.model_copy(
+        update={
+            "allocation_name": source_storage._allocation_name(current.digest),
+            "service_sid": source_storage.ADMINISTRATORS,
+        }
+    )
+
+    def verify_registration(expected, session):
+        assert expected == registration
+
+    effects.native_verifier = verify_registration
     registered = RegisteredValidationVm(registration=registration, journal_id=effects.journal_id)
+    digest = sha256(b"fixture-image").hexdigest()
+    size = len(b"fixture-image")
+    staged_calls = []
+    reopened = []
     monkeypatch.setattr(source_storage, "os", NS(name="nt"))
     monkeypatch.setattr(source_storage, "sys", NS(flags=NS(isolated=1)))
     monkeypatch.setattr(source_storage, "read_maintenance_enrollment", lambda *args: None)
@@ -683,28 +700,69 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
             effects.journal_id,
             b"fixture-image",
         )
-        return source_storage.StagedSource(registered, "f" * 64, capsule, "e" * 64, 65536)
+        staged_calls.append(started_digest)
+        return source_storage.StagedSource(registered, "f" * 64, capsule, digest, size)
 
     def pin(registry, digest):
-        assert registry == tmp_path / "registry" and digest == "f" * 64
+        assert registry == tmp_path / "registry"
+        if digest == "d" * 64:
+            previous = registration.model_copy(
+                update={"allocation_name": source_storage._allocation_name(initial.digest)}
+            )
+            return nullcontext(registered.model_copy(update={"registration": previous}))
+        assert digest == "f" * 64
         return nullcontext(registered)
+
+    def reopen(
+        storage,
+        candidate,
+        capsule,
+        execution_plan,
+        *,
+        image_digest,
+        image_byte_count,
+        authority_check,
+    ):
+        authority_check(storage, candidate, capsule, execution_plan)
+        assert storage == tmp_path / "storage" and candidate == registration
+        assert capsule == original and execution_plan == plan
+        assert (image_digest, image_byte_count) == (digest, size)
+        reopened.append(candidate.allocation_name)
+        return nullcontext(storage / candidate.allocation_name / "source.iso")
 
     monkeypatch.setattr(source_storage, "build_source_media", medium)
     monkeypatch.setattr(source_storage, "_stage_files", stage)
     monkeypatch.setattr(source_storage, "pinned_storage_registration", pin)
-    staged, intent = source_storage.stage_native_source(
-        transfer,
-        actor,
-        workspace_id,
-        request,
-        effects.journal_id,
-        storage_root=tmp_path / "storage",
-        registry_root=tmp_path / "registry",
-        enrollment_digest="a" * 64,
-        enrollment_id="fixture-test",
-        binding=registration.binding,
-        authority_check=lambda: None,
-    )
+    monkeypatch.setattr(source_storage, "pinned_source_media", reopen)
+
+    def allocate(**kwargs):
+        return source_storage.stage_native_source(
+            transfer,
+            actor,
+            workspace_id,
+            request,
+            effects.journal_id,
+            storage_root=tmp_path / "storage",
+            registry_root=tmp_path / "registry",
+            enrollment_digest="a" * 64,
+            enrollment_id="fixture-test",
+            binding=registration.binding,
+            authority_check=lambda: None,
+            **kwargs,
+        )
+
+    with pytest.raises(DomainError, match="requires reconciliation"):
+        allocate(expected_snapshot_digest=initial.digest)
+    assert staged_calls == []
+    staged, intent = allocate(expected_snapshot_digest=current.digest)
+    assert allocate(
+        resume_registration_digest=staged.registration_digest,
+        expected_snapshot_digest=current.digest,
+    ) == (staged, intent)
+    with pytest.raises(DomainError, match="requires reconciliation"):
+        allocate(resume_registration_digest="d" * 64)
+    assert staged_calls == [current.digest]
+    assert reopened == [registration.allocation_name]
     assert staged.registration == registered
     effects.require_acknowledged(intent)
     assert intent.capsule_digest == original.capsule_digest
@@ -714,8 +772,8 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
             original,
             plan,
             "attach_media",
-            "e" * 64,
-            65536,
+            digest,
+            size,
             expected_snapshot_digest=initial.digest,
         )
     assert stale.value.code == "DELIVERY_JOURNAL_CHANGED"
@@ -770,7 +828,9 @@ def test_native_delivery_real_checkpoint_and_outbox_unmeasured_observation(nativ
         )
 
 
-def test_next_gate_reuses_started_step_and_checks_physical_settlement(native_delivery_bundle):
+def test_next_gate_reuses_started_step_and_checks_physical_settlement(
+    native_delivery_bundle, monkeypatch
+):
     _, effects, _, _, plan = native_delivery_bundle
     service, actor, workspace, request, journal_id = (
         effects.service,
@@ -811,6 +871,20 @@ def test_next_gate_reuses_started_step_and_checks_physical_settlement(native_del
         service.begin_next_gate(actor, workspace, request, journal_id)
     assert denied.value.code == "VALIDATION_RECOVERY_REQUIRED"
     settled = []
+
+    def reject_receipt(receipt):
+        raise DomainError("TEST_RECEIPT_REJECTED", "Receipt verification failed.", 409)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.verifier, "verify", reject_receipt)
+        with pytest.raises(DomainError) as rejected:
+            service.begin_next_gate(
+                actor, workspace, request, journal_id, require_settled=settled.append
+            )
+        assert rejected.value.code == "TEST_RECEIPT_REJECTED"
+        assert not settled
+        assert service.read(actor, workspace, journal_id) == measured
+
     resumed = service.begin_next_gate(
         actor, workspace, request, journal_id, require_settled=settled.append
     )
@@ -972,7 +1046,7 @@ def test_native_media_restart_only_inspects_and_never_repeats_effect(
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from app.validation_runner import media
+    from app.validation_runner import guest_registry, media
 
     _, effects, registration, capsule, plan = native_delivery_bundle
     intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)
@@ -1006,18 +1080,55 @@ def test_native_media_restart_only_inspects_and_never_repeats_effect(
         calls.append(operation)
         return {**delivery_observation(intent), "mediaState": native_state}
 
+    @contextmanager
+    def offline(root, digest, candidate, adapter, *, authority_check):
+        assert candidate == registration
+        authority_check()
+        yield "fixture-enrollment"
+
     monkeypatch.setattr(media, "pinned_source_media", pin)
+    monkeypatch.setattr(guest_registry, "pinned_offline_vm", offline)
     delivery = media.NativeMediaDelivery(
         SimpleNamespace(transport=SimpleNamespace(invoke=invoke)),
         root=tmp_path,
         authority_check=guard,
         durable_effect=effects,
     )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An interrupted attachment was mutated")
+
+    monkeypatch.setattr(delivery, "attach", forbidden)
+    monkeypatch.setattr(delivery, "detach", forbidden)
+
+    def guard_attachment_recovery(original):
+        assert original == intent
+
+    def recover():
+        return guest_registry.enrolled_source_session(
+            tmp_path,
+            "f" * 64,
+            delivery,
+            registration,
+            capsule,
+            plan,
+            image_digest=intent.image_digest,
+            image_byte_count=intent.image_byte_count,
+            authority_check=lambda: None,
+            attachment_recovery_guard=guard_attachment_recovery,
+        )
+
     if native_state == "attached":
-        assert delivery.reconcile(intent, capsule, plan)["executionAuthorized"] is False
+        # The recovered custody path reaches the gate without a second attach.
+        # Simulate a subsequent gate failure so custody retains the medium.
+        with pytest.raises(RuntimeError, match="gate failed"), recover() as (enrollment, restored):
+            assert enrollment == "fixture-enrollment" and restored == intent
+            with effects.service.repository.sessions() as session:
+                assert effects._history(session, intent)[-1].kind == "reconciled"
+            raise RuntimeError("gate failed")
     else:
-        with pytest.raises(DomainError):
-            delivery.reconcile(intent, capsule, plan)
+        with pytest.raises(DomainError), recover():
+            pytest.fail("Gate entered with media missing")
     assert calls.count("inspect_media") == 1
     assert "unpin" in calls
     with effects.service.repository.sessions() as session:
@@ -2897,7 +3008,7 @@ def containment_bundle(native_delivery_bundle):
         transport = NativeHyperVTransport(
             executable=Path("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
             executable_digest="a" * 64,
-            script=Path("C:/protected/control.ps1"),
+            script=mode.get("script", Path("C:/protected/control.ps1")),
             script_digest=mode["script_digest"],
             system_root=Path("C:/Windows"),
             authority_check=guard,
@@ -3324,6 +3435,17 @@ def test_guest_assignment_requires_observed_media_and_live_original_step(
         package_sha256="e" * 64,
         lockfile_sha256="f" * 64,
     )
+    with pytest.raises(DomainError, match="Guest assignment checkpoint changed"):
+        effects.preboot_bundle(
+            intent,
+            capsule,
+            profile=publication,
+            enrollment_id="fixture-test",
+            command_key_id="command",
+            observation_key_id="result",
+            authority_check=lambda: None,
+            expected_snapshot_digest="d" * 64,
+        )
     bundle = effects.preboot_bundle(
         intent,
         capsule,
@@ -3781,9 +3903,11 @@ def test_protected_maintenance_opens_fixed_native_registry(
     assert captured.value.code == "HYPERV_STORAGE_REGISTRATION_CHANGED"
 
 
-@pytest.mark.parametrize("case", ["pass", "lost", "shared", "stop"])
+@pytest.mark.parametrize(
+    "case", ["pass", "lost", "shared", "stop", "detach_unclaimed", "detach_claimed"]
+)
 def test_protected_controller_single_dispatch(
-    native_delivery_bundle, containment_bundle, monkeypatch, case
+    native_delivery_bundle, containment_bundle, monkeypatch, tmp_path, case
 ):
     from app.validation_runner.catalog import describe_invocations
     from app.validation_runner.guest_channel import NativeGuestObservationChannel
@@ -3811,6 +3935,7 @@ def test_protected_controller_single_dispatch(
     from app.validation_journal.guest_boot import GuestBootFence
 
     b = containment_bundle
+    b.mode["script"] = tmp_path / "control.ps1"
     stop, approval = approve_containment(b)
     b.service.prepare(b.actor, b.request, approval.approval_id)
     fence = GuestBootFence(
@@ -3897,7 +4022,8 @@ def test_protected_controller_single_dispatch(
             collector=collector,
         )
 
-    if case == "pass":
+    passed = case in {"pass", "detach_unclaimed", "detach_claimed"}
+    if passed:
         result = exchange()
         assert result.steps[-1].state == "measured"
         assert result.steps[-1].receipt.measurement.native_observation_digest
@@ -3909,11 +4035,316 @@ def test_protected_controller_single_dispatch(
             exchange()
         state = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
         assert state.steps[-1].state == "started"
-    if case in {"pass", "lost"}:
+    if passed or case == "lost":
         with pytest.raises(DomainError):
             exchange()
     assert len(sent) == int(case != "shared")
-    assert len(reads) == int(case in {"pass", "lost"})
+    assert len(reads) == int(passed or case == "lost")
+
+    if passed:
+        import json
+        from contextlib import nullcontext
+        from dataclasses import replace
+        from hashlib import sha256
+        from types import SimpleNamespace
+
+        from app.models.validation_cleanup import RegisteredValidationVm
+        from app.validation_journal import guest_launcher, maintenance_watch
+        from app.validation_runner import source_storage
+        from app.validation_runner.guest_backend import PublicationProfile
+        from app.validation_runner.guest_partition import SealedGuestPartition, _assigned_layout
+        from app.validation_runner.source_transfer import NativeValidationTransfer
+
+        context = maintenance_watch.MaintenanceWatchContext(
+            containment=b.service,
+            storage_root=tmp_path / "source-storage",
+            native_identity_verifier=effects.native_verifier,
+            registration_id=fence.registration,
+            enrollment_id=fence.enrollment,
+            activation_digest=fence.activation,
+            authority_check=lambda: None,
+        )
+
+        def resume(worker=context, *, recover_detachment=False):
+            monkeypatch.setattr(
+                guest_launcher,
+                "open_protected_controller",
+                lambda: nullcontext(
+                    (tmp_path, SimpleNamespace(enrollment_digest="a" * 64), worker)
+                ),
+            )
+            return guest_launcher.advance_configured_settled_gate(
+                intent.effect_id, approval.approval_id, recover_detachment=recover_detachment
+            )
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Recovery attempted to reopen media or run a guest")
+
+        monkeypatch.setattr(maintenance_watch, "reopen_source_capsule", forbidden)
+        monkeypatch.setattr(guest_launcher, "run_enrolled_protected_gate", forbidden)
+
+        with pytest.raises(DomainError):
+            resume()
+        b.service.stop(b.actor, b.request, approval.approval_id)
+        with pytest.raises(DomainError, match="Source detachment has not settled"):
+            resume()
+        if case != "pass":
+            from app.validation_runner import media
+            from app.validation_runner.hyper_v import NativeHyperVTransport
+
+            detached = effects.detach_intent(intent)
+            calls = []
+
+            def pin(root, original, frozen, execution_plan, *, authority_check, **kwargs):
+                assert root == context.storage_root
+                assert (original, frozen, execution_plan) == (registration, capsule, plan)
+                assert kwargs == {
+                    "image_digest": intent.image_digest,
+                    "image_byte_count": intent.image_byte_count,
+                }
+                authority_check(root, original, frozen, execution_plan)
+                return nullcontext(root / registration.allocation_name / "source.iso")
+
+            native_state = "attached"
+
+            def native(self, binding, operation, *, media=None):
+                assert binding == registration.binding
+                self.guard(binding, operation)
+                calls.append(operation)
+                if operation == "inspect":
+                    return b.service._adapter(lambda *_: None).transport.invoke(binding, operation)
+                self.media_guard(binding, operation, media)
+                if operation == "detach_media":
+                    assert case == "detach_unclaimed"
+                    return delivery_observation(detached)
+                assert operation == "inspect_media" and case == "detach_claimed"
+                return {**delivery_observation(detached), "mediaState": native_state}
+
+            monkeypatch.setattr(
+                guest_launcher, "reopen_source_capsule", lambda *args, **kwargs: capsule
+            )
+            monkeypatch.setattr(guest_launcher, "pinned_source_media", pin)
+            monkeypatch.setattr(media, "pinned_source_media", pin)
+            monkeypatch.setattr(NativeHyperVTransport, "invoke", native)
+            if case == "detach_claimed":
+                effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+                effects.claim(detached)
+                with pytest.raises(DomainError):
+                    resume(recover_detachment=True)
+                assert calls == ["inspect_media"]
+                native_state = "detached"
+            b.mode["state"] = "running"
+            with pytest.raises(DomainError):
+                resume(recover_detachment=True)
+            b.mode["state"] = "off"
+            resumed = resume(recover_detachment=True)
+            assert resumed.steps[-1].gate == plan.commands[1].gate
+            assert resumed.steps[-1].state == "started"
+            assert b.calls.count("stop") == 1
+            assert calls == (
+                ["inspect", "detach_media"] if case == "detach_unclaimed" else ["inspect_media"] * 2
+            )
+            with effects.service.repository.sessions() as session:
+                assert [entry.kind for entry in effects._history(session, detached)] == [
+                    "intent",
+                    "claimed",
+                    "observed" if case == "detach_unclaimed" else "reconciled",
+                ]
+            return
+
+        detached = effects.prepare(registration, capsule, plan, "detach_media", "e" * 64, 65536)
+        effects.claim(detached)
+        effects.complete(detached, delivery_observation(detached))
+
+        with pytest.raises(DomainError):
+            resume(replace(context, activation_digest="f" * 64))
+        b.mode["state"] = "running"
+        with pytest.raises(DomainError):
+            resume()
+        assert (
+            effects.service.read(effects.actor, effects.workspace_id, effects.journal_id) == result
+        )
+        b.mode["state"] = "off"
+        advance = effects.service.advance
+
+        def lose_next_intent_ack(*args, **kwargs):
+            advanced = advance(*args, **kwargs)
+            assert kwargs["kind"] == "step_intent"
+            assert advanced.steps[-1].state == "intended"
+            raise OSError("next intent response lost")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(effects.service, "advance", lose_next_intent_ack)
+            with pytest.raises(OSError, match="next intent response lost"):
+                resume()
+        intended = effects.service.read(effects.actor, effects.workspace_id, effects.journal_id)
+        assert intended.steps[-1].state == "intended"
+        transfer = object.__new__(NativeValidationTransfer)
+        transfer.journal = effects.service
+        transfer.freeze = lambda *_: (capsule, b"native-fixture-source")
+        monkeypatch.setattr(guest_launcher, "NativeValidationTransfer", lambda **kwargs: transfer)
+        monkeypatch.setattr(source_storage, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(
+            source_storage, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1))
+        )
+        monkeypatch.setattr(source_storage, "read_maintenance_enrollment", lambda *_: None)
+        medium = b"successor-fixture-iso"
+        monkeypatch.setattr(source_storage, "build_source_media", lambda *args, **kwargs: medium)
+        attempts = []
+
+        def stage(
+            storage, registry, binding, journal_id, original, image, sid, guard, *, started_digest
+        ):
+            guard()
+            assert (storage, registry, binding) == (
+                context.storage_root,
+                tmp_path,
+                registration.binding,
+            )
+            assert (journal_id, original, image) == (effects.journal_id, capsule, medium)
+            assert not attempts
+            successor_registration = registration.model_copy(
+                update={
+                    "allocation_name": source_storage._allocation_name(started_digest),
+                    "service_sid": sid,
+                }
+            )
+            attempts.append(
+                RegisteredValidationVm(registration=successor_registration, journal_id=journal_id)
+            )
+            raise OSError("source receipt lost after creating files")
+
+        def open_pin(root, digest):
+            assert root == tmp_path and digest == "f" * 64
+            return nullcontext(attempts[0])
+
+        def reopen_media(
+            storage, registered, original, execution_plan, *, authority_check, **limits
+        ):
+            authority_check(storage, registered, original, execution_plan)
+            assert registered == attempts[0].registration and limits == {
+                "image_digest": sha256(medium).hexdigest(),
+                "image_byte_count": len(medium),
+            }
+            return nullcontext(storage / registered.allocation_name / "source.iso")
+
+        monkeypatch.setattr(source_storage, "_stage_files", stage)
+        monkeypatch.setattr(source_storage, "pinned_storage_registration", open_pin)
+        monkeypatch.setattr(source_storage, "pinned_source_media", reopen_media)
+        with pytest.raises(DomainError, match="requires reconciliation"):
+            guest_launcher.stage_configured_successor_gate(intent.effect_id, approval.approval_id)
+        guest_profile = PublicationProfile(
+            provisioning=delivery_profile(),
+            systemd_run_sha256="a" * 64,
+            systemctl_sha256="b" * 64,
+            python_sha256="c" * 64,
+            optical_device_number=2816,
+            pnpm_sha256="d" * 64,
+            package_sha256="e" * 64,
+            lockfile_sha256="f" * 64,
+        )
+
+        def recover_source(partition=None):
+            return guest_launcher.stage_configured_successor_gate(
+                intent.effect_id,
+                approval.approval_id,
+                resume_registration_digest="f" * 64,
+                guest_profile=guest_profile,
+                command_key_id="command",
+                observation_key_id="observation",
+                partition=partition,
+            )
+
+        result_source = recover_source()
+        assert recover_source() == result_source
+        resumed = result_source.snapshot
+        assert resumed.steps[-1].command_run_id == intended.steps[-1].command_run_id
+        assert resumed.steps[-1].state == "started"
+        assert resumed.steps[-1].gate == plan.commands[1].gate
+        assert resumed.steps[0] == result.steps[0]
+        assert result_source.source.registration == attempts[0]
+        assert result_source.attachment.effect_id != intent.effect_id
+        bundle = json.loads(result_source.preboot_bundle)
+        assignment = bundle["assignment"]
+        assert assignment["preboot_binding"]["started_digest"] == resumed.digest
+        assert assignment["preboot_binding"]["command_run_id"] == intended.steps[-1].command_run_id
+        assert assignment["image_digest"] == result_source.attachment.image_digest
+        assert assignment["command_key_id"] == "command"
+        assert assignment["observation_key_id"] == "observation"
+        assert bundle["profile"] == guest_profile.model_dump(mode="json")
+        assert result_source.sealed_partition is None
+
+        bundle_digest = sha256(result_source.preboot_bundle).hexdigest()
+        prepared_layout = {
+            "state": "assigned-reservations",
+            "imageSha256": "1" * 64,
+            "imageByteCount": 16384,
+            "offsets": {"boot.key": 4096, "command.key": 8192, "observation.key": 12288},
+            "bundleSha256": bundle_digest,
+            "templateSha256": "2" * 64,
+        }
+
+        def prepared(**changes):
+            raw = json.dumps(dict(prepared_layout, **changes)).encode("ascii")
+            return guest_launcher.SuccessorPartition(
+                "release-" + "3" * 7,
+                tmp_path / "prepared.ext4",
+                raw,
+                sha256(raw).hexdigest(),
+                prepared_layout["templateSha256"],
+            )
+
+        sealed = SealedGuestPartition(tmp_path / "protected" / "sealed.ext4", "4" * 64, 16384)
+        seals = []
+
+        def seal(
+            root,
+            release,
+            path,
+            *,
+            layout,
+            layout_digest,
+            bundle_digest,
+            template_digest,
+            authority_check,
+        ):
+            assert (root, release, path) == (tmp_path, prepared().release, prepared().path)
+            authority_check()
+            _assigned_layout(layout, layout_digest, bundle_digest, template_digest=template_digest)
+            seals.append(path)
+            authority_check()
+            return sealed
+
+        monkeypatch.setattr(guest_launcher, "seal_assigned_guest_partition", seal)
+        with pytest.raises(DomainError):
+            recover_source(prepared(bundleSha256="0" * 64))
+        with pytest.raises(DomainError):
+            recover_source(prepared(templateSha256="0" * 64))
+        assert not seals
+        sealed_result = recover_source(prepared())
+        assert sealed_result == result_source._replace(sealed_partition=sealed)
+        assert seals == [prepared().path]
+        with effects.service.repository.sessions() as session:
+            assert [
+                entry.kind for entry in effects._history(session, result_source.attachment)
+            ] == ["intent"]
+        successor_delivery = source_storage.staged_source_delivery(
+            effects.service,
+            effects.actor,
+            effects.workspace_id,
+            effects.request,
+            effects.journal_id,
+            tmp_path,
+            result_source.source,
+            fence.guard,
+        )
+        successor_delivery.claim(result_source.attachment)
+        with pytest.raises(DomainError):
+            recover_source(prepared())
+        assert seals == [prepared().path]
+        with pytest.raises(DomainError):
+            resume()
+        assert b.calls.count("stop") == 1
 
 
 @pytest.mark.parametrize(
@@ -3985,19 +4416,33 @@ def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
 
         monkeypatch.setattr(maintenance_watch, "reopen_source_capsule", read_capsule)
         monkeypatch.setattr(guest_launcher, "run_enrolled_protected_gate", execute)
-        result = guest_launcher.run_configured_protected_gate(
-            intent.effect_id,
-            approval.approval_id,
-            release="release-aaaaaaa",
-            command_key_id="command",
-            observation_key_id="observe",
-            start_script_digest="c" * 64,
-            boundary_check=lambda binding: None,
-        )
-        assert result == "dispatched"
+
+        def launch(*, recover_attachment=False):
+            return guest_launcher.run_configured_protected_gate(
+                intent.effect_id,
+                approval.approval_id,
+                release="release-aaaaaaa",
+                command_key_id="command",
+                observation_key_id="observe",
+                start_script_digest="c" * 64,
+                boundary_check=lambda binding: None,
+                recover_attachment=recover_attachment,
+            )
+
+        assert launch() == "dispatched"
+        with pytest.raises(DomainError):
+            launch(recover_attachment=True)
         delivery.claim(intent)
         with pytest.raises(DomainError):
-            context.open_prepared_gate(intent.effect_id, approval.approval_id)
+            launch()
+        assert launch(recover_attachment=True) == "dispatched"
+        delivery.complete(intent, delivery_observation(intent))
+        bound, original, frozen = context.open_prepared_gate(
+            intent.effect_id, approval.approval_id, recover_attachment=True
+        )
+        bound.claim(original, frozen)
+        with pytest.raises(DomainError):
+            launch(recover_attachment=True)
         return
 
     def fence():

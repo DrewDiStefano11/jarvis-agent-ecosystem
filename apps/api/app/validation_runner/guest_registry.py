@@ -315,6 +315,7 @@ def enrolled_source_session(
     image_digest,
     image_byte_count,
     authority_check,
+    attachment_recovery_guard=None,
 ):
     """Hold original enrollment and immutable source for an entire bounded session.
 
@@ -346,7 +347,11 @@ def enrolled_source_session(
             delivery.root, registration, capsule, plan, authority_check=delivery.guard, **limits
         ):
             guard()
-            delivery.attach(registration, capsule, plan, **limits)
+            if attachment_recovery_guard is None:
+                delivery.attach(registration, capsule, plan, **limits)
+            else:
+                attachment_recovery_guard(intent)
+                delivery.reconcile(intent, capsule, plan)
             guard()
             yield enrollment, intent
             guard()

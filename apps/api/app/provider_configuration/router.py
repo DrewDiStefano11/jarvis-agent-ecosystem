@@ -119,11 +119,14 @@ async def execute_groq_acceptance(identifier: str, body: ExecuteGroqAcceptance, 
 
 @router.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])
 def list_profiles(request: Request):
+    from app.provider_configuration.metadata import supported_integrations
+
     actor = configuration_actor(request)
     settings = request.app.state.settings
     return TypedApiResponse(
         data=ModelConfigurationView(
             profiles=request.app.state.provider_configuration_service.list(actor),
+            integrations=supported_integrations(),
             execution_mode=settings.model_execution_mode,
             cloud_execution_enabled=settings.verified_cloud_execution_allowed,
             credential_storage="windows_dpapi" if os.name == "nt" else "unavailable",

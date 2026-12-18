@@ -23,3 +23,39 @@ The overnight work window ended at 11:21 UTC. The first protected boot, real aut
 This is a checkpoint branch. Frontend typecheck, ESLint, all 321 Vitest tests and the production build passed on the branch. Ruff lint passed. The format check flagged candidate formatting in ten files. Formatting the validation policy files changes the authenticated implementation fingerprint, so regenerate the matched controller and guest artifacts together before deploying a formatted revision. Host-local credentials, binaries, VM disks, runtime data and operator notes are kept outside the branch.
 
 The closeout backend pytest rerun was stopped before completion at the owner's push-and-stop request. Earlier focused controller results are the latest completed backend test evidence.
+
+
+## December 17 remote follow-up
+
+Use the [permanent-host activation checklist](USER_ACTION_QUEUE.md). The branch
+was recovered from GitHub at the pinned checkpoint `4aff0f7`, one commit ahead
+of the inspected default head `2a4529a5`. PR #202 holds that original
+checkpoint. The standalone provider testing PR #201 is separate.
+
+The ten Ruff formatting failures were addressed. Deploy matched controller and
+guest artifacts together after regenerating the affected implementation pins.
+Ordered gate advancement rechecks the prior measurement signature before it
+accepts physical settlement. If the controller exits after the signed
+measurement and both native effects were recorded, the protected controller
+can call `guest_launcher.advance_configured_settled_gate` with the original
+attachment and stop-approval IDs. It reopens the original boot claim, verifies
+the measurement and original leases, checks acknowledged detachment, and
+requires a fresh observation that the enrolled VM is Off. It writes only the
+next journal step. Uncertain effects still require protected reconciliation.
+The next physical gate retains its own allocation, activation and stop
+approval. The complete physical multi-gate development, committed-head
+validation and draft-publication cycle still needs acceptance.
+
+For the reported worker degradation, `autonomous_worker_unavailable` is emitted
+when the worker is enabled and the provider is ready but there is no active
+autonomous worker with a heartbeat inside its lease window. Confirm the exact
+reason code and correlate supervisor/worker telemetry as the first host action.
+The protected dependency audit and original operator action queue were absent from
+the fetched checkpoint. The replacement checklist omits host-specific IDs and
+hashes and depends on the original protected records for those values.
+
+The main Resources form now accepts all 18 provider types using the existing
+Windows DPAPI store. The operator reports three keys already stored: Groq, Google
+Gemini and OpenRouter. The other 15 await local entry. See
+[provider configuration](../provider-configuration.md) for adapter coverage.
+No live calls or host credential changes were made in the remote session.

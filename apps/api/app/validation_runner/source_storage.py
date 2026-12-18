@@ -24,7 +24,7 @@ from app.validation_runner.guest_registry import (
     pinned_storage_registration,
     read_maintenance_enrollment,
 )
-from app.validation_runner.media import build_source_media
+from app.validation_runner.media import build_source_media, pinned_source_media
 from app.validation_runner.source_transfer import NativeValidationTransfer
 
 ADMINISTRATORS = "S-1-5-32-544"
@@ -60,8 +60,10 @@ def stage_native_source(
     enrollment_id,
     binding,
     authority_check,
+    resume_registration_digest=None,
+    expected_snapshot_digest=None,
 ):
-    """Seal native source and acknowledge its attachment intent without VM effects."""
+    """Stage source or recover an independently pinned allocation without VM effects."""
     if (
         os.name != "nt"
         or not sys.flags.isolated
@@ -82,7 +84,8 @@ def stage_native_source(
     capsule, payload = transfer.freeze(actor, workspace_id, request, journal_id)
     snapshot = journal.read(actor, workspace_id, journal_id)
     if (
-        snapshot.intent.owner != capsule.owner
+        (expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest)
+        or snapshot.intent.owner != capsule.owner
         or snapshot.intent.plan != capsule.execution_plan
         or not snapshot.steps
         or snapshot.steps[-1].state != "started"
@@ -100,33 +103,35 @@ def stage_native_source(
     medium = build_source_media(capsule, payload, authority_check=authority_check)
     guard()
     try:
-        staged = _stage_files(
-            storage_root,
-            registry_root,
-            binding,
-            journal_id,
-            capsule,
-            medium,
-            ADMINISTRATORS,
-            guard,
-            started_digest=snapshot.digest,
-        )
+        if resume_registration_digest is None:
+            staged = _stage_files(
+                storage_root,
+                registry_root,
+                binding,
+                journal_id,
+                capsule,
+                medium,
+                ADMINISTRATORS,
+                guard,
+                started_digest=snapshot.digest,
+            )
+        else:
+            staged = _reopen_staged_files(
+                storage_root,
+                registry_root,
+                binding,
+                journal_id,
+                capsule,
+                medium,
+                guard,
+                started_digest=snapshot.digest,
+                registration_digest=resume_registration_digest,
+            )
     except (OSError, ValueError):
         refuse()
 
-    def verify_registration(registration, _session):
-        authority_check()
-        with pinned_storage_registration(registry_root, staged.registration_digest) as original:
-            if original != staged.registration or original.registration != registration:
-                refuse()
-
-    delivery = NativeDeliveryJournal(
-        journal,
-        actor,
-        workspace_id,
-        request,
-        journal_id,
-        native_identity_verifier=verify_registration,
+    delivery = staged_source_delivery(
+        journal, actor, workspace_id, request, journal_id, registry_root, staged, authority_check
     )
     intent = delivery.prepare(
         staged.registration.registration,
@@ -140,12 +145,73 @@ def stage_native_source(
     return staged, intent
 
 
+def staged_source_delivery(
+    journal, actor, workspace_id, request, journal_id, registry_root, staged, authority_check
+):
+    """Bind the delivery service to the exact independently pinned successor storage record."""
+
+    def verify_registration(registration, _session):
+        authority_check()
+        with pinned_storage_registration(registry_root, staged.registration_digest) as original:
+            if original != staged.registration or original.registration != registration:
+                refuse()
+
+    return NativeDeliveryJournal(
+        journal,
+        actor,
+        workspace_id,
+        request,
+        journal_id,
+        native_identity_verifier=verify_registration,
+    )
+
+
+def _allocation_name(started_digest):
+    return "jarvis-validation-" + started_digest[:32]
+
+
+def _reopen_staged_files(
+    storage_root,
+    registry_root,
+    binding,
+    journal_id,
+    capsule,
+    medium,
+    guard,
+    *,
+    started_digest,
+    registration_digest,
+):
+    image_digest = sha256(medium).hexdigest()
+    with pinned_storage_registration(registry_root, registration_digest) as record:
+        registration = record.registration
+        if (
+            record.journal_id != journal_id
+            or registration.binding != binding
+            or registration.owner != capsule.owner
+            or registration.journal_digest != capsule.journal_digest
+            or registration.allocation_name != _allocation_name(started_digest)
+            or registration.service_sid != ADMINISTRATORS
+        ):
+            refuse()
+        with pinned_source_media(
+            storage_root,
+            registration,
+            capsule,
+            capsule.execution_plan,
+            image_digest=image_digest,
+            image_byte_count=len(medium),
+            authority_check=lambda *_: guard(),
+        ):
+            return StagedSource(record, registration_digest, capsule, image_digest, len(medium))
+
+
 def _stage_files(
     storage_root, registry_root, binding, journal_id, capsule, medium, sid, guard, *, started_digest
 ):
     # All gates bind the same source origin; each started checkpoint owns one allocation.
-    # An uncertain or completed allocation never gets adopted or rewritten by a retry.
-    name = "jarvis-validation-" + started_digest[:32]
+    # Without the independent storage pin, retries cannot adopt an existing allocation.
+    name = _allocation_name(started_digest)
     image_digest = sha256(medium).hexdigest()
     allocation = storage_root / name
     image = allocation / "source.iso"

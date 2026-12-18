@@ -266,7 +266,9 @@ class NativeDeliveryJournal:
                 )
 
     @contextmanager
-    def _started_scope(self, intent, capsule, *, preboot=False):
+    def _started_scope(
+        self, intent, capsule, *, preboot=False, recover_attachment=False, unclaimed_only=False
+    ):
         """Hold the original native lock while checking the exact guest gate."""
         from app.validation_runner.catalog import describe_invocations
 
@@ -280,10 +282,13 @@ class NativeDeliveryJournal:
             states = {"observed", "reconciled"}
             if preboot:
                 states.add("intent")
+            if recover_attachment:
+                states.update({"claimed", "uncertain"})
             if (
                 not history
                 or history[-1].kind not in states
-                or self._checkpoint(intent, history[-1])[0] is None
+                or (unclaimed_only and history[-1].kind != "intent")
+                or self._checkpoint(intent, history[0 if recover_attachment else -1])[0] is None
                 or self._history(session, detach)
                 or not snapshot.steps
                 or snapshot.steps[-1].state != "started"
@@ -375,20 +380,36 @@ class NativeDeliveryJournal:
                     return
         fail("DELIVERY_CLAIM_REQUIRED", "Native media operation needs its original durable claim.")
 
-    def require_detached(self, attachment):
-        """Check the acknowledged, observed removal of this exact source medium."""
+    def detachment_state(self, attachment, *, expected_snapshot=None):
+        """Resolve the recovery action from the original durable media history."""
         if attachment.operation != "attach_media":
             fail("DELIVERY_AUTHORITY_CHANGED", "Original source attachment required.")
         detach = self.detach_intent(attachment)
         with self.service.repository.leases._write() as session:
-            self._fence(session, attachment)
-            history = self._history(session, detach)
+            _, snapshot = self._fence(session, attachment)
+            if expected_snapshot is not None and snapshot != expected_snapshot:
+                fail("DELIVERY_JOURNAL_CHANGED", "Measured validation checkpoint changed.")
+            attached = self._history(session, attachment)
             if (
-                not history
-                or history[-1].kind not in {"observed", "reconciled"}
-                or self._checkpoint(detach, history[-1])[0] is None
+                not attached
+                or attached[-1].kind not in {"observed", "reconciled"}
+                or self._checkpoint(attachment, attached[-1])[0] is None
             ):
-                fail("DELIVERY_RECONCILIATION_REQUIRED", "Source detachment has not settled.")
+                fail("DELIVERY_ATTACHMENT_REQUIRED", "Acknowledged source attachment required.")
+            history = self._history(session, detach)
+            if not history or history[-1].kind == "intent":
+                return "unclaimed"
+            if (
+                history[-1].kind in {"observed", "reconciled"}
+                and self._checkpoint(detach, history[-1])[0] is not None
+            ):
+                return "settled"
+            return "inspect"
+
+    def require_detached(self, attachment):
+        """Check the acknowledged, observed removal of this exact source medium."""
+        if self.detachment_state(attachment) != "settled":
+            fail("DELIVERY_RECONCILIATION_REQUIRED", "Source detachment has not settled.")
 
     def preboot_files(
         self,
@@ -400,6 +421,8 @@ class NativeDeliveryJournal:
         command_key_id,
         observation_key_id,
         authority_check,
+        expected_snapshot_digest=None,
+        unclaimed_only=False,
     ):
         """Return the assignment before attachment so the service disk can be sealed."""
         import json
@@ -421,7 +444,14 @@ class NativeDeliveryJournal:
         ):
             fail("GUEST_BOOT_UNAVAILABLE", "Original single-VM provisioning required.")
         names = TypeAdapter(Identifier)
-        with self._started_scope(intent, capsule, preboot=True) as (_, snapshot, step, selected):
+        with self._started_scope(intent, capsule, preboot=True, unclaimed_only=unclaimed_only) as (
+            _,
+            snapshot,
+            step,
+            selected,
+        ):
+            if expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest:
+                fail("DELIVERY_JOURNAL_CHANGED", "Guest assignment checkpoint changed.")
             original = self._assignment_fields(
                 intent, snapshot, step, selected, names.validate_python(enrollment_id)
             )
@@ -456,6 +486,8 @@ class NativeDeliveryJournal:
         command_key_id,
         observation_key_id,
         authority_check,
+        expected_snapshot_digest=None,
+        unclaimed_only=False,
     ):
         """Serialize the exact assigned guest configuration without credential bytes."""
         import json
@@ -473,6 +505,8 @@ class NativeDeliveryJournal:
             command_key_id=command_key_id,
             observation_key_id=observation_key_id,
             authority_check=authority_check,
+            expected_snapshot_digest=expected_snapshot_digest,
+            unclaimed_only=unclaimed_only,
         )
         raw = json.dumps(
             {

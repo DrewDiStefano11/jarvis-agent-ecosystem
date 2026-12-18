@@ -223,8 +223,9 @@ def stage_protected_gate_source(
     enrollment_id,
     binding,
     authority_check,
+    resume_registration_digest=None,
 ):
-    """Stage an already-started gate before its assigned service disk and activation exist."""
+    """Stage or recover source for an already-started gate before its assigned service disk and activation exist."""
     if type(profile) is not ProtectedRuntimeProfile:
         refuse()
     registry_root = Path(registry_root)
@@ -244,6 +245,7 @@ def stage_protected_gate_source(
             enrollment_id=enrollment_id,
             binding=binding,
             authority_check=authority_check,
+            resume_registration_digest=resume_registration_digest,
         )
 
 

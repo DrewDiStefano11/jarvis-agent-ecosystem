@@ -294,9 +294,55 @@ original volume and file IDs. It reopens the image with the native delivery
 identity checks before writing the SHA-256-pinned storage registration. It then
 acknowledges the attachment intent in the existing delivery journal. Use the
 returned registration pin for the independent watchdog, and use the returned
-attachment intent to prepare the exact guest assignment. Any existing allocation
-for the same journal requires reconciliation. The staging path performs no
-attach, boot, or guest command.
+attachment intent to prepare the exact guest assignment. Each started checkpoint has its own allocation. If staging was interrupted after the
+storage record was pinned, pass that independently recorded digest as
+`resume_registration_digest` to `stage_protected_gate_source`. The controller
+revalidates current source and approval, reopens the exact allocation and ISO
+read-only, verifies their native identities and the rebuilt medium digest, and
+acknowledges the original attachment intent. A missing pin or incomplete record
+requires protected reconciliation. Both entry paths perform zero VM effects.
+
+If the controller is interrupted after the attachment claim but before the
+first boot claim, its installed launcher can use `recover_attachment=True`
+with the original attachment and stop-approval IDs. It verifies the current
+source and maintenance authority, pins the original ISO, and inspects the
+stopped VM's current attachment while custody is held. Recovery may then
+proceed through the original first-boot claim and watchdog path. A boot
+claim, detachment intent, active stop, incomplete authority, or changed
+media blocks this entry point.
+
+After a signed measurement and the original maintenance stop are durable,
+`advance_configured_settled_gate(..., recover_detachment=True)` can resume the
+last media step. It resolves the original measurement and requires a fresh Off
+observation. A detachment with no claim uses the existing one-time detach
+operation. An already claimed detachment is verified by inspection only. If
+the medium remains attached after a claim, the controller stops for
+reconciliation. Only an acknowledged detachment permits journal advancement.
+
+For successive guest gates, the installed controller can call
+`stage_configured_successor_gate` with the previous attachment and stop
+approval IDs. It checks the previous passed receipt, confirmed stop and
+acknowledged detachment, advances the exact journal, and stages the new
+source and attachment intent under the original source lease and approval.
+After interruption it can reopen the immediate started successor and use
+its independent storage pin. A successor whose boot is already claimed
+uses the regular protected recovery path. The controller still requires
+sealing, activation and distinct maintenance approval before starting
+the next VM boot. When the caller supplies the independently verified
+`guest_profile` and distinct command and observation key IDs, the same
+entry point builds the secret-free preboot bundle after verifying that
+the staged attachment still belongs to the exact successor checkpoint.
+For sealing, use the approved reservation builder with the returned bundle.
+Resume the same successor with `resume_registration_digest`, the same publication
+profile and key IDs, and a `SuccessorPartition` containing the release, prepared
+partition path, layout bytes, layout SHA-256 and independently pinned inert
+template SHA-256. The controller regenerates the bundle from the durable
+checkpoint and unclaimed attachment intent. It verifies the builder's bundle
+and template digests and rechecks the exact assignment through sealing.
+Use the returned `sealed_partition` path, SHA-256 and byte count for independent
+readback and the approved VHDX overlay procedure. Repository integrity and
+finalization produce no guest artifacts. If sealing is interrupted after output
+creation, preserve the protected output for reconciliation before retrying.
 
 `enrolled_source_session` also holds the original allocation and the source
 ISO through attachment and confirmed stopped-VM detachment. It requires the
