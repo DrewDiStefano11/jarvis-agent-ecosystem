@@ -340,7 +340,15 @@ async def run_installed_local_qualification(
             repo_sha=repo_sha,
             reason=f"{exc.code}: {exc}",
         )
-    return await run_qualification(
+    # Only the real installed-local adapter can establish a manifest identity.
+    from app.model_evaluation.providers import LocalRouterProvider
+
+    manifest_before = (
+        await provider.installed_model_digest()
+        if isinstance(provider, LocalRouterProvider)
+        else None
+    )
+    profile = await run_qualification(
         provider,
         roles=requested,
         bounds=active_bounds,
@@ -349,6 +357,11 @@ async def run_installed_local_qualification(
         repo_sha=repo_sha,
         evaluated_at=stamp,
     )
+    if manifest_before and manifest_before == await provider.installed_model_digest():
+        profile = profile.model_copy(
+            update={"run": {**profile.run, "local_model_digest": manifest_before}}
+        )
+    return profile
 
 
 async def qualify_installed_models(

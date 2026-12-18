@@ -285,7 +285,40 @@ class OllamaProvider(ProviderBase):
         except ModelProviderError:
             return None
 
+    async def local_model_digest(self, model: str) -> str | None:
+        """Verify an exact installed model manifest without asking Ollama to run it."""
+        if not self.is_local or self.execution_mode != "local_only":
+            return None
+        try:
+            body = await self._model_catalog()
+        except ModelProviderError:
+            return None
+        if not isinstance(body, dict) or not isinstance(body.get("models"), list):
+            return None
+        matching = [
+            entry
+            for entry in body["models"]
+            if isinstance(entry, dict) and (entry.get("model") or entry.get("name")) == model
+        ]
+        if len(matching) != 1:
+            return None
+        entry = matching[0]
+        manifest = entry.get("digest")
+        if (
+            entry.get("remote_model")
+            or entry.get("remote_host")
+            or not isinstance(manifest, str)
+            or len(manifest) != 64
+            or any(char not in "0123456789abcdef" for char in manifest)
+        ):
+            return None
+        return manifest
+
     async def _list_models(self) -> set[str]:
+        body = await self._model_catalog()
+        return _model_names(body, provider=self.name, model=self.default_model)
+
+    async def _model_catalog(self) -> object:
         network_allowed = provider_network_health_allowed() or (
             self.execution_mode in {"local_only", "free_only"} and self.is_local
         )
@@ -321,7 +354,7 @@ class OllamaProvider(ProviderBase):
                 await client.aclose()
         if translated_error is not None:
             raise translated_error
-        return _model_names(body, provider=self.name, model=self.default_model)
+        return body
 
 
 def _optional_integer(value: object, provider: str, model: str) -> int | None:

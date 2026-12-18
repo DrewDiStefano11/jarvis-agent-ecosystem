@@ -1066,23 +1066,48 @@ async def test_refill_corruption_does_not_create_more_work(schedule_app, damage)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [None, "disabled", "different_actor", "remote_mode"])
+@pytest.mark.parametrize(
+    "change", [None, "disabled", "different_actor", "remote_mode", "model_changed"]
+)
 async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
-    schedule_app, monkeypatch, change
+    schedule_app, monkeypatch, tmp_path, change
 ):
     import json
+    from hashlib import sha256
 
     import httpx
 
     from app.autonomous_worker.provisioning import configure_task_actor
+    from app.core.errors import DomainError
     from app.model_providers.contracts import ModelCapability
     from app.model_providers.ollama import OllamaProvider
+    from app.model_qualification.runner import run_fixture_qualification
     from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
     from tests.test_autonomous_worker import VALID_RESULT
 
     app, actor, scheduler, policy, _, _ = schedule_app
-    scheduler.policy = policy.model_copy(update={"queue_planning": True})
     settings = app.state.settings
+    settings.data_directory = tmp_path
+    # Controlled test data stands in for an installed profile. The underlying
+    # fixture run remains scripted and carries no real qualification.
+    (fixture,) = await run_fixture_qualification(
+        personas=("fixture-model/qualified",), roles=["planner"]
+    )
+    profile = fixture.model_dump(mode="json") | {
+        "inference_mode": "installed_local",
+        "warnings": [],
+        "provider": "fixture",
+        "model": "fixture-model",
+        "run": {"local_model_digest": "a" * 64},
+    }
+    data = json.dumps(profile).encode()
+    profile_hash = sha256(data).hexdigest()
+    directory = tmp_path / "model-qualification"
+    directory.mkdir()
+    profile_file = directory / f"{profile_hash}.json"
+    scheduler.policy = policy.model_copy(
+        update={"queue_planning": True, "planner_profile_sha256": profile_hash}
+    )
     settings.improvement_schedule_json = scheduler.policy.model_dump_json()
     settings.autonomous_worker_actor_id = actor.actor_id
     settings.autonomous_worker_enabled = True
@@ -1100,6 +1125,10 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
     result = await scheduler.tick(now)
     run_id = RUN_PREFIX + result.task_id
     runtime = app.state.agent_runtime_service
+    with pytest.raises(DomainError) as missing_profile:
+        queue_scheduled_planning(app, scheduler)
+    assert missing_profile.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
+    profile_file.write_bytes(data)
     queue_scheduled_planning(app, scheduler)
     assert runtime.repository.load_run(run_id) is None  # Scheduler grants alone are insufficient.
     assert configure_task_actor(app, result.task_id, actor.stable_key) == actor.actor_id
@@ -1137,7 +1166,10 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
 
     def transport(request):
         if request.method == "GET":
-            return httpx.Response(200, json={"models": [{"name": "fixture-model"}]})
+            digest = "b" * 64 if change == "model_changed" else "a" * 64
+            return httpx.Response(
+                200, json={"models": [{"name": "fixture-model", "digest": digest}]}
+            )
         calls.append(json.loads(request.content))
         return httpx.Response(
             200,
@@ -1185,6 +1217,10 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
         assert receipt.artifactId is not None
         assert review.decide(reviewer, command) == receipt
         assert app.state.repository.get_task_durable(result.taskId).status == "completed"
+    elif change == "model_changed":
+        assert calls == []
+        assert result.failureCode == "scheduled_planner_not_qualified"
+        assert result.requestCount == 0
     else:
         assert calls == []
         assert result is None
