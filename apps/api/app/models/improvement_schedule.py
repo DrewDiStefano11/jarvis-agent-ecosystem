@@ -27,6 +27,7 @@ class ImprovementSchedulePolicy(Contract):
     safety_fingerprint: Digest | None = None
     auto_admit: bool = False
     queue_planning: bool = False
+    planner_profile_sha256: Digest | None = None
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32, strict=True)
     maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
 

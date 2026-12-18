@@ -10,6 +10,8 @@ from app.agent_runtime.errors import AgentRuntimeError
 from app.core.errors import DomainError
 from app.db.models import AgentRuntimeRunRow, TaskRow
 from app.goal_planning.guards import task_input_hash
+from app.model_providers.ollama import OllamaProvider
+from app.model_qualification.scheduled_routing import load_qualified_planner
 from app.models.agent_runtime import (
     AgentRunSpecification,
     AutonomousExecutionSpecification,
@@ -127,17 +129,12 @@ def queue_scheduled_planning(app, scheduler):
     policy = settings.improvement_schedule_policy
     _require_worker(settings, policy)
     expected = policy_digest(policy)
-    providers = direct_providers(app.state.model_router)
-    if not providers or any(
-        not provider.is_local for provider in app.state.model_router.registry.list()
+    profile = load_qualified_planner(settings, policy)
+    if not any(
+        type(provider) is OllamaProvider and provider.name == profile.provider and provider.is_local
+        for provider in direct_providers(app.state.model_router)
     ):
         raise _denied()
-    models = tuple(
-        app.state.model_router.model_assignments.get(provider.name, {}).get("chat")
-        or provider.default_model
-        for provider in providers
-        if provider.default_model
-    )
     with scheduler.sessions() as session:
         scheduler.authorize(session, expected)
         tasks = (
@@ -154,7 +151,7 @@ def queue_scheduled_planning(app, scheduler):
     for row in tasks:
         try:
             _queue_task(
-                app, scheduler, runtime, actor, Task.model_validate(row.payload), expected, models
+                app, scheduler, runtime, actor, Task.model_validate(row.payload), expected, profile
             )
         except (AgentRuntimeError, DomainError, ValueError) as error:
             logging.getLogger(__name__).warning(
@@ -164,7 +161,7 @@ def queue_scheduled_planning(app, scheduler):
             )
 
 
-def _queue_task(app, scheduler, runtime, actor, task, expected, models):
+def _queue_task(app, scheduler, runtime, actor, task, expected, profile):
     settings = app.state.settings
     run_id = RUN_PREFIX + task.id
     current = runtime.repository.load_run(run_id)
@@ -190,7 +187,7 @@ def _queue_task(app, scheduler, runtime, actor, task, expected, models):
         )
         if assembly.status != "completed":
             raise _denied()
-        validate_direct_assembly(assembly, models)
+        validate_direct_assembly(assembly, (profile.model,))
         specification = AgentRunSpecification(
             run_id=run_id,
             task_id=task.id,
@@ -203,6 +200,8 @@ def _queue_task(app, scheduler, runtime, actor, task, expected, models):
                 execution_type="planning_review",
                 context_assembly_id=assembly.id,
                 response_format="planning_review_json_v1",
+                provider_preference=profile.provider,
+                model_name=profile.model,
                 maximum_provider_requests=1,
                 maximum_repair_calls=0,
                 maximum_output_tokens=1536,

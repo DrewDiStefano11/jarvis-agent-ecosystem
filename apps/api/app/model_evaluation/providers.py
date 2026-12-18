@@ -148,6 +148,14 @@ class LocalRouterProvider:
         self.model_name = handle.model_name
         self.calls = 0
 
+    async def installed_model_digest(self) -> str | None:
+        from app.model_providers.ollama import OllamaProvider
+
+        provider = self._handle.router.registry.get(self.name)
+        if type(provider) is not OllamaProvider:
+            return None
+        return await provider.local_model_digest(self.model_name)
+
     async def generate(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
         self.calls += 1
         routed = request.model_copy(update={"model": self.model_name})
