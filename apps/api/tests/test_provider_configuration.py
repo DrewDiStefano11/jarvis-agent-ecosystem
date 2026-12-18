@@ -529,10 +529,13 @@ async def test_local_qualification_review_is_exact_redacted_and_operator_scoped(
     profile_app, tmp_path, monkeypatch
 ):
     from hashlib import sha256
+    from types import SimpleNamespace
 
     import httpx
 
+    from app.model_providers.ollama import OllamaProvider
     from app.model_qualification.runner import run_fixture_qualification
+    from app.model_qualification.scheduled_routing import verify_planner_dispatch
 
     app, actor = profile_app
     monkeypatch.setattr(app.state.settings, "data_directory", str(tmp_path))
@@ -578,3 +581,46 @@ async def test_local_qualification_review_is_exact_redacted_and_operator_scoped(
         assert all(role["meets_current_policy"] for role in proof["roles"])
         profile.write_bytes(contents + b" ")
         assert (await client.get(path, headers=headers)).status_code == 404
+        profile.unlink()
+        staged = folder / "pending"
+        staged.mkdir()
+        (staged / profile.name).write_bytes(contents)
+        model = OllamaProvider(default_model="fixture-model", execution_mode="local_only")
+        local_router = SimpleNamespace(registry={"ollama": model})
+        monkeypatch.setattr(app.state, "model_router", local_router)
+        manifest = "a" * 64
+
+        async def installed(name):
+            assert name == "fixture-model"
+            return manifest
+
+        monkeypatch.setattr(model, "local_model_digest", installed)
+        grant_path = "/api/local-model-qualification/roles/approve"
+        body = {
+            "profile_sha256": digest,
+            "role": "planner",
+            "confirmation": "approve_exact_local_qualification",
+        }
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )
+        assert (
+            await client.post(grant_path, headers={"Origin": headers["Origin"]}, json=body)
+        ).status_code == 403
+        assert (await client.post(grant_path, headers=headers, json=body)).json()["error"][
+            "code"
+        ] == "LOCAL_QUALIFICATION_MODEL_CHANGED"
+        manifest = "c" * 64
+        granted = await client.post(grant_path, headers=headers, json=body)
+        assert granted.status_code == 200, granted.text
+        assert SECRET not in granted.text
+        assert granted.json()["data"]["roles"][0]["role_approved"]
+        assert not granted.json()["data"]["roles"][1]["role_approved"]
+        assert (await client.get(path, headers=headers)).json() == granted.json()
+        await verify_planner_dispatch(app.state.settings, local_router, "ollama", "fixture-model")
+        manifest = "b" * 64
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )

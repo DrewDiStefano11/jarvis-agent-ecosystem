@@ -30,24 +30,50 @@ def planner_unavailable():
     )
 
 
-def _read_profile(settings, profile_hash, unavailable):
-    if profile_hash is None:
+def _profile_bytes(settings, profile_hash, unavailable, *, directory=""):
+    if (
+        profile_hash is None
+        or len(profile_hash) != 64
+        or any(character not in "0123456789abcdef" for character in profile_hash)
+    ):
         raise unavailable()
-    path = Path(settings.data_directory) / "model-qualification" / f"{profile_hash}.json"
+    path = (
+        Path(settings.data_directory) / "model-qualification" / directory / f"{profile_hash}.json"
+    )
     try:
         with path.open("rb") as file:
             data = file.read(PROFILE_MAX_BYTES + 1)
-        if len(data) > PROFILE_MAX_BYTES or sha256(data).hexdigest() != profile_hash:
-            raise unavailable()
-        profile = ModelProfile.model_validate_json(data)
-    except (OSError, ValueError):
+    except OSError:
+        raise unavailable() from None
+    if len(data) > PROFILE_MAX_BYTES or sha256(data).hexdigest() != profile_hash:
+        raise unavailable()
+    return data
+
+
+def _parse_profile(data, unavailable):
+    try:
+        return ModelProfile.model_validate_json(data)
+    except ValueError:
         raise unavailable() from None
 
-    return profile
+
+def _read_profile(settings, profile_hash, unavailable, *, directory=""):
+    return _parse_profile(
+        _profile_bytes(settings, profile_hash, unavailable, directory=directory), unavailable
+    )
 
 
 def _load_profile(settings, profile_hash, qualification_role, unavailable):
-    profile = _read_profile(settings, profile_hash, unavailable)
+    try:
+        profile = _read_profile(settings, profile_hash, unavailable)
+    except DomainError:
+        profile = _read_profile(
+            settings, profile_hash, unavailable, directory=f"approved/{qualification_role.value}"
+        )
+    return _require_role(profile, qualification_role, unavailable)
+
+
+def _require_role(profile, qualification_role, unavailable):
     now = datetime.now(UTC)
     role = profile.roles.get(qualification_role.value)
     model_digest = profile.run.get("local_model_digest")

@@ -561,3 +561,16 @@ In the local Resources settings, enter the saved profile SHA-256 under
 manifest digest, suite and policy versions, measured operating data, and the
 planner pin or development admission required for use. Benchmark review
 does not write the host policy or approve a development plan.
+
+
+To grant one role from Resources, stage the unchanged qualification JSON at
+`model-qualification/pending/<lowercase-sha256>.json` under the application data
+directory. Open that digest in **Local model qualifications** and approve the
+displayed model for planning or coding. The API checks current qualification
+and the installed Ollama digest before saving an exact role-specific copy.
+The remaining approval requirements are the scheduler policy pin for planning
+and the exact development admission for coding. Previously trusted profiles in
+the root of `model-qualification` continue to follow those requirements.
+New approvals are stored under `model-qualification/approved/<role>/`. To
+withdraw a role granted through Resources, remove that role's approved artifact
+through the authorized host administration workflow.
