@@ -23,6 +23,7 @@ from app.models.screening_benchmark import (
     LiveScreeningResult,
     PreparedLiveScreening,
 )
+from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_repository import rate_scope
 from app.repositories.sqlalchemy import IdempotencyResult
 from app.self_build.policy import digest
@@ -90,8 +91,9 @@ class _ScreeningProvider:
 
 
 class LiveScreeningService:
-    def __init__(self, app, configuration):
+    def __init__(self, app, configuration, activation: ProviderRuntimeControls):
         self.app = app
+        self.activation = activation
         self.configuration = configuration
         self.history = configuration.live_screening_history
         self.repository = app.state.repository
@@ -106,7 +108,8 @@ class LiveScreeningService:
         system = session.get(SystemStateRow, 1)
         now = datetime.now(UTC)
         if (
-            self.configuration.credential_vault is None
+            not self.activation.verified_cloud_requested
+            or self.configuration.credential_vault is None
             or self.app.state.settings.verified_cloud_execution_allowed
             or system is None
             or system.emergency_stop

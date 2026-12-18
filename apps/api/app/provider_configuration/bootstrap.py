@@ -16,6 +16,10 @@ class ProviderRuntimeControls(BaseSettings):
     cloud_enabled: bool = Field(False, alias="JARVIS_MODEL_VERIFIED_CLOUD_ENABLED")
     worker_enabled: bool = Field(False, alias="JARVIS_AUTONOMOUS_WORKER_ENABLED")
 
+    @property
+    def verified_cloud_requested(self) -> bool:
+        return self.execution_mode == "free_only" and self.cloud_enabled
+
 
 def bootstrap_settings(database_url=None):
     values = {"JARVIS_DATABASE_URL": database_url} if database_url else {}

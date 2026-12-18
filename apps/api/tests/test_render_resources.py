@@ -15,6 +15,7 @@ from app.core.errors import DomainError
 from app.main import create_app
 from app.models.identity import AssignPermissionRequest, CreateAgentRequest
 from app.models.provider_configuration import HostedIntegration
+from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.provisioning import configure_model_operator
 from app.provider_configuration.render_resources import build_resources_deployment
 from app.provider_configuration.service import ProviderConfigurationService
@@ -46,7 +47,19 @@ def hosted(tmp_path, monkeypatch, request):
     assets = tmp_path / "web"
     (assets / "assets").mkdir(parents=True)
     (assets / "index.html").write_text("<title>Jarvis Resources</title>", encoding="utf-8")
-    core = create_app(database_url=database_url(tmp_path / "resources.db"))
+    live_flag, mode, owner_activation = getattr(request, "param", (False, "disabled", False))
+    monkeypatch.setenv("JARVIS_MODEL_EXECUTION_MODE", mode)
+    monkeypatch.setenv("JARVIS_MODEL_VERIFIED_CLOUD_ENABLED", str(owner_activation))
+    controls = ProviderRuntimeControls(_env_file=None)
+    core = create_app(
+        database_url=database_url(tmp_path / "resources.db"),
+        provider_runtime_controls=ProviderRuntimeControls(
+            _env_file=None,
+            JARVIS_MODEL_EXECUTION_MODE="disabled",
+            JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=False,
+            JARVIS_AUTONOMOUS_WORKER_ENABLED=False,
+        ),
+    )
     vault = TemporaryCredentialVault()
     try:
         portal = build_resources_deployment(
@@ -55,7 +68,8 @@ def hosted(tmp_path, monkeypatch, request):
             ORIGIN,
             OPERATOR,
             vault,
-            live_screening_enabled=getattr(request, "param", False),
+            live_screening_enabled=live_flag,
+            live_screening_controls=controls,
         )
         yield core, portal, vault
     finally:
@@ -417,7 +431,33 @@ def test_coding_checks_reject_unsupported_expressions_and_duplicate_fields():
         assert outcome == EvalFailureCode.EXPECTATION_FAILED
 
 
-@pytest.mark.parametrize("hosted", [True], indirect=True)
+@pytest.mark.parametrize(
+    "hosted",
+    [
+        (True, "disabled", False),
+        (True, "free_only", False),
+        (True, "disabled", True),
+        (False, "free_only", True),
+    ],
+    indirect=True,
+)
+async def test_hosted_live_screening_requires_separate_owner_activation(hosted):
+    core, portal, _ = hosted
+    assert core.state.settings.model_execution_mode == "disabled"
+    assert not core.state.settings.verified_cloud_execution_allowed
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+    ) as client:
+        profiles = await client.get(BASE + "/profiles", headers=AUTH)
+        assert profiles.json()["data"]["live_screening_available"] is False
+        for action in ("prepare", "execute"):
+            response = await client.post(
+                BASE + f"/benchmarks/screening/live/{action}", headers=AUTH, json={}
+            )
+            assert response.status_code == 404
+
+
+@pytest.mark.parametrize("hosted", [(True, "free_only", True)], indirect=True)
 @pytest.mark.parametrize(
     ("integration", "model", "endpoint"),
     [

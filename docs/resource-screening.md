@@ -12,7 +12,7 @@ Groq live smoke results remain under **Benchmark results**. A completed or recon
 
 ## Controlled live screening API
 
-The default hosted deployment serves fixture screening and the existing Groq smoke flow. An explicitly enabled isolated Render instance can also mount the live screening API with `JARVIS_RESOURCES_LIVE_SCREENING=1`. Enabling the endpoint requires the isolated temporary vault and preserves disabled ongoing cloud execution. The native loopback routes and Resources interface stay the same.
+The default hosted deployment serves fixture screening and the existing Groq smoke flow. The isolated Render instance can mount the live screening API after the account owner separately authorizes hosted execution and sets `JARVIS_RESOURCES_LIVE_SCREENING=1`, `JARVIS_MODEL_EXECUTION_MODE=free_only` and `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. This activation applies to the exact-plan Resources service. The isolated core keeps native execution disabled, and each live plan still requires current verified account and model evidence. The native loopback routes and Resources interface stay the same.
 
 In Resources, open **Live benchmark approval** on an enabled testing instance. Select a saved disabled profile and attach the current evidence JSON. **Prepare live screening plan** shows the exact requests, limits, expiry and plan hash. Select **Approve and run exact plan** only after reviewing them. Discarding a plan sends no request. Results reconcile through **Live benchmark history** after the execution request returns.
 
