@@ -108,11 +108,11 @@ def process_owns_port(pid: int, port: int, host: str = "127.0.0.1") -> bool:
     try:
         if host.lower() == "localhost":
             addresses = ("::1", "127.0.0.1")
+            loopback = True
         else:
             address = ipaddress.ip_address(host)
-            if not address.is_loopback:
-                return False
             addresses = (str(address),)
+            loopback = address.is_loopback
         process = psutil.Process(pid)
         # Windows virtual-environment launchers keep the interpreter in a direct
         # child. psutil binds each Process to its PID and creation time; check
@@ -136,6 +136,7 @@ def process_owns_port(pid: int, port: int, host: str = "127.0.0.1") -> bool:
             owns_port = any(connection.status == psutil.CONN_LISTEN for connection in connections)
             if (
                 not owns_port
+                and loopback
                 and os.name == "nt"
                 and any(
                     connection.status == psutil.CONN_NONE and not connection.raddr
