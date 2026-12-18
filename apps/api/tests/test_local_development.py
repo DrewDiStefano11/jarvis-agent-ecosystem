@@ -644,6 +644,7 @@ async def test_queued_development_emergency_stop_is_normalized_without_stopping_
     service.validate_enabled = lambda: None
     service.settings = SimpleNamespace(autonomous_worker_actor_id="actor")
     service.runtime = SimpleNamespace(authenticate_actor=lambda _: object())
+    service.executions = SimpleNamespace(iter_cancelled_before_dispatch_pages=lambda _: ())
     service.development_executor = StoppedDevelopment()
     with pytest.raises(AutonomousWorkerError) as error:
         await service.run_once("worker")

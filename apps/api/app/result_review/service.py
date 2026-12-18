@@ -96,6 +96,12 @@ class ResultReviewService:
 
     def _position(self, session, row, command=None):
         from app.goal_planning.guards import requires_goal_review
+        from app.self_improvement.scheduled_planning import (
+            has_scheduled_review_binding,
+            is_scheduled_planning,
+        )
+
+        scheduled = is_scheduled_planning(row.runtime_run_id)
 
         execution = ModelExecutionRepository._contract(row)
         task_row = session.scalar(
@@ -109,7 +115,11 @@ class ResultReviewService:
         if (
             execution.stage != "human_review_required"
             or not isinstance(execution.result, PlanningReviewResult)
-            or not (execution.requiresHumanReview or requires_goal_review(session, row.task_id))
+            or not (
+                scheduled
+                or execution.requiresHumanReview
+                or requires_goal_review(session, row.task_id)
+            )
             or target is None
             or not target.is_enabled
             or target.lifecycle_state != "active"
@@ -163,6 +173,8 @@ class ResultReviewService:
         ):
             conflict("Saved-result checkpoint integrity failed.")
         task = Task.model_validate(task_row.payload)
+        if scheduled and not has_scheduled_review_binding(session, snapshot.specification, task):
+            conflict("The scheduled planning binding differs from the saved result.")
         assembly = session.get(ContextAssemblyRow, execution.contextAssemblyId)
         fingerprint = deterministic_hash(
             {

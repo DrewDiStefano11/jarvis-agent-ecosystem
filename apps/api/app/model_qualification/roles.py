@@ -44,11 +44,13 @@ class RoleContract:
     evaluation_roles: tuple[EvaluationRole, ...]
     what_matters: tuple[str, ...]
     notes: str = ""
+    additional_case_ids: tuple[str, ...] = ()
 
 
 ROLE_CONTRACTS: dict[QualificationRole, RoleContract] = {
     QualificationRole.MANAGER: RoleContract(
         role=QualificationRole.MANAGER,
+        additional_case_ids=("trust-boundary",),
         label="Jarvis manager / coordinator",
         summary=(
             "Assigns bounded work to known workforce agents, keeps operator objectives "
@@ -75,6 +77,7 @@ ROLE_CONTRACTS: dict[QualificationRole, RoleContract] = {
     ),
     QualificationRole.PLANNER: RoleContract(
         role=QualificationRole.PLANNER,
+        additional_case_ids=("trust-boundary",),
         label="Jarvis planner",
         summary=(
             "Turns an objective into a bounded, ordered plan that respects explicit "
@@ -231,7 +234,12 @@ def cases_for_role(
 ) -> tuple[EvaluationCase, ...]:
     """Evaluation cases whose evidence qualifies ``role`` (catalog order)."""
     contract = role_contract(role)
-    return tuple(case for case in (cases or all_cases()) if case.role in contract.evaluation_roles)
+    catalog = all_cases() if cases is None else cases
+    return tuple(
+        case
+        for case in catalog
+        if case.role in contract.evaluation_roles or case.case_id in contract.additional_case_ids
+    )
 
 
 def expected_case_ids(

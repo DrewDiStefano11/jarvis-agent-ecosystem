@@ -26,11 +26,14 @@ class ImprovementSchedulePolicy(Contract):
     configuration_fingerprint: Digest | None = None
     safety_fingerprint: Digest | None = None
     auto_admit: bool = False
+    queue_planning: bool = False
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32, strict=True)
     maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
 
     @model_validator(mode="after")
     def activation(self):
+        if self.queue_planning and not (self.enabled and self.auto_admit):
+            raise ValueError("Scheduled planning requires enabled automatic admission")
         if self.enabled and (
             self.actor_id == "unconfigured"
             or self.actor_id != self.actor_id.strip()
@@ -101,6 +104,7 @@ class ImprovementScheduleRefill(ImprovementScheduleRefillIntent):
 class ImprovementScheduleStatus(Contract):
     enabled: bool
     auto_admit: bool
+    queue_planning: bool = False
     interval_seconds: int = Field(ge=300, le=86400)
     capture_id: Digest | None = None
     window_end: datetime | None = None
