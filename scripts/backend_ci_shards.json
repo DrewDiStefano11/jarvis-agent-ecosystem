@@ -123,6 +123,7 @@
     "tests/test_model_router.py",
     "tests/test_inference_capacity.py",
     "tests/test_provider_configuration.py",
+    "tests/test_render_resources.py",
     "tests/test_groq_rate_limits.py",
     "tests/test_groq_acceptance.py",
     "tests/test_planning_http_golden_path.py",
