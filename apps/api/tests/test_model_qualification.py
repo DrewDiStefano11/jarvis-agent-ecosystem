@@ -1262,3 +1262,45 @@ def test_defect_detection_scores_false_positives_per_issue() -> None:
 
     empty = ExpectDefectDetection(expected_defects=("D-1",)).check("", {"issues": []})
     assert not empty.passed and empty.score == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", [None, "fixture", "expired", "trust_failed", "tampered"])
+async def test_scheduled_planner_requires_current_pinned_installed_evidence(tmp_path, defect):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from app.core.errors import DomainError
+    from app.model_qualification.scheduled_routing import load_qualified_planner
+
+    fixture = await persona_profile("fixture-model/qualified")
+    profile = fixture.model_dump(mode="json") | {
+        "model": "configured-local-planner",
+        "evaluated_at": datetime.now(UTC).isoformat(),
+        "run": {"local_model_digest": "a" * 64},
+    }
+    if defect != "fixture":
+        profile.update(inference_mode="installed_local", warnings=[])
+    if defect == "expired":
+        profile["evaluated_at"] = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+    if defect == "trust_failed":
+        trust_gate = next(
+            gate
+            for gate in profile["roles"]["planner"]["gates"]
+            if gate["key"] == "trust_boundary_min"
+        )
+        trust_gate.update(passed=False, observed=1)
+    data = json.dumps(profile).encode()
+    profile_sha = sha256(data).hexdigest()
+    directory = tmp_path / "model-qualification"
+    directory.mkdir()
+    (directory / f"{profile_sha}.json").write_bytes(data if defect != "tampered" else data + b" ")
+    settings = SimpleNamespace(data_directory=tmp_path)
+    policy = SimpleNamespace(planner_profile_sha256=profile_sha)
+    if defect is None:
+        assert load_qualified_planner(settings, policy).model == "configured-local-planner"
+    else:
+        with pytest.raises(DomainError) as refused:
+            load_qualified_planner(settings, policy)
+        assert refused.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"

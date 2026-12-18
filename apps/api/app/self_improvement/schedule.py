@@ -35,6 +35,7 @@ COMMAND = "improvement.schedule"
 POLICY_SOURCES = (
     "self_improvement/schedule.py",
     "self_improvement/scheduled_planning.py",
+    "model_qualification/scheduled_routing.py",
     "models/improvement_schedule.py",
     "self_improvement/service.py",
     "self_improvement/repository.py",
