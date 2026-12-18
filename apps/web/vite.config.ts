@@ -30,7 +30,8 @@ const runtimeMetadata = ({ apiBaseUrl, webSocketUrl }: ReturnType<typeof buildEn
 }
 
 export const runtimeBuildConfig = (mode: string, webDirectory = process.cwd()) => {
-  const showcase = mode === 'showcase' || process.env.VERCEL_ENV === 'preview'
+  const hostedResources = mode === 'resources-hosted'
+  const showcase = hostedResources || mode === 'showcase' || process.env.VERCEL_ENV === 'preview'
   const endpoints = showcase ? { apiBaseUrl: '/preview-disabled', webSocketUrl: '' } : buildEndpoints({
     ...loadEnv(mode, resolve(webDirectory, '../..'), ''),
     ...loadEnv(mode, resolve(webDirectory, '../api'), ''),
@@ -39,6 +40,7 @@ export const runtimeBuildConfig = (mode: string, webDirectory = process.cwd()) =
   return {
     plugins: [react(), runtimeMetadata(endpoints)],
     define: {
+      'import.meta.env.VITE_RESOURCES_HOSTED': JSON.stringify(hostedResources ? '1' : ''),
       'import.meta.env.VITE_SHOWCASE': JSON.stringify(showcase ? '1' : ''),
       'import.meta.env.VITE_API_BASE_URL': JSON.stringify(endpoints.apiBaseUrl),
       'import.meta.env.VITE_WS_URL': JSON.stringify(endpoints.webSocketUrl)
@@ -49,7 +51,7 @@ export const runtimeBuildConfig = (mode: string, webDirectory = process.cwd()) =
 export default defineConfig(({ mode }) => {
   return {
     ...runtimeBuildConfig(mode),
-    build: { rollupOptions: { input: { main: resolve(process.cwd(), "index.html"), ...((mode === 'showcase' || process.env.VERCEL_ENV === 'preview') ? {} : { remote: resolve(process.cwd(), "remote.html") }) } } },
+    build: { rollupOptions: { input: { main: resolve(process.cwd(), "index.html"), ...((mode === 'showcase' || mode === 'resources-hosted' || process.env.VERCEL_ENV === 'preview') ? {} : { remote: resolve(process.cwd(), "remote.html") }) } } },
     server: { port: 5173 },
     test: { environment: 'jsdom', setupFiles: './tests/setup.ts', globals: true, css: true }
   }
