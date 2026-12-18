@@ -1209,14 +1209,47 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
         reviewer = configure_result_reviewer(app.state.identity_service)
         review = app.state.result_review_service
         (item,) = review.pending(reviewer)
+        assert item.canDraftDevelopment
         command = ReviewResultCommand.model_validate(
             decision_body(item.model_dump(mode="json"), reviewer)
+            | {"development_request": "Implement the measured improvement in the selected files."}
         )
         receipt = review.decide(reviewer, command)
         assert receipt.taskId == result.taskId
         assert receipt.artifactId is not None
         assert review.decide(reviewer, command) == receipt
         assert app.state.repository.get_task_durable(result.taskId).status == "completed"
+        successor = app.state.repository.get_task_durable(receipt.developmentTaskId)
+        assert successor.parentTaskId == result.taskId
+        assert successor.status == "queued"
+        assert successor.statusMessage == "Awaiting development approval"
+
+        from app.development_agent.dispatch import DevelopmentDispatchService
+        from app.self_improvement.backlog_repository import ImprovementBacklogRepository
+
+        backlog = ImprovementBacklogRepository
+        dispatch = DevelopmentDispatchService(app)
+        with scheduler.sessions() as session:
+            with pytest.raises(DomainError) as unreadable:
+                dispatch.improvement_evidence(session, actor, successor.id)
+            assert unreadable.value.code == "RESULT_REVIEW_PERMISSION_DENIED"
+            reviewer_actor = runtime.authenticate_actor(reviewer)
+            assert dispatch.improvement_evidence(session, reviewer_actor, successor.id)
+        with scheduler.sessions() as session:
+            evidence = backlog.development_evidence_in_session(session, successor.id)
+            assert evidence.entry.task_id == result.taskId
+            assert evidence.reviewed_plan.artifact_id == receipt.artifactId
+            assert evidence.reviewed_plan.result_hash == receipt.resultHash
+            assert evidence.reviewed_plan.result == result.result
+            assert backlog.active_scopes_in_session(session)[0] == 1
+
+        with scheduler.sessions.begin() as session:
+            from app.db.models import ResultArtifactContentRow
+
+            session.get(ResultArtifactContentRow, receipt.artifactId).content += " "
+        with scheduler.sessions() as session, pytest.raises(DomainError) as corrupted:
+            backlog.development_evidence_in_session(session, successor.id)
+        assert corrupted.value.code == "IMPROVEMENT_BACKLOG_LINEAGE_INVALID"
     elif change == "model_changed":
         assert calls == []
         assert result.failureCode == "scheduled_planner_not_qualified"

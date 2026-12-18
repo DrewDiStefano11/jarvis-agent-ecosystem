@@ -13,6 +13,8 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
   const { results, system, agents, tasks = [], selectTask, selectAgent, refresh } = useAppStore()
   const [reason, setReason] = useState('')
   const [revision, setRevision] = useState('')
+  const [developmentRequest, setDevelopmentRequest] = useState('')
+  const [draftDevelopment, setDraftDevelopment] = useState(false)
   const [changes, setChanges] = useState(false)
   const execution = item.execution
   const agent = agents?.find(a => a.id === execution.targetAgentId)
@@ -20,9 +22,11 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
   const canOpenAgent = typeof selectAgent === 'function'
   const disabled = results.busy || Boolean(results.pending) || !system || system.emergencyStop
 
-  const decide = async (decision: ReviewDecision) => {
+  const decide = async (decision: ReviewDecision, development?: string) => {
     try {
-      await results.decide(item, decision, reason, decision === 'request_changes' ? revision : undefined)
+      await results.decide(
+        item, decision, reason, decision === 'request_changes' ? revision : undefined, development,
+      )
       await refresh()
     } catch {
       /* Shared state preserves command and acknowledgement status. */
@@ -115,6 +119,18 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
           </label>
         )}
 
+        {item.canDraftDevelopment && draftDevelopment && (
+          <label className="inbox-note-label">
+            Development request
+            <textarea
+              value={developmentRequest}
+              maxLength={2000}
+              onChange={event => setDevelopmentRequest(event.target.value)}
+              disabled={disabled}
+              placeholder="Describe the authorized development objective for the draft."
+            />
+          </label>
+        )}
         <div className="inbox-decision-row">
           <label className="inbox-note-label">
             Review note
@@ -130,6 +146,21 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
             <button className="primary" disabled={disabled || reason.trim().length < 3} onClick={() => void decide('accept')}>
               Accept result
             </button>
+            {item.canDraftDevelopment && (
+              draftDevelopment ? (
+                <button
+                  className="secondary"
+                  disabled={disabled || reason.trim().length < 3 || developmentRequest.trim().length < 3}
+                  onClick={() => void decide('accept', developmentRequest)}
+                >
+                  Accept and create development draft
+                </button>
+              ) : (
+                <button className="secondary" disabled={disabled} onClick={() => setDraftDevelopment(true)}>
+                  Draft development work
+                </button>
+              )
+            )}
             {changes ? (
               <button
                 className="secondary"
@@ -306,6 +337,7 @@ export function Inbox() {
                   </Link>
                 )}
                 {results.receipt.correctionTaskId && <button className="secondary" onClick={() => selectTask(results.receipt!.correctionTaskId!)}>Open correction draft</button>}
+                {results.receipt.developmentTaskId && <button className="secondary" onClick={() => selectTask(results.receipt!.developmentTaskId!)}>Open development draft</button>}
               </div>
             </section>
           )}

@@ -208,6 +208,14 @@ class DevelopmentDispatchService:
         )
         return task, fingerprint
 
+    def improvement_evidence(self, session, actor, task_id):
+        evidence = ImprovementBacklogRepository.development_evidence_in_session(session, task_id)
+        if evidence is not None and evidence.reviewed_plan is not None:
+            self.app.state.result_review_service.authorize(
+                actor.actor_id, evidence.entry.task_id, session=session
+            )
+        return evidence
+
     def plan(self, session, actor, authority, context, limits):
         row, _, attempt = self.creation.fence(actor, context.workspace_id, authority, session)
         _, fingerprint = self.task(session, row.task_id)
@@ -230,9 +238,7 @@ class DevelopmentDispatchService:
             limits=limits,
             assembly_limits=AssemblyLimits.capture(self.app.state.context_assembler),
             policy_digest=POLICY_DIGEST,
-            improvement_evidence=ImprovementBacklogRepository.development_evidence_in_session(
-                session, row.task_id
-            ),
+            improvement_evidence=self.improvement_evidence(session, actor, row.task_id),
         )
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
         # Preview is advisory. admit() repeats this read under the native
@@ -294,9 +300,7 @@ class DevelopmentDispatchService:
             or plan.task_id != stored.task_id
             or plan.task_fingerprint != fingerprint
             or plan.improvement_evidence
-            != ImprovementBacklogRepository.development_evidence_in_session(
-                session, workspace_row.task_id
-            )
+            != self.improvement_evidence(session, actor, workspace_row.task_id)
             or plan.actor_id != actor.actor_id
             or plan.workspace_id != workspace_row.id
             or plan.runtime_run_id != workspace_row.runtime_run_id

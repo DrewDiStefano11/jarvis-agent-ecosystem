@@ -81,3 +81,12 @@ evaluation. The worker binds the exact provider and model and compares the
 manifest again immediately before inference. A missing, changed, expired,
 fixture, or unqualified profile blocks dispatch. The scheduler defers
 planning when evidence is absent and continues advisory analysis.
+
+An operator can accept a scheduled planning result in Inbox and explicitly
+create a development draft. The review transaction creates the same-project
+draft with a native prerequisite on the accepted planning task. The draft
+reserves the original improvement scope while active. Development admission
+pins the reviewed artifact and original improvement evidence, and checks the
+actor's result-read permission before using that material as reference data.
+The draft still needs the normal workspace, exact source plan, validation,
+commit and publication approvals.
