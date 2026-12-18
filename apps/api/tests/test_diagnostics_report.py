@@ -22,7 +22,7 @@ import uvicorn
 
 from app.diagnostics.cli import main as doctor_main
 from app.diagnostics.models import CheckStatus
-from app.diagnostics.probes import HealthResult
+from app.diagnostics.probes import HealthResult, default_http_probe
 from app.diagnostics.runner import (
     REPORT_JSON_NAME,
     REPORT_MARKDOWN_NAME,
@@ -332,6 +332,11 @@ def test_live_end_to_end_healthy_and_exit_codes(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    def live_probe(url: str, expect_json: bool, timeout: float) -> HealthResult:
+        # Keep the real probe while allowing for scheduling delays on shared CI runners.
+        return default_http_probe(url, expect_json, max(timeout, 10.0))
+
+    monkeypatch.setattr("app.diagnostics.context.default_http_probe", live_probe)
     values = {
         "LOCALAPPDATA": str(tmp_path / "localappdata"),
         "JARVIS_DATABASE_URL": f"sqlite:///{live_runtime['database'].as_posix()}",
