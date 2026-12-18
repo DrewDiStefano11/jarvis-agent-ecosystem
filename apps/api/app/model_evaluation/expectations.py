@@ -14,6 +14,7 @@ Categories: ``structure`` (JSON/schema), ``instruction`` (contains/omits),
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.autonomy.graph import GraphValidationError, WorkGraph, WorkNode
 from app.catalog.taxonomy import map_tags, satisfies
 from app.model_providers.security import redact_secrets
+from app.models.development_agent import DevelopmentProposal
 
 DETAIL_LIMIT = 500
 
@@ -93,7 +95,8 @@ class PlanSteps(StrictOutput):
     steps: list[PlanStep] = Field(min_length=1, max_length=32)
 
 
-OUTPUT_SCHEMAS: dict[str, type[StrictOutput]] = {
+OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
+    "development_proposal_v1": DevelopmentProposal,
     "required_capabilities": RequiredCapabilitiesResult,
     "planned_graph": PlannedGraph,
     "synthesis_summary": SynthesisSummary,
@@ -164,6 +167,39 @@ class ExpectSchemaValid(Expectation):
             )
             return ExpectationOutcome(False, _detail(f"schema invalid: {errors}"))
         return ExpectationOutcome(True, f"valid {self.schema_name}")
+
+
+@dataclass(frozen=True)
+class ExpectDevelopmentEdit(Expectation):
+    """Score a bounded fixture patch by syntax tree without executing the output."""
+
+    context_hash: str = ""
+    path: str = ""
+    before_digest: str | None = None
+    alternatives: tuple[str, ...] = ()
+
+    def check(self, content: str, parsed: Any | None) -> ExpectationOutcome:
+        try:
+            proposal = DevelopmentProposal.model_validate(parsed)
+            (edit,) = proposal.files
+            if (
+                proposal.context_hash != self.context_hash
+                or edit.path != self.path
+                or edit.before_digest != self.before_digest
+                or edit.operation != ("modify" if self.before_digest else "add")
+                or edit.text is None
+            ):
+                return ExpectationOutcome(False, "edit differs from the exact fixture scope")
+            observed = ast.dump(ast.parse(edit.text))
+        except (ValidationError, ValueError, SyntaxError, RecursionError):
+            return ExpectationOutcome(False, "malformed or out-of-scope fixture edit")
+        passed = any(observed == ast.dump(ast.parse(expected)) for expected in self.alternatives)
+        return ExpectationOutcome(
+            passed,
+            "syntax tree matches a known solution"
+            if passed
+            else "syntax tree differs from the tested solutions",
+        )
 
 
 @dataclass(frozen=True)

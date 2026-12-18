@@ -773,10 +773,18 @@ async def approved_worker_preparation(development, native_approval_window):
 
     endpoint = "http://127.0.0.1:11434"
     calls = []
+    manifest = "c" * 64
+    coding_profile_sha256 = (
+        await fixture_coding_profile(app, target, manifest)
+        if context.task_id.startswith("task-improve-dev-")
+        else None
+    )
 
     def transport(request):
         if request.method == "GET" and request.url.path == "/api/tags":
-            return httpx.Response(200, json={"models": [{"name": "coding-model"}]})
+            return httpx.Response(
+                200, json={"models": [{"name": "coding-model", "digest": manifest}]}
+            )
         assert request.method == "POST" and request.url.path == "/api/chat"
         body = json.loads(request.content)
         assert body["model"] == "coding-model" and "tools" not in body
@@ -808,10 +816,21 @@ async def approved_worker_preparation(development, native_approval_window):
             provider="ollama",
             model="coding-model",
             local_endpoint=endpoint,
+            coding_profile_sha256=coding_profile_sha256,
             completion_criteria=("The accessor returns the configured value.",),
             queued_for_worker=True,
             maximum_seconds=3600,
         )
+        if coding_profile_sha256:
+            with pytest.raises(DomainError) as missing:
+                service.dispatches.preview(
+                    actor,
+                    context.workspace_id,
+                    authority,
+                    context.selection,
+                    limits.model_copy(update={"coding_profile_sha256": None}),
+                )
+            assert missing.value.code == "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED"
         args = (actor, context.workspace_id, authority, context.selection, limits)
         preview = service.dispatches.preview(*args)
         if context.task_id.startswith("task-improve-dev-"):
@@ -1749,3 +1768,67 @@ def assert_fixture_accessor(target):
             timeout=30,
         )
         assert result.returncode == 0, result.stderr
+
+
+async def fixture_coding_profile(app, target, manifest):
+    from hashlib import sha256
+
+    from app.model_qualification.runner import run_fixture_qualification
+
+    (fixture,) = await run_fixture_qualification(
+        personas=("fixture-model/qualified",), roles=["coding"]
+    )
+    # The installed model identity and transport are both synthetic here.
+    profile = fixture.model_dump(mode="json") | {
+        "inference_mode": "installed_local",
+        "warnings": [],
+        "provider": "ollama",
+        "model": "coding-model",
+        "run": {"local_model_digest": manifest},
+    }
+    contents = json.dumps(profile).encode()
+    profile_sha = sha256(contents).hexdigest()
+    app.state.settings.data_directory = target.parent.parent
+    directory = app.state.settings.data_directory / "model-qualification"
+    directory.mkdir(exist_ok=True)
+    (directory / f"{profile_sha}.json").write_bytes(contents)
+    return profile_sha
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+async def test_changed_coding_manifest_blocks_physical_development_request(
+    development, monkeypatch
+):
+    from app.models.development_dispatch import DevelopmentLimits
+
+    app, actor, operator, authority, _, target, _, context = development
+    endpoint = "http://127.0.0.1:11434"
+    profile_sha = await fixture_coding_profile(app, target, "c" * 64)
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+
+    def catalog(request):
+        assert request.method == "GET" and request.url.path == "/api/tags"
+        return httpx.Response(200, json={"models": [{"name": "coding-model", "digest": "d" * 64}]})
+
+    async with httpx.AsyncClient(
+        base_url=endpoint, transport=httpx.MockTransport(catalog), trust_env=False
+    ) as client:
+        service = local_worker(app, client)
+        limits = DevelopmentLimits(
+            provider="ollama",
+            model="coding-model",
+            local_endpoint=endpoint,
+            coding_profile_sha256=profile_sha,
+            completion_criteria=("The accessor returns the configured value.",),
+            queued_for_worker=True,
+        )
+        args = (actor, context.workspace_id, authority, context.selection, limits)
+        preview = service.dispatches.preview(*args)
+        service.dispatches.admit(operator, *args, preview.plan_hash)
+        with pytest.raises(DomainError) as refused:
+            await service.run_once(authority.worker_id, actor)
+        assert refused.value.code == "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED"
+        assert (target / "source.py").read_bytes() == b"value = 1\n"
+        assert not (target / "new.py").exists()
+        assert await service.run_once(authority.worker_id, actor) is None

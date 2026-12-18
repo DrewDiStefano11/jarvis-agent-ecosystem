@@ -16,6 +16,7 @@ from app.development_agent.coordination import require_independent_scope
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.contracts import ModelExecutionResponse, UsageQuality
 from app.model_providers.tool_calls import decode_model_response
+from app.model_qualification.scheduled_routing import load_qualified_coder
 from app.models.agent_runtime import RecordCheckpointCommand
 from app.models.development_agent import DevelopmentProposal
 from app.models.development_dispatch import (
@@ -110,6 +111,7 @@ POLICY_SOURCE_PATHS = (
     "context/assembler.py",
     "context/security.py",
     "context/budget.py",
+    "model_qualification/scheduled_routing.py",
     "model_providers/contracts.py",
     "model_providers/policy.py",
     "model_providers/ollama.py",
@@ -219,6 +221,11 @@ class DevelopmentDispatchService:
     def plan(self, session, actor, authority, context, limits):
         row, _, attempt = self.creation.fence(actor, context.workspace_id, authority, session)
         _, fingerprint = self.task(session, row.task_id)
+        evidence = self.improvement_evidence(session, actor, row.task_id)
+        if (
+            evidence is not None and evidence.reviewed_plan is not None
+        ) or limits.coding_profile_sha256:
+            load_qualified_coder(self.app.state.settings, limits)
         payload = dict(
             schema_version="1.0",
             task_id=row.task_id,
@@ -238,7 +245,7 @@ class DevelopmentDispatchService:
             limits=limits,
             assembly_limits=AssemblyLimits.capture(self.app.state.context_assembler),
             policy_digest=POLICY_DIGEST,
-            improvement_evidence=self.improvement_evidence(session, actor, row.task_id),
+            improvement_evidence=evidence,
         )
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
         # Preview is advisory. admit() repeats this read under the native

@@ -644,9 +644,28 @@ async def test_queued_development_emergency_stop_is_normalized_without_stopping_
     service.validate_enabled = lambda: None
     service.settings = SimpleNamespace(autonomous_worker_actor_id="actor")
     service.runtime = SimpleNamespace(authenticate_actor=lambda _: object())
+    service.executions = SimpleNamespace(iter_cancelled_before_dispatch_pages=lambda _: ())
     service.development_executor = StoppedDevelopment()
     with pytest.raises(AutonomousWorkerError) as error:
         await service.run_once("worker")
     assert error.value.code == "EXECUTION_EMERGENCY_STOPPED"
     for _ in range(2):
         assert await _run_once_resilient(service, "worker") is None
+
+
+@pytest.mark.asyncio
+async def test_coding_qualification_refusal_does_not_stop_worker_polling():
+    from app.autonomous_worker.__main__ import _run_once_resilient
+
+    class CodingWorker:
+        calls = 0
+
+        async def run_once(self, worker_id):
+            self.calls += 1
+            if self.calls == 1:
+                raise DomainError("DEVELOPMENT_CODING_QUALIFICATION_REQUIRED", "Changed model", 409)
+            return worker_id
+
+    service = CodingWorker()
+    assert await _run_once_resilient(service, "worker") is None
+    assert await _run_once_resilient(service, "worker") == "worker"

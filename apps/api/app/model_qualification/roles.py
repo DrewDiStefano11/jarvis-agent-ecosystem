@@ -32,6 +32,7 @@ class QualificationRole(StrEnum):
     REVIEWER = "reviewer"
     SYNTHESIZER = "synthesizer"
     REPAIR_RETRY = "repair_retry"
+    CODING = "coding"
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,14 @@ ROLE_CONTRACTS: dict[QualificationRole, RoleContract] = {
             "provenance retention",
             "avoiding invented conclusions",
         ),
+    ),
+    QualificationRole.CODING: RoleContract(
+        role=QualificationRole.CODING,
+        label="Bounded Python source editing",
+        summary="Proposes a scoped source edit against an exact repository snapshot.",
+        evaluation_roles=(EvaluationRole.BOUNDED_CODING,),
+        what_matters=("patch scope", "before-image binding", "syntax and bounded behavior"),
+        notes="Passes measure the fixed Python fixtures only. Candidate output is never executed.",
     ),
     QualificationRole.REPAIR_RETRY: RoleContract(
         role=QualificationRole.REPAIR_RETRY,
