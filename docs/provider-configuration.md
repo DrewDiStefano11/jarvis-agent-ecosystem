@@ -386,8 +386,10 @@ from the same provider endpoint. A successful comparison identifies new
 candidates, candidates that no longer match the filter, and changes in
 advertised metadata. A candidate can disappear from the result because it was
 delisted or because its price or metadata changed. Keep the latest successful
-baseline for each provider. Invalid catalogs and unavailable endpoints
-produce no removal signal when compared. The command consumes no credentials,
+baseline for each provider. Repeat `--previous` in newest-first order when
+providers last succeeded in different snapshots. Each provider uses the first
+successful snapshot from its current endpoint. Invalid catalogs and unavailable
+endpoints produce no removal signal when compared. The command consumes no credentials,
 sends no inference requests and creates no scheduling or routing records.
 
 [Kilo catalog documentation](https://kilo.ai/docs/gateway/models-and-providers)
