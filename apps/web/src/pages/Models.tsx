@@ -809,6 +809,12 @@ export function Models() {
                             {typeof providers.metadata.provider_key_usage_usd === 'number' && (
                               <p>Provider-reported key usage: {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }).format(providers.metadata.provider_key_usage_usd)}.</p>
                             )}
+                            {providers.metadata.openrouter_daily_quota && (
+                              <p>
+                                Provider-reported daily free requests: {providers.metadata.openrouter_daily_quota.remaining} remaining of {providers.metadata.openrouter_daily_quota.limit}.
+                                {' '}Observed {new Date(providers.metadata.openrouter_daily_quota.observed_at).toLocaleString(undefined, { timeZone: 'UTC', timeZoneName: 'short' })}. Separate billing and upstream key checks still apply.
+                              </p>
+                            )}
                             {providers.metadata.models.length > 0 && (
                               <details>
                                 <summary>Discovered models ({providers.metadata.models.length})</summary>

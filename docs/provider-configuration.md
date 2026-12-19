@@ -95,10 +95,14 @@ The dashboard does not yet change the global execution mode/activation flags.
 **Check OpenRouter model access** uses the current key endpoint for authentication
 and provider-reported cumulative key usage in USD. It then looks up the exact
 configured model by author and slug. A successful key response can coexist
-with an unavailable, missing or rate-limited model response. Key usage reflects
-the provider's reported history and cannot establish authorized spend, remaining
-free quota, or eligibility for inference. The Cloudflare catalog check remains
-unavailable.
+with an unavailable, missing or rate-limited model response. When the current
+key response includes a consistent free-model daily counter, Resources shows
+the reported remaining requests and daily limit with the observation time.
+The counter follows the UTC day and can change outside Resources. The metadata
+audit retains the bounded counts and time. The observation grants no inference
+authority. Verify billing and upstream key settings separately before approving
+a request. The Cloudflare catalog check remains unavailable.
+[OpenRouter rate limits](https://openrouter.ai/docs/api_reference/limits)
 [OpenRouter current key](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key)
 [OpenRouter model lookup](https://openrouter.ai/docs/api/api-reference/models/get-model) No live
 provider acceptance, generated-code containment or 24/7 production readiness is
