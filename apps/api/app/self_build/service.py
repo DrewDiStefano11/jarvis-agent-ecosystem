@@ -157,36 +157,71 @@ class WorkspaceService:
         self.authorize(operator, plan.task_id, session, write=True)
 
     def reserve(self, actor, request):
-        with self.repository.leases._write() as session:
-            plan = self.plan_in_session(actor, request, session)
-            self.authorize(actor, plan.task_id, session, write=True)
-            if plan.plan_hash != request.expected_plan_hash:
-                raise DomainError(
-                    "SELF_BUILD_PLAN_CHANGED", "Approve the exact current workspace plan.", 409
-                )
-            run = self.repository.runtime(session, plan.runtime_run_id)
-            self.require_approval(actor, request, plan, run, session)
-            task = session.get(TaskRow, plan.task_id)
-            if (
-                run.state not in ACTIVE_RUNTIME_STATES
-                or task is None
-                or task.status != "in_progress"
-            ):
-                raise DomainError(
-                    "SELF_BUILD_OWNER_INACTIVE",
-                    "Workspace requires an active runtime and leased task.",
-                    409,
-                )
-            self.repository.leases._require_lease(
-                session, plan.task_id, request.worker_id, request.lease_token, datetime.now(UTC)
+        return self._reserve(actor, request, policy_authorization=False)
+
+    def reserve_under_policy(self, actor, request):
+        return self._reserve(actor, request, policy_authorization=True)
+
+    def _reservation_context(self, actor, request, session):
+        plan = self.plan_in_session(actor, request, session)
+        self.authorize(actor, plan.task_id, session, write=True)
+        if plan.plan_hash != request.expected_plan_hash:
+            raise DomainError(
+                "SELF_BUILD_PLAN_CHANGED", "Approve the exact current workspace plan.", 409
             )
-            if self.repository.executor(session, run) != request.worker_id:
-                raise DomainError(
-                    "SELF_BUILD_EXECUTOR_MISMATCH",
-                    "Task lease holder must match the runtime executor.",
-                    409,
-                )
+        return plan, self.repository.runtime(session, plan.runtime_run_id)
+
+    def _reservation_owner(self, request, plan, run, session, now):
+        task = session.get(TaskRow, plan.task_id)
+        if run.state not in ACTIVE_RUNTIME_STATES or task is None or task.status != "in_progress":
+            raise DomainError(
+                "SELF_BUILD_OWNER_INACTIVE",
+                "Workspace requires an active runtime and leased task.",
+                409,
+            )
+        lease = self.repository.leases._require_lease(
+            session, plan.task_id, request.worker_id, request.lease_token, now
+        )
+        if self.repository.executor(session, run) != request.worker_id:
+            raise DomainError(
+                "SELF_BUILD_EXECUTOR_MISMATCH",
+                "Task lease holder must match the runtime executor.",
+                409,
+            )
+        return lease
+
+    @staticmethod
+    def _policy_actor(actor, run):
+        if actor.actor_id != run.agent_id:
+            raise DomainError(
+                "OPERATING_POLICY_SCOPE_DENIED", "The policy requires the exact runtime actor.", 403
+            )
+
+    def evaluate_policy_reservation(self, actor, request):
+        with self.repository.sessions() as session:
+            plan, run = self._reservation_context(actor, request, session)
+            self._policy_actor(actor, run)
+            now = datetime.now(UTC)
+            self._reservation_owner(request, plan, run, session, now)
+            _, evaluation = self.app.state.operating_authorization.evaluate_reservation(
+                session, actor, request, plan, run, now
+            )
+            return evaluation
+
+    def _reserve(self, actor, request, *, policy_authorization):
+        with self.repository.leases._write() as session:
+            plan, run = self._reservation_context(actor, request, session)
+            if not policy_authorization:
+                self.require_approval(actor, request, plan, run, session)
+                approval_id = request.approval_id
+            now = datetime.now(UTC)
+            lease = self._reservation_owner(request, plan, run, session, now)
             row = self.repository.find(session, plan.runtime_run_id, plan.repository_id)
+            if policy_authorization:
+                self._policy_actor(actor, run)
+                approval_id = self.app.state.operating_authorization.reservation_decision(
+                    session, actor, request, plan, run, lease, now, row
+                )
             key_owner = session.get(DevelopmentWorkspaceRow, plan.worktree_key)
             if key_owner is not None and key_owner is not row:
                 raise DomainError(
@@ -210,7 +245,6 @@ class WorkspaceService:
                         409,
                     )
                 return existing
-            now = datetime.now(UTC)
             row = DevelopmentWorkspaceRow(
                 id=plan.worktree_key,
                 repository_id=plan.repository_id,
@@ -221,7 +255,7 @@ class WorkspaceService:
                 task_id=plan.task_id,
                 actor_id=actor.actor_id,
                 worker_id=request.worker_id,
-                approval_id=request.approval_id,
+                approval_id=approval_id,
                 lease_fingerprint=digest(request.lease_token),
                 plan_json=plan.model_dump(mode="json"),
                 state="reserved",

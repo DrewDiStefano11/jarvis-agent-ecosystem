@@ -621,6 +621,30 @@ def test_operator_approval_is_durable_exact_and_live(workspace, boundary):
         )
 
 
+def test_approver_task_deny_invalidates_existing_reservation_approval(workspace):
+    app, actor, service, request, scope, _ = workspace
+    access = app.state.remote_control_service.access
+    app.state.identity_service.assign_permission(
+        access.actor_id, AssignPermissionRequest(effect="deny", **scope)
+    )
+
+    with pytest.raises(DomainError) as failure:
+        service.reserve(actor, request)
+
+    assert failure.value.code == "SELF_BUILD_PERMISSION_DENIED"
+    with app.state.repository.session_factory() as session:
+        assert session.get(AuditEventRow, request.approval_id) is not None
+        assert session.scalar(select(DevelopmentWorkspaceRow)) is None
+        assert (
+            session.scalar(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == "self_build.workspace.reserved"
+                )
+            )
+            is None
+        )
+
+
 def test_successor_lease_cannot_create_first_reservation_for_old_runtime(workspace):
     app, actor, service, request, _, _ = workspace
     with app.state.task_leases._write() as session:

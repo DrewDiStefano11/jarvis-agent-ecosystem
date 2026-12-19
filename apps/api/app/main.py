@@ -462,6 +462,9 @@ def create_app(
         app.include_router(native_commit_operator_router)
         app.include_router(publication_operator_router)
         app.include_router(development_operator_router)
+        from app.operating_policy_router import router as operating_policy_router
+
+        app.include_router(operating_policy_router)
     from app.provider_configuration.groq_capacity import GroqCapacityStore
 
     app.state.groq_capacity = GroqCapacityStore(app)
@@ -522,6 +525,9 @@ def create_app(
     app.state.autonomous_worker_service.coordinator = app.state.coordinator_service
     app.state.tool_execution_service = ToolExecutionService(app)
     app.state.autonomous_worker_service.tool_executor = app.state.tool_execution_service
+    from app.operational_authorization import OperatingAuthorization
+
+    app.state.operating_authorization = OperatingAuthorization(app)
     app.state.self_build_workspace_service = WorkspaceService(app)
     app.state.self_build_git_service = GitInspectionService(app)
     app.state.self_build_creation_service = AdmittedWorkspaceCreationService(app)
