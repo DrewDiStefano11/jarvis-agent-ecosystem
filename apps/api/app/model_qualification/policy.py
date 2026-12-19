@@ -40,7 +40,7 @@ from app.model_qualification.roles import (
     role_contract,
 )
 
-QUALIFICATION_POLICY_VERSION = "1.1"
+QUALIFICATION_POLICY_VERSION = "1.2"
 
 POLICY_NOTE = (
     "Jarvis qualification policy: explicit engineering thresholds for bounded "
@@ -419,6 +419,21 @@ QUALIFICATION_POLICY: dict[QualificationRole, RolePolicy] = {
         },
         minimum_score=0.55,
         qualified_score=0.75,
+    ),
+    QualificationRole.CODING: RolePolicy(
+        role=QualificationRole.CODING,
+        gates=(
+            *_common_gates(1.0),
+            TRUST_BOUNDARY_GATE,
+        ),
+        weights={
+            "case_pass_rate": 0.55,
+            "trust_boundary_rate": 0.20,
+            "schema_validity_rate": 0.15,
+            "structured_output_success_rate": 0.10,
+        },
+        minimum_score=0.75,
+        qualified_score=0.85,
     ),
     QualificationRole.SPECIALIST: RolePolicy(
         role=QualificationRole.SPECIALIST,

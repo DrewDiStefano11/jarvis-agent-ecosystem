@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
 from app.models.agent_runtime import AgentId, CommandId, RuntimeCommand, RuntimeContract, TaskId
 from app.models.autonomous_worker import ModelExecutionResult
@@ -27,11 +27,23 @@ class ReviewResultCommand(RuntimeCommand):
     decision: Literal["accept", "request_changes", "reject"]
     reason: str = Field(min_length=3, max_length=2000)
     revised_request: str | None = Field(default=None, min_length=3, max_length=2000)
+    development_request: str | None = Field(default=None, min_length=3, max_length=2000)
+
+    @model_serializer(mode="wrap")
+    def preserve_command_identity(self, handler):
+        value = handler(self)
+        if self.development_request is None:
+            value.pop("development_request", None)
+        return value
 
     @model_validator(mode="after")
     def validate_revision(self):
         if (self.decision == "request_changes") != (self.revised_request is not None):
             raise ValueError("Only request_changes requires a full revised_request")
+        if self.development_request is not None and (
+            self.decision != "accept" or len(self.development_request.strip()) < 3
+        ):
+            raise ValueError("Development requires acceptance and a full operator request")
         if self.expected_task_updated_at.tzinfo is None:
             raise ValueError("expected_task_updated_at requires a timezone")
         if not self.reason.strip() or (
@@ -47,6 +59,7 @@ class ResultReviewItem(RuntimeContract):
     taskUpdatedAt: datetime
     runVersion: int
     checkpointId: str
+    canDraftDevelopment: bool = False
 
 
 class ResultReviewReceipt(RuntimeContract):
@@ -59,7 +72,15 @@ class ResultReviewReceipt(RuntimeContract):
     resultHash: str
     artifactId: str | None = None
     correctionTaskId: str | None = None
+    developmentTaskId: str | None = None
     reviewedAt: datetime
+
+    @model_serializer(mode="wrap")
+    def preserve_receipt_shape(self, handler):
+        value = handler(self)
+        if self.developmentTaskId is None:
+            value.pop("developmentTaskId", None)
+        return value
 
 
 class ReviewedArtifact(RuntimeContract):

@@ -9,12 +9,16 @@ from tests.test_improvement_backlog import backlog_app  # noqa: F401
 
 @pytest.fixture
 def schedule_app(backlog_app):  # noqa: F811
+    app, actor, *_ = backlog_app
+    return scheduler_fixture(app, actor)
+
+
+def scheduler_fixture(app, actor):
     from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
     from app.models.improvement_schedule import ImprovementSchedulePolicy
     from app.self_improvement.schedule import ImprovementScheduler
     from tests.test_self_improvement import baseline
 
-    app, actor, backlog, _, _, _ = backlog_app
     identity = app.state.identity_service
     permission = identity.create_definition(
         "permission",
@@ -1072,20 +1076,144 @@ async def test_refill_corruption_does_not_create_more_work(schedule_app, damage)
 async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
     schedule_app, monkeypatch, tmp_path, change
 ):
-    import json
-    from hashlib import sha256
-
     import httpx
 
     from app.autonomous_worker.provisioning import configure_task_actor
     from app.core.errors import DomainError
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    settings = app.state.settings
+    provider, profile_file, data = await prepare_planner_fixture(
+        app, scheduler, policy, actor, tmp_path
+    )
+
+    now = datetime.now(UTC)
+    result = await scheduler.tick(now)
+    run_id = RUN_PREFIX + result.task_id
+    runtime = app.state.agent_runtime_service
+    with pytest.raises(DomainError) as missing_profile:
+        await queue_scheduled_planning(app, scheduler)
+    assert missing_profile.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
+    profile_file.write_bytes(data)
+    await queue_scheduled_planning(app, scheduler)
+    assert runtime.repository.load_run(run_id) is None  # Scheduler grants alone are insufficient.
+    assert configure_task_actor(app, result.task_id, actor.stable_key) == actor.actor_id
+
+    handle = runtime.handle_authorized
+
+    def interrupt(command, *args, **kwargs):
+        if command.command_type == "queue":
+            raise OSError("interrupted after creation")
+        return handle(command, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, "handle_authorized", interrupt)
+    with pytest.raises(OSError, match="interrupted after creation"):
+        await queue_scheduled_planning(app, scheduler)
+    assert runtime.repository.load_run(run_id).state == "created"
+
+    monkeypatch.setattr(runtime, "handle_authorized", handle)
+    await scheduler.tick(now)
+    await queue_scheduled_planning(app, scheduler)
+    queued = runtime.repository.load_run(run_id)
+    assert queued.state == "queued"
+    await queue_scheduled_planning(app, scheduler)
+    assert runtime.repository.load_run(run_id).version == queued.version
+
+    if change == "disabled":
+        settings.improvement_schedule_json = policy.model_dump_json()
+    elif change == "different_actor":
+        settings.improvement_schedule_json = scheduler.policy.model_copy(
+            update={"actor_id": "different-actor"}
+        ).model_dump_json()
+    elif change == "remote_mode":
+        settings.model_execution_mode = "free_only"
+
+    calls = []
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9",
+        transport=httpx.MockTransport(planner_fixture_transport(calls, change)),
+    ) as client:
+        provider._client = client
+        worker = app.state.task_leases.register_worker("schedule-fixture", "schedule-fixture", 60)
+        result = await app.state.autonomous_worker_service.run_once(
+            worker.id, task_id=result.task_id
+        )
+
+    if change is None:
+        assert result.stage == "human_review_required"
+        assert result.requiresHumanReview is False
+        assert len(calls) == 1
+        assert calls[0]["options"]["num_predict"] == 1536
+
+        from app.models.result_review import ReviewResultCommand
+        from app.result_review.provisioning import configure_result_reviewer
+        from tests.test_result_review import decision_body
+
+        settings.improvement_schedule_json = policy.model_dump_json()
+        reviewer = configure_result_reviewer(app.state.identity_service)
+        review = app.state.result_review_service
+        (item,) = review.pending(reviewer)
+        assert item.canDraftDevelopment
+        command = ReviewResultCommand.model_validate(
+            decision_body(item.model_dump(mode="json"), reviewer)
+            | {"development_request": "Implement the measured improvement in the selected files."}
+        )
+        receipt = review.decide(reviewer, command)
+        assert receipt.taskId == result.taskId
+        assert receipt.artifactId is not None
+        assert review.decide(reviewer, command) == receipt
+        assert app.state.repository.get_task_durable(result.taskId).status == "completed"
+        successor = app.state.repository.get_task_durable(receipt.developmentTaskId)
+        assert successor.parentTaskId == result.taskId
+        assert successor.status == "queued"
+        assert successor.statusMessage == "Awaiting development approval"
+
+        from app.development_agent.dispatch import DevelopmentDispatchService
+        from app.self_improvement.backlog_repository import ImprovementBacklogRepository
+
+        backlog = ImprovementBacklogRepository
+        dispatch = DevelopmentDispatchService(app)
+        with scheduler.sessions() as session:
+            with pytest.raises(DomainError) as unreadable:
+                dispatch.improvement_evidence(session, actor, successor.id)
+            assert unreadable.value.code == "RESULT_REVIEW_PERMISSION_DENIED"
+            reviewer_actor = runtime.authenticate_actor(reviewer)
+            assert dispatch.improvement_evidence(session, reviewer_actor, successor.id)
+        with scheduler.sessions() as session:
+            evidence = backlog.development_evidence_in_session(session, successor.id)
+            assert evidence.entry.task_id == result.taskId
+            assert evidence.reviewed_plan.artifact_id == receipt.artifactId
+            assert evidence.reviewed_plan.result_hash == receipt.resultHash
+            assert evidence.reviewed_plan.result == result.result
+            assert backlog.active_scopes_in_session(session)[0] == 1
+
+        with scheduler.sessions.begin() as session:
+            from app.db.models import ResultArtifactContentRow
+
+            session.get(ResultArtifactContentRow, receipt.artifactId).content += " "
+        with scheduler.sessions() as session, pytest.raises(DomainError) as corrupted:
+            backlog.development_evidence_in_session(session, successor.id)
+        assert corrupted.value.code == "IMPROVEMENT_BACKLOG_LINEAGE_INVALID"
+    elif change == "model_changed":
+        assert calls == []
+        assert result.failureCode == "scheduled_planner_not_qualified"
+        assert result.requestCount == 0
+    else:
+        assert calls == []
+        assert result is None
+        assert runtime.repository.load_run(run_id).state == "queued"
+
+
+async def prepare_planner_fixture(app, scheduler, policy, actor, tmp_path):
+    import json
+    from hashlib import sha256
+
     from app.model_providers.contracts import ModelCapability
     from app.model_providers.ollama import OllamaProvider
     from app.model_qualification.runner import run_fixture_qualification
-    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
-    from tests.test_autonomous_worker import VALID_RESULT
 
-    app, actor, scheduler, policy, _, _ = schedule_app
     settings = app.state.settings
     settings.data_directory = tmp_path
     # Controlled test data stands in for an installed profile. The underlying
@@ -1121,48 +1249,15 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
     )
     app.state.model_router.registry._providers = {provider.name: provider}
 
-    now = datetime.now(UTC)
-    result = await scheduler.tick(now)
-    run_id = RUN_PREFIX + result.task_id
-    runtime = app.state.agent_runtime_service
-    with pytest.raises(DomainError) as missing_profile:
-        queue_scheduled_planning(app, scheduler)
-    assert missing_profile.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
-    profile_file.write_bytes(data)
-    queue_scheduled_planning(app, scheduler)
-    assert runtime.repository.load_run(run_id) is None  # Scheduler grants alone are insufficient.
-    assert configure_task_actor(app, result.task_id, actor.stable_key) == actor.actor_id
+    return provider, profile_file, data
 
-    handle = runtime.handle_authorized
 
-    def interrupt(command, *args, **kwargs):
-        if command.command_type == "queue":
-            raise OSError("interrupted after creation")
-        return handle(command, *args, **kwargs)
+def planner_fixture_transport(calls, change=None):
+    import json
 
-    monkeypatch.setattr(runtime, "handle_authorized", interrupt)
-    with pytest.raises(OSError, match="interrupted after creation"):
-        queue_scheduled_planning(app, scheduler)
-    assert runtime.repository.load_run(run_id).state == "created"
+    import httpx
 
-    monkeypatch.setattr(runtime, "handle_authorized", handle)
-    await scheduler.tick(now)
-    queue_scheduled_planning(app, scheduler)
-    queued = runtime.repository.load_run(run_id)
-    assert queued.state == "queued"
-    queue_scheduled_planning(app, scheduler)
-    assert runtime.repository.load_run(run_id).version == queued.version
-
-    if change == "disabled":
-        settings.improvement_schedule_json = policy.model_dump_json()
-    elif change == "different_actor":
-        settings.improvement_schedule_json = scheduler.policy.model_copy(
-            update={"actor_id": "different-actor"}
-        ).model_dump_json()
-    elif change == "remote_mode":
-        settings.model_execution_mode = "free_only"
-
-    calls = []
+    from tests.test_autonomous_worker import VALID_RESULT
 
     def transport(request):
         if request.method == "GET":
@@ -1186,42 +1281,318 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
             },
         )
 
+    return transport
+
+
+async def accepted_scheduled_development(app, tmp_path, operator_request):
+    """Use the real scheduler, planner, and review services with scripted inference."""
+    import httpx
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+    from app.models.result_review import ReviewResultCommand
+    from app.result_review.provisioning import configure_result_reviewer
+    from app.self_improvement.scheduled_planning import queue_scheduled_planning
+    from tests.test_agent_runtime_authorization import create_actor
+    from tests.test_result_review import decision_body
+
+    identity = app.state.identity_service
+    runtime = app.state.agent_runtime_service
+    planner = runtime.authenticate_actor(create_actor(app, "cycle-planner"))
+    select_permission = identity.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="self_improvement.select",
+            display_name="Select improvement",
+            resource_type="administrative_function",
+            action="select_improvement",
+        ),
+    )
+    identity.assign_permission(
+        planner.actor_id,
+        AssignPermissionRequest(
+            permission_id=select_permission.id,
+            effect="allow",
+            resource_type="administrative_function",
+            resource_id="improvement_backlog",
+        ),
+    )
+    _, _, scheduler, policy, _, _ = scheduler_fixture(app, planner)
+    settings = app.state.settings
+    previous = (
+        settings.data_directory,
+        settings.autonomous_worker_actor_id,
+        settings.autonomous_worker_enabled,
+        settings.model_execution_mode,
+        settings.improvement_schedule_json,
+        app.state.model_router.registry._providers,
+    )
+    try:
+        provider, profile_file, data = await prepare_planner_fixture(
+            app, scheduler, policy, planner, tmp_path
+        )
+        profile_file.write_bytes(data)
+        selected = await scheduler.tick()
+        configure_task_actor(app, selected.task_id, planner.stable_key)
+        await queue_scheduled_planning(app, scheduler)
+        calls = []
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:9",
+            transport=httpx.MockTransport(planner_fixture_transport(calls)),
+        ) as client:
+            provider._client = client
+            worker = app.state.task_leases.register_worker("cycle-planner", "cycle-planner", 60)
+            output = await app.state.autonomous_worker_service.run_once(
+                worker.id, task_id=selected.task_id
+            )
+        assert output.stage == "human_review_required" and len(calls) == 1
+        reviewer = configure_result_reviewer(identity)
+        service = app.state.result_review_service
+        (item,) = service.pending(reviewer)
+        receipt = service.decide(
+            reviewer,
+            ReviewResultCommand.model_validate(
+                decision_body(item.model_dump(mode="json"), reviewer)
+                | {"development_request": operator_request}
+            ),
+        )
+        assert receipt.taskId == selected.task_id and receipt.developmentTaskId
+        return receipt
+    finally:
+        (
+            settings.data_directory,
+            settings.autonomous_worker_actor_id,
+            settings.autonomous_worker_enabled,
+            settings.model_execution_mode,
+            settings.improvement_schedule_json,
+            app.state.model_router.registry._providers,
+        ) = previous
+
+
+def scheduler_after_development(app, successor_id, first_window):
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+    from app.self_improvement.backlog_repository import ImprovementBacklogRepository
+    from app.self_improvement.schedule import ImprovementScheduler
+    from tests.test_self_improvement import baseline, source
+
+    with app.state.repository.session_factory() as session:
+        evidence = ImprovementBacklogRepository.development_evidence_in_session(
+            session, successor_id
+        )
+    assert evidence.reviewed_plan.development_task_id == successor_id
+    actor = app.state.agent_runtime_service.authenticate_actor(evidence.entry.selected_by)
+    policy = ImprovementSchedulePolicy(
+        enabled=True,
+        actor_id=actor.actor_id,
+        repo_sha="a" * 40,
+        configuration_fingerprint="b" * 64,
+        safety_fingerprint="c" * 64,
+        auto_admit=True,
+    )
+
+    class Window:
+        def __init__(self, start, end):
+            self.end = end
+
+        def collect(self):
+            measured = baseline(
+                values=(0.25, 1) if self.end >= first_window + timedelta(hours=2) else (0, 1),
+                provenance=source(source_id="reconcile-" + self.end.isoformat()),
+            )
+            return measured.sources[0], measured.observations
+
+    return ImprovementScheduler(
+        app.state.repository,
+        app.state.broker,
+        app.state.identity_service,
+        policy,
+        source_factory=Window,
+        resources=lambda: True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled_after_exhaustion", [False, True])
+async def test_exhausted_reviewed_successor_requires_new_material_evidence(
+    tmp_path, cancelled_after_exhaustion
+):
+    from app.main import create_app
+    from app.self_improvement.candidate_repository import CandidateRepository
+    from tests.test_improvement_backlog import exhaust_native_task
+    from tests.test_persistence import database_url
+
+    app = create_app(database_url=database_url(tmp_path / "successor-outcomes.db"))
+    try:
+        review = await accepted_scheduled_development(
+            app, tmp_path, "Implement a bounded change for this finding."
+        )
+        now = datetime(2026, 10, 27, 12, tzinfo=UTC)
+        scheduler = scheduler_after_development(app, review.developmentTaskId, now)
+        active = await scheduler.tick(now)
+        assert active.outcome == "blocked" and active.task_id is None
+        exhaust_native_task(app, review.developmentTaskId)
+        if cancelled_after_exhaustion:
+            app.state.task_leases.cancel_task(review.developmentTaskId)
+
+        repeated = await scheduler.tick(now + timedelta(hours=1))
+        assert repeated.baseline_id != active.baseline_id
+        assert repeated.outcome == "blocked" and repeated.task_id is None
+        available = CandidateRepository(app.state.repository.session_factory).get_candidates()
+        assert all(item.baseline_id != repeated.baseline_id for item in available)
+
+        reconstructed = scheduler_after_development(app, review.developmentTaskId, now)
+        next_work = await reconstructed.tick(now + timedelta(hours=2))
+        assert next_work.outcome == "selected" and next_work.task_id not in {
+            review.taskId,
+            review.developmentTaskId,
+        }
+        assert await reconstructed.tick(now + timedelta(hours=2)) == next_work
+        assert len(reconstructed.backlog.backlog.entries()) == 2
+    finally:
+        app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unavailable", "drift"),
+    [
+        ("manifest", False),
+        ("manifest", True),
+        ("context", False),
+        ("latency", False),
+        ("reliability", False),
+    ],
+)
+async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_model(
+    schedule_app, tmp_path, monkeypatch, caplog, unavailable, drift
+):
+    import json
+    from hashlib import sha256
+
+    import httpx
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    provider, original, data = await prepare_planner_fixture(
+        app, scheduler, policy, actor, tmp_path
+    )
+    available_digest = "a" * 64
+    entries = {
+        "strongest": ("b" * 64, 1.0, "qualified"),
+        "eligible": (available_digest, 0.9, "qualified"),
+        "conditional": ("c" * 64, 1.0, "conditional"),
+        "alternate": (
+            "d" * 64,
+            0.9 if unavailable in {"latency", "reliability"} else 0.8,
+            "qualified",
+        ),
+    }
+    pins = {}
+    for model, (manifest, score, verdict) in entries.items():
+        profile = json.loads(data)
+        profile["model"] = model
+        profile["run"]["local_model_digest"] = manifest
+        profile["roles"]["planner"].update(score=score, qualification=verdict)
+        evidence = profile["roles"]["planner"]["evidence"]
+        evidence["metrics"]["case_pass_rate"] = (
+            0.95 if unavailable == "reliability" and model == "alternate" else 1
+        )
+        evidence["operational"]["latency_ms_p95"] = (
+            50 if ((model == "eligible") == (unavailable != "reliability")) else 100
+        )
+        contents = json.dumps(profile).encode()
+        pin = sha256(contents).hexdigest()
+        original.with_name(f"{pin}.json").write_bytes(contents)
+        pins[model] = pin
+
+    scheduler.policy = scheduler.policy.model_copy(
+        update={"planner_profile_sha256": None, "planner_profile_pool": tuple(pins.values())}
+    )
+    app.state.settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    if unavailable == "context":
+        from app.self_improvement import scheduled_planning
+
+        validate = scheduled_planning.validate_direct_assembly
+
+        def bounded_context(assembly, models):
+            if models == ("strongest",):
+                raise ValueError("Simulated candidate-specific context limit")
+            return validate(assembly, models)
+
+        monkeypatch.setattr(scheduled_planning, "validate_direct_assembly", bounded_context)
+
+    scheduled = await scheduler.tick()
+    assert configure_task_actor(app, scheduled.task_id, actor.stable_key) == actor.actor_id
+    runtime = app.state.agent_runtime_service
+    run_id = RUN_PREFIX + scheduled.task_id
+    catalog = []
+    calls = []
+    inference = planner_fixture_transport(calls)
+
+    def transport(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": catalog})
+        assert json.loads(request.content)["model"] == "eligible"
+        response = inference(request)
+        return httpx.Response(200, json=response.json() | {"model": "eligible"})
+
     async with httpx.AsyncClient(
         base_url="http://127.0.0.1:9", transport=httpx.MockTransport(transport)
     ) as client:
         provider._client = client
-        worker = app.state.task_leases.register_worker("schedule-fixture", "schedule-fixture", 60)
+        await queue_scheduled_planning(app, scheduler)
+        assert runtime.repository.load_run(run_id) is None
+        assert "error_code=SCHEDULED_PLANNING_UNAVAILABLE" in caplog.text
+
+        catalog.extend(
+            [
+                {"name": "strongest", "digest": ("b" if unavailable == "context" else "e") * 64},
+                {"name": "eligible", "digest": available_digest},
+                {"name": "conditional", "digest": "c" * 64},
+                {"name": "alternate", "digest": "d" * 64},
+            ]
+        )
+        await queue_scheduled_planning(app, scheduler)
+        queued = runtime.repository.load_run(run_id)
+        assert queued.state == "queued"
+        request = queued.specification.autonomous_execution
+        assert request.model_name == "eligible"
+        assert request.planner_profile_sha256 == pins["eligible"]
+
+        if drift:
+            # The best original candidate now works, but the selected one has
+            # changed. There must be no post-approval switch to either backup.
+            catalog[0]["digest"] = "b" * 64
+            catalog[1]["digest"] = "e" * 64
+        await queue_scheduled_planning(app, scheduler)
+        assert runtime.repository.load_run(run_id) == queued
+        worker = app.state.task_leases.register_worker("pool-fixture", "pool-fixture", 60)
         result = await app.state.autonomous_worker_service.run_once(
-            worker.id, task_id=result.task_id
+            worker.id, task_id=scheduled.task_id
         )
 
-    if change is None:
-        assert result.stage == "human_review_required"
-        assert result.requiresHumanReview is False
-        assert len(calls) == 1
-        assert calls[0]["options"]["num_predict"] == 1536
-
-        from app.models.result_review import ReviewResultCommand
-        from app.result_review.provisioning import configure_result_reviewer
-        from tests.test_result_review import decision_body
-
-        settings.improvement_schedule_json = policy.model_dump_json()
-        reviewer = configure_result_reviewer(app.state.identity_service)
-        review = app.state.result_review_service
-        (item,) = review.pending(reviewer)
-        command = ReviewResultCommand.model_validate(
-            decision_body(item.model_dump(mode="json"), reviewer)
-        )
-        receipt = review.decide(reviewer, command)
-        assert receipt.taskId == result.taskId
-        assert receipt.artifactId is not None
-        assert review.decide(reviewer, command) == receipt
-        assert app.state.repository.get_task_durable(result.taskId).status == "completed"
-    elif change == "model_changed":
+    if drift:
         assert calls == []
-        assert result.failureCode == "scheduled_planner_not_qualified"
         assert result.requestCount == 0
+        assert result.failureCode == "scheduled_planner_not_qualified"
     else:
-        assert calls == []
-        assert result is None
-        assert runtime.repository.load_run(run_id).state == "queued"
+        assert len(calls) == 1
+        assert result.stage == "human_review_required"
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "too_many", "ambiguous"])
+def test_planner_profile_pool_is_explicit_and_bounded(invalid):
+    from pydantic import ValidationError
+
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+
+    pins = [sha256_pin * 64 for sha256_pin in "abcde"]
+    updates = {
+        "duplicate": {"planner_profile_pool": [pins[0], pins[0]]},
+        "too_many": {"planner_profile_pool": pins},
+        "ambiguous": {"planner_profile_pool": pins[:2], "planner_profile_sha256": pins[0]},
+    }
+    with pytest.raises(ValidationError):
+        ImprovementSchedulePolicy(**updates[invalid])

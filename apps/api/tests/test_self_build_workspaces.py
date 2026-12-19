@@ -106,7 +106,34 @@ def workspace(tmp_path, request):
             )
         )
         task_id = selected.entry.task_id
-    actor_id = grant_runtime_permissions(app, "builder", task_id=task_id)
+    if getattr(request, "param", None) == "scheduled_development":
+        import asyncio
+
+        from tests.test_improvement_schedule import accepted_scheduled_development
+
+        accepted = asyncio.run(
+            accepted_scheduled_development(
+                app, tmp_path, "Add a reusable value accessor that returns the configured value."
+            )
+        )
+        task_id = accepted.developmentTaskId
+
+    if getattr(request, "param", None) == "scheduled_development":
+        from app.autonomous_worker.provisioning import _find_permission, configure_task_actor
+
+        actor_id = configure_task_actor(app, task_id, "builder")
+        permission = _find_permission(app.state.identity_service, "results.read")
+        app.state.identity_service.assign_permission(
+            actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=accepted.taskId,
+            ),
+        )
+    else:
+        actor_id = grant_runtime_permissions(app, "builder", task_id=task_id)
     actor = app.state.agent_runtime_service.authenticate_actor(actor_id)
     permission = app.state.identity_service.create_definition(
         "permission",

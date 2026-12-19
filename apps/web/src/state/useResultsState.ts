@@ -12,6 +12,10 @@ function restored(): ReviewCommand | null {
     const fields = ['run_id', 'command_id', 'timestamp', 'actor_reference', 'execution_id', 'expected_result_hash', 'expected_checkpoint_id', 'expected_task_updated_at', 'decision', 'reason']
     if (item.command_type !== 'review_result' || fields.some(key => typeof item[key] !== 'string' || (item[key] as string).length > 2000) || !Number.isSafeInteger(item.expected_run_version) || !['accept', 'reject', 'request_changes'].includes(String(item.decision))) return null
     if ((item.decision === 'request_changes') !== (typeof item.revised_request === 'string')) return null
+    if (item.development_request !== undefined && (
+      item.decision !== 'accept' || typeof item.development_request !== 'string'
+      || item.development_request.trim().length < 3 || item.development_request.length > 2000
+    )) return null
     return item as unknown as ReviewCommand
   } catch { return null }
 }
@@ -78,10 +82,10 @@ export function useResultsState() {
     } finally { inflight.current = false; setBusy(false) }
   }, [refresh])
 
-  const decide = useCallback(async (item: ResultReviewItem, decision: ReviewDecision, reason: string, revisedRequest?: string) => {
+  const decide = useCallback(async (item: ResultReviewItem, decision: ReviewDecision, reason: string, revisedRequest?: string, developmentRequest?: string) => {
     if (captured.current || inflight.current) throw new Error('Resolve the captured decision before starting another review')
     if (!actorId || !item.execution.resultHash) throw new Error('Refresh reviewer and saved result before deciding')
-    const command: ReviewCommand = { command_type: 'review_result', run_id: item.execution.runtimeRunId, command_id: `review-${crypto.randomUUID()}`, timestamp: new Date().toISOString(), actor_reference: actorId, expected_run_version: item.runVersion, execution_id: item.execution.executionId, expected_result_hash: item.execution.resultHash, expected_checkpoint_id: item.checkpointId, expected_task_updated_at: item.taskUpdatedAt, decision, reason, ...(decision === 'request_changes' ? { revised_request: revisedRequest } : {}) }
+    const command: ReviewCommand = { command_type: 'review_result', run_id: item.execution.runtimeRunId, command_id: `review-${crypto.randomUUID()}`, timestamp: new Date().toISOString(), actor_reference: actorId, expected_run_version: item.runVersion, execution_id: item.execution.executionId, expected_result_hash: item.execution.resultHash, expected_checkpoint_id: item.checkpointId, expected_task_updated_at: item.taskUpdatedAt, decision, reason, ...(decision === 'request_changes' ? { revised_request: revisedRequest } : {}), ...(developmentRequest !== undefined ? { development_request: developmentRequest } : {}) }
     try { sessionStorage.setItem(storageKey, JSON.stringify(command)) }
     catch { setError('Browser recovery storage is unavailable. The review decision was not sent.'); throw new Error('Review recovery storage is unavailable') }
     captured.current = command; setPending(command)

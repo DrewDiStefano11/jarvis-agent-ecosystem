@@ -515,6 +515,7 @@ class AutonomousExecutionSpecification(RuntimeContract):
     tool_execution_id: OpaqueReference | None = None
     provider_preference: OpaqueReference | None = None
     model_name: str | None = Field(default=None, min_length=1, max_length=200)
+    planner_profile_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     maximum_provider_requests: int = Field(default=2, ge=1, le=2)
     maximum_repair_calls: int = Field(default=1, ge=0, le=1)
     maximum_output_tokens: int = Field(default=2048, ge=128, le=16_384)
@@ -534,6 +535,8 @@ class AutonomousExecutionSpecification(RuntimeContract):
             value.pop("response_format", None)
         if self.tool_execution_id is None:
             value.pop("tool_execution_id", None)
+        if self.planner_profile_sha256 is None:
+            value.pop("planner_profile_sha256", None)
         if not self.verification_criteria:
             value.pop("verification_criteria", None)
         if self.correction_policy is None:
@@ -551,6 +554,12 @@ class AutonomousExecutionSpecification(RuntimeContract):
 
     @model_validator(mode="after")
     def _validate_request_budget(self) -> AutonomousExecutionSpecification:
+        if self.planner_profile_sha256 is not None and (
+            self.execution_type != AutonomousExecutionType.PLANNING_REVIEW
+            or self.provider_preference is None
+            or self.model_name is None
+        ):
+            raise ValueError("a planner profile pin requires an exact planning provider and model")
         if (
             self.coordinator_verification is not None
             and self.execution_type != AutonomousExecutionType.PLANNING_REVIEW

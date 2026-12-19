@@ -773,16 +773,27 @@ async def approved_worker_preparation(development, native_approval_window):
 
     endpoint = "http://127.0.0.1:11434"
     calls = []
+    manifest = "c" * 64
+    coding_profile_sha256 = (
+        await fixture_coding_profile(app, target, manifest)
+        if context.task_id.startswith("task-improve-dev-")
+        else None
+    )
 
     def transport(request):
         if request.method == "GET" and request.url.path == "/api/tags":
-            return httpx.Response(200, json={"models": [{"name": "coding-model"}]})
+            return httpx.Response(
+                200, json={"models": [{"name": "coding-model", "digest": manifest}]}
+            )
         assert request.method == "POST" and request.url.path == "/api/chat"
         body = json.loads(request.content)
         assert body["model"] == "coding-model" and "tools" not in body
         assert authority.lease_token not in request.content.decode()
         assert context.context_hash in request.content.decode()
         assert "Add a reusable value accessor" in request.content.decode()
+        if context.task_id.startswith("task-improve-dev-"):
+            assert "recorded-improvement-evidence" in request.content.decode()
+            assert evidence.reviewed_plan.result_hash in request.content.decode()
         calls.append(request)
         return httpx.Response(
             200,
@@ -805,12 +816,27 @@ async def approved_worker_preparation(development, native_approval_window):
             provider="ollama",
             model="coding-model",
             local_endpoint=endpoint,
+            coding_profile_sha256=coding_profile_sha256,
             completion_criteria=("The accessor returns the configured value.",),
             queued_for_worker=True,
             maximum_seconds=3600,
         )
+        if coding_profile_sha256:
+            with pytest.raises(DomainError) as missing:
+                service.dispatches.preview(
+                    actor,
+                    context.workspace_id,
+                    authority,
+                    context.selection,
+                    limits.model_copy(update={"coding_profile_sha256": None}),
+                )
+            assert missing.value.code == "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED"
         args = (actor, context.workspace_id, authority, context.selection, limits)
         preview = service.dispatches.preview(*args)
+        if context.task_id.startswith("task-improve-dev-"):
+            evidence = preview.improvement_evidence
+            assert evidence.reviewed_plan.development_task_id == context.task_id
+            assert evidence.entry.task_id != context.task_id
         service.dispatches.admit(operator, *args, preview.plan_hash)
         iteration = await service.run_once(authority.worker_id, actor)
         assert iteration.state == "awaiting_source_approval"
@@ -921,7 +947,7 @@ async def approved_worker_preparation(development, native_approval_window):
 @pytest.mark.parametrize(
     "native_approval_window", [{"valid_for_seconds": 1500}], ids=["publication"]
 )
-@pytest.mark.parametrize("workspace", ["development_goal"], indirect=True)
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 @pytest.mark.timeout(1350)
 @pytest.mark.asyncio
 async def test_approved_worker_commits_and_publishes_once_with_real_validation_journal(
@@ -963,6 +989,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
         c.context.workspace_id,
     )
     service = c.service
+    assert_fixture_accessor(c.target)
 
     def grant(key, action):
         permission = app.state.identity_service.create_definition(
@@ -1476,6 +1503,8 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
     assert runtime_snapshot.state == "paused"
     assert counts == {"git": 1, "pr": 1} and len(c.calls) == 1
     assert await service.run_once(authority.worker_id, actor) is None
+    await finish_scheduled_cycle(app, operator, workspace, operation_id, reviewed)
+    assert counts == {"git": 1, "pr": 1}
     for restarted in restarted_apps:
         restarted.state.engine.dispose()
 
@@ -1786,3 +1815,264 @@ async def test_native_pr_handoff_uses_actual_pause_contracts_and_no_lease_restar
     development, monkeypatch, lost_ack
 ):
     await prepare_native_pr_handoff_boundary(development, monkeypatch, lost_ack)
+
+
+def assert_fixture_accessor(target):
+    """Run a real assertion on the exact known fixture bytes, outside the Git scope."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    expected = {
+        "source.py": b"value = 2\n",
+        "new.py": b"from source import value\n\ndef current_value():\n    return value\n",
+    }
+    with TemporaryDirectory(prefix="jarvis-accessor-test-") as temporary:
+        root = Path(temporary)
+        for name, expected_bytes in expected.items():
+            changed = (target / name).read_bytes()
+            assert changed == expected_bytes
+            (root / name).write_bytes(changed)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-E",
+                "-S",
+                "-c",
+                "from new import current_value; assert current_value() == 2",
+            ],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+
+
+async def fixture_coding_profile(app, target, manifest, *, model="coding-model"):
+    from hashlib import sha256
+
+    from app.model_qualification.runner import run_fixture_qualification
+
+    (fixture,) = await run_fixture_qualification(
+        personas=("fixture-model/qualified",), roles=["coding"]
+    )
+    # The installed model identity and transport are both synthetic here.
+    profile = fixture.model_dump(mode="json") | {
+        "inference_mode": "installed_local",
+        "warnings": [],
+        "provider": "ollama",
+        "model": model,
+        "run": {"local_model_digest": manifest},
+    }
+    contents = json.dumps(profile).encode()
+    profile_sha = sha256(contents).hexdigest()
+    app.state.settings.data_directory = target.parent.parent
+    directory = app.state.settings.data_directory / "model-qualification"
+    directory.mkdir(exist_ok=True)
+    (directory / f"{profile_sha}.json").write_bytes(contents)
+    return profile_sha
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("defect", ["changed_manifest", "revoked_approval"])
+async def test_changed_coding_manifest_or_revocation_blocks_physical_development_request(
+    development, monkeypatch, defect
+):
+    from app.model_providers.ollama import OllamaProvider
+    from app.models.development_dispatch import DevelopmentLimits
+
+    app, actor, operator, authority, _, target, _, context = development
+    endpoint = "http://127.0.0.1:11434"
+    profile_sha = await fixture_coding_profile(app, target, "c" * 64)
+    profile_path = target.parent.parent / "model-qualification" / f"{profile_sha}.json"
+    if defect == "revoked_approval":
+        approved = profile_path.parent / "approved" / "coding" / profile_path.name
+        approved.parent.mkdir(parents=True)
+        profile_path.rename(approved)
+        read_digest = OllamaProvider.local_model_digest
+
+        async def revoke_during_lookup(provider, model):
+            manifest = await read_digest(provider, model)
+            approved.unlink()
+            return manifest
+
+        monkeypatch.setattr(OllamaProvider, "local_model_digest", revoke_during_lookup)
+
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+
+    def catalog(request):
+        assert request.method == "GET" and request.url.path == "/api/tags"
+        manifest = "d" * 64 if defect == "changed_manifest" else "c" * 64
+        return httpx.Response(200, json={"models": [{"name": "coding-model", "digest": manifest}]})
+
+    async with httpx.AsyncClient(
+        base_url=endpoint, transport=httpx.MockTransport(catalog), trust_env=False
+    ) as client:
+        service = local_worker(app, client)
+        limits = DevelopmentLimits(
+            provider="ollama",
+            model="coding-model",
+            local_endpoint=endpoint,
+            coding_profile_sha256=profile_sha,
+            completion_criteria=("The accessor returns the configured value.",),
+            queued_for_worker=True,
+        )
+        args = (actor, context.workspace_id, authority, context.selection, limits)
+        preview = service.dispatches.preview(*args)
+        service.dispatches.admit(operator, *args, preview.plan_hash)
+        with pytest.raises(DomainError) as refused:
+            await service.run_once(authority.worker_id, actor)
+        assert refused.value.code == "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED"
+        assert (target / "source.py").read_bytes() == b"value = 1\n"
+        assert not (target / "new.py").exists()
+        assert await service.run_once(authority.worker_id, actor) is None
+
+
+async def finish_scheduled_cycle(app, reviewer, workspace, publication_id, reviewed_task):
+    from datetime import UTC, datetime, timedelta
+
+    from app.autonomous_worker.provisioning import _find_permission
+    from tests.test_improvement_schedule import scheduler_after_development
+    from tests.test_native_publication_review import command_from_item
+
+    for permission_key in ("results.read", "results.review"):
+        permission = _find_permission(app.state.identity_service, permission_key)
+        app.state.identity_service.assign_permission(
+            reviewer.actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=reviewed_task.id,
+            ),
+        )
+    now = datetime(2026, 10, 27, 12, tzinfo=UTC)
+    scheduler = scheduler_after_development(app, reviewed_task.id, now)
+    pending = await scheduler.tick(now)
+    assert pending.outcome == "blocked" and pending.task_id is None
+
+    reviews = app.state.native_publication_review_service
+    item = reviews.preview(reviewer, workspace, publication_id)
+    command = command_from_item(item, reviewer)
+    receipt = reviews.decide(reviewer, command)
+    assert receipt.decision == "accept" and not receipt.automatic_merge_allowed
+    assert reviews.decide(reviewer, command) == receipt
+    assert app.state.repository.get_task_durable(reviewed_task.id).status == "completed"
+
+    unchanged = await scheduler.tick(now + timedelta(hours=1))
+    assert unchanged.outcome == "blocked" and unchanged.task_id is None
+    next_work = await scheduler.tick(now + timedelta(hours=2))
+    assert next_work.outcome == "selected"
+    assert next_work.task_id not in {reviewed_task.id, reviewed_task.parentTaskId}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+async def test_ranked_coding_preview_pins_the_only_current_model(development, monkeypatch):
+    from app.development_agent.config import build_development_router
+    from app.models.development_dispatch import DevelopmentLimits
+    from app.models.development_review import PreviewDevelopmentAdmission
+    from tests.test_development_agent import proposal
+    from tests.test_local_development import local_configuration, planning_router
+
+    app, actor, operator, authority, _, target, _, context = development
+    stale = await fixture_coding_profile(app, target, "a" * 64)
+    eligible = await fixture_coding_profile(app, target, "b" * 64, model="fixture-alternate")
+    settings = local_configuration(worker_enabled=True, coding_profile_pool=(stale, eligible))
+    endpoint = "http://127.0.0.1:11434"
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+    writes = []
+
+    def transport(request):
+        if request.method == "GET" and request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "coding-model", "digest": "c" * 64},
+                        {"name": "fixture-alternate", "digest": "b" * 64},
+                    ]
+                },
+            )
+        assert request.method == "POST" and request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        assert payload["model"] == "fixture-alternate" and "tools" not in payload
+        writes.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture-alternate",
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 100,
+                "eval_count": 200,
+                "message": {"role": "assistant", "content": proposal(context).model_dump_json()},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url=endpoint, transport=httpx.MockTransport(transport), trust_env=False
+    ) as client:
+        router = build_development_router(settings, planning_router(client=client))
+        monkeypatch.setattr(app.state, "development_provider_settings", settings)
+        monkeypatch.setattr(app.state, "development_model_router", router)
+        service = DevelopmentExecutor(app, settings, router)
+        limits = DevelopmentLimits(
+            provider="ollama",
+            model="coding-model",
+            local_endpoint=endpoint,
+            completion_criteria=("The accessor returns the configured value.",),
+            queued_for_worker=True,
+        )
+        preview = await app.state.development_review_service.preview_qualified(
+            actor,
+            context.workspace_id,
+            PreviewDevelopmentAdmission(
+                authority=authority, selection=context.selection, limits=limits
+            ),
+        )
+        assert preview.limits.coding_profile_sha256 == eligible
+        assert preview.limits.model == "fixture-alternate"
+        assert not writes
+        service.dispatches.admit(
+            operator,
+            actor,
+            context.workspace_id,
+            authority,
+            context.selection,
+            preview.limits,
+            preview.plan_hash,
+        )
+        settings.coding_profile_pool = (stale,)
+        assert await service.run_once(authority.worker_id, actor) is None
+        assert await service.run_once(authority.worker_id, actor) is None
+        assert not writes
+        with service.dispatches.repository.sessions() as session:
+            assert (
+                session.scalar(
+                    select(DevelopmentDispatchRow).where(
+                        DevelopmentDispatchRow.task_id == context.task_id
+                    )
+                )
+                is None
+            )
+            deferrals = session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.task_id == context.task_id,
+                    AuditEventRow.event_type == "development.admission.route_deferred",
+                )
+            ).all()
+            assert len(deferrals) == 1
+            assert deferrals[0].payload["payload"] == {
+                "planHash": preview.plan_hash,
+                "code": "DEVELOPMENT_PROVIDER_CHANGED",
+            }
+        settings.coding_profile_pool = (stale, eligible)
+        result = await service.run_once(authority.worker_id, actor)
+        assert result.state == "awaiting_source_approval"
+        assert len(writes) == 1

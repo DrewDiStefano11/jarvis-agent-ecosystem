@@ -8,7 +8,9 @@ vi.mock('../api/client', () => ({ request: vi.fn(), ApiError: class extends Erro
 beforeEach(() => { vi.clearAllMocks(); sessionStorage.clear() })
 const item = { execution: { executionId: 'exec-1', runtimeRunId: 'run-1', resultHash: 'a'.repeat(64) }, taskTitle: 'QC checklist', taskUpdatedAt: '2026-11-06T12:00:00Z', runVersion: 9, checkpointId: 'checkpoint-1' } as ResultReviewItem
 
-it('retains the exact decision across lost acknowledgement and reload without automatic dispatch', async () => {
+it.each([undefined, 'Implement the reviewed plan within approved scope.'])(
+  'retains the exact decision and development request %s after a lost acknowledgement',
+  async developmentRequest => {
   vi.mocked(request).mockImplementation(async path => {
     if (path === '/api/results/operator') return { actorId: 'reviewer-1' }
     if (path.endsWith('/review')) throw new TypeError('ack lost')
@@ -16,7 +18,7 @@ it('retains the exact decision across lost acknowledgement and reload without au
   })
   const hook = renderHook(() => useResultsState())
   await act(async () => { await hook.result.current.refresh() })
-  await act(async () => { await hook.result.current.decide(item, 'accept', 'Reviewed against the scope.').catch(() => undefined) })
+  await act(async () => { await hook.result.current.decide(item, 'accept', 'Reviewed against the scope.', undefined, developmentRequest).catch(() => undefined) })
   const first = vi.mocked(request).mock.calls.find(call => call[0].endsWith('/review'))?.[1]?.body
   expect(first).toBeTruthy()
   expect(hook.result.current.pending?.decision).toBe('accept')
@@ -25,6 +27,7 @@ it('retains the exact decision across lost acknowledgement and reload without au
   const reloaded = renderHook(() => useResultsState())
   expect(request).not.toHaveBeenCalled()
   expect(reloaded.result.current.pending?.decision).toBe('accept')
+  expect(reloaded.result.current.pending?.development_request).toBe(developmentRequest)
   await act(async () => { await reloaded.result.current.retry().catch(() => undefined) })
   expect(vi.mocked(request).mock.calls.find(call => call[0].endsWith('/review'))?.[1]?.body).toBe(first)
 })
