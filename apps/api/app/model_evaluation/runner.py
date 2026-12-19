@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -239,6 +239,7 @@ async def run_evaluation(
     repetitions: int = 1,
     allow_repair: bool = False,
     bounds: EvaluationBounds | None = None,
+    on_case_completed: Callable[[Sequence[CaseEvaluation]], None] | None = None,
 ) -> EvaluationReport:
     """Run every case and aggregate deterministic metrics."""
     active_bounds = bounds or EvaluationBounds()
@@ -374,6 +375,8 @@ async def run_evaluation(
         if max(1, repetitions) > 1 and len(contents) == max(1, repetitions):
             evaluation.consistent = len(set(contents)) == 1
         report.cases.append(evaluation)
+        if on_case_completed is not None:
+            on_case_completed(tuple(report.cases))
         if report.stopped_early:
             break
     report.metrics = aggregate_metrics(report)

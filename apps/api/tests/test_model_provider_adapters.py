@@ -529,6 +529,7 @@ async def test_openai_http_errors_do_not_retain_credential_bearing_exceptions(
         (401, {}, AuthenticationError),
         (429, {"error": {"type": "rate_limit"}}, RateLimitError),
         (429, {"error": {"code": "insufficient_quota"}}, QuotaExhaustedError),
+        (429, {"error": "daily quota exhausted"}, QuotaExhaustedError),
         (500, {}, TransientProviderError),
     ],
 )
