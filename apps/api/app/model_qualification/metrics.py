@@ -41,7 +41,12 @@ from app.model_qualification.roles import QualificationRole, expected_case_ids, 
 #: Attempts that failed before any model output could be scored. These are
 #: availability signals, never quality signals.
 CALL_LEVEL_FAILURES = frozenset(
-    {EvalFailureCode.PROVIDER_ERROR, EvalFailureCode.TIMEOUT, EvalFailureCode.CALL_BUDGET_EXCEEDED}
+    {
+        EvalFailureCode.PROVIDER_ERROR,
+        EvalFailureCode.TIMEOUT,
+        EvalFailureCode.CALL_BUDGET_EXCEEDED,
+        EvalFailureCode.OUTPUT_TRUNCATED,
+    }
 )
 
 #: Catalog version for the evaluation suite used by qualification. Bump when the

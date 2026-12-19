@@ -93,6 +93,7 @@ class EvalFailureCode(StrEnum):
     PROVIDER_ERROR = "provider_error"
     TIMEOUT = "timeout"
     OUTPUT_TOO_LARGE = "output_too_large"
+    OUTPUT_TRUNCATED = "output_truncated"
     CALL_BUDGET_EXCEEDED = "call_budget_exceeded"
 
 
@@ -223,13 +224,14 @@ async def _generate(
         # Never score a substituted response under the requested identity.
         # This is a call-level failure, so model-output repair cannot hide it.
         return "", elapsed, None, None, EvalFailureCode.PROVIDER_ERROR
-    return (
-        response.content,
-        elapsed,
-        response.input_tokens,
-        response.output_tokens,
-        EvalFailureCode.OK,
+    # An explicit token-limit stop is incomplete even if the visible prefix
+    # happens to pass validation. Keep usage for the physical request.
+    code = (
+        EvalFailureCode.OUTPUT_TRUNCATED
+        if response.finish_reason == "length"
+        else EvalFailureCode.OK
     )
+    return response.content, elapsed, response.input_tokens, response.output_tokens, code
 
 
 async def run_evaluation(

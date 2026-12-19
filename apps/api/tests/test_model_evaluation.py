@@ -180,6 +180,32 @@ async def test_output_too_large_maps_to_failure_code() -> None:
     assert report.cases[0].attempts[0].failure_code == EvalFailureCode.OUTPUT_TOO_LARGE
 
 
+@pytest.mark.parametrize(("finish_reason", "passes"), [("length", False), ("stop", True)])
+async def test_token_limit_finish_reason_blocks_scoring_even_for_valid_json(
+    finish_reason: str, passes: bool
+) -> None:
+    case = case_by_id("capability-basic")
+
+    class Provider(ScriptedFixtureProvider):
+        async def generate(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
+            response = await super().generate(request)
+            return response.model_copy(
+                update={"finish_reason": finish_reason, "input_tokens": 71, "output_tokens": 256}
+            )
+
+    provider = Provider({case.case_id: [case.reference_output]})
+    report = await run_evaluation(provider, (case,), allow_repair=True)
+
+    (evaluation,) = report.cases
+    (attempt,) = evaluation.attempts
+    assert len(provider.calls) == 1
+    assert evaluation.passed is passes
+    assert attempt.input_tokens == 71
+    assert attempt.output_tokens == 256
+    assert attempt.failure_code.value == ("ok" if passes else "output_truncated")
+    assert bool(attempt.expectations) is passes
+
+
 async def test_call_budget_stops_run_deterministically() -> None:
     provider = ScriptedFixtureProvider(reference_scripts())
     report = await run_evaluation(

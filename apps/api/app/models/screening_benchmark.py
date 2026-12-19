@@ -23,6 +23,7 @@ FixtureModel = Literal["reference-fixture", "mixed-fixture", "format-fixture"]
 CATEGORIES = ("coding", "debugging", "reasoning", "planning", "instruction_following")
 DATASET_VERSION = "jarvis-screening/1"
 SCORER_VERSION = "deterministic/1"
+LIVE_SCORER_VERSION = "deterministic/2"
 ScreeningTimeoutSeconds = Annotated[int, Field(ge=5, le=60)]
 
 
@@ -145,7 +146,7 @@ class LiveScreeningPlan(BaseModel):
     endpoint: str
     expires_at: AwareDatetime
     dataset_version: Literal["jarvis-screening/1"] = DATASET_VERSION
-    scoring_version: Literal["deterministic/1"] = SCORER_VERSION
+    scoring_version: Literal["deterministic/1", "deterministic/2"] = LIVE_SCORER_VERSION
     maximum_requests: Literal[5] = 5
     maximum_output_tokens_per_request: Literal[256] = 256
     timeout_seconds_per_request: ScreeningTimeoutSeconds = 5

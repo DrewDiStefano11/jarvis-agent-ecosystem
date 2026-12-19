@@ -31,3 +31,11 @@ Controlled integration tests intercept HTTP and exercise Groq, Gemini and OpenRo
 Open **Fixture role screening** below a fixture comparison or **Jarvis role screening** after selecting two different live models with matching dataset and scorer versions. Planning, coding, debugging and orchestration use task-level deterministic scores. Lightweight-worker screening also requires live response counts and latency for every approved task. The speed component is the median share of each task's approved timeout still available when its response arrived. Each category averages the scores for its tasks, and a role score is the weighted mean of its documented measurements. The weight controls and role JSON export make the calculation reproducible.
 
 Missing measurements leave the role unscored. Incomplete runs have no role score. A single measured result or differing task sets shows scores without ranks. Lightweight-worker ranks also require the same signed timeout across runs, and equal scores share a rank. Review, research and self-improvement remain unscored until the benchmark supplies their required evidence. These are model-only screening results for the selected runs. Production routing and local qualification are independent of these scores.
+
+New live screening runs use scorer `deterministic/2`. For completions passed to
+the evaluator with finish reason `length`, it records `output_truncated` and
+retains observed token usage and latency. The truncated answer receives no
+screening score, even when its visible text parses or satisfies a fixture.
+Adapter rejections before evaluation continue to use provider failure
+diagnostics. Existing `deterministic/1` live runs retain their version in history.
+Fixture scores keep their existing version.

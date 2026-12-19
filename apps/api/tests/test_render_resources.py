@@ -650,6 +650,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert KEY not in prepared.text and evidence["account_id"] not in prepared.text
         proposal = prepared.json()["data"]
         plan = proposal["plan"]
+        assert plan["scoring_version"] == "deterministic/2"
         assert plan["maximum_requests"] == 5 and plan["paid_ceiling_usd"] == 0
         assert plan["timeout_seconds_per_request"] == 30
         for request_body, task in zip(plan["requests"], SCREENING_CASES, strict=True):
