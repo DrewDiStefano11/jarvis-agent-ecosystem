@@ -783,6 +783,9 @@ async def approved_worker_preparation(development, native_approval_window):
         assert authority.lease_token not in request.content.decode()
         assert context.context_hash in request.content.decode()
         assert "Add a reusable value accessor" in request.content.decode()
+        if context.task_id.startswith("task-improve-dev-"):
+            assert "recorded-improvement-evidence" in request.content.decode()
+            assert evidence.reviewed_plan.result_hash in request.content.decode()
         calls.append(request)
         return httpx.Response(
             200,
@@ -811,6 +814,10 @@ async def approved_worker_preparation(development, native_approval_window):
         )
         args = (actor, context.workspace_id, authority, context.selection, limits)
         preview = service.dispatches.preview(*args)
+        if context.task_id.startswith("task-improve-dev-"):
+            evidence = preview.improvement_evidence
+            assert evidence.reviewed_plan.development_task_id == context.task_id
+            assert evidence.entry.task_id != context.task_id
         service.dispatches.admit(operator, *args, preview.plan_hash)
         iteration = await service.run_once(authority.worker_id, actor)
         assert iteration.state == "awaiting_source_approval"
@@ -921,7 +928,7 @@ async def approved_worker_preparation(development, native_approval_window):
 @pytest.mark.parametrize(
     "native_approval_window", [{"valid_for_seconds": 1500}], ids=["publication"]
 )
-@pytest.mark.parametrize("workspace", ["development_goal"], indirect=True)
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 @pytest.mark.timeout(1350)
 @pytest.mark.asyncio
 async def test_approved_worker_commits_and_publishes_once_with_real_validation_journal(
@@ -963,6 +970,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
         c.context.workspace_id,
     )
     service = c.service
+    assert_fixture_accessor(c.target)
 
     def grant(key, action):
         permission = app.state.identity_service.create_definition(
@@ -1786,3 +1794,38 @@ async def test_native_pr_handoff_uses_actual_pause_contracts_and_no_lease_restar
     development, monkeypatch, lost_ack
 ):
     await prepare_native_pr_handoff_boundary(development, monkeypatch, lost_ack)
+
+
+def assert_fixture_accessor(target):
+    """Run a real assertion on the exact known fixture bytes, outside the Git scope."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    expected = {
+        "source.py": b"value = 2\n",
+        "new.py": b"from source import value\n\ndef current_value():\n    return value\n",
+    }
+    with TemporaryDirectory(prefix="jarvis-accessor-test-") as temporary:
+        root = Path(temporary)
+        for name, expected_bytes in expected.items():
+            changed = (target / name).read_bytes()
+            assert changed == expected_bytes
+            (root / name).write_bytes(changed)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-E",
+                "-S",
+                "-c",
+                "from new import current_value; assert current_value() == 2",
+            ],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr

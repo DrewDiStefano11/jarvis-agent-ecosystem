@@ -9,12 +9,16 @@ from tests.test_improvement_backlog import backlog_app  # noqa: F401
 
 @pytest.fixture
 def schedule_app(backlog_app):  # noqa: F811
+    app, actor, *_ = backlog_app
+    return scheduler_fixture(app, actor)
+
+
+def scheduler_fixture(app, actor):
     from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
     from app.models.improvement_schedule import ImprovementSchedulePolicy
     from app.self_improvement.schedule import ImprovementScheduler
     from tests.test_self_improvement import baseline
 
-    app, actor, backlog, _, _, _ = backlog_app
     identity = app.state.identity_service
     permission = identity.create_definition(
         "permission",
@@ -1072,54 +1076,17 @@ async def test_refill_corruption_does_not_create_more_work(schedule_app, damage)
 async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
     schedule_app, monkeypatch, tmp_path, change
 ):
-    import json
-    from hashlib import sha256
-
     import httpx
 
     from app.autonomous_worker.provisioning import configure_task_actor
     from app.core.errors import DomainError
-    from app.model_providers.contracts import ModelCapability
-    from app.model_providers.ollama import OllamaProvider
-    from app.model_qualification.runner import run_fixture_qualification
     from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
-    from tests.test_autonomous_worker import VALID_RESULT
 
     app, actor, scheduler, policy, _, _ = schedule_app
     settings = app.state.settings
-    settings.data_directory = tmp_path
-    # Controlled test data stands in for an installed profile. The underlying
-    # fixture run remains scripted and carries no real qualification.
-    (fixture,) = await run_fixture_qualification(
-        personas=("fixture-model/qualified",), roles=["planner"]
+    provider, profile_file, data = await prepare_planner_fixture(
+        app, scheduler, policy, actor, tmp_path
     )
-    profile = fixture.model_dump(mode="json") | {
-        "inference_mode": "installed_local",
-        "warnings": [],
-        "provider": "fixture",
-        "model": "fixture-model",
-        "run": {"local_model_digest": "a" * 64},
-    }
-    data = json.dumps(profile).encode()
-    profile_hash = sha256(data).hexdigest()
-    directory = tmp_path / "model-qualification"
-    directory.mkdir()
-    profile_file = directory / f"{profile_hash}.json"
-    scheduler.policy = policy.model_copy(
-        update={"queue_planning": True, "planner_profile_sha256": profile_hash}
-    )
-    settings.improvement_schedule_json = scheduler.policy.model_dump_json()
-    settings.autonomous_worker_actor_id = actor.actor_id
-    settings.autonomous_worker_enabled = True
-    settings.model_execution_mode = "local_only"
-    provider = OllamaProvider(
-        name="fixture",
-        default_model="fixture-model",
-        base_url="http://127.0.0.1:9",
-        execution_mode="local_only",
-        capabilities=frozenset({ModelCapability.CHAT, ModelCapability.STRUCTURED_OUTPUT}),
-    )
-    app.state.model_router.registry._providers = {provider.name: provider}
 
     now = datetime.now(UTC)
     result = await scheduler.tick(now)
@@ -1164,30 +1131,9 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
 
     calls = []
 
-    def transport(request):
-        if request.method == "GET":
-            digest = "b" * 64 if change == "model_changed" else "a" * 64
-            return httpx.Response(
-                200, json={"models": [{"name": "fixture-model", "digest": digest}]}
-            )
-        calls.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "model": "fixture-model",
-                "message": {
-                    "role": "assistant",
-                    "content": json.dumps(VALID_RESULT | {"requiresHumanReview": False}),
-                },
-                "done": True,
-                "done_reason": "stop",
-                "prompt_eval_count": 20,
-                "eval_count": 40,
-            },
-        )
-
     async with httpx.AsyncClient(
-        base_url="http://127.0.0.1:9", transport=httpx.MockTransport(transport)
+        base_url="http://127.0.0.1:9",
+        transport=httpx.MockTransport(planner_fixture_transport(calls, change)),
     ) as client:
         provider._client = client
         worker = app.state.task_leases.register_worker("schedule-fixture", "schedule-fixture", 60)
@@ -1258,3 +1204,166 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
         assert calls == []
         assert result is None
         assert runtime.repository.load_run(run_id).state == "queued"
+
+
+async def prepare_planner_fixture(app, scheduler, policy, actor, tmp_path):
+    import json
+    from hashlib import sha256
+
+    from app.model_providers.contracts import ModelCapability
+    from app.model_providers.ollama import OllamaProvider
+    from app.model_qualification.runner import run_fixture_qualification
+
+    settings = app.state.settings
+    settings.data_directory = tmp_path
+    # Controlled test data stands in for an installed profile. The underlying
+    # fixture run remains scripted and carries no real qualification.
+    (fixture,) = await run_fixture_qualification(
+        personas=("fixture-model/qualified",), roles=["planner"]
+    )
+    profile = fixture.model_dump(mode="json") | {
+        "inference_mode": "installed_local",
+        "warnings": [],
+        "provider": "fixture",
+        "model": "fixture-model",
+        "run": {"local_model_digest": "a" * 64},
+    }
+    data = json.dumps(profile).encode()
+    profile_hash = sha256(data).hexdigest()
+    directory = tmp_path / "model-qualification"
+    directory.mkdir()
+    profile_file = directory / f"{profile_hash}.json"
+    scheduler.policy = policy.model_copy(
+        update={"queue_planning": True, "planner_profile_sha256": profile_hash}
+    )
+    settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    settings.autonomous_worker_actor_id = actor.actor_id
+    settings.autonomous_worker_enabled = True
+    settings.model_execution_mode = "local_only"
+    provider = OllamaProvider(
+        name="fixture",
+        default_model="fixture-model",
+        base_url="http://127.0.0.1:9",
+        execution_mode="local_only",
+        capabilities=frozenset({ModelCapability.CHAT, ModelCapability.STRUCTURED_OUTPUT}),
+    )
+    app.state.model_router.registry._providers = {provider.name: provider}
+
+    return provider, profile_file, data
+
+
+def planner_fixture_transport(calls, change=None):
+    import json
+
+    import httpx
+
+    from tests.test_autonomous_worker import VALID_RESULT
+
+    def transport(request):
+        if request.method == "GET":
+            digest = "b" * 64 if change == "model_changed" else "a" * 64
+            return httpx.Response(
+                200, json={"models": [{"name": "fixture-model", "digest": digest}]}
+            )
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture-model",
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(VALID_RESULT | {"requiresHumanReview": False}),
+                },
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 20,
+                "eval_count": 40,
+            },
+        )
+
+    return transport
+
+
+async def accepted_scheduled_development(app, tmp_path, operator_request):
+    """Use the real scheduler, planner, and review services with scripted inference."""
+    import httpx
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+    from app.models.result_review import ReviewResultCommand
+    from app.result_review.provisioning import configure_result_reviewer
+    from app.self_improvement.scheduled_planning import queue_scheduled_planning
+    from tests.test_agent_runtime_authorization import create_actor
+    from tests.test_result_review import decision_body
+
+    identity = app.state.identity_service
+    runtime = app.state.agent_runtime_service
+    planner = runtime.authenticate_actor(create_actor(app, "cycle-planner"))
+    select_permission = identity.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="self_improvement.select",
+            display_name="Select improvement",
+            resource_type="administrative_function",
+            action="select_improvement",
+        ),
+    )
+    identity.assign_permission(
+        planner.actor_id,
+        AssignPermissionRequest(
+            permission_id=select_permission.id,
+            effect="allow",
+            resource_type="administrative_function",
+            resource_id="improvement_backlog",
+        ),
+    )
+    _, _, scheduler, policy, _, _ = scheduler_fixture(app, planner)
+    settings = app.state.settings
+    previous = (
+        settings.data_directory,
+        settings.autonomous_worker_actor_id,
+        settings.autonomous_worker_enabled,
+        settings.model_execution_mode,
+        settings.improvement_schedule_json,
+        app.state.model_router.registry._providers,
+    )
+    try:
+        provider, profile_file, data = await prepare_planner_fixture(
+            app, scheduler, policy, planner, tmp_path
+        )
+        profile_file.write_bytes(data)
+        selected = await scheduler.tick()
+        configure_task_actor(app, selected.task_id, planner.stable_key)
+        queue_scheduled_planning(app, scheduler)
+        calls = []
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:9",
+            transport=httpx.MockTransport(planner_fixture_transport(calls)),
+        ) as client:
+            provider._client = client
+            worker = app.state.task_leases.register_worker("cycle-planner", "cycle-planner", 60)
+            output = await app.state.autonomous_worker_service.run_once(
+                worker.id, task_id=selected.task_id
+            )
+        assert output.stage == "human_review_required" and len(calls) == 1
+        reviewer = configure_result_reviewer(identity)
+        service = app.state.result_review_service
+        (item,) = service.pending(reviewer)
+        receipt = service.decide(
+            reviewer,
+            ReviewResultCommand.model_validate(
+                decision_body(item.model_dump(mode="json"), reviewer)
+                | {"development_request": operator_request}
+            ),
+        )
+        assert receipt.taskId == selected.task_id and receipt.developmentTaskId
+        return receipt
+    finally:
+        (
+            settings.data_directory,
+            settings.autonomous_worker_actor_id,
+            settings.autonomous_worker_enabled,
+            settings.model_execution_mode,
+            settings.improvement_schedule_json,
+            app.state.model_router.registry._providers,
+        ) = previous
