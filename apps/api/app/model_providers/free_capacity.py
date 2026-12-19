@@ -158,7 +158,7 @@ class FreeCapacityRepository:
                     )
                 )
 
-    def available(self, grant: FreeAllowance, model: str, *, requests: int = 1) -> bool:
+    def available(self, grant: FreeAllowance, model: str) -> bool:
         try:
             require_allowance(grant, model)
         except ProviderExecutionDisabledError:
@@ -170,11 +170,15 @@ class FreeCapacityRepository:
                 and row.window_key == window_key(grant)
                 and row.resets_at == reset_key(grant)
                 and not row.exhausted
-                and row.remaining_requests >= requests * request_quota_units(grant)
+                and row.remaining_requests >= request_quota_units(grant)
             )
 
-    def reserve(self, grant: FreeAllowance, model: str) -> None:
+    def reserve(self, grant: FreeAllowance, model: str, *, required_requests: int = 1) -> None:
+        """Debit one request if the ledger can cover the required number of requests."""
+        if type(required_requests) is not int or required_requests < 1:
+            raise ValueError("required_requests must be a positive integer")
         require_allowance(grant, model)
+        units = request_quota_units(grant)
         with self.sessions.begin() as session:
             reserved = session.execute(
                 update(FreeQuotaRow)
@@ -183,11 +187,9 @@ class FreeCapacityRepository:
                     FreeQuotaRow.window_key == window_key(grant),
                     FreeQuotaRow.resets_at == reset_key(grant),
                     FreeQuotaRow.exhausted.is_(False),
-                    FreeQuotaRow.remaining_requests >= request_quota_units(grant),
+                    FreeQuotaRow.remaining_requests >= required_requests * units,
                 )
-                .values(
-                    remaining_requests=FreeQuotaRow.remaining_requests - request_quota_units(grant)
-                )
+                .values(remaining_requests=FreeQuotaRow.remaining_requests - units)
             )
             if reserved.rowcount != 1:
                 raise QuotaExhaustedError(
