@@ -1202,6 +1202,7 @@ def operating_source(journal, request):
     from app.models.development_validation import FileChange
     from app.models.operational_authorization import (
         ApproveOperatingSourceValidation,
+        OperatingHyperVLimits,
         RuntimeGrantIntent,
         RuntimeGrantLimits,
         RuntimeGrantRequest,
@@ -1248,6 +1249,16 @@ def operating_source(journal, request):
             ),
         }
     )
+    if getattr(request, "param", None) == "hyperv":
+        policy = policy.model_copy(
+            update={
+                "hyper_v": OperatingHyperVLimits(
+                    vm_id="12345678-1234-1234-1234-123456789abc",
+                    provisioning_sha256="5" * 64,
+                    source_image_max_bytes=4096,
+                ),
+            }
+        )
     approved = trust.authorization.approve(operator, policy_request(policy))
     readback = trust.authorization.accept_readback(operator, signed_readback(trust, approved))
     intent = RuntimeGrantIntent(
@@ -1276,6 +1287,56 @@ def operating_source(journal, request):
         journal_request,
         grant_request,
     )
+
+
+@pytest.mark.parametrize("operating_source", ["hyperv"], indirect=True)
+def test_operating_hyperv_scope_pins_host_enrollment_vm_limits_and_source(operating_source):
+    from uuid import UUID
+
+    from app.models.hyper_v_control import HyperVBinding
+    from app.operating_hyperv import require_operating_hyperv
+
+    delegated, actor, _, workspace_id, approval, request, _ = operating_source
+    journal = delegated.journal
+    decision = delegated.approve(actor, workspace_id, approval)
+    protected = request.model_copy(
+        update={
+            "approval_id": decision.approval_id,
+            "expected_plan_hash": decision.plan.execution_plan_hash,
+        }
+    )
+    binding = HyperVBinding(
+        host_identity="host-1",
+        host_machine_guid="12345678-1234-1234-1234-123456789abd",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        ownership_digest="a" * 64,
+        provisioning_digest="5" * 64,
+        capsule_digest="b" * 64,
+    )
+    with journal.repository.leases._write() as session:
+        journal._fence(actor, workspace_id, protected, session)
+        require_operating_hyperv(
+            journal,
+            session,
+            protected,
+            binding,
+            enrollment_sha256="b" * 64,
+            image_byte_count=4096,
+        )
+        for change in (
+            {"host_identity": "other-host"},
+            {"vm_id": UUID("12345678-1234-1234-1234-123456789abe")},
+            {"provisioning_digest": "9" * 64},
+        ):
+            with pytest.raises(DomainError) as denied:
+                require_operating_hyperv(
+                    journal, session, protected, binding.model_copy(update=change)
+                )
+            assert denied.value.code == "OPERATING_HYPERV_SCOPE_DENIED"
+        for changed_limit in ({"enrollment_sha256": "9" * 64}, {"image_byte_count": 4097}):
+            with pytest.raises(DomainError) as denied:
+                require_operating_hyperv(journal, session, protected, binding, **changed_limit)
+            assert denied.value.code == "OPERATING_HYPERV_SCOPE_DENIED"
 
 
 def test_operating_source_decision_is_durable_and_survives_runtime_renewal(operating_source):

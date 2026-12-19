@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import AwareDatetime, Field, field_validator, model_serializer, model_validator
 
@@ -48,6 +49,19 @@ class WorkspaceTarget(Contract):
 class RuntimeGrantLimits(Contract):
     lifetime_seconds: int = Field(ge=1, le=300, strict=True)
     maximum_renewals: int = Field(ge=0, le=16, strict=True)
+
+
+class OperatingHyperVLimits(Contract):
+    vm_id: UUID
+    provisioning_sha256: Digest
+    source_image_max_bytes: int = Field(ge=1, le=140_000_000, strict=True)
+
+    @field_validator("vm_id")
+    @classmethod
+    def nonzero_vm(cls, value):
+        if not value.int:
+            raise ValueError("a specific enrolled VM is required")
+        return value
 
 
 class SourceValidationLimits(Contract):
@@ -114,6 +128,7 @@ class OperatingPolicy(Contract):
     additional_targets: tuple[WorkspaceTarget, ...] = Field(default=(), max_length=7)
     runtime_grants: RuntimeGrantLimits | None = None
     source_validation: SourceValidationLimits | None = None
+    hyper_v: OperatingHyperVLimits | None = None
     artifacts: ArtifactMeasurement
     verifier_trust_sha256: Digest
     starts_at: AwareDatetime
@@ -128,6 +143,8 @@ class OperatingPolicy(Contract):
             raise ValueError("each task may appear only once in the policy")
         if self.source_validation is not None and self.runtime_grants is None:
             raise ValueError("source validation requires an explicit runtime grant scope")
+        if self.hyper_v is not None and self.source_validation is None:
+            raise ValueError("Hyper-V requires an explicit protected source validation scope")
         return self
 
     @model_serializer(mode="wrap")
@@ -139,6 +156,8 @@ class OperatingPolicy(Contract):
             payload.pop("runtime_grants", None)
         if self.source_validation is None:
             payload.pop("source_validation", None)
+        if self.hyper_v is None:
+            payload.pop("hyper_v", None)
         return payload
 
     def targets(self):

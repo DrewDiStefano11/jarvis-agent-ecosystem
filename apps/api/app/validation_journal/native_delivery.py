@@ -15,6 +15,7 @@ from app.development_validation.planner import digest
 from app.models.agent_runtime import RecordCheckpointCommand
 from app.models.native_delivery import NativeDeliveryEntry, NativeDeliveryIntent
 from app.models.validation_cleanup import StorageRegistration
+from app.operating_hyperv import require_operating_hyperv
 from app.validation_journal.reducer import ZERO_DIGEST, fold
 from app.validation_journal.service import fail
 from app.validation_runner.isolation import verify_capsule
@@ -104,6 +105,13 @@ class NativeDeliveryJournal:
         ):
             fail("DELIVERY_AUTHORITY_CHANGED", "Native delivery source or owner changed.")
         self.native_verifier(intent.registration, session)
+        require_operating_hyperv(
+            self.service,
+            session,
+            self.request,
+            intent.registration.binding,
+            image_byte_count=intent.image_byte_count,
+        )
         return row, snapshot
 
     def _append(self, session, intent, kind, *, observation_digest=None):
