@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from datetime import UTC, datetime
 from math import isfinite
 from uuid import uuid4
 
@@ -13,9 +14,12 @@ from app.model_providers.contracts import validate_safe_identifier
 from app.model_providers.free_endpoints import MANUAL_ONLY_ENDPOINTS
 from app.models.provider_configuration import (
     HostedIntegration,
+    OpenRouterDailyQuotaObservation,
     ProviderIntegrationView,
     ProviderMetadataView,
 )
+
+_METADATA_TIMEOUT_SECONDS = 8
 
 _CATALOG_ENDPOINTS = {
     "groq": "https://api.groq.com/openai/v1/models",
@@ -174,10 +178,31 @@ async def _catalog(client, credential, endpoint, integration):
     return "catalog_confirmed", sorted(set(models)), not (cohere and payload.get("next_page_token"))
 
 
-async def _openrouter_metadata(client, credential, selected_model, recheck):
-    status, account = await _metadata_response(
-        client, credential, "https://openrouter.ai/api/v1/key"
+def _openrouter_daily_quota(account, started_at, observed_at):
+    quota = account.get("free_model_daily_requests")
+    if not isinstance(quota, dict) or started_at.date() != observed_at.date():
+        return None
+    used, limit, remaining = (quota.get(field) for field in ("used", "limit", "remaining"))
+    if (
+        any(type(value) is not int for value in (used, limit, remaining))
+        or not 0 <= used <= 1_000_000
+        or not 0 < limit <= 1_000_000
+        or remaining != max(0, limit - used)
+    ):
+        return None
+    return OpenRouterDailyQuotaObservation(
+        limit=limit, remaining=remaining, observed_at=observed_at
     )
+
+
+async def _openrouter_metadata(client, credential, selected_model, recheck):
+    deadline = asyncio.get_running_loop().time() + _METADATA_TIMEOUT_SECONDS
+    started_at = datetime.now(UTC)
+    async with asyncio.timeout_at(deadline):
+        status, account = await _metadata_response(
+            client, credential, "https://openrouter.ai/api/v1/key"
+        )
+    observed_at = datetime.now(UTC)
     if status != "ok":
         return {
             "state": "unavailable" if status == "not_found" else status,
@@ -192,16 +217,21 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
     if type(usage) in (int, float) and 0 <= usage <= 10**12 and isfinite(usage):
         result["provider_key_usage_usd"] = usage
 
+    quota = _openrouter_daily_quota(account, started_at, observed_at)
+    if quota is not None:
+        result["openrouter_daily_quota"] = quota
+
     if not selected_model:
         recheck()
         try:
-            state, models, _ = await _catalog(
-                client,
-                credential,
-                "https://openrouter.ai/api/v1/models?output_modalities=text&max_price=0",
-                "openrouter",
-            )
-        except httpx.HTTPError:
+            async with asyncio.timeout_at(deadline):
+                state, models, _ = await _catalog(
+                    client,
+                    credential,
+                    "https://openrouter.ai/api/v1/models?output_modalities=text&max_price=0",
+                    "openrouter",
+                )
+        except (httpx.HTTPError, TimeoutError):
             return result
         except (ValueError, RecursionError):
             return {**result, "state": "invalid_catalog"}
@@ -219,10 +249,11 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
         return result
     recheck()
     try:
-        status, model = await _metadata_response(
-            client, credential, f"https://openrouter.ai/api/v1/model/{selected_model}"
-        )
-    except httpx.HTTPError:
+        async with asyncio.timeout_at(deadline):
+            status, model = await _metadata_response(
+                client, credential, f"https://openrouter.ai/api/v1/model/{selected_model}"
+            )
+    except (httpx.HTTPError, TimeoutError):
         return result
     except (ValueError, RecursionError):
         return {**result, "state": "invalid_catalog"}
@@ -281,7 +312,7 @@ async def check_profile_metadata(service, actor, name, revision, *, client=None)
     if owned:
         client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5)
     try:
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(None if is_openrouter else _METADATA_TIMEOUT_SECONDS):
             recheck()
             try:
                 if is_openrouter:
@@ -337,6 +368,11 @@ async def check_profile_metadata(service, actor, name, revision, *, client=None)
                 "profileRevision": revision,
                 "status": result.state,
                 "modelCount": len(result.models),
+                **(
+                    {"openRouterDailyQuota": result.openrouter_daily_quota.model_dump(mode="json")}
+                    if result.openrouter_daily_quota is not None
+                    else {}
+                ),
             },
         )
     service.app.state.repository.refresh_event_cursor()
