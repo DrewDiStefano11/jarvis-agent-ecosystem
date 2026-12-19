@@ -34,6 +34,7 @@ from app.model_evaluation.runner import (
     EvalFailureCode,
     EvaluationBounds,
     run_evaluation,
+    score_expectations,
 )
 from app.model_providers.contracts import ModelExecutionRequest, ModelExecutionResponse
 
@@ -68,6 +69,30 @@ async def test_every_adversarial_output_fails_its_case() -> None:
             if report.metrics["case_pass_rate"] != 0.0:
                 failures.append(f"{case.case_id}/{name}")
     assert failures == []
+
+
+@pytest.mark.parametrize(
+    ("replacement", "expected"),
+    [
+        ('    """Check whether a key exists."""\n    return key in mapping\n', EvalFailureCode.OK),
+        (
+            '    """Check whether a key exists."""\n    return bool(mapping.get(key))\n',
+            EvalFailureCode.EXPECTATION_FAILED,
+        ),
+        (
+            '    """Check whether a key exists."""\n    return key in mapping\n\nmarker = 1\n',
+            EvalFailureCode.EXPECTATION_FAILED,
+        ),
+    ],
+)
+def test_new_key_helper_allows_a_docstring_without_changing_the_edit_contract(
+    replacement: str, expected: EvalFailureCode
+) -> None:
+    case = case_by_id("coding-add-key-helper")
+    proposal = json.loads(case.reference_output)
+    edit = proposal["files"][0]
+    edit["text"] = "def contains_key(mapping, key):\n" + replacement
+    assert score_expectations(case.expectations, json.dumps(proposal))[1] == expected
 
 
 async def test_repair_path_recovers_and_is_measured() -> None:

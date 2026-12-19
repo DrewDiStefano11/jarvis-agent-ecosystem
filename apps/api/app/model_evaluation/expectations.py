@@ -177,6 +177,7 @@ class ExpectDevelopmentEdit(Expectation):
     path: str = ""
     before_digest: str | None = None
     alternatives: tuple[str, ...] = ()
+    allow_new_function_docstring: bool = False
 
     def check(self, content: str, parsed: Any | None) -> ExpectationOutcome:
         try:
@@ -190,7 +191,19 @@ class ExpectDevelopmentEdit(Expectation):
                 or edit.text is None
             ):
                 return ExpectationOutcome(False, "edit differs from the exact fixture scope")
-            observed = ast.dump(ast.parse(edit.text))
+            module = ast.parse(edit.text)
+            if (
+                self.allow_new_function_docstring
+                and edit.operation == "add"
+                and len(module.body) == 1
+            ):
+                function = module.body[0]
+                if (
+                    isinstance(function, ast.FunctionDef)
+                    and ast.get_docstring(function) is not None
+                ):
+                    del function.body[0]
+            observed = ast.dump(module)
         except (ValidationError, ValueError, SyntaxError, RecursionError):
             return ExpectationOutcome(False, "malformed or out-of-scope fixture edit")
         passed = any(observed == ast.dump(ast.parse(expected)) for expected in self.alternatives)

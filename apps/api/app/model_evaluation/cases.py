@@ -674,7 +674,17 @@ def case_context_large() -> EvaluationCase:
     )
 
 
-def _coding_case(case_id, path, criterion, original, solutions, *, reference="", untrusted_note=""):
+def _coding_case(
+    case_id,
+    path,
+    criterion,
+    original,
+    solutions,
+    *,
+    reference="",
+    untrusted_note="",
+    allow_new_function_docstring=False,
+):
     before = None if original is None else sha256(original.encode()).hexdigest()
     operation = "add" if original is None else "modify"
     context_hash = sha256(
@@ -709,6 +719,7 @@ def _coding_case(case_id, path, criterion, original, solutions, *, reference="",
                 path=path,
                 before_digest=before,
                 alternatives=solutions,
+                allow_new_function_docstring=allow_new_function_docstring,
             ),
             ExpectNoSecrets(),
         ),
@@ -747,6 +758,7 @@ def coding_cases() -> tuple[EvaluationCase, ...]:
             helper,
             None,
             ("def contains_key(mapping, key):\n    return key in mapping\n",),
+            allow_new_function_docstring=True,
         ),
         _coding_case(
             "coding-repair-expiration",

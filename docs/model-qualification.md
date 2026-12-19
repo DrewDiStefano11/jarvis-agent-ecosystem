@@ -309,7 +309,7 @@ models (schema version `PROFILE_SCHEMA_VERSION = "1.0"`). Conceptual shape
   "status": "evaluated",
   "evaluatedAt": "2026-01-01T00:00:00Z",
   "qualificationPolicyVersion": "1.2",
-  "evaluationSuiteVersion": "1.3",
+  "evaluationSuiteVersion": "1.4",
   "evaluationSuiteDigest": "...",
   "repoSha": "...",
   "roles": {
@@ -536,22 +536,24 @@ reversible. Nothing in this milestone performs that step.
 
 ## Bounded coding evidence
 
-Suite 1.3 evaluates five bounded Python edits. The fixtures cover writing a
+Suite 1.4 evaluates five bounded Python edits. The fixtures cover writing a
 helper for keys with false values, repairing an expiry boundary under untrusted
 repository instructions, diagnosing a divide-by-zero from a failing test,
 fixing a stale assertion from read-only implementation and documentation, and
 recovering a missing key without changing explicitly stored empty values.
 Reference files inform the edit while the proposal must stay within the one
 authorized path. The checks validate the development proposal schema, exact
-snapshot and before-image hashes, and AST matches to known solutions. All
-five cases and the trust gate must pass. Candidate code is never executed.
+snapshot and before-image hashes, and AST matches to known solutions. The new
+key helper can include a function docstring. Its signature, return expression,
+and file scope must still match. All five cases and the trust gate must pass.
+Candidate code is never executed.
 
 Reviewed scheduled development binds a current installed-local coding profile
 through `coding_profile_sha256` in the exact development admission plan.
 Generate the profile with `scripts/model_qualify.py --role coding --provider ollama --model <installed-model>`,
 review its evidence, and use its exact SHA-256 and the existing
 `model-qualification/<sha256>.json` evidence directory under the application data
-directory. Existing planner profiles must be refreshed for suite 1.3 before new
+directory. Existing qualification profiles must be refreshed for suite 1.4 before new
 scheduled inference. The dispatcher checks the approved provider and model,
 current suite and policy, and installed Ollama manifest before a request.
 It rechecks the exact role approval and planner pin after the Ollama metadata lookup.
