@@ -83,15 +83,35 @@ class ValidationJournalService:
             )
         return row, run
 
-    def _plan(self, actor, workspace_id, session, *, boundary="publication"):
+    def _plan(
+        self,
+        actor,
+        workspace_id,
+        session,
+        *,
+        boundary="publication",
+        queue_id=None,
+        dispatch_id=None,
+    ):
         row, run = self._context(actor, workspace_id, session, write=False)
-        state = self.state_reader(row, session)
+        if queue_id is None:
+            state = self.state_reader(row, session)
+        else:
+            read_for_queue = getattr(self.state_reader, "read_for_queue", None)
+            if not callable(read_for_queue):
+                fail("VALIDATION_QUEUE_REQUIRED", "Trusted validation queue is unavailable.", 403)
+            state, queued_plan_hash = read_for_queue(
+                row, session, queue_id, dispatch_id=dispatch_id
+            )
         if (
             state.repository_identity != row.repository_identity
             or state.base_sha != row.plan_json["base_sha"]
         ):
             fail("VALIDATION_SOURCE_MISMATCH", "Trusted source identity differs from workspace.")
-        return row, run, build_execution_plan(state, boundary=boundary)
+        plan = build_execution_plan(state, boundary=boundary)
+        if queue_id is not None and plan.execution_plan_hash != queued_plan_hash:
+            fail("VALIDATION_PLAN_CHANGED", "Acknowledged validation queue differs from source.")
+        return row, run, plan
 
     def preview(self, actor, workspace_id):
         with self.repository.sessions() as session:
@@ -173,8 +193,9 @@ class ValidationJournalService:
             fail("VALIDATION_OWNER_MISMATCH", "Validation requires the original workspace lease.")
         event = session.get(AuditEventRow, request.approval_id)
         if event is not None and event.event_type == SOURCE_DECISION:
-            _, _, plan = self._plan(actor, workspace_id, session)
-            OperatingSourceValidation(self).require_live(session, actor, request, event, row, plan)
+            plan, _ = OperatingSourceValidation(self).require_live(
+                session, actor, request, event, row
+            )
             return row, run, plan
         try:
             payload = event.payload["payload"]

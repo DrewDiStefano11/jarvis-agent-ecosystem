@@ -1198,6 +1198,7 @@ def entries(app):
 
 @pytest.fixture
 def operating_source(journal, request):
+    from app.development_validation.evidence import build_execution_plan
     from app.models.development_validation import FileChange
     from app.models.operational_authorization import (
         ApproveOperatingSourceValidation,
@@ -1226,6 +1227,15 @@ def operating_source(journal, request):
     service.state_reader = lambda row, session: read_native(row, session).model_copy(
         update={"changes": (change,)}
     )
+    service.state_reader.queue_id = "b" * 64
+
+    def read_for_queue(row, session, queue_id, *, dispatch_id=None):
+        if queue_id != service.state_reader.queue_id:
+            raise DomainError("VALIDATION_QUEUE_CHANGED", "Native queue changed.", 409)
+        measured = service.state_reader(row, session)
+        return measured, build_execution_plan(measured, boundary="publication").execution_plan_hash
+
+    service.state_reader.read_for_queue = read_for_queue
     plan = service.preview(actor, workspace_id)
     policy = trust.policy.model_copy(
         update={
@@ -1316,7 +1326,9 @@ def test_operating_source_decision_is_durable_and_survives_runtime_renewal(opera
             )
 
 
-@pytest.mark.parametrize("invalid", ["plan", "lease", "stop", "revocation", "expiry", "audit"])
+@pytest.mark.parametrize(
+    "invalid", ["plan", "lease", "stop", "revocation", "expiry", "audit", "queue"]
+)
 def test_operating_source_decision_denies_invalid_authority(operating_source, invalid, monkeypatch):
     from app.models.operational_authorization import RevokeOperatingPolicy
 
@@ -1335,6 +1347,8 @@ def test_operating_source_decision_denies_invalid_authority(operating_source, in
     )
     if invalid == "lease":
         protected = protected.model_copy(update={"lease_token": "wrong-lease"})
+    elif invalid == "queue":
+        delegated.journal.state_reader.queue_id = "f" * 64
     elif invalid == "expiry":
         from app import operating_source_validation
 

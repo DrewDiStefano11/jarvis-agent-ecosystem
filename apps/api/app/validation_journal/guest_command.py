@@ -48,8 +48,8 @@ def _native_deadline(service, actor, request, expected, snapshot, session):
         ]
         if approval.event_type == SOURCE_DECISION:
             row = session.get(DevelopmentWorkspaceRow, expected.owner.workspace_id)
-            grant = OperatingSourceValidation(service).require_live(
-                session, actor, request, approval, row, snapshot.intent.plan
+            _, grant = OperatingSourceValidation(service).require_live(
+                session, actor, request, approval, row, expected_plan=snapshot.intent.plan
             )
             ends.append(grant.record.expires_at)
         run = service.repository.runtime(session, expected.owner.runtime_run_id)

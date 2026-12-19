@@ -151,8 +151,16 @@ class QueuedCommitStateReader:
         self.app = app
 
     def __call__(self, row, session):
-        actor, authority, value, request = workspace_binding(self.app, row, session)
+        actor, _, _, request = workspace_binding(self.app, row, session)
         return capture(self.app, actor, row.id, request)
+
+    def read_for_queue(self, row, session, queue_id, *, dispatch_id=None):
+        actor, _, selection, request = workspace_binding(self.app, row, session)
+        if selection.queue_id != queue_id or (
+            dispatch_id is not None and selection.dispatch_id != dispatch_id
+        ):
+            refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+        return capture(self.app, actor, row.id, request), selection.validation_execution_plan_hash
 
     @property
     def service(self):

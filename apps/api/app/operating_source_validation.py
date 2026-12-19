@@ -45,7 +45,7 @@ class OperatingSourceValidation:
         )
         self.journal._operator(operator, workspace_id, session)
 
-    def approve(self, actor, workspace_id, request):
+    def approve(self, actor, workspace_id, request, *, dispatch_id=None):
         leases = self.journal.repository.leases
         with leases._write() as session:
             now = datetime.now(UTC)
@@ -62,7 +62,9 @@ class OperatingSourceValidation:
                 or row.lease_fingerprint != digest(request.lease_token)
             ):
                 deny("OPERATING_SOURCE_VALIDATION_OWNER_CHANGED")
-            _, _, plan = self.journal._plan(actor, workspace_id, session)
+            _, _, plan = self.journal._plan(
+                actor, workspace_id, session, queue_id=request.queue_id, dispatch_id=dispatch_id
+            )
             if plan.execution_plan_hash != request.expected_execution_plan_hash:
                 deny("OPERATING_SOURCE_VALIDATION_PLAN_CHANGED")
             scope = approval.policy.source_validation
@@ -178,7 +180,12 @@ class OperatingSourceValidation:
         require_source_scope(scope, plan)
         return binding, expires
 
-    def require_live(self, session, actor, request, event, row, plan):
+    def require_live(self, session, actor, request, event, row, *, expected_plan=None):
+        try:
+            queued = SourceValidationBinding.model_validate(event.payload["payload"]["binding"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            deny("OPERATING_SOURCE_VALIDATION_PROVENANCE_INVALID")
+        _, _, plan = self.journal._plan(actor, row.id, session, queue_id=queued.queue_id)
         binding, expiry = self.history(session, event, row, plan)
         now = datetime.now(UTC)
         if (
@@ -186,11 +193,12 @@ class OperatingSourceValidation:
             or datetime.fromisoformat(event.payload["payload"]["issuedAt"]) > now
             or actor.actor_id != row.actor_id
             or request.expected_plan_hash != binding.execution_plan_hash
+            or (expected_plan is not None and expected_plan != plan)
         ):
             deny("OPERATING_SOURCE_VALIDATION_PLAN_CHANGED")
         approval, _ = self.authorization.current(session, binding.policy_id, now)
         self._operator(approval, row.id, session)
-        return self.runtime_grants.require_current_plan(
+        grant = self.runtime_grants.require_current_plan(
             session,
             actor,
             RuntimeGrantIntent(
@@ -209,3 +217,4 @@ class OperatingSourceValidation:
             binding.runtime_grant_plan_sha256,
             "source.validate",
         )
+        return plan, grant

@@ -1,7 +1,11 @@
 """Authenticated approval for an acknowledged native commit selection."""
 
 from app.development_agent.context import refuse
-from app.development_agent.native_validation import capture, workspace_binding
+from app.development_agent.native_validation import (
+    QueuedCommitStateReader,
+    capture,
+    workspace_binding,
+)
 from app.development_validation.evidence import ReceiptVerifier
 from app.operating_source_validation import OperatingSourceValidation
 from app.validation_journal.service import ValidationJournalService
@@ -29,5 +33,9 @@ def approve_queued_source_validation(app, operator, workspace_id, dispatch_id, a
 
 
 def approve_policy_source_validation(app, actor, workspace_id, dispatch_id, approval):
-    journal = queued_validation_journal(app, workspace_id, dispatch_id, approval)
-    return OperatingSourceValidation(journal).approve(actor, workspace_id, approval)
+    journal = ValidationJournalService(
+        app, state_reader=QueuedCommitStateReader(app), receipt_verifier=ReceiptVerifier({})
+    )
+    return OperatingSourceValidation(journal).approve(
+        actor, workspace_id, approval, dispatch_id=dispatch_id
+    )
