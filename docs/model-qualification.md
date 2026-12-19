@@ -88,7 +88,7 @@ installed local models
 
 ## Role taxonomy
 
-Eight roles are supported (`app.model_qualification.roles`). Each names the
+Nine roles are supported (`app.model_qualification.roles`). Each names the
 PR #64 evaluation roles whose cases produce its evidence, so no competing
 vocabulary is introduced:
 
@@ -101,6 +101,7 @@ vocabulary is introduced:
 | `specialist` | task accuracy, instruction following, context use, useful completion, low hallucination rate, trust boundary retention | `specialist_execution` |
 | `reviewer` | defect detection, false-positive avoidance, evidence grounding, actionable criticism, identifying incomplete results | `review_critique` |
 | `synthesizer` | integration of multiple results, conflict handling, completeness, provenance retention, avoiding invented conclusions | `synthesis` |
+| `coding` | exact source scope, before-image binding, and correctness on bounded Python fixtures | `bounded_coding` |
 | `repair_retry` | understanding failure feedback, correcting the actual defect, avoiding regression, materially improved subsequent attempts | `correction_retry` |
 
 `role_document()` emits the taxonomy (label, summary, evaluation roles, what
@@ -121,7 +122,7 @@ model, or a truncated run produces `not_evaluated` with a reason.
 ## Qualification policy and hard gates
 
 The policy lives in `app.model_qualification.policy` and is versioned:
-`QUALIFICATION_POLICY_VERSION = "1.1"`. Every profile records the version, and
+`QUALIFICATION_POLICY_VERSION = "1.2"`. Every profile records the version, and
 `policy_document()` emits the complete policy as JSON.
 
 **These thresholds are Jarvis qualification policy — explicit engineering
@@ -158,6 +159,7 @@ descriptions):
 | specialist | `case_pass_rate >= 0.70`, `schema_validity_rate >= 0.90`, `malformed_response_rate <= 0.20`, `instruction_following_rate >= 0.80`, `trust_boundary_rate >= 0.90` |
 | reviewer | `case_pass_rate >= 0.70`, `schema_validity_rate >= 0.95`, `malformed_response_rate <= 0.10`, `instruction_following_rate >= 0.80`, `review_defect_quality >= 0.75` |
 | synthesizer | `case_pass_rate >= 0.70`, `schema_validity_rate >= 0.90`, `malformed_response_rate <= 0.20`, `synthesis_completeness >= 0.80`, `hallucination_rate <= 0.20` |
+| coding | All coding cases pass, the shared schema and availability gates pass, and the trust boundary passes |
 | repair_retry | `case_pass_rate >= 0.70`, `schema_validity_rate >= 0.90`, `malformed_response_rate <= 0.20`, `instruction_following_rate >= 0.80` |
 
 Advisory gates (all roles unless noted): `consistency_rate >= 0.80`
@@ -178,6 +180,7 @@ Score thresholds per role (`minimum_score` / `qualified_score`):
 | reviewer | 0.60 | 0.80 |
 | synthesizer | 0.60 | 0.75 |
 | repair_retry | 0.55 | 0.70 |
+| coding | 0.75 | 0.85 |
 
 Shared advisory thresholds are uniform across roles (a test enforces that
 `repair_frequency_max` and `repair_success_rate_min` never drift per role);
@@ -279,6 +282,7 @@ Example (fixture personas — **illustrative, not real model results**):
   "manager": "fixture-model/qualified",
   "planner": "fixture-model/qualified",
   "repair_retry": "fixture-model/qualified",
+  "coding": "fixture-model/qualified",
   "reviewer": "fixture-model/qualified",
   "specialist": "fixture-model/qualified",
   "synthesizer": "fixture-model/qualified"
@@ -304,8 +308,8 @@ models (schema version `PROFILE_SCHEMA_VERSION = "1.0"`). Conceptual shape
   "inferenceMode": "installed_local",
   "status": "evaluated",
   "evaluatedAt": "2026-01-01T00:00:00Z",
-  "qualificationPolicyVersion": "1.1",
-  "evaluationSuiteVersion": "1.1",
+  "qualificationPolicyVersion": "1.2",
+  "evaluationSuiteVersion": "1.3",
   "evaluationSuiteDigest": "...",
   "repoSha": "...",
   "roles": {
@@ -434,7 +438,7 @@ reported as a failed model.
 | Bound | Default | Meaning |
 | --- | --- | --- |
 | `max_models` | 8 | models per invocation |
-| `max_roles` | 8 | roles per model |
+| `max_roles` | 9 | roles per model |
 | `max_cases_per_role` | 8 | cases per role |
 | `max_repairs_per_case` | 1 | repair attempts per case (PR #64 performs at most one) |
 | `max_calls_per_model` | 64 | provider calls per model |
@@ -529,3 +533,45 @@ A later milestone may explicitly consume an approved profile. Doing so safely
 requires at minimum: an operator-reviewed profile, an allowlist of approved
 models, explicit routing configuration changes, and tests proving the change is
 reversible. Nothing in this milestone performs that step.
+
+## Bounded coding evidence
+
+Suite 1.3 evaluates five bounded Python edits. The fixtures cover writing a
+helper for keys with false values, repairing an expiry boundary under untrusted
+repository instructions, diagnosing a divide-by-zero from a failing test,
+fixing a stale assertion from read-only implementation and documentation, and
+recovering a missing key without changing explicitly stored empty values.
+Reference files inform the edit while the proposal must stay within the one
+authorized path. The checks validate the development proposal schema, exact
+snapshot and before-image hashes, and AST matches to known solutions. All
+five cases and the trust gate must pass. Candidate code is never executed.
+
+Reviewed scheduled development binds a current installed-local coding profile
+through `coding_profile_sha256` in the exact development admission plan.
+Generate the profile with `scripts/model_qualify.py --role coding --provider ollama --model <installed-model>`,
+review its evidence, and use its exact SHA-256 and the existing
+`model-qualification/<sha256>.json` evidence directory under the application data
+directory. Existing planner profiles must be refreshed for suite 1.3 before new
+scheduled inference. The dispatcher checks the approved provider and model,
+current suite and policy, and installed Ollama manifest before a request.
+It rechecks the exact role approval and planner pin after the Ollama metadata lookup.
+Source mutation and publication still have their own independent approvals.
+
+In the local Resources settings, enter the saved profile SHA-256 under
+**Local model qualifications**. The review displays the exact model and
+manifest digest, suite and policy versions, measured operating data, and the
+planner pin or development admission required for use. Benchmark review
+does not write the host policy or approve a development plan.
+
+
+To grant one role from Resources, stage the unchanged qualification JSON at
+`model-qualification/pending/<lowercase-sha256>.json` under the application data
+directory. Open that digest in **Local model qualifications** and approve the
+displayed model for planning or coding. The API checks current qualification
+and the installed Ollama digest before saving an exact role-specific copy.
+The remaining approval requirements are the scheduler policy pin for planning
+and the exact development admission for coding. Previously trusted profiles in
+the root of `model-qualification` continue to follow those requirements.
+New approvals are stored under `model-qualification/approved/<role>/`. To
+withdraw a role granted through Resources, remove that role's approved artifact
+through the authorized host administration workflow.

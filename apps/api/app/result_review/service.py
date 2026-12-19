@@ -37,7 +37,7 @@ from app.models.context import (
     ReviewedArtifactReference,
     TrustLevel,
 )
-from app.models.domain import Artifact, CreateTaskRequest, Task
+from app.models.domain import Artifact, CreateTaskRequest, Task, TaskDependency
 from app.models.result_review import (
     RecordResultFeedback,
     ResultFeedbackHistory,
@@ -49,6 +49,10 @@ from app.models.result_review import (
 )
 from app.repositories.sqlalchemy import SqlAlchemyRepository
 from app.self_improvement.repository import ImprovementRecordRow
+from app.self_improvement.scheduled_planning import (
+    has_scheduled_review_binding,
+    is_scheduled_planning,
+)
 from app.services.task_creation import prepare_task_creation
 
 FEEDBACK_KIND = "result_feedback"
@@ -96,10 +100,6 @@ class ResultReviewService:
 
     def _position(self, session, row, command=None):
         from app.goal_planning.guards import requires_goal_review
-        from app.self_improvement.scheduled_planning import (
-            has_scheduled_review_binding,
-            is_scheduled_planning,
-        )
 
         scheduled = is_scheduled_planning(row.runtime_run_id)
 
@@ -232,6 +232,7 @@ class ResultReviewService:
                         taskUpdatedAt=utc(task_row.updated_at),
                         runVersion=snapshot.version,
                         checkpointId=snapshot.latest_checkpoint_id,
+                        canDraftDevelopment=is_scheduled_planning(row.runtime_run_id),
                     )
                 )
                 if len(items) == 100:
@@ -304,6 +305,31 @@ class ResultReviewService:
             review_id = f"review-{uuid4().hex}"
             artifact_id = f"artifact-{uuid4().hex}" if command.decision == "accept" else None
             correction = None
+            development = None
+            if command.development_request is not None:
+                if not is_scheduled_planning(row.runtime_run_id):
+                    conflict("Development handoff requires an accepted scheduled improvement plan.")
+                development = prepare_task_creation(
+                    CreateTaskRequest(
+                        title=("Develop: " + task.title)[:160],
+                        description=command.development_request.strip(),
+                        projectId=task.projectId,
+                    )
+                )
+                development.id = "task-improve-dev-" + stable_hash(row.execution_id)[:32]
+                development.parentTaskId = task.id
+                development.dependencies = [TaskDependency(taskId=task.id, type="requires")]
+                development.statusMessage = "Awaiting development approval"
+                session.add(SqlAlchemyRepository._task_row(development))
+                session.flush()
+                session.add(
+                    TaskDependencyRow(
+                        task_id=development.id,
+                        dependency_task_id=task.id,
+                        dependency_type="requires",
+                    )
+                )
+                task.childTaskIds.append(development.id)
             if command.decision == "request_changes":
                 correction = prepare_task_creation(
                     CreateTaskRequest(
@@ -328,6 +354,7 @@ class ResultReviewService:
                 resultHash=row.result_hash,
                 artifactId=artifact_id,
                 correctionTaskId=None if correction is None else correction.id,
+                developmentTaskId=None if development is None else development.id,
                 reviewedAt=now,
             )
             review = ResultReviewRow(
@@ -418,8 +445,19 @@ class ResultReviewService:
                     "decision": command.decision,
                     "artifactId": artifact_id,
                     "correctionTaskId": receipt.correctionTaskId,
+                    **({"developmentTaskId": development.id} if development else {}),
                 },
             )
+            if development is not None:
+                self.task_leases._add_event(
+                    session,
+                    "task.created",
+                    "Created operator-requested development draft",
+                    task_id=development.id,
+                    new="queued",
+                    actor_identity_id=actor_id,
+                    payload={"task": development.model_dump(mode="json")},
+                )
             if correction is not None:
                 self.task_leases._add_event(
                     session,
