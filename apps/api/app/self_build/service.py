@@ -28,35 +28,35 @@ class WorkspaceService:
     def authorize(self, actor, task_id, session, *, write=False):
         self.runtime_authorizer.authorize_task(actor, "read", task_id=task_id, session=session)
         if write:
-            if session.bind is None or session.bind.dialect.name != "sqlite":
-                raise DomainError(
-                    "SELF_BUILD_DATABASE_UNSUPPORTED",
-                    "Workspace mutation requires SQLite transaction fencing.",
-                    409,
-                )
             self.runtime_authorizer.authorize_task(actor, "claim", task_id=task_id, session=session)
-            if not self.settings.self_build_enabled:
-                raise DomainError("SELF_BUILD_DISABLED", "Self-Build is disabled.", 409)
-            decision = self.identity.check_permission_resource_access(
-                actor.actor_id,
-                "self_build.workspace",
-                "task",
-                task_id,
-                session=session,
+            self._authorize_workspace_effect(actor, task_id, session)
+
+    def _authorize_workspace_effect(self, actor, task_id, session):
+        if session.bind is None or session.bind.dialect.name != "sqlite":
+            raise DomainError(
+                "SELF_BUILD_DATABASE_UNSUPPORTED",
+                "Workspace mutation requires SQLite transaction fencing.",
+                409,
             )
-            if not decision.allowed:
-                raise DomainError(
-                    "SELF_BUILD_PERMISSION_DENIED", "Workspace mutation is denied.", 403
-                )
-            state = session.get(SystemStateRow, 1)
-            if state is None or state.emergency_stop:
-                raise DomainError(
-                    "EMERGENCY_STOP_ACTIVE", "Emergency stop blocks workspace mutation.", 423
-                )
+        if not self.settings.self_build_enabled:
+            raise DomainError("SELF_BUILD_DISABLED", "Self-Build is disabled.", 409)
+        decision = self.identity.check_permission_resource_access(
+            actor.actor_id, "self_build.workspace", "task", task_id, session=session
+        )
+        if not decision.allowed:
+            raise DomainError("SELF_BUILD_PERMISSION_DENIED", "Workspace mutation is denied.", 403)
+        state = session.get(SystemStateRow, 1)
+        if state is None or state.emergency_stop:
+            raise DomainError(
+                "EMERGENCY_STOP_ACTIVE", "Emergency stop blocks workspace mutation.", 423
+            )
 
     def plan_in_session(self, actor, intent, session):
         run = self.repository.runtime(session, intent.runtime_run_id)
         self.authorize(actor, run.task_id, session)
+        return self._workspace_plan(intent, run)
+
+    def _workspace_plan(self, intent, run):
         policy = self.policies.get(intent.repository_id)
         key = digest(["development-workspace-v1", policy.repository_identity, run.run_id])[:32]
         payload = dict(
@@ -162,14 +162,22 @@ class WorkspaceService:
     def reserve_under_policy(self, actor, request):
         return self._reserve(actor, request, policy_authorization=True)
 
-    def _reservation_context(self, actor, request, session):
-        plan = self.plan_in_session(actor, request, session)
-        self.authorize(actor, plan.task_id, session, write=True)
+    def _reservation_context(self, actor, request, session, *, policy_authorization=False):
+        run = self.repository.runtime(session, request.runtime_run_id)
+        grant_id = request.runtime_grant_id if policy_authorization else None
+        if grant_id is None:
+            self.authorize(actor, run.task_id, session, write=True)
+        else:
+            self.app.state.operating_runtime_grants.require(
+                session, actor, request, grant_id, "workspace.reserve"
+            )
+            self._authorize_workspace_effect(actor, run.task_id, session)
+        plan = self._workspace_plan(request, run)
         if plan.plan_hash != request.expected_plan_hash:
             raise DomainError(
                 "SELF_BUILD_PLAN_CHANGED", "Approve the exact current workspace plan.", 409
             )
-        return plan, self.repository.runtime(session, plan.runtime_run_id)
+        return plan, run
 
     def _reservation_owner(self, request, plan, run, session, now):
         task = session.get(TaskRow, plan.task_id)
@@ -199,7 +207,9 @@ class WorkspaceService:
 
     def evaluate_policy_reservation(self, actor, request):
         with self.repository.sessions() as session:
-            plan, run = self._reservation_context(actor, request, session)
+            plan, run = self._reservation_context(
+                actor, request, session, policy_authorization=True
+            )
             self._policy_actor(actor, run)
             now = datetime.now(UTC)
             self._reservation_owner(request, plan, run, session, now)
@@ -210,7 +220,9 @@ class WorkspaceService:
 
     def _reserve(self, actor, request, *, policy_authorization):
         with self.repository.leases._write() as session:
-            plan, run = self._reservation_context(actor, request, session)
+            plan, run = self._reservation_context(
+                actor, request, session, policy_authorization=policy_authorization
+            )
             if not policy_authorization:
                 self.require_approval(actor, request, plan, run, session)
                 approval_id = request.approval_id
@@ -228,6 +240,10 @@ class WorkspaceService:
                     "SELF_BUILD_WORKSPACE_CONFLICT",
                     "The generated namespace already belongs to another reservation.",
                     409,
+                )
+            if policy_authorization and request.runtime_grant_id is not None:
+                self.app.state.operating_runtime_grants.require(
+                    session, actor, request, request.runtime_grant_id, "workspace.reserve"
                 )
             if row is not None:
                 existing = self.repository.contract(row)

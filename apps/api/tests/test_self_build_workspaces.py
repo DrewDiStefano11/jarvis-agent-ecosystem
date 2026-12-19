@@ -149,9 +149,14 @@ def workspace(tmp_path, request):
         actor_id, AssignPermissionRequest(effect="allow", **scope)
     )
     runtime = app.state.agent_runtime_service
+    specification = make_spec(agent_id=actor_id, task_id=task_id)
+    if getattr(request, "param", None) == "delegated_runtime":
+        specification = specification.model_copy(
+            update={"deadline": datetime.now(UTC) + timedelta(hours=2)}
+        )
     runtime.handle_authorized(
         CreateAgentRunCommand(
-            specification=make_spec(agent_id=actor_id, task_id=task_id),
+            specification=specification,
             command_id="create",
             expected_run_version=0,
             timestamp=ts(0),
