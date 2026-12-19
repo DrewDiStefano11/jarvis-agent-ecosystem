@@ -28,11 +28,16 @@ class ImprovementSchedulePolicy(Contract):
     auto_admit: bool = False
     queue_planning: bool = False
     planner_profile_sha256: Digest | None = None
+    planner_profile_pool: tuple[Digest, ...] = Field(default=(), max_length=4)
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32, strict=True)
     maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
 
     @model_validator(mode="after")
     def activation(self):
+        if self.planner_profile_pool and self.planner_profile_sha256 is not None:
+            raise ValueError("Choose one pinned planner profile or a planner profile pool")
+        if len(set(self.planner_profile_pool)) != len(self.planner_profile_pool):
+            raise ValueError("Planner profile pool pins must be distinct")
         if self.queue_planning and not (self.enabled and self.auto_admit):
             raise ValueError("Scheduled planning requires enabled automatic admission")
         if self.enabled and (

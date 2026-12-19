@@ -221,7 +221,7 @@ async def _lifespan(app: FastAPI):
         if scheduler.policy.queue_planning:
             from app.self_improvement.scheduled_planning import queue_scheduled_planning
 
-            queue_scheduled_planning(app, scheduler)
+            await queue_scheduled_planning(app, scheduler)
 
     async def tick_publication_watch() -> None:
         pending = asyncio.create_task(

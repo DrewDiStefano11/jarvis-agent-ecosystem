@@ -1093,10 +1093,10 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
     run_id = RUN_PREFIX + result.task_id
     runtime = app.state.agent_runtime_service
     with pytest.raises(DomainError) as missing_profile:
-        queue_scheduled_planning(app, scheduler)
+        await queue_scheduled_planning(app, scheduler)
     assert missing_profile.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
     profile_file.write_bytes(data)
-    queue_scheduled_planning(app, scheduler)
+    await queue_scheduled_planning(app, scheduler)
     assert runtime.repository.load_run(run_id) is None  # Scheduler grants alone are insufficient.
     assert configure_task_actor(app, result.task_id, actor.stable_key) == actor.actor_id
 
@@ -1109,15 +1109,15 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
 
     monkeypatch.setattr(runtime, "handle_authorized", interrupt)
     with pytest.raises(OSError, match="interrupted after creation"):
-        queue_scheduled_planning(app, scheduler)
+        await queue_scheduled_planning(app, scheduler)
     assert runtime.repository.load_run(run_id).state == "created"
 
     monkeypatch.setattr(runtime, "handle_authorized", handle)
     await scheduler.tick(now)
-    queue_scheduled_planning(app, scheduler)
+    await queue_scheduled_planning(app, scheduler)
     queued = runtime.repository.load_run(run_id)
     assert queued.state == "queued"
-    queue_scheduled_planning(app, scheduler)
+    await queue_scheduled_planning(app, scheduler)
     assert runtime.repository.load_run(run_id).version == queued.version
 
     if change == "disabled":
@@ -1334,7 +1334,7 @@ async def accepted_scheduled_development(app, tmp_path, operator_request):
         profile_file.write_bytes(data)
         selected = await scheduler.tick()
         configure_task_actor(app, selected.task_id, planner.stable_key)
-        queue_scheduled_planning(app, scheduler)
+        await queue_scheduled_planning(app, scheduler)
         calls = []
         async with httpx.AsyncClient(
             base_url="http://127.0.0.1:9",
@@ -1450,3 +1450,149 @@ async def test_exhausted_reviewed_successor_requires_new_material_evidence(
         assert len(reconstructed.backlog.backlog.entries()) == 2
     finally:
         app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unavailable", "drift"),
+    [
+        ("manifest", False),
+        ("manifest", True),
+        ("context", False),
+        ("latency", False),
+        ("reliability", False),
+    ],
+)
+async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_model(
+    schedule_app, tmp_path, monkeypatch, caplog, unavailable, drift
+):
+    import json
+    from hashlib import sha256
+
+    import httpx
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    provider, original, data = await prepare_planner_fixture(
+        app, scheduler, policy, actor, tmp_path
+    )
+    available_digest = "a" * 64
+    entries = {
+        "strongest": ("b" * 64, 1.0, "qualified"),
+        "eligible": (available_digest, 0.9, "qualified"),
+        "conditional": ("c" * 64, 1.0, "conditional"),
+        "alternate": (
+            "d" * 64,
+            0.9 if unavailable in {"latency", "reliability"} else 0.8,
+            "qualified",
+        ),
+    }
+    pins = {}
+    for model, (manifest, score, verdict) in entries.items():
+        profile = json.loads(data)
+        profile["model"] = model
+        profile["run"]["local_model_digest"] = manifest
+        profile["roles"]["planner"].update(score=score, qualification=verdict)
+        evidence = profile["roles"]["planner"]["evidence"]
+        evidence["metrics"]["case_pass_rate"] = (
+            0.95 if unavailable == "reliability" and model == "alternate" else 1
+        )
+        evidence["operational"]["latency_ms_p95"] = (
+            50 if ((model == "eligible") == (unavailable != "reliability")) else 100
+        )
+        contents = json.dumps(profile).encode()
+        pin = sha256(contents).hexdigest()
+        original.with_name(f"{pin}.json").write_bytes(contents)
+        pins[model] = pin
+
+    scheduler.policy = scheduler.policy.model_copy(
+        update={"planner_profile_sha256": None, "planner_profile_pool": tuple(pins.values())}
+    )
+    app.state.settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    if unavailable == "context":
+        from app.self_improvement import scheduled_planning
+
+        validate = scheduled_planning.validate_direct_assembly
+
+        def bounded_context(assembly, models):
+            if models == ("strongest",):
+                raise ValueError("Simulated candidate-specific context limit")
+            return validate(assembly, models)
+
+        monkeypatch.setattr(scheduled_planning, "validate_direct_assembly", bounded_context)
+
+    scheduled = await scheduler.tick()
+    assert configure_task_actor(app, scheduled.task_id, actor.stable_key) == actor.actor_id
+    runtime = app.state.agent_runtime_service
+    run_id = RUN_PREFIX + scheduled.task_id
+    catalog = []
+    calls = []
+    inference = planner_fixture_transport(calls)
+
+    def transport(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": catalog})
+        assert json.loads(request.content)["model"] == "eligible"
+        response = inference(request)
+        return httpx.Response(200, json=response.json() | {"model": "eligible"})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9", transport=httpx.MockTransport(transport)
+    ) as client:
+        provider._client = client
+        await queue_scheduled_planning(app, scheduler)
+        assert runtime.repository.load_run(run_id) is None
+        assert "error_code=SCHEDULED_PLANNING_UNAVAILABLE" in caplog.text
+
+        catalog.extend(
+            [
+                {"name": "strongest", "digest": ("b" if unavailable == "context" else "e") * 64},
+                {"name": "eligible", "digest": available_digest},
+                {"name": "conditional", "digest": "c" * 64},
+                {"name": "alternate", "digest": "d" * 64},
+            ]
+        )
+        await queue_scheduled_planning(app, scheduler)
+        queued = runtime.repository.load_run(run_id)
+        assert queued.state == "queued"
+        request = queued.specification.autonomous_execution
+        assert request.model_name == "eligible"
+        assert request.planner_profile_sha256 == pins["eligible"]
+
+        if drift:
+            # The best original candidate now works, but the selected one has
+            # changed. There must be no post-approval switch to either backup.
+            catalog[0]["digest"] = "b" * 64
+            catalog[1]["digest"] = "e" * 64
+        await queue_scheduled_planning(app, scheduler)
+        assert runtime.repository.load_run(run_id) == queued
+        worker = app.state.task_leases.register_worker("pool-fixture", "pool-fixture", 60)
+        result = await app.state.autonomous_worker_service.run_once(
+            worker.id, task_id=scheduled.task_id
+        )
+
+    if drift:
+        assert calls == []
+        assert result.requestCount == 0
+        assert result.failureCode == "scheduled_planner_not_qualified"
+    else:
+        assert len(calls) == 1
+        assert result.stage == "human_review_required"
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "too_many", "ambiguous"])
+def test_planner_profile_pool_is_explicit_and_bounded(invalid):
+    from pydantic import ValidationError
+
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+
+    pins = [sha256_pin * 64 for sha256_pin in "abcde"]
+    updates = {
+        "duplicate": {"planner_profile_pool": [pins[0], pins[0]]},
+        "too_many": {"planner_profile_pool": pins},
+        "ambiguous": {"planner_profile_pool": pins[:2], "planner_profile_sha256": pins[0]},
+    }
+    with pytest.raises(ValidationError):
+        ImprovementSchedulePolicy(**updates[invalid])

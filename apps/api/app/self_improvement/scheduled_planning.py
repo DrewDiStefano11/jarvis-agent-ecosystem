@@ -11,7 +11,11 @@ from app.core.errors import DomainError
 from app.db.models import AgentRuntimeRunRow, TaskRow
 from app.goal_planning.guards import task_input_hash
 from app.model_providers.ollama import OllamaProvider
-from app.model_qualification.scheduled_routing import load_qualified_planner
+from app.model_qualification.scheduled_routing import (
+    load_qualified_planner,
+    planner_unavailable,
+    ranked_installed_planners,
+)
 from app.models.agent_runtime import (
     AgentRunSpecification,
     AutonomousExecutionSpecification,
@@ -124,17 +128,22 @@ def _candidates(expected):
     )
 
 
-def queue_scheduled_planning(app, scheduler):
+async def queue_scheduled_planning(app, scheduler):
     settings = app.state.settings
     policy = settings.improvement_schedule_policy
     _require_worker(settings, policy)
     expected = policy_digest(policy)
-    profile = load_qualified_planner(settings, policy)
-    if not any(
-        type(provider) is OllamaProvider and provider.name == profile.provider and provider.is_local
-        for provider in direct_providers(app.state.model_router)
-    ):
-        raise _denied()
+    profiles = None
+    if not policy.planner_profile_pool:
+        profile = load_qualified_planner(settings, policy)
+        if not any(
+            type(provider) is OllamaProvider
+            and provider.name == profile.provider
+            and provider.is_local
+            for provider in direct_providers(app.state.model_router)
+        ):
+            raise _denied()
+        profiles = ((None, profile),)
     with scheduler.sessions() as session:
         scheduler.authorize(session, expected)
         tasks = (
@@ -150,8 +159,22 @@ def queue_scheduled_planning(app, scheduler):
     actor = runtime.authenticate_actor(policy.actor_id)
     for row in tasks:
         try:
+            current = runtime.repository.load_run(RUN_PREFIX + row.id)
+            if current is not None and current.state != "created":
+                continue
+            if current is None and profiles is None:
+                profiles = await ranked_installed_planners(
+                    settings, policy, direct_providers(app.state.model_router)
+                )
             _queue_task(
-                app, scheduler, runtime, actor, Task.model_validate(row.payload), expected, profile
+                app,
+                scheduler,
+                runtime,
+                actor,
+                Task.model_validate(row.payload),
+                expected,
+                profiles,
+                current,
             )
         except (AgentRuntimeError, DomainError, ValueError) as error:
             logging.getLogger(__name__).warning(
@@ -161,12 +184,9 @@ def queue_scheduled_planning(app, scheduler):
             )
 
 
-def _queue_task(app, scheduler, runtime, actor, task, expected, profile):
+def _queue_task(app, scheduler, runtime, actor, task, expected, profiles, current):
     settings = app.state.settings
     run_id = RUN_PREFIX + task.id
-    current = runtime.repository.load_run(run_id)
-    if current is not None and current.state != "created":
-        return
     command_time = task.createdAt
     if current is None:
         assembly = app.state.context_assembler.assemble(
@@ -187,7 +207,15 @@ def _queue_task(app, scheduler, runtime, actor, task, expected, profile):
         )
         if assembly.status != "completed":
             raise _denied()
-        validate_direct_assembly(assembly, (profile.model,))
+        for selection in profiles or ():
+            try:
+                validate_direct_assembly(assembly, (selection[1].model,))
+            except ValueError:
+                continue
+            break
+        else:
+            raise planner_unavailable()
+        profile_hash, profile = selection
         specification = AgentRunSpecification(
             run_id=run_id,
             task_id=task.id,
@@ -202,6 +230,7 @@ def _queue_task(app, scheduler, runtime, actor, task, expected, profile):
                 response_format="planning_review_json_v1",
                 provider_preference=profile.provider,
                 model_name=profile.model,
+                planner_profile_sha256=profile_hash,
                 maximum_provider_requests=1,
                 maximum_repair_calls=0,
                 maximum_output_tokens=1536,
