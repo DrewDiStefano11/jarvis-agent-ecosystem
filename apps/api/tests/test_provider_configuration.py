@@ -618,6 +618,128 @@ async def test_provider_rechecks_revocation_after_http_client_preparation():
         assert revoked
 
 
+async def test_local_qualification_review_is_exact_redacted_and_operator_scoped(
+    profile_app, tmp_path, monkeypatch
+):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.model_providers.ollama import OllamaProvider
+    from app.model_qualification.runner import run_fixture_qualification
+    from app.model_qualification.scheduled_routing import verify_planner_dispatch
+
+    app, actor = profile_app
+    monkeypatch.setattr(app.state.settings, "data_directory", str(tmp_path))
+    (fixture,) = await run_fixture_qualification(
+        personas=("fixture-model/qualified",), roles=["planner", "coding"]
+    )
+    evidence = fixture.model_dump(mode="json") | {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "inference_mode": "installed_local",
+        "warnings": [],
+        "run": {"local_model_digest": "c" * 64, "private_notes": SECRET},
+    }
+    contents = json.dumps(evidence).encode()
+    digest = sha256(contents).hexdigest()
+    folder = tmp_path / "model-qualification"
+    folder.mkdir()
+    profile = folder / f"{digest}.json"
+    profile.write_bytes(contents)
+    monkeypatch.setattr(
+        app.state.settings,
+        "improvement_schedule_json",
+        json.dumps({"planner_profile_sha256": digest}),
+    )
+    path = "/api/local-model-qualification/" + digest
+    headers = {"Origin": app.state.settings.web_origin, "X-Jarvis-Actor-Id": actor.actor_id}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        assert (await client.get(path, headers={"Origin": headers["Origin"]})).status_code == 403
+        assert (
+            await client.get(path, headers={**headers, "Forwarded": "host=untrusted.example"})
+        ).status_code == 403
+        response = await client.get(path, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert SECRET not in response.text
+        proof = response.json()["data"]
+        assert proof["profile_sha256"] == digest
+        assert proof["model_digest"] == "c" * 64
+        assert proof["roles"][0]["approval"] == "scheduler_pin"
+        assert proof["roles"][1]["approval"] == "development_admission_required"
+        assert all(role["meets_current_policy"] for role in proof["roles"])
+        profile.write_bytes(contents + b" ")
+        assert (await client.get(path, headers=headers)).status_code == 404
+        profile.unlink()
+        staged = folder / "pending"
+        staged.mkdir()
+        (staged / profile.name).write_bytes(contents)
+        model = OllamaProvider(default_model="fixture-model", execution_mode="local_only")
+        local_router = SimpleNamespace(registry={"ollama": model})
+        monkeypatch.setattr(app.state, "model_router", local_router)
+        manifest = "a" * 64
+        revoke = None
+        approved = folder / "approved" / "planner" / f"{digest}.json"
+
+        async def installed(name):
+            assert name == "fixture-model"
+            if revoke == "profile":
+                approved.unlink()
+            elif revoke == "pin":
+                app.state.settings.improvement_schedule_json = "{}"
+            return manifest
+
+        monkeypatch.setattr(model, "local_model_digest", installed)
+        grant_path = "/api/local-model-qualification/roles/approve"
+        body = {
+            "profile_sha256": digest,
+            "role": "planner",
+            "confirmation": "approve_exact_local_qualification",
+        }
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )
+        assert (
+            await client.post(grant_path, headers={"Origin": headers["Origin"]}, json=body)
+        ).status_code == 403
+        assert (await client.post(grant_path, headers=headers, json=body)).json()["error"][
+            "code"
+        ] == "LOCAL_QUALIFICATION_MODEL_CHANGED"
+        manifest = "c" * 64
+        granted = await client.post(grant_path, headers=headers, json=body)
+        assert granted.status_code == 200, granted.text
+        assert SECRET not in granted.text
+        assert granted.json()["data"]["roles"][0]["role_approved"]
+        assert not granted.json()["data"]["roles"][1]["role_approved"]
+        assert (await client.get(path, headers=headers)).json() == granted.json()
+        await verify_planner_dispatch(app.state.settings, local_router, "ollama", "fixture-model")
+        revoke = "pin"
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )
+        app.state.settings.improvement_schedule_json = json.dumps(
+            {"planner_profile_sha256": digest}
+        )
+        revoke = "profile"
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )
+        revoke = None
+        assert (await client.post(grant_path, headers=headers, json=body)).status_code == 200
+        manifest = "b" * 64
+        with pytest.raises(DomainError, match="operator-pinned"):
+            await verify_planner_dispatch(
+                app.state.settings, local_router, "ollama", "fixture-model"
+            )
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI profile persistence")
 def test_all_hosted_credentials_coexist_and_remain_ineligible(profile_app):
     from uuid import uuid4

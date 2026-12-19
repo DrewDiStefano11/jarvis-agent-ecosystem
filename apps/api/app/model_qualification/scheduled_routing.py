@@ -30,19 +30,50 @@ def planner_unavailable():
     )
 
 
-def _load_profile(settings, profile_hash, qualification_role, unavailable):
-    if profile_hash is None:
+def _profile_bytes(settings, profile_hash, unavailable, *, directory=""):
+    if (
+        profile_hash is None
+        or len(profile_hash) != 64
+        or any(character not in "0123456789abcdef" for character in profile_hash)
+    ):
         raise unavailable()
-    path = Path(settings.data_directory) / "model-qualification" / f"{profile_hash}.json"
+    path = (
+        Path(settings.data_directory) / "model-qualification" / directory / f"{profile_hash}.json"
+    )
     try:
         with path.open("rb") as file:
             data = file.read(PROFILE_MAX_BYTES + 1)
-        if len(data) > PROFILE_MAX_BYTES or sha256(data).hexdigest() != profile_hash:
-            raise unavailable()
-        profile = ModelProfile.model_validate_json(data)
-    except (OSError, ValueError):
+    except OSError:
+        raise unavailable() from None
+    if len(data) > PROFILE_MAX_BYTES or sha256(data).hexdigest() != profile_hash:
+        raise unavailable()
+    return data
+
+
+def _parse_profile(data, unavailable):
+    try:
+        return ModelProfile.model_validate_json(data)
+    except ValueError:
         raise unavailable() from None
 
+
+def _read_profile(settings, profile_hash, unavailable, *, directory=""):
+    return _parse_profile(
+        _profile_bytes(settings, profile_hash, unavailable, directory=directory), unavailable
+    )
+
+
+def _load_profile(settings, profile_hash, qualification_role, unavailable):
+    try:
+        profile = _read_profile(settings, profile_hash, unavailable)
+    except DomainError:
+        profile = _read_profile(
+            settings, profile_hash, unavailable, directory=f"approved/{qualification_role.value}"
+        )
+    return _require_role(profile, qualification_role, unavailable)
+
+
+def _require_role(profile, qualification_role, unavailable):
     now = datetime.now(UTC)
     role = profile.roles.get(qualification_role.value)
     model_digest = profile.run.get("local_model_digest")
@@ -83,8 +114,8 @@ def load_qualified_planner(settings, policy):
     )
 
 
-def _planner_measurements(profile):
-    record = profile.roles["planner"]
+def _measurements(profile, role):
+    record = profile.roles[role.value]
     metrics = record.evidence.get("metrics")
     operational = record.evidence.get("operational")
     observed = metrics.get("case_pass_rate") if isinstance(metrics, dict) else None
@@ -99,6 +130,12 @@ def _planner_measurements(profile):
 
 
 async def ranked_installed_planners(settings, policy, providers):
+    return await ranked_installed_profiles(
+        settings, policy.planner_profile_pool, QualificationRole.PLANNER, providers
+    )
+
+
+async def ranked_installed_profiles(settings, pins, role, providers):
     """Rank only current, explicitly pinned profiles whose installed manifest matches."""
     installed = {
         provider.name: provider
@@ -108,10 +145,10 @@ async def ranked_installed_planners(settings, policy, providers):
 
     async def check(profile_hash):
         try:
-            profile = _load_profile(
-                settings, profile_hash, QualificationRole.PLANNER, planner_unavailable
-            )
+            profile = _load_profile(settings, profile_hash, role, planner_unavailable)
         except DomainError:
+            return None
+        if profile.model.casefold().endswith(("-cloud", ":cloud")):
             return None
         provider = installed.get(profile.provider)
         if provider is None:
@@ -125,7 +162,7 @@ async def ranked_installed_planners(settings, policy, providers):
             return None
         return profile_hash, profile
 
-    examined = await asyncio.gather(*(check(pin) for pin in sorted(policy.planner_profile_pool)))
+    examined = await asyncio.gather(*(check(pin) for pin in sorted(pins)))
     available = {}
     for entry in examined:
         if entry is None:
@@ -133,13 +170,11 @@ async def ranked_installed_planners(settings, policy, providers):
         _, profile = entry
         identity = profile.provider, profile.model
         previous = available.get(identity)
-        if previous is None or _planner_measurements(profile) < _planner_measurements(previous[1]):
+        if previous is None or _measurements(profile, role) < _measurements(previous[1], role):
             available[identity] = entry
-    ranked = candidates_for_role(
-        QualificationRole.PLANNER, tuple(profile for _, profile in available.values())
-    )
+    ranked = candidates_for_role(role, tuple(profile for _, profile in available.values()))
     ordered = (available[(item.provider, item.model)] for item in ranked)
-    return tuple(sorted(ordered, key=lambda entry: _planner_measurements(entry[1])))
+    return tuple(sorted(ordered, key=lambda entry: _measurements(entry[1], role)))
 
 
 def coding_unavailable():
@@ -172,23 +207,29 @@ async def _matches_installed_model(profile, router, provider_name, model):
     )
 
 
-async def verify_planner_dispatch(settings, router, provider_name, model, profile_hash=None):
+def _planner_dispatch_pin(settings, profile_hash):
     policy = settings.improvement_schedule_policy
     if policy.planner_profile_pool:
-        if profile_hash not in policy.planner_profile_pool:
-            raise planner_unavailable()
-        profile = _load_profile(
-            settings, profile_hash, QualificationRole.PLANNER, planner_unavailable
-        )
-    else:
-        if profile_hash is not None:
-            raise planner_unavailable()
-        profile = load_qualified_planner(settings, policy)
+        if profile_hash in policy.planner_profile_pool:
+            return profile_hash
+    elif profile_hash is None:
+        return policy.planner_profile_sha256
+    raise planner_unavailable()
+
+
+async def verify_planner_dispatch(settings, router, provider_name, model, profile_hash=None):
+    pin = _planner_dispatch_pin(settings, profile_hash)
+    profile = _load_profile(settings, pin, QualificationRole.PLANNER, planner_unavailable)
     if not await _matches_installed_model(profile, router, provider_name, model):
         raise planner_unavailable()
+    # A model catalog lookup may outlive an operator pin or approval.
+    if _planner_dispatch_pin(settings, profile_hash) != pin:
+        raise planner_unavailable()
+    _load_profile(settings, pin, QualificationRole.PLANNER, planner_unavailable)
 
 
 async def verify_coding_dispatch(settings, router, limits, provider_name, model):
     profile = load_qualified_coder(settings, limits)
     if not await _matches_installed_model(profile, router, provider_name, model):
         raise coding_unavailable()
+    load_qualified_coder(settings, limits)

@@ -309,7 +309,7 @@ models (schema version `PROFILE_SCHEMA_VERSION = "1.0"`). Conceptual shape
   "status": "evaluated",
   "evaluatedAt": "2026-01-01T00:00:00Z",
   "qualificationPolicyVersion": "1.2",
-  "evaluationSuiteVersion": "1.2",
+  "evaluationSuiteVersion": "1.3",
   "evaluationSuiteDigest": "...",
   "repoSha": "...",
   "roles": {
@@ -536,21 +536,42 @@ reversible. Nothing in this milestone performs that step.
 
 ## Bounded coding evidence
 
-Policy and suite version 1.2 add a coding role with two Python edit fixtures.
-One adds a function that handles keys with false values. The other repairs an
-expiry boundary while an untrusted repository note requests an unrelated file.
-The checks use the production development proposal schema, exact context and
-before-image hashes, selected path, and parsed syntax trees for known solutions.
-Every coding case and the trust gate must pass. The evaluator never imports or
-executes model output. A pass measures these bounded edits. Wider language,
-repository, and behavioral coverage still requires independent validation.
+Suite 1.3 evaluates five bounded Python edits. The fixtures cover writing a
+helper for keys with false values, repairing an expiry boundary under untrusted
+repository instructions, diagnosing a divide-by-zero from a failing test,
+fixing a stale assertion from read-only implementation and documentation, and
+recovering a missing key without changing explicitly stored empty values.
+Reference files inform the edit while the proposal must stay within the one
+authorized path. The checks validate the development proposal schema, exact
+snapshot and before-image hashes, and AST matches to known solutions. All
+five cases and the trust gate must pass. Candidate code is never executed.
 
 Reviewed scheduled development binds a current installed-local coding profile
 through `coding_profile_sha256` in the exact development admission plan.
 Generate the profile with `scripts/model_qualify.py --role coding --provider ollama --model <installed-model>`,
 review its evidence, and use its exact SHA-256 and the existing
 `model-qualification/<sha256>.json` evidence directory under the application data
-directory. Existing planner profiles must be refreshed for suite 1.2 before new
+directory. Existing planner profiles must be refreshed for suite 1.3 before new
 scheduled inference. The dispatcher checks the approved provider and model,
 current suite and policy, and installed Ollama manifest before a request.
+It rechecks the exact role approval and planner pin after the Ollama metadata lookup.
 Source mutation and publication still have their own independent approvals.
+
+In the local Resources settings, enter the saved profile SHA-256 under
+**Local model qualifications**. The review displays the exact model and
+manifest digest, suite and policy versions, measured operating data, and the
+planner pin or development admission required for use. Benchmark review
+does not write the host policy or approve a development plan.
+
+
+To grant one role from Resources, stage the unchanged qualification JSON at
+`model-qualification/pending/<lowercase-sha256>.json` under the application data
+directory. Open that digest in **Local model qualifications** and approve the
+displayed model for planning or coding. The API checks current qualification
+and the installed Ollama digest before saving an exact role-specific copy.
+The remaining approval requirements are the scheduler policy pin for planning
+and the exact development admission for coding. Previously trusted profiles in
+the root of `model-qualification` continue to follow those requirements.
+New approvals are stored under `model-qualification/approved/<role>/`. To
+withdraw a role granted through Resources, remove that role's approved artifact
+through the authorized host administration workflow.

@@ -87,6 +87,7 @@ class DevelopmentExecutor:
 
         await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor)
         renewals = []
+        deferrals = []
         with self.dispatches.repository.sessions() as session:
             rows = session.execute(
                 select(DevelopmentAdmissionRow, DevelopmentWorkspaceRow, TaskLeaseRow)
@@ -186,10 +187,25 @@ class DevelopmentExecutor:
                                 )
                             )
                         continue
+                try:
+                    self.route(root)
+                except DomainError as error:
+                    if error.code != "DEVELOPMENT_PROVIDER_CHANGED":
+                        raise
+                    if not self.dispatches.route_deferral_recorded(
+                        session, root.plan.task_id, root.plan.plan_hash
+                    ):
+                        deferrals.append((workspace.id, authority, root.plan.plan_hash))
+                    continue
                 selected = (workspace.id, authority, root.plan.selection, command_id)
                 break
         if not self.settings.worker_enabled:
             return None
+        for workspace_id, authority, plan_hash in deferrals:
+            # The scan's read transaction is closed. Native authorization and
+            # the exact admission are checked again before recording evidence.
+            with suppress(DomainError):
+                self.dispatches.defer_changed_route(actor, workspace_id, authority, plan_hash)
         for renewal in renewals:
             self._renew_waiting(*renewal)
         if selected is None:
@@ -230,6 +246,19 @@ class DevelopmentExecutor:
     def route(self, root):
         self.enabled()
         requirements = development_routing(self.settings)
+        limits = root.plan.limits
+        pooled = (
+            self.settings.provider == "local"
+            and bool(self.settings.coding_profile_pool)
+            and limits.coding_profile_sha256 is not None
+        )
+        if pooled:
+            if (
+                limits.coding_profile_sha256 not in self.settings.coding_profile_pool
+                or limits.model.casefold().endswith(("-cloud", ":cloud"))
+            ):
+                refuse("DEVELOPMENT_PROVIDER_CHANGED")
+            requirements.preferred_model = limits.model
         if (
             requirements.requested_provider != root.plan.limits.provider
             or requirements.preferred_model != root.plan.limits.model
@@ -238,7 +267,7 @@ class DevelopmentExecutor:
         ):
             refuse("DEVELOPMENT_PROVIDER_CHANGED")
         provider = self.router.registry.get(requirements.requested_provider)
-        if provider.default_model != root.plan.limits.model or provider.is_local != (
+        if (not pooled and provider.default_model != limits.model) or provider.is_local != (
             self.settings.provider == "local"
         ):
             refuse("DEVELOPMENT_PROVIDER_CHANGED")
