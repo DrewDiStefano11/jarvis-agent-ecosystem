@@ -350,6 +350,11 @@ per-task scores, response times, and reported token use. Runs must share the
 same dataset and scoring versions for side-by-side comparison. Each new live
 benchmark requires its own exact zero-cost approval.
 
+Live benchmark history displays the recorded reason for invalid response
+formats. Markdown-fenced answers still fail the strict JSON checks, even when
+the JSON inside the fence would pass. The diagnostic text does not alter
+scores, version identifiers, or earlier records.
+
 Resources records each scored live benchmark case before dispatching the next.
 If the run ends early, the existing history entry retains completed cases under
 a partial result without an overall score. A run that ends before any case is

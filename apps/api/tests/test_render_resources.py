@@ -314,6 +314,24 @@ async def test_screening_reports_output_format_separately_from_task_failures():
     assert incorrect.attempts[0].result == "expectation_failed"
 
 
+async def test_screening_explains_fenced_json_without_accepting_it():
+    from app.model_evaluation.providers import ScriptedFixtureProvider
+    from app.model_evaluation.screening import score_screening_provider
+    from app.model_evaluation.screening_cases import SCREENING_CASES
+
+    case = SCREENING_CASES[0].case
+    response = '```json\n{"expression":"max(lower, min(value, upper))"}\n```'
+    provider = ScriptedFixtureProvider({case.case_id: [response]}, model_name="fenced-fixture")
+    result = await score_screening_provider(provider, (case,), 1, response_for=lambda *_: response)
+
+    attempt = result.tasks[0].attempts[0]
+    assert attempt.result == "response_format_invalid"
+    assert attempt.response == response
+    assert result.quality_percent == 0
+    assert attempt.checks[0].detail == "Return bare JSON without Markdown code fences."
+    assert not any(check.passed for check in attempt.checks)
+
+
 async def test_screening_runs_only_authorized_fixtures_and_respects_bounds(hosted):
     core, portal, _ = hosted
     async with httpx.AsyncClient(

@@ -155,6 +155,9 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
             {report.failure_categories[task.id] && <p>{report.failure_categories[task.id]?.replaceAll('_', ' ')}</p>}
             {report.result.tasks.find(item => item.task_id === task.id)?.attempts.map(attempt => <div key={attempt.repetition}>
               {attempt.result !== 'ok' && !report.failure_categories[task.id] && <p>{attempt.result.replaceAll('_', ' ')}</p>}
+              {attempt.result === 'response_format_invalid' &&
+                [...new Set(attempt.checks.filter(check => !check.passed).map(check => check.detail))]
+                  .filter(Boolean).map(detail => <p key={detail}>{detail}</p>)}
               {attempt.response !== null && <pre>{attempt.response}</pre>}
               <ul>{attempt.checks.map(check => <li key={check.name}>{check.name} · {check.passed ? 'Pass' : 'Fail'}</li>)}</ul>
             </div>)}
