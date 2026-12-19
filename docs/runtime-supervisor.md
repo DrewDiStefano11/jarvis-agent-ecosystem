@@ -245,6 +245,24 @@ The worker records a successful heartbeat before polling for work. Transient SQL
 The operator command will not kill a stale PID. Inspect `logs\supervisor.log` and Task Manager before
 manually stopping any process whose ownership cannot be proven.
 
+Run the full-size workspace recovery rehearsal on Windows from `apps\api` with the repository
+virtual environment active.
+
+```powershell
+$env:JARVIS_RUN_FULL_SIZE_REHEARSAL = '1'
+python -m pytest -q -s tests/test_full_size_workspace_recovery.py
+```
+
+The rehearsal uses temporary SQLite databases and 1,166 tracked Git files totaling about 15 MB
+in a packed repository.
+It tests concurrent heartbeats through a worker sidecar database connection at the worker's poll
+interval and renews the 120-second lease every 60 seconds. It then resumes an interrupted
+materialization under its original lease within a one-hour approval window. A separate worker-stop
+case checks that the acknowledged prefix survives and that the successor must start a new run and
+obtain independent approval for a separate reservation. Set
+`JARVIS_FULL_SIZE_STRESS_RENEWALS=1` to stress the same code with renewals approximately every
+four seconds.
+
 Limitations:
 
 - Windows auto-start is user-logon, not a machine boot service.

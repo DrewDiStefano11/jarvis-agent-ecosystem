@@ -43,10 +43,26 @@ def git_workspace(workspace, request, native_approval_window):
     git("config", "user.name", "Isolated fixture")
     git("config", "user.email", "fixture@example.invalid")
     git("config", "commit.gpgsign", "false")
-    if getattr(request, "param", None) != "empty":
-        (root / "source.py").write_text("value = 1\n")
-        git("add", "source.py")
+    inventory = getattr(request, "param", None)
+    if inventory != "empty":
+        if isinstance(inventory, int):
+            # Approximate the protected checkout's size distribution as well as its count.
+            (root / "source.py").write_bytes(b"value = 1\n")
+            larger_files = {200: 1_026_248, 400: 663_906, 600: 366_590, 800: 292_475, 1000: 260_401}
+            for index in range(1, inventory):
+                path = root / f"module-{index // 40:02}" / f"item-{index:04}.py"
+                path.parent.mkdir(exist_ok=True)
+                source = f"value = {index}\n# ".encode()
+                size = larger_files.get(index, 1024 * (3 + index % 16))
+                path.write_bytes(source + b"x" * (size - len(source) - 1) + b"\n")
+            git("add", "--all")
+        else:
+            (root / "source.py").write_text("value = 1\n")
+            git("add", "source.py")
     git("commit", "--allow-empty", "-m", "base")
+    if isinstance(inventory, int):
+        # Native checkout pins the object store on each invocation; use a packed checkout.
+        git("repack", "-ad")
     head = git("rev-parse", "HEAD")
     git("remote", "add", "origin", "https://github.com/example/jarvis.git")
     git("update-ref", "refs/remotes/origin/main", head)

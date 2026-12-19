@@ -11,7 +11,7 @@ from app.agent_runtime.errors import (
     LedgerReplayError,
     LedgerSequenceError,
 )
-from app.agent_runtime.ledger import replay_execution_ledger
+from app.agent_runtime.ledger import apply_event, replay_execution_ledger
 from app.models.agent_runtime import (
     AbandonAgentRunCommand,
     AbandonAttemptCommand,
@@ -1990,7 +1990,11 @@ def test_representative_valid_ledgers_replay_deterministically(events_builder) -
     events = events_builder()
     first = replay_execution_ledger(events)
     second = replay_execution_ledger(events)
+    projected = None
+    for event in events:
+        projected = apply_event(projected, event)
     assert first is not None and second is not None
+    assert first == projected
     assert first.snapshot == second.snapshot
     assert first.attempts == second.attempts
     assert first.checkpoints == second.checkpoints

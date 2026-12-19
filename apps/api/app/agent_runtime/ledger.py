@@ -46,6 +46,7 @@ def replay_execution_ledger(events: list[RuntimeEventEnvelope]) -> RuntimeAggreg
     if not events:
         return None
     current: RuntimeAggregate | None = None
+    checkpoint_index: dict[str, AgentRunCheckpoint] = {}
     expected_sequence = 1
     expected_version = 1
     last_timestamp = None
@@ -101,10 +102,13 @@ def replay_execution_ledger(events: list[RuntimeEventEnvelope]) -> RuntimeAggreg
                 command_id=event.command_id,
                 metadata={"state": current.snapshot.state},
             )
-        # Checkpoint payloads are validated on arrival and are unchanged by later
-        # events. Validate the full checkpoint projection once at the end.
+        # A replay owns one checkpoint index. Intermediate aggregates carry only
+        # the snapshot and attempts. Validate the checkpoint projection at the end.
         current = _apply_event(
-            current, event, validate_checkpoint_history=expected_sequence == len(events)
+            current,
+            event,
+            materialize_checkpoints=expected_sequence == len(events),
+            replay_checkpoint_index=checkpoint_index,
         )
         expected_sequence += 1
         expected_version += 1
@@ -334,14 +338,15 @@ def _validated_event_payload(event: RuntimeEventEnvelope) -> dict[str, object]:
 
 
 def apply_event(current: RuntimeAggregate | None, event: RuntimeEventEnvelope) -> RuntimeAggregate:
-    return _apply_event(current, event, validate_checkpoint_history=True)
+    return _apply_event(current, event, materialize_checkpoints=True)
 
 
 def _apply_event(
     current: RuntimeAggregate | None,
     event: RuntimeEventEnvelope,
     *,
-    validate_checkpoint_history: bool,
+    materialize_checkpoints: bool,
+    replay_checkpoint_index: dict[str, AgentRunCheckpoint] | None = None,
 ) -> RuntimeAggregate:
     if current is None:
         return _apply_run_created(event)
@@ -352,9 +357,16 @@ def _apply_event(
             command_id=event.command_id,
         )
     attempts = {attempt.attempt_id: attempt for attempt in current.attempts}
-    checkpoints = {checkpoint.checkpoint_id: checkpoint for checkpoint in current.checkpoints}
-    attempt_order = [attempt.attempt_id for attempt in current.attempts]
-    checkpoint_order = [checkpoint.checkpoint_id for checkpoint in current.checkpoints]
+    checkpoints = (
+        replay_checkpoint_index
+        if replay_checkpoint_index is not None
+        else {checkpoint.checkpoint_id: checkpoint for checkpoint in current.checkpoints}
+    )
+    checkpoint_count = (
+        len(replay_checkpoint_index)
+        if replay_checkpoint_index is not None
+        else len(current.checkpoints)
+    )
     snapshot = current.snapshot
     validated_payload = _validated_event_payload(event)
     target_state = _resolve_target_state(snapshot.state, event, validated_payload)
@@ -406,7 +418,6 @@ def _apply_event(
             attempt=attempt,
         )
         attempts[attempt.attempt_id] = attempt
-        attempt_order.append(attempt.attempt_id)
         snapshot = snapshot.model_copy(
             update={
                 "active_attempt_id": attempt.attempt_id,
@@ -654,13 +665,12 @@ def _apply_event(
         _validate_checkpoint_recorded(
             snapshot=snapshot,
             checkpoints=checkpoints,
-            checkpoint_order=checkpoint_order,
+            checkpoint_count=checkpoint_count,
             event=event,
             active_attempt=active_attempt,
             checkpoint=checkpoint,
         )
         checkpoints[checkpoint.checkpoint_id] = checkpoint
-        checkpoint_order.append(checkpoint.checkpoint_id)
         snapshot = snapshot.model_copy(
             update={
                 "latest_checkpoint_id": checkpoint.checkpoint_id,
@@ -849,7 +859,7 @@ def _apply_event(
         attempts=attempts,
         checkpoints=checkpoints,
         event=event,
-        validate_checkpoint_history=validate_checkpoint_history,
+        materialize_checkpoints=materialize_checkpoints,
     )
 
 
@@ -901,7 +911,7 @@ def _build_validated_aggregate(
     attempts: dict[str, AgentRunAttempt],
     checkpoints: dict[str, AgentRunCheckpoint],
     event: RuntimeEventEnvelope,
-    validate_checkpoint_history: bool = True,
+    materialize_checkpoints: bool = True,
 ) -> RuntimeAggregate:
     try:
         validated_snapshot = AgentRunSnapshot.model_validate(
@@ -913,15 +923,15 @@ def _build_validated_aggregate(
             )
             for attempt in sorted(attempts.values(), key=lambda item: item.attempt_number)
         )
-        ordered_checkpoints = tuple(
-            sorted(checkpoints.values(), key=lambda item: item.checkpoint_sequence)
-        )
-        if validate_checkpoint_history:
+        ordered_checkpoints: tuple[AgentRunCheckpoint, ...] = ()
+        if materialize_checkpoints:
             ordered_checkpoints = tuple(
                 AgentRunCheckpoint.model_validate(
                     checkpoint.model_dump(mode="python", round_trip=True, warnings=False)
                 )
-                for checkpoint in ordered_checkpoints
+                for checkpoint in sorted(
+                    checkpoints.values(), key=lambda item: item.checkpoint_sequence
+                )
             )
         return RuntimeAggregate(
             snapshot=validated_snapshot,
@@ -1211,7 +1221,7 @@ def _validate_checkpoint_recorded(
     *,
     snapshot: AgentRunSnapshot,
     checkpoints: dict[str, AgentRunCheckpoint],
-    checkpoint_order: list[str],
+    checkpoint_count: int,
     event: RuntimeEventEnvelope,
     active_attempt: AgentRunAttempt,
     checkpoint: AgentRunCheckpoint,
@@ -1270,7 +1280,7 @@ def _validate_checkpoint_recorded(
             attempt_id=active_attempt.attempt_id,
             command_id=event.command_id,
         )
-    expected_checkpoint_sequence = len(checkpoint_order) + 1
+    expected_checkpoint_sequence = checkpoint_count + 1
     if checkpoint.checkpoint_sequence != expected_checkpoint_sequence:
         raise LedgerReplayError(
             "Checkpoint sequences must increase by one.",

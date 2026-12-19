@@ -9,6 +9,7 @@
     "tests/test_catalog_audit.py",
     "tests/test_correction_review_guards.py",
     "tests/test_diagnostics.py",
+    "tests/test_full_size_workspace_recovery.py",
     "tests/test_local_browser_boundary.py",
     "tests/test_identity_rbac.py",
     "tests/test_model_qualification.py",
