@@ -21,7 +21,7 @@ from app.model_evaluation.expectations import (
     ExpectContainsNone,
     ExpectDefectDetection,
 )
-from app.model_evaluation.providers import EvaluationUnavailableError
+from app.model_evaluation.providers import EvaluationUnavailableError, ScriptedFixtureProvider
 from app.model_evaluation.runner import EvaluationBounds, run_evaluation
 from app.model_providers.contracts import HealthStatus, ProviderHealth
 from app.model_qualification.discovery import (
@@ -1036,6 +1036,24 @@ async def test_operational_signals_are_separate_from_quality() -> None:
     assert "latency_ms_mean" in record.evidence["operational"]
     # latency is recorded but never scored as a quality gate
     assert not [gate for gate in record.gates if "latency" in gate.metric]
+
+
+async def test_unavailable_case_is_retained_in_role_operational_evidence() -> None:
+    role = QualificationRole.PLANNER
+    cases = cases_for_role(role)
+    scripts = {case.case_id: [case.reference_output] for case in cases}
+    unavailable_case = cases[-1]
+    scripts[unavailable_case.case_id] = [TimeoutError()]
+    provider = ScriptedFixtureProvider(scripts)
+
+    report = await run_evaluation(provider, cases)
+    metrics = role_metrics(report, role)
+
+    assert metrics.unavailable_case_ids == (unavailable_case.case_id,)
+    assert metrics.metrics["case_pass_rate"] == 1.0
+    assert metrics.operational["request_count"] == len(cases)
+    assert metrics.failure_codes["timeout"] == 1
+    assert assess_role(role, metrics).qualification == QualificationLevel.NOT_EVALUATED
 
 
 async def test_recommendation_is_evidence_only() -> None:

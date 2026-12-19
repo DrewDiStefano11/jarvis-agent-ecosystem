@@ -301,11 +301,10 @@ async def run_evaluation(
             final_scored = scored
             final_code = score_code
             final_parsed_ok: bool | None = parses
-            if score_code != EvalFailureCode.OK and allow_repair:
-                if total_calls >= active_bounds.max_calls:
-                    report.stopped_early = EvalFailureCode.CALL_BUDGET_EXCEEDED.value
-                    evaluation.passed = False
-                    break
+            repair_needed = score_code != EvalFailureCode.OK and allow_repair
+            if repair_needed and total_calls >= active_bounds.max_calls:
+                report.stopped_early = EvalFailureCode.CALL_BUDGET_EXCEEDED.value
+            elif repair_needed:
                 total_calls += 1
                 repair_request = build_request(case, repetition=repetition, repair=True)
                 (
@@ -372,6 +371,8 @@ async def run_evaluation(
             record_failure(final_code)
             if final_code != EvalFailureCode.OK:
                 evaluation.passed = False
+            if report.stopped_early:
+                break
         if max(1, repetitions) > 1 and len(contents) == max(1, repetitions):
             evaluation.consistent = len(set(contents)) == 1
         report.cases.append(evaluation)

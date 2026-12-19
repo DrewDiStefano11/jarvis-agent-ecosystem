@@ -1,5 +1,7 @@
 # Remote provider verification — December 19, 2026
 
+See the [campaign follow-up](remote-model-campaign-20261219.md) for later catalog observations and anonymous Kilo measurements.
+
 This campaign used an isolated feature worktree based on `bc17ea02`. PRs #208, #212, #213, #221 and #223 were already merged. Tests used separate temporary SQLite files and in-process HTTP transports for credential fixtures. Live diagnostics ran as bounded client processes on public provider endpoints without starting a JARVIS service.
 
 ## Account and catalog checks
