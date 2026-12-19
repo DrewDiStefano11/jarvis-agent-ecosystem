@@ -439,6 +439,93 @@ async def test_cost_cap_ambiguous_failure_cannot_fall_back() -> None:
     assert second.execute_calls == []
 
 
+@pytest.mark.parametrize(
+    ("maximum_fallbacks", "allow_quota_fallback"), [(0, True), (1, False), (1, True)]
+)
+async def test_exhausted_shared_quota_does_not_consume_local_fallback(
+    maximum_fallbacks: int, allow_quota_fallback: bool
+):
+    remaining = True
+
+    class SharedQuotaProvider(FakeProvider):
+        def free_eligible(self, model):
+            return remaining and model == self.default_model
+
+        async def execute(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
+            nonlocal remaining
+            remaining = False
+            return await super().execute(request)
+
+    primary = SharedQuotaProvider(
+        "primary",
+        local=False,
+        results=[QuotaExhaustedError("shared quota exhausted", provider="primary")],
+    )
+    sibling = SharedQuotaProvider("sibling", local=False)
+    local = FakeProvider("local")
+    router = _router(primary, sibling, local)
+    options = {
+        "request": ModelExecutionRequest(prompt="bounded fixture"),
+        "requirements": RoutingRequirements(
+            requested_provider="primary",
+            allow_remote=True,
+            allow_fallback=True,
+            allow_quota_fallback=allow_quota_fallback,
+            maximum_fallbacks=maximum_fallbacks,
+        ),
+        "budget": TaskBudget(maximum_requests=1 + maximum_fallbacks),
+    }
+
+    if maximum_fallbacks and allow_quota_fallback:
+        result = await router.execute(**options)
+        assert result.model == local.default_model
+        assert result.routing_metadata["fallback_count"] == 1
+        assert result.routing_metadata["attempted_providers"] == ["primary", "local"]
+        assert local.execute_calls == [local.default_model]
+    else:
+        with pytest.raises(QuotaExhaustedError):
+            await router.execute(**options)
+        assert local.execute_calls == []
+    assert primary.execute_calls == [primary.default_model]
+    assert sibling.execute_calls == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "allow_fallback"), [(False, False), (True, False), (True, True)]
+)
+async def test_primary_quota_recheck_respects_fallback_bound(requested: bool, allow_fallback: bool):
+    eligibility = iter((True, False))
+
+    class ExpiringProvider(FakeProvider):
+        def free_eligible(self, model):
+            return next(eligibility)
+
+    primary = ExpiringProvider("primary", local=False)
+    local = FakeProvider("local")
+    router = _router(primary, local)
+    options = {
+        "request": ModelExecutionRequest(prompt="bounded fixture"),
+        "requirements": RoutingRequirements(
+            requested_provider="primary" if requested else None,
+            prefer_local=False,
+            allow_remote=True,
+            allow_fallback=allow_fallback,
+            maximum_fallbacks=int(allow_fallback),
+        ),
+        "budget": TaskBudget(maximum_requests=1),
+    }
+
+    if allow_fallback:
+        result = await router.execute(**options)
+        assert result.routing_metadata["fallback_count"] == 1
+        assert local.execute_calls == [local.default_model]
+    else:
+        with pytest.raises(QuotaExhaustedError):
+            await router.execute(**options)
+        assert local.execute_calls == []
+    assert primary.execute_calls == []
+
+
 @pytest.mark.asyncio
 async def test_exact_bounded_fallback_uses_each_provider_default_model() -> None:
     first = FakeProvider(

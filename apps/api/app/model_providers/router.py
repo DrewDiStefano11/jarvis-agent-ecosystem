@@ -202,34 +202,28 @@ class ModelRouter:
                     "no verified free capacity; pause until allowance is verified"
                 )
             raise UnknownProviderError("no healthy provider satisfies the routing requirements")
-        fallback_offset = 0
-        maximum_candidates = 1
-        if requirements.requested_provider and requirements.allow_fallback:
-            requested_is_eligible = (
-                bool(candidates) and candidates[0].name == requirements.requested_provider
-            )
-            if requested_is_eligible:
-                maximum_candidates += requirements.maximum_fallbacks
-            else:
-                maximum_candidates = requirements.maximum_fallbacks
-                fallback_offset = 1
-        elif requirements.allow_fallback:
-            maximum_candidates += requirements.maximum_fallbacks
-        selected_candidates = candidates[:maximum_candidates]
-        if not selected_candidates:
+        fallback_offset = int(
+            requirements.requested_provider is not None
+            and candidates[0].name != requirements.requested_provider
+        )
+        maximum_candidates = 1 + requirements.maximum_fallbacks
+        if fallback_offset >= maximum_candidates:
             raise UnknownProviderError("provider routing fallback allowance is exhausted")
         attempted: list[str] = []
         failures: list[str] = []
 
-        for index, provider in enumerate(selected_candidates):
-            # A prior candidate may have exhausted this same account bucket.
-            # Recheck before checkpointing or spending another request slot.
-            if hasattr(provider, "free_eligible") and not provider.free_eligible(
-                self.effective_model(provider, request, requirements)
-            ):
-                continue
-            attempted.append(provider.name)
+        for index, provider in enumerate(candidates):
             effective_model = self.effective_model(provider, request, requirements)
+            # A prior candidate may have exhausted this same account bucket.
+            # Skipping a profile does not dispatch or consume a fallback slot.
+            if hasattr(provider, "free_eligible") and not provider.free_eligible(effective_model):
+                if index == 0:
+                    fallback_offset = 1
+                continue
+            fallback_count = len(attempted) + fallback_offset
+            if fallback_count >= maximum_candidates:
+                break
+            attempted.append(provider.name)
             routed_request = request.model_copy(update={"model": effective_model})
 
             async def dispatch(provider=provider, routed_request=routed_request):
@@ -280,7 +274,7 @@ class ModelRouter:
                     "selected_provider": provider.name,
                     "selected_model": response.model,
                     "is_local": provider.is_local,
-                    "fallback_count": index + fallback_offset,
+                    "fallback_count": fallback_count,
                     "attempted_providers": attempted.copy(),
                     "failure_categories": failures.copy(),
                 }
@@ -318,7 +312,7 @@ class ModelRouter:
                     raise
                 if isinstance(exc, QuotaExhaustedError) and not requirements.allow_quota_fallback:
                     raise
-                if not requirements.allow_fallback or index == len(selected_candidates) - 1:
+                if fallback_count + 1 >= maximum_candidates or index == len(candidates) - 1:
                     raise
         if requirements.allow_remote:
             raise QuotaExhaustedError("verified free provider routing exhausted; pause")
