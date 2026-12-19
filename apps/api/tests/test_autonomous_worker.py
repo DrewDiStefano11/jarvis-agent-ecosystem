@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import OperationalError
 
 import app.autonomous_worker.__main__ as worker_main
 from app.agent_runtime.errors import (
@@ -72,6 +75,43 @@ VALID_RESULT = {
     "missingInformation": [],
     "requiresHumanReview": False,
 }
+
+
+@pytest.mark.parametrize("error_code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_IOERR])
+async def test_worker_heartbeats_again_after_sqlite_write_contention(monkeypatch, error_code):
+    cause = sqlite3.OperationalError("heartbeat transaction did not begin")
+    cause.sqlite_errorcode = error_code
+    failure = OperationalError("BEGIN IMMEDIATE", (), cause)
+    heartbeats = []
+    polls = []
+
+    def heartbeat(worker_id):
+        heartbeats.append(worker_id)
+        if len(heartbeats) == 1:
+            raise failure
+
+    async def poll(service, worker_id, stop):
+        polls.append(worker_id)
+        return None, True
+
+    monkeypatch.setattr(worker_main, "_run_once_or_stop", poll)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            settings=SimpleNamespace(autonomous_worker_poll_interval_ms=1),
+            task_leases=SimpleNamespace(heartbeat_worker=heartbeat),
+        )
+    )
+    worker = SimpleNamespace(id="worker-test")
+    if error_code == sqlite3.SQLITE_IOERR:
+        with pytest.raises(OperationalError) as raised:
+            await worker_main._worker_loop(app, None, worker, asyncio.Event())
+        assert raised.value is failure
+        assert not polls
+        return
+
+    await worker_main._worker_loop(app, None, worker, asyncio.Event())
+    assert heartbeats == [worker.id, worker.id]
+    assert polls == [worker.id]
 
 
 def test_worker_dependency_composition_skips_api_recovery(monkeypatch: pytest.MonkeyPatch) -> None:

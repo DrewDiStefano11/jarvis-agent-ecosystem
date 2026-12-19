@@ -241,8 +241,27 @@ into a shell command. Do not place credentials in supervisor settings or its run
 
 If a child crashes, use `status` to see its exit code, last failure, restart count/history, next retry,
 and health. When the supervisor is launched by the updated scheduled task, Task Scheduler owns its foreground daemon and retries a nonzero exit up to three times at one-minute intervals. A clean operator stop exits successfully and is not retried. Existing task registrations require explicit `autostart install` to adopt this policy. A supervisor launched manually through `start` or `restart` is detached and is not covered by Task Scheduler failure retries. A stale state is recoverable because a new daemon must first acquire the OS lock.
+The worker records a successful heartbeat before polling for work. Transient SQLite write contention defers that poll until the next configured interval.
 The operator command will not kill a stale PID. Inspect `logs\supervisor.log` and Task Manager before
 manually stopping any process whose ownership cannot be proven.
+
+Run the full-size workspace recovery rehearsal on Windows from `apps\api` with the repository
+virtual environment active.
+
+```powershell
+$env:JARVIS_RUN_FULL_SIZE_REHEARSAL = '1'
+python -m pytest -q -s tests/test_full_size_workspace_recovery.py
+```
+
+The rehearsal uses temporary SQLite databases and 1,166 tracked Git files totaling about 15 MB
+in a packed repository.
+It tests concurrent heartbeats through a worker sidecar database connection at the worker's poll
+interval and renews the 120-second lease every 60 seconds. It then resumes an interrupted
+materialization under its original lease within a one-hour approval window. A separate worker-stop
+case checks that the acknowledged prefix survives and that the successor must start a new run and
+obtain independent approval for a separate reservation. Set
+`JARVIS_FULL_SIZE_STRESS_RENEWALS=1` to stress the same code with renewals approximately every
+four seconds.
 
 Limitations:
 
