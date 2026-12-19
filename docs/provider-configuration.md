@@ -223,7 +223,7 @@ database or Windows protection context has its own credential state.
 | NVIDIA NIM | DPAPI | Public NVIDIA Build catalog | Unavailable |
 | SambaNova | DPAPI | Credentialed catalog | Unavailable |
 | Cohere | DPAPI | Authenticated chat model catalog, first page | Unavailable |
-| Kilo | DPAPI | Public catalog | Unavailable |
+| Kilo | DPAPI | Public catalog | Manual tests of exact free variants through authenticated Resources |
 | OpenCode | DPAPI | Public catalog | Unavailable |
 | Novita AI | DPAPI | Authenticated catalog | Unavailable |
 | Hyperbolic | DPAPI | Authenticated catalog | Unavailable |

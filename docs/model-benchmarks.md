@@ -35,3 +35,19 @@ digest and the consumed marker are retained for replay protection.
 
 The separate benchmark continues to measure standardized cases. A manual answer
 and a screening result confer no runtime role or provider activation.
+
+
+### Kilo manual tests
+
+Select a named `provider/model:free` from the Kilo catalog. Kilo auto-routing
+aliases are excluded. Provide current account and model evidence matching the
+saved key fingerprint, a verified request window, and the
+`resources-screening:kilo` quota scope. Kilo evidence must include
+`"external_billing_enabled": false` after checking the account for connected
+upstream provider keys and linked billing. The catalog confirms model
+visibility. Account eligibility and available quota are separate checks.
+
+The request uses the fixed Kilo Gateway endpoint and requires the response
+to identify the exact requested model. Kilo is available only in the manual
+test flow. See the [Kilo model catalog and routing policy](https://kilo.ai/docs/gateway/models-and-providers)
+and [upstream billing rules](https://kilo.ai/docs/gateway/authentication#bring-your-own-key-byok).

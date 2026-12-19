@@ -843,22 +843,29 @@ async def test_gated_standard_suite_through_hosted_adapters(
 
 
 @pytest.mark.parametrize("hosted", [(True, "free_only", True)], indirect=True)
+@pytest.mark.parametrize(
+    ("integration", "model", "endpoint"),
+    [
+        (
+            "gemini",
+            "gemini-fixture",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        ("kilo", "vendor/model:free", "https://ai-gateway.kilo.ai/api/v1/chat/completions"),
+    ],
+)
 async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacity(
-    hosted, monkeypatch
+    hosted, monkeypatch, integration, model, endpoint
 ):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     core, portal, vault = hosted
     monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
-    model = "gemini-fixture"
     calls = []
     response_status = 200
 
     async def intercepted(self, outgoing):
-        assert (
-            str(outgoing.url)
-            == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-        )
+        assert str(outgoing.url) == endpoint
         assert outgoing.headers["Authorization"] == "Bearer " + KEY
         calls.append(json.loads(outgoing.content))
         return httpx.Response(
@@ -876,11 +883,11 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
     now = datetime.now(UTC)
     until = (now + timedelta(minutes=10)).isoformat()
     evidence = {
-        "provider": "gemini",
-        "integration": "gemini",
+        "provider": integration,
+        "integration": integration,
         "models": [model],
         "account_id": "synthetic-account",
-        "shared_bucket": "resources-screening:gemini",
+        "shared_bucket": f"resources-screening:{integration}",
         "credential_env": "UNUSED_FIXTURE_KEY",
         "credential_fingerprint": sha256(KEY.encode()).hexdigest(),
         "evidence_reference": "fixture://synthetic-account",
@@ -894,8 +901,10 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
         "resets_at": until,
         "remaining_requests": 2,
     }
+    if integration == "kilo":
+        evidence["external_billing_enabled"] = False
     request = {
-        "provider_name": "gemini",
+        "provider_name": integration,
         "expected_revision": 1,
         "evidence": evidence,
         "prompt": "Reply with a short greeting.",
@@ -905,8 +914,8 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
         transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
     ) as client:
         profile = draft(
-            provider_name="gemini",
-            integration="gemini",
+            provider_name=integration,
+            integration=integration,
             selected_model=model,
             api_key=KEY,
         ).model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
@@ -951,6 +960,33 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
         assert (
             await client.post(path + "/prepare", headers=AUTH, json={**request, "evidence": paid})
         ).status_code in {409, 422}
+        if integration == "kilo":
+            invalid_evidence = [
+                {
+                    key: value
+                    for key, value in evidence.items()
+                    if key != "external_billing_enabled"
+                },
+                {**evidence, "external_billing_enabled": True},
+                {**evidence, "models": ["vendor/model"]},
+                {**evidence, "models": ["kilo-auto/free"]},
+                {**evidence, "models": ["kilo-auto/model:free"]},
+            ]
+            for invalid in invalid_evidence:
+                denied = await client.post(
+                    path + "/prepare", headers=AUTH, json={**request, "evidence": invalid}
+                )
+                assert denied.status_code == 422
+            screening_input = {key: value for key, value in request.items() if key != "prompt"}
+            denied = await client.post(
+                BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json=screening_input
+            )
+            assert denied.status_code == 422
+            with pytest.raises(ValueError, match="invalid nonbillable allowance configuration"):
+                Settings(
+                    _env_file=None, JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([evidence])
+                ).parsed_free_allowances()
+            assert calls == []
         secret = await client.post(path + "/prepare", headers=AUTH, json={**request, "prompt": KEY})
         assert secret.status_code == 422
         assert KEY not in secret.text
@@ -989,6 +1025,8 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
         assert calls[0]["messages"] == [{"role": "user", "content": request["prompt"]}]
         assert "tools" not in calls[0]
         assert calls[0]["max_tokens"] == 256
+        assert calls[0]["model"] == model and calls[0]["stream"] is False
+        assert "models" not in calls[0]
         assert (
             await client.post(path + "/execute", headers=AUTH, json=approved)
         ).status_code == 409

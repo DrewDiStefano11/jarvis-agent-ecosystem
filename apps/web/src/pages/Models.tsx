@@ -732,7 +732,9 @@ export function Models() {
                       <article className="res-saved-card" key={profile.provider_name}>
                         <h3>{profile.provider_name}</h3>
                         <p>{integration?.label ?? profile.integration} · {profile.selected_model || 'No model selected'} · {profile.state.replaceAll('_', ' ')} · Credential {profile.credential_configured ? 'stored' : 'missing'}</p>
-                        {integration && !integration.inference_supported && <p>Hosted inference unavailable for this integration.</p>}
+                        {integration && !integration.inference_supported && <p>
+                          {integration.manual_test_supported ? 'Individual model tests available with verified no-cost account evidence.' : 'Hosted inference unavailable for this integration.'}
+                        </p>}
                         {check === 'unavailable' && <p>Connection and model discovery checks unavailable.</p>}
                         {profile.credential_fingerprint && <p>Stored credential SHA-256 (for matching verified evidence): <code>{profile.credential_fingerprint}</code></p>}
                         <div className="res-btn-row">

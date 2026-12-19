@@ -72,6 +72,7 @@ def supported_integrations():
                 else "unavailable"
             ),
             inference_supported=identifier in {"groq", "gemini", "openrouter", "cloudflare"},
+            manual_test_supported=identifier in {"groq", "gemini", "openrouter", "kilo"},
         )
         for identifier in HostedIntegration
     ]

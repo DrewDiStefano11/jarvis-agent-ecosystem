@@ -1,5 +1,6 @@
 """Operator-owned eligibility evidence, never accepted from model output."""
 
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -109,3 +110,22 @@ class FreeAllowance(BaseModel):
         if self.integration in {"chatgpt", "codex"} and self.credential_env == "OPENAI_API_KEY":
             raise ValueError("subscription inference cannot use an OpenAI API key")
         return self
+
+
+class KiloManualAllowance(FreeAllowance):
+    """Account evidence accepted by the isolated manual test routes only."""
+
+    integration: Literal["kilo"]
+    credential_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    external_billing_enabled: Literal[False]
+
+    @field_validator("models")
+    @classmethod
+    def exact_free_variants(cls, value: frozenset[str]) -> frozenset[str]:
+        if any(
+            model.startswith("kilo-auto/")
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+:free", model)
+            for model in value
+        ):
+            raise ValueError("Kilo manual tests require exact :free models")
+        return value
