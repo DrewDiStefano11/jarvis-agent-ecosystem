@@ -62,7 +62,7 @@ export interface ScreeningComparison {
 export interface LiveScreeningSummary {
   run_id: string
   provider_name: string
-  integration: 'groq' | 'gemini' | 'openrouter'
+  integration: 'groq' | 'gemini' | 'openrouter' | 'kilo' | 'typhoon' | 'cohere' | 'aihubmix'
   model: string
   dataset_version: string
   scoring_version: string
@@ -132,6 +132,19 @@ export interface LiveScreeningRecord {
 export type ManualModelTestProposal = {
   plan: Omit<LiveScreeningApprovalProposal['plan'], 'requests' | 'dataset_version' | 'scoring_version'>
   plan_hash: string
+}
+
+export const maxLiveScreeningComparisonRuns = 4
+
+export interface ManualModelTestSummary {
+  run_id: string
+  provider_name: string
+  integration: string
+  model: string
+  started_at: string
+  finished_at: string | null
+  status: 'running' | 'completed' | 'failed' | 'interrupted'
+  measurement: Omit<ManualModelTestResult, 'provider_name' | 'model' | 'response'> | null
 }
 
 export interface ManualModelTestResult {

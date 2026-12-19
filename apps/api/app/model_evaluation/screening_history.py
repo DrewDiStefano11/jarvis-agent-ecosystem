@@ -1,6 +1,6 @@
 """Actor-scoped storage for completed fixture comparisons."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import JSON, DateTime, Index, String, select, update
@@ -14,6 +14,8 @@ from app.models.screening_benchmark import (
     LiveScreeningRecord,
     LiveScreeningResult,
     LiveScreeningSummary,
+    ManualModelTestMeasurement,
+    ManualModelTestSummary,
     ScreeningComparison,
     ScreeningRunSummary,
 )
@@ -202,3 +204,93 @@ class LiveScreeningHistory:
                     "LIVE_SCREENING_RUN_NOT_FOUND", "Live benchmark run was not found.", 404
                 )
             return self._project(row, datetime.now(UTC))
+
+
+class ManualModelTestRunRow(Base):
+    __tablename__ = "manual_model_test_runs"
+    actor_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    provider_name: Mapped[str] = mapped_column(String(200))
+    integration: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(200))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    measurement: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    __table_args__ = (
+        Index("ix_manual_model_test_runs_recent", "actor_id", "started_at", "run_id"),
+    )
+
+
+class ManualModelTestHistory:
+    def __init__(self, sessions, authorize):
+        self.sessions = sessions
+        self.authorize = authorize
+
+    def start(self, session, actor, plan, started_at):
+        # This transaction also consumes the exact, single-use approval.
+        session.add(
+            ManualModelTestRunRow(
+                actor_id=actor.actor_id,
+                run_id=str(plan.run_id),
+                provider_name=plan.provider_name,
+                integration=plan.integration,
+                model=plan.model,
+                started_at=started_at,
+                deadline=plan.expires_at + timedelta(seconds=plan.timeout_seconds_per_request),
+            )
+        )
+
+    def finish(self, actor, run_id, result=None):
+        measurement = (
+            result.model_dump(mode="json", exclude={"provider_name", "model", "response"})
+            if result is not None
+            else None
+        )
+        with self.sessions.begin() as session:
+            updated = session.execute(
+                update(ManualModelTestRunRow)
+                .where(
+                    ManualModelTestRunRow.actor_id == actor.actor_id,
+                    ManualModelTestRunRow.run_id == str(run_id),
+                    ManualModelTestRunRow.finished_at.is_(None),
+                )
+                .values(finished_at=datetime.now(UTC), measurement=measurement)
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError(
+                    "Manual model test history cannot finish an unknown or terminal run."
+                )
+
+    def recent(self, actor):
+        with self.sessions() as session:
+            self.authorize(actor, session)
+            rows = session.scalars(
+                select(ManualModelTestRunRow)
+                .where(ManualModelTestRunRow.actor_id == actor.actor_id)
+                .order_by(
+                    ManualModelTestRunRow.started_at.desc(), ManualModelTestRunRow.run_id.desc()
+                )
+                .limit(HISTORY_LIMIT)
+            )
+            now = datetime.now(UTC)
+            return [self._summary(row, now) for row in rows]
+
+    @staticmethod
+    def _summary(row, now):
+        measurement = None
+        if row.measurement is not None:
+            measurement = ManualModelTestMeasurement.model_validate(row.measurement)
+            status = "failed" if measurement.error_category else "completed"
+        else:
+            status = "interrupted" if row.finished_at or now >= _utc(row.deadline) else "running"
+        return ManualModelTestSummary(
+            run_id=row.run_id,
+            provider_name=row.provider_name,
+            integration=row.integration,
+            model=row.model,
+            started_at=_utc(row.started_at),
+            finished_at=_utc(row.finished_at) if row.finished_at else None,
+            status=status,
+            measurement=measurement,
+        )

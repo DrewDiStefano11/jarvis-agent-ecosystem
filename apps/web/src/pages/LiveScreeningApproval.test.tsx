@@ -134,7 +134,7 @@ it.each([
   ['typhoon', 'typhoon-v2.1-12b-instruct'],
   ['cohere', 'command-a-03-2025'],
   ['aihubmix', 'sample-free'],
-])('uses the manual provider registry to offer %s only in the individual test form', (integration, model) => {
+])('uses the isolated test registry to offer %s in both test forms', (integration, model) => {
   const profile: ProviderProfile = {
     provider_name: integration, integration, selected_model: model, priority: 50,
     model_assignments: {}, enabled: false, revision: 1, credential_configured: true,
@@ -143,6 +143,29 @@ it.each([
   const props = { profiles: [profile], prepare: vi.fn(), execute: vi.fn(), proposal: null, discard: vi.fn() }
   const { rerender } = render(<LiveScreeningApproval {...props} />)
   expect(screen.queryByRole('option', { name: new RegExp(integration) })).not.toBeInTheDocument()
-  rerender(<LiveScreeningApproval {...props} mode="manual" result={null} manualIntegrations={[integration]} />)
+  rerender(<LiveScreeningApproval {...props} testIntegrations={[integration]} />)
   expect(screen.getByRole('option', { name: new RegExp(integration) })).toBeInTheDocument()
+  rerender(<LiveScreeningApproval {...props} mode="manual" result={null} testIntegrations={[integration]} />)
+  expect(screen.getByRole('option', { name: new RegExp(integration) })).toBeInTheDocument()
+})
+
+it('shortlists several exact profiles without preparing or running any model', () => {
+  const profiles: ProviderProfile[] = ['groq', 'gemini', 'openrouter'].map(integration => ({
+    provider_name: integration, integration, selected_model: integration + '-sample',
+    priority: 50, model_assignments: {}, enabled: false, revision: 4,
+    credential_configured: true, credential_evidence_matches: false, state: 'disabled',
+  }))
+  const props = { profiles, prepare: vi.fn(), execute: vi.fn(), discard: vi.fn(), proposal: null }
+  render(<LiveScreeningApproval {...props} />)
+  fireEvent.click(screen.getByRole('checkbox', { name: /groq-sample/ }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /gemini-sample/ }))
+  expect(screen.queryByRole('option', { name: /openrouter-sample/ })).not.toBeInTheDocument()
+  const select = screen.getByRole('combobox', { name: 'Saved provider and model' })
+  fireEvent.change(select, { target: { value: 'groq' } })
+  props.discard.mockClear()
+  fireEvent.click(screen.getByRole('checkbox', { name: /groq-sample/ }))
+  expect(select).toHaveValue('')
+  expect(props.discard).toHaveBeenCalledOnce()
+  expect(props.prepare).not.toHaveBeenCalled()
+  expect(props.execute).not.toHaveBeenCalled()
 })

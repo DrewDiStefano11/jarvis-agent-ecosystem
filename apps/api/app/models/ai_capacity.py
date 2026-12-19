@@ -116,7 +116,7 @@ ManualOnlyIntegration = Literal["kilo", "typhoon", "cohere", "aihubmix"]
 
 
 class ManualOnlyAllowance(FreeAllowance):
-    """Account evidence accepted by the isolated manual test routes only."""
+    """Account evidence accepted by isolated, operator-approved Resources tests."""
 
     integration: ManualOnlyIntegration
     credential_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")

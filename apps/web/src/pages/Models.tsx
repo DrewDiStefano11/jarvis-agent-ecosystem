@@ -1,6 +1,7 @@
 import { LocalQualificationReview } from './LocalQualificationReview'
 import { BenchmarkHistory } from './BenchmarkHistory'
 import { LiveScreeningApproval } from './LiveScreeningApproval'
+import { ManualModelTestHistory } from './ManualModelTestHistory'
 import { LiveScreeningHistory } from './LiveScreeningHistory'
 import { ScreeningBenchmarks } from './ScreeningBenchmarks'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
@@ -837,6 +838,7 @@ export function Models() {
                 {providers.data.live_screening_available === true && (
                   <LiveScreeningApproval
                     profiles={providers.data.profiles}
+                    testIntegrations={providers.data.integrations.filter(item => item.manual_test_supported).map(item => item.id)}
                     proposal={providers.liveScreeningProposal}
                     prepare={providers.prepareLiveScreening}
                     execute={providers.executeLiveScreening}
@@ -846,7 +848,7 @@ export function Models() {
                 {providers.data.live_screening_available === true && (
                   <LiveScreeningApproval
                     mode="manual"
-                    manualIntegrations={providers.data.integrations.filter(item => item.manual_test_supported).map(item => item.id)}
+                    testIntegrations={providers.data.integrations.filter(item => item.manual_test_supported).map(item => item.id)}
                     profiles={providers.data.profiles}
                     proposal={providers.manualTestProposal}
                     result={providers.manualTestResult}
@@ -855,6 +857,7 @@ export function Models() {
                     discard={providers.discardManualTest}
                   />
                 )}
+                <ManualModelTestHistory runs={providers.manualTestRuns} refresh={providers.refreshManualTestHistory} />
                 <LiveScreeningHistory
                   runs={providers.liveScreeningRuns}
                   records={providers.liveScreeningReports ?? []}

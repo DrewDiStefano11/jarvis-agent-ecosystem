@@ -1,11 +1,12 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
+import { maxLiveScreeningComparisonRuns } from '../state/screeningBenchmark'
 import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, ManualModelTestProposal, ManualModelTestResult } from '../state/screeningBenchmark'
 import type { ProviderProfile } from '../state/useProviderConfigurationState'
 
 const supported = new Set(['groq', 'gemini', 'openrouter'])
 
-type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void } & (
+type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void; testIntegrations?: string[] } & (
   | {
       mode?: 'screening'
       proposal: LiveScreeningApprovalProposal | null
@@ -14,7 +15,6 @@ type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void } & (
     }
   | {
       mode: 'manual'
-      manualIntegrations?: string[]
       proposal: ManualModelTestProposal | null
       result: ManualModelTestResult | null
       prepare: (input: LiveScreeningEvidenceInput & { prompt: string }) => Promise<void>
@@ -36,28 +36,48 @@ export function LiveScreeningApproval(props: ApprovalProps) {
   const { profiles, proposal, discard } = props
   const manual = props.mode === 'manual'
   const [selection, setSelection] = useState('')
+  const [shortlist, setShortlist] = useState<string[]>([])
   const [phase, setPhase] = useState<'prepare' | 'execute' | null>(null)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
   const active = useRef(false)
-  const manualIntegrations = manual ? props.manualIntegrations ?? [...supported, 'kilo'] : []
+  const testIntegrations = props.testIntegrations ?? (manual ? [...supported, 'kilo'] : [...supported])
   const eligible = profiles.filter(profile => {
     if (!profile.selected_model || profile.enabled || !profile.credential_configured) return false
-    if (!manual) return supported.has(profile.integration)
-    if (!manualIntegrations.includes(profile.integration)) return false
+    if (!testIntegrations.includes(profile.integration)) return false
     if (profile.integration === 'kilo') {
       return /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+:free$/.test(profile.selected_model) &&
         !profile.selected_model.startsWith('kilo-auto/')
     }
     return profile.integration !== 'aihubmix' || profile.selected_model.endsWith('-free')
   })
-  const selected = eligible.find(profile => profile.provider_name === selection)
+  const profileKey = (profile: ProviderProfile) => JSON.stringify([profile.provider_name, profile.selected_model, profile.revision])
+  const chosenProfiles = eligible.filter(profile => shortlist.includes(profileKey(profile)))
+  const options = !manual && chosenProfiles.length ? chosenProfiles : eligible
+  const selected = options.find(profile => profile.provider_name === selection)
 
   function resetPlan() {
     discard()
     setNotice('')
     setError('')
+  }
+
+  function selectProfile(provider: string) {
+    setSelection(provider)
+    const evidence = form.current?.elements.namedItem('evidence')
+    if (evidence instanceof HTMLInputElement) evidence.value = ''
+    const upstreamKeys = form.current?.elements.namedItem('openrouter_byok_disabled')
+    if (upstreamKeys instanceof HTMLInputElement) upstreamKeys.checked = false
+    resetPlan()
+  }
+
+  function shortlistProfile(profile: ProviderProfile, checked: boolean) {
+    const key = profileKey(profile)
+    const current = chosenProfiles.map(profileKey)
+    const next = checked ? [...current, key] : current.filter(value => value !== key)
+    setShortlist(next)
+    if (selected && next.length && !next.includes(profileKey(selected))) selectProfile('')
   }
 
   async function readInput(): Promise<LiveScreeningEvidenceInput> {
@@ -130,6 +150,8 @@ export function LiveScreeningApproval(props: ApprovalProps) {
           ? 'Complete the separately approved Groq smoke test for this saved key before screening.'
           : code === 'LIVE_SCREENING_EVIDENCE_EXPIRED'
             ? 'The evidence expired. Verify the account and quota again before preparing a run.'
+            : code === 'LIVE_SCREENING_QUOTA_UNAVAILABLE'
+              ? 'The verified remaining quota must cover every request in this plan, including the model’s request weight.'
             : code === 'MANUAL_MODEL_TEST_SECRET'
               ? 'Remove credentials from the prompt.'
               : 'The server could not prepare the run. Verify the saved profile, free-tier evidence, and quota.')
@@ -150,17 +172,25 @@ export function LiveScreeningApproval(props: ApprovalProps) {
   const title = manual ? 'Test an individual model' : 'Live benchmark approval'
   return <section className="panel" aria-label={title}>
     <h2>{title}</h2>
-    {!eligible.length ? <p>Save a credential and exact model in a disabled profile {manual ? 'that supports individual model tests' : 'for Groq, Gemini, or OpenRouter'}.</p> :
+    {!manual && eligible.length > 1 && <fieldset disabled={phase !== null}>
+      <legend>Models to benchmark</legend>
+      <p>Choose up to {maxLiveScreeningComparisonRuns} profiles. Prepare and approve a separate run for each model.</p>
+      {eligible.map(profile => {
+        const key = profileKey(profile)
+        const checked = shortlist.includes(key)
+        return <label key={key}>
+          <input type="checkbox" checked={checked} disabled={!checked && chosenProfiles.length >= maxLiveScreeningComparisonRuns}
+            onChange={event => shortlistProfile(profile, event.target.checked)} />
+          {profile.provider_name} · {profile.selected_model}
+        </label>
+      })}
+    </fieldset>}
+    {!eligible.length ? <p>Save a credential and exact model in a disabled profile {manual ? 'that supports individual model tests' : 'that supports live benchmarks'}.</p> :
       <form ref={form} onSubmit={preparePlan}>
         <label>Saved provider and model
-          <select required value={selection} disabled={phase !== null} onChange={event => {
-            setSelection(event.target.value)
-            const evidence = form.current?.elements.namedItem('evidence')
-            if (evidence instanceof HTMLInputElement) evidence.value = ''
-            resetPlan()
-          }}>
+          <select required value={selected?.provider_name ?? ''} disabled={phase !== null} onChange={event => selectProfile(event.target.value)}>
             <option value="">Select a saved profile</option>
-            {eligible.map(profile => <option key={profile.provider_name} value={profile.provider_name}>
+            {options.map(profile => <option key={profile.provider_name} value={profile.provider_name}>
               {profile.provider_name} · {profile.selected_model}
             </option>)}
           </select>

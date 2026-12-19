@@ -119,7 +119,7 @@ from app.team_selection.router import router as team_selection_router
 from app.tool_execution.router import router as tool_execution_router
 from app.tool_execution.service import ToolExecutionService
 
-DATABASE_REVISION = "20261217_live_screening"
+DATABASE_REVISION = "20261218_manual_test_history"
 IdempotencyKeyHeader = Annotated[
     str | None,
     Header(

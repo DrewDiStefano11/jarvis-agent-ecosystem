@@ -858,7 +858,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
     ],
 )
 async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacity(
-    hosted, monkeypatch, integration, model, endpoint
+    hosted, monkeypatch, integration, model, endpoint, tmp_path
 ):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -994,7 +994,7 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
             denied = await client.post(
                 BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json=screening_input
             )
-            assert denied.status_code == 422
+            assert denied.json()["error"]["code"] == "LIVE_SCREENING_QUOTA_UNAVAILABLE"
             with pytest.raises(ValueError, match="invalid nonbillable allowance configuration"):
                 Settings(
                     _env_file=None, JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([evidence])
@@ -1024,13 +1024,10 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
             assert rejected.status_code == 422
         if invalid_changes:
             screening_input = {key: value for key, value in request.items() if key != "prompt"}
-            assert (
-                await client.post(
-                    BASE + "/benchmarks/screening/live/prepare",
-                    headers=AUTH,
-                    json=screening_input,
-                )
-            ).status_code == 422
+            denied = await client.post(
+                BASE + "/benchmarks/screening/live/prepare", headers=AUTH, json=screening_input
+            )
+            assert denied.json()["error"]["code"] == "LIVE_SCREENING_QUOTA_UNAVAILABLE"
             with pytest.raises(ValueError, match="invalid nonbillable allowance configuration"):
                 Settings(
                     _env_file=None, JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([evidence])
@@ -1082,17 +1079,113 @@ async def test_manual_model_test_is_exact_single_use_and_shares_verified_capacit
             await client.post(path + "/execute", headers=AUTH, json=approved)
         ).status_code == 409
         assert len(calls) == 1
+        history = await client.get(path + "/runs", headers=AUTH)
+        assert history.status_code == 200, history.text
+        assert history.headers["cache-control"] == "no-store"
+        assert (await client.get(path + "/runs")).status_code == 401
+        assert all(
+            fragment not in history.text
+            for fragment in (
+                KEY,
+                request["prompt"],
+                approved["plan_signature"],
+                "Fixture answer",
+            )
+        )
+        [saved] = history.json()["data"]
+        assert saved["run_id"] == approved["run_id"]
+        assert saved["status"] == "completed"
+        assert saved["measurement"] == {
+            key: value
+            for key, value in data.items()
+            if key not in {"provider_name", "model", "response"}
+        }
+        if integration != "gemini":
+            screen_path = BASE + "/benchmarks/screening/live"
+            screening_input = {key: value for key, value in request.items() if key != "prompt"}
+            screening_input["evidence"] = {
+                **evidence,
+                "account_id": "synthetic-benchmark-account",
+                "remaining_requests": 5 * evidence.get("request_weight", 1),
+            }
+            manual_request = calls.pop()
+            prepared = await client.post(
+                screen_path + "/prepare", headers=AUTH, json=screening_input
+            )
+            assert prepared.status_code == 200, prepared.text
+            proposal = prepared.json()["data"]
+            assert proposal["plan"]["maximum_requests"] == 5
+            assert proposal["plan"]["integration"] == integration
+            assert calls == []
+            screen_approval = {
+                **screening_input,
+                "run_id": proposal["plan"]["run_id"],
+                "expires_at": proposal["plan"]["expires_at"],
+                "expected_plan_hash": proposal["plan_hash"],
+                "plan_signature": proposal["plan_signature"],
+                "confirmation": "approve_exact_live_screening_at_zero_cost",
+            }
+            benchmark = await client.post(
+                screen_path + "/execute", headers=AUTH, json=screen_approval
+            )
+            assert benchmark.status_code == 200, benchmark.text
+            assert calls == proposal["plan"]["requests"], benchmark.json()["data"][
+                "failure_categories"
+            ]
+            assert len(calls) == 5
+            assert KEY not in benchmark.text
+            assert (
+                await client.post(screen_path + "/execute", headers=AUTH, json=screen_approval)
+            ).status_code == 409
+            [saved_screening] = (await client.get(screen_path + "/runs", headers=AUTH)).json()[
+                "data"
+            ]
+            assert saved_screening["integration"] == integration
+            assert saved_screening["run_id"] == screen_approval["run_id"]
+            calls[:] = [manual_request]
         secondary = await approve()
         response_status = 429
         failed = await client.post(path + "/execute", headers=AUTH, json=secondary)
         assert failed.status_code == 200, failed.text
         assert failed.json()["data"]["error_category"] == "temporary_rate_limit"
         assert len(calls) == 2
-        assert portal.app.state.live_screening_service.free.snapshot()[0]["exhausted"]
+        assert any(
+            item["exhausted"] for item in portal.app.state.live_screening_service.free.snapshot()
+        )
         final = await approve()
         exhausted = await client.post(path + "/execute", headers=AUTH, json=final)
         assert exhausted.json()["data"]["error_category"] == "hard_quota_exhausted"
         assert len(calls) == 2
+        history = (await client.get(path + "/runs", headers=AUTH)).json()["data"]
+        assert {row["run_id"]: row["status"] for row in history} == {
+            approved["run_id"]: "completed",
+            secondary["run_id"]: "failed",
+            final["run_id"]: "failed",
+        }
+        assert history[0]["measurement"]["error_category"] == "hard_quota_exhausted"
+
+    if integration == "gemini":
+        reopened = create_app(
+            database_url=database_url(tmp_path / "resources.db"),
+            provider_runtime_controls=ProviderRuntimeControls(
+                _env_file=None,
+                JARVIS_MODEL_EXECUTION_MODE="disabled",
+                JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=False,
+                JARVIS_AUTONOMOUS_WORKER_ENABLED=False,
+            ),
+        )
+        vault = TemporaryCredentialVault()
+        try:
+            restarted = build_resources_deployment(
+                reopened, tmp_path / "web", ORIGIN, OPERATOR, vault
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=restarted), base_url=ORIGIN
+            ) as client:
+                assert (await client.get(path + "/runs", headers=AUTH)).json()["data"] == history
+        finally:
+            vault.close()
+            reopened.state.engine.dispose()
 
 
 async def test_persistent_resources_credentials_survive_restarts_and_removal(tmp_path):

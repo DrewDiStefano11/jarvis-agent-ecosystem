@@ -33,7 +33,6 @@ from app.models.screening_benchmark import (
     ManualModelTestResult,
     PreparedLiveScreening,
     PreparedManualModelTest,
-    PrepareManualModelTest,
 )
 from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_repository import rate_scope
@@ -42,7 +41,7 @@ from app.self_build.policy import digest
 
 _COMMAND = "screening.live.consume"
 _MANUAL_COMMAND = "resources.manual_model_test.consume"
-_INTEGRATIONS = {"groq", "gemini", "openrouter"}
+_INTEGRATIONS = {"groq", "gemini", "openrouter"} | MANUAL_ONLY_ENDPOINTS.keys()
 _RUN_CASES = tuple(item.case for item in SCREENING_CASES)
 
 
@@ -109,6 +108,7 @@ class LiveScreeningService:
         self.activation = activation
         self.configuration = configuration
         self.history = configuration.live_screening_history
+        self.manual_history = configuration.manual_test_history
         self.repository = app.state.repository
         self.capacity = app.state.model_router.capacity
         self.groq = app.state.groq_capacity
@@ -133,11 +133,6 @@ class LiveScreeningService:
                 "LIVE_SCREENING_DISABLED", "Isolated benchmark admission is unavailable.", 409
             )
         grant = body.evidence
-        integrations = (
-            _INTEGRATIONS | MANUAL_ONLY_ENDPOINTS.keys()
-            if isinstance(body, PrepareManualModelTest)
-            else _INTEGRATIONS
-        )
         existing = self.configuration.repository.read(session, body.provider_name)
         if (
             not existing
@@ -145,7 +140,7 @@ class LiveScreeningService:
             or existing[1].enabled
             or not existing[0].encrypted_credential
             or grant.provider != body.provider_name
-            or grant.integration not in integrations
+            or grant.integration not in _INTEGRATIONS
             or grant.integration != existing[1].integration
             or grant.models != {existing[1].selected_model}
             or "chat" not in grant.capabilities
@@ -473,6 +468,8 @@ class LiveScreeningService:
                     "LIVE_SCREENING_BINDING_CHANGED", "The approved run binding changed.", 409
                 )
             self._require_safe_prompt(session, body.prompt, body.provider_name)
+            self._require_safe_prompt(session, prepared.plan.model, body.provider_name)
+            self.manual_history.start(session, actor, prepared.plan, datetime.now(UTC))
 
         key = str(body.run_id)
         payload = {"plan_hash": prepared.plan_hash}
@@ -494,12 +491,20 @@ class LiveScreeningService:
         finally:
             self.repository.idempotency_abandon(key, _MANUAL_COMMAND, claim.lease_expires_at)
 
-        plan = prepared.plan
+        try:
+            result = await self._run_manual(prepared.plan, body.evidence, adapter, request)
+        except (Exception, asyncio.CancelledError):
+            self.manual_history.finish(actor, body.run_id)
+            raise
+        self.manual_history.finish(actor, body.run_id, result)
+        return result
+
+    async def _run_manual(self, plan, evidence, adapter, request):
         started = perf_counter()
         try:
-            if body.evidence.integration != "groq":
-                self.free.configure([body.evidence])
-                if not self.free.available(body.evidence, plan.model):
+            if evidence.integration != "groq":
+                self.free.configure([evidence])
+                if not self.free.available(evidence, plan.model):
                     raise QuotaExhaustedError("The verified request window is exhausted.")
             result = await self.capacity.run(
                 lambda: adapter.execute(request), timeout_seconds=plan.timeout_seconds_per_request
@@ -518,7 +523,7 @@ class LiveScreeningService:
                 content = redact_secrets(result.content)
                 try:
                     with self.configuration.repository.sessions() as session:
-                        self._require_safe_prompt(session, content, body.provider_name)
+                        self._require_safe_prompt(session, content, plan.provider_name)
                 except DomainError:
                     category = ErrorCategory.MALFORMED_PROVIDER_RESPONSE
                 else:

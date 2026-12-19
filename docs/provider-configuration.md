@@ -322,7 +322,27 @@ to verify the batch.
 | AionLabs | [OpenAI Chat Completions, bearer](https://www.aionlabs.ai/docs/) | Catalog only. The [free plan uses a daily credit allowance](https://www.aionlabs.ai/pricing/). The current no-credit-consumption gate excludes it. |
 
 The batch reuses OpenAI Chat Completions for Typhoon, Cohere, and AIHubMix.
-The existing native provider settings and standardized screening accept their
-previous integration lists. Pollinations and Sentio Gate share JSON formats
+Standardized screening uses the same seven isolated provider adapters. Its
+five-request plan requires enough verified remaining quota for the entire run,
+including each model's AIHubMix request weight. The native activation allowlist
+remains independent. Pollinations and Sentio Gate share JSON formats
 with the adapter, but require different checks before any inference request
 can satisfy Resources' zero-cost and exact-model rules.
+
+### Manual test history and benchmark comparison
+
+After an approved manual test, the Resources page displays the response in the
+current session. **Load manual tests** reads the most recent 50 runs belonging
+to the signed-in operator. The application database retains the provider and
+exact model, status, timestamps, latency, reported token use, and error category
+across restarts. Prompt and response text, keys, and approval signatures are
+excluded from the history. An interrupted request retains its consumed approval.
+Refresh the history to see its final state.
+
+In **Live benchmark approval**, shortlist up to four saved provider/model profiles.
+Prepare and approve each model's run separately using its own current account evidence.
+Some accounts have enough quota for a single request but too little for the five-request suite.
+In **Live benchmark history**, select up to four saved runs to compare quality,
+per-task scores, response times, and reported token use. Runs must share the
+same dataset and scoring versions for side-by-side comparison. Each new live
+benchmark requires its own exact zero-cost approval.
