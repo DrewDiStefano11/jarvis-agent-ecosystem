@@ -429,11 +429,6 @@ class OpenAICompatibleProvider(ProviderBase):
             request=request,
             credential=self.api_key.get_secret_value(),
         )
-        if (
-            self.free_allowance is not None
-            and normalized["model"] not in self.free_allowance.models
-        ):
-            raise _malformed(self.name, model, "provider returned an unverified model")
         if isinstance(self.free_allowance, AIHubMixManualAllowance) and (
             "accounts that have not been recharged can only try 10 times"
             in normalized["content"].casefold()
@@ -443,10 +438,8 @@ class OpenAICompatibleProvider(ProviderBase):
             raise QuotaExhaustedError(
                 "AIHubMix returned a trial quota notice", provider=self.name, model=model
             )
-        if isinstance(self.free_allowance, ManualOnlyAllowance) and body.get("model") != model:
+        if self.free_allowance is not None and body.get("model") != model:
             raise _malformed(self.name, model, "provider did not confirm the exact model")
-        if groq_context is not None and normalized["model"] != model:
-            raise _malformed(self.name, model, "Groq returned a different model")
         try:
             result = ModelExecutionResponse(
                 content=normalized["content"],

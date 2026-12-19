@@ -536,6 +536,8 @@ async def test_gated_standard_suite_through_hosted_adapters(
             return response(outgoing, '{"ok":true}')
         assert outgoing.extensions["timeout"]["read"] == 30
         index = len(calls) - (2 if integration == "groq" else 1)
+        if integration == "gemini" and index == 5:
+            return response(outgoing, answers[0])
         if integration == "gemini" and index == 0:
             # Exercise the full route with a mock slower than the previous five-second cutoff.
             await asyncio.sleep(5.05)
@@ -732,6 +734,61 @@ async def test_gated_standard_suite_through_hosted_adapters(
         ).status_code == 409
         assert len(calls) == before + 5
 
+        if integration == "gemini":
+            from app.model_evaluation import live_screening
+
+            original_score = live_screening.score_screening_provider
+            checkpoint_written = asyncio.Event()
+
+            async def pause_after_first(provider, cases, *args, **kwargs):
+                await original_score(provider, cases[:1], *args, **kwargs)
+                checkpoint_written.set()
+                await asyncio.Future()
+
+            additional = (
+                await client.post(benchmark + "/prepare", headers=AUTH, json=body)
+            ).json()["data"]
+            identifier = additional["plan"]["run_id"]
+            approved = {
+                **approval,
+                "run_id": identifier,
+                "expires_at": additional["plan"]["expires_at"],
+                "expected_plan_hash": additional["plan_hash"],
+                "plan_signature": additional["plan_signature"],
+            }
+            with monkeypatch.context() as paused:
+                paused.setattr(live_screening, "score_screening_provider", pause_after_first)
+                pending = asyncio.create_task(
+                    client.post(benchmark + "/execute", headers=AUTH, json=approved)
+                )
+                try:
+                    await asyncio.wait_for(checkpoint_written.wait(), timeout=15)
+                    running = await client.get(f"{benchmark}/runs/{identifier}", headers=AUTH)
+                    data = running.json()["data"]
+                    assert data["summary"]["status"] == "running"
+                    assert data["report"]["result"]["successful_responses"] == 1
+                    assert data["report"]["result"]["failed_responses"] == 0
+                    assert data["report"]["result"]["quality_percent"] is None
+                finally:
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+
+            # Reopen the database connections before checking retained evidence.
+            core.state.engine.dispose()
+            abandoned = await client.get(f"{benchmark}/runs/{identifier}", headers=AUTH)
+            data = abandoned.json()["data"]
+            assert data["summary"]["status"] == "partial"
+            assert data["summary"]["quality_percent"] is None
+            [retained] = data["report"]["result"]["tasks"]
+            assert retained["task_id"] == SCREENING_CASES[0].task.id
+            assert retained["attempts"][0]["input_tokens"] == 10
+            assert KEY not in abandoned.text and approved["plan_signature"] not in abandoned.text
+            assert (
+                await client.post(benchmark + "/execute", headers=AUTH, json=approved)
+            ).status_code == 409
+            assert len(calls) == before + 6
+
         throttled = True
         with monkeypatch.context() as shortened:
             if integration == "gemini":
@@ -757,10 +814,14 @@ async def test_gated_standard_suite_through_hosted_adapters(
         partial = next_run.json()["data"]
         assert partial["result"]["quality_percent"] is None
         history = (await client.get(benchmark + "/runs", headers=AUTH)).json()["data"]
-        assert [run["status"] for run in history] == ["partial", "completed"]
+        assert [run["status"] for run in history] == (
+            ["partial", "partial", "completed"]
+            if integration == "gemini"
+            else ["partial", "completed"]
+        )
         assert history[0]["quality_percent"] is None
         assert partial["result"]["failed_responses"] == 5
-        assert len(calls) == before + 6
+        assert len(calls) == before + (7 if integration == "gemini" else 6)
         first_failure = partial["result"]["tasks"][0]["attempts"][0]
         if integration == "gemini":
             assert partial["plan"]["timeout_seconds_per_request"] == 5
@@ -773,49 +834,9 @@ async def test_gated_standard_suite_through_hosted_adapters(
         if integration != "groq":
             free_state = portal.app.state.live_screening_service.free.snapshot()[0]
             if integration == "gemini":
-                assert free_state["remaining_requests"] == 4
+                assert free_state["remaining_requests"] == 3
             else:
                 assert free_state["exhausted"]
-
-        if integration == "gemini":
-            from app.model_evaluation import live_screening
-
-            began = asyncio.Event()
-            resumed = asyncio.Event()
-
-            async def pause(*args, **kwargs):
-                began.set()
-                await resumed.wait()
-
-            additional = (
-                await client.post(benchmark + "/prepare", headers=AUTH, json=body)
-            ).json()["data"]
-            identifier = additional["plan"]["run_id"]
-            with monkeypatch.context() as interrupted:
-                interrupted.setattr(live_screening, "score_screening_provider", pause)
-                pending = asyncio.create_task(
-                    client.post(
-                        benchmark + "/execute",
-                        headers=AUTH,
-                        json={
-                            **approval,
-                            "run_id": identifier,
-                            "expires_at": additional["plan"]["expires_at"],
-                            "expected_plan_hash": additional["plan_hash"],
-                            "plan_signature": additional["plan_signature"],
-                        },
-                    )
-                )
-                await asyncio.wait_for(began.wait(), timeout=5)
-                running = await client.get(f"{benchmark}/runs/{identifier}", headers=AUTH)
-                assert running.json()["data"]["summary"]["status"] == "running"
-                pending.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await pending
-            abandoned = await client.get(f"{benchmark}/runs/{identifier}", headers=AUTH)
-            assert abandoned.json()["data"]["summary"]["status"] == "interrupted"
-            assert abandoned.json()["data"]["report"] is None
-            assert len(calls) == before + 6
 
         unused = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
         assert unused.status_code == 200, unused.text
@@ -838,7 +859,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
             },
         )
         assert revoked.json()["error"]["code"] == "LIVE_SCREENING_BINDING_CHANGED"
-        assert len(calls) == before + 6
+        assert len(calls) == before + (7 if integration == "gemini" else 6)
         assert not core.state.settings.verified_cloud_execution_allowed
 
 

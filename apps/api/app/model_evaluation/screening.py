@@ -97,9 +97,30 @@ async def compare_fixture_models(config: ScreeningConfig) -> ScreeningComparison
 
 
 async def score_screening_provider(
-    provider, cases, repetitions, *, response_for, record_usage=False, timeout_seconds=5
+    provider,
+    cases,
+    repetitions,
+    *,
+    response_for,
+    record_usage=False,
+    timeout_seconds=5,
+    checkpoint=None,
 ):
     attempts_per_model = len(cases) * repetitions
+
+    def project(completed_cases):
+        return _screening_result(
+            provider.model_name,
+            completed_cases,
+            expected_cases=len(cases),
+            repetitions=repetitions,
+            response_for=response_for,
+            record_usage=record_usage,
+        )
+
+    def save_progress(completed_cases):
+        checkpoint(project(completed_cases).model_copy(update={"quality_percent": None}))
+
     report = await run_evaluation(
         provider,
         cases,
@@ -110,10 +131,15 @@ async def score_screening_provider(
             per_call_timeout_seconds=timeout_seconds,
             max_output_chars=2048,
         ),
+        on_case_completed=save_progress if checkpoint is not None else None,
     )
+    return project(report.cases)
+
+
+def _screening_result(model, cases, *, expected_cases, repetitions, response_for, record_usage):
     tasks = []
     successes = 0
-    for case in report.cases:
+    for case in cases:
         attempts = []
         fractions = []
         for attempt in case.attempts:
@@ -156,9 +182,9 @@ async def score_screening_provider(
         )
     scores = [task.quality_percent for task in tasks if task.quality_percent is not None]
     return ScreeningModelResult(
-        model=provider.model_name,
+        model=model,
         tasks=tasks,
-        quality_percent=round(mean(scores), 2) if len(scores) == len(cases) else None,
+        quality_percent=round(mean(scores), 2) if len(scores) == expected_cases else None,
         successful_responses=successes,
-        failed_responses=attempts_per_model - successes,
+        failed_responses=sum(len(task.attempts) for task in tasks) - successes,
     )

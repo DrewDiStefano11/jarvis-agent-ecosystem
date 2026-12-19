@@ -346,3 +346,11 @@ In **Live benchmark history**, select up to four saved runs to compare quality,
 per-task scores, response times, and reported token use. Runs must share the
 same dataset and scoring versions for side-by-side comparison. Each new live
 benchmark requires its own exact zero-cost approval.
+
+Resources records each scored live benchmark case before dispatching the next.
+If the run ends early, the existing history entry retains completed cases under
+a partial result without an overall score. A run that ends before any case is
+recorded appears as interrupted. Neither state can replay the spent approval.
+
+See the [December 19 remote provider verification](provider-verification-20261219.md)
+for public catalog checks, account-specific blockers and bounded live model evidence.

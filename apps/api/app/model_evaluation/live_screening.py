@@ -369,6 +369,24 @@ class LiveScreeningService:
                 require_allowance(grant, prepared.plan.model)
                 self.free.configure([grant])
             provider = _ScreeningProvider(adapter, self.capacity, prepared.plan)
+            tasks = [
+                item.task.model_copy(update={"timeout_seconds": timeout_seconds})
+                for item in SCREENING_CASES
+            ]
+
+            def build_report(scored):
+                return LiveScreeningResult(
+                    plan=prepared.plan,
+                    plan_hash=prepared.plan_hash,
+                    started_at=started_at,
+                    tasks=tasks,
+                    result=scored,
+                    failure_categories=provider.failures,
+                )
+
+            def checkpoint(scored):
+                self.history.checkpoint(actor, body.run_id, build_report(scored))
+
             scored = await score_screening_provider(
                 provider,
                 _RUN_CASES,
@@ -376,18 +394,9 @@ class LiveScreeningService:
                 response_for=provider.response_for,
                 record_usage=True,
                 timeout_seconds=timeout_seconds,
+                checkpoint=checkpoint,
             )
-            report = LiveScreeningResult(
-                plan=prepared.plan,
-                plan_hash=prepared.plan_hash,
-                started_at=started_at,
-                tasks=[
-                    item.task.model_copy(update={"timeout_seconds": timeout_seconds})
-                    for item in SCREENING_CASES
-                ],
-                result=scored,
-                failure_categories=provider.failures,
-            )
+            report = build_report(scored)
         except (Exception, asyncio.CancelledError):
             self.history.finish(actor, body.run_id)
             raise
