@@ -350,6 +350,13 @@ per-task scores, response times, and reported token use. Runs must share the
 same dataset and scoring versions for side-by-side comparison. Each new live
 benchmark requires its own exact zero-cost approval.
 
+For integrations using the shared request ledger, Resources checks that its
+durable balance can cover the remaining cases before each dispatch. If the
+ledger has fewer units than the remaining cases require, the run records a
+quota failure and sends no further requests. This includes weighted trial
+requests. Earlier manual tests and screening attempts debit the same ledger.
+Groq continues to enforce its native request and token windows per dispatch.
+
 Resources records each scored live benchmark case before dispatching the next.
 If the run ends early, the existing history entry retains completed cases under
 a partial result without an overall score. A run that ends before any case is

@@ -49,9 +49,10 @@ class _ScreeningProvider:
     inference_mode = "approved_provider"
     is_local = False
 
-    def __init__(self, adapter, capacity, plan):
+    def __init__(self, adapter, capacity, plan, *, require_remaining_capacity=None):
         self.adapter = adapter
         self.capacity = capacity
+        self.require_remaining_capacity = require_remaining_capacity
         self.timeout_seconds = plan.timeout_seconds_per_request
         self.requests = dict(zip((case.case_id for case in _RUN_CASES), plan.requests, strict=True))
         self.name = adapter.name
@@ -68,14 +69,22 @@ class _ScreeningProvider:
         request = request.model_copy(
             update={"model": self.model_name, "timeout_seconds": self.timeout_seconds}
         )
+        remaining_requests = len(self.requests)
         expected = self.requests.pop(case_id, None)
         if expected is None or self.adapter.completion_payload(request) != expected:
             self.failures[case_id] = "approved_request_mismatch"
             self.halted = True
             raise ProviderExecutionDisabledError("screening request differs from the approved plan")
+
+        async def before_dispatch():
+            if self.require_remaining_capacity is not None:
+                await self.require_remaining_capacity(remaining_requests)
+
         try:
             result = await self.capacity.run(
-                lambda: self.adapter.execute(request), timeout_seconds=self.timeout_seconds
+                lambda: self.adapter.execute(request),
+                timeout_seconds=self.timeout_seconds,
+                before_dispatch=before_dispatch,
             )
         except ModelProviderError as error:
             self.failures[case_id] = error.category.value
@@ -368,7 +377,21 @@ class LiveScreeningService:
             if grant.integration != "groq":
                 require_allowance(grant, prepared.plan.model)
                 self.free.configure([grant])
-            provider = _ScreeningProvider(adapter, self.capacity, prepared.plan)
+
+            async def require_remaining_capacity(requests):
+                if not await asyncio.to_thread(
+                    self.free.available, grant, prepared.plan.model, requests=requests
+                ):
+                    raise QuotaExhaustedError("The verified request window cannot cover screening.")
+
+            provider = _ScreeningProvider(
+                adapter,
+                self.capacity,
+                prepared.plan,
+                require_remaining_capacity=(
+                    require_remaining_capacity if grant.integration != "groq" else None
+                ),
+            )
             tasks = [
                 item.task.model_copy(update={"timeout_seconds": timeout_seconds})
                 for item in SCREENING_CASES
