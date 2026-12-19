@@ -16,6 +16,19 @@ import '../styles/providers.css'
 
 type RoutingTierId = 'chat' | 'code' | 'reasoning' | 'edge'
 
+type ProviderCatalogEntry = Omit<ShowcaseProviderCatalogEntry,
+  'integration' | 'state' | 'avgLatencyMs' | 'reliabilityPct' | 'tokensRecorded' | 'costCeiling' | 'quotaRemainingPct'
+> & {
+  integration: string
+  state: string
+  avgLatencyMs: number | null
+  reliabilityPct: number | null
+  tokensRecorded: number | null
+  quotaRemainingPct: number | null
+  lastSuccessfulTest?: string
+  costCeiling?: string
+}
+
 interface RoutingTierMeta {
   id: RoutingTierId
   label: string
@@ -72,7 +85,7 @@ function integrationEmblem(integration: string) {
   return <Cpu size={17} />
 }
 
-function stateAccent(state: ShowcaseProviderCatalogEntry['state']) {
+function stateAccent(state: string) {
   if (state === 'ready') return '#34d399'
   if (state === 'standby') return '#fbbf24'
   return '#64748b'
@@ -205,37 +218,57 @@ export function Models() {
   const slots = system?.inferenceCapacity
   const totalTokens = (inference?.recordedInputTokens ?? 0) + (inference?.recordedOutputTokens ?? 0)
   const useShowcaseCatalog = isShowcase
+  const { manualTestRuns, refreshManualTestHistory } = providers
+  const hasProfiles = Boolean(providers.data?.profiles.length)
 
-  const catalogEntries = useMemo<(Omit<ShowcaseProviderCatalogEntry, 'integration'> & { integration: string })[]>(() => {
+  useEffect(() => {
+    if (view === 'routing' && !isShowcase && !hostedResources && hasProfiles) {
+      void refreshManualTestHistory?.().catch(() => { /* Measurements stay unavailable. */ })
+    }
+  }, [hasProfiles, isShowcase, refreshManualTestHistory, view])
+
+  const catalogEntries = useMemo<ProviderCatalogEntry[]>(() => {
     if (!useShowcaseCatalog) {
       return (providers.data?.profiles ?? []).map(profile => {
-        const matchesAcceptance = acceptance?.plan.provider_name === profile.provider_name ? acceptance : null
+        const matchesAcceptance = profile.integration === 'groq'
+          && acceptance?.plan.provider_name === profile.provider_name
+          && acceptance.plan.profile_revision === profile.revision
+          && acceptance.plan.evidence.model === profile.selected_model ? acceptance : null
         const obs = matchesAcceptance?.quota_observation
         const limitRpd = matchesAcceptance?.plan.evidence.limits.rpd ?? 0
         const quotaRemainingPct = obs && limitRpd > 0
           ? Math.min(100, Math.max(0, Math.round((obs.rpd_remaining / limitRpd) * 100)))
-          : 0
+          : null
+        const tests = (manualTestRuns ?? []).filter(run => run.provider_name === profile.provider_name
+          && run.integration === profile.integration && run.model === profile.selected_model)
+        const completed = tests.filter(run => run.status === 'completed')
+        const observed = completed.length + tests.filter(run => run.status === 'failed').length
+        const latencies = completed.flatMap(run => run.measurement ? [run.measurement.latency_ms] : [])
+        const tokens = tests.flatMap(run => [run.measurement?.input_tokens, run.measurement?.output_tokens])
+          .filter((value): value is number => value != null)
+        const lastSuccessfulTest = completed.flatMap(run => run.finished_at ? [run.finished_at] : [])
+          .sort((left, right) => Date.parse(right) - Date.parse(left))[0]
         return {
           provider_name: profile.provider_name,
           integration: profile.integration,
           selected_model: profile.selected_model,
-          role: profile.enabled ? 'Configured local operator provider profile' : 'Disabled profile awaiting acceptance / activation',
-          state: profile.state === 'configured' ? 'ready' : profile.credential_configured ? 'standby' : 'local_offline',
+          role: profile.enabled ? 'Enabled in configuration' : 'Disabled in configuration',
+          state: profile.state,
           quotaLabel: obs
-            ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining`
+            ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining when measured`
             : 'Measured after executed requests',
           quotaRemainingPct,
           resetWindow: obs?.rpd_resets_at ?? 'Unmeasured until live request',
-          avgLatencyMs: inference?.meanRecordedLatencyMs ? Math.round(inference.meanRecordedLatencyMs) : 0,
-          reliabilityPct: inference?.successfulExecutionRate != null ? Math.round(inference.successfulExecutionRate * 100) : 0,
-          tokensRecorded: totalTokens,
+          avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : null,
+          reliabilityPct: observed ? Math.round(completed.length / observed * 100) : null,
+          tokensRecorded: tokens.length ? tokens.reduce((sum, value) => sum + value, 0) : null,
+          lastSuccessfulTest,
           capabilities: Object.keys(profile.model_assignments),
-          costCeiling: '$0.00 / mo',
         }
       })
     }
     return showcaseProvidersCatalog
-  }, [useShowcaseCatalog, providers.data, acceptance, inference, totalTokens])
+  }, [useShowcaseCatalog, providers.data, acceptance, manualTestRuns])
 
   const inspectedProvider = useMemo(
     () => catalogEntries.find(item => item.provider_name === selectedProviderId) ?? catalogEntries[0],
@@ -254,7 +287,7 @@ export function Models() {
   }, [activeTier, catalogEntries])
 
   const demoTokenSum = useMemo(
-    () => Math.max(1, catalogEntries.reduce((sum, entry) => sum + entry.tokensRecorded, 0)),
+    () => Math.max(1, catalogEntries.reduce((sum, entry) => sum + (entry.tokensRecorded ?? 0), 0)),
     [catalogEntries],
   )
 
@@ -274,7 +307,7 @@ export function Models() {
             <p className="eyebrow">Intelligence capacity &amp; cost boundary</p>
             <h1>Resources &amp; AI Providers</h1>
           </div>
-          <span className="res-zero-pill"><i aria-hidden="true" /> {hostedResources ? '$0 paid ceiling per smoke request' : '$0.00 Zero-Cost Active'}</span>
+          <span className="res-zero-pill"><i aria-hidden="true" /> {hostedResources ? '$0 paid ceiling per smoke request' : useShowcaseCatalog ? '$0.00 Zero-Cost Active' : '$0 paid inference ceiling'}</span>
         </div>
 
         {!hostedResources && <nav className="res-view-switch" aria-label="Resources workspace mode">
@@ -462,8 +495,10 @@ export function Models() {
                     const isSelected = inspectedProvider?.provider_name === entry.provider_name
                     const dimmed = Boolean(activeTier && !tierMatchSet?.has(entry.provider_name))
                     const accent = stateAccent(entry.state)
-                    const ringPct = entry.state === 'local_offline' ? 0 : Math.max(0, Math.min(100, entry.quotaRemainingPct))
-                    const metricsText = entry.avgLatencyMs > 0 ? `${entry.avgLatencyMs} ms · ${entry.reliabilityPct}% rel` : 'Host offline · Local bound'
+                    const ringPct = entry.state === 'local_offline' ? 0 : Math.max(0, Math.min(100, entry.quotaRemainingPct ?? 0))
+                    const metricsText = useShowcaseCatalog
+                      ? ((entry.avgLatencyMs ?? 0) > 0 ? `${entry.avgLatencyMs} ms · ${entry.reliabilityPct}% rel` : 'Host offline · Local bound')
+                      : entry.state.replaceAll('_', ' ')
                     const shortModel = entry.selected_model.length > 29 ? `${entry.selected_model.slice(0, 27)}…` : entry.selected_model
 
                     return (
@@ -516,7 +551,7 @@ export function Models() {
                             transform="rotate(-90)"
                           />
                           <text x="0" y="3.5" textAnchor="middle" fill="#eef0f6" fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)">
-                            {entry.state === 'local_offline' ? 'OFF' : `${ringPct}%`}
+                            {entry.state === 'local_offline' ? 'OFF' : entry.quotaRemainingPct == null ? '—' : `${ringPct}%`}
                           </text>
                         </g>
                       </g>
@@ -531,24 +566,24 @@ export function Models() {
             <section className="res-bottom-strip" aria-label="Capacity and token distribution summary">
               <div className="res-balance-card">
                 <div className="res-balance-head">
-                  <span>Recorded Token Share {useShowcaseCatalog ? '(Showcase)' : '(Measured)'}</span>
+                  <span>{useShowcaseCatalog ? 'Recorded Token Share (Showcase)' : 'Fleet Tokens'}</span>
                   <strong>{totalTokens > 0 ? `${(totalTokens / 1000).toFixed(1)}k tokens` : 'Unmeasured'}</strong>
                 </div>
-                <div className="res-seg-track" aria-hidden="true">
-                  {catalogEntries.filter(e => e.tokensRecorded > 0).map(entry => (
+                {useShowcaseCatalog && <div className="res-seg-track" aria-hidden="true">
+                  {catalogEntries.filter(e => (e.tokensRecorded ?? 0) > 0).map(entry => (
                     <div
                       key={entry.provider_name}
                       className="res-seg-piece"
                       style={{
-                        width: `${Math.max(4, Math.round((entry.tokensRecorded / demoTokenSum) * 100))}%`,
+                        width: `${Math.max(4, Math.round(((entry.tokensRecorded ?? 0) / demoTokenSum) * 100))}%`,
                         background: stateAccent(entry.state),
                       }}
                     />
                   ))}
-                </div>
+                </div>}
                 <div className="res-balance-foot">
-                  <span>{totalTokens > 0 ? `${inference?.recordedInputTokens ?? 0} in / ${inference?.recordedOutputTokens ?? 0} out` : 'Zero metered billing'}</span>
-                  <span>{catalogEntries[0]?.provider_name ?? 'No primary'}: {catalogEntries[0]?.tokensRecorded.toLocaleString() ?? 0} tok</span>
+                  <span>{totalTokens > 0 ? `${inference?.recordedInputTokens ?? 0} in / ${inference?.recordedOutputTokens ?? 0} out` : useShowcaseCatalog ? 'Zero metered billing' : 'No recorded usage'}</span>
+                  {useShowcaseCatalog && <span>{catalogEntries[0]?.provider_name ?? 'No primary'}: {catalogEntries[0]?.tokensRecorded?.toLocaleString() ?? 0} tok</span>}
                 </div>
               </div>
 
@@ -567,7 +602,7 @@ export function Models() {
                 </div>
                 <div className="res-balance-foot">
                   <span>{slots?.status === 'available' ? 'Bounded worker queue nominal' : slots?.status ?? 'Capacity unconfirmed'}</span>
-                  <span>$0.00 / mo hard ceiling</span>
+                  <span>{useShowcaseCatalog ? '$0.00 / mo hard ceiling' : '$0 paid inference ceiling'}</span>
                 </div>
               </div>
             </section>
@@ -590,7 +625,9 @@ export function Models() {
                       <div className="res-insp-model">{inspectedProvider.selected_model}</div>
                     </div>
                   </div>
-                  <Status value={inspectedProvider.state === 'ready' ? 'ready' : inspectedProvider.state === 'standby' ? 'paused' : 'offline'} />
+                  <Status value={useShowcaseCatalog
+                    ? (inspectedProvider.state === 'ready' ? 'ready' : inspectedProvider.state === 'standby' ? 'paused' : 'offline')
+                    : inspectedProvider.state} />
                 </div>
 
                 <div className="res-quota-panel">
@@ -600,22 +637,22 @@ export function Models() {
                   </div>
                   <div className="res-quota-big">{inspectedProvider.quotaLabel}</div>
                   <div className="res-quota-track" aria-hidden="true">
-                    <div className="res-quota-fill" style={{ width: `${inspectedProvider.quotaRemainingPct}%` }} />
+                    <div className="res-quota-fill" style={{ width: `${inspectedProvider.quotaRemainingPct ?? 0}%` }} />
                   </div>
                 </div>
 
                 <div className="res-telemetry-arcs">
                   <SemiGaugeArc
                     title="Mean Latency"
-                    valueText={inspectedProvider.avgLatencyMs ? `${inspectedProvider.avgLatencyMs} ms` : 'Offline'}
-                    sub={inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Host unreachable'}
-                    pct={inspectedProvider.avgLatencyMs ? Math.max(12, Math.min(100, Math.round(100 - inspectedProvider.avgLatencyMs / 15))) : 0}
+                    valueText={useShowcaseCatalog && !inspectedProvider.avgLatencyMs ? 'Offline' : inspectedProvider.avgLatencyMs == null ? 'Unmeasured' : `${inspectedProvider.avgLatencyMs} ms`}
+                    sub={useShowcaseCatalog ? (inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Host unreachable') : 'Successful manual tests'}
+                    pct={inspectedProvider.avgLatencyMs != null && (!useShowcaseCatalog || inspectedProvider.avgLatencyMs > 0) ? Math.max(12, Math.min(100, Math.round(100 - inspectedProvider.avgLatencyMs / 15))) : 0}
                     color="#a78bfa"
                   />
                   <SemiGaugeArc
                     title="Reliability"
-                    valueText={inspectedProvider.reliabilityPct ? `${inspectedProvider.reliabilityPct}%` : '—'}
-                    sub={inspectedProvider.reliabilityPct ? 'Success rate' : 'No executions'}
+                    valueText={inspectedProvider.reliabilityPct == null || (useShowcaseCatalog && !inspectedProvider.reliabilityPct) ? '—' : `${inspectedProvider.reliabilityPct}%`}
+                    sub={useShowcaseCatalog ? (inspectedProvider.reliabilityPct ? 'Success rate' : 'No executions') : 'Manual test success rate'}
                     pct={inspectedProvider.reliabilityPct}
                     color="#34d399"
                   />
@@ -633,8 +670,11 @@ export function Models() {
 
                 <div className="res-kv-block">
                   <div className="res-kv-row"><span>Role</span><strong>{inspectedProvider.role}</strong></div>
-                  <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'System 24h tokens'}</span><strong>{inspectedProvider.tokensRecorded > 0 ? inspectedProvider.tokensRecorded.toLocaleString() : 'Unmeasured'}</strong></div>
-                  <div className="res-kv-row"><span>Cost cap</span><strong>{inspectedProvider.costCeiling}</strong></div>
+                  <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'Reported manual test tokens'}</span><strong>{useShowcaseCatalog && !inspectedProvider.tokensRecorded ? 'Unmeasured' : inspectedProvider.tokensRecorded?.toLocaleString() ?? 'Unmeasured'}</strong></div>
+                  {useShowcaseCatalog ? <div className="res-kv-row"><span>Cost cap</span><strong>{inspectedProvider.costCeiling}</strong></div>
+                    : <div className="res-kv-row"><span>Last successful manual test</span><strong>{inspectedProvider.lastSuccessfulTest
+                      ? <time dateTime={inspectedProvider.lastSuccessfulTest}>{new Date(inspectedProvider.lastSuccessfulTest).toLocaleString()}</time>
+                      : 'No successful test recorded'}</strong></div>}
                 </div>
               </>
             ) : (
@@ -790,7 +830,7 @@ export function Models() {
               <div className="res-config-col">
                 <section className="panel" aria-label="Zero-cost and credential boundary">
                   <h2>Zero-Cost &amp; Credential Boundary</h2>
-                  <p><strong>Cost limit:</strong> {hostedResources ? 'One explicitly approved Groq smoke request with a $0 paid ceiling.' : '$0.00 / mo hard enforcement — paid inference and billing upgrades remain locked off across all providers.'}</p>
+                  <p><strong>Cost limit:</strong> {hostedResources ? 'One explicitly approved Groq smoke request with a $0 paid ceiling.' : useShowcaseCatalog ? '$0.00 / mo hard enforcement' : '$0 paid ceiling for approved inference.'}</p>
                   <p><strong>Credential storage:</strong> {hostedResources ? 'The authenticated Resources service encrypts saved provider credentials.' : 'The local host protects provider keys with Windows DPAPI.'}</p>
                   <p><strong>Activation safety:</strong> Saving a provider profile never triggers inference. Hosted execution stays inactive until independently verified free-tier evidence and explicit approval of the exact one-request plan.</p>
                 </section>

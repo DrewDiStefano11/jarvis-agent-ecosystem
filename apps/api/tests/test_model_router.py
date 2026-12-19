@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 
+import httpx
 import pytest
 
 from app.core.config import Settings
@@ -23,6 +24,7 @@ from app.model_providers.errors import (
     MalformedProviderResponseError,
     ProviderUnavailableError,
     QuotaExhaustedError,
+    RateLimitError,
     RequestTimeoutError,
     UnknownProviderError,
 )
@@ -32,6 +34,7 @@ from app.model_providers.factory import (
     build_model_pricing,
     build_provider_registry,
 )
+from app.model_providers.http import retry_after, translate_http_error
 from app.model_providers.registry import ProviderRegistry
 from app.model_providers.retry import RetryExecutor, RetryPolicy
 from app.model_providers.router import ModelRouter, RoutingRequirements
@@ -310,6 +313,64 @@ async def test_retry_then_success_counts_every_attempt() -> None:
     assert result.content == "answer"
     assert len(provider.execute_calls) == 2
     assert delays == [0.25]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers,expected_delays",
+    [
+        ({"Retry-After": "2.5"}, [2.5]),
+        ({"Retry-After": "5"}, [5.0]),
+        ({"Retry-After": "6"}, []),
+        ({"Retry-After": "Fri, 01 Jan 2100 00:00:00 GMT"}, []),
+        ({"Retry-After": "9" * 320}, []),
+        ({"Retry-After": "malformed"}, [0.25]),
+        ({"Retry-After": "-1"}, [0.25]),
+        ({"Retry-After": "NaN"}, [0.25]),
+        ({"Retry-After": "inf"}, [0.25]),
+        ({"Retry-After": "1", "x-should-retry": "false"}, []),
+    ],
+)
+async def test_rate_limit_retry_obeys_provider_wait_and_local_budget(
+    headers: dict[str, str], expected_delays: list[float]
+) -> None:
+    response = httpx.Response(429, headers=headers)
+    request = httpx.Request("POST", "http://localhost/v1/chat/completions")
+    error = translate_http_error(
+        httpx.HTTPStatusError("rate limit", request=request, response=response),
+        provider="local",
+        model="local-model",
+    )
+    provider = FakeProvider("local", results=[error])
+    router_request = ModelExecutionRequest(prompt="hello")
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    router = _router(provider, attempts=2, sleep=sleep)
+
+    async def execute() -> ModelExecutionResponse:
+        return await router.execute(
+            request=router_request,
+            requirements=RoutingRequirements(),
+            budget=TaskBudget(maximum_requests=2),
+        )
+
+    if expected_delays:
+        result = await execute()
+        assert result.content == "answer"
+        assert len(provider.execute_calls) == 2
+    else:
+        with pytest.raises(RateLimitError) as raised:
+            await execute()
+        assert raised.value is error
+        assert len(provider.execute_calls) == 1
+    assert delays == expected_delays
+
+
+def test_retry_after_preserves_delay_larger_than_maximum_configurable_wait() -> None:
+    assert retry_after(httpx.Response(429, headers={"Retry-After": "3600"})) == 3600
 
 
 @pytest.mark.asyncio

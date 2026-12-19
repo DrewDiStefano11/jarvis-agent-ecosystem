@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Models } from './Models'
 import { useAppStore } from '../state/AppStore'
+import type { ManualModelTestSummary } from '../state/screeningBenchmark'
 
 vi.mock('../state/AppStore', () => ({ useAppStore: vi.fn() }))
 const providers = {
@@ -79,5 +80,55 @@ describe('AI provider configuration', () => {
     render(<Models />)
     fireEvent.click(screen.getByRole('button', { name: 'Routing & Capacity' }))
     expect(screen.getByText('No live provider profiles configured yet')).toBeInTheDocument()
+  })
+
+  it('attributes recent manual observations only to the exact provider and model', () => {
+    const profile = {
+      provider_name: 'primary', integration: 'groq', selected_model: 'model-a',
+      model_assignments: {}, enabled: true, revision: 1, credential_configured: true, state: 'configured',
+    }
+    const other = { ...profile, provider_name: 'secondary', credential_configured: false, state: 'credential_required' }
+    const measurement = { latency_ms: 124, input_tokens: 20, output_tokens: 4, error_category: null, usage_quality: 'reported' }
+    const successfulAt = '2026-12-19T12:30:00Z'
+    const successful: ManualModelTestSummary = {
+      run_id: 'latest-success', started_at: '2026-12-19T12:29:00Z',
+      provider_name: 'primary', integration: 'groq', model: 'model-a',
+      finished_at: successfulAt, status: 'completed', measurement,
+    }
+    const refreshManualTestHistory = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(useAppStore).mockReturnValue({
+      providers: {
+        ...providers, data: { ...providers.data, profiles: [profile, other] }, refreshManualTestHistory,
+        manualTestRuns: [
+          { ...successful, run_id: 'earlier-success', started_at: '2026-12-18T08:59:00Z', finished_at: '2026-12-18T09:00:00Z', measurement: { ...measurement, latency_ms: 76, input_tokens: 10 } },
+          successful,
+          { ...successful, run_id: 'failed', status: 'failed', measurement: { ...measurement, latency_ms: 800, input_tokens: null, output_tokens: null, error_category: 'request_timeout' } },
+          { ...successful, run_id: 'interrupted', status: 'interrupted', measurement: null },
+          { ...successful, run_id: 'other-model', model: 'model-b', finished_at: '2026-12-19T15:00:00Z' },
+          { ...successful, run_id: 'other-integration', integration: 'gemini', finished_at: '2026-12-19T15:00:00Z' },
+        ] satisfies ManualModelTestSummary[],
+      },
+      runtime: { actorId: 'model-operator' },
+      system: { autonomousWorker: { inferenceMetrics: {
+        meanRecordedLatencyMs: 321, successfulExecutionRate: 0.98, recordedInputTokens: 2000, recordedOutputTokens: 1000,
+      } } },
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<Models />)
+    fireEvent.click(screen.getByRole('button', { name: 'Routing & Capacity' }))
+    expect(refreshManualTestHistory).toHaveBeenCalledOnce()
+    const inspector = within(screen.getByRole('complementary', { name: 'Provider and quota inspector' }))
+    expect(inspector.getByText('configured')).toBeInTheDocument()
+    expect(inspector.getByText('100 ms')).toBeInTheDocument()
+    expect(inspector.getByText('67%')).toBeInTheDocument()
+    expect(inspector.getByText('38')).toBeInTheDocument()
+    expect(inspector.getByText(new Date(successfulAt).toLocaleString())).toHaveAttribute('datetime', successfulAt)
+    expect(inspector.queryByText('321 ms')).not.toBeInTheDocument()
+    expect(inspector.queryByText(/\/ mo/)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect provider secondary' }))
+    expect(inspector.getByText('credential required')).toBeInTheDocument()
+    expect(inspector.getByText('No successful test recorded')).toBeInTheDocument()
+    expect(inspector.queryByText('100 ms')).not.toBeInTheDocument()
+    expect(inspector.queryByText('Offline')).not.toBeInTheDocument()
   })
 })

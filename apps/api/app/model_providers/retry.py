@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from math import isfinite
 from typing import TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -38,9 +39,9 @@ class RetryPolicy(BaseModel):
             self.maximum_backoff_seconds,
             self.initial_backoff_seconds * (2 ** max(0, attempt - 1)),
         )
-        if retry_after_seconds is None:
+        if retry_after_seconds is None or not isfinite(retry_after_seconds):
             return exponential
-        return min(self.maximum_backoff_seconds, max(exponential, retry_after_seconds))
+        return max(exponential, retry_after_seconds)
 
 
 class RetryExecutor:
@@ -100,6 +101,19 @@ class RetryExecutor:
                     )
                     raise
                 delay = self.policy.delay(attempt, exc.retry_after_seconds)
+                if delay > self.policy.maximum_backoff_seconds:
+                    logger.info(
+                        "model retry stopped by wait budget provider=%s model=%s "
+                        "category=%s attempt=%s delay_seconds=%s task_id=%s correlation_id=%s",
+                        exc.provider,
+                        exc.model or request.model,
+                        exc.category.value,
+                        attempt,
+                        delay,
+                        request.task_id,
+                        request.correlation_id,
+                    )
+                    raise
                 logger.info(
                     "model retry scheduled provider=%s model=%s category=%s attempt=%s "
                     "delay_seconds=%s task_id=%s correlation_id=%s",
