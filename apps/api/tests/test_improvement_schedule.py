@@ -609,6 +609,25 @@ def test_active_improvement_policy_requires_bounded_integer(value):
         ImprovementSchedulePolicy(maximum_active_tasks=value)
 
 
+@pytest.mark.parametrize("source", ["draft_capacity.py", "native_queue.py"])
+def test_draft_capacity_source_changes_invalidate_scheduling_policy(monkeypatch, source):
+    from pathlib import Path
+
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+    from app.self_improvement.schedule import policy_digest
+
+    policy = ImprovementSchedulePolicy(maximum_review_pending_drafts=2)
+    before = policy_digest(policy)
+    read_text = Path.read_text
+
+    def changed(path, *args, **kwargs):
+        data = read_text(path, *args, **kwargs)
+        return data + "\n# different policy implementation" if path.name == source else data
+
+    monkeypatch.setattr(Path, "read_text", changed)
+    assert policy_digest(policy) != before
+
+
 @pytest.mark.asyncio
 async def test_independent_refill_uses_free_slot_while_failed_owner_remains(
     schedule_app, monkeypatch
