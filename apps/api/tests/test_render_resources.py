@@ -464,6 +464,171 @@ async def test_hosted_live_screening_requires_separate_owner_activation(hosted):
 
 
 @pytest.mark.parametrize("hosted", [(True, "free_only", True)], indirect=True)
+@pytest.mark.parametrize("interleaved_quota_decrease", [False, True])
+async def test_gemini_schema_diagnostic_is_a_separately_approved_two_case_run(
+    hosted, monkeypatch, interleaved_quota_decrease
+):
+    from app.models.screening_benchmark import GEMINI_JSON_DIAGNOSTIC, GEMINI_JSON_DIAGNOSTIC_MODEL
+
+    core, portal, _ = hosted
+    monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
+    calls = []
+    replies = iter(
+        (
+            '{"expression":"max(lower, min(value, upper))"}',
+            '```json\n{"expression":"start <= index < end","cause":"inclusive_end"}\n```',
+        )
+    )
+
+    async def intercepted(self, outgoing):
+        assert (
+            str(outgoing.url)
+            == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        assert outgoing.method == "POST"
+        assert outgoing.headers["Authorization"] == "Bearer " + KEY
+        calls.append(json.loads(outgoing.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": GEMINI_JSON_DIAGNOSTIC_MODEL,
+                "choices": [{"finish_reason": "stop", "message": {"content": next(replies)}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            },
+            request=outgoing,
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercepted)
+    benchmark = BASE + "/benchmarks/screening/live"
+    now = datetime.now(UTC)
+    valid_until = (now + timedelta(minutes=10)).isoformat()
+    profile = draft(
+        provider_name="gemini",
+        integration="gemini",
+        selected_model=GEMINI_JSON_DIAGNOSTIC_MODEL,
+        api_key=KEY,
+    ).model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
+    evidence = {
+        "provider": "gemini",
+        "integration": "gemini",
+        "models": [GEMINI_JSON_DIAGNOSTIC_MODEL],
+        "account_id": "fixture-account",
+        "shared_bucket": "resources-screening:gemini",
+        "credential_env": "UNUSED_FIXTURE_KEY",
+        "credential_fingerprint": sha256(KEY.encode()).hexdigest(),
+        "evidence_reference": "fixture://synthetic-account",
+        "verified_at": now.isoformat(),
+        "valid_until": valid_until,
+        "window_start": (now - timedelta(minutes=5)).isoformat(),
+        "resets_at": valid_until,
+        "remaining_requests": 5,
+        "nonbillable": True,
+        "billing_enabled": False,
+        "credit_consumption": False,
+        "automatic_recharge": False,
+    }
+    standard = {"provider_name": "gemini", "expected_revision": 1, "evidence": evidence}
+    diagnostic = {
+        **standard,
+        "dataset_version": GEMINI_JSON_DIAGNOSTIC,
+        "evidence": {**evidence, "remaining_requests": 2},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+    ) as client:
+        saved = await client.post(BASE + "/profiles", headers=AUTH, json=profile)
+        assert saved.status_code == 200, saved.text
+
+        wrong_model = await client.post(
+            benchmark + "/prepare",
+            headers=AUTH,
+            json={**diagnostic, "evidence": {**evidence, "models": ["gemini-other"]}},
+        )
+        assert wrong_model.json()["error"]["code"] == "LIVE_SCREENING_DIAGNOSTIC_MODEL_UNSUPPORTED"
+        baseline = await client.post(benchmark + "/prepare", headers=AUTH, json=standard)
+        assert baseline.status_code == 200, baseline.text
+        baseline_proposal = baseline.json()["data"]
+        baseline_plan = baseline_proposal["plan"]
+        prepared = await client.post(benchmark + "/prepare", headers=AUTH, json=diagnostic)
+        assert prepared.status_code == 200, prepared.text
+        assert calls == []
+        proposal = prepared.json()["data"]
+        plan = proposal["plan"]
+        assert plan["dataset_version"] == GEMINI_JSON_DIAGNOSTIC
+        assert plan["maximum_requests"] == 2 and plan["paid_ceiling_usd"] == 0
+        for body, original, keys in zip(
+            plan["requests"],
+            baseline_plan["requests"][:2],
+            (["expression"], ["expression", "cause"]),
+            strict=True,
+        ):
+            assert {
+                key: value for key, value in body.items() if key != "response_format"
+            } == original
+            schema = body["response_format"]["json_schema"]["schema"]
+            assert schema["required"] == keys and schema["additionalProperties"] is False
+
+        approval = {
+            **diagnostic,
+            "run_id": plan["run_id"],
+            "expires_at": plan["expires_at"],
+            "expected_plan_hash": proposal["plan_hash"],
+            "plan_signature": proposal["plan_signature"],
+            "confirmation": "approve_exact_live_screening_at_zero_cost",
+        }
+        swap = await client.post(
+            benchmark + "/execute",
+            headers=AUTH,
+            json={
+                **approval,
+                "evidence": evidence,
+                "run_id": baseline_plan["run_id"],
+                "expires_at": baseline_plan["expires_at"],
+                "expected_plan_hash": baseline_proposal["plan_hash"],
+                "plan_signature": baseline_proposal["plan_signature"],
+            },
+        )
+        assert swap.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
+        assert calls == []
+
+        ledger = portal.app.state.live_screening_service.free
+        reserve = ledger.reserve
+
+        def clamp_before_reserve(grant, model, **kwargs):
+            ledger.configure([grant.model_copy(update={"remaining_requests": 1})])
+            reserve(grant, model, **kwargs)
+
+        with monkeypatch.context() as interleaved:
+            if interleaved_quota_decrease:
+                interleaved.setattr(ledger, "reserve", clamp_before_reserve)
+            result = await client.post(benchmark + "/execute", headers=AUTH, json=approval)
+        assert result.status_code == 200, result.text
+        report = result.json()["data"]
+        if interleaved_quota_decrease:
+            assert calls == []
+            assert report["result"]["quality_percent"] is None
+            assert report["failure_categories"]["coding-clamp-001"] == "hard_quota_exhausted"
+        else:
+            assert calls == plan["requests"]
+            assert report["result"]["quality_percent"] == 50
+            assert [item["attempts"][0]["result"] for item in report["result"]["tasks"]] == [
+                "ok",
+                "response_format_invalid",
+            ]
+        assert (
+            await client.post(benchmark + "/execute", headers=AUTH, json=approval)
+        ).status_code == 409
+        assert len(calls) == (0 if interleaved_quota_decrease else 2)
+        detail = await client.get(f"{benchmark}/runs/{plan['run_id']}", headers=AUTH)
+        assert detail.json()["data"]["report"] == report
+        assert detail.json()["data"]["summary"]["dataset_version"] == GEMINI_JSON_DIAGNOSTIC
+        assert KEY not in detail.text and proposal["plan_signature"] not in detail.text
+        assert ledger.snapshot()[0]["remaining_requests"] == (
+            1 if interleaved_quota_decrease else 0
+        )
+
+
+@pytest.mark.parametrize("hosted", [(True, "free_only", True)], indirect=True)
 @pytest.mark.parametrize(
     ("integration", "model", "endpoint"),
     [

@@ -99,7 +99,11 @@ export interface LiveScreeningApprovalProposal {
   plan_hash: string
 }
 
+export const geminiJsonDiagnosticDataset = 'jarvis-gemini-json-diagnostic/1'
+export const geminiJsonDiagnosticModel = 'gemini-3.5-flash-lite'
+
 export interface LiveScreeningEvidenceInput {
+  dataset_version?: typeof geminiJsonDiagnosticDataset
   provider_name: string
   expected_revision: number
   evidence: Record<string, unknown>

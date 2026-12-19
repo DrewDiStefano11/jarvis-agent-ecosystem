@@ -45,6 +45,58 @@ it('reveals the exact request before asking for a separate execution action', as
   }
 })
 
+it('requires a separate approval for the exact Gemini two-case diagnostic', async () => {
+  const model = 'gemini-3.5-flash-lite'
+  const profile: ProviderProfile = {
+    provider_name: 'gemini', integration: 'gemini', selected_model: model,
+    priority: 50, model_assignments: {}, enabled: false, revision: 3,
+    credential_configured: true, credential_evidence_matches: false, state: 'disabled',
+  }
+  const evidence = { provider: 'gemini', integration: 'gemini', models: [model] }
+  const props = {
+    profiles: [profile, { ...profile, provider_name: 'gemini-other', selected_model: 'other' }],
+    prepare: vi.fn().mockResolvedValue(undefined),
+    execute: vi.fn().mockResolvedValue('completed'), discard: vi.fn(),
+  }
+  const proposal: LiveScreeningApprovalProposal = {
+    plan_hash: 'diagnostic-plan-hash',
+    plan: {
+      run_id: 'diagnostic-sample', provider_name: 'gemini', model,
+      endpoint: 'https://example.invalid/chat/completions', expires_at: '2099-12-17T18:01:00Z',
+      dataset_version: 'jarvis-gemini-json-diagnostic/1', scoring_version: 'deterministic/2',
+      maximum_requests: 2, maximum_output_tokens_per_request: 256, timeout_seconds_per_request: 30,
+      concurrency: 1, paid_ceiling_usd: 0, requests: [{ model }, { model }],
+    },
+  }
+  const { rerender } = render(<LiveScreeningApproval {...props} proposal={null} />)
+  const selector = screen.getByLabelText('Saved provider and model')
+  fireEvent.change(selector, { target: { value: 'gemini-other' } })
+  expect(screen.queryByLabelText(/Gemini structured JSON diagnostic/)).not.toBeInTheDocument()
+  fireEvent.change(selector, { target: { value: 'gemini' } })
+  const toggle = screen.getByRole('checkbox', { name: /Gemini structured JSON diagnostic/ })
+  expect(toggle).not.toBeChecked()
+  fireEvent.click(toggle)
+  const fileText = vi.spyOn(File.prototype, 'text').mockResolvedValue(JSON.stringify(evidence))
+  try {
+    await userEvent.upload(screen.getByLabelText('Verified free-tier evidence (JSON)'),
+      new File([JSON.stringify(evidence)], 'evidence.json', { type: 'application/json' }))
+    fireEvent.submit(screen.getByRole('button', { name: 'Prepare live screening plan' }).closest('form')!)
+    await waitFor(() => expect(props.prepare).toHaveBeenCalledWith(expect.objectContaining({
+      dataset_version: 'jarvis-gemini-json-diagnostic/1',
+    })))
+    expect(props.execute).not.toHaveBeenCalled()
+    rerender(<LiveScreeningApproval {...props} proposal={proposal} />)
+    expect(screen.getByText(/2 requests maximum/)).toBeInTheDocument()
+    expect(screen.getByText(/Two-case diagnostic for coding and debugging/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and run exact plan' }))
+    await waitFor(() => expect(props.execute).toHaveBeenCalledWith('diagnostic-plan-hash', expect.objectContaining({
+      dataset_version: 'jarvis-gemini-json-diagnostic/1',
+    })))
+  } finally {
+    fileText.mockRestore()
+  }
+})
+
 it('reviews a single prompt, then displays the response and usage', async () => {
   const profile: ProviderProfile = {
     provider_name: 'gemini', integration: 'gemini', selected_model: 'sample',

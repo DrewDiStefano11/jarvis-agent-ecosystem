@@ -362,6 +362,13 @@ If the run ends early, the existing history entry retains completed cases under
 a partial result without an overall score. A run that ends before any case is
 recorded appears as interrupted. Neither state can replay the spent approval.
 
+For `gemini-3.5-flash-lite`, the optional two-case structured JSON diagnostic
+repeats the original coding and debugging prompts with a fixed response schema.
+The diagnostic has its own dataset version and requires separate approval.
+The same strict parser and private checks score the returned answers. Its
+results appear in live history and carry no qualification or routing authority.
+[Gemini structured output](https://aistudio.google.com/docs/openai#structured-output)
+
 See the [December 19 remote provider verification](provider-verification-20261219.md)
 for public catalog checks, account-specific blockers and bounded live model evidence.
 
