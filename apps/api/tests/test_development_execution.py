@@ -1541,22 +1541,23 @@ async def test_native_monitor_preserves_original_lease_and_waits_for_gate_settle
         )
         service.settings.worker_enabled = True
         service.monitor_interval_seconds = 0.03
-        app.state.settings.autonomous_worker_lease_seconds = 15
+        lease_seconds = 30 if mode == "renew" else 15
+        app.state.settings.autonomous_worker_lease_seconds = lease_seconds
         entered, revoked, release, settled = Event(), Event(), Event(), Event()
-        # Only renewal must outlive a deliberately short lease. In the stop
-        # cases an unrelated lease expiry would end the gate before it can
-        # observe revocation within the three-second assertion window.
-        lease_seconds = (
-            0.8 if mode == "renew" else app.state.settings.autonomous_worker_lease_seconds
-        )
-        short_expiry = datetime.now(UTC) + timedelta(seconds=lease_seconds)
-        with service.dispatches.repository.leases._write() as session:
-            session.get(TaskLeaseRow, root.plan.task_id).expires_at = short_expiry
+        renewal_armed, renewed = Event(), Event()
+        if mode != "renew":
+            # An expired lease must not obscure the independent stop signal.
+            with service.dispatches.repository.leases._write() as session:
+                session.get(TaskLeaseRow, root.plan.task_id).expires_at = datetime.now(
+                    UTC
+                ) + timedelta(seconds=lease_seconds)
 
         # This test owns a blocking native-boundary fixture, with no Git/network
         # effect or permissive production validation consumer. Exact stage
         # approval checks are exercised by the separate real pipeline case.
         def fixture_renew(owner, principal, workspace, original, dispatch):
+            if mode == "renew" and not renewal_armed.is_set():
+                return
             checked, _ = owner.check(principal, workspace, original, dispatch, advancing=False)
             if not owner.settings.worker_enabled or not checked.plan.limits.queued_for_worker:
                 raise DomainError("DEVELOPMENT_WORKER_DISABLED", "Paused", 409)
@@ -1564,8 +1565,9 @@ async def test_native_monitor_preserves_original_lease_and_waits_for_gate_settle
                 checked.plan.task_id,
                 original.worker_id,
                 original.lease_token,
-                min(15, int(owner.dispatches.remaining_seconds(checked))),
+                min(lease_seconds, int(owner.dispatches.remaining_seconds(checked))),
             )
+            renewed.set()
 
         monkeypatch.setattr(native_queue, "renew_queued", fixture_renew, raising=False)
 
@@ -1589,17 +1591,28 @@ async def test_native_monitor_preserves_original_lease_and_waits_for_gate_settle
         monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
         running = asyncio.create_task(service.run_once(authority.worker_id, actor))
         try:
-            assert await asyncio.to_thread(entered.wait, 3)
+            assert await asyncio.to_thread(entered.wait, 30 if mode == "renew" else 3)
             if mode == "renew":
-                await asyncio.sleep(1.05)
-                release.set()
-                result = await running
-                assert result.state == "fixture-completed"
+                # Start the short lease once the gate is active. Use less than
+                # half of the renewal duration, as the native monitor requires.
+                short_lease_seconds = lease_seconds / 3
+                with service.dispatches.repository.leases._write() as session:
+                    lease = session.get(TaskLeaseRow, root.plan.task_id)
+                    short_expiry = datetime.now(UTC) + timedelta(seconds=short_lease_seconds)
+                    lease.expires_at = short_expiry
+                renewal_armed.set()
+                assert await asyncio.to_thread(renewed.wait, short_lease_seconds)
+                remaining = (short_expiry - datetime.now(UTC)).total_seconds()
+                await asyncio.sleep(max(0, remaining) + 0.05)
+                assert datetime.now(UTC) > short_expiry and not running.done()
                 current = app.state.task_leases.assert_current(
                     root.plan.task_id, authority.worker_id, authority.lease_token
                 )
                 assert current.expiresAt.replace(tzinfo=UTC) > short_expiry
                 assert current.leaseToken == authority.lease_token
+                release.set()
+                result = await running
+                assert result.state == "fixture-completed"
             else:
                 if mode == "worker":
                     service.settings.worker_enabled = False

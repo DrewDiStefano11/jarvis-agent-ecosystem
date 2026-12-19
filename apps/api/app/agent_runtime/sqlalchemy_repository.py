@@ -465,7 +465,6 @@ class SqlAlchemyAgentRuntimeRepository(AgentRuntimeRepository):
                         )
                     )
                     self._store_outbox(s, e)
-                s.query(AgentRuntimeCheckpointRow).filter_by(run_id=run_id).delete()
                 s.query(AgentRuntimeAttemptRow).filter_by(run_id=run_id).delete()
                 for x in ag.attempts:
                     s.add(
@@ -476,16 +475,7 @@ class SqlAlchemyAgentRuntimeRepository(AgentRuntimeRepository):
                             contract_json=dump(x),
                         )
                     )
-                for x in ag.checkpoints:
-                    s.add(
-                        AgentRuntimeCheckpointRow(
-                            checkpoint_id=x.checkpoint_id,
-                            run_id=run_id,
-                            attempt_id=x.attempt_id,
-                            checkpoint_sequence=x.checkpoint_sequence,
-                            contract_json=dump(x),
-                        )
-                    )
+                self._project_checkpoints(s, run_id, ag.checkpoints, len(old))
                 self._store(s, processed_command)
                 self._store_audit(s, processed_command, snapshot, events, previous_state)
                 s.flush()
@@ -511,6 +501,48 @@ class SqlAlchemyAgentRuntimeRepository(AgentRuntimeRepository):
                 command_id=processed_command.command_id,
                 metadata={"constraint": "runtime_transaction"},
             ) from exc
+
+    @staticmethod
+    def _project_checkpoints(
+        session: Session,
+        run_id: str,
+        checkpoints: tuple[AgentRunCheckpoint, ...],
+        previous_event_sequence: int,
+    ) -> None:
+        row = AgentRuntimeCheckpointRow
+        prior_count = sum(
+            checkpoint.event_sequence <= previous_event_sequence for checkpoint in checkpoints
+        )
+        stored = session.execute(
+            select(row.checkpoint_id, row.checkpoint_sequence, row.attempt_id, row.contract_json)
+            .where(row.run_id == run_id)
+            .order_by(row.checkpoint_sequence)
+        ).all()
+        # A verified replay guarantees an ordered, contiguous checkpoint prefix.
+        # Append only when the stored projection matches that prefix byte-for-byte.
+        if len(stored) == prior_count and all(
+            actual
+            == (
+                expected.checkpoint_id,
+                expected.checkpoint_sequence,
+                expected.attempt_id,
+                dump(expected),
+            )
+            for actual, expected in zip(stored, checkpoints, strict=False)
+        ):
+            checkpoints = checkpoints[prior_count:]
+        else:
+            session.query(row).filter_by(run_id=run_id).delete()
+        for checkpoint in checkpoints:
+            session.add(
+                row(
+                    checkpoint_id=checkpoint.checkpoint_id,
+                    run_id=run_id,
+                    attempt_id=checkpoint.attempt_id,
+                    checkpoint_sequence=checkpoint.checkpoint_sequence,
+                    contract_json=dump(checkpoint),
+                )
+            )
 
     @staticmethod
     def _require_execution_fence(

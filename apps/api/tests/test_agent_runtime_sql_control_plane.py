@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text, update
 
@@ -309,6 +310,69 @@ def test_runtime_sql_concurrent_identical_command_replays_once(tmp_path) -> None
         assert results == [False, True]
         assert app.state.agent_runtime_repository.load_run("run-sql-2").version == 2
         assert app.state.agent_runtime_repository.integrity_check("run-sql-2") is True
+
+
+@pytest.mark.parametrize("drift", [None, "missing_row", "corrupt_contract", "wrong_attempt"])
+def test_runtime_sql_checkpoint_projection_appends_or_repairs(tmp_path, drift) -> None:
+    app = create_app(delay_ms=1, database_url=database_url(tmp_path / "runtime-projection.db"))
+    with TestClient(app):
+        runtime = app.state.agent_runtime_service
+        prepare_running_run(runtime)
+        original = RecordCheckpointCommand(
+            run_id="run-1",
+            command_id="cmd-checkpoint-a",
+            expected_run_version=6,
+            timestamp=ts(5),
+            actor_reference="worker-1",
+            checkpoint_id="checkpoint-a",
+            state_reference="checkpoint://state/a",
+            integrity_digest="sha256:aaaaaaaaaaaaaaaa",
+        )
+        runtime.record_checkpoint(original)
+        before = runtime.repository.list_checkpoints("run-1")
+        with runtime.repository.sessions.begin() as session:
+            if drift is None:
+                for operation in ("UPDATE", "DELETE"):
+                    session.execute(
+                        text(
+                            f"CREATE TRIGGER reject_checkpoint_{operation.lower()} "
+                            f"BEFORE {operation} ON agent_runtime_checkpoints "
+                            "BEGIN SELECT RAISE(ABORT, 'old checkpoint was rewritten'); END"
+                        )
+                    )
+            elif drift == "missing_row":
+                session.execute(text("DELETE FROM agent_runtime_checkpoints"))
+            elif drift == "corrupt_contract":
+                session.execute(text("UPDATE agent_runtime_checkpoints SET contract_json = '{'"))
+            else:
+                session.execute(text("UPDATE agent_runtime_checkpoints SET attempt_id = 'other'"))
+        runtime.record_checkpoint(
+            original.model_copy(
+                update={
+                    "command_id": "cmd-checkpoint-b",
+                    "expected_run_version": 7,
+                    "timestamp": ts(6),
+                    "checkpoint_id": "checkpoint-b",
+                    "state_reference": "checkpoint://state/b",
+                }
+            )
+        )
+        checkpoints = runtime.repository.list_checkpoints("run-1")
+        assert checkpoints[:1] == before
+        assert [checkpoint.checkpoint_id for checkpoint in checkpoints] == [
+            "checkpoint-a",
+            "checkpoint-b",
+        ]
+        with runtime.repository.sessions() as session:
+            assert (
+                session.execute(
+                    text(
+                        "SELECT attempt_id FROM agent_runtime_checkpoints WHERE checkpoint_id = 'checkpoint-a'"
+                    )
+                ).scalar_one()
+                == before[0].attempt_id
+            )
+        assert runtime.repository.integrity_check("run-1")
 
 
 def test_runtime_sql_historical_checkpoint_no_op_does_not_rewrite_projection(tmp_path) -> None:
