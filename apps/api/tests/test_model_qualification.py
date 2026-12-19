@@ -8,6 +8,7 @@ so no Ollama service, download, or network access is ever required.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -1070,6 +1071,15 @@ def test_suite_digest_includes_concrete_expectation_type() -> None:
     first = EvaluationCase(**{**case.__dict__, "expectations": (ExpectContainsAll(**common),)})
     second = EvaluationCase(**{**case.__dict__, "expectations": (ExpectContainsNone(**common),)})
     assert evaluation_suite_digest((first,)) != evaluation_suite_digest((second,))
+
+
+def test_suite_digest_distinguishes_case_output_token_limits() -> None:
+    case = case_by_id("capability-basic")
+    digests = {
+        evaluation_suite_digest((replace(case, max_output_tokens=limit),))
+        for limit in (None, 256, 1536)
+    }
+    assert len(digests) == 3
 
 
 def test_suite_digest_changes_with_catalog() -> None:
