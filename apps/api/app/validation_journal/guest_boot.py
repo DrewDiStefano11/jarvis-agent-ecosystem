@@ -198,7 +198,12 @@ class GuestBootFence:
 
         scope = SimpleNamespace(owner=snapshot.intent.owner, gate=selected.gate)
         return _native_deadline(
-            self.delivery.service, self.delivery.request, scope, snapshot, session
+            self.delivery.service,
+            self.delivery.actor,
+            self.delivery.request,
+            scope,
+            snapshot,
+            session,
         )
 
     def require_unclaimed_attachment(self, intent, capsule):

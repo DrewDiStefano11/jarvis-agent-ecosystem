@@ -3,9 +3,10 @@
 from datetime import timedelta
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, Field, model_serializer, model_validator
+from pydantic import AwareDatetime, Field, field_validator, model_serializer, model_validator
 
 from app.models.agent_runtime import HeartbeatCommand
+from app.models.development_validation import Gate, checked_path
 from app.models.self_build import Commit, Contract, Digest, Identifier, WorkspaceIntent
 
 PublicKey = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -49,6 +50,57 @@ class RuntimeGrantLimits(Contract):
     maximum_renewals: int = Field(ge=0, le=16, strict=True)
 
 
+class SourceValidationLimits(Contract):
+    allowed_paths: tuple[str, ...] = Field(min_length=1, max_length=32)
+    allowed_gates: tuple[Gate, ...] = Field(min_length=1, max_length=9)
+    validation_policy_sha256: Digest
+    lifetime_seconds: int = Field(ge=1, le=3600, strict=True)
+
+    @field_validator("allowed_paths")
+    @classmethod
+    def require_exact_nonprivileged_paths(cls, values):
+        checked = tuple(checked_path(path) for path in values)
+        protected = (
+            ".github/",
+            "scripts/",
+            "agents/",
+            "apps/api/migrations/",
+            "apps/api/app/agent_runtime/",
+            "apps/api/app/core/",
+            "apps/api/app/db/",
+            "apps/api/app/identity/",
+            "apps/api/app/operating_",
+            "apps/api/app/operational_",
+            "apps/api/app/installed_artifact_verifier",
+            "apps/api/app/remote_control/",
+            "apps/api/app/repositories/",
+            "apps/api/app/runtime_supervisor/",
+            "apps/api/app/self_build/",
+            "apps/api/app/validation_journal/",
+            "apps/api/app/validation_runner/",
+            "apps/api/app/development_agent/",
+            "apps/api/app/development_validation/",
+            "apps/api/app/github_publication/",
+            "apps/api/app/provider_configuration/",
+            "apps/api/app/tool_execution/",
+            "apps/api/app/self_improvement/",
+            "apps/api/app/models/operational_authorization",
+        )
+        for path in checked:
+            lower = path.casefold()
+            parts = lower.split("/")
+            if (
+                len(parts) < 2
+                or lower.startswith(protected)
+                or any(part.startswith(".") for part in parts)
+                or parts[-1] in {"agents.md", "package.json", "pnpm-lock.yaml", "pyproject.toml"}
+            ):
+                raise ValueError("protected authorization or infrastructure path")
+        if len({path.casefold() for path in checked}) != len(checked):
+            raise ValueError("duplicate source paths")
+        return checked
+
+
 class OperatingPolicy(Contract):
     schema_version: Literal["1.0"] = "1.0"
     operation: Literal["workspace.reserve"] = "workspace.reserve"
@@ -61,6 +113,7 @@ class OperatingPolicy(Contract):
     run_spec_sha256: Digest
     additional_targets: tuple[WorkspaceTarget, ...] = Field(default=(), max_length=7)
     runtime_grants: RuntimeGrantLimits | None = None
+    source_validation: SourceValidationLimits | None = None
     artifacts: ArtifactMeasurement
     verifier_trust_sha256: Digest
     starts_at: AwareDatetime
@@ -73,6 +126,8 @@ class OperatingPolicy(Contract):
             raise ValueError("policy lifetime must be positive and at most seven days")
         if len({target.task_id for target in self.targets()}) != len(self.additional_targets) + 1:
             raise ValueError("each task may appear only once in the policy")
+        if self.source_validation is not None and self.runtime_grants is None:
+            raise ValueError("source validation requires an explicit runtime grant scope")
         return self
 
     @model_serializer(mode="wrap")
@@ -82,6 +137,8 @@ class OperatingPolicy(Contract):
             payload.pop("additional_targets", None)
         if self.runtime_grants is None:
             payload.pop("runtime_grants", None)
+        if self.source_validation is None:
+            payload.pop("source_validation", None)
         return payload
 
     def targets(self):
@@ -152,7 +209,9 @@ class RuntimeGrantRequest(RuntimeGrantIntent):
     previous_grant_id: Identifier | None = None
 
 
-RuntimeGrantUse = Literal["runtime.read", "runtime.heartbeat", "workspace.reserve"]
+RuntimeGrantUse = Literal[
+    "runtime.read", "runtime.heartbeat", "workspace.reserve", "source.validate"
+]
 
 
 class RuntimeGrantPlan(Contract):
@@ -170,7 +229,7 @@ class RuntimeGrantPlan(Contract):
     worker_id: Identifier
     lease_attempt: int = Field(ge=1, strict=True)
     lease_sha256: Digest
-    uses: tuple[Literal["runtime.read"], Literal["runtime.heartbeat"], Literal["workspace.reserve"]]
+    uses: tuple[RuntimeGrantUse, ...] = Field(min_length=3, max_length=4)
     lifetime_seconds: int = Field(ge=1, le=300, strict=True)
     maximum_renewals: int = Field(ge=0, le=16, strict=True)
 
@@ -200,6 +259,24 @@ class UseRuntimeGrant(RuntimeGrantIntent):
 
 class OperatingHeartbeatRequest(UseRuntimeGrant):
     command: HeartbeatCommand
+
+
+class ApproveOperatingSourceValidation(UseRuntimeGrant):
+    queue_id: Digest
+    expected_execution_plan_hash: Digest
+
+
+class SourceValidationBinding(WorkspaceIntent):
+    policy_id: Identifier
+    policy_sha256: Digest
+    approved_by: Identifier
+    receipt_id: Identifier
+    workspace_id: Identifier
+    expected_plan_hash: Digest
+    worker_id: Identifier
+    runtime_grant_plan_sha256: Digest
+    execution_plan_hash: Digest
+    queue_id: Digest
 
 
 class WorkspacePolicyEvaluation(Contract):

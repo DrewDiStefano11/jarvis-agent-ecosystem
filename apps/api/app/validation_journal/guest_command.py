@@ -5,9 +5,10 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
-from app.db.models import AuditEventRow, SystemStateRow
+from app.db.models import AuditEventRow, DevelopmentWorkspaceRow, SystemStateRow
 from app.models.agent_runtime import AgentRunSnapshot, AgentRunSpecification
 from app.models.guest_observation import SignedGuestCommand
+from app.operating_source_validation import SOURCE_DECISION, OperatingSourceValidation
 from app.repositories.task_leases import _utc
 from app.validation_journal.guest_evidence import prepare
 from app.validation_journal.reducer import fold
@@ -29,7 +30,7 @@ def recorded_signature_matches(command, signing_key):
     )
 
 
-def _native_deadline(service, request, expected, snapshot, session):
+def _native_deadline(service, actor, request, expected, snapshot, session):
     # Read original native records; a message/quantity/model never grants time.
     lease = service.repository.leases._require_lease(
         session, expected.owner.task_id, request.worker_id, request.lease_token, datetime.now(UTC)
@@ -45,6 +46,12 @@ def _native_deadline(service, request, expected, snapshot, session):
             approval_end,
             datetime.now(UTC) + timedelta(seconds=selected.timeout_seconds),
         ]
+        if approval.event_type == SOURCE_DECISION:
+            row = session.get(DevelopmentWorkspaceRow, expected.owner.workspace_id)
+            grant = OperatingSourceValidation(service).require_live(
+                session, actor, request, approval, row, snapshot.intent.plan
+            )
+            ends.append(grant.record.expires_at)
         run = service.repository.runtime(session, expected.owner.runtime_run_id)
         specification = AgentRunSpecification.model_validate_json(run.specification_json)
         runtime_snapshot = AgentRunSnapshot.model_validate_json(run.snapshot_json)
@@ -90,7 +97,7 @@ def dispatch(
     if capsule.journal_digest != origin.entry_digest:
         fail("GUEST_COMMAND_UNAVAILABLE", "Capsule does not bind the original journal intent.")
     with service.repository.sessions() as session:
-        execution_deadline = _native_deadline(service, request, expected, snapshot, session)
+        execution_deadline = _native_deadline(service, actor, request, expected, snapshot, session)
 
     if current_boot is not None:
         execution_deadline = min(execution_deadline, current_boot())
@@ -109,7 +116,10 @@ def dispatch(
             fail("GUEST_COMMAND_UNAVAILABLE", "Original command authority changed.")
         boundary_check(expected)
         with service.repository.sessions() as session:
-            if _native_deadline(service, request, expected, checked, session) < execution_deadline:
+            if (
+                _native_deadline(service, actor, request, expected, checked, session)
+                < execution_deadline
+            ):
                 fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
 
     guard()
@@ -135,7 +145,10 @@ def dispatch(
         checked = fold(service._entries(session, row.task_id, journal_id))
         if checked != snapshot or plan != snapshot.intent.plan:
             fail("GUEST_COMMAND_UNAVAILABLE", "Original command journal changed.")
-        if _native_deadline(service, request, expected, checked, session) < execution_deadline:
+        if (
+            _native_deadline(service, actor, request, expected, checked, session)
+            < execution_deadline
+        ):
             fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
         history = list(
             session.scalars(

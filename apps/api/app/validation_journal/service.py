@@ -29,6 +29,7 @@ from app.models.validation_journal import (
     JournalOwner,
 )
 from app.models.validation_verdict import ValidationVerdict
+from app.operating_source_validation import SOURCE_DECISION, OperatingSourceValidation
 from app.validation_journal.reducer import ZERO_DIGEST, fold
 
 
@@ -171,6 +172,10 @@ class ValidationJournalService:
         ):
             fail("VALIDATION_OWNER_MISMATCH", "Validation requires the original workspace lease.")
         event = session.get(AuditEventRow, request.approval_id)
+        if event is not None and event.event_type == SOURCE_DECISION:
+            _, _, plan = self._plan(actor, workspace_id, session)
+            OperatingSourceValidation(self).require_live(session, actor, request, event, row, plan)
+            return row, run, plan
         try:
             payload = event.payload["payload"]
             expires = datetime.fromisoformat(payload["expiresAt"])
@@ -731,6 +736,15 @@ class ValidationJournalService:
         # Approval is independently persisted authority, never a receipt echo.
         owner = snapshot.intent.owner
         approval = session.get(AuditEventRow, owner.approval_id)
+        if approval is not None and approval.event_type == SOURCE_DECISION:
+            if (owner.workspace_id, owner.task_id, owner.runtime_run_id) != (
+                row.id,
+                row.task_id,
+                row.runtime_run_id,
+            ):
+                fail("VALIDATION_APPROVAL_REQUIRED", "Source decision owner changed.", 403)
+            OperatingSourceValidation.history(session, approval, row, snapshot.intent.plan)
+            return snapshot.intent.plan.execution_plan_hash
         try:
             approved = approval.payload["payload"]
             if (

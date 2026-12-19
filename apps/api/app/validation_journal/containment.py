@@ -41,6 +41,7 @@ from app.models.validation_cleanup import (
     MaintenanceRequest,
     RegisteredValidationVm,
 )
+from app.operating_source_validation import SOURCE_DECISION
 from app.repositories.task_leases import _utc
 from app.validation_journal.guest_interlock import STOP_RESERVE_SECONDS
 from app.validation_journal.reducer import ZERO_DIGEST, fold
@@ -142,13 +143,15 @@ class OwnedVmContainmentService:
                 workspace.lease_fingerprint,
             )
             != (owner.task_id, owner.runtime_run_id, owner.worker_id, owner.lease_fingerprint)
-            or approval.event_type != "development_validation.approved"
+            or approval.event_type not in {"development_validation.approved", SOURCE_DECISION}
             or approval.task_id != owner.task_id
             or approval.actor == workspace.actor_id
             or approval.payload["payload"]["workspaceId"] != owner.workspace_id
             or approval.payload["payload"]["plan"] != snapshot.intent.plan.model_dump(mode="json")
         ):
             refuse("CONTAINMENT_SOURCE_CHANGED")
+        if approval.event_type == SOURCE_DECISION:
+            self.journal._approved_hash(session, workspace, snapshot)
         return source, workspace.actor_id, snapshot.intent.plan.execution_plan_hash
 
     def _permission(self, actor_id, source_task_id, session):
