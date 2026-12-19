@@ -125,12 +125,20 @@ class LiveScreeningHistory:
             )
         )
 
+    def checkpoint(self, actor, run_id, report):
+        self._write_report(actor, run_id, report, finished=False)
+
     def finish(self, actor, run_id, report=None):
-        value = (
-            report.model_dump(mode="json", exclude={"plan", "plan_hash", "started_at"})
-            if report
-            else None
-        )
+        self._write_report(actor, run_id, report, finished=True)
+
+    def _write_report(self, actor, run_id, report, *, finished):
+        updates = {}
+        if report is not None:
+            updates["report"] = report.model_dump(
+                mode="json", exclude={"plan", "plan_hash", "started_at"}
+            )
+        if finished:
+            updates["finished_at"] = datetime.now(UTC)
         with self.sessions.begin() as session:
             completed = session.execute(
                 update(LiveScreeningRunRow)
@@ -139,11 +147,11 @@ class LiveScreeningHistory:
                     LiveScreeningRunRow.run_id == str(run_id),
                     LiveScreeningRunRow.finished_at.is_(None),
                 )
-                .values(finished_at=datetime.now(UTC), report=value)
+                .values(**updates)
             )
             if completed.rowcount != 1:
                 raise RuntimeError(
-                    "Live screening history cannot finish an unknown or terminal run."
+                    "Live screening history cannot update an unknown or terminal run."
                 )
 
     def _project(self, row, now):
@@ -161,10 +169,12 @@ class LiveScreeningHistory:
                     "started_at": started_at,
                 }
             )
-            quality = report.result.quality_percent
-            status = "completed" if quality is not None else "partial"
-        elif finished_at or now >= _utc(row.deadline):
-            status = "interrupted"
+        if finished_at or now >= _utc(row.deadline):
+            if report is None:
+                status = "interrupted"
+            else:
+                quality = report.result.quality_percent
+                status = "completed" if quality is not None else "partial"
         else:
             status = "running"
         return LiveScreeningRecord(

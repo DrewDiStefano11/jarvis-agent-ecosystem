@@ -501,6 +501,31 @@ async def test_compatible_free_integrations_complete_mock_requests(capacity, int
     await adapter._client.aclose()
 
 
+@pytest.mark.parametrize("returned_model", [None, "another-verified-model"])
+async def test_verified_dispatch_requires_exact_returned_model(capacity, returned_model):
+    grant = allowance(integration="gemini", models=["model", "another-verified-model"])
+    capacity.configure([grant])
+    calls = []
+
+    def substitute(request):
+        calls.append(request)
+        payload = completion(request).json()
+        if returned_model is None:
+            payload.pop("model")
+        else:
+            payload["model"] = returned_model
+        return httpx.Response(200, json=payload)
+
+    adapter = provider(grant, capacity, substitute)
+    try:
+        with pytest.raises(MalformedProviderResponseError, match="confirm the exact model"):
+            await adapter.execute(ModelExecutionRequest(prompt="test", model="model"))
+    finally:
+        await adapter._client.aclose()
+    assert len(calls) == 1
+    assert capacity.snapshot()[0]["remaining_requests"] == 4
+
+
 @pytest.mark.parametrize(
     "base_url",
     ["http://127.0.0.1:11434/v1/", "http://localhost:11434/v1/", "http://[::1]:11434/v1/"],

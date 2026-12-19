@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import ipaddress
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
+from sys import float_info
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -43,15 +47,27 @@ def is_loopback_endpoint(base_url: str) -> bool:
         return False
 
 
-def retry_after(response: httpx.Response, *, maximum: float = 300) -> float | None:
+def retry_after(response: httpx.Response) -> float | None:
     value = response.headers.get("retry-after")
     if value is None:
         return None
+    value = value.strip()
     try:
-        parsed = float(value)
+        seconds = float(value)
     except ValueError:
-        return None
-    return min(maximum, max(0.0, parsed))
+        try:
+            deadline = parsedate_to_datetime(value)
+        except (ValueError, OverflowError):
+            return None
+        if deadline.tzinfo is None:
+            return None
+        return max(0.0, (deadline - datetime.now(UTC)).total_seconds())
+    if isfinite(seconds):
+        return seconds if seconds >= 0 else None
+    if value.isascii() and value.isdecimal():
+        # Keep overflowing delay-seconds above any allowed retry wait and JSON-safe.
+        return float_info.max
+    return None
 
 
 def safe_error_signals(response: httpx.Response) -> tuple[str, ...]:
@@ -62,6 +78,8 @@ def safe_error_signals(response: httpx.Response) -> tuple[str, ...]:
     if not isinstance(payload, dict):
         return ()
     error = payload.get("error", payload)
+    if isinstance(error, str):
+        return (error[:200].lower(),)
     if not isinstance(error, dict):
         return ()
     signals: list[str] = []
@@ -94,7 +112,6 @@ def translate_http_error(
     model: str,
     task_id: str | None = None,
     correlation_id: str | None = None,
-    maximum_retry_after_seconds: float = 300,
 ) -> ModelProviderError:
     common: dict[str, Any] = {
         "provider": provider,
@@ -123,11 +140,14 @@ def translate_http_error(
         text = " ".join(safe_error_signals(response))
         if any(term in text for term in HARD_QUOTA_TERMS):
             return QuotaExhaustedError("provider quota is exhausted", **common)
-        return RateLimitError(
+        error = RateLimitError(
             "provider rate limit reached",
-            retry_after_seconds=retry_after(response, maximum=maximum_retry_after_seconds),
+            retry_after_seconds=retry_after(response),
             **common,
         )
+        if response.headers.get("x-should-retry", "").strip().lower() == "false":
+            error.retryable = False
+        return error
     if status >= 500:
         return TransientProviderError("provider returned a transient server error", **common)
     return InvalidModelRequestError("provider rejected the request", **common)
