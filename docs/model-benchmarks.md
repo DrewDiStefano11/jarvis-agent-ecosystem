@@ -51,3 +51,23 @@ The request uses the fixed Kilo Gateway endpoint and requires the response
 to identify the exact requested model. Kilo is available only in the manual
 test flow. See the [Kilo model catalog and routing policy](https://kilo.ai/docs/gateway/models-and-providers)
 and [upstream billing rules](https://kilo.ai/docs/gateway/authentication#bring-your-own-key-byok).
+
+
+### Typhoon, Cohere, and AIHubMix manual tests
+
+Typhoon accepts only the two documented free research chat models. Cohere
+uses its OpenAI compatibility endpoint and requires `key_tier` of `trial` or
+`evaluation` in the evidence for the saved key. Its trial allowance cannot
+exceed 1,000 calls in the observed monthly window.
+
+AIHubMix supports the no-top-up trial. Evidence must include the current
+remaining request units, the chosen model's request weight, and
+`fallback_disabled: true` after verifying key-level fallback and mapping
+settings. All models on the verified account share the trial bucket. The
+fixed ledger window defaults to `1970-01-01T00:00:00Z` through
+`2100-01-01T00:00:00Z` and never admits a rolling reset. Use a fresh
+`verified_at` and `valid_until` for each account observation. The provider's
+HTTP 200 depleted-trial notice closes the bucket as a quota error.
+
+These paths provide individual prompt responses. They do not add production
+routing roles or standardized benchmark eligibility.

@@ -8,7 +8,14 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, mo
 
 from app.model_providers.contracts import UsageQuality
 from app.model_providers.errors import ErrorCategory
-from app.models.ai_capacity import FreeAllowance, KiloManualAllowance
+from app.models.ai_capacity import (
+    AIHubMixManualAllowance,
+    CohereManualAllowance,
+    FreeAllowance,
+    KiloManualAllowance,
+    ManualOnlyIntegration,
+    TyphoonManualAllowance,
+)
 
 ScreeningCategory = Literal["coding", "debugging", "reasoning", "planning", "instruction_following"]
 Difficulty = Literal["easy", "intermediate", "difficult"]
@@ -188,7 +195,13 @@ class LiveScreeningRecord(BaseModel):
 
 
 class PrepareManualModelTest(PrepareLiveScreening):
-    evidence: FreeAllowance | KiloManualAllowance = Field(discriminator="integration", repr=False)
+    evidence: (
+        FreeAllowance
+        | KiloManualAllowance
+        | TyphoonManualAllowance
+        | CohereManualAllowance
+        | AIHubMixManualAllowance
+    ) = Field(discriminator="integration", repr=False)
     prompt: str = Field(min_length=1, max_length=2000, repr=False)
 
     @model_validator(mode="after")
@@ -202,7 +215,7 @@ class ManualModelTestPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     run_id: UUID
     provider_name: str
-    integration: Literal["groq", "gemini", "openrouter", "kilo"]
+    integration: Literal["groq", "gemini", "openrouter"] | ManualOnlyIntegration
     model: str
     endpoint: str
     expires_at: AwareDatetime

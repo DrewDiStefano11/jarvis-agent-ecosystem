@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.models import FreeQuotaRow
 from app.model_providers.errors import ProviderExecutionDisabledError, QuotaExhaustedError
-from app.models.ai_capacity import FreeAllowance
+from app.models.ai_capacity import FreeAllowance, request_quota_units
 
 PAID_INFERENCE_CEILING_USD = 0
 
@@ -170,7 +170,7 @@ class FreeCapacityRepository:
                 and row.window_key == window_key(grant)
                 and row.resets_at == reset_key(grant)
                 and not row.exhausted
-                and row.remaining_requests > 0
+                and row.remaining_requests >= request_quota_units(grant)
             )
 
     def reserve(self, grant: FreeAllowance, model: str) -> None:
@@ -183,9 +183,11 @@ class FreeCapacityRepository:
                     FreeQuotaRow.window_key == window_key(grant),
                     FreeQuotaRow.resets_at == reset_key(grant),
                     FreeQuotaRow.exhausted.is_(False),
-                    FreeQuotaRow.remaining_requests > 0,
+                    FreeQuotaRow.remaining_requests >= request_quota_units(grant),
                 )
-                .values(remaining_requests=FreeQuotaRow.remaining_requests - 1)
+                .values(
+                    remaining_requests=FreeQuotaRow.remaining_requests - request_quota_units(grant)
+                )
             )
             if reserved.rowcount != 1:
                 raise QuotaExhaustedError(

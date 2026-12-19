@@ -47,7 +47,7 @@ from app.model_providers.tool_calls import (
     post_model_response,
     validate_tool_support,
 )
-from app.models.ai_capacity import FreeAllowance, KiloManualAllowance
+from app.models.ai_capacity import AIHubMixManualAllowance, FreeAllowance, ManualOnlyAllowance
 
 
 class HealthCheckStrategy(StrEnum):
@@ -145,8 +145,10 @@ class OpenAICompatibleProvider(ProviderBase):
             free_allowance is None or execution_mode != "free_only" or configuration_guard is None
         ):
             raise ProviderConfigurationError("screening requires a guarded free allowance")
-        if isinstance(free_allowance, KiloManualAllowance) and not strict_screening:
-            raise ProviderConfigurationError("Kilo requires isolated manual test admission")
+        if isinstance(free_allowance, ManualOnlyAllowance) and not strict_screening:
+            raise ProviderConfigurationError(
+                "This provider requires isolated manual test admission"
+            )
         if free_allowance is not None:
             from app.model_providers.free_endpoints import compatible_endpoint
 
@@ -432,8 +434,17 @@ class OpenAICompatibleProvider(ProviderBase):
             and normalized["model"] not in self.free_allowance.models
         ):
             raise _malformed(self.name, model, "provider returned an unverified model")
-        if isinstance(self.free_allowance, KiloManualAllowance) and body.get("model") != model:
-            raise _malformed(self.name, model, "Kilo did not confirm the exact model")
+        if isinstance(self.free_allowance, AIHubMixManualAllowance) and (
+            "accounts that have not been recharged can only try 10 times"
+            in normalized["content"].casefold()
+        ):
+            assert self.free_capacity is not None
+            self.free_capacity.exhaust(self.free_allowance)
+            raise QuotaExhaustedError(
+                "AIHubMix returned a trial quota notice", provider=self.name, model=model
+            )
+        if isinstance(self.free_allowance, ManualOnlyAllowance) and body.get("model") != model:
+            raise _malformed(self.name, model, "provider did not confirm the exact model")
         if groq_context is not None and normalized["model"] != model:
             raise _malformed(self.name, model, "Groq returned a different model")
         try:

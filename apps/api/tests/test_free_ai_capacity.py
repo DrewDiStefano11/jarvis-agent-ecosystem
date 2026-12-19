@@ -1234,3 +1234,60 @@ async def test_kilo_requires_isolated_guard_and_exact_response_model(capacity, r
                 ModelExecutionRequest(prompt="Synthetic test.", model=model, max_output_tokens=32)
             )
     assert capacity.snapshot()[0]["remaining_requests"] == grant.remaining_requests - 1
+
+
+async def test_aihubmix_trial_notice_exhausts_existing_weighted_bucket(capacity):
+    from app.models.ai_capacity import AIHubMixManualAllowance
+
+    model = "sample-free"
+    grant = AIHubMixManualAllowance.model_validate(
+        {
+            **allowance(provider="aihubmix", models={model}).model_dump(
+                exclude={"window_start", "resets_at"}
+            ),
+            "integration": "aihubmix",
+            "fallback_disabled": True,
+            "request_weight": 3,
+        }
+    )
+    capacity.configure([grant])
+    base_url = compatible_endpoint(grant)
+
+    def respond(_):
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Accounts that have not been recharged can only try 10 times."
+                        }
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url=base_url, transport=httpx.MockTransport(respond), trust_env=False
+    ) as client:
+        provider = OpenAICompatibleProvider(
+            name=grant.provider,
+            base_url=base_url,
+            api_key=SecretStr("test-key"),
+            default_model=model,
+            execution_mode="free_only",
+            free_allowance=grant,
+            free_capacity=capacity,
+            client=client,
+            strict_screening=True,
+            configuration_guard=lambda: True,
+        )
+        with pytest.raises(QuotaExhaustedError):
+            await provider.execute(
+                ModelExecutionRequest(prompt="Synthetic fixture", max_output_tokens=32)
+            )
+    capacity.configure([grant.model_copy(update={"remaining_requests": 10})])
+    assert not capacity.available(grant, model)
+    with pytest.raises(QuotaExhaustedError):
+        capacity.reserve(grant, model)
