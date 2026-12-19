@@ -64,7 +64,7 @@ class QualificationBounds(BaseModel):
     max_models: int = Field(
         default=8, ge=1, le=64, description="Maximum models qualified per invocation."
     )
-    max_roles: int = Field(default=8, ge=1, le=16, description="Maximum roles evaluated per model.")
+    max_roles: int = Field(default=9, ge=1, le=16, description="Maximum roles evaluated per model.")
     max_cases_per_role: int = Field(
         default=8, ge=1, le=64, description="Maximum evaluation cases executed per role."
     )

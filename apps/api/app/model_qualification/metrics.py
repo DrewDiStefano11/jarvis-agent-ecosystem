@@ -46,7 +46,7 @@ CALL_LEVEL_FAILURES = frozenset(
 
 #: Catalog version for the evaluation suite used by qualification. Bump when the
 #: case catalog or the derived-metric definitions change.
-EVALUATION_SUITE_VERSION = "1.1"
+EVALUATION_SUITE_VERSION = "1.2"
 
 #: Metrics that describe cost/behaviour rather than quality.
 OPERATIONAL_METRICS = (

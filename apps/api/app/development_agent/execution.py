@@ -21,6 +21,7 @@ from app.development_agent.proposals import DevelopmentProposalService
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.budget import TaskBudget
 from app.model_providers.errors import ModelProviderError
+from app.model_qualification.scheduled_routing import verify_coding_dispatch
 from app.models.development_agent import DevelopmentProposal
 from app.models.development_dispatch import DevelopmentAdmission, DevelopmentIteration
 from app.models.source_mutation import ApplySourceMutation
@@ -36,6 +37,7 @@ def domain_failure_category(code):
         "DEVELOPMENT_RESPONSE_INVALID": "malformed_provider_response",
         "DEVELOPMENT_BUDGET_EXHAUSTED": "budget_exceeded",
         "DEVELOPMENT_PROVIDER_CHANGED": "provider_configuration_failure",
+        "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED": "provider_configuration_failure",
         "DEVELOPMENT_EXECUTION_DISABLED": "provider_execution_disabled",
         "DEVELOPMENT_WORKER_DISABLED": "provider_execution_disabled",
         "DEVELOPMENT_WORKER_RESOURCE_BUSY": "budget_exceeded",
@@ -353,6 +355,15 @@ class DevelopmentExecutor:
                 resources_available, self.app.state.settings.data_directory
             ):
                 refuse("DEVELOPMENT_WORKER_RESOURCE_BUSY")
+            evidence = live_root.plan.improvement_evidence
+            limits = live_root.plan.limits
+            if (
+                evidence is not None and evidence.reviewed_plan is not None
+            ) or limits.coding_profile_sha256:
+                await verify_coding_dispatch(
+                    self.app.state.settings, self.router, limits, provider_name, model
+                )
+                self.check(actor, workspace_id, authority, record.reservation.dispatch_id)
 
         # Keep the exact stored request; this outer deadline can only shorten execution.
         provider = asyncio.create_task(
