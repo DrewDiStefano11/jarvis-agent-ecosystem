@@ -2188,6 +2188,7 @@ async def test_review_recovery_confirms_existing_pause_request(
         tmp_path,
         router=router,
         run_id="run-autonomous-pause-requested-recovery",
+        manual_lease_recovery=True,
     )
     service = app.state.autonomous_worker_service
     original_handle = service._handle
