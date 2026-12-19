@@ -421,18 +421,25 @@ def test_aggregate_startup_bounds_reject_a_save_without_losing_prior_profiles(
 
 
 @pytest.mark.parametrize(
-    ("integration", "model", "endpoint"),
+    ("integration", "model", "catalog_id", "endpoint"),
     [
-        ("groq", "vendor/model", "https://api.groq.com/openai/v1/models"),
+        ("groq", "vendor/model", "vendor/model", "https://api.groq.com/openai/v1/models"),
         (
             "gemini",
             "gemini-fixture",
+            "models/gemini-fixture",
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        ),
+        (
+            "gemini",
+            "models/gemini-fixture",
+            "models/gemini-fixture",
             "https://generativelanguage.googleapis.com/v1beta/openai/models",
         ),
     ],
 )
 async def test_metadata_check_is_audited_bounded_and_does_not_activate(
-    profile_app, integration, model, endpoint
+    profile_app, integration, model, catalog_id, endpoint
 ):
     import httpx
 
@@ -449,7 +456,7 @@ async def test_metadata_check_is_audited_bounded_and_does_not_activate(
     def respond(request):
         calls.append((request.method, str(request.url)))
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
-        return httpx.Response(200, json={"data": [{"id": model}]})
+        return httpx.Response(200, json={"data": [{"id": catalog_id}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         result = await check_profile_metadata(service, actor, integration, 1, client=client)
@@ -457,7 +464,7 @@ async def test_metadata_check_is_audited_bounded_and_does_not_activate(
             await check_profile_metadata(service, actor, integration, 2, client=client)
     assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
     assert calls == [("GET", endpoint)]
-    assert result.models == [model]
+    assert result.models == [model.removeprefix("models/")]
     assert result.state == "catalog_confirmed" and result.exact_model_available is True
     assert not app.state.settings.verified_cloud_execution_allowed
     assert SECRET not in result.model_dump_json()

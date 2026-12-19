@@ -135,6 +135,11 @@ async def _metadata_response(
     return ("ok", decoded) if isinstance(decoded, dict) else ("invalid_catalog", None)
 
 
+def _catalog_model_id(integration, model):
+    # Google's catalog uses resource names while chat completions use bare model IDs.
+    return model.removeprefix("models/") if integration == "gemini" else model
+
+
 async def _catalog(client, credential, endpoint, integration):
     allows_larger_listing = integration in _PUBLIC_CATALOGS or integration in {
         "novita",
@@ -169,8 +174,11 @@ async def _catalog(client, credential, endpoint, integration):
             return "invalid_catalog", [], False
         if credential is not None and credential.get_secret_value() in model:
             return "invalid_catalog", [], False
-        validate_safe_identifier(model)
-        models.append(model)
+        canonical_id = _catalog_model_id(integration, model)
+        if not canonical_id:
+            return "invalid_catalog", [], False
+        validate_safe_identifier(canonical_id)
+        models.append(canonical_id)
     return "catalog_confirmed", sorted(set(models)), not (cohere and payload.get("next_page_token"))
 
 
@@ -293,7 +301,10 @@ async def check_profile_metadata(service, actor, name, revision, *, client=None)
                         client, credential, endpoint, integration
                     )
                     available = (
-                        (selected_model in models or (False if complete else None))
+                        (
+                            _catalog_model_id(integration, selected_model) in models
+                            or (False if complete else None)
+                        )
                         if selected_model and state == "catalog_confirmed"
                         else None
                     )

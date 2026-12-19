@@ -340,7 +340,16 @@ to the signed-in operator. The application database retains the provider and
 exact model, status, timestamps, latency, reported token use, and error category
 across restarts. Prompt and response text, keys, and approval signatures are
 excluded from the history. An interrupted request retains its consumed approval.
-Refresh the history to see its final state.
+Refresh the history to see its final state. **Export manual tests JSON** saves
+the loaded measurements as a versioned evidence file. On an isolated lab with
+temporary storage, save this file before the instance is replaced. The export
+contains run summaries and measurements only, with no credentials, request
+body, approval, or response text.
+
+Gemini model discovery reports bare chat model IDs even when Google's catalog
+returns resource names prefixed with `models/`. This comparison applies to
+metadata only. The approved request and response identity checks continue to
+use the exact configured model.
 
 In **Live benchmark approval**, shortlist up to four saved provider/model profiles.
 Prepare and approve each model's run separately using its own current account evidence.
