@@ -354,3 +354,38 @@ recorded appears as interrupted. Neither state can replay the spent approval.
 
 See the [December 19 remote provider verification](provider-verification-20261219.md)
 for public catalog checks, account-specific blockers and bounded live model evidence.
+
+
+### Public candidate discovery
+
+Use the isolated API development environment to collect exact-ID candidate
+observations from the public Kilo and OpenRouter model catalogs.
+
+```powershell
+python -m app.model_qualification.public_catalog |
+    Set-Content -Encoding utf8 .local/catalog-current.json
+python -m app.model_qualification.public_catalog --previous .local/catalog-current.json |
+    Set-Content -Encoding utf8 .local/catalog-next.json
+```
+
+Create the ignored `.local` directory before saving a snapshot. The command
+makes one bounded catalog GET per provider and emits a timestamped JSON report
+with exact model IDs and advertised context and parameter metadata. Candidates
+require a canonical-shaped `:free` ID and explicit zero prices for input and
+output tokens and every other reported price. Provider aliases that cannot be
+pinned and models declared without text support are filtered out. A catalog
+claim is preliminary evidence for candidate selection. Current account
+eligibility, quotas, model identity at inference, and qualification still
+require independent verification.
+
+For repeat observations, supply a saved snapshot with a successful result
+from the same provider endpoint. A successful comparison identifies new
+candidates, candidates that no longer match the filter, and changes in
+advertised metadata. A candidate can disappear from the result because it was
+delisted or because its price or metadata changed. Keep the latest successful
+baseline for each provider. Invalid catalogs and unavailable endpoints
+produce no removal signal when compared. The command consumes no credentials,
+sends no inference requests and creates no scheduling or routing records.
+
+[Kilo catalog documentation](https://kilo.ai/docs/gateway/models-and-providers)
+and [OpenRouter catalog documentation](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties).

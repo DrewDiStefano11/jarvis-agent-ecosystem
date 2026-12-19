@@ -122,6 +122,7 @@
     "tests/test_hosted_development.py",
     "tests/test_model_tool_calls.py",
     "tests/test_model_router.py",
+    "tests/test_public_model_catalog.py",
     "tests/test_inference_capacity.py",
     "tests/test_provider_configuration.py",
     "tests/test_render_resources.py",
