@@ -453,7 +453,10 @@ loops, never sleeps, and never retries endlessly. If the last available call
 produces an invalid response, the evaluator records that attempt and its failure
 before stopping at the repair boundary. Role-level operational evidence counts
 attempts and failures for unavailable cases, including timeouts. Quality rates
-still exclude cases with no scoreable response.
+still exclude cases with no scoreable response. A response explicitly marked as truncated
+cannot establish a scored case in a new run. Previously saved profiles retain
+their recorded results. Refresh a profile to apply the current completion
+validation to its model.
 
 ## CLI usage
 
