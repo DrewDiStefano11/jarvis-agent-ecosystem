@@ -213,3 +213,30 @@ rights, including after a committed acknowledgement is lost and the app restarts
 The worker rechecks the current route, worker enablement, original task and dispatch,
 workspace authority and remaining budget in the waiting lease write transaction.
 If authorization changes during the scan, renewal fails without extending the lease.
+
+
+### Ranked coding admission previews
+
+Set `JARVIS_DEVELOPMENT_CODING_PROFILE_POOL` to a JSON array of up to four
+distinct operator-pinned coding profile SHA-256 values. This setting applies
+to the local development provider. Keep the existing local model and endpoint
+configuration. Each candidate needs a usable coding qualification and matching
+installed Ollama manifest. The preview ranks current candidates by qualification
+score, case pass rate, and p95 latency.
+
+Send the existing preview request shape to
+`POST /api/development/workspaces/{workspace_id}/admission/preview-qualified`.
+The request retains its workspace authority, selected source paths, completion
+criteria, and execution limits. The service chooses the provider, model, local
+endpoint and profile within those limits. Submit the returned exact limits and
+plan hash through the existing admission approval. Preview performs bounded
+metadata checks. The approved run retains one exact model and the runner
+rechecks qualification and pool membership at dispatch. This option leaves
+existing single-model configuration available when no pool is configured.
+
+
+If a queued admission no longer matches the development route or its approved
+profile pin is removed, the worker records an admission deferral and checks
+other queued work. The deferral does not reserve a model dispatch or substitute
+a different model. Restoring the exact route lets the worker reconsider the
+still-valid admission, subject to its existing lease and time budget.

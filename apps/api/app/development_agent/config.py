@@ -14,6 +14,7 @@ from app.model_providers.registry import ProviderRegistry
 from app.model_providers.retry import RetryExecutor, RetryPolicy
 from app.model_providers.router import ModelRouter, RoutingRequirements
 from app.model_providers.security import redact_secrets
+from app.models.development_validation import Digest
 
 
 class DevelopmentProviderSettings(BaseSettings):
@@ -28,11 +29,17 @@ class DevelopmentProviderSettings(BaseSettings):
     provider: Literal["codex_app_server", "local", "openai", "verified"] = "codex_app_server"
     model: str = Field(default="", max_length=200)
     local_provider: str = Field(default="ollama", pattern=r"^[A-Za-z0-9_.:-]{1,120}$")
+    coding_profile_pool: tuple[Digest, ...] = Field(default=(), max_length=4)
     hosted_provider: str = Field(default="", max_length=120)
     timeout_seconds: float = Field(default=120, ge=1, le=300, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def explicit_configuration(self):
+        if self.coding_profile_pool and (
+            self.provider != "local"
+            or len(set(self.coding_profile_pool)) != len(self.coding_profile_pool)
+        ):
+            raise ValueError("DEVELOPMENT_CODING_POOL_INVALID")
         if self.worker_enabled and not self.enabled:
             raise ValueError("DEVELOPMENT_WORKER_CONFIGURATION_INVALID")
         model_pattern = (

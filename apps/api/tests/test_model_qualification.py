@@ -987,7 +987,7 @@ async def test_repeated_report_generation_is_idempotent(tmp_path) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_role_taxonomy_covers_eight_roles() -> None:
+def test_role_taxonomy_includes_bounded_coding() -> None:
     assert [role.value for role in all_roles()] == [
         "manager",
         "planner",
@@ -997,6 +997,7 @@ def test_role_taxonomy_covers_eight_roles() -> None:
         "reviewer",
         "synthesizer",
         "repair_retry",
+        "coding",
     ]
     for role in all_roles():
         contract = role_contract(role)
@@ -1304,3 +1305,71 @@ async def test_scheduled_planner_requires_current_pinned_installed_evidence(tmp_
         with pytest.raises(DomainError) as refused:
             load_qualified_planner(settings, policy)
         assert refused.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "defect", [None, "wrong_role", "wrong_model", "changed_manifest", "fixture", "prior_suite"]
+)
+async def test_scheduled_coding_dispatch_requires_exact_installed_qualification(tmp_path, defect):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.core.errors import DomainError
+    from app.model_providers.ollama import OllamaProvider
+    from app.model_qualification.scheduled_routing import verify_coding_dispatch
+    from app.models.development_dispatch import DevelopmentLimits
+
+    (fixture,) = await run_fixture_qualification(
+        personas=("fixture-model/qualified",),
+        roles=["planner"] if defect == "wrong_role" else ["coding"],
+    )
+    document = fixture.model_dump(mode="json") | {
+        "provider": "ollama",
+        "model": "coding-model",
+        "run": {"local_model_digest": "c" * 64},
+    }
+    if defect != "fixture":
+        document.update(inference_mode="installed_local", warnings=[])
+    if defect == "prior_suite":
+        document["evaluation_suite_version"] = "1.2"
+    contents = json.dumps(document).encode()
+    digest = sha256(contents).hexdigest()
+    (tmp_path / "model-qualification").mkdir()
+    (tmp_path / "model-qualification" / f"{digest}.json").write_bytes(contents)
+    model = "other-model" if defect == "wrong_model" else "coding-model"
+    limits = DevelopmentLimits(
+        provider="ollama",
+        model=model,
+        local_endpoint="http://127.0.0.1:9",
+        completion_criteria=("Bounded code change",),
+        coding_profile_sha256=digest,
+    )
+    calls = []
+
+    def catalog(request):
+        calls.append(request)
+        assert request.method == "GET" and request.url.path == "/api/tags"
+        manifest = "a" * 64 if defect == "changed_manifest" else "c" * 64
+        return httpx.Response(200, json={"models": [{"name": model, "digest": manifest}]})
+
+    async with httpx.AsyncClient(
+        base_url=limits.local_endpoint, transport=httpx.MockTransport(catalog)
+    ) as client:
+        provider = OllamaProvider(
+            base_url=limits.local_endpoint,
+            default_model=model,
+            client=client,
+            execution_mode="local_only",
+        )
+        router = SimpleNamespace(registry={"ollama": provider})
+        settings = SimpleNamespace(data_directory=tmp_path)
+        if defect is None:
+            await verify_coding_dispatch(settings, router, limits, "ollama", model)
+        else:
+            with pytest.raises(DomainError) as blocked:
+                await verify_coding_dispatch(settings, router, limits, "ollama", model)
+            assert blocked.value.code == "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED"
+    assert len(calls) == (1 if defect in {None, "changed_manifest"} else 0)
