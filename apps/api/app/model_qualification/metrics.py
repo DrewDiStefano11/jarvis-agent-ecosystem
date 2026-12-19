@@ -222,16 +222,14 @@ def role_metrics(
     """Project ``report`` onto ``role``: rates, derived metrics, and coverage."""
     expected = expected_case_ids(role, cases)
     by_id = {case.case_id: case for case in report.cases}
+    observed_cases = tuple(by_id[case_id] for case_id in expected if case_id in by_id)
     evaluated_cases: list[CaseEvaluation] = []
     unavailable: list[str] = []
-    for case_id in expected:
-        case = by_id.get(case_id)
-        if case is None:
-            continue
+    for case in observed_cases:
         if _scored(case):
             evaluated_cases.append(case)
         else:
-            unavailable.append(case_id)
+            unavailable.append(case.case_id)
     evaluated_ids = tuple(case.case_id for case in evaluated_cases)
     missing = tuple(case_id for case_id in expected if case_id not in by_id)
 
@@ -260,10 +258,12 @@ def role_metrics(
         missing_case_ids=missing,
         metrics=metrics,
         operational=_operational(
-            evaluated_cases,
-            aggregate_metrics_for_cases(evaluated_cases) if additional_ids else base,
+            observed_cases,
+            base
+            if len(quality_cases) == len(observed_cases)
+            else aggregate_metrics_for_cases(observed_cases),
         ),
-        failure_codes=_role_failure_codes(tuple(evaluated_cases)),
+        failure_codes=_role_failure_codes(observed_cases),
         context_sensitivity=sensitivity,
         stopped_early=report.stopped_early is not None,
     )

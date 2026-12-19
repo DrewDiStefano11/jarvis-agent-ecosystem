@@ -191,6 +191,29 @@ async def test_call_budget_stops_run_deterministically() -> None:
     assert report.metrics["total_calls"] == 1
 
 
+async def test_call_budget_keeps_failed_primary_when_repair_cannot_dispatch() -> None:
+    case = case_by_id("capability-basic")
+    provider = ScriptedFixtureProvider({case.case_id: ["{broken json", case.reference_output]})
+    checkpoints = []
+    report = await run_evaluation(
+        provider,
+        (case,),
+        allow_repair=True,
+        bounds=EvaluationBounds(max_calls=1),
+        on_case_completed=checkpoints.append,
+    )
+
+    assert report.stopped_early == EvalFailureCode.CALL_BUDGET_EXCEEDED.value
+    assert report.failure_codes == {EvalFailureCode.JSON_PARSE_ERROR.value: 1}
+    assert report.metrics["total_calls"] == len(provider.calls) == 1
+    (completed,) = checkpoints[0]
+    (primary,) = completed.attempts
+    assert not completed.passed
+    assert not primary.is_repair
+    assert primary.failure_code == EvalFailureCode.JSON_PARSE_ERROR
+    assert primary.parsed_ok is False
+
+
 async def test_secret_bearing_response_fails_secret_expectation() -> None:
     case = case_by_id("capability-basic")
     tampered = case.reference_output.replace(

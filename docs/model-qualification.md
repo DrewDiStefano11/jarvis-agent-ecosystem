@@ -449,7 +449,11 @@ reported as a failed model.
 | `deadline_seconds` | 900 | wall-clock deadline, checked between models |
 
 Exceeding a bound truncates deterministically and records a warning; it never
-loops, never sleeps, and never retries endlessly.
+loops, never sleeps, and never retries endlessly. If the last available call
+produces an invalid response, the evaluator records that attempt and its failure
+before stopping at the repair boundary. Role-level operational evidence counts
+attempts and failures for unavailable cases, including timeouts. Quality rates
+still exclude cases with no scoreable response.
 
 ## CLI usage
 
