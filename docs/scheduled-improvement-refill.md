@@ -11,6 +11,24 @@ maximum_admissions_per_cycle bounds admissions1..32 (default32). Setting1 preser
 the old single-admission window behavior. maximum_active_tasks independently bounds
 active improvement tasks1..4 (strict integer, default1). Configure it in the existing
 JARVIS_IMPROVEMENT_SCHEDULE_JSON policy; scheduling remains disabled by default.
+
+`maximum_review_pending_drafts` optionally enables a separate review capacity
+limit (strict integer 0–8, default 0). With a positive limit, a native draft releases
+its execution slot only after the protected publication worker records a verified
+handoff in the native pause transaction. The scheduler matches that event to the
+current paused run, checkpoint, draft result and absence of a task lease. The
+existing admission scope still blocks duplicate and overlapping work. Missing
+handoff evidence, including historical drafts created before this version, leaves
+the original active-slot behavior in force. At the review limit the scheduler
+defers new admissions until capacity clears. It never approves a review, merges
+a PR or creates publication authority.
+
+The native development admission uses the same opt-in review limit for its own
+slot accounting. A review-pending draft retains its conflicting file and
+subsystem scope. The slot is available only for a separate, non-overlapping
+candidate. The System development-capacity projection reflects executable
+admissions when this policy is enabled. An existing owner keeps its original
+recovery and review path when the operator changes or lowers either limit.
 Retryable failures continue to reserve their scope and slot, while another independent
 proposal can use a free slot. Native transactional admission counts existing owners,
 including earlier policies, before each write; lowering the limit never cancels owners.

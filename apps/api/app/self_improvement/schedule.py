@@ -28,6 +28,10 @@ from app.services.host_resources import sample_host_resources
 
 CAPTURE = "schedule_capture"
 RESULT = "schedule_result"
+CAPACITY_BLOCKERS = {
+    "IMPROVEMENT_SCHEDULE_WORK_ACTIVE",
+    "IMPROVEMENT_SCHEDULE_DRAFT_CAPACITY_BUSY",
+}
 REFILL = "schedule_refill"
 REFILL_INTENT = "refill_intent"
 COMMAND = "improvement.schedule"
@@ -123,7 +127,17 @@ class ImprovementScheduler:
                 409,
             )
         if admission:
-            count, _ = self.backlog.backlog.active_scopes_in_session(session)
+            draft_limit = self.policy.maximum_review_pending_drafts
+            if draft_limit:
+                count, pending = self.backlog.backlog.draft_aware_capacity(session)
+                if pending >= draft_limit:
+                    raise DomainError(
+                        "IMPROVEMENT_SCHEDULE_DRAFT_CAPACITY_BUSY",
+                        "The review-pending native draft limit is reached.",
+                        409,
+                    )
+            else:
+                count, _ = self.backlog.backlog.active_scopes_in_session(session)
             if count >= self.policy.maximum_active_tasks:
                 raise DomainError(
                     "IMPROVEMENT_SCHEDULE_WORK_ACTIVE",
@@ -275,7 +289,7 @@ class ImprovementScheduler:
                     outcome = "selected" if selected.entry else selected.outcome
                     task_id = selected.entry.task_id if selected.entry else None
                 except DomainError as error:
-                    if error.code != "IMPROVEMENT_SCHEDULE_WORK_ACTIVE":
+                    if error.code not in CAPACITY_BLOCKERS:
                         raise
                     outcome = "blocked"
             completed = ImprovementScheduleResult(
@@ -462,7 +476,7 @@ class ImprovementScheduler:
                     ),
                 )
             except DomainError as error:
-                if error.code != "IMPROVEMENT_SCHEDULE_WORK_ACTIVE":
+                if error.code not in CAPACITY_BLOCKERS:
                     raise
                 return latest
             value = ImprovementScheduleRefill(
@@ -549,6 +563,7 @@ class ImprovementScheduler:
             result=completed,
             maximum_admissions_per_cycle=self.policy.maximum_admissions_per_cycle,
             maximum_active_tasks=self.policy.maximum_active_tasks,
+            maximum_review_pending_drafts=self.policy.maximum_review_pending_drafts,
             refills=refills,
             pending_refill=pending_refill,
         )
