@@ -100,6 +100,11 @@ def evaluation_suite_digest(cases: tuple[Any, ...] | None = None) -> str:
         }
         for case in catalog
     ]
+    # Only explicit token bounds affect the identity of a case. Keeping the
+    # uncapped form preserves existing qualification evidence.
+    for case, fields in zip(catalog, definition, strict=True):
+        if case.max_output_tokens is not None:
+            fields["max_output_tokens"] = case.max_output_tokens
     payload = json.dumps(
         stable(definition), ensure_ascii=True, sort_keys=True, separators=(",", ":")
     )

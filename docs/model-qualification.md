@@ -364,6 +364,11 @@ Validation rejects: unknown inference modes, unknown statuses, unknown role
 names or role keys, unknown qualification levels, and a fixture profile missing
 its fixture label (or an installed-local profile carrying one).
 
+The suite digest includes any explicit per-case output-token limit. Results
+from otherwise identical fixtures with different caps have different suite
+identities. Cases without an explicit limit retain their existing digest
+representation. Record provider-side limits separately when comparing runs.
+
 ## Fixture mode
 
 `python scripts/model_qualify.py --fixture`
