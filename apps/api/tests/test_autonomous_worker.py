@@ -2082,6 +2082,7 @@ async def test_restart_reconciles_cancelled_pre_result_execution(tmp_path: Path)
         tmp_path,
         router=router,
         run_id="run-autonomous-pre-result-cancelled",
+        manual_lease_recovery=True,
     )
     try:
         with pytest.raises(RuntimeError, match="injected provider-response crash"):

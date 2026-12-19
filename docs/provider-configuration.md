@@ -157,7 +157,10 @@ Approved cloud planning requires `free_only`, explicit verified-cloud activation
 current nonbillable account evidence, and each provider's native admission checks.
 When both are available, `JARVIS_MODEL_PREFER_LOCAL=true` keeps local preference;
 explicit provider/model choices retain precedence. Planning stages do not add
-automatic cross-provider fallback. Code generation keeps its separately selected
+automatic cross-provider fallback. In router calls explicitly allowing quota
+fallback, a profile found ineligible at the dispatch recheck does not consume
+a fallback attempt. The request budget and provider policy still govern the
+next eligible candidate. Code generation keeps its separately selected
 local or verified provider and exact native development approval; a mixed registry
 does not turn a local development router into a cloud router.
 
