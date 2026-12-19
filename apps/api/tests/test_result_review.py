@@ -1377,3 +1377,19 @@ async def test_worker_rechecks_reviewed_source_after_freeze_before_provider(paus
         )
     assert denied.value.code == "RESULT_REVIEW_PERMISSION_DENIED"
     assert len(router.plan_requests) == count
+
+
+@pytest.mark.asyncio
+async def test_regular_result_review_cannot_create_an_improvement_development_draft(paused):
+    app, client, _, _, execution, origin = paused
+    headers = prepare_reviewer(client, origin)
+    (item,) = client.get("/api/results/reviews", headers=headers).json()["data"]
+    assert item["canDraftDevelopment"] is False
+    response = client.post(
+        f"/api/results/executions/{execution.executionId}/review",
+        headers=headers,
+        json=decision_body(item, headers["X-Jarvis-Actor-Id"])
+        | {"development_request": "Create a scheduled development follow-up."},
+    )
+    assert response.status_code == 409
+    assert app.state.repository.get_task_durable(execution.taskId).status == "under_review"

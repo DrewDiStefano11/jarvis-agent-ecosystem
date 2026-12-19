@@ -16,6 +16,7 @@ from app.development_agent.coordination import require_independent_scope
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.contracts import ModelExecutionResponse, UsageQuality
 from app.model_providers.tool_calls import decode_model_response
+from app.model_qualification.scheduled_routing import coding_unavailable, load_qualified_coder
 from app.models.agent_runtime import RecordCheckpointCommand
 from app.models.development_agent import DevelopmentProposal
 from app.models.development_dispatch import (
@@ -110,6 +111,7 @@ POLICY_SOURCE_PATHS = (
     "context/assembler.py",
     "context/security.py",
     "context/budget.py",
+    "model_qualification/scheduled_routing.py",
     "model_providers/contracts.py",
     "model_providers/policy.py",
     "model_providers/ollama.py",
@@ -155,6 +157,7 @@ def policy_digest():
 
 
 POLICY_DIGEST = policy_digest()
+ROUTE_DEFERRED_EVENT = "development.admission.route_deferred"
 
 
 def protected_storage(method):
@@ -208,9 +211,26 @@ class DevelopmentDispatchService:
         )
         return task, fingerprint
 
+    def improvement_evidence(self, session, actor, task_id):
+        evidence = ImprovementBacklogRepository.development_evidence_in_session(session, task_id)
+        if evidence is not None and evidence.reviewed_plan is not None:
+            self.app.state.result_review_service.authorize(
+                actor.actor_id, evidence.entry.task_id, session=session
+            )
+        return evidence
+
     def plan(self, session, actor, authority, context, limits):
         row, _, attempt = self.creation.fence(actor, context.workspace_id, authority, session)
         _, fingerprint = self.task(session, row.task_id)
+        evidence = self.improvement_evidence(session, actor, row.task_id)
+        if (
+            evidence is not None and evidence.reviewed_plan is not None
+        ) or limits.coding_profile_sha256:
+            configuration = getattr(self.app.state, "development_provider_settings", None)
+            pool = getattr(configuration, "coding_profile_pool", ())
+            if pool and limits.coding_profile_sha256 not in pool:
+                raise coding_unavailable()
+            load_qualified_coder(self.app.state.settings, limits)
         payload = dict(
             schema_version="1.0",
             task_id=row.task_id,
@@ -230,9 +250,7 @@ class DevelopmentDispatchService:
             limits=limits,
             assembly_limits=AssemblyLimits.capture(self.app.state.context_assembler),
             policy_digest=POLICY_DIGEST,
-            improvement_evidence=ImprovementBacklogRepository.development_evidence_in_session(
-                session, row.task_id
-            ),
+            improvement_evidence=evidence,
         )
         provisional = AdmissionPlan(**payload, plan_hash="0" * 64)
         # Preview is advisory. admit() repeats this read under the native
@@ -294,9 +312,7 @@ class DevelopmentDispatchService:
             or plan.task_id != stored.task_id
             or plan.task_fingerprint != fingerprint
             or plan.improvement_evidence
-            != ImprovementBacklogRepository.development_evidence_in_session(
-                session, workspace_row.task_id
-            )
+            != self.improvement_evidence(session, actor, workspace_row.task_id)
             or plan.actor_id != actor.actor_id
             or plan.workspace_id != workspace_row.id
             or plan.runtime_run_id != workspace_row.runtime_run_id
@@ -951,6 +967,40 @@ class DevelopmentDispatchService:
             return self.check_in_session(
                 actor, workspace_id, authority, dispatch_id, session, advancing=advancing
             )
+
+    @protected_storage
+    def route_deferral_recorded(self, session, task_id, plan_hash):
+        return (
+            session.scalar(
+                select(AuditEventRow.id)
+                .where(
+                    AuditEventRow.task_id == task_id,
+                    AuditEventRow.event_type == ROUTE_DEFERRED_EVENT,
+                    AuditEventRow.payload["payload"]["planHash"].as_string() == plan_hash,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    @protected_storage
+    def defer_changed_route(self, actor, workspace_id, authority, plan_hash):
+        with self.repository.leases._write() as session:
+            row, _, _ = self.creation.fence(actor, workspace_id, authority, session)
+            root, _ = self.root(session, actor, row, authority)
+            self.require_acknowledged(actor, root, root=True)
+            if root.plan.plan_hash != plan_hash or not root.plan.limits.queued_for_worker:
+                refuse("DEVELOPMENT_ADMISSION_CONFLICT")
+            if self.route_deferral_recorded(session, row.task_id, plan_hash):
+                return
+            self.creation.git.event(
+                session,
+                row,
+                actor,
+                ROUTE_DEFERRED_EVENT,
+                dict(planHash=plan_hash, code="DEVELOPMENT_PROVIDER_CHANGED"),
+            )
+        self.repository.leases.repository.refresh_event_cursor()
 
     @protected_storage
     def record_failure(self, actor, workspace_id, authority, dispatch_id, category):

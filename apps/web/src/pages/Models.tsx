@@ -1,3 +1,4 @@
+import { LocalQualificationReview } from './LocalQualificationReview'
 import { BenchmarkHistory } from './BenchmarkHistory'
 import { LiveScreeningApproval } from './LiveScreeningApproval'
 import { LiveScreeningHistory } from './LiveScreeningHistory'
@@ -795,6 +796,9 @@ export function Models() {
 
             {providers.data && (
               <div className="res-config-col">
+                {import.meta.env?.VITE_RESOURCES_HOSTED !== '1' && (
+                  <LocalQualificationReview key={runtime.actorId} actorId={runtime.actorId} />
+                )}
                 <section className="panel" aria-label="Provider settings">
                   <h2>{selected ? `Edit ${selected.provider_name}` : 'Add provider'}</h2>
                   <form key={selection} onSubmit={event => void save(event)}>

@@ -1089,7 +1089,13 @@ class AutonomousWorkerService:
                     raise AutonomousWorkerError("MODEL_EXECUTION_BUDGET_EXCEEDED")
             if scheduled:
                 try:
-                    await verify_planner_dispatch(self.settings, self.router, provider_name, model)
+                    await verify_planner_dispatch(
+                        self.settings,
+                        self.router,
+                        provider_name,
+                        model,
+                        request.planner_profile_sha256,
+                    )
                 except DomainError as exc:
                     raise AutonomousWorkerError("SCHEDULED_PLANNER_NOT_QUALIFIED") from exc
                 # Metadata I/O can outlive the lease or an operator decision.

@@ -3,8 +3,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
+from app.models.autonomous_worker import PlanningReviewResult
 from app.models.self_improvement import (
     Contract,
     Digest,
@@ -83,6 +84,14 @@ class ImprovementCandidate(Contract):
     experiment_digest: Digest | None
 
 
+class ReviewedImprovementPlan(Contract):
+    development_task_id: Identifier
+    artifact_id: Identifier
+    review_id: Identifier
+    result_hash: Digest
+    result: PlanningReviewResult
+
+
 class ImprovementDevelopmentEvidence(Contract):
     """Immutable recorded reference data; never development or mutation authority."""
 
@@ -91,3 +100,11 @@ class ImprovementDevelopmentEvidence(Contract):
     proposal: Proposal
     observations: tuple[EvaluationObservation, ...] = Field(min_length=1, max_length=4096)
     sources: tuple[SourceProvenance, ...] = Field(min_length=1, max_length=64)
+    reviewed_plan: ReviewedImprovementPlan | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_existing_admission_hash(self, handler):
+        value = handler(self)
+        if self.reviewed_plan is None:
+            value.pop("reviewed_plan", None)
+        return value

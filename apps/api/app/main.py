@@ -51,6 +51,7 @@ from app.goals.service import prepare_goal, save_goal
 from app.identity.router import router as identity_router
 from app.identity.service import IdentityService
 from app.model_providers.factory import build_model_router
+from app.model_qualification.router import router as local_model_qualification_router
 from app.models.autonomous_worker import AutonomousWorkerStatus
 from app.models.context import (
     ContextAssembly,
@@ -221,7 +222,7 @@ async def _lifespan(app: FastAPI):
         if scheduler.policy.queue_planning:
             from app.self_improvement.scheduled_planning import queue_scheduled_planning
 
-            queue_scheduled_planning(app, scheduler)
+            await queue_scheduled_planning(app, scheduler)
 
     async def tick_publication_watch() -> None:
         pending = asyncio.create_task(
@@ -600,6 +601,7 @@ def create_app(
     from app.provider_configuration.router import router as model_configuration_router
 
     app.include_router(model_configuration_router)
+    app.include_router(local_model_qualification_router)
     app.state.provider_configuration_service = ProviderConfigurationService(app)
     from app.provider_configuration.groq_acceptance import GroqAcceptanceService
 
