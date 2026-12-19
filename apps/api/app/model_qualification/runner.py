@@ -104,7 +104,7 @@ class QualificationBounds(BaseModel):
 
     def evaluation_bounds(self) -> EvaluationBounds:
         return EvaluationBounds(
-            max_calls=self.max_calls_per_model,
+            max_calls=min(self.max_calls_per_model, self.max_total_calls),
             per_call_timeout_seconds=self.per_call_timeout_seconds,
             max_output_chars=self.max_output_chars,
         )
@@ -252,14 +252,31 @@ async def run_fixture_qualification(
     names = tuple(personas) if personas else tuple(available)
     if len(names) > active_bounds.max_models:
         names = names[: active_bounds.max_models]
+    requested = parse_roles(list(roles) if roles is not None else None)
     profiles: list[ModelProfile] = []
+    remaining_calls = active_bounds.max_total_calls
     for name in names:
         item: FixturePersona = available[name]
+        provider = item.provider()
+        if remaining_calls == 0:
+            profiles.append(
+                unavailable_profile(
+                    provider=provider.name,
+                    model=provider.model_name,
+                    inference_mode=FIXTURE_MODE,
+                    roles=requested[: active_bounds.max_roles],
+                    evaluated_at=evaluated_at or _now(),
+                    evaluation_suite_digest=evaluation_suite_digest(),
+                    repo_sha=repo_sha,
+                    reason="max_total_calls exhausted before model execution",
+                )
+            )
+            continue
         profiles.append(
             await run_qualification(
-                item.provider(),
-                roles=roles,
-                bounds=active_bounds,
+                provider,
+                roles=requested,
+                bounds=active_bounds.model_copy(update={"max_total_calls": remaining_calls}),
                 repetitions=item.repetitions,
                 allow_repair=item.allow_repair,
                 repo_sha=repo_sha,
@@ -267,6 +284,7 @@ async def run_fixture_qualification(
                 extra_warnings=(f"fixture persona: {item.summary}",),
             )
         )
+        remaining_calls -= int(profiles[-1].run.get("total_calls", 0))
     return tuple(profiles)
 
 
@@ -328,7 +346,7 @@ async def run_installed_local_qualification(
             settings,
             provider_name=verification.provider,
             model=model,
-            maximum_requests=active_bounds.max_calls_per_model,
+            maximum_requests=active_bounds.evaluation_bounds().max_calls,
         )
     except EvaluationUnavailableError as exc:
         return unavailable_profile(

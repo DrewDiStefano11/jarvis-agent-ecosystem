@@ -453,8 +453,12 @@ reported as a failed model.
 | `per_call_timeout_seconds` | 120 | per-call timeout |
 | `deadline_seconds` | 900 | wall-clock deadline, checked between models |
 
-Exceeding a bound truncates deterministically and records a warning; it never
-loops, never sleeps, and never retries endlessly. If the last available call
+The effective call ceiling for a single model is the smaller of its per-model
+limit and the remaining invocation budget. Fixture and installed-local batches
+charge every attempted call, including repairs, against a shared budget across
+models. Once it is exhausted, subsequent models are reported as unavailable
+without a quality verdict. Exceeding a bound truncates deterministically and
+records a warning. If the last available call
 produces an invalid response, the evaluator records that attempt and its failure
 before stopping at the repair boundary. Role-level operational evidence counts
 attempts and failures for unavailable cases, including timeouts. Quality rates
