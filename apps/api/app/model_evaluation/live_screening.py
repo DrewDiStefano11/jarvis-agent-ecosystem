@@ -6,6 +6,7 @@ from hashlib import sha256
 from hmac import compare_digest
 from hmac import digest as hmac_digest
 from secrets import token_bytes
+from time import perf_counter
 from uuid import uuid4
 
 from app.core.errors import DomainError
@@ -13,7 +14,13 @@ from app.db.models import IdentityAgentRow, SystemStateRow
 from app.model_evaluation.runner import build_request
 from app.model_evaluation.screening import score_screening_provider
 from app.model_evaluation.screening_cases import SCREENING_CASES
-from app.model_providers.errors import ModelProviderError, ProviderExecutionDisabledError
+from app.model_providers.contracts import ModelExecutionRequest
+from app.model_providers.errors import (
+    ErrorCategory,
+    ModelProviderError,
+    ProviderExecutionDisabledError,
+    QuotaExhaustedError,
+)
 from app.model_providers.free_capacity import FreeCapacityRepository, require_allowance
 from app.model_providers.free_endpoints import compatible_endpoint
 from app.model_providers.openai_compatible import OpenAICompatibleProvider
@@ -21,7 +28,10 @@ from app.model_providers.security import redact_secrets
 from app.models.screening_benchmark import (
     LiveScreeningPlan,
     LiveScreeningResult,
+    ManualModelTestPlan,
+    ManualModelTestResult,
     PreparedLiveScreening,
+    PreparedManualModelTest,
 )
 from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_repository import rate_scope
@@ -29,6 +39,7 @@ from app.repositories.sqlalchemy import IdempotencyResult
 from app.self_build.policy import digest
 
 _COMMAND = "screening.live.consume"
+_MANUAL_COMMAND = "resources.manual_model_test.consume"
 _INTEGRATIONS = {"groq", "gemini", "openrouter"}
 _RUN_CASES = tuple(item.case for item in SCREENING_CASES)
 
@@ -103,7 +114,7 @@ class LiveScreeningService:
         # A restart invalidates unused plans. No signing key or credential enters the database.
         self._signing_key = token_bytes(32)
 
-    def _binding(self, session, actor, body, expires_at):
+    def _binding(self, session, actor, body, expires_at, request_count):
         self.configuration.authorize(actor, session)
         system = session.get(SystemStateRow, 1)
         now = datetime.now(UTC)
@@ -194,27 +205,31 @@ class LiveScreeningService:
                     "Use the fixed Resources quota scope for this integration.",
                     422,
                 )
-            if grant.remaining_requests < len(_RUN_CASES) or expires_at > grant.resets_at:
+            if grant.remaining_requests < request_count or expires_at > grant.resets_at:
                 raise DomainError(
                     "LIVE_SCREENING_QUOTA_UNAVAILABLE",
-                    "Verified quota must cover the suite and plan window.",
+                    "Verified quota must cover the approved requests and plan window.",
                     409,
                 )
 
         identity = session.get(IdentityAgentRow, actor.actor_id)
         return key, (row.private_digest, identity.version)
 
-    def _fence(self, actor, body, expires_at, expected_binding):
+    def _fence(self, actor, body, expires_at, expected_binding, request_count, *, prompt=None):
         try:
             with self.configuration.repository.sessions() as session:
-                _, binding = self._binding(session, actor, body, expires_at)
+                _, binding = self._binding(session, actor, body, expires_at, request_count)
+                if prompt is not None:
+                    self._require_safe_prompt(session, prompt, body.provider_name)
                 return binding == expected_binding
         except DomainError:
             return False
 
-    def _prepare(self, actor, body, run_id, expires_at):
+    def _adapter(self, actor, body, expires_at, request_count, *, prompt=None):
         with self.configuration.repository.sessions() as session:
-            key, binding = self._binding(session, actor, body, expires_at)
+            key, binding = self._binding(session, actor, body, expires_at, request_count)
+            if prompt is not None:
+                self._require_safe_prompt(session, prompt, body.provider_name)
         grant = body.evidence
         model = next(iter(grant.models))
         base_url = compatible_endpoint(grant)
@@ -229,28 +244,44 @@ class LiveScreeningService:
             free_allowance=grant,
             free_capacity=self.free,
             groq_capacity=self.groq,
-            configuration_guard=lambda: self._fence(actor, body, expires_at, binding),
+            configuration_guard=lambda: self._fence(
+                actor, body, expires_at, binding, request_count, prompt=prompt
+            ),
             strict_screening=True,
         )
+        return adapter, binding
+
+    def _prepare(self, actor, body, run_id, expires_at):
+        adapter, binding = self._adapter(actor, body, expires_at, len(_RUN_CASES))
         plan = LiveScreeningPlan(
             run_id=run_id,
             provider_name=body.provider_name,
-            integration=grant.integration,
-            model=model,
-            endpoint=base_url + "chat/completions",
+            integration=body.evidence.integration,
+            model=adapter.default_model,
+            endpoint=compatible_endpoint(body.evidence) + "chat/completions",
             expires_at=expires_at,
-            timeout_seconds_per_request=timeout_seconds,
+            timeout_seconds_per_request=adapter.timeout_seconds,
             requests=[
                 adapter.completion_payload(build_request(case, repetition=1, repair=False))
                 for case in _RUN_CASES
             ],
         )
+        approval_hash, signature = self._sign(actor, body, plan, binding)
+        return (
+            PreparedLiveScreening(plan=plan, plan_hash=approval_hash, plan_signature=signature),
+            adapter,
+            binding,
+        )
+
+    def _sign(self, actor, body, plan, binding, *, additional_binding=None):
+        grant = body.evidence
         evidence = grant.model_dump(mode="json")
         evidence["models"] = sorted(grant.models)
         evidence["capabilities"] = sorted(grant.capabilities)
         approval_hash = digest(
             {
                 "plan": plan.model_dump(mode="json"),
+                **(additional_binding or {}),
                 "operator": actor.actor_id,
                 "profile_revision": body.expected_revision,
                 "binding": binding,
@@ -259,18 +290,18 @@ class LiveScreeningService:
             }
         )
         signature = hmac_digest(self._signing_key, approval_hash.encode(), "sha256").hex()
-        return (
-            PreparedLiveScreening(plan=plan, plan_hash=approval_hash, plan_signature=signature),
-            adapter,
-            binding,
-        )
+        return approval_hash, signature
 
-    def prepare(self, actor, body):
+    @staticmethod
+    def _expiry(body):
         grant = body.evidence
         expires_at = min(datetime.now(UTC) + timedelta(minutes=5), grant.valid_until)
         if grant.integration != "groq" and grant.resets_at is not None:
             expires_at = min(expires_at, grant.resets_at)
-        prepared, _, _ = self._prepare(actor, body, uuid4(), expires_at)
+        return expires_at
+
+    def prepare(self, actor, body):
+        prepared, _, _ = self._prepare(actor, body, uuid4(), self._expiry(body))
         return prepared
 
     async def execute(self, actor, body):
@@ -287,7 +318,7 @@ class LiveScreeningService:
         timeout_seconds = prepared.plan.timeout_seconds_per_request
 
         def authorize(session):
-            _, current = self._binding(session, actor, body, body.expires_at)
+            _, current = self._binding(session, actor, body, body.expires_at, len(_RUN_CASES))
             if current != binding:
                 raise DomainError(
                     "LIVE_SCREENING_BINDING_CHANGED", "The approved run binding changed.", 409
@@ -357,3 +388,146 @@ class LiveScreeningService:
             raise
         self.history.finish(actor, body.run_id, report)
         return report
+
+    def _require_safe_prompt(self, session, prompt, selected_provider):
+        if redact_secrets(prompt) != prompt:
+            raise DomainError(
+                "MANUAL_MODEL_TEST_SECRET", "Remove credentials from the prompt.", 422
+            )
+        for name in self.configuration.repository.names(session):
+            row, profile = self.configuration.repository.read(session, name)
+            if row.encrypted_credential:
+                key = (
+                    self.configuration.open_credential(row, profile)
+                    if name == selected_provider
+                    else self.configuration.readable_credential(row, profile)
+                )
+                if key is not None and key.get_secret_value() in prompt:
+                    raise DomainError(
+                        "MANUAL_MODEL_TEST_SECRET", "Remove credentials from the prompt.", 422
+                    )
+
+    def _prepare_manual(self, actor, body, run_id, expires_at):
+        adapter, binding = self._adapter(actor, body, expires_at, 1, prompt=body.prompt)
+        request = ModelExecutionRequest(
+            prompt=body.prompt,
+            model=adapter.default_model,
+            temperature=0,
+            max_output_tokens=256,
+            timeout_seconds=adapter.timeout_seconds,
+            prefer_no_reasoning=True,
+        )
+        plan = ManualModelTestPlan(
+            run_id=run_id,
+            provider_name=body.provider_name,
+            integration=body.evidence.integration,
+            model=adapter.default_model,
+            endpoint=compatible_endpoint(body.evidence) + "chat/completions",
+            expires_at=expires_at,
+            timeout_seconds_per_request=adapter.timeout_seconds,
+        )
+        plan_hash, signature = self._sign(
+            actor,
+            body,
+            plan,
+            binding,
+            additional_binding={"request": adapter.completion_payload(request)},
+        )
+        return (
+            PreparedManualModelTest(plan=plan, plan_hash=plan_hash, plan_signature=signature),
+            adapter,
+            request,
+            binding,
+        )
+
+    def prepare_manual(self, actor, body):
+        prepared, _, _, _ = self._prepare_manual(actor, body, uuid4(), self._expiry(body))
+        return prepared
+
+    async def execute_manual(self, actor, body):
+        prepared, adapter, request, binding = self._prepare_manual(
+            actor, body, body.run_id, body.expires_at
+        )
+        if not (
+            compare_digest(body.expected_plan_hash, prepared.plan_hash)
+            and compare_digest(body.plan_signature, prepared.plan_signature)
+        ):
+            raise DomainError(
+                "LIVE_SCREENING_APPROVAL_MISMATCH", "Approve the current exact run plan.", 409
+            )
+
+        def authorize(session):
+            _, current = self._binding(session, actor, body, body.expires_at, 1)
+            if current != binding:
+                raise DomainError(
+                    "LIVE_SCREENING_BINDING_CHANGED", "The approved run binding changed.", 409
+                )
+            self._require_safe_prompt(session, body.prompt, body.provider_name)
+
+        key = str(body.run_id)
+        payload = {"plan_hash": prepared.plan_hash}
+        claim = self.repository.idempotency_claim(key, _MANUAL_COMMAND, payload)
+        if not claim.owned or claim.lease_expires_at is None:
+            raise DomainError("LIVE_SCREENING_ALREADY_USED", "This plan was already consumed.", 409)
+        try:
+            self.repository.complete_idempotency(
+                IdempotencyResult(
+                    key=key,
+                    command=_MANUAL_COMMAND,
+                    payload=payload,
+                    status=202,
+                    body={"status": "consumed"},
+                    lease_expires_at=claim.lease_expires_at,
+                ),
+                authorize=authorize,
+            )
+        finally:
+            self.repository.idempotency_abandon(key, _MANUAL_COMMAND, claim.lease_expires_at)
+
+        plan = prepared.plan
+        started = perf_counter()
+        try:
+            if body.evidence.integration != "groq":
+                self.free.configure([body.evidence])
+                if not self.free.available(body.evidence, plan.model):
+                    raise QuotaExhaustedError("The verified request window is exhausted.")
+            result = await self.capacity.run(
+                lambda: adapter.execute(request), timeout_seconds=plan.timeout_seconds_per_request
+            )
+            if (
+                result.model != plan.model
+                or result.tool_requests
+                or (
+                    result.output_tokens is not None
+                    and result.output_tokens > request.max_output_tokens
+                )
+                or len(result.content) > 8192
+            ):
+                category = ErrorCategory.MALFORMED_PROVIDER_RESPONSE
+            else:
+                content = redact_secrets(result.content)
+                try:
+                    with self.configuration.repository.sessions() as session:
+                        self._require_safe_prompt(session, content, body.provider_name)
+                except DomainError:
+                    category = ErrorCategory.MALFORMED_PROVIDER_RESPONSE
+                else:
+                    return ManualModelTestResult(
+                        provider_name=plan.provider_name,
+                        model=plan.model,
+                        response=content,
+                        latency_ms=result.latency_ms,
+                        input_tokens=result.input_tokens,
+                        output_tokens=result.output_tokens,
+                        usage_quality=result.usage_quality,
+                    )
+        except ModelProviderError as error:
+            category = error.category
+        except TimeoutError:
+            category = ErrorCategory.TIMEOUT
+        return ManualModelTestResult(
+            provider_name=plan.provider_name,
+            model=plan.model,
+            latency_ms=(perf_counter() - started) * 1000,
+            error_category=category,
+        )

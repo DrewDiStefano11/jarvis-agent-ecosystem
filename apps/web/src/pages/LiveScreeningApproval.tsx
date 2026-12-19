@@ -1,17 +1,39 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
-import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput } from '../state/screeningBenchmark'
+import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, ManualModelTestProposal, ManualModelTestResult } from '../state/screeningBenchmark'
 import type { ProviderProfile } from '../state/useProviderConfigurationState'
 
 const supported = new Set(['groq', 'gemini', 'openrouter'])
 
-export function LiveScreeningApproval({ profiles, proposal, prepare, execute, discard }: {
-  profiles: ProviderProfile[]
-  proposal: LiveScreeningApprovalProposal | null
-  prepare: (input: LiveScreeningEvidenceInput) => Promise<void>
-  execute: (hash: string, input: LiveScreeningEvidenceInput) => Promise<'completed' | 'partial'>
-  discard: () => void
-}) {
+type ApprovalProps = { profiles: ProviderProfile[]; discard: () => void } & (
+  | {
+      mode?: 'screening'
+      proposal: LiveScreeningApprovalProposal | null
+      prepare: (input: LiveScreeningEvidenceInput) => Promise<void>
+      execute: (hash: string, input: LiveScreeningEvidenceInput) => Promise<'completed' | 'partial'>
+    }
+  | {
+      mode: 'manual'
+      proposal: ManualModelTestProposal | null
+      result: ManualModelTestResult | null
+      prepare: (input: LiveScreeningEvidenceInput & { prompt: string }) => Promise<void>
+      execute: (hash: string, input: LiveScreeningEvidenceInput & { prompt: string }) => Promise<void>
+    }
+)
+
+const manualErrors: Record<string, string> = {
+  authentication_failure: 'Check or replace the saved API key.',
+  temporary_rate_limit: 'The provider rate-limited the request. Check the reset window before preparing another test.',
+  hard_quota_exhausted: 'Verify fresh account quota before preparing another test.',
+  model_unavailable: 'Refresh the model catalog and select an eligible model.',
+  timeout: 'The provider did not respond within the approved time limit.',
+  invalid_model_request: 'The provider rejected the request for this model.',
+  malformed_provider_response: 'The provider response did not meet the approved model, usage, or content bounds.',
+}
+
+export function LiveScreeningApproval(props: ApprovalProps) {
+  const { profiles, proposal, discard } = props
+  const manual = props.mode === 'manual'
   const [selection, setSelection] = useState('')
   const [phase, setPhase] = useState<'prepare' | 'execute' | null>(null)
   const [notice, setNotice] = useState('')
@@ -63,22 +85,34 @@ export function LiveScreeningApproval({ profiles, proposal, prepare, execute, di
     setNotice('')
     try {
       const input = await readInput()
-      if (step === 'prepare') await prepare(input)
-      if (step === 'execute' && proposal) {
-        const outcome = await execute(proposal.plan_hash, input)
-        setNotice(outcome === 'completed' ? 'Run completed. Open Live benchmark history to review it.' : 'Run ended with partial results. Open Live benchmark history to review it.')
+      if (props.mode === 'manual') {
+        const promptField = form.current?.elements.namedItem('prompt')
+        const prompt = promptField instanceof HTMLTextAreaElement ? promptField.value : ''
+        if (!prompt.trim()) throw new Error('Enter a test prompt.')
+        if (step === 'prepare') await props.prepare({ ...input, prompt })
+        if (step === 'execute' && proposal) await props.execute(proposal.plan_hash, { ...input, prompt })
+      } else {
+        if (step === 'prepare') await props.prepare(input)
+        if (step === 'execute' && proposal) {
+          const outcome = await props.execute(proposal.plan_hash, input)
+          setNotice(outcome === 'completed' ? 'Run completed. Open Live benchmark history to review it.' : 'Run ended with partial results. Open Live benchmark history to review it.')
+        }
       }
     } catch (failure) {
       if (step === 'execute') {
         discard()
-        setError('The run could not be confirmed. Review Live benchmark history before preparing a new approval.')
+        setError(manual
+          ? 'The test could not be confirmed. Check the provider usage before approving another request.'
+          : 'The run could not be confirmed. Review Live benchmark history before preparing a new approval.')
       } else if (failure instanceof ApiError) {
         const code = failure.code
         setError(code === 'GROQ_CAPACITY_UNINITIALIZED' || code === 'LIVE_SCREENING_GROQ_ACCEPTANCE_REQUIRED'
           ? 'Complete the separately approved Groq smoke test for this saved key before screening.'
           : code === 'LIVE_SCREENING_EVIDENCE_EXPIRED'
             ? 'The evidence expired. Verify the account and quota again before preparing a run.'
-            : 'The server could not prepare the run. Verify the saved profile, free-tier evidence, and quota.')
+            : code === 'MANUAL_MODEL_TEST_SECRET'
+              ? 'Remove credentials from the prompt.'
+              : 'The server could not prepare the run. Verify the saved profile, free-tier evidence, and quota.')
       } else {
         setError(failure instanceof Error ? failure.message : 'The run could not be prepared.')
       }
@@ -93,9 +127,10 @@ export function LiveScreeningApproval({ profiles, proposal, prepare, execute, di
     void submit('prepare')
   }
 
-  return <section className="panel" aria-label="Live benchmark approval">
-    <h2>Live benchmark approval</h2>
-    {!eligible.length ? <p>Save a credential and exact model in a disabled Groq, Gemini, or OpenRouter profile to prepare screening.</p> :
+  const title = manual ? 'Test an individual model' : 'Live benchmark approval'
+  return <section className="panel" aria-label={title}>
+    <h2>{title}</h2>
+    {!eligible.length ? <p>Save a credential and exact model in a disabled Groq, Gemini, or OpenRouter profile.</p> :
       <form ref={form} onSubmit={preparePlan}>
         <label>Saved provider and model
           <select required value={selection} disabled={phase !== null} onChange={event => {
@@ -118,25 +153,40 @@ export function LiveScreeningApproval({ profiles, proposal, prepare, execute, di
           <input type="checkbox" name="openrouter_byok_disabled" required disabled={phase !== null} onChange={resetPlan} />
           I verified that this OpenRouter workspace has no upstream provider keys
         </label>}
-        <button type="submit" disabled={!selected || phase !== null}>{phase === 'prepare' ? 'Preparing…' : 'Prepare live screening plan'}</button>
+        {manual && <label>Test prompt
+          <textarea name="prompt" required maxLength={2000} disabled={phase !== null} onChange={resetPlan} />
+        </label>}
+        <button type="submit" disabled={!selected || phase !== null}>
+          {phase === 'prepare' ? 'Preparing…' : manual ? 'Prepare one-request model test' : 'Prepare live screening plan'}
+        </button>
       </form>}
-    {proposal && selected?.provider_name === proposal.plan.provider_name && <section aria-label="Exact live benchmark plan">
+    {proposal && selected?.provider_name === proposal.plan.provider_name && <section aria-label={manual ? 'Exact manual test plan' : 'Exact live benchmark plan'}>
       <h3>Review the exact run</h3>
-      <p>{proposal.plan.model} · {proposal.plan.dataset_version} · {proposal.plan.scoring_version}</p>
-      <p>{proposal.plan.maximum_requests} requests maximum · {proposal.plan.maximum_output_tokens_per_request} completion tokens per request · ${proposal.plan.paid_ceiling_usd} paid ceiling</p>
+      <p>{proposal.plan.model}{'requests' in proposal.plan && ` · ${proposal.plan.dataset_version} · ${proposal.plan.scoring_version}`}</p>
+      <p>{proposal.plan.maximum_requests} {proposal.plan.maximum_requests === 1 ? 'request' : 'requests'} maximum · {proposal.plan.maximum_output_tokens_per_request} completion tokens per request · ${proposal.plan.paid_ceiling_usd} paid ceiling</p>
       <p>{proposal.plan.timeout_seconds_per_request} seconds per request · {proposal.plan.concurrency} concurrent request · expires <time dateTime={proposal.plan.expires_at}>{new Date(proposal.plan.expires_at).toLocaleString()}</time></p>
       <p><code>{proposal.plan.endpoint}</code></p>
       <p>Approval hash <code>{proposal.plan_hash}</code></p>
-      <details open>
+      {'requests' in proposal.plan && <details open>
         <summary>Exact request bodies</summary>
         <pre>{JSON.stringify(proposal.plan.requests, null, 2)}</pre>
-      </details>
+      </details>}
       <div className="res-btn-row">
         <button type="button" disabled={phase !== null} onClick={() => void submit('execute')}>Approve and run exact plan</button>
         <button type="button" className="secondary" disabled={phase !== null} onClick={resetPlan}>Discard plan</button>
       </div>
     </section>}
-    {phase === 'execute' && <p role="status">Approved screening is running. Results will appear in Live benchmark history.</p>}
+    {phase === 'execute' && <p role="status">{manual ? 'Approved model test is running.' : 'Approved screening is running. Results will appear in Live benchmark history.'}</p>}
+    {props.mode === 'manual' && props.result && <section aria-label="Model test result">
+      <h3>{props.result.provider_name} · {props.result.model}</h3>
+      <p>{Math.round(props.result.latency_ms)} ms</p>
+      {props.result.error_category
+        ? <p role="alert">{manualErrors[props.result.error_category] ?? 'The provider could not complete the test.'} ({props.result.error_category})</p>
+        : <>
+            <p>Input tokens {props.result.input_tokens ?? 'unreported'} · Output tokens {props.result.output_tokens ?? 'unreported'} · {props.result.usage_quality}</p>
+            <pre>{props.result.response}</pre>
+          </>}
+    </section>}
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error}</p>}
   </section>

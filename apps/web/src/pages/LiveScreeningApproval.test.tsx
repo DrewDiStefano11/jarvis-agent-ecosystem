@@ -44,3 +44,48 @@ it('reveals the exact request before asking for a separate execution action', as
     fileText.mockRestore()
   }
 })
+
+it('reviews a single prompt, then displays the response and usage', async () => {
+  const profile: ProviderProfile = {
+    provider_name: 'gemini', integration: 'gemini', selected_model: 'sample',
+    priority: 50, model_assignments: {}, enabled: false, revision: 3,
+    credential_configured: true, credential_evidence_matches: false, state: 'disabled',
+  }
+  const evidence = { provider: 'gemini', integration: 'gemini', models: ['sample'] }
+  const props = {
+    mode: 'manual' as const, profiles: [profile], prepare: vi.fn().mockResolvedValue(undefined),
+    execute: vi.fn().mockResolvedValue(undefined), discard: vi.fn(),
+  }
+  const proposal = {
+    plan_hash: 'manual-plan-hash',
+    plan: { run_id: 'manual-one', provider_name: 'gemini', model: 'sample',
+      endpoint: 'https://example.invalid/chat/completions', expires_at: '2099-12-17T18:01:00Z',
+      maximum_requests: 1, maximum_output_tokens_per_request: 256, timeout_seconds_per_request: 5,
+      concurrency: 1, paid_ceiling_usd: 0 as const,
+    },
+  }
+  const { rerender } = render(<LiveScreeningApproval {...props} proposal={null} result={null} />)
+  fireEvent.change(screen.getByLabelText('Saved provider and model'), { target: { value: 'gemini' } })
+  fireEvent.change(screen.getByLabelText('Test prompt'), { target: { value: 'Say hello.' } })
+  const file = new File([JSON.stringify(evidence)], 'evidence.json', { type: 'application/json' })
+  const fileText = vi.spyOn(File.prototype, 'text').mockResolvedValue(JSON.stringify(evidence))
+  try {
+    await userEvent.upload(screen.getByLabelText('Verified free-tier evidence (JSON)'), file)
+    fireEvent.submit(screen.getByRole('button', { name: 'Prepare one-request model test' }).closest('form')!)
+    await waitFor(() => expect(props.prepare).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'Say hello.' })))
+    expect(props.execute).not.toHaveBeenCalled()
+    rerender(<LiveScreeningApproval {...props} proposal={proposal} result={null} />)
+    expect(screen.getByText(/1 request maximum/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and run exact plan' }))
+    await waitFor(() => expect(props.execute).toHaveBeenCalledWith('manual-plan-hash', expect.objectContaining({ prompt: 'Say hello.' })))
+    rerender(<LiveScreeningApproval {...props} proposal={null} result={{
+      provider_name: 'gemini', model: 'sample', response: 'Hello!', latency_ms: 87,
+      input_tokens: 4, output_tokens: 2, usage_quality: 'reported', error_category: null,
+    }} />)
+    expect(screen.getByText('Hello!')).toBeInTheDocument()
+    expect(screen.getByText('87 ms')).toBeInTheDocument()
+    expect(screen.getByText(/Input tokens 4/)).toBeInTheDocument()
+  } finally {
+    fileText.mockRestore()
+  }
+})

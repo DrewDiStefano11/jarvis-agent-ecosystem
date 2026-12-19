@@ -3,7 +3,7 @@
 import asyncio
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -25,7 +25,10 @@ from app.provider_configuration.groq_acceptance import GroqAcceptanceService
 from app.provider_configuration.provisioning import configure_model_operator
 from app.provider_configuration.router import configuration_actor, configuration_routes
 from app.provider_configuration.service import ProviderConfigurationService
-from app.provider_configuration.temporary_vault import TemporaryCredentialVault
+from app.provider_configuration.temporary_vault import (
+    ResourcesCredentialVault,
+    TemporaryCredentialVault,
+)
 from app.remote_control.gateway import RequestBudget
 
 _PREFIX = "/api/resources/model-configuration"
@@ -45,6 +48,8 @@ _ROUTES = {
     ("POST", "/groq/acceptance/{identifier}/execute"),
 }
 _LIVE_ROUTES = {
+    ("POST", "/benchmarks/manual/prepare"),
+    ("POST", "/benchmarks/manual/execute"),
     ("POST", "/benchmarks/screening/live/prepare"),
     ("POST", "/benchmarks/screening/live/execute"),
 }
@@ -204,13 +209,15 @@ def build_resources_deployment(
 
     @asynccontextmanager
     async def lifespan(_):
-        delay = max(0.0, (vault.expires_at - datetime.now(UTC)).total_seconds())
-        loop = asyncio.get_running_loop()
-        expire = loop.call_later(delay, vault.close)
+        expire = None
+        if vault.expires_at is not None:
+            delay = max(0.0, (vault.expires_at - datetime.now(UTC)).total_seconds())
+            expire = asyncio.get_running_loop().call_later(delay, vault.close)
         try:
             yield
         finally:
-            expire.cancel()
+            if expire is not None:
+                expire.cancel()
             vault.close()
 
     deployment = FastAPI(
@@ -300,6 +307,8 @@ def main():
         "JARVIS_MODEL_VERIFIED_CLOUD_ENABLED",
         "JARVIS_RESOURCES_SCREENING_TIMEOUT_SECONDS",
         "JARVIS_RESOURCES_OPERATOR",
+        "JARVIS_RESOURCES_STATE_DIRECTORY",
+        "JARVIS_RESOURCES_STORAGE_KEY",
         "JARVIS_LAB_OPERATOR",
         "JARVIS_LAB_KEY",
         "JARVIS_LAB_POSTGRES",
@@ -318,7 +327,29 @@ def main():
         JARVIS_AUTONOMOUS_WORKER_ENABLED=False,
     )
     assets = Path("/srv/apps/web/dist")
-    with TemporaryDirectory(prefix="jarvis-resources-") as home:
+    directory = os.environ.get("JARVIS_RESOURCES_STATE_DIRECTORY")
+    storage_key = os.environ.get("JARVIS_RESOURCES_STORAGE_KEY")
+    if directory is not None or storage_key is not None:
+        if (
+            not directory
+            or not Path(directory).is_absolute()
+            or not storage_key
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", storage_key)
+            or compare_digest(storage_key.lower(), token.lower())
+        ):
+            raise ValueError(
+                "Persistent Resources needs a dedicated absolute directory and separate storage key."
+            )
+        state_directory = Path(directory).resolve(strict=True)
+        if not state_directory.is_dir():
+            raise ValueError("The Resources state directory must exist.")
+        storage = nullcontext(str(state_directory))
+        vault = ResourcesCredentialVault(storage_key=bytes.fromhex(storage_key))
+    else:
+        storage = TemporaryDirectory(prefix="jarvis-resources-")
+        vault = TemporaryCredentialVault()
+
+    with storage as home:
         os.environ["JARVIS_DATA_DIRECTORY"] = home
         database = (Path(home) / "resources.db").as_posix()
         core = create_app(
@@ -332,7 +363,7 @@ def main():
                 assets,
                 origin,
                 token,
-                TemporaryCredentialVault(),
+                vault,
                 live_screening_enabled=os.environ.get("JARVIS_RESOURCES_LIVE_SCREENING") == "1",
                 live_screening_controls=live_screening_controls,
             )
@@ -344,6 +375,7 @@ def main():
                 proxy_headers=False,
             )
         finally:
+            vault.close()
             core.state.engine.dispose()
 
 
