@@ -41,12 +41,16 @@ def evaluate_workspace(policy, plan, run_specification, actor_id, now):
     if not policy.starts_at <= now < policy.expires_at:
         return "OPERATING_POLICY_EXPIRED"
     if (
-        plan.task_id != policy.task_id
-        or actor_id != policy.runtime_actor_id
+        actor_id != policy.runtime_actor_id
         or plan.repository_id != policy.repository_id
         or plan.policy_digest != policy.repository_policy_digest
         or plan.base_sha != policy.base_sha
-        or digest(run_specification) != policy.run_spec_sha256
+    ):
+        return "OPERATING_POLICY_SCOPE_DENIED"
+    specification_sha256 = digest(run_specification)
+    if not any(
+        target.task_id == plan.task_id and target.run_spec_sha256 == specification_sha256
+        for target in policy.targets()
     ):
         return "OPERATING_POLICY_SCOPE_DENIED"
     return "OPERATING_POLICY_ELIGIBLE"
@@ -128,12 +132,12 @@ class OperatingAuthorization:
             deny("OPERATING_POLICY_INVALID")
         return approval
 
-    def linked_event(self, session, approval, kind):
+    def linked_event(self, session, approval, kind, *, decision_task_id=None):
         matches = session.scalars(
             select(AuditEventRow)
             .where(
                 AuditEventRow.event_type == kind,
-                AuditEventRow.task_id == approval.policy.task_id,
+                AuditEventRow.task_id == (decision_task_id or approval.policy.task_id),
                 AuditEventRow.payload["payload"]["policy_id"].as_string() == approval.policy_id,
             )
             .limit(2)
@@ -171,9 +175,6 @@ class OperatingAuthorization:
         with self.leases._write() as session:
             self.system(session)
             self.operator(actor, session)
-            self.app.state.self_build_workspace_service.authorize(
-                actor, policy.task_id, session, write=True
-            )
             trust = self.trust()
             policy_sha = digest(policy.model_dump(mode="json"))
             now = datetime.now(UTC)
@@ -185,9 +186,14 @@ class OperatingAuthorization:
                 or policy.runtime_actor_id
                 in {actor.actor_id, trust.verifier_id, trust.staging_principal_id}
                 or actor.actor_id == trust.verifier_id
-                or session.get(TaskRow, policy.task_id) is None
             ):
                 deny("OPERATING_POLICY_APPROVAL_INVALID")
+            for target in policy.targets():
+                if session.get(TaskRow, target.task_id) is None:
+                    deny("OPERATING_POLICY_APPROVAL_INVALID")
+                self.app.state.self_build_workspace_service.authorize(
+                    actor, target.task_id, session, write=True
+                )
             payload = {
                 "policy": policy.model_dump(mode="json"),
                 "policy_sha256": policy_sha,
@@ -290,6 +296,13 @@ class OperatingAuthorization:
             deny("OPERATING_EVIDENCE_INVALID")
         self.verify_readback(approval, trust, signed, now)
         reason = evaluate_workspace(approval.policy, plan, specification, actor.actor_id, now)
+        if reason == "OPERATING_POLICY_ELIGIBLE" and plan.task_id != approval.policy.task_id:
+            operator = self.app.state.agent_runtime_service.authorizer.authenticate(
+                approval.approved_by
+            )
+            self.app.state.self_build_workspace_service.authorize(
+                operator, plan.task_id, session, write=True
+            )
         return approval, WorkspacePolicyEvaluation(
             eligible=reason == "OPERATING_POLICY_ELIGIBLE",
             reason_code=reason,
@@ -325,7 +338,9 @@ class OperatingAuthorization:
             "worker_id": request.worker_id,
             "lease_sha256": digest(request.lease_token),
         }
-        prior = self.linked_event(session, approval, WORKSPACE_DECISION)
+        prior = self.linked_event(
+            session, approval, WORKSPACE_DECISION, decision_task_id=plan.task_id
+        )
         if prior is not None:
             payload = prior.payload.get("payload", {})
             try:

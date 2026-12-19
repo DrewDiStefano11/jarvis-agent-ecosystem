@@ -31,6 +31,7 @@ from app.models.operational_authorization import (
     RevokeOperatingPolicy,
     SignedArtifactReadback,
     VerifierTrust,
+    WorkspaceTarget,
 )
 from app.operational_authorization import WORKSPACE_DECISION, readback_message
 from app.remote_control.access import RemoteControlAccess
@@ -434,3 +435,120 @@ def test_windows_verifier_binds_account_and_measured_host(candidate):
     signed = sign_windows_report(approved, trust, report, candidate.key, now=datetime.now(UTC))
     receipt = candidate.authorization.accept_readback(candidate.operator, signed)
     assert receipt.readback.measurement == artifacts
+
+
+def test_one_policy_and_readback_cover_only_the_enumerated_native_tasks(candidate):
+    from app.db.models import IdentityPermissionRow
+    from app.models.agent_runtime import (
+        ClaimAgentRunCommand,
+        CreateAgentRunCommand,
+        QueueAgentRunCommand,
+    )
+    from app.models.identity import AssignPermissionRequest
+    from tests.agent_runtime_testkit import make_spec, ts
+    from tests.test_task_leases import create_task
+
+    app = candidate.app
+    client = TestClient(app)
+    second_task = create_task(client, "Second native workspace in approved cohort")
+    client.close()
+    with app.state.repository.session_factory() as session:
+        permissions = session.scalars(
+            select(IdentityPermissionRow).where(
+                IdentityPermissionRow.stable_key.in_(
+                    [
+                        "runtime.read",
+                        "runtime.create",
+                        "runtime.queue",
+                        "runtime.execute",
+                        "self_build.workspace",
+                    ]
+                )
+            )
+        ).all()
+    for principal in (candidate.worker, candidate.operator):
+        for permission in permissions:
+            app.state.identity_service.assign_permission(
+                principal.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permission.id,
+                    effect="allow",
+                    resource_type="task",
+                    resource_id=second_task,
+                ),
+            )
+
+    spec = make_spec(run_id="run-cohort", task_id=second_task, agent_id=candidate.worker.actor_id)
+    runtime = app.state.agent_runtime_service
+    runtime.handle_authorized(
+        CreateAgentRunCommand(
+            specification=spec, command_id="cohort-create", expected_run_version=0, timestamp=ts(0)
+        ),
+        candidate.worker,
+    )
+    runtime.handle_authorized(
+        QueueAgentRunCommand(
+            run_id=spec.run_id, command_id="cohort-queue", expected_run_version=1, timestamp=ts(1)
+        ),
+        candidate.worker,
+    )
+    leases = app.state.task_leases
+    worker = leases.register_worker("cohort-worker", "cohort-worker", lease_seconds=3600)
+    acquired = leases.acquire_task(worker.id, task_id=second_task, lease_seconds=3600)
+    assert acquired is not None
+    _, lease = acquired
+    runtime.handle_authorized(
+        ClaimAgentRunCommand(
+            run_id=spec.run_id,
+            command_id="cohort-claim",
+            expected_run_version=2,
+            timestamp=ts(2),
+            executor_reference=worker.id,
+        ),
+        candidate.worker,
+    )
+    second_intent = candidate.reservation.model_copy(update={"runtime_run_id": spec.run_id})
+    second_plan = candidate.service.preview(candidate.worker, second_intent)
+    with app.state.repository.session_factory() as session:
+        row = session.get(AgentRuntimeRunRow, spec.run_id)
+        target = WorkspaceTarget(
+            task_id=second_task,
+            run_spec_sha256=digest(json.loads(row.specification_json)),
+        )
+    candidate.policy = OperatingPolicy.model_validate(
+        candidate.policy.model_dump(mode="json") | {"additional_targets": [target]}
+    )
+    approved, first_request = approved_reservation(candidate)
+    second_request = first_request.model_copy(
+        update={
+            "runtime_run_id": spec.run_id,
+            "expected_plan_hash": second_plan.plan_hash,
+            "worker_id": worker.id,
+            "lease_token": lease.leaseToken,
+        }
+    )
+    first = candidate.service.reserve_under_policy(candidate.worker, first_request)
+    second = candidate.service.reserve_under_policy(candidate.worker, second_request)
+    assert first.workspace_id != second.workspace_id
+    assert first.approval_id != second.approval_id
+    assert candidate.service.reserve_under_policy(candidate.worker, second_request) == second
+    assert counts(app) == (2, 2, 2)
+
+    candidate.authorization.revoke(
+        candidate.operator,
+        approved.policy_id,
+        RevokeOperatingPolicy(expected_policy_sha256=approved.policy_sha256),
+    )
+    for request in (first_request, second_request):
+        with pytest.raises(DomainError) as error:
+            candidate.service.reserve_under_policy(candidate.worker, request)
+        assert error.value.code == "OPERATING_POLICY_REVOKED"
+
+
+def test_cohort_rejects_repeated_task_targets(candidate):
+    payload = candidate.policy.model_dump(mode="json")
+    payload["additional_targets"] = [
+        {"task_id": candidate.policy.task_id, "run_spec_sha256": "0" * 64}
+    ]
+    with pytest.raises(ValueError, match="each task may appear only once"):
+        OperatingPolicy.model_validate(payload)
