@@ -5,8 +5,11 @@ import signal
 import sys
 from hashlib import sha256
 
+from sqlalchemy.exc import OperationalError
+
 from app.autonomous_worker.errors import AutonomousWorkerError
 from app.core.errors import DomainError
+from app.db.session import sqlite_writer_busy
 from app.main import create_app
 
 EXPECTED_RUN_ERRORS = {
@@ -91,10 +94,18 @@ def _install_stop_handlers(loop, stop: asyncio.Event) -> None:
 async def _worker_loop(app, service, worker, stop):
     settings = app.state.settings
     while not stop.is_set():
-        app.state.task_leases.heartbeat_worker(worker.id)
-        result, stopping = await _run_once_or_stop(service, worker.id, stop)
-        if stopping:
-            return
+        try:
+            app.state.task_leases.heartbeat_worker(worker.id)
+        except OperationalError as exc:
+            if not sqlite_writer_busy(exc):
+                raise
+            # The failed heartbeat has no committed work to reconcile. Poll
+            # again after the normal idle delay before admitting any task.
+            result = None
+        else:
+            result, stopping = await _run_once_or_stop(service, worker.id, stop)
+            if stopping:
+                return
         if result is None:
             try:
                 await asyncio.wait_for(

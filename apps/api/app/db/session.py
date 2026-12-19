@@ -1,7 +1,16 @@
 from __future__ import annotations
 
+import sqlite3
+
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+
+
+def sqlite_writer_busy(exc: OperationalError) -> bool:
+    return isinstance(exc.orig, sqlite3.OperationalError) and (
+        getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF
+    ) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 
 def create_database_engine(url: str, echo: bool = False) -> Engine:

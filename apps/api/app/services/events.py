@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -10,19 +9,11 @@ from fastapi import WebSocket
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.db.session import sqlite_writer_busy
 from app.models.context import ContextAssembly
 from app.models.domain import EventEnvelope, Task
 from app.models.goals import Goal
 from app.repositories.sqlalchemy import IdempotencyResult, SqlAlchemyRepository
-
-
-def _sqlite_writer_busy(exc: Exception) -> bool:
-    return (
-        isinstance(exc, OperationalError)
-        and isinstance(exc.orig, sqlite3.OperationalError)
-        and (getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF)
-        in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-    )
 
 
 class EventBroker:
@@ -163,7 +154,7 @@ class EventBroker:
                     return
                 await self._publish_unlocked(event, outbox_id)
             except OperationalError as exc:
-                if not _sqlite_writer_busy(exc):
+                if not sqlite_writer_busy(exc):
                     raise
 
     async def _publish_unlocked(self, event: EventEnvelope, outbox_id: str | None = None) -> None:
@@ -185,7 +176,7 @@ class EventBroker:
             async with self._dispatch_lock:
                 await self._dispatch_pending_unlocked()
         except OperationalError as exc:
-            if not _sqlite_writer_busy(exc):
+            if not sqlite_writer_busy(exc):
                 raise
 
     async def _dispatch_pending_unlocked(self) -> None:

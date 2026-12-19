@@ -101,7 +101,11 @@ def replay_execution_ledger(events: list[RuntimeEventEnvelope]) -> RuntimeAggreg
                 command_id=event.command_id,
                 metadata={"state": current.snapshot.state},
             )
-        current = apply_event(current, event)
+        # Checkpoint payloads are validated on arrival and are unchanged by later
+        # events. Validate the full checkpoint projection once at the end.
+        current = _apply_event(
+            current, event, validate_checkpoint_history=expected_sequence == len(events)
+        )
         expected_sequence += 1
         expected_version += 1
         last_timestamp = event.timestamp
@@ -330,6 +334,15 @@ def _validated_event_payload(event: RuntimeEventEnvelope) -> dict[str, object]:
 
 
 def apply_event(current: RuntimeAggregate | None, event: RuntimeEventEnvelope) -> RuntimeAggregate:
+    return _apply_event(current, event, validate_checkpoint_history=True)
+
+
+def _apply_event(
+    current: RuntimeAggregate | None,
+    event: RuntimeEventEnvelope,
+    *,
+    validate_checkpoint_history: bool,
+) -> RuntimeAggregate:
     if current is None:
         return _apply_run_created(event)
     if event.event_type == AgentRuntimeEventType.RUN_CREATED:
@@ -836,6 +849,7 @@ def apply_event(current: RuntimeAggregate | None, event: RuntimeEventEnvelope) -
         attempts=attempts,
         checkpoints=checkpoints,
         event=event,
+        validate_checkpoint_history=validate_checkpoint_history,
     )
 
 
@@ -887,6 +901,7 @@ def _build_validated_aggregate(
     attempts: dict[str, AgentRunAttempt],
     checkpoints: dict[str, AgentRunCheckpoint],
     event: RuntimeEventEnvelope,
+    validate_checkpoint_history: bool = True,
 ) -> RuntimeAggregate:
     try:
         validated_snapshot = AgentRunSnapshot.model_validate(
@@ -898,18 +913,20 @@ def _build_validated_aggregate(
             )
             for attempt in sorted(attempts.values(), key=lambda item: item.attempt_number)
         )
-        validated_checkpoints = tuple(
-            AgentRunCheckpoint.model_validate(
-                checkpoint.model_dump(mode="python", round_trip=True, warnings=False)
-            )
-            for checkpoint in sorted(
-                checkpoints.values(), key=lambda item: item.checkpoint_sequence
-            )
+        ordered_checkpoints = tuple(
+            sorted(checkpoints.values(), key=lambda item: item.checkpoint_sequence)
         )
+        if validate_checkpoint_history:
+            ordered_checkpoints = tuple(
+                AgentRunCheckpoint.model_validate(
+                    checkpoint.model_dump(mode="python", round_trip=True, warnings=False)
+                )
+                for checkpoint in ordered_checkpoints
+            )
         return RuntimeAggregate(
             snapshot=validated_snapshot,
             attempts=validated_attempts,
-            checkpoints=validated_checkpoints,
+            checkpoints=ordered_checkpoints,
         )
     except ValidationError as exc:
         raise LedgerReplayError(

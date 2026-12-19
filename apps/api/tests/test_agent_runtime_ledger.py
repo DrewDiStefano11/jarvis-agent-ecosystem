@@ -15,6 +15,7 @@ from app.agent_runtime.ledger import replay_execution_ledger
 from app.models.agent_runtime import (
     AbandonAgentRunCommand,
     AbandonAttemptCommand,
+    AgentRunCheckpoint,
     AgentRunState,
     AttemptState,
     BeginAttemptCommand,
@@ -1993,3 +1994,38 @@ def test_representative_valid_ledgers_replay_deterministically(events_builder) -
     assert first.snapshot == second.snapshot
     assert first.attempts == second.attempts
     assert first.checkpoints == second.checkpoints
+
+
+def test_replay_validates_checkpoint_contracts_with_linear_work(monkeypatch) -> None:
+    service = make_service()
+    prepare_running_run(service)
+    checkpoint_ids = tuple(f"checkpoint-{number}" for number in range(1, 9))
+    for offset, checkpoint_id in enumerate(checkpoint_ids):
+        service.record_checkpoint(
+            RecordCheckpointCommand(
+                run_id="run-1",
+                command_id=f"cmd-{checkpoint_id}",
+                expected_run_version=6 + offset,
+                timestamp=ts(5 + offset),
+                actor_reference="worker-1",
+                checkpoint_id=checkpoint_id,
+                state_reference=f"checkpoint://state/{offset}",
+                integrity_digest="sha256:aaaaaaaaaaaaaaaa",
+            )
+        )
+    events = service.repository.list_events("run-1")
+    validate = AgentRunCheckpoint.model_validate
+    validations = 0
+
+    def count_validate(value, **kwargs):
+        nonlocal validations
+        validations += 1
+        return validate(value, **kwargs)
+
+    monkeypatch.setattr(AgentRunCheckpoint, "model_validate", count_validate)
+    replayed = replay_execution_ledger(events)
+
+    assert replayed is not None
+    assert tuple(checkpoint.checkpoint_id for checkpoint in replayed.checkpoints) == checkpoint_ids
+    assert replayed.snapshot.latest_checkpoint_id == checkpoint_ids[-1]
+    assert validations <= 2 * len(checkpoint_ids)
