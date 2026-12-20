@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
+from app.agent_runtime.authorization import ScopedRuntimeEvidenceActor
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, DevelopmentWorkspaceRow, SystemStateRow, TaskRow
 from app.models.self_build import (
@@ -30,6 +31,16 @@ class WorkspaceService:
         if write:
             self.runtime_authorizer.authorize_task(actor, "claim", task_id=task_id, session=session)
             self._authorize_workspace_effect(actor, task_id, session)
+
+    def authorize_evidence(self, actor, task_id, workspace_id, session):
+        if isinstance(actor, ScopedRuntimeEvidenceActor):
+            if actor.workspace_id != workspace_id:
+                raise DomainError(
+                    "SELF_BUILD_PERMISSION_DENIED", "Workspace evidence is out of scope.", 403
+                )
+            self.runtime_authorizer.authorize_evidence(actor, task_id, session)
+        else:
+            self.authorize(actor, task_id, session)
 
     def _authorize_workspace_effect(self, actor, task_id, session):
         if session.bind is None or session.bind.dialect.name != "sqlite":

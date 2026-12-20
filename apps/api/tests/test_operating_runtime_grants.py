@@ -20,7 +20,7 @@ from app.db.models import (
     TaskLeaseRow,
 )
 from app.models.agent_runtime import BeginAttemptCommand, HeartbeatCommand, StartAttemptCommand
-from app.models.identity import AssignPermissionRequest
+from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
 from app.models.operational_authorization import (
     OperatingHeartbeatRequest,
     RevokeOperatingPolicy,
@@ -148,7 +148,7 @@ def test_draft_decision_binds_destination_and_command_and_revokes_with_policy(ru
     operator = running.fixture.operator
     factory = app.state.repository.session_factory
 
-    def live(actor, checked_workspace_id, session, *, request):
+    def live(actor, checked_workspace_id, session, *, request, publication_evidence=False):
         assert checked_workspace_id == workspace_id
         return session.get(DevelopmentWorkspaceRow, workspace_id), running.run.active_attempt_id
 
@@ -157,7 +157,7 @@ def test_draft_decision_binds_destination_and_command_and_revokes_with_policy(ru
 
     native = SimpleNamespace(
         app=app,
-        repository=SimpleNamespace(leases=app.state.task_leases, sessions=factory),
+        repository=app.state.self_build_native_commit_service.repository,
         preparation=SimpleNamespace(runtime=running.runtime, live=live, operator=check_operator),
     )
     target = RepositoryTarget(
@@ -229,6 +229,57 @@ def test_draft_decision_binds_destination_and_command_and_revokes_with_policy(ru
         validation_journal_id=publication.validation_journal_id,
         expected_publication_plan_hash=publication.plan_hash,
     )
+    # Traverse the real router and native history reader with no standing
+    # runtime.read or runtime.execute. This workspace has no native commit yet.
+    identity = app.state.identity_service
+    for key in ("self_build.github.publish", "self_build.git.commit.create"):
+        permission_id = identity.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key=key, display_name=key, resource_type="task", action=key
+            ),
+        ).id
+        identity.assign_permission(
+            running.actor.actor_id,
+            AssignPermissionRequest(
+                permission_id=permission_id,
+                resource_type="task",
+                resource_id=reserved.plan.task_id,
+                effect="allow",
+            ),
+        )
+    actual_service = PublicationService(
+        app.state.self_build_native_commit_service,
+        target=target,
+        publisher_ids=(42,),
+        validation=None,
+    )
+    app.state.github_publication_service = actual_service
+    prefix = f"/api/self-build/workspaces/{workspace_id}/publication"
+    headers = {"x-jarvis-actor-id": running.actor.actor_id}
+    with TestClient(app) as client:
+        request_json = request.model_dump(mode="json")
+        response = client.post(prefix + "/operating-policy", json=request_json, headers=headers)
+        assert response.status_code == 404, response.text
+        assert response.json()["error"]["code"] == "GIT_COMMIT_EXECUTION_NOT_FOUND"
+        assert (
+            client.post(
+                prefix + "/preview",
+                json={
+                    "native_command_id": request.native_command_id,
+                    "validation_journal_id": request.validation_journal_id,
+                },
+                headers=headers,
+            ).status_code
+            == 403
+        )
+        invalid = client.post(
+            prefix + "/operating-policy",
+            json={**request_json, "grant_id": "foreign-grant"},
+            headers=headers,
+        )
+        assert invalid.json()["error"]["code"] == "OPERATING_RUNTIME_GRANT_REQUIRED"
+
     decision = persist(service, running.actor, publication, request, lambda **_: None)
     assert persist(service, running.actor, publication, request, lambda **_: None) == decision
     execution = PublicationRequest(

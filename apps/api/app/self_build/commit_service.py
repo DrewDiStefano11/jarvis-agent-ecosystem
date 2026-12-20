@@ -8,7 +8,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.agent_runtime.authorization import RuntimeActorContext
+from app.agent_runtime.authorization import RuntimeActorContext, ScopedRuntimeEvidenceActor
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow
@@ -67,9 +67,15 @@ class CommitPreparationService:
         if not decision.allowed:
             fail("GIT_COMMIT_PREPARATION_PERMISSION_DENIED", 403)
 
-    def live(self, actor, workspace_id, session, *, request=None):
+    def live(self, actor, workspace_id, session, *, request=None, publication_evidence=False):
         row = self.repository.lookup(session, workspace_id)
-        self.workspace.authorize(actor, row.task_id, session, write=True)
+        if publication_evidence and isinstance(actor, ScopedRuntimeEvidenceActor):
+            if actor.workspace_id != workspace_id or actor.run_id != row.runtime_run_id:
+                fail("GIT_COMMIT_OWNER_MISMATCH", 403)
+            self.workspace.authorize_evidence(actor, row.task_id, workspace_id, session)
+            self.workspace._authorize_workspace_effect(actor, row.task_id, session)
+        else:
+            self.workspace.authorize(actor, row.task_id, session, write=True)
         self.repository.contract(row)
         self.permission(actor, row, session)
         self.git.permission(actor, row.task_id, session)
@@ -567,7 +573,7 @@ class CommitPreparationService:
     def read(self, actor, workspace_id, command_id):
         with self.repository.sessions() as session:
             row = self.repository.lookup(session, workspace_id)
-            self.workspace.authorize(actor, row.task_id, session)
+            self.workspace.authorize_evidence(actor, row.task_id, workspace_id, session)
             self.permission(actor, row, session)
             record = self.preparation(session, workspace_id, command_id, row.actor_id)
             if record is None:

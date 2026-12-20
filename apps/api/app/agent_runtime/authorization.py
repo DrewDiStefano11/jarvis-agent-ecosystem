@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -48,6 +49,16 @@ RUNTIME_PERMISSION_KEYS: dict[str, str] = {
 class RuntimeActorContext:
     actor_id: str
     stable_key: str
+
+
+@dataclass(frozen=True)
+class ScopedRuntimeEvidenceActor(RuntimeActorContext):
+    """Internal evidence reader whose protected caller checks authority on each use."""
+
+    task_id: str
+    run_id: str
+    workspace_id: str
+    check: Callable[[Session | None], str]
 
 
 @dataclass(frozen=True)
@@ -134,6 +145,10 @@ class IdentityRuntimeAuthorizer(RuntimeAuthorizer):
         target = specification or (snapshot.specification if snapshot is not None else None)
         if target is None:
             raise RuntimePermissionDeniedError(metadata={"operation": operation})
+        if isinstance(actor, ScopedRuntimeEvidenceActor) and operation == "read":
+            if snapshot is None or snapshot.specification.run_id != actor.run_id:
+                raise RuntimePermissionDeniedError(metadata={"operation": operation})
+            return self.authorize_evidence(actor, target.task_id, session)
         return self.authorize_task(actor, operation, task_id=target.task_id, session=session)
 
     def authorize_task(
@@ -191,4 +206,29 @@ class IdentityRuntimeAuthorizer(RuntimeAuthorizer):
             allowed_by_admin=False,
             decision=decision,
             admin_decision=admin_decision,
+        )
+
+    def authorize_evidence(self, actor: ScopedRuntimeEvidenceActor, task_id, session):
+        from app.agent_runtime.errors import RuntimePermissionDeniedError
+
+        if task_id != actor.task_id:
+            raise RuntimePermissionDeniedError(metadata={"operation": "read"})
+        evidence_id = actor.check(session)
+        return RuntimeAuthorizationContext(
+            actor=actor,
+            permission_key="runtime.read",
+            resource_type=RUNTIME_RESOURCE_TYPE,
+            resource_id=task_id,
+            allowed_by_admin=False,
+            decision=AuthorizationDecision(
+                allowed=True,
+                permission_key="runtime.read",
+                actor_agent_id=actor.actor_id,
+                resource_type=RUNTIME_RESOURCE_TYPE,
+                resource_id=task_id,
+                matched_grants=[evidence_id],
+                matched_denials=[],
+                decisive_rule="operating_runtime_grant",
+                reason_code="exact_owned_runtime_evidence",
+            ),
         )

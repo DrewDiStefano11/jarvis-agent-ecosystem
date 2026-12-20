@@ -81,12 +81,16 @@ def ledger(tmp_path):
             leases=repository.leases,
             lookup=lambda session, workspace: row,
         )
+
+        def authorize_evidence(principal, checked_task, workspace_id, session):
+            assert principal == actor and checked_task == task_id and workspace_id == row.id
+
         native = NS(
             repository=wrapped,
             preparation=NS(
                 runtime=runtime,
                 git=app.state.self_build_git_service,
-                workspace=NS(authorize=lambda *args: None),
+                workspace=NS(authorize_evidence=authorize_evidence),
             ),
         )
 

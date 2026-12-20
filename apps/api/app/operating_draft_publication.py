@@ -10,7 +10,7 @@ from app.self_build.policy import digest
 DRAFT_DECISION = "github.publication.policy_approved"
 
 
-def _scope(approved, row, plan):
+def require_scope(approved, row, plan):
     limits = approved.policy.draft_publication
     if (
         limits is None
@@ -66,7 +66,7 @@ def _recorded_decision(event, actor, row, plan, request):
 
 def _require_policy_binding(session, event, row, plan, checked, approved):
     origin = session.get(AuditEventRow, approved.policy_id)
-    limits = _scope(approved, row, plan)
+    limits = require_scope(approved, row, plan)
     if (
         origin is None
         or checked.policy_sha256 != approved.policy_sha256
@@ -128,15 +128,13 @@ def persist(service, actor, plan, request, guard):
     authorization = native.app.state.operating_authorization
     grants = native.app.state.operating_runtime_grants
     with native.repository.leases._write() as session:
-        row, attempt, *_ = native.preparation.live(
-            actor, plan.workspace_id, session, request=request
-        )
+        row, attempt, *_ = service._live_owner(actor, plan.workspace_id, session, request=request)
         service.permission(actor, row, session)
         grant, _ = grants.require(session, actor, request, request.grant_id, "github.draft")
         now = datetime.now(UTC)
         approved, _ = authorization.current(session, request.policy_id, now)
         _sponsor(service, session, row, approved.approved_by)
-        limits = _scope(approved, row, plan)
+        limits = require_scope(approved, row, plan)
         service.configured(plan)
         if (
             request.expected_publication_plan_hash != plan.plan_hash

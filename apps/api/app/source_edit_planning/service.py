@@ -333,7 +333,7 @@ class SourceEditingPlanService:
                 raise DomainError(
                     "SOURCE_EDIT_PLAN_NOT_FOUND", "Source edit plan was not found.", 404
                 )
-            self.workspace.authorize(actor, row.task_id, session)
+            self.workspace.authorize_evidence(actor, row.task_id, row.workspace_id, session)
             decision = self.workspace.identity.check_permission_resource_access(
                 actor.actor_id,
                 "self_build.workspace",

@@ -67,7 +67,9 @@ class PublicationJournal:
     def read(self, actor, workspace_id, operation_id):
         with self.repository.sessions() as session:
             row = self.repository.lookup(session, workspace_id)
-            self.service.native.preparation.workspace.authorize(actor, row.task_id, session)
+            self.service.native.preparation.workspace.authorize_evidence(
+                actor, row.task_id, workspace_id, session
+            )
             return fold(self.entries(session, row, operation_id))
 
     def acknowledged_draft(self, session, actor, row, request, plan):

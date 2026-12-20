@@ -569,7 +569,7 @@ class WorkspaceCreationService:
     def read(self, actor, workspace_id):
         with self.repository.sessions() as session:
             row = self.repository.lookup(session, workspace_id)
-            self.workspace.authorize(actor, row.task_id, session)
+            self.workspace.authorize_evidence(actor, row.task_id, workspace_id, session)
             record, _, private_digest = self.intent(row)
         if record.checkpoint_id is not None:
             checkpoint, identifier, _ = self.checkpoint(actor, record, private_digest)

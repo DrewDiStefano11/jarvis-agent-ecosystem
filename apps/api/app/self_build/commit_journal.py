@@ -387,7 +387,9 @@ class NativeCommitJournal:
         try:
             with self.repository.sessions() as session:
                 row = self.repository.lookup(session, workspace_id)
-                self.preparation.workspace.authorize(actor, row.task_id, session)
+                self.preparation.workspace.authorize_evidence(
+                    actor, row.task_id, workspace_id, session
+                )
                 self.service.permission(actor, row, session)
                 current = self.intent(session, workspace_id, command_id, row.actor_id)
                 if current is None:
@@ -466,7 +468,9 @@ class NativeCommitJournal:
         try:
             with self.repository.sessions() as session:
                 row = self.repository.lookup(session, workspace_id)
-                self.preparation.workspace.authorize(actor, row.task_id, session)
+                self.preparation.workspace.authorize_evidence(
+                    actor, row.task_id, workspace_id, session
+                )
                 self.service.permission(actor, row, session)
                 original = self.intent(session, workspace_id, command_id, row.actor_id)
                 if original is None:

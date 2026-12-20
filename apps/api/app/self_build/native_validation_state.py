@@ -10,6 +10,39 @@ from app.self_build.commit_recovery_read import inspect_recovery
 from app.self_build.policy import digest
 
 
+def state_from_recovery(preview, history, program):
+    """Derive validation state from the retained native measurement."""
+    record = history.current
+    proposal = record.plan.preparation.plan.proposal
+    source = history.source_snapshot
+    # Tests must observe exactly the source that the commit contains.
+    # Extra dirty/untracked changes cannot influence validation of a
+    # smaller committed selection and then disappear from publication.
+    if tuple(item.path for item in proposal.files) != tuple(item.path for item in source.changes):
+        refuse("GIT_VALIDATION_SELECTION_INCOMPLETE")
+    if preview.position.branch == "parent":
+        head = proposal.parent_sha
+    elif preview.position.branch == "exact_commit":
+        head = program.commit_sha
+    else:
+        refuse("GIT_VALIDATION_HEAD_UNVERIFIED")
+    return CodeState(
+        repository_identity=source.repository_identity,
+        head_sha=head,
+        base_sha=source.original_base_sha,
+        changes=tuple(
+            FileChange(
+                path=item.path,
+                before_hash=None if item.before is None else item.before.sha256,
+                after_hash=None if item.after is None else item.after.sha256,
+                before_mode=None if item.before is None else item.before.mode,
+                after_mode=None if item.after is None else item.after.mode,
+            )
+            for item in source.changes
+        ),
+    )
+
+
 class NativeValidationStateReader:
     def __init__(self, native_service, command_for_workspace):
         if not callable(command_for_workspace):
@@ -19,37 +52,7 @@ class NativeValidationStateReader:
 
     def capture(self, actor, workspace_id, command_id, *, finalize=None):
         def captured(preview, history, program, guard):
-            record = history.current
-            proposal = record.plan.preparation.plan.proposal
-            source = history.source_snapshot
-            # Tests must observe exactly the source that the commit contains.
-            # Extra dirty/untracked changes cannot influence validation of a
-            # smaller committed selection and then disappear from publication.
-            if tuple(item.path for item in proposal.files) != tuple(
-                item.path for item in source.changes
-            ):
-                refuse("GIT_VALIDATION_SELECTION_INCOMPLETE")
-            if preview.position.branch == "parent":
-                head = proposal.parent_sha
-            elif preview.position.branch == "exact_commit":
-                head = program.commit_sha
-            else:
-                refuse("GIT_VALIDATION_HEAD_UNVERIFIED")
-            value = CodeState(
-                repository_identity=source.repository_identity,
-                head_sha=head,
-                base_sha=source.original_base_sha,
-                changes=tuple(
-                    FileChange(
-                        path=item.path,
-                        before_hash=None if item.before is None else item.before.sha256,
-                        after_hash=None if item.after is None else item.after.sha256,
-                        before_mode=None if item.before is None else item.before.mode,
-                        after_mode=None if item.after is None else item.after.mode,
-                    )
-                    for item in source.changes
-                ),
-            )
+            value = state_from_recovery(preview, history, program)
             guard()
             # Trusted finalization remains inside all original native pins.
             return value if finalize is None else finalize(value, history, preview, guard)

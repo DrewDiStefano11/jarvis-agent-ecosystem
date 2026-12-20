@@ -4,13 +4,15 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
+from app.agent_runtime.authorization import ScopedRuntimeEvidenceActor
 from app.core.errors import DomainError
 from app.github_publication.branch_publication import publish_branch
 from app.github_publication.git_https import GitHubPushHTTPS
 from app.github_publication.journal import PublicationJournal
 from app.github_publication.publisher_api import GitHubPublisherAPI
-from app.github_publication.service import fail
+from app.github_publication.service import PublicationService, fail
 from app.github_publication.transport import GitHubRetry
+from app.self_build.native_validation_state import state_from_recovery
 from app.self_build.policy import digest
 
 
@@ -47,6 +49,8 @@ def advance_publication(
 ):
     from app.self_build.commit_recovery_read import inspect_recovery
 
+    if isinstance(service, PublicationService):
+        actor = service.execution_actor(actor, request, plan)
     journal = PublicationJournal(service)
     operation_id = "publication-" + digest(
         dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
@@ -69,6 +73,25 @@ def advance_publication(
             fail("GITHUB_NATIVE_COMMIT_CHANGED")
         with service.native.repository.sessions() as session:
             service.live(actor, request, plan, session)
+
+        def protected_state_reader(row, session):
+            if (row.id, row.runtime_run_id, row.task_id) != (
+                plan.workspace_id,
+                plan.runtime_run_id,
+                plan.task_id,
+            ):
+                fail("GITHUB_VALIDATION_SCOPE_CHANGED")
+            # This assessment runs while the exact committed tree is pinned.
+            # Recheck policy and ownership inside the validation read.
+            service.live(actor, request, plan, session)
+            source_guard(check_authority=False)
+            return state_from_recovery(preview, history, program)
+
+        validation_options = (
+            {"protected_state_reader": protected_state_reader}
+            if isinstance(actor, ScopedRuntimeEvidenceActor)
+            else {}
+        )
 
         def read_current():
             try:
@@ -100,7 +123,7 @@ def advance_publication(
         def require():
             extra_authority()
             source_guard()
-            service.require_effect(actor, request, plan)
+            service.require_effect(actor, request, plan, **validation_options)
             extra_authority()
             if (
                 journal.read(actor, plan.workspace_id, operation_id) != snapshot
@@ -190,7 +213,7 @@ def advance_publication(
                 )
                 transition("pushed")
             if snapshot.pr_number is None:
-                verified = service.validation.require(actor, plan)
+                verified = service.validation.require(actor, plan, **validation_options)
                 title, body = metadata(plan, history, verified)
                 marker = digest(
                     dict(
@@ -214,7 +237,7 @@ def advance_publication(
                 return snapshot
             extra_authority()
             source_guard()
-            service.require_effect(actor, request, plan)
+            service.require_effect(actor, request, plan, **validation_options)
             extra_authority()
             if before_effect is not None:
                 before_effect()
