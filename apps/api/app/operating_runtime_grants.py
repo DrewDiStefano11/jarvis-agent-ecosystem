@@ -84,6 +84,11 @@ class OperatingRuntimeGrants:
                 "runtime.heartbeat",
                 "workspace.reserve",
                 *(("source.validate",) if approval.policy.source_validation is not None else ()),
+                *(
+                    ("git.commit",)
+                    if approval.policy.native_commit_lifetime_seconds is not None
+                    else ()
+                ),
             ),
             lifetime_seconds=limits.lifetime_seconds,
             maximum_renewals=limits.maximum_renewals,

@@ -129,6 +129,7 @@ class OperatingPolicy(Contract):
     runtime_grants: RuntimeGrantLimits | None = None
     source_validation: SourceValidationLimits | None = None
     hyper_v: OperatingHyperVLimits | None = None
+    native_commit_lifetime_seconds: int | None = Field(default=None, ge=1, le=3600, strict=True)
     artifacts: ArtifactMeasurement
     verifier_trust_sha256: Digest
     starts_at: AwareDatetime
@@ -145,6 +146,8 @@ class OperatingPolicy(Contract):
             raise ValueError("source validation requires an explicit runtime grant scope")
         if self.hyper_v is not None and self.source_validation is None:
             raise ValueError("Hyper-V requires an explicit protected source validation scope")
+        if self.native_commit_lifetime_seconds is not None and self.source_validation is None:
+            raise ValueError("native commit requires an explicit protected source validation scope")
         return self
 
     @model_serializer(mode="wrap")
@@ -158,6 +161,8 @@ class OperatingPolicy(Contract):
             payload.pop("source_validation", None)
         if self.hyper_v is None:
             payload.pop("hyper_v", None)
+        if self.native_commit_lifetime_seconds is None:
+            payload.pop("native_commit_lifetime_seconds", None)
         return payload
 
     def targets(self):
@@ -229,7 +234,7 @@ class RuntimeGrantRequest(RuntimeGrantIntent):
 
 
 RuntimeGrantUse = Literal[
-    "runtime.read", "runtime.heartbeat", "workspace.reserve", "source.validate"
+    "runtime.read", "runtime.heartbeat", "workspace.reserve", "source.validate", "git.commit"
 ]
 
 
@@ -248,7 +253,7 @@ class RuntimeGrantPlan(Contract):
     worker_id: Identifier
     lease_attempt: int = Field(ge=1, strict=True)
     lease_sha256: Digest
-    uses: tuple[RuntimeGrantUse, ...] = Field(min_length=3, max_length=4)
+    uses: tuple[RuntimeGrantUse, ...] = Field(min_length=3, max_length=5)
     lifetime_seconds: int = Field(ge=1, le=300, strict=True)
     maximum_renewals: int = Field(ge=0, le=16, strict=True)
 
@@ -274,6 +279,29 @@ class RuntimeGrant(Contract):
 
 class UseRuntimeGrant(RuntimeGrantIntent):
     grant_id: Identifier
+
+
+class ApproveOperatingNativeCommit(UseRuntimeGrant):
+    command_id: Identifier
+    preparation_command_id: Identifier
+    inspection_approval_id: Identifier
+    expected_inspection_plan_hash: Digest
+    expected_native_plan_hash: Digest
+
+
+class NativeCommitDecision(WorkspaceIntent):
+    policy_id: Identifier
+    policy_sha256: Digest
+    approved_by: Identifier
+    receipt_id: Identifier
+    expected_plan_hash: Digest
+    worker_id: Identifier
+    runtime_grant_plan_sha256: Digest
+    command_id: Identifier
+    workspace_id: Identifier
+    native_plan_hash: Digest
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
 
 
 class OperatingHeartbeatRequest(UseRuntimeGrant):

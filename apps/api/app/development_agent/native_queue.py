@@ -25,6 +25,8 @@ from app.models.development_native import CommitValidationPreview, NativeQueueSe
 from app.models.development_validation import CodeState, FileChange
 from app.models.git_execution import ExecuteNativeCommit, NativeCommitPlan
 from app.models.publication_lifecycle import PublicationPlan, PublicationRequest
+from app.operating_native_commit import COMMIT_DECISION
+from app.operational_authorization import DECISION_ISSUER
 from app.self_build.commit_journal import NativeCommitJournal
 from app.self_build.policy import digest
 
@@ -167,6 +169,30 @@ def checkpoint(service, actor, value):
     )
 
 
+def require_queue_authority(service, actor, authority, value, row, session):
+    if value.queued_by != DECISION_ISSUER:
+        service.dispatches.creation.operator(
+            RuntimeActorContext(actor_id=value.queued_by, stable_key="queued-operator"),
+            row,
+            session,
+        )
+        return
+    if value.kind != "commit" or value.supersedes_queue_id is not None:
+        refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
+    request = resolved_request(value, authority)
+    event = session.get(AuditEventRow, request.approval_id)
+    if event is None or event.event_type != COMMIT_DECISION:
+        refuse("DEVELOPMENT_NATIVE_APPROVAL_REQUIRED")
+    plan = NativeCommitPlan.model_validate(event.payload["payload"]["plan"])
+    native = service.app.state.self_build_native_commit_service
+    native.permission(actor, row, session)
+    NativeCommitJournal(native).approval(actor, row, plan, request, session)
+    sponsor = native.preparation.runtime.authorizer.authenticate(
+        event.payload["payload"]["decision"]["approved_by"]
+    )
+    service.dispatches.creation.operator(sponsor, row, session)
+
+
 def acknowledge(service, actor, authority, value):
     existing, identifier = checkpoint(service, actor, value)
     if existing is None:
@@ -179,11 +205,7 @@ def acknowledge(service, actor, authority, value):
             root, _ = service.dispatches.check_in_session(
                 actor, value.workspace_id, authority, value.dispatch_id, session, advancing=False
             )
-            service.dispatches.creation.operator(
-                RuntimeActorContext(actor_id=value.queued_by, stable_key="queued-operator"),
-                row,
-                session,
-            )
+            require_queue_authority(service, actor, authority, value, row, session)
             if history(service, actor, root, value.dispatch_id, session).get(value.kind) != value:
                 refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
 
@@ -217,6 +239,12 @@ def acknowledge(service, actor, authority, value):
 
 def enqueue(service, operator, actor, workspace_id, dispatch_id, body, *, kind):
     authority = body.authority
+    if operator is None and (
+        kind != "commit"
+        or body.execution_actor_id != actor.actor_id
+        or body.supersedes_queue_id is not None
+    ):
+        refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
     root, record = checked_dispatch(service, actor, workspace_id, authority, dispatch_id)
     if not root.plan.limits.queued_for_worker:
         refuse("DEVELOPMENT_WORKER_NOT_QUEUED")
@@ -256,7 +284,7 @@ def enqueue(service, operator, actor, workspace_id, dispatch_id, body, *, kind):
         workspace_id=workspace_id,
         dispatch_id=dispatch_id,
         actor_id=actor.actor_id,
-        queued_by=operator.actor_id,
+        queued_by=DECISION_ISSUER if operator is None else operator.actor_id,
         runtime_run_id=root.plan.runtime_run_id,
         attempt_id=root.plan.attempt_id,
         root_plan_hash=root.plan.plan_hash,
@@ -271,7 +299,7 @@ def enqueue(service, operator, actor, workspace_id, dispatch_id, body, *, kind):
     candidate = NativeQueueSelection(**raw, queue_id=digest(raw))
     with service.dispatches.repository.leases._write() as session:
         row, *_ = service.dispatches.creation.fence(actor, workspace_id, authority, session)
-        service.dispatches.creation.operator(operator, row, session)
+        require_queue_authority(service, actor, authority, candidate, row, session)
         service.dispatches.check_in_session(
             actor, workspace_id, authority, dispatch_id, session, advancing=False
         )
@@ -282,9 +310,13 @@ def enqueue(service, operator, actor, workspace_id, dispatch_id, body, *, kind):
         else:
             if candidate.supersedes_queue_id != (None if prior is None else prior.queue_id):
                 refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
-            service.dispatches.creation.git.event(
-                session, row, operator, QUEUED, dict(selection=candidate.model_dump(mode="json"))
-            )
+            evidence = dict(selection=candidate.model_dump(mode="json"))
+            if operator is None:
+                service.app.state.operating_authorization.emit(
+                    session, QUEUED, row.task_id, DECISION_ISSUER, evidence
+                )
+            else:
+                service.dispatches.creation.git.event(session, row, operator, QUEUED, evidence)
             value = candidate
     service.dispatches.repository.leases.repository.refresh_event_cursor()
     return acknowledge(service, actor, authority, value)
@@ -296,11 +328,7 @@ def selected(service, actor, workspace_id, authority, dispatch_id, kind):
         value = history(service, actor, root, dispatch_id, session).get(kind)
         if value is not None:
             row = service.dispatches.repository.lookup(session, workspace_id)
-            service.dispatches.creation.operator(
-                RuntimeActorContext(actor_id=value.queued_by, stable_key="queued-operator"),
-                row,
-                session,
-            )
+            require_queue_authority(service, actor, authority, value, row, session)
     if value is None:
         return None
     if (
@@ -416,11 +444,7 @@ def review_handoff(service, actor, authority, value, publication):
         )
         if history(service, actor, root, value.dispatch_id, session).get("publication") != value:
             refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
-        service.dispatches.creation.operator(
-            RuntimeActorContext(actor_id=value.queued_by, stable_key="queued-operator"),
-            row,
-            session,
-        )
+        require_queue_authority(service, actor, authority, value, row, session)
         if not service.settings.worker_enabled or not root.plan.limits.queued_for_worker:
             refuse("DEVELOPMENT_WORKER_DISABLED")
         service.dispatches.remaining_seconds(root)
@@ -720,11 +744,7 @@ def renew_queued(service, actor, workspace_id, authority, dispatch_id):
             or history(service, actor, current, dispatch_id, session).get(value.kind) != value
         ):
             refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
-        service.dispatches.creation.operator(
-            RuntimeActorContext(actor_id=value.queued_by, stable_key="queued-operator"),
-            row,
-            session,
-        )
+        require_queue_authority(service, actor, authority, value, row, session)
         if value.kind == "commit":
             native.preparation.live(actor, workspace_id, session, request=request)
             native.permission(actor, row, session)

@@ -27,7 +27,12 @@ def native_approval_window():
 
 
 @pytest.fixture
-def git_workspace(workspace, request, native_approval_window):
+def native_test_source_path(request):
+    return getattr(request, "param", "source.py")
+
+
+@pytest.fixture
+def git_workspace(workspace, request, native_approval_window, native_test_source_path):
     app, actor, workspace_service, reservation_request, _, policy = workspace
     root = Path(policy["primary_root"])
     executable = str(native_git_executable())
@@ -45,9 +50,11 @@ def git_workspace(workspace, request, native_approval_window):
     git("config", "commit.gpgsign", "false")
     inventory = getattr(request, "param", None)
     if inventory != "empty":
+        source_path = root / native_test_source_path
+        source_path.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(inventory, int):
             # Approximate the protected checkout's size distribution as well as its count.
-            (root / "source.py").write_bytes(b"value = 1\n")
+            source_path.write_bytes(b"value = 1\n")
             larger_files = {200: 1_026_248, 400: 663_906, 600: 366_590, 800: 292_475, 1000: 260_401}
             for index in range(1, inventory):
                 path = root / f"module-{index // 40:02}" / f"item-{index:04}.py"
@@ -57,8 +64,8 @@ def git_workspace(workspace, request, native_approval_window):
                 path.write_bytes(source + b"x" * (size - len(source) - 1) + b"\n")
             git("add", "--all")
         else:
-            (root / "source.py").write_text("value = 1\n")
-            git("add", "source.py")
+            source_path.write_text("value = 1\n")
+            git("add", native_test_source_path)
     git("commit", "--allow-empty", "-m", "base")
     if isinstance(inventory, int):
         # Native checkout pins the object store on each invocation; use a packed checkout.

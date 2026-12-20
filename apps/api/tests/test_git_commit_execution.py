@@ -9,6 +9,7 @@ from app.models.git_execution import ApproveNativeCommitPlan, PreviewNativeCommi
 from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
 from app.self_build.commit_execution import APPROVED, NativeCommitService
 from app.self_build.policy import digest
+from tests.test_operational_authorization import candidate as readback_candidate  # noqa: F401
 
 pytest_plugins = ["tests.test_git_applied_source"]
 
@@ -132,6 +133,111 @@ def test_native_execution_preview_and_separate_operator_approval(approved_execut
         assert digest(events[0].payload["payload"]["snapshot"]) == preview.snapshot_digest
     assert request.lease_token not in approval.model_dump_json()
     assert (target / "source.py").read_bytes() == b"value = 2\n"
+
+
+@pytest.fixture
+def live_commit_clock(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from tests import agent_runtime_testkit
+
+    monkeypatch.setattr(
+        agent_runtime_testkit, "BASE_TIME", datetime.now(UTC) - timedelta(seconds=30)
+    )
+
+
+@pytest.mark.parametrize("native_test_source_path", ["docs/source.py"], indirect=True)
+def test_operating_commit_binds_real_intent_and_closes_on_revocation(
+    live_commit_clock, approved_execution, request
+):
+    from app.development_agent.native_queue import original_state
+    from app.development_validation.evidence import build_execution_plan
+    from app.models.operational_authorization import (
+        ApproveOperatingNativeCommit,
+        RevokeOperatingPolicy,
+        RuntimeGrantIntent,
+        RuntimeGrantLimits,
+        RuntimeGrantRequest,
+        SourceValidationLimits,
+    )
+    from app.operating_native_commit import COMMIT_DECISION, approve
+    from tests.test_operational_authorization import policy_request, signed_readback
+
+    c = approved_execution
+    trusted = request.getfixturevalue("readback_candidate")
+    measured = build_execution_plan(original_state(c.preview), boundary="publication")
+    with c.native.repository.sessions() as session:
+        row = c.native.repository.lookup(session, c.workspace_id)
+        base, workspace_plan_hash = row.plan_json["base_sha"], row.plan_json["plan_hash"]
+    policy = trusted.policy.model_copy(
+        update={
+            "base_sha": base,
+            "runtime_grants": RuntimeGrantLimits(lifetime_seconds=300, maximum_renewals=1),
+            "source_validation": SourceValidationLimits(
+                allowed_paths=tuple(change.path for change in measured.code_state.changes),
+                allowed_gates=tuple(gate.gate for gate in measured.validation.gates),
+                validation_policy_sha256=measured.validation.policy_digest,
+                lifetime_seconds=600,
+            ),
+            "native_commit_lifetime_seconds": 600,
+        }
+    )
+    approved = trusted.authorization.approve(c.operator, policy_request(policy))
+    receipt = trusted.authorization.accept_readback(c.operator, signed_readback(trusted, approved))
+    runtime_intent = RuntimeGrantIntent(
+        policy_id=approved.policy_id,
+        receipt_id=receipt.receipt_id,
+        repository_id=policy.repository_id,
+        runtime_run_id=trusted.reservation.runtime_run_id,
+        base_sha=base,
+        expected_plan_hash=workspace_plan_hash,
+        worker_id=c.request.worker_id,
+        lease_token=c.request.lease_token,
+    )
+    grants = c.app.state.operating_runtime_grants
+    grant = grants.issue(
+        c.actor,
+        RuntimeGrantRequest(
+            **runtime_intent.model_dump(),
+            expected_grant_plan_sha256=grants.preview(c.actor, runtime_intent).plan_sha256,
+        ),
+    )
+    selected = ApproveOperatingNativeCommit(
+        **runtime_intent.model_dump(),
+        **c.body.model_dump(),
+        grant_id=grant.grant_id,
+        command_id=c.execution_request.command_id,
+        expected_native_plan_hash=c.preview.plan_hash,
+    )
+    decision = approve(c.native, c.actor, c.workspace_id, selected)
+    assert decision == approve(c.native, c.actor, c.workspace_id, selected)
+    assert c.request.lease_token not in decision.model_dump_json()
+    delegated = c.execution_request.model_copy(update={"approval_id": decision.approval_id})
+    with c.native.repository.sessions() as session, pytest.raises(DomainError):
+        row = c.native.repository.lookup(session, c.workspace_id)
+        c.journal.approval(
+            c.actor,
+            row,
+            c.preview,
+            delegated.model_copy(update={"command_id": "other-command"}),
+            session,
+        )
+    recorded = c.journal.begin(c.actor, c.workspace_id, delegated)
+    assert recorded.original_approval_id == decision.approval_id
+    with c.native.repository.sessions() as session:
+        event = session.get(AuditEventRow, decision.approval_id)
+        assert event.event_type == COMMIT_DECISION
+        assert event.actor != c.actor.actor_id
+    trusted.authorization.revoke(
+        c.operator,
+        approved.policy_id,
+        RevokeOperatingPolicy(expected_policy_sha256=approved.policy_sha256),
+    )
+    with c.native.repository.sessions() as session, pytest.raises(DomainError) as denied:
+        row = c.native.repository.lookup(session, c.workspace_id)
+        c.journal.approval(c.actor, row, c.preview, delegated, session)
+    assert denied.value.code == "OPERATING_POLICY_REVOKED"
+    assert c.journal.read(c.actor, c.workspace_id, delegated.command_id) == recorded
 
 
 def test_native_intent_checkpoint_acknowledgement_recovery(approved_execution, monkeypatch):

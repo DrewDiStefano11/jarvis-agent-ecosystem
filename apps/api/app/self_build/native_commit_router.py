@@ -13,6 +13,8 @@ from app.models.git_execution import (
     PreviewNativeCommit,
     RenewNativeCommitApproval,
 )
+from app.models.operational_authorization import ApproveOperatingNativeCommit
+from app.operating_native_commit import approve as approve_under_policy
 from app.remote_control.router import Actor as Operator
 from app.self_build.commit_journal import NativeCommitJournal
 from app.self_build.router import Actor
@@ -40,6 +42,20 @@ def preview(workspace_id: str, body: PreviewNativeCommit, request: Request, prin
 def approve(body: ApproveNativeCommitPlan, request: Request, principal: Operator):
     return TypedApiResponse(
         data=request.app.state.self_build_native_commit_service.approve(principal, body)
+    )
+
+
+@router.post(
+    "/{workspace_id}/native-commit/operating-policy",
+    response_model=TypedApiResponse[NativeCommitApproval],
+)
+def operating_policy_commit(
+    workspace_id: str, body: ApproveOperatingNativeCommit, request: Request, principal: Actor
+):
+    return TypedApiResponse(
+        data=approve_under_policy(
+            request.app.state.self_build_native_commit_service, principal, workspace_id, body
+        )
     )
 
 
