@@ -10,7 +10,7 @@ from app.self_build.policy import digest
 DRAFT_DECISION = "github.publication.policy_approved"
 
 
-def _scope(service, approved, row, plan):
+def _scope(approved, row, plan):
     limits = approved.policy.draft_publication
     if (
         limits is None
@@ -24,7 +24,6 @@ def _scope(service, approved, row, plan):
         or approved.policy.base_sha != plan.validation_base_sha
     ):
         deny("OPERATING_DRAFT_SCOPE_DENIED")
-    service.configured(plan)
     return limits
 
 
@@ -34,9 +33,7 @@ def _sponsor(service, session, row, identity):
     service.permission(operator, row, session)
 
 
-def _decision(service, session, event, actor, row, plan, request):
-    app = service.native.app
-    now = datetime.now(UTC)
+def _recorded_decision(event, actor, row, plan, request):
     try:
         payload = event.payload["payload"]
         checked = DraftPublicationDecision.model_validate(payload["decision"])
@@ -59,16 +56,20 @@ def _decision(service, session, event, actor, row, plan, request):
             or payload["plan"] != plan.model_dump(mode="json")
             or payload["decision_sha256"]
             != digest({key: value for key, value in payload.items() if key != "decision_sha256"})
-            or not checked.issued_at <= now < checked.expires_at
+            or checked.issued_at >= checked.expires_at
         ):
             deny("OPERATING_DRAFT_DECISION_INVALID")
     except (AttributeError, KeyError, TypeError, ValueError):
         deny("OPERATING_DRAFT_DECISION_INVALID")
-    approved, _ = app.state.operating_authorization.current(session, checked.policy_id, now)
+    return checked
+
+
+def _require_policy_binding(session, event, row, plan, checked, approved):
     origin = session.get(AuditEventRow, approved.policy_id)
-    limits = _scope(service, approved, row, plan)
+    limits = _scope(approved, row, plan)
     if (
-        checked.policy_sha256 != approved.policy_sha256
+        origin is None
+        or checked.policy_sha256 != approved.policy_sha256
         or checked.approved_by != approved.approved_by
         or event.event_session_id != origin.event_session_id
         or event.sequence_number <= origin.sequence_number
@@ -79,6 +80,28 @@ def _decision(service, session, event, actor, row, plan, request):
         or checked.expires_at - checked.issued_at > timedelta(seconds=limits.lifetime_seconds)
     ):
         deny("OPERATING_DRAFT_DECISION_INVALID")
+
+
+def require_retained_provenance(service, session, event, actor, row, plan, request):
+    """Verify historical decision identity for handoff of an already acknowledged draft."""
+    if request.expected_plan_hash != plan.plan_hash:
+        deny("OPERATING_DRAFT_DECISION_INVALID")
+    checked = _recorded_decision(event, actor, row, plan, request)
+    approved = service.native.app.state.operating_authorization.approval_record(
+        session, checked.policy_id, allow_stop=True
+    )
+    _require_policy_binding(session, event, row, plan, checked, approved)
+
+
+def _decision(service, session, event, actor, row, plan, request):
+    app = service.native.app
+    now = datetime.now(UTC)
+    checked = _recorded_decision(event, actor, row, plan, request)
+    if not checked.issued_at <= now < checked.expires_at:
+        deny("OPERATING_DRAFT_DECISION_INVALID")
+    approved, _ = app.state.operating_authorization.current(session, checked.policy_id, now)
+    _require_policy_binding(session, event, row, plan, checked, approved)
+    service.configured(plan)
     _sponsor(service, session, row, checked.approved_by)
     intent = RuntimeGrantIntent(
         policy_id=checked.policy_id,
@@ -113,7 +136,8 @@ def persist(service, actor, plan, request, guard):
         now = datetime.now(UTC)
         approved, _ = authorization.current(session, request.policy_id, now)
         _sponsor(service, session, row, approved.approved_by)
-        limits = _scope(service, approved, row, plan)
+        limits = _scope(approved, row, plan)
+        service.configured(plan)
         if (
             request.expected_publication_plan_hash != plan.plan_hash
             or attempt != plan.attempt_id

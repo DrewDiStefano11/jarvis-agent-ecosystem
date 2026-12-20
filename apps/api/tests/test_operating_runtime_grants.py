@@ -135,7 +135,7 @@ def test_draft_decision_binds_destination_and_command_and_revokes_with_policy(ru
         SourceValidationLimits,
     )
     from app.models.publication_lifecycle import PublicationPlan, PublicationRequest
-    from app.operating_draft_publication import DRAFT_DECISION, persist
+    from app.operating_draft_publication import DRAFT_DECISION, persist, require_retained_provenance
     from app.self_build.policy import digest
     from tests.test_publication_lifecycle import plan as example_plan
 
@@ -267,6 +267,12 @@ def test_draft_decision_binds_destination_and_command_and_revokes_with_policy(ru
     with factory() as session, pytest.raises(DomainError) as revoked:
         service.live(running.actor, execution, publication, session)
     assert revoked.value.code == "OPERATING_POLICY_REVOKED"
+    with factory() as session:
+        row = session.get(DevelopmentWorkspaceRow, workspace_id)
+        event = session.get(AuditEventRow, execution.approval_id)
+        require_retained_provenance(
+            service, session, event, running.actor, row, publication, execution
+        )
 
 
 def test_runtime_grant_permits_only_fenced_native_use_and_workspace_reservation(running):

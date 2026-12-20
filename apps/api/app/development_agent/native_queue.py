@@ -25,7 +25,7 @@ from app.models.development_native import CommitValidationPreview, NativeQueueSe
 from app.models.development_validation import CodeState, FileChange
 from app.models.git_execution import ExecuteNativeCommit, NativeCommitPlan
 from app.models.publication_lifecycle import PublicationPlan, PublicationRequest
-from app.operating_draft_publication import DRAFT_DECISION
+from app.operating_draft_publication import DRAFT_DECISION, require_retained_provenance
 from app.operating_native_commit import COMMIT_DECISION
 from app.operational_authorization import DECISION_ISSUER
 from app.self_build.commit_journal import NativeCommitJournal
@@ -171,7 +171,15 @@ def checkpoint(service, actor, value):
 
 
 def require_queue_authority(
-    service, actor, authority, value, row, session, *, allow_settled_commit=False
+    service,
+    actor,
+    authority,
+    value,
+    row,
+    session,
+    *,
+    allow_settled_commit=False,
+    allow_settled_publication=False,
 ):
     if value.queued_by != DECISION_ISSUER:
         service.dispatches.creation.operator(
@@ -210,6 +218,16 @@ def require_queue_authority(
         if configured is None:
             refuse("GITHUB_PUBLICATION_UNCONFIGURED")
         plan = PublicationPlan.model_validate(event.payload["payload"]["plan"])
+        if allow_settled_publication:
+            from app.github_publication.journal import PublicationJournal
+
+            acknowledged = PublicationJournal(configured).acknowledged_draft(
+                session, actor, row, request, plan
+            )
+            if acknowledged is not None:
+                configured.permission(actor, row, session)
+                require_retained_provenance(configured, session, event, actor, row, plan, request)
+                return
         configured.live(actor, request, plan, session)
     sponsor = native.preparation.runtime.authorizer.authenticate(
         event.payload["payload"]["decision"]["approved_by"]
@@ -344,14 +362,23 @@ def enqueue(service, operator, actor, workspace_id, dispatch_id, body, *, kind):
     return acknowledge(service, actor, authority, value)
 
 
-def selected(service, actor, workspace_id, authority, dispatch_id, kind):
+def selected(
+    service, actor, workspace_id, authority, dispatch_id, kind, *, allow_settled_publication=False
+):
     root, record = checked_dispatch(service, actor, workspace_id, authority, dispatch_id)
     with service.dispatches.repository.sessions() as session:
         value = history(service, actor, root, dispatch_id, session).get(kind)
         if value is not None:
             row = service.dispatches.repository.lookup(session, workspace_id)
             require_queue_authority(
-                service, actor, authority, value, row, session, allow_settled_commit=True
+                service,
+                actor,
+                authority,
+                value,
+                row,
+                session,
+                allow_settled_commit=True,
+                allow_settled_publication=allow_settled_publication,
             )
     if value is None:
         return None
@@ -414,7 +441,7 @@ def defer(service, actor, authority, value, error):
             )
 
 
-def queued_guard(service, actor, authority, value):
+def queued_guard(service, actor, authority, value, *, allow_settled_publication=False):
     stopped = getattr(service, "_native_stop", None)
     if stopped is not None and stopped.get() is not None and stopped.get().is_set():
         refuse("DEVELOPMENT_AUTHORITY_LOST")
@@ -423,7 +450,15 @@ def queued_guard(service, actor, authority, value):
         refuse("DEVELOPMENT_WORKER_DISABLED")
     service.dispatches.remaining_seconds(root)
     if (
-        selected(service, actor, value.workspace_id, authority, value.dispatch_id, value.kind)
+        selected(
+            service,
+            actor,
+            value.workspace_id,
+            authority,
+            value.dispatch_id,
+            value.kind,
+            allow_settled_publication=allow_settled_publication,
+        )
         != value
     ):
         refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
@@ -447,7 +482,7 @@ def review_proof(value, publication):
 
 def review_handoff(service, actor, authority, value, publication):
     """Await human review of the native draft PR, never accept or merge it."""
-    queued_guard(service, actor, authority, value)
+    queued_guard(service, actor, authority, value, allow_settled_publication=True)
     runtime = service.dispatches.runtime
     metadata, proof = review_proof(value, publication)
     existing, checkpoint_id = service.dispatches.checkpoint(
@@ -468,7 +503,9 @@ def review_handoff(service, actor, authority, value, publication):
         )
         if history(service, actor, root, value.dispatch_id, session).get("publication") != value:
             refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
-        require_queue_authority(service, actor, authority, value, row, session)
+        require_queue_authority(
+            service, actor, authority, value, row, session, allow_settled_publication=True
+        )
         if not service.settings.worker_enabled or not root.plan.limits.queued_for_worker:
             refuse("DEVELOPMENT_WORKER_DISABLED")
         service.dispatches.remaining_seconds(root)
@@ -841,7 +878,15 @@ def advance_queued(service, actor, workspace_id, authority, dispatch_id):
             require_validation(gate, actor, workspace_id, request)
             reserve_attempt(service, actor, authority, value)
             return native.execute(actor, workspace_id, request, validation_gate=gate)
-        value = selected(service, actor, workspace_id, authority, dispatch_id, "publication")
+        value = selected(
+            service,
+            actor,
+            workspace_id,
+            authority,
+            dispatch_id,
+            "publication",
+            allow_settled_publication=True,
+        )
         if value is None:
             return None
         configured = getattr(service.app.state, "github_publication_service", None)
