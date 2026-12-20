@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import func, select
+
 from app.db.models import AuditEventRow
 from app.models.operational_authorization import (
     ApprovedOperatingPolicy,
@@ -63,7 +65,12 @@ class OperatingSourceValidation:
             ):
                 deny("OPERATING_SOURCE_VALIDATION_OWNER_CHANGED")
             _, _, plan = self.journal._plan(
-                actor, workspace_id, session, queue_id=request.queue_id, dispatch_id=dispatch_id
+                actor,
+                workspace_id,
+                session,
+                queue_id=request.queue_id,
+                dispatch_id=dispatch_id,
+                committed_head=request.committed_head,
             )
             if plan.execution_plan_hash != request.expected_execution_plan_hash:
                 deny("OPERATING_SOURCE_VALIDATION_PLAN_CHANGED")
@@ -83,10 +90,25 @@ class OperatingSourceValidation:
                 runtime_grant_plan_sha256=grant.record.plan_sha256,
                 execution_plan_hash=plan.execution_plan_hash,
                 queue_id=request.queue_id,
+                committed_head=request.committed_head,
             )
-            prior = self.authorization.linked_event(
-                session, approval, SOURCE_DECISION, decision_task_id=row.task_id
-            )
+            records = session.scalars(
+                select(AuditEventRow)
+                .where(
+                    AuditEventRow.event_type == SOURCE_DECISION,
+                    AuditEventRow.task_id == row.task_id,
+                    AuditEventRow.payload["payload"]["policy_id"].as_string() == approval.policy_id,
+                    func.coalesce(
+                        AuditEventRow.payload["payload"]["binding"]["committed_head"].as_boolean(),
+                        False,
+                    )
+                    == request.committed_head,
+                )
+                .limit(2)
+            ).all()
+            if len(records) > 1:
+                deny("OPERATING_SOURCE_VALIDATION_PROVENANCE_INVALID")
+            prior = records[0] if records else None
             if prior is not None:
                 recorded, expires = self.history(session, prior, row, plan)
                 if recorded != binding or datetime.now(UTC) >= expires:
@@ -185,7 +207,9 @@ class OperatingSourceValidation:
             queued = SourceValidationBinding.model_validate(event.payload["payload"]["binding"])
         except (AttributeError, KeyError, TypeError, ValueError):
             deny("OPERATING_SOURCE_VALIDATION_PROVENANCE_INVALID")
-        _, _, plan = self.journal._plan(actor, row.id, session, queue_id=queued.queue_id)
+        _, _, plan = self.journal._plan(
+            actor, row.id, session, queue_id=queued.queue_id, committed_head=queued.committed_head
+        )
         binding, expiry = self.history(session, event, row, plan)
         now = datetime.now(UTC)
         if (
@@ -210,6 +234,7 @@ class OperatingSourceValidation:
                         "runtime_grant_plan_sha256",
                         "execution_plan_hash",
                         "queue_id",
+                        "committed_head",
                     }
                 ),
                 lease_token=request.lease_token,

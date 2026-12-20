@@ -92,6 +92,7 @@ class ValidationJournalService:
         boundary="publication",
         queue_id=None,
         dispatch_id=None,
+        committed_head=False,
     ):
         row, run = self._context(actor, workspace_id, session, write=False)
         if queue_id is None:
@@ -101,7 +102,7 @@ class ValidationJournalService:
             if not callable(read_for_queue):
                 fail("VALIDATION_QUEUE_REQUIRED", "Trusted validation queue is unavailable.", 403)
             state, queued_plan_hash = read_for_queue(
-                row, session, queue_id, dispatch_id=dispatch_id
+                row, session, queue_id, dispatch_id=dispatch_id, committed_head=committed_head
             )
         if (
             state.repository_identity != row.repository_identity

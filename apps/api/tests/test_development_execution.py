@@ -2089,3 +2089,66 @@ async def test_ranked_coding_preview_pins_the_only_current_model(development, mo
         result = await service.run_once(authority.worker_id, actor)
         assert result.state == "awaiting_source_approval"
         assert len(writes) == 1
+
+
+def test_completed_policy_commit_keeps_draft_handoff_available_after_expiry(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.development_agent import native_queue
+    from app.operating_native_commit import COMMIT_DECISION
+    from app.operational_authorization import DECISION_ISSUER
+
+    plan = SimpleNamespace(plan_hash="a" * 64)
+    row = SimpleNamespace(id="workspace")
+    event = SimpleNamespace(
+        id="decision",
+        event_type=COMMIT_DECISION,
+        payload={"payload": {"plan": {}, "decision": {"approved_by": "operator"}}},
+    )
+    actor = SimpleNamespace(actor_id="worker")
+    native = SimpleNamespace(permission=lambda *_: None)
+    service = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(self_build_native_commit_service=native))
+    )
+    queue = SimpleNamespace(
+        kind="commit",
+        queued_by=DECISION_ISSUER,
+        supersedes_queue_id=None,
+        refs=dict(
+            approval_id=event.id,
+            command_id="task-commit",
+            worker_id="worker",
+            preparation_command_id="preparation",
+            inspection_approval_id="inspection",
+            expected_plan_hash=plan.plan_hash,
+            expected_inspection_plan_hash="b" * 64,
+        ),
+    )
+    authority = SimpleNamespace(worker_id="worker", lease_token="fixture-lease")
+    session = SimpleNamespace(get=lambda *_: event)
+    current = SimpleNamespace(state="committed", original_approval_id=event.id, plan=plan)
+
+    def expired(*_):
+        raise DomainError("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN", "Fixture expired.", 403)
+
+    journal = SimpleNamespace(
+        intent=lambda *_: (object(),),
+        project=lambda *_: (current, 0),
+        approval=expired,
+    )
+    monkeypatch.setattr(native_queue, "NativeCommitJournal", lambda *_: journal)
+    monkeypatch.setattr(
+        native_queue, "NativeCommitPlan", SimpleNamespace(model_validate=lambda _: plan)
+    )
+    check = native_queue.require_queue_authority
+    with pytest.raises(DomainError) as pending:
+        check(service, actor, authority, queue, row, session, allow_settled_commit=True)
+    assert pending.value.code == "OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN"
+    current.state = "checkpointed"
+    check(service, actor, authority, queue, row, session, allow_settled_commit=True)
+    with pytest.raises(DomainError):
+        check(service, actor, authority, queue, row, session)
+    current.original_approval_id = "foreign-approval"
+    with pytest.raises(DomainError) as foreign:
+        check(service, actor, authority, queue, row, session, allow_settled_commit=True)
+    assert foreign.value.code == "DEVELOPMENT_NATIVE_SOURCE_CONFLICT"

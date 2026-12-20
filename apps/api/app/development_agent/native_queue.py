@@ -170,7 +170,9 @@ def checkpoint(service, actor, value):
     )
 
 
-def require_queue_authority(service, actor, authority, value, row, session):
+def require_queue_authority(
+    service, actor, authority, value, row, session, *, allow_settled_commit=False
+):
     if value.queued_by != DECISION_ISSUER:
         service.dispatches.creation.operator(
             RuntimeActorContext(actor_id=value.queued_by, stable_key="queued-operator"),
@@ -189,7 +191,20 @@ def require_queue_authority(service, actor, authority, value, row, session):
     if value.kind == "commit":
         plan = NativeCommitPlan.model_validate(event.payload["payload"]["plan"])
         native.permission(actor, row, session)
-        NativeCommitJournal(native).approval(actor, row, plan, request, session)
+        journal = NativeCommitJournal(native)
+        if allow_settled_commit:
+            intent = journal.intent(session, row.id, request.command_id, actor.actor_id)
+            if intent is not None:
+                current, _ = journal.project(actor, row, intent[0], session)
+                if current.state == "checkpointed":
+                    if (
+                        current.original_approval_id != event.id
+                        or current.plan != plan
+                        or request.expected_plan_hash != current.plan.plan_hash
+                    ):
+                        refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+                    return
+        journal.approval(actor, row, plan, request, session)
     else:
         configured = getattr(service.app.state, "github_publication_service", None)
         if configured is None:
@@ -335,7 +350,9 @@ def selected(service, actor, workspace_id, authority, dispatch_id, kind):
         value = history(service, actor, root, dispatch_id, session).get(kind)
         if value is not None:
             row = service.dispatches.repository.lookup(session, workspace_id)
-            require_queue_authority(service, actor, authority, value, row, session)
+            require_queue_authority(
+                service, actor, authority, value, row, session, allow_settled_commit=True
+            )
     if value is None:
         return None
     if (

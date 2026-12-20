@@ -352,6 +352,7 @@ class OperatingHeartbeatRequest(UseRuntimeGrant):
 class ApproveOperatingSourceValidation(UseRuntimeGrant):
     queue_id: Digest
     expected_execution_plan_hash: Digest
+    committed_head: bool = Field(default=False, strict=True)
 
 
 class SourceValidationBinding(WorkspaceIntent):
@@ -365,6 +366,7 @@ class SourceValidationBinding(WorkspaceIntent):
     runtime_grant_plan_sha256: Digest
     execution_plan_hash: Digest
     queue_id: Digest
+    committed_head: bool = Field(default=False, strict=True)
 
 
 class WorkspacePolicyEvaluation(Contract):

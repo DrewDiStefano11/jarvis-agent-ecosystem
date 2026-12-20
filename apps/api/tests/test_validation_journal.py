@@ -1230,10 +1230,17 @@ def operating_source(journal, request):
     )
     service.state_reader.queue_id = "b" * 64
 
-    def read_for_queue(row, session, queue_id, *, dispatch_id=None):
+    def read_for_queue(row, session, queue_id, *, dispatch_id=None, committed_head=False):
         if queue_id != service.state_reader.queue_id:
             raise DomainError("VALIDATION_QUEUE_CHANGED", "Native queue changed.", 409)
         measured = service.state_reader(row, session)
+        if committed_head:
+            committed = getattr(service.state_reader, "committed", None)
+            if committed is None:
+                raise DomainError(
+                    "VALIDATION_COMMIT_PENDING", "Native commit awaits checkpoint.", 409
+                )
+            measured = measured.model_copy(update={"head_sha": committed})
         return measured, build_execution_plan(measured, boundary="publication").execution_plan_hash
 
     service.state_reader.read_for_queue = read_for_queue
@@ -1350,6 +1357,29 @@ def test_operating_hyperv_scope_pins_host_enrollment_vm_limits_and_source(operat
             with pytest.raises(DomainError) as denied:
                 require_operating_hyperv(journal, session, protected, binding, **changed_limit)
             assert denied.value.code == "OPERATING_HYPERV_SCOPE_DENIED"
+
+
+def test_operating_source_requires_a_distinct_committed_head_decision(operating_source):
+    from app.development_validation.evidence import build_execution_plan
+
+    delegated, actor, _, workspace_id, approval, _, _ = operating_source
+    parent = delegated.approve(actor, workspace_id, approval)
+    changed = parent.plan.code_state.model_copy(update={"head_sha": "4" * 40})
+    expected = build_execution_plan(changed, boundary="publication")
+    next_approval = approval.model_copy(
+        update={
+            "committed_head": True,
+            "expected_execution_plan_hash": expected.execution_plan_hash,
+        }
+    )
+    with pytest.raises(DomainError) as pending:
+        delegated.approve(actor, workspace_id, next_approval)
+    assert pending.value.code == "VALIDATION_COMMIT_PENDING"
+    delegated.journal.state_reader.committed = changed.head_sha
+    committed = delegated.approve(actor, workspace_id, next_approval)
+    assert committed.approval_id != parent.approval_id
+    assert committed.plan == expected
+    assert delegated.approve(actor, workspace_id, next_approval) == committed
 
 
 def test_operating_source_decision_is_durable_and_survives_runtime_renewal(operating_source):
