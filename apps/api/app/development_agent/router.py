@@ -359,3 +359,29 @@ def queue_publication(
             kind="publication",
         )
     )
+
+
+@router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/publication/queue/operating-policy",
+    response_model=TypedApiResponse[NativeQueueSelection],
+)
+def queue_policy_publication(
+    workspace_id: str,
+    dispatch_id: str,
+    body: QueueDevelopmentPublication,
+    request: Request,
+    principal: Actor,
+):
+    from app.development_agent.native_queue import enqueue
+
+    return TypedApiResponse(
+        data=enqueue(
+            request.app.state.development_executor,
+            None,
+            principal,
+            workspace_id,
+            dispatch_id,
+            body,
+            kind="publication",
+        )
+    )

@@ -7,6 +7,7 @@ from app.github_publication.journal import PublicationJournal
 from app.github_publication.observation_service import observe
 from app.github_publication.orchestrator import advance_publication
 from app.models.domain import TypedApiResponse
+from app.models.operational_authorization import ApproveOperatingDraft
 from app.models.publication_correction import PublicationCorrectionTriage
 from app.models.publication_lifecycle import (
     AdvancePublication,
@@ -155,6 +156,18 @@ def advance(workspace_id: str, body: AdvancePublication, request: Request, princ
         )
     return TypedApiResponse(
         data=advance_publication(service(request), principal, body.execution, body.plan)
+    )
+
+
+@router.post(
+    "/{workspace_id}/publication/operating-policy",
+    response_model=TypedApiResponse[PublicationApproval],
+)
+def approve_operating_draft(
+    workspace_id: str, body: ApproveOperatingDraft, request: Request, principal: Actor
+):
+    return TypedApiResponse(
+        data=service(request).approve_under_policy(principal, workspace_id, body)
     )
 
 

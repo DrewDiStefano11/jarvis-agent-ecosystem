@@ -25,6 +25,7 @@ from app.models.development_native import CommitValidationPreview, NativeQueueSe
 from app.models.development_validation import CodeState, FileChange
 from app.models.git_execution import ExecuteNativeCommit, NativeCommitPlan
 from app.models.publication_lifecycle import PublicationPlan, PublicationRequest
+from app.operating_draft_publication import DRAFT_DECISION
 from app.operating_native_commit import COMMIT_DECISION
 from app.operational_authorization import DECISION_ISSUER
 from app.self_build.commit_journal import NativeCommitJournal
@@ -177,16 +178,24 @@ def require_queue_authority(service, actor, authority, value, row, session):
             session,
         )
         return
-    if value.kind != "commit" or value.supersedes_queue_id is not None:
+    if value.supersedes_queue_id is not None:
         refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
     request = resolved_request(value, authority)
     event = session.get(AuditEventRow, request.approval_id)
-    if event is None or event.event_type != COMMIT_DECISION:
+    required_type = COMMIT_DECISION if value.kind == "commit" else DRAFT_DECISION
+    if event is None or event.event_type != required_type:
         refuse("DEVELOPMENT_NATIVE_APPROVAL_REQUIRED")
-    plan = NativeCommitPlan.model_validate(event.payload["payload"]["plan"])
     native = service.app.state.self_build_native_commit_service
-    native.permission(actor, row, session)
-    NativeCommitJournal(native).approval(actor, row, plan, request, session)
+    if value.kind == "commit":
+        plan = NativeCommitPlan.model_validate(event.payload["payload"]["plan"])
+        native.permission(actor, row, session)
+        NativeCommitJournal(native).approval(actor, row, plan, request, session)
+    else:
+        configured = getattr(service.app.state, "github_publication_service", None)
+        if configured is None:
+            refuse("GITHUB_PUBLICATION_UNCONFIGURED")
+        plan = PublicationPlan.model_validate(event.payload["payload"]["plan"])
+        configured.live(actor, request, plan, session)
     sponsor = native.preparation.runtime.authorizer.authenticate(
         event.payload["payload"]["decision"]["approved_by"]
     )
@@ -240,9 +249,7 @@ def acknowledge(service, actor, authority, value):
 def enqueue(service, operator, actor, workspace_id, dispatch_id, body, *, kind):
     authority = body.authority
     if operator is None and (
-        kind != "commit"
-        or body.execution_actor_id != actor.actor_id
-        or body.supersedes_queue_id is not None
+        body.execution_actor_id != actor.actor_id or body.supersedes_queue_id is not None
     ):
         refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
     root, record = checked_dispatch(service, actor, workspace_id, authority, dispatch_id)

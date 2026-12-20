@@ -76,6 +76,7 @@ class NativeCommitJournal:
                 if "recovery" in payload or "originalApprovalId" in payload:
                     self.fail("GIT_COMMIT_EXECUTION_APPROVAL_REQUIRED", 403)
                 require_live(self.service, session, event, actor, row, plan, request)
+                return snapshot, metadata
             if valid and ("recovery" in payload or "originalApprovalId" in payload):
                 recovery = NativeCommitRecovery.model_validate(payload["recovery"])
                 original = self.intent(session, row.id, request.command_id, row.actor_id)

@@ -1,6 +1,7 @@
 """Constrain native VM actions admitted by an opted-in source policy."""
 
 from datetime import UTC, datetime
+from hashlib import sha256
 
 from app.db.models import AuditEventRow
 from app.models.operational_authorization import SourceValidationBinding
@@ -30,7 +31,7 @@ def require_operating_hyperv(
     artifacts = approval.policy.artifacts
     if (
         binding.vm_id != scope.vm_id
-        or binding.host_identity != artifacts.host_id
+        or sha256(str(binding.host_machine_guid).encode("ascii")).hexdigest() != artifacts.host_id
         or binding.provisioning_digest != scope.provisioning_sha256
         or (enrollment_sha256 is not None and enrollment_sha256 != artifacts.enrollment_sha256)
         or (image_byte_count is not None and image_byte_count > scope.source_image_max_bytes)

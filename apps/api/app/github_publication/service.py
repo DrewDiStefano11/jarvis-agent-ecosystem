@@ -11,6 +11,7 @@ from app.github_publication.capacity import PublicationSlots
 from app.github_publication.validation_consumer import require_guard
 from app.models import publication_lifecycle as contracts
 from app.models.publication_lifecycle import PublicationPlan
+from app.operating_draft_publication import DRAFT_DECISION, persist, require_live
 from app.self_build.policy import digest
 
 APPROVED = "github.publication.approved"
@@ -140,6 +141,36 @@ class PublicationService:
             or not 1 <= valid_for_seconds <= 3600
         ):
             fail("GITHUB_PUBLICATION_PLAN_CHANGED")
+        return self._measure_approval(
+            operator,
+            plan,
+            lambda history, guard: self._persist_approval(operator, plan, valid_for_seconds, guard),
+        )
+
+    def approve_under_policy(self, actor, workspace_id, request):
+        from app.development_agent.native_queue import original_state
+        from app.development_validation.evidence import build_execution_plan
+        from app.operating_source_validation import require_source_scope
+
+        plan = self.preview(
+            actor, workspace_id, request.native_command_id, request.validation_journal_id
+        )
+        if plan.plan_hash != request.expected_publication_plan_hash:
+            fail("GITHUB_PUBLICATION_PLAN_CHANGED")
+
+        def approve_measured(history, guard):
+            authorization = self.native.app.state.operating_authorization
+            with self.native.repository.sessions() as session:
+                policy, _ = authorization.current(session, request.policy_id, datetime.now(UTC))
+            source = build_execution_plan(
+                original_state(history.original.plan), boundary="publication"
+            )
+            require_source_scope(policy.policy.source_validation, source)
+            return persist(self, actor, plan, request, guard)
+
+        return self._measure_approval(actor, plan, approve_measured)
+
+    def _measure_approval(self, actor, plan, finalize):
         from app.self_build.commit_recovery_read import inspect_recovery
 
         def persist(preview, history, program, guard):
@@ -148,15 +179,15 @@ class PublicationService:
                 or history.current.plan.plan_hash != plan.native_plan_hash
                 or program.commit_sha != plan.commit_sha
                 or self.preview(
-                    operator, plan.workspace_id, plan.native_command_id, plan.validation_journal_id
+                    actor, plan.workspace_id, plan.native_command_id, plan.validation_journal_id
                 )
                 != plan
             ):
                 fail("GITHUB_PUBLICATION_PLAN_CHANGED")
-            return self._persist_approval(operator, plan, valid_for_seconds, guard)
+            return finalize(history, guard)
 
         return inspect_recovery(
-            self.native, operator, plan.workspace_id, plan.native_command_id, finalize=persist
+            self.native, actor, plan.workspace_id, plan.native_command_id, finalize=persist
         )
 
     def _persist_approval(self, operator, plan, valid_for_seconds, guard):
@@ -209,7 +240,7 @@ class PublicationService:
             payload = event.payload["payload"]
             expiry = datetime.fromisoformat(payload["expiresAt"])
             valid = (
-                event.event_type == APPROVED
+                event.event_type in {APPROVED, DRAFT_DECISION}
                 and event.task_id == row.task_id
                 and event.actor not in {row.actor_id, actor.actor_id}
                 and PublicationPlan.model_validate(payload["plan"]) == plan
@@ -220,11 +251,14 @@ class PublicationService:
             valid = False
         if not valid:
             fail("GITHUB_PUBLICATION_APPROVAL_REQUIRED", 403)
-        operator = RuntimeActorContext(
-            actor_id=event.actor, stable_key="persisted-publication-operator"
-        )
-        self.native.preparation.operator(operator, row, session)
-        self.permission(operator, row, session)
+        if event.event_type == DRAFT_DECISION:
+            require_live(self, session, event, actor, row, plan, request)
+        else:
+            operator = RuntimeActorContext(
+                actor_id=event.actor, stable_key="persisted-publication-operator"
+            )
+            self.native.preparation.operator(operator, row, session)
+            self.permission(operator, row, session)
         if self.configuration_guard is not None:
             require_guard(self.configuration_guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
         return row

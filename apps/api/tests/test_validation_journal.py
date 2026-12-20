@@ -1250,8 +1250,21 @@ def operating_source(journal, request):
         }
     )
     if getattr(request, "param", None) == "hyperv":
+        from hashlib import sha256
+
+        artifacts = trust.trust.approved_artifacts.model_copy(
+            update={
+                "host_id": sha256(b"12345678-1234-1234-1234-123456789abd").hexdigest(),
+            }
+        )
+        trust.trust = trust.trust.model_copy(update={"approved_artifacts": artifacts})
+        app.state.settings.operating_verifier_trust_json = trust.trust.model_dump_json()
+        from app.self_build.policy import digest
+
         policy = policy.model_copy(
             update={
+                "artifacts": artifacts,
+                "verifier_trust_sha256": digest(trust.trust.model_dump(mode="json")),
                 "hyper_v": OperatingHyperVLimits(
                     vm_id="12345678-1234-1234-1234-123456789abc",
                     provisioning_sha256="5" * 64,
@@ -1324,7 +1337,7 @@ def test_operating_hyperv_scope_pins_host_enrollment_vm_limits_and_source(operat
             image_byte_count=4096,
         )
         for change in (
-            {"host_identity": "other-host"},
+            {"host_machine_guid": UUID("12345678-1234-1234-1234-123456789aba")},
             {"vm_id": UUID("12345678-1234-1234-1234-123456789abe")},
             {"provisioning_digest": "9" * 64},
         ):
