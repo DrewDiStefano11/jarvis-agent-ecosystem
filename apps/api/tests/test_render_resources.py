@@ -548,7 +548,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
     now = datetime.now(UTC)
     valid_until = (now + timedelta(minutes=10)).isoformat()
     fingerprint = sha256(KEY.encode()).hexdigest()
-    quota = None if integration == "groq" else 10
+    quota = {"groq": None, "gemini": 12}.get(integration, 10)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
@@ -728,7 +728,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
         if integration != "groq":
             assert (
                 portal.app.state.live_screening_service.free.snapshot()[0]["remaining_requests"]
-                == 5
+                == quota - 5
             )
         assert (
             await client.post(benchmark + "/execute", headers=AUTH, json=approval)
@@ -835,9 +835,46 @@ async def test_gated_standard_suite_through_hosted_adapters(
         if integration != "groq":
             free_state = portal.app.state.live_screening_service.free.snapshot()[0]
             if integration == "gemini":
-                assert free_state["remaining_requests"] == 3
+                assert free_state["remaining_requests"] == 5
             else:
                 assert free_state["exhausted"]
+
+        if integration == "gemini":
+            # A lower observation is applied after plan approval and just
+            # before the first debit, while the ledger can still pay one case.
+            proposed = (await client.post(benchmark + "/prepare", headers=AUTH, json=body)).json()[
+                "data"
+            ]
+            ledger = portal.app.state.live_screening_service.free
+            reserve = ledger.reserve
+
+            def clamp_before_reserve(grant, model, **kwargs):
+                ledger.configure([grant.model_copy(update={"remaining_requests": 4})])
+                reserve(grant, model, **kwargs)
+
+            with monkeypatch.context() as interleaved:
+                interleaved.setattr(ledger, "reserve", clamp_before_reserve)
+                denied = await client.post(
+                    benchmark + "/execute",
+                    headers=AUTH,
+                    json={
+                        **approval,
+                        "run_id": proposed["plan"]["run_id"],
+                        "expires_at": proposed["plan"]["expires_at"],
+                        "expected_plan_hash": proposed["plan_hash"],
+                        "plan_signature": proposed["plan_signature"],
+                    },
+                )
+            assert denied.status_code == 200, denied.text
+            assert len(calls) == before + 7
+            assert ledger.snapshot()[0]["remaining_requests"] == 4
+            rejected = denied.json()["data"]
+            assert rejected["failure_categories"]["coding-clamp-001"] == "hard_quota_exhausted"
+            assert rejected["result"]["quality_percent"] is None
+            detail = await client.get(
+                f"{benchmark}/runs/{proposed['plan']['run_id']}", headers=AUTH
+            )
+            assert detail.json()["data"]["report"] == rejected
 
         unused = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
         assert unused.status_code == 200, unused.text
