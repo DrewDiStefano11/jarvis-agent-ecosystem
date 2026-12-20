@@ -95,10 +95,14 @@ The dashboard does not yet change the global execution mode/activation flags.
 **Check OpenRouter model access** uses the current key endpoint for authentication
 and provider-reported cumulative key usage in USD. It then looks up the exact
 configured model by author and slug. A successful key response can coexist
-with an unavailable, missing or rate-limited model response. Key usage reflects
-the provider's reported history and cannot establish authorized spend, remaining
-free quota, or eligibility for inference. The Cloudflare catalog check remains
-unavailable.
+with an unavailable, missing or rate-limited model response. When the current
+key response includes a consistent free-model daily counter, Resources shows
+the reported remaining requests and daily limit with the observation time.
+The counter follows the UTC day and can change outside Resources. The metadata
+audit retains the bounded counts and time. The observation grants no inference
+authority. Verify billing and upstream key settings separately before approving
+a request. The Cloudflare catalog check remains unavailable.
+[OpenRouter rate limits](https://openrouter.ai/docs/api_reference/limits)
 [OpenRouter current key](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key)
 [OpenRouter model lookup](https://openrouter.ai/docs/api/api-reference/models/get-model) No live
 provider acceptance, generated-code containment or 24/7 production readiness is
@@ -340,7 +344,16 @@ to the signed-in operator. The application database retains the provider and
 exact model, status, timestamps, latency, reported token use, and error category
 across restarts. Prompt and response text, keys, and approval signatures are
 excluded from the history. An interrupted request retains its consumed approval.
-Refresh the history to see its final state.
+Refresh the history to see its final state. **Export manual tests JSON** saves
+the loaded measurements as a versioned evidence file. On an isolated lab with
+temporary storage, save this file before the instance is replaced. The export
+contains run summaries and measurements only, with no credentials, request
+body, approval, or response text.
+
+Gemini model discovery reports bare chat model IDs even when Google's catalog
+returns resource names prefixed with `models/`. This comparison applies to
+metadata only. The approved request and response identity checks continue to
+use the exact configured model.
 
 In **Live benchmark approval**, shortlist up to four saved provider/model profiles.
 Prepare and approve each model's run separately using its own current account evidence.
@@ -350,10 +363,36 @@ per-task scores, response times, and reported token use. Runs must share the
 same dataset and scoring versions for side-by-side comparison. Each new live
 benchmark requires its own exact zero-cost approval.
 
+For integrations using the shared request ledger, Resources checks that its
+durable balance can cover the remaining cases before each dispatch. If the
+ledger has fewer units than the remaining cases require, the run records a
+quota failure and sends no further requests. This includes weighted trial
+requests. Earlier manual tests and screening attempts debit the same ledger.
+Groq continues to enforce its native request and token windows per dispatch.
+
+Live benchmark history displays the recorded reason for invalid response
+formats. Markdown-fenced answers still fail the strict JSON checks, even when
+the JSON inside the fence would pass. The diagnostic text does not alter
+scores, version identifiers, or earlier records.
+
 Resources records each scored live benchmark case before dispatching the next.
 If the run ends early, the existing history entry retains completed cases under
 a partial result without an overall score. A run that ends before any case is
 recorded appears as interrupted. Neither state can replay the spent approval.
+
+For `gemini-3.5-flash-lite`, the optional two-case structured JSON diagnostic
+repeats the original coding and debugging prompts with a fixed response schema.
+The diagnostic has its own dataset version and requires separate approval.
+The same strict parser and private checks score the returned answers. Its
+results appear in live history and carry no qualification or routing authority.
+[Gemini structured output](https://aistudio.google.com/docs/openai#structured-output)
+
+For `openai/gpt-oss-120b`, the optional one-case low-reasoning diagnostic
+repeats the quota calculation with `reasoning_effort` set to `low`. It keeps
+the same prompt, 256-token cap and scoring checks. It requires an initialized
+Groq quota ledger and its own exact approval. The result remains separate from
+the five-case screening used in role rankings.
+[Groq reasoning settings](https://console.groq.com/docs/reasoning)
 
 See the [December 19 remote provider verification](provider-verification-20261219.md)
 for public catalog checks, account-specific blockers and bounded live model evidence.
@@ -386,8 +425,10 @@ from the same provider endpoint. A successful comparison identifies new
 candidates, candidates that no longer match the filter, and changes in
 advertised metadata. A candidate can disappear from the result because it was
 delisted or because its price or metadata changed. Keep the latest successful
-baseline for each provider. Invalid catalogs and unavailable endpoints
-produce no removal signal when compared. The command consumes no credentials,
+baseline for each provider. Repeat `--previous` in newest-first order when
+providers last succeeded in different snapshots. Each provider uses the first
+successful snapshot from its current endpoint. Invalid catalogs and unavailable
+endpoints produce no removal signal when compared. The command consumes no credentials,
 sends no inference requests and creates no scheduling or routing records.
 
 [Kilo catalog documentation](https://kilo.ai/docs/gateway/models-and-providers)

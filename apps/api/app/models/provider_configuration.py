@@ -149,6 +149,12 @@ class ProviderMetadataRequest(BaseModel):
     expected_revision: int = Field(ge=1, le=2147483647, strict=True)
 
 
+class OpenRouterDailyQuotaObservation(BaseModel):
+    limit: int = Field(gt=0, le=1_000_000, strict=True)
+    remaining: int = Field(ge=0, le=1_000_000, strict=True)
+    observed_at: datetime
+
+
 class ProviderMetadataView(BaseModel):
     provider_name: str
     profile_revision: int
@@ -163,3 +169,4 @@ class ProviderMetadataView(BaseModel):
     models: list[str] = Field(default_factory=list, max_length=256)
     credential_authenticated: bool | None = None
     provider_key_usage_usd: float | None = Field(default=None, ge=0, le=10**12)
+    openrouter_daily_quota: OpenRouterDailyQuotaObservation | None = None

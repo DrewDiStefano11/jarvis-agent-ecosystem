@@ -1276,6 +1276,9 @@ async def test_aihubmix_trial_notice_exhausts_existing_weighted_bucket(capacity)
         }
     )
     capacity.configure([grant])
+    with pytest.raises(QuotaExhaustedError):
+        capacity.reserve(grant, model, required_requests=2)
+    assert capacity.snapshot()[0]["remaining_requests"] == 5
     base_url = compatible_endpoint(grant)
 
     def respond(_):

@@ -314,6 +314,24 @@ async def test_screening_reports_output_format_separately_from_task_failures():
     assert incorrect.attempts[0].result == "expectation_failed"
 
 
+async def test_screening_explains_fenced_json_without_accepting_it():
+    from app.model_evaluation.providers import ScriptedFixtureProvider
+    from app.model_evaluation.screening import score_screening_provider
+    from app.model_evaluation.screening_cases import SCREENING_CASES
+
+    case = SCREENING_CASES[0].case
+    response = '```json\n{"expression":"max(lower, min(value, upper))"}\n```'
+    provider = ScriptedFixtureProvider({case.case_id: [response]}, model_name="fenced-fixture")
+    result = await score_screening_provider(provider, (case,), 1, response_for=lambda *_: response)
+
+    attempt = result.tasks[0].attempts[0]
+    assert attempt.result == "response_format_invalid"
+    assert attempt.response == response
+    assert result.quality_percent == 0
+    assert attempt.checks[0].detail == "Return bare JSON without Markdown code fences."
+    assert not any(check.passed for check in attempt.checks)
+
+
 async def test_screening_runs_only_authorized_fixtures_and_respects_bounds(hosted):
     core, portal, _ = hosted
     async with httpx.AsyncClient(
@@ -464,6 +482,171 @@ async def test_hosted_live_screening_requires_separate_owner_activation(hosted):
 
 
 @pytest.mark.parametrize("hosted", [(True, "free_only", True)], indirect=True)
+@pytest.mark.parametrize("interleaved_quota_decrease", [False, True])
+async def test_gemini_schema_diagnostic_is_a_separately_approved_two_case_run(
+    hosted, monkeypatch, interleaved_quota_decrease
+):
+    from app.models.screening_benchmark import GEMINI_JSON_DIAGNOSTIC, GEMINI_JSON_DIAGNOSTIC_MODEL
+
+    core, portal, _ = hosted
+    monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
+    calls = []
+    replies = iter(
+        (
+            '{"expression":"max(lower, min(value, upper))"}',
+            '```json\n{"expression":"start <= index < end","cause":"inclusive_end"}\n```',
+        )
+    )
+
+    async def intercepted(self, outgoing):
+        assert (
+            str(outgoing.url)
+            == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        assert outgoing.method == "POST"
+        assert outgoing.headers["Authorization"] == "Bearer " + KEY
+        calls.append(json.loads(outgoing.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": GEMINI_JSON_DIAGNOSTIC_MODEL,
+                "choices": [{"finish_reason": "stop", "message": {"content": next(replies)}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            },
+            request=outgoing,
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercepted)
+    benchmark = BASE + "/benchmarks/screening/live"
+    now = datetime.now(UTC)
+    valid_until = (now + timedelta(minutes=10)).isoformat()
+    profile = draft(
+        provider_name="gemini",
+        integration="gemini",
+        selected_model=GEMINI_JSON_DIAGNOSTIC_MODEL,
+        api_key=KEY,
+    ).model_dump(mode="json", exclude={"api_key"}) | {"api_key": KEY}
+    evidence = {
+        "provider": "gemini",
+        "integration": "gemini",
+        "models": [GEMINI_JSON_DIAGNOSTIC_MODEL],
+        "account_id": "fixture-account",
+        "shared_bucket": "resources-screening:gemini",
+        "credential_env": "UNUSED_FIXTURE_KEY",
+        "credential_fingerprint": sha256(KEY.encode()).hexdigest(),
+        "evidence_reference": "fixture://synthetic-account",
+        "verified_at": now.isoformat(),
+        "valid_until": valid_until,
+        "window_start": (now - timedelta(minutes=5)).isoformat(),
+        "resets_at": valid_until,
+        "remaining_requests": 5,
+        "nonbillable": True,
+        "billing_enabled": False,
+        "credit_consumption": False,
+        "automatic_recharge": False,
+    }
+    standard = {"provider_name": "gemini", "expected_revision": 1, "evidence": evidence}
+    diagnostic = {
+        **standard,
+        "dataset_version": GEMINI_JSON_DIAGNOSTIC,
+        "evidence": {**evidence, "remaining_requests": 2},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
+    ) as client:
+        saved = await client.post(BASE + "/profiles", headers=AUTH, json=profile)
+        assert saved.status_code == 200, saved.text
+
+        wrong_model = await client.post(
+            benchmark + "/prepare",
+            headers=AUTH,
+            json={**diagnostic, "evidence": {**evidence, "models": ["gemini-other"]}},
+        )
+        assert wrong_model.json()["error"]["code"] == "LIVE_SCREENING_DIAGNOSTIC_MODEL_UNSUPPORTED"
+        baseline = await client.post(benchmark + "/prepare", headers=AUTH, json=standard)
+        assert baseline.status_code == 200, baseline.text
+        baseline_proposal = baseline.json()["data"]
+        baseline_plan = baseline_proposal["plan"]
+        prepared = await client.post(benchmark + "/prepare", headers=AUTH, json=diagnostic)
+        assert prepared.status_code == 200, prepared.text
+        assert calls == []
+        proposal = prepared.json()["data"]
+        plan = proposal["plan"]
+        assert plan["dataset_version"] == GEMINI_JSON_DIAGNOSTIC
+        assert plan["maximum_requests"] == 2 and plan["paid_ceiling_usd"] == 0
+        for body, original, keys in zip(
+            plan["requests"],
+            baseline_plan["requests"][:2],
+            (["expression"], ["expression", "cause"]),
+            strict=True,
+        ):
+            assert {
+                key: value for key, value in body.items() if key != "response_format"
+            } == original
+            schema = body["response_format"]["json_schema"]["schema"]
+            assert schema["required"] == keys and schema["additionalProperties"] is False
+
+        approval = {
+            **diagnostic,
+            "run_id": plan["run_id"],
+            "expires_at": plan["expires_at"],
+            "expected_plan_hash": proposal["plan_hash"],
+            "plan_signature": proposal["plan_signature"],
+            "confirmation": "approve_exact_live_screening_at_zero_cost",
+        }
+        swap = await client.post(
+            benchmark + "/execute",
+            headers=AUTH,
+            json={
+                **approval,
+                "evidence": evidence,
+                "run_id": baseline_plan["run_id"],
+                "expires_at": baseline_plan["expires_at"],
+                "expected_plan_hash": baseline_proposal["plan_hash"],
+                "plan_signature": baseline_proposal["plan_signature"],
+            },
+        )
+        assert swap.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
+        assert calls == []
+
+        ledger = portal.app.state.live_screening_service.free
+        reserve = ledger.reserve
+
+        def clamp_before_reserve(grant, model, **kwargs):
+            ledger.configure([grant.model_copy(update={"remaining_requests": 1})])
+            reserve(grant, model, **kwargs)
+
+        with monkeypatch.context() as interleaved:
+            if interleaved_quota_decrease:
+                interleaved.setattr(ledger, "reserve", clamp_before_reserve)
+            result = await client.post(benchmark + "/execute", headers=AUTH, json=approval)
+        assert result.status_code == 200, result.text
+        report = result.json()["data"]
+        if interleaved_quota_decrease:
+            assert calls == []
+            assert report["result"]["quality_percent"] is None
+            assert report["failure_categories"]["coding-clamp-001"] == "hard_quota_exhausted"
+        else:
+            assert calls == plan["requests"]
+            assert report["result"]["quality_percent"] == 50
+            assert [item["attempts"][0]["result"] for item in report["result"]["tasks"]] == [
+                "ok",
+                "response_format_invalid",
+            ]
+        assert (
+            await client.post(benchmark + "/execute", headers=AUTH, json=approval)
+        ).status_code == 409
+        assert len(calls) == (0 if interleaved_quota_decrease else 2)
+        detail = await client.get(f"{benchmark}/runs/{plan['run_id']}", headers=AUTH)
+        assert detail.json()["data"]["report"] == report
+        assert detail.json()["data"]["summary"]["dataset_version"] == GEMINI_JSON_DIAGNOSTIC
+        assert KEY not in detail.text and proposal["plan_signature"] not in detail.text
+        assert ledger.snapshot()[0]["remaining_requests"] == (
+            1 if interleaved_quota_decrease else 0
+        )
+
+
+@pytest.mark.parametrize("hosted", [(True, "free_only", True)], indirect=True)
 @pytest.mark.parametrize(
     ("integration", "model", "endpoint"),
     [
@@ -485,6 +668,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
     hosted, monkeypatch, integration, model, endpoint
 ):
     from app.model_evaluation.screening_cases import SCREENING_CASES
+    from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC
 
     core, portal, _ = hosted
     monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
@@ -534,6 +718,8 @@ async def test_gated_standard_suite_through_hosted_adapters(
             )
         if integration == "groq" and body.get("response_format", {}).get("type") == "json_schema":
             return response(outgoing, '{"ok":true}')
+        if integration == "groq" and body.get("reasoning_effort") == "low":
+            return response(outgoing, answers[2])
         assert outgoing.extensions["timeout"]["read"] == 30
         index = len(calls) - (2 if integration == "groq" else 1)
         if integration == "gemini" and index == 5:
@@ -548,7 +734,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
     now = datetime.now(UTC)
     valid_until = (now + timedelta(minutes=10)).isoformat()
     fingerprint = sha256(KEY.encode()).hexdigest()
-    quota = None if integration == "groq" else 10
+    quota = {"groq": None, "gemini": 12}.get(integration, 10)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=portal), base_url=ORIGIN
@@ -603,6 +789,29 @@ async def test_gated_standard_suite_through_hosted_adapters(
         if integration == "groq":
             missing = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
             assert missing.json()["error"]["code"] == "GROQ_CAPACITY_UNINITIALIZED"
+            diagnostic_without_acceptance = await client.post(
+                benchmark + "/prepare",
+                headers=AUTH,
+                json={**body, "dataset_version": GROQ_REASONING_DIAGNOSTIC},
+            )
+            assert (
+                diagnostic_without_acceptance.json()["error"]["code"]
+                == "GROQ_CAPACITY_UNINITIALIZED"
+            )
+            wrong_diagnostic_model = await client.post(
+                benchmark + "/prepare",
+                headers=AUTH,
+                json={
+                    **body,
+                    "dataset_version": GROQ_REASONING_DIAGNOSTIC,
+                    "evidence": {**evidence, "models": ["openai/gpt-oss-20b"]},
+                },
+            )
+            assert (
+                wrong_diagnostic_model.json()["error"]["code"]
+                == "LIVE_SCREENING_DIAGNOSTIC_MODEL_UNSUPPORTED"
+            )
+            assert calls == []
             smoke = await client.post(
                 BASE + "/groq/acceptance/prepare",
                 headers=AUTH,
@@ -728,12 +937,55 @@ async def test_gated_standard_suite_through_hosted_adapters(
         if integration != "groq":
             assert (
                 portal.app.state.live_screening_service.free.snapshot()[0]["remaining_requests"]
-                == 5
+                == quota - 5
             )
         assert (
             await client.post(benchmark + "/execute", headers=AUTH, json=approval)
         ).status_code == 409
         assert len(calls) == before + 5
+
+        if integration == "groq":
+            diagnostic_body = {**body, "dataset_version": GROQ_REASONING_DIAGNOSTIC}
+            prepared_diagnostic = await client.post(
+                benchmark + "/prepare", headers=AUTH, json=diagnostic_body
+            )
+            assert prepared_diagnostic.status_code == 200, prepared_diagnostic.text
+            proposal_diagnostic = prepared_diagnostic.json()["data"]
+            diagnostic_plan = proposal_diagnostic["plan"]
+            [diagnostic_payload] = diagnostic_plan["requests"]
+            assert diagnostic_plan["dataset_version"] == GROQ_REASONING_DIAGNOSTIC
+            assert diagnostic_plan["maximum_requests"] == 1
+            assert diagnostic_plan["paid_ceiling_usd"] == plan["paid_ceiling_usd"] == 0
+            assert diagnostic_payload == {**plan["requests"][2], "reasoning_effort": "low"}
+            diagnostic_approval = {
+                **diagnostic_body,
+                "run_id": diagnostic_plan["run_id"],
+                "expires_at": diagnostic_plan["expires_at"],
+                "expected_plan_hash": proposal_diagnostic["plan_hash"],
+                "plan_signature": proposal_diagnostic["plan_signature"],
+                "confirmation": approval["confirmation"],
+            }
+            swapped = await client.post(
+                benchmark + "/execute",
+                headers=AUTH,
+                json={**diagnostic_approval, "dataset_version": "jarvis-screening/1"},
+            )
+            assert swapped.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
+            assert len(calls) == before + 5
+            diagnosed = await client.post(
+                benchmark + "/execute", headers=AUTH, json=diagnostic_approval
+            )
+            assert diagnosed.status_code == 200, diagnosed.text
+            assert len(calls) == before + 6 and calls[-1] == diagnostic_payload
+            diagnostic_result = diagnosed.json()["data"]["result"]
+            assert diagnostic_result["quality_percent"] == 100
+            assert [task["task_id"] for task in diagnostic_result["tasks"]] == [
+                "reasoning-quota-001"
+            ]
+            replayed = await client.post(
+                benchmark + "/execute", headers=AUTH, json=diagnostic_approval
+            )
+            assert replayed.status_code == 409 and len(calls) == before + 6
 
         if integration == "gemini":
             from app.model_evaluation import live_screening
@@ -815,14 +1067,18 @@ async def test_gated_standard_suite_through_hosted_adapters(
         partial = next_run.json()["data"]
         assert partial["result"]["quality_percent"] is None
         history = (await client.get(benchmark + "/runs", headers=AUTH)).json()["data"]
-        assert [run["status"] for run in history] == (
-            ["partial", "partial", "completed"]
-            if integration == "gemini"
-            else ["partial", "completed"]
+        expected_statuses = {
+            "gemini": ["partial", "partial", "completed"],
+            "groq": ["partial", "completed", "completed"],
+        }
+        assert [run["status"] for run in history] == expected_statuses.get(
+            integration, ["partial", "completed"]
         )
+        if integration == "groq":
+            assert history[1]["dataset_version"] == GROQ_REASONING_DIAGNOSTIC
         assert history[0]["quality_percent"] is None
         assert partial["result"]["failed_responses"] == 5
-        assert len(calls) == before + (7 if integration == "gemini" else 6)
+        assert len(calls) == before + (7 if integration in {"gemini", "groq"} else 6)
         first_failure = partial["result"]["tasks"][0]["attempts"][0]
         if integration == "gemini":
             assert partial["plan"]["timeout_seconds_per_request"] == 5
@@ -835,9 +1091,46 @@ async def test_gated_standard_suite_through_hosted_adapters(
         if integration != "groq":
             free_state = portal.app.state.live_screening_service.free.snapshot()[0]
             if integration == "gemini":
-                assert free_state["remaining_requests"] == 3
+                assert free_state["remaining_requests"] == 5
             else:
                 assert free_state["exhausted"]
+
+        if integration == "gemini":
+            # A lower observation is applied after plan approval and just
+            # before the first debit, while the ledger can still pay one case.
+            proposed = (await client.post(benchmark + "/prepare", headers=AUTH, json=body)).json()[
+                "data"
+            ]
+            ledger = portal.app.state.live_screening_service.free
+            reserve = ledger.reserve
+
+            def clamp_before_reserve(grant, model, **kwargs):
+                ledger.configure([grant.model_copy(update={"remaining_requests": 4})])
+                reserve(grant, model, **kwargs)
+
+            with monkeypatch.context() as interleaved:
+                interleaved.setattr(ledger, "reserve", clamp_before_reserve)
+                denied = await client.post(
+                    benchmark + "/execute",
+                    headers=AUTH,
+                    json={
+                        **approval,
+                        "run_id": proposed["plan"]["run_id"],
+                        "expires_at": proposed["plan"]["expires_at"],
+                        "expected_plan_hash": proposed["plan_hash"],
+                        "plan_signature": proposed["plan_signature"],
+                    },
+                )
+            assert denied.status_code == 200, denied.text
+            assert len(calls) == before + 7
+            assert ledger.snapshot()[0]["remaining_requests"] == 4
+            rejected = denied.json()["data"]
+            assert rejected["failure_categories"]["coding-clamp-001"] == "hard_quota_exhausted"
+            assert rejected["result"]["quality_percent"] is None
+            detail = await client.get(
+                f"{benchmark}/runs/{proposed['plan']['run_id']}", headers=AUTH
+            )
+            assert detail.json()["data"]["report"] == rejected
 
         unused = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
         assert unused.status_code == 200, unused.text
@@ -860,7 +1153,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
             },
         )
         assert revoked.json()["error"]["code"] == "LIVE_SCREENING_BINDING_CHANGED"
-        assert len(calls) == before + (7 if integration == "gemini" else 6)
+        assert len(calls) == before + (7 if integration in {"gemini", "groq"} else 6)
         assert not core.state.settings.verified_cloud_execution_allowed
 
 

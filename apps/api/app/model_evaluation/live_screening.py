@@ -14,7 +14,7 @@ from app.db.models import IdentityAgentRow, SystemStateRow
 from app.model_evaluation.runner import build_request
 from app.model_evaluation.screening import score_screening_provider
 from app.model_evaluation.screening_cases import SCREENING_CASES
-from app.model_providers.contracts import ModelExecutionRequest
+from app.model_providers.contracts import ModelCapability, ModelExecutionRequest, ModelOutputSchema
 from app.model_providers.errors import (
     ErrorCategory,
     ModelProviderError,
@@ -27,6 +27,9 @@ from app.model_providers.openai_compatible import OpenAICompatibleProvider
 from app.model_providers.security import redact_secrets
 from app.models.ai_capacity import request_quota_units
 from app.models.screening_benchmark import (
+    GEMINI_JSON_DIAGNOSTIC,
+    GROQ_REASONING_DIAGNOSTIC,
+    LIVE_DIAGNOSTICS,
     LiveScreeningPlan,
     LiveScreeningResult,
     ManualModelTestPlan,
@@ -42,7 +45,39 @@ from app.self_build.policy import digest
 _COMMAND = "screening.live.consume"
 _MANUAL_COMMAND = "resources.manual_model_test.consume"
 _INTEGRATIONS = {"groq", "gemini", "openrouter"} | MANUAL_ONLY_ENDPOINTS.keys()
-_RUN_CASES = tuple(item.case for item in SCREENING_CASES)
+_DIAGNOSTIC_ANSWER_FIELDS = {
+    "coding-clamp-001": {"expression": {"type": "string"}},
+    "debug-window-001": {
+        "expression": {"type": "string"},
+        "cause": {"type": "string", "enum": ["inclusive_end", "exclusive_start", "wrong_variable"]},
+    },
+}
+
+
+def _screening_cases(dataset_version):
+    if dataset_version == GEMINI_JSON_DIAGNOSTIC:
+        return tuple(
+            item for item in SCREENING_CASES if item.case.case_id in _DIAGNOSTIC_ANSWER_FIELDS
+        )
+    if dataset_version == GROQ_REASONING_DIAGNOSTIC:
+        return tuple(item for item in SCREENING_CASES if item.case.case_id == "reasoning-quota-001")
+    return SCREENING_CASES
+
+
+def _constrain_diagnostic_answer(request, case_id, dataset_version):
+    if dataset_version != GEMINI_JSON_DIAGNOSTIC:
+        return request
+    properties = _DIAGNOSTIC_ANSWER_FIELDS[case_id]
+    schema = ModelOutputSchema(
+        name=case_id.replace("-", "_"),
+        json_schema={
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        },
+    )
+    return request.model_copy(update={"output_schema": schema})
 
 
 class _ScreeningProvider:
@@ -53,7 +88,9 @@ class _ScreeningProvider:
         self.adapter = adapter
         self.capacity = capacity
         self.timeout_seconds = plan.timeout_seconds_per_request
-        self.requests = dict(zip((case.case_id for case in _RUN_CASES), plan.requests, strict=True))
+        self.dataset_version = plan.dataset_version
+        case_ids = (item.case.case_id for item in _screening_cases(plan.dataset_version))
+        self.requests = dict(zip(case_ids, plan.requests, strict=True))
         self.name = adapter.name
         self.model_name = adapter.default_model
         self.responses = {}
@@ -68,14 +105,19 @@ class _ScreeningProvider:
         request = request.model_copy(
             update={"model": self.model_name, "timeout_seconds": self.timeout_seconds}
         )
+        remaining_requests = len(self.requests)
         expected = self.requests.pop(case_id, None)
+        if expected is not None:
+            request = _constrain_diagnostic_answer(request, case_id, self.dataset_version)
         if expected is None or self.adapter.completion_payload(request) != expected:
             self.failures[case_id] = "approved_request_mismatch"
             self.halted = True
             raise ProviderExecutionDisabledError("screening request differs from the approved plan")
+
         try:
             result = await self.capacity.run(
-                lambda: self.adapter.execute(request), timeout_seconds=self.timeout_seconds
+                lambda: self.adapter.execute(request, required_free_requests=remaining_requests),
+                timeout_seconds=self.timeout_seconds,
             )
         except ModelProviderError as error:
             self.failures[case_id] = error.category.value
@@ -230,7 +272,7 @@ class LiveScreeningService:
         except DomainError:
             return False
 
-    def _adapter(self, actor, body, expires_at, request_count, *, prompt=None):
+    def _adapter(self, actor, body, expires_at, request_count, *, prompt=None, dataset=None):
         with self.configuration.repository.sessions() as session:
             key, binding = self._binding(session, actor, body, expires_at, request_count)
             if prompt is not None:
@@ -239,12 +281,16 @@ class LiveScreeningService:
         model = next(iter(grant.models))
         base_url = compatible_endpoint(grant)
         timeout_seconds = self.app.state.settings.resources_screening_timeout_seconds
+        capabilities = {ModelCapability.CHAT, ModelCapability.TEXT_GENERATION}
+        if dataset == GEMINI_JSON_DIAGNOSTIC:
+            capabilities.add(ModelCapability.STRUCTURED_OUTPUT)
         adapter = OpenAICompatibleProvider(
             name=grant.provider,
             base_url=base_url,
             api_key=key,
             default_model=model,
             timeout_seconds=timeout_seconds,
+            capabilities=frozenset(capabilities),
             execution_mode="free_only",
             free_allowance=grant,
             free_capacity=self.free,
@@ -253,11 +299,24 @@ class LiveScreeningService:
                 actor, body, expires_at, binding, request_count, prompt=prompt
             ),
             strict_screening=True,
+            groq_low_reasoning=dataset == GROQ_REASONING_DIAGNOSTIC,
         )
         return adapter, binding
 
     def _prepare(self, actor, body, run_id, expires_at):
-        adapter, binding = self._adapter(actor, body, expires_at, len(_RUN_CASES))
+        diagnostic = LIVE_DIAGNOSTICS.get(body.dataset_version)
+        if diagnostic and (
+            body.evidence.integration != diagnostic[0] or body.evidence.models != {diagnostic[1]}
+        ):
+            raise DomainError(
+                "LIVE_SCREENING_DIAGNOSTIC_MODEL_UNSUPPORTED",
+                "Choose the exact supported provider and model for this diagnostic.",
+                422,
+            )
+        cases = _screening_cases(body.dataset_version)
+        adapter, binding = self._adapter(
+            actor, body, expires_at, len(cases), dataset=body.dataset_version
+        )
         plan = LiveScreeningPlan(
             run_id=run_id,
             provider_name=body.provider_name,
@@ -266,9 +325,17 @@ class LiveScreeningService:
             endpoint=compatible_endpoint(body.evidence) + "chat/completions",
             expires_at=expires_at,
             timeout_seconds_per_request=adapter.timeout_seconds,
+            dataset_version=body.dataset_version,
+            maximum_requests=len(cases),
             requests=[
-                adapter.completion_payload(build_request(case, repetition=1, repair=False))
-                for case in _RUN_CASES
+                adapter.completion_payload(
+                    _constrain_diagnostic_answer(
+                        build_request(item.case, repetition=1, repair=False),
+                        item.case.case_id,
+                        body.dataset_version,
+                    )
+                )
+                for item in cases
             ],
         )
         approval_hash, signature = self._sign(actor, body, plan, binding)
@@ -323,7 +390,9 @@ class LiveScreeningService:
         timeout_seconds = prepared.plan.timeout_seconds_per_request
 
         def authorize(session):
-            _, current = self._binding(session, actor, body, body.expires_at, len(_RUN_CASES))
+            _, current = self._binding(
+                session, actor, body, body.expires_at, prepared.plan.maximum_requests
+            )
             if current != binding:
                 raise DomainError(
                     "LIVE_SCREENING_BINDING_CHANGED", "The approved run binding changed.", 409
@@ -368,10 +437,11 @@ class LiveScreeningService:
             if grant.integration != "groq":
                 require_allowance(grant, prepared.plan.model)
                 self.free.configure([grant])
+
             provider = _ScreeningProvider(adapter, self.capacity, prepared.plan)
+            cases = _screening_cases(prepared.plan.dataset_version)
             tasks = [
-                item.task.model_copy(update={"timeout_seconds": timeout_seconds})
-                for item in SCREENING_CASES
+                item.task.model_copy(update={"timeout_seconds": timeout_seconds}) for item in cases
             ]
 
             def build_report(scored):
@@ -389,7 +459,7 @@ class LiveScreeningService:
 
             scored = await score_screening_provider(
                 provider,
-                _RUN_CASES,
+                tuple(item.case for item in cases),
                 1,
                 response_for=provider.response_for,
                 record_usage=True,

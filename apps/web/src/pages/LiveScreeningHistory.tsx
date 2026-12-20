@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { maxLiveScreeningComparisonRuns } from '../state/screeningBenchmark'
+import { geminiJsonDiagnosticDataset, groqReasoningDiagnosticDataset, liveScreeningDataset, maxLiveScreeningComparisonRuns } from '../state/screeningBenchmark'
 import type { LiveScreeningRecord, LiveScreeningSummary } from '../state/screeningBenchmark'
 import { downloadBenchmark, quoteCsv } from './benchmarkExport'
 import { liveCandidates, percentile } from '../state/screeningRankings'
@@ -72,7 +72,7 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
     record.summary.dataset_version === records[0]?.summary.dataset_version &&
     record.summary.scoring_version === records[0]?.summary.scoring_version,
   )
-  const distinctModels = comparable && new Set(records.map(({ summary }) => JSON.stringify([summary.integration, summary.model]))).size > 1
+  const distinctModels = comparable && records[0]?.summary.dataset_version === liveScreeningDataset && new Set(records.map(({ summary }) => JSON.stringify([summary.integration, summary.model]))).size > 1
   const taskDefinitions = (comparable ? records.find(record => record.report) : records[0])?.report?.tasks ?? []
   const metrics = new Map(records.map(record => [record.summary.run_id, measurements(record)]))
   const metricRows: Array<[string, (record: LiveScreeningRecord) => ReactNode]> = [
@@ -146,6 +146,10 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
       {records.map(({ summary, report }) => <details key={summary.run_id}>
         <summary>{name(summary)} · {summary.dataset_version} · {summary.scoring_version}</summary>
         <p>{statusText[summary.status]} · {score(summary.quality_percent)}</p>
+        {summary.dataset_version === geminiJsonDiagnosticDataset &&
+          <p>Gemini structured JSON diagnostic. Results cover two cases and confer no routing eligibility.</p>}
+        {summary.dataset_version === groqReasoningDiagnosticDataset &&
+          <p>Groq low-reasoning diagnostic. Results cover one case and confer no routing eligibility.</p>}
         {report && <>
           <p>${report.plan.paid_ceiling_usd} paid ceiling · {report.plan.maximum_output_tokens_per_request} completion tokens per request</p>
           {report.tasks.map(task => <details key={task.id}>
@@ -155,6 +159,9 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
             {report.failure_categories[task.id] && <p>{report.failure_categories[task.id]?.replaceAll('_', ' ')}</p>}
             {report.result.tasks.find(item => item.task_id === task.id)?.attempts.map(attempt => <div key={attempt.repetition}>
               {attempt.result !== 'ok' && !report.failure_categories[task.id] && <p>{attempt.result.replaceAll('_', ' ')}</p>}
+              {attempt.result === 'response_format_invalid' &&
+                [...new Set(attempt.checks.filter(check => !check.passed).map(check => check.detail))]
+                  .filter(Boolean).map(detail => <p key={detail}>{detail}</p>)}
               {attempt.response !== null && <pre>{attempt.response}</pre>}
               <ul>{attempt.checks.map(check => <li key={check.name}>{check.name} · {check.passed ? 'Pass' : 'Fail'}</li>)}</ul>
             </div>)}

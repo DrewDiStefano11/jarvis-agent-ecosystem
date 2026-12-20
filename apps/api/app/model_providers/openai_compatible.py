@@ -79,6 +79,7 @@ class OpenAICompatibleProvider(ProviderBase):
         configuration_guard=None,
         groq_capacity=None,
         strict_screening: bool = False,
+        groq_low_reasoning: bool = False,
     ) -> None:
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ProviderConfigurationError("provider name must contain 1 to 120 characters")
@@ -145,6 +146,15 @@ class OpenAICompatibleProvider(ProviderBase):
             free_allowance is None or execution_mode != "free_only" or configuration_guard is None
         ):
             raise ProviderConfigurationError("screening requires a guarded free allowance")
+        if groq_low_reasoning and (
+            not strict_screening
+            or free_allowance is None
+            or free_allowance.integration != "groq"
+            or default_model != "openai/gpt-oss-120b"
+            or free_allowance.models != {default_model}
+        ):
+            raise ProviderConfigurationError("Groq low reasoning requires the exact guarded model")
+        self.groq_low_reasoning = groq_low_reasoning
         if isinstance(free_allowance, ManualOnlyAllowance) and not strict_screening:
             raise ProviderConfigurationError(
                 "This provider requires isolated manual test admission"
@@ -224,7 +234,9 @@ class OpenAICompatibleProvider(ProviderBase):
                 "provider configuration changed; reload current settings", provider=self.name
             )
 
-    async def execute(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
+    async def execute(
+        self, request: ModelExecutionRequest, *, required_free_requests: int = 1
+    ) -> ModelExecutionResponse:
         begin_native_request()
         groq = self.free_allowance is not None and self.free_allowance.integration == "groq"
         if groq and self.groq_capacity is None:
@@ -233,7 +245,7 @@ class OpenAICompatibleProvider(ProviderBase):
             )
         context = {"reserved": False, "settled": False, "id": uuid4().hex} if groq else None
         try:
-            return await self._execute(request, context)
+            return await self._execute(request, context, required_free_requests)
         except BaseException as error:
             if context is not None:
                 if context["reserved"] and not context["settled"]:
@@ -275,6 +287,8 @@ class OpenAICompatibleProvider(ProviderBase):
                 )
             payload.pop("max_tokens", None)
             payload["max_completion_tokens"] = request.max_output_tokens
+            if self.groq_low_reasoning:
+                payload["reasoning_effort"] = "low"
         if request.tools:
             payload["tools"] = [tool.wire_definition() for tool in request.tools]
         if (
@@ -298,7 +312,9 @@ class OpenAICompatibleProvider(ProviderBase):
                 payload["reasoning"] = {"effort": "none"}
         return payload
 
-    async def _execute(self, request, groq_context=None) -> ModelExecutionResponse:
+    async def _execute(
+        self, request, groq_context, required_free_requests
+    ) -> ModelExecutionResponse:
         self._require_current_configuration()
         request = ModelExecutionRequest.model_validate(request.model_dump())
         if groq_context is not None and request.max_output_tokens is None:
@@ -327,7 +343,9 @@ class OpenAICompatibleProvider(ProviderBase):
         )
         if verified and groq_context is None:
             assert self.free_capacity is not None and self.free_allowance is not None
-            self.free_capacity.reserve(self.free_allowance, model)
+            self.free_capacity.reserve(
+                self.free_allowance, model, required_requests=required_free_requests
+            )
         payload = self.completion_payload(request)
         if groq_context is not None:
             # UTF-8 bytes bound byte-level tokenization; retain conservative

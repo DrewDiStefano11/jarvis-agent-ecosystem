@@ -35,6 +35,7 @@ export interface ProviderConfiguration {
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
   credential_authenticated?: boolean | null; provider_key_usage_usd?: number | null
+  openrouter_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
 }
 export interface GroqSmokeResult {
   id: string; provider: 'groq'; model: string; dataset_version: string; task_id: string

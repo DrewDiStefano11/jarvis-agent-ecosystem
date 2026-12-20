@@ -45,6 +45,68 @@ it('reveals the exact request before asking for a separate execution action', as
   }
 })
 
+it.each([
+  {
+    integration: 'gemini', model: 'gemini-3.5-flash-lite', dataset: 'jarvis-gemini-json-diagnostic/1',
+    label: /Gemini structured JSON diagnostic/, count: 2, bound: /2 requests maximum/,
+    description: /Two-case diagnostic for coding and debugging/,
+  },
+  {
+    integration: 'groq', model: 'openai/gpt-oss-120b', dataset: 'jarvis-groq-low-reasoning/1',
+    label: /Groq low-reasoning diagnostic/, count: 1, bound: /1 request maximum/,
+    description: /One quota-reasoning case with low reasoning effort/,
+  },
+] as const)('requires a separate $integration diagnostic approval', async ({ integration, model, dataset, label, count, bound, description }) => {
+  const profile: ProviderProfile = {
+    provider_name: integration, integration, selected_model: model,
+    priority: 50, model_assignments: {}, enabled: false, revision: 3,
+    credential_configured: true, credential_evidence_matches: false, state: 'disabled',
+  }
+  const evidence = { provider: integration, integration, models: [model] }
+  const props = {
+    profiles: [profile, { ...profile, provider_name: 'other', selected_model: 'other' }],
+    prepare: vi.fn().mockResolvedValue(undefined),
+    execute: vi.fn().mockResolvedValue('completed'), discard: vi.fn(),
+  }
+  const proposal: LiveScreeningApprovalProposal = {
+    plan_hash: 'diagnostic-plan-hash',
+    plan: {
+      run_id: 'diagnostic-sample', provider_name: integration, model,
+      endpoint: 'https://example.invalid/chat/completions', expires_at: '2099-12-17T18:01:00Z',
+      dataset_version: dataset, scoring_version: 'deterministic/2',
+      maximum_requests: count, maximum_output_tokens_per_request: 256, timeout_seconds_per_request: 30,
+      concurrency: 1, paid_ceiling_usd: 0, requests: Array.from({ length: count }, () => ({ model })),
+    },
+  }
+  const { rerender } = render(<LiveScreeningApproval {...props} proposal={null} />)
+  const selector = screen.getByLabelText('Saved provider and model')
+  fireEvent.change(selector, { target: { value: 'other' } })
+  expect(screen.queryByLabelText(label)).not.toBeInTheDocument()
+  fireEvent.change(selector, { target: { value: integration } })
+  const toggle = screen.getByRole('checkbox', { name: label })
+  expect(toggle).not.toBeChecked()
+  fireEvent.click(toggle)
+  const fileText = vi.spyOn(File.prototype, 'text').mockResolvedValue(JSON.stringify(evidence))
+  try {
+    await userEvent.upload(screen.getByLabelText('Verified free-tier evidence (JSON)'),
+      new File([JSON.stringify(evidence)], 'evidence.json', { type: 'application/json' }))
+    fireEvent.submit(screen.getByRole('button', { name: 'Prepare live screening plan' }).closest('form')!)
+    await waitFor(() => expect(props.prepare).toHaveBeenCalledWith(expect.objectContaining({
+      dataset_version: dataset,
+    })))
+    expect(props.execute).not.toHaveBeenCalled()
+    rerender(<LiveScreeningApproval {...props} proposal={proposal} />)
+    expect(screen.getByText(bound)).toBeInTheDocument()
+    expect(screen.getByText(description)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and run exact plan' }))
+    await waitFor(() => expect(props.execute).toHaveBeenCalledWith('diagnostic-plan-hash', expect.objectContaining({
+      dataset_version: dataset,
+    })))
+  } finally {
+    fileText.mockRestore()
+  }
+})
+
 it('reviews a single prompt, then displays the response and usage', async () => {
   const profile: ProviderProfile = {
     provider_name: 'gemini', integration: 'gemini', selected_model: 'sample',
