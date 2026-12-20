@@ -84,6 +84,7 @@ class OperatingRuntimeGrants:
                 "runtime.heartbeat",
                 "workspace.reserve",
                 *(("source.validate",) if approval.policy.source_validation is not None else ()),
+                *(("github.draft",) if approval.policy.draft_publication is not None else ()),
             ),
             lifetime_seconds=limits.lifetime_seconds,
             maximum_renewals=limits.maximum_renewals,
