@@ -79,6 +79,7 @@ class OpenAICompatibleProvider(ProviderBase):
         configuration_guard=None,
         groq_capacity=None,
         strict_screening: bool = False,
+        groq_low_reasoning: bool = False,
     ) -> None:
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ProviderConfigurationError("provider name must contain 1 to 120 characters")
@@ -145,6 +146,15 @@ class OpenAICompatibleProvider(ProviderBase):
             free_allowance is None or execution_mode != "free_only" or configuration_guard is None
         ):
             raise ProviderConfigurationError("screening requires a guarded free allowance")
+        if groq_low_reasoning and (
+            not strict_screening
+            or free_allowance is None
+            or free_allowance.integration != "groq"
+            or default_model != "openai/gpt-oss-120b"
+            or free_allowance.models != {default_model}
+        ):
+            raise ProviderConfigurationError("Groq low reasoning requires the exact guarded model")
+        self.groq_low_reasoning = groq_low_reasoning
         if isinstance(free_allowance, ManualOnlyAllowance) and not strict_screening:
             raise ProviderConfigurationError(
                 "This provider requires isolated manual test admission"
@@ -277,6 +287,8 @@ class OpenAICompatibleProvider(ProviderBase):
                 )
             payload.pop("max_tokens", None)
             payload["max_completion_tokens"] = request.max_output_tokens
+            if self.groq_low_reasoning:
+                payload["reasoning_effort"] = "low"
         if request.tools:
             payload["tools"] = [tool.wire_definition() for tool in request.tools]
         if (

@@ -99,11 +99,14 @@ export interface LiveScreeningApprovalProposal {
   plan_hash: string
 }
 
+export const liveScreeningDataset = 'jarvis-screening/1'
 export const geminiJsonDiagnosticDataset = 'jarvis-gemini-json-diagnostic/1'
 export const geminiJsonDiagnosticModel = 'gemini-3.5-flash-lite'
+export const groqReasoningDiagnosticDataset = 'jarvis-groq-low-reasoning/1'
+export const groqReasoningDiagnosticModel = 'openai/gpt-oss-120b'
 
 export interface LiveScreeningEvidenceInput {
-  dataset_version?: typeof geminiJsonDiagnosticDataset
+  dataset_version?: typeof geminiJsonDiagnosticDataset | typeof groqReasoningDiagnosticDataset
   provider_name: string
   expected_revision: number
   evidence: Record<string, unknown>

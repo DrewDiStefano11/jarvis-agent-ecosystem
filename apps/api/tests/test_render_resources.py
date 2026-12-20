@@ -650,6 +650,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
     hosted, monkeypatch, integration, model, endpoint
 ):
     from app.model_evaluation.screening_cases import SCREENING_CASES
+    from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC
 
     core, portal, _ = hosted
     monkeypatch.setattr(core.state.model_router.capacity, "resources", lambda: True)
@@ -699,6 +700,8 @@ async def test_gated_standard_suite_through_hosted_adapters(
             )
         if integration == "groq" and body.get("response_format", {}).get("type") == "json_schema":
             return response(outgoing, '{"ok":true}')
+        if integration == "groq" and body.get("reasoning_effort") == "low":
+            return response(outgoing, answers[2])
         assert outgoing.extensions["timeout"]["read"] == 30
         index = len(calls) - (2 if integration == "groq" else 1)
         if integration == "gemini" and index == 5:
@@ -768,6 +771,29 @@ async def test_gated_standard_suite_through_hosted_adapters(
         if integration == "groq":
             missing = await client.post(benchmark + "/prepare", headers=AUTH, json=body)
             assert missing.json()["error"]["code"] == "GROQ_CAPACITY_UNINITIALIZED"
+            diagnostic_without_acceptance = await client.post(
+                benchmark + "/prepare",
+                headers=AUTH,
+                json={**body, "dataset_version": GROQ_REASONING_DIAGNOSTIC},
+            )
+            assert (
+                diagnostic_without_acceptance.json()["error"]["code"]
+                == "GROQ_CAPACITY_UNINITIALIZED"
+            )
+            wrong_diagnostic_model = await client.post(
+                benchmark + "/prepare",
+                headers=AUTH,
+                json={
+                    **body,
+                    "dataset_version": GROQ_REASONING_DIAGNOSTIC,
+                    "evidence": {**evidence, "models": ["openai/gpt-oss-20b"]},
+                },
+            )
+            assert (
+                wrong_diagnostic_model.json()["error"]["code"]
+                == "LIVE_SCREENING_DIAGNOSTIC_MODEL_UNSUPPORTED"
+            )
+            assert calls == []
             smoke = await client.post(
                 BASE + "/groq/acceptance/prepare",
                 headers=AUTH,
@@ -900,6 +926,49 @@ async def test_gated_standard_suite_through_hosted_adapters(
         ).status_code == 409
         assert len(calls) == before + 5
 
+        if integration == "groq":
+            diagnostic_body = {**body, "dataset_version": GROQ_REASONING_DIAGNOSTIC}
+            prepared_diagnostic = await client.post(
+                benchmark + "/prepare", headers=AUTH, json=diagnostic_body
+            )
+            assert prepared_diagnostic.status_code == 200, prepared_diagnostic.text
+            proposal_diagnostic = prepared_diagnostic.json()["data"]
+            diagnostic_plan = proposal_diagnostic["plan"]
+            [diagnostic_payload] = diagnostic_plan["requests"]
+            assert diagnostic_plan["dataset_version"] == GROQ_REASONING_DIAGNOSTIC
+            assert diagnostic_plan["maximum_requests"] == 1
+            assert diagnostic_plan["paid_ceiling_usd"] == plan["paid_ceiling_usd"] == 0
+            assert diagnostic_payload == {**plan["requests"][2], "reasoning_effort": "low"}
+            diagnostic_approval = {
+                **diagnostic_body,
+                "run_id": diagnostic_plan["run_id"],
+                "expires_at": diagnostic_plan["expires_at"],
+                "expected_plan_hash": proposal_diagnostic["plan_hash"],
+                "plan_signature": proposal_diagnostic["plan_signature"],
+                "confirmation": approval["confirmation"],
+            }
+            swapped = await client.post(
+                benchmark + "/execute",
+                headers=AUTH,
+                json={**diagnostic_approval, "dataset_version": "jarvis-screening/1"},
+            )
+            assert swapped.json()["error"]["code"] == "LIVE_SCREENING_APPROVAL_MISMATCH"
+            assert len(calls) == before + 5
+            diagnosed = await client.post(
+                benchmark + "/execute", headers=AUTH, json=diagnostic_approval
+            )
+            assert diagnosed.status_code == 200, diagnosed.text
+            assert len(calls) == before + 6 and calls[-1] == diagnostic_payload
+            diagnostic_result = diagnosed.json()["data"]["result"]
+            assert diagnostic_result["quality_percent"] == 100
+            assert [task["task_id"] for task in diagnostic_result["tasks"]] == [
+                "reasoning-quota-001"
+            ]
+            replayed = await client.post(
+                benchmark + "/execute", headers=AUTH, json=diagnostic_approval
+            )
+            assert replayed.status_code == 409 and len(calls) == before + 6
+
         if integration == "gemini":
             from app.model_evaluation import live_screening
 
@@ -980,14 +1049,18 @@ async def test_gated_standard_suite_through_hosted_adapters(
         partial = next_run.json()["data"]
         assert partial["result"]["quality_percent"] is None
         history = (await client.get(benchmark + "/runs", headers=AUTH)).json()["data"]
-        assert [run["status"] for run in history] == (
-            ["partial", "partial", "completed"]
-            if integration == "gemini"
-            else ["partial", "completed"]
+        expected_statuses = {
+            "gemini": ["partial", "partial", "completed"],
+            "groq": ["partial", "completed", "completed"],
+        }
+        assert [run["status"] for run in history] == expected_statuses.get(
+            integration, ["partial", "completed"]
         )
+        if integration == "groq":
+            assert history[1]["dataset_version"] == GROQ_REASONING_DIAGNOSTIC
         assert history[0]["quality_percent"] is None
         assert partial["result"]["failed_responses"] == 5
-        assert len(calls) == before + (7 if integration == "gemini" else 6)
+        assert len(calls) == before + (7 if integration in {"gemini", "groq"} else 6)
         first_failure = partial["result"]["tasks"][0]["attempts"][0]
         if integration == "gemini":
             assert partial["plan"]["timeout_seconds_per_request"] == 5
@@ -1062,7 +1135,7 @@ async def test_gated_standard_suite_through_hosted_adapters(
             },
         )
         assert revoked.json()["error"]["code"] == "LIVE_SCREENING_BINDING_CHANGED"
-        assert len(calls) == before + (7 if integration == "gemini" else 6)
+        assert len(calls) == before + (7 if integration in {"gemini", "groq"} else 6)
         assert not core.state.settings.verified_cloud_execution_allowed
 
 

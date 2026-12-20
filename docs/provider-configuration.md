@@ -369,6 +369,13 @@ The same strict parser and private checks score the returned answers. Its
 results appear in live history and carry no qualification or routing authority.
 [Gemini structured output](https://aistudio.google.com/docs/openai#structured-output)
 
+For `openai/gpt-oss-120b`, the optional one-case low-reasoning diagnostic
+repeats the quota calculation with `reasoning_effort` set to `low`. It keeps
+the same prompt, 256-token cap and scoring checks. It requires an initialized
+Groq quota ledger and its own exact approval. The result remains separate from
+the five-case screening used in role rankings.
+[Groq reasoning settings](https://console.groq.com/docs/reasoning)
+
 See the [December 19 remote provider verification](provider-verification-20261219.md)
 for public catalog checks, account-specific blockers and bounded live model evidence.
 
