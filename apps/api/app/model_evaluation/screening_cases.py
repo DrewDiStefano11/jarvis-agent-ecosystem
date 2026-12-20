@@ -94,6 +94,8 @@ class ScreeningExpectation(Expectation):
                 content, object_pairs_hook=_strict_pairs, parse_constant=_forbid_json_constant
             )
         except (ValueError, RecursionError):
+            if content.lstrip().startswith(("```", "~~~")):
+                return ExpectationOutcome(False, "Return bare JSON without Markdown code fences.")
             return ExpectationOutcome(False, "Expected a JSON object without duplicate fields.")
         if not isinstance(answer, dict) or set(answer) != set(self.keys):
             return ExpectationOutcome(

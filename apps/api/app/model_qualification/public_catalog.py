@@ -167,26 +167,34 @@ def read_snapshot(path: Path) -> dict:
     return snapshot["providers"]
 
 
-async def collect(previous: dict) -> dict:
+async def collect(previous_snapshots: list[dict]) -> dict:
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
         observations = await asyncio.gather(*(observe(client, name) for name in ENDPOINTS))
     providers = dict(zip(ENDPOINTS, observations, strict=True))
-    return {
-        "format": FORMAT,
-        "providers": providers,
-        "changes": {
-            name: compare(old, current) if isinstance(old := previous.get(name), dict) else None
-            for name, current in providers.items()
-        },
-    }
+    changes = dict.fromkeys(providers)
+    for name, current in providers.items():
+        for snapshot in previous_snapshots:
+            previous = snapshot.get(name)
+            if isinstance(previous, dict):
+                change = compare(previous, current)
+                if change is not None:
+                    changes[name] = change
+                    break
+    return {"format": FORMAT, "providers": providers, "changes": changes}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--previous", type=Path, help="Compare with a retained catalog snapshot.")
+    parser.add_argument(
+        "--previous",
+        action="append",
+        default=[],
+        type=Path,
+        help="Compare with retained catalog snapshots. Repeat in newest-first order.",
+    )
     args = parser.parse_args()
     try:
-        previous = read_snapshot(args.previous) if args.previous else {}
+        previous = [read_snapshot(path) for path in args.previous]
         result = asyncio.run(collect(previous))
     except (ValueError, OSError, RecursionError):
         parser.error("could not read or validate the previous snapshot")

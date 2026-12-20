@@ -84,3 +84,29 @@ it('compares four matching saved runs across providers and rejects mismatched sc
   expect(screen.queryByRole('table', { name: 'Live benchmark measurements' })).not.toBeInTheDocument()
   expect(screen.getByText(/Matching dataset and scoring versions/)).toBeInTheDocument()
 })
+
+it('shows the saved JSON format diagnostic once for an unsuccessful case', () => {
+  const detail = 'Return bare JSON without Markdown code fences.'
+  const invalid: NonNullable<LiveScreeningRecord['report']> = {
+    ...report,
+    result: {
+      ...report.result, quality_percent: 0,
+      tasks: [{
+        task_id: 'coding-one', quality_percent: 0,
+        attempts: [{
+          repetition: 1, result: 'response_format_invalid', response: 'fenced output',
+          latency_ms: 23, input_tokens: 20, output_tokens: 5, checks: [
+            { name: 'Exact JSON fields', passed: false, detail },
+            { name: 'Bounded', passed: false, detail },
+          ],
+        }],
+      }],
+    },
+  }
+  render(<LiveScreeningHistory runs={[complete]} records={[{ summary: { ...complete, quality_percent: 0 }, report: invalid }]}
+    refresh={vi.fn()} open={vi.fn()} />)
+  fireEvent.click(screen.getByText('groq / sample · jarvis-screening/1 · deterministic/1'))
+  fireEvent.click(screen.getByText('Clamp expression', { selector: 'summary' }))
+  expect(screen.getByText(detail)).toBeVisible()
+  expect(screen.getByText('response format invalid')).toBeVisible()
+})

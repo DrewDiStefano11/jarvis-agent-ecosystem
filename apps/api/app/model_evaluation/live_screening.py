@@ -28,7 +28,8 @@ from app.model_providers.security import redact_secrets
 from app.models.ai_capacity import request_quota_units
 from app.models.screening_benchmark import (
     GEMINI_JSON_DIAGNOSTIC,
-    GEMINI_JSON_DIAGNOSTIC_MODEL,
+    GROQ_REASONING_DIAGNOSTIC,
+    LIVE_DIAGNOSTICS,
     LiveScreeningPlan,
     LiveScreeningResult,
     ManualModelTestPlan,
@@ -58,6 +59,8 @@ def _screening_cases(dataset_version):
         return tuple(
             item for item in SCREENING_CASES if item.case.case_id in _DIAGNOSTIC_ANSWER_FIELDS
         )
+    if dataset_version == GROQ_REASONING_DIAGNOSTIC:
+        return tuple(item for item in SCREENING_CASES if item.case.case_id == "reasoning-quota-001")
     return SCREENING_CASES
 
 
@@ -269,7 +272,7 @@ class LiveScreeningService:
         except DomainError:
             return False
 
-    def _adapter(self, actor, body, expires_at, request_count, *, prompt=None, structured=False):
+    def _adapter(self, actor, body, expires_at, request_count, *, prompt=None, dataset=None):
         with self.configuration.repository.sessions() as session:
             key, binding = self._binding(session, actor, body, expires_at, request_count)
             if prompt is not None:
@@ -279,7 +282,7 @@ class LiveScreeningService:
         base_url = compatible_endpoint(grant)
         timeout_seconds = self.app.state.settings.resources_screening_timeout_seconds
         capabilities = {ModelCapability.CHAT, ModelCapability.TEXT_GENERATION}
-        if structured:
+        if dataset == GEMINI_JSON_DIAGNOSTIC:
             capabilities.add(ModelCapability.STRUCTURED_OUTPUT)
         adapter = OpenAICompatibleProvider(
             name=grant.provider,
@@ -296,22 +299,24 @@ class LiveScreeningService:
                 actor, body, expires_at, binding, request_count, prompt=prompt
             ),
             strict_screening=True,
+            groq_low_reasoning=dataset == GROQ_REASONING_DIAGNOSTIC,
         )
         return adapter, binding
 
     def _prepare(self, actor, body, run_id, expires_at):
-        diagnostic = body.dataset_version == GEMINI_JSON_DIAGNOSTIC
+        diagnostic = LIVE_DIAGNOSTICS.get(body.dataset_version)
         if diagnostic and (
-            body.evidence.integration != "gemini"
-            or body.evidence.models != {GEMINI_JSON_DIAGNOSTIC_MODEL}
+            body.evidence.integration != diagnostic[0] or body.evidence.models != {diagnostic[1]}
         ):
             raise DomainError(
                 "LIVE_SCREENING_DIAGNOSTIC_MODEL_UNSUPPORTED",
-                "Choose the exact supported Gemini model for this diagnostic.",
+                "Choose the exact supported provider and model for this diagnostic.",
                 422,
             )
         cases = _screening_cases(body.dataset_version)
-        adapter, binding = self._adapter(actor, body, expires_at, len(cases), structured=diagnostic)
+        adapter, binding = self._adapter(
+            actor, body, expires_at, len(cases), dataset=body.dataset_version
+        )
         plan = LiveScreeningPlan(
             run_id=run_id,
             provider_name=body.provider_name,

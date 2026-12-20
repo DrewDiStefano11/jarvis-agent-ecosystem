@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
-import { geminiJsonDiagnosticDataset, geminiJsonDiagnosticModel, maxLiveScreeningComparisonRuns } from '../state/screeningBenchmark'
+import { geminiJsonDiagnosticDataset, geminiJsonDiagnosticModel, groqReasoningDiagnosticDataset, groqReasoningDiagnosticModel, maxLiveScreeningComparisonRuns } from '../state/screeningBenchmark'
 import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, ManualModelTestProposal, ManualModelTestResult } from '../state/screeningBenchmark'
 import type { ProviderProfile } from '../state/useProviderConfigurationState'
 
@@ -56,7 +56,13 @@ export function LiveScreeningApproval(props: ApprovalProps) {
   const chosenProfiles = eligible.filter(profile => shortlist.includes(profileKey(profile)))
   const options = !manual && chosenProfiles.length ? chosenProfiles : eligible
   const selected = options.find(profile => profile.provider_name === selection)
-  const offersDiagnostic = !manual && selected?.integration === 'gemini' && selected.selected_model === geminiJsonDiagnosticModel
+  let diagnostic: LiveScreeningEvidenceInput['dataset_version']
+  if (!manual && selected?.integration === 'gemini' && selected.selected_model === geminiJsonDiagnosticModel) {
+    diagnostic = geminiJsonDiagnosticDataset
+  }
+  if (!manual && selected?.integration === 'groq' && selected.selected_model === groqReasoningDiagnosticModel) {
+    diagnostic = groqReasoningDiagnosticDataset
+  }
 
   function resetPlan() {
     discard()
@@ -115,8 +121,7 @@ export function LiveScreeningApproval(props: ApprovalProps) {
     return {
       provider_name: selected.provider_name, expected_revision: selected.revision, evidence, paid_ceiling_usd: 0,
       ...(selected.integration === 'openrouter' ? { openrouter_byok_disabled: true as const } : {}),
-      ...(offersDiagnostic && fields.get('gemini_json_diagnostic') === 'on'
-        ? { dataset_version: geminiJsonDiagnosticDataset } : {}),
+      ...(diagnostic && fields.get('diagnostic') === 'on' ? { dataset_version: diagnostic } : {}),
     }
   }
 
@@ -211,9 +216,11 @@ export function LiveScreeningApproval(props: ApprovalProps) {
         </p>}
         {selected?.integration === 'cohere' && <p>Use a confirmed free Cohere trial or evaluation key.</p>}
         {selected?.integration === 'aihubmix' && <p>Use a free trial model with key fallback and model mapping disabled. Enter the remaining weighted quota and the selected model’s request weight.</p>}
-        {offersDiagnostic && <label key={profileKey(selected)}>
-          <input type="checkbox" name="gemini_json_diagnostic" disabled={phase !== null} onChange={resetPlan} />
-          Gemini structured JSON diagnostic (two cases)
+        {selected && diagnostic && <label key={profileKey(selected)}>
+          <input type="checkbox" name="diagnostic" disabled={phase !== null} onChange={resetPlan} />
+          {diagnostic === geminiJsonDiagnosticDataset
+            ? 'Gemini structured JSON diagnostic (two cases)'
+            : 'Groq low-reasoning diagnostic (one case)'}
         </label>}
         {manual && <label>Test prompt
           <textarea name="prompt" required maxLength={2000} disabled={phase !== null} onChange={resetPlan} />
@@ -227,6 +234,8 @@ export function LiveScreeningApproval(props: ApprovalProps) {
       <p>{proposal.plan.model}{'requests' in proposal.plan && ` · ${proposal.plan.dataset_version} · ${proposal.plan.scoring_version}`}</p>
       {'requests' in proposal.plan && proposal.plan.dataset_version === geminiJsonDiagnosticDataset &&
         <p>Two-case diagnostic for coding and debugging. Results appear under a separate dataset.</p>}
+      {'requests' in proposal.plan && proposal.plan.dataset_version === groqReasoningDiagnosticDataset &&
+        <p>One quota-reasoning case with low reasoning effort. Results appear under a separate dataset.</p>}
       <p>{proposal.plan.maximum_requests} {proposal.plan.maximum_requests === 1 ? 'request' : 'requests'} maximum · {proposal.plan.maximum_output_tokens_per_request} completion tokens per request · ${proposal.plan.paid_ceiling_usd} paid ceiling</p>
       <p>{proposal.plan.timeout_seconds_per_request} seconds per request · {proposal.plan.concurrency} concurrent request · expires <time dateTime={proposal.plan.expires_at}>{new Date(proposal.plan.expires_at).toLocaleString()}</time></p>
       <p><code>{proposal.plan.endpoint}</code></p>

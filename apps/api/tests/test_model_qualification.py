@@ -178,6 +178,39 @@ async def persona_profile(name: str, **kwargs) -> ModelProfile:
     return profiles[0]
 
 
+async def test_single_qualification_honors_smaller_invocation_call_budget() -> None:
+    profile = await profile_for(
+        {},
+        roles=["planner"],
+        bounds=QualificationBounds(max_calls_per_model=8, max_total_calls=1),
+    )
+
+    assert profile.run["total_calls"] == 1
+    assert profile.run["stopped_early"] == "call_budget_exceeded"
+    assert profile.roles["planner"].qualification == QualificationLevel.NOT_EVALUATED.value
+
+
+async def test_fixture_models_share_one_invocation_call_budget() -> None:
+    profiles = await run_fixture_qualification(
+        personas=(
+            "fixture-model/qualified",
+            "fixture-model/conditional",
+            "fixture-model/unqualified",
+        ),
+        roles=["planner", "coding"],
+        bounds=QualificationBounds(max_roles=1, max_calls_per_model=2, max_total_calls=3),
+        evaluated_at=STAMP,
+    )
+
+    assert [p.run.get("total_calls", 0) for p in profiles] == [2, 1, 0]
+    skipped = profiles[-1]
+    assert skipped.inference_mode == FIXTURE_MODE
+    assert skipped.status == "unavailable"
+    assert set(skipped.roles) == {"planner"}
+    assert skipped.roles["planner"].qualification == QualificationLevel.NOT_EVALUATED.value
+    assert "max_total_calls exhausted" in skipped.run["unavailable_reason"]
+
+
 def level_of(profile: ModelProfile, role: str) -> str:
     return profile.roles[role].qualification
 
