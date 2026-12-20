@@ -310,6 +310,7 @@ def unavailable_profile(
     evaluation_suite_digest: str,
     repo_sha: str = "unknown",
     reason: str,
+    inference_mode: str = INSTALLED_LOCAL_MODE,
 ) -> ModelProfile:
     """A profile for a run that never reached a model (never a quality verdict)."""
     assessments: dict[QualificationRole, RoleAssessment] = {}
@@ -330,16 +331,17 @@ def unavailable_profile(
             operational={},
             failure_codes={},
         )
+    mode_label = "fixture" if inference_mode == FIXTURE_MODE else "installed-local"
     return build_profile(
         provider=provider,
         model=model,
-        inference_mode=INSTALLED_LOCAL_MODE,
+        inference_mode=inference_mode,
         assessments=assessments,
         evaluated_at=evaluated_at,
         evaluation_suite_digest=evaluation_suite_digest,
         repo_sha=repo_sha,
         run={"unavailable_reason": reason},
-        warnings=(f"installed-local qualification unavailable: {reason}",),
+        warnings=(f"{mode_label} qualification unavailable: {reason}",),
     )
 
 

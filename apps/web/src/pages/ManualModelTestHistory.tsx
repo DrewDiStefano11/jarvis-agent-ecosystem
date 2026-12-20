@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { ManualModelTestSummary } from '../state/screeningBenchmark'
+import { downloadBenchmark } from './benchmarkExport'
 
 const statuses: Record<ManualModelTestSummary['status'], string> = {
   running: 'Running',
@@ -29,11 +30,37 @@ export function ManualModelTestHistory({ runs, refresh }: {
     }
   }
 
+  function exportMeasurements() {
+    if (!runs?.length) return
+    const evidence = runs.map(({ run_id, provider_name, integration, model, started_at, finished_at, status, measurement }) => ({
+      run_id,
+      provider_name,
+      integration,
+      model,
+      started_at,
+      finished_at,
+      status,
+      measurement: measurement && {
+        latency_ms: measurement.latency_ms,
+        input_tokens: measurement.input_tokens,
+        output_tokens: measurement.output_tokens,
+        usage_quality: measurement.usage_quality,
+        error_category: measurement.error_category,
+      },
+    }))
+    downloadBenchmark(
+      'jarvis-manual-model-tests.json',
+      'application/json',
+      JSON.stringify({ schema_version: 1, runs: evidence }, null, 2),
+    )
+  }
+
   return <section className="panel" aria-label="Manual model test history">
     <h2>Manual model test history</h2>
     <button type="button" disabled={busy} onClick={() => void load()}>{runs ? 'Refresh manual tests' : 'Load manual tests'}</button>
     {error && <p role="alert">Manual model test history could not be loaded.</p>}
     {runs?.length === 0 && <p>No saved manual model tests.</p>}
+    {!!runs?.length && <button type="button" onClick={exportMeasurements}>Export manual tests JSON</button>}
     {!!runs?.length && <div className="res-screening-scroll">
       <table className="res-screening-table">
         <caption>Recent manual test measurements</caption>

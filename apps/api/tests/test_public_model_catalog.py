@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+from app.model_qualification import public_catalog
 from app.model_qualification.public_catalog import ENDPOINTS, compare, observe
 
 
@@ -123,3 +124,31 @@ def test_drift_tracks_exact_candidate_identity_and_advertised_metadata():
         "metadata_changed": ["a/same:free"],
     }
     assert compare(old, {**new, "endpoint": ENDPOINTS["openrouter"]}) is None
+
+
+async def test_catalog_drift_uses_most_recent_success_per_provider(monkeypatch):
+    def observation(provider, *ids):
+        return {
+            "endpoint": ENDPOINTS[provider],
+            "status": "ok",
+            "candidates": [{"id": model_id} for model_id in ids],
+        }
+
+    newest = {
+        "kilo": {"endpoint": ENDPOINTS["kilo"], "status": "rate_limited"},
+        "openrouter": observation("openrouter", "example/recent:free"),
+    }
+    older = {
+        "kilo": observation("kilo", "example/retired:free"),
+        "openrouter": observation("openrouter", "example/obsolete:free"),
+    }
+
+    async def recovered(_client, name):
+        return observation(name, "example/current:free")
+
+    monkeypatch.setattr(public_catalog, "observe", recovered)
+    report = await public_catalog.collect([newest, older])
+    changes = report["changes"]
+    assert changes["kilo"]["no_longer_candidates"] == ["example/retired:free"]
+    assert changes["openrouter"]["no_longer_candidates"] == ["example/recent:free"]
+    assert all(change["new_candidates"] == ["example/current:free"] for change in changes.values())

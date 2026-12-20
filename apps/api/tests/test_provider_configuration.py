@@ -421,18 +421,25 @@ def test_aggregate_startup_bounds_reject_a_save_without_losing_prior_profiles(
 
 
 @pytest.mark.parametrize(
-    ("integration", "model", "endpoint"),
+    ("integration", "model", "catalog_id", "endpoint"),
     [
-        ("groq", "vendor/model", "https://api.groq.com/openai/v1/models"),
+        ("groq", "vendor/model", "vendor/model", "https://api.groq.com/openai/v1/models"),
         (
             "gemini",
             "gemini-fixture",
+            "models/gemini-fixture",
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        ),
+        (
+            "gemini",
+            "models/gemini-fixture",
+            "models/gemini-fixture",
             "https://generativelanguage.googleapis.com/v1beta/openai/models",
         ),
     ],
 )
 async def test_metadata_check_is_audited_bounded_and_does_not_activate(
-    profile_app, integration, model, endpoint
+    profile_app, integration, model, catalog_id, endpoint
 ):
     import httpx
 
@@ -449,7 +456,7 @@ async def test_metadata_check_is_audited_bounded_and_does_not_activate(
     def respond(request):
         calls.append((request.method, str(request.url)))
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
-        return httpx.Response(200, json={"data": [{"id": model}]})
+        return httpx.Response(200, json={"data": [{"id": catalog_id}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         result = await check_profile_metadata(service, actor, integration, 1, client=client)
@@ -457,7 +464,7 @@ async def test_metadata_check_is_audited_bounded_and_does_not_activate(
             await check_profile_metadata(service, actor, integration, 2, client=client)
     assert changed.value.code == "MODEL_CONFIGURATION_CHANGED"
     assert calls == [("GET", endpoint)]
-    assert result.models == [model]
+    assert result.models == [model.removeprefix("models/")]
     assert result.state == "catalog_confirmed" and result.exact_model_available is True
     assert not app.state.settings.verified_cloud_execution_allowed
     assert SECRET not in result.model_dump_json()
@@ -474,16 +481,65 @@ async def test_metadata_check_is_audited_bounded_and_does_not_activate(
 
 
 @pytest.mark.parametrize(
-    ("key_status", "model_status", "state", "authenticated", "model_available"),
+    (
+        "key_status",
+        "model_status",
+        "state",
+        "authenticated",
+        "model_available",
+        "quota",
+        "expected_remaining",
+    ),
     [
-        (200, 200, "catalog_confirmed", True, True),
-        (200, 404, "catalog_confirmed", True, False),
-        (200, 429, "rate_limited", True, None),
-        (401, None, "authentication_failed", False, None),
+        (
+            200,
+            200,
+            "catalog_confirmed",
+            True,
+            True,
+            {"used": 13, "limit": 50, "remaining": 37, "private": SECRET},
+            37,
+        ),
+        (
+            200,
+            404,
+            "catalog_confirmed",
+            True,
+            False,
+            {"used": 52, "limit": 50, "remaining": 0},
+            0,
+        ),
+        (
+            200,
+            429,
+            "rate_limited",
+            True,
+            None,
+            {"used": 13, "limit": 50, "remaining": 38},
+            None,
+        ),
+        (200, 200, "catalog_confirmed", True, True, None, None),
+        (
+            200,
+            200,
+            "catalog_confirmed",
+            True,
+            True,
+            {"used": False, "limit": 50, "remaining": 50},
+            None,
+        ),
+        (401, None, "authentication_failed", False, None, None, None),
     ],
 )
 async def test_openrouter_checks_current_key_and_exact_model_separately(
-    profile_app, key_status, model_status, state, authenticated, model_available
+    profile_app,
+    key_status,
+    model_status,
+    state,
+    authenticated,
+    model_available,
+    quota,
+    expected_remaining,
 ):
     import httpx
 
@@ -504,7 +560,14 @@ async def test_openrouter_checks_current_key_and_exact_model_separately(
         if request.url.path == "/api/v1/key":
             return httpx.Response(
                 key_status,
-                json={"data": {"is_free_tier": True, "usage": 0.125, "label": SECRET}},
+                json={
+                    "data": {
+                        "is_free_tier": True,
+                        "usage": 0.125,
+                        "label": SECRET,
+                        "free_model_daily_requests": quota,
+                    }
+                },
             )
         assert request.url.path == f"/api/v1/model/{model}"
         assert model_status is not None
@@ -517,8 +580,67 @@ async def test_openrouter_checks_current_key_and_exact_model_separately(
     assert result.credential_authenticated is authenticated
     assert result.exact_model_available is model_available
     assert result.provider_key_usage_usd == (0.125 if authenticated else None)
+    with service.repository.sessions() as session:
+        audit = session.scalars(
+            select(AuditEventRow).where(
+                AuditEventRow.event_type == "model.provider.metadata_completed"
+            )
+        ).one()
+        audited_quota = audit.payload["payload"].get("openRouterDailyQuota")
+        assert SECRET not in str(audit.payload)
+    if expected_remaining is None:
+        assert result.openrouter_daily_quota is None
+        assert audited_quota is None
+    else:
+        assert result.openrouter_daily_quota.limit == 50
+        assert result.openrouter_daily_quota.remaining == expected_remaining
+        assert result.openrouter_daily_quota.observed_at.utcoffset().total_seconds() == 0
+        assert audited_quota == result.openrouter_daily_quota.model_dump(mode="json")
     assert SECRET not in result.model_dump_json()
     assert not app.state.settings.verified_cloud_execution_allowed
+
+
+async def test_openrouter_key_quota_survives_model_lookup_timeout(profile_app, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from app.provider_configuration import metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    service.save(
+        actor,
+        draft(
+            provider_name="openrouter", integration="openrouter", selected_model="vendor/model:free"
+        ),
+    )
+    monkeypatch.setattr(metadata, "_METADATA_TIMEOUT_SECONDS", 0.5)
+    paths = []
+
+    async def respond(request):
+        paths.append(request.url.path)
+        if request.url.path == "/api/v1/key":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "is_free_tier": True,
+                        "free_model_daily_requests": {"used": 13, "limit": 50, "remaining": 37},
+                    }
+                },
+            )
+        await asyncio.Event().wait()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await metadata.check_profile_metadata(
+            service, actor, "openrouter", 1, client=client
+        )
+    assert paths == ["/api/v1/key", "/api/v1/model/vendor/model:free"]
+    assert result.state == "unavailable"
+    assert result.exact_model_available is None
+    assert result.credential_authenticated is True
+    assert result.openrouter_daily_quota.remaining == 37
 
 
 async def test_openrouter_discovers_free_variants_without_a_selected_model(profile_app):
