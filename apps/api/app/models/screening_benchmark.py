@@ -22,6 +22,9 @@ Difficulty = Literal["easy", "intermediate", "difficult"]
 FixtureModel = Literal["reference-fixture", "mixed-fixture", "format-fixture"]
 CATEGORIES = ("coding", "debugging", "reasoning", "planning", "instruction_following")
 DATASET_VERSION = "jarvis-screening/1"
+GEMINI_JSON_DIAGNOSTIC = "jarvis-gemini-json-diagnostic/1"
+GEMINI_JSON_DIAGNOSTIC_MODEL = "gemini-3.5-flash-lite"
+LiveDatasetVersion = Literal["jarvis-screening/1", "jarvis-gemini-json-diagnostic/1"]
 SCORER_VERSION = "deterministic/1"
 LIVE_SCORER_VERSION = "deterministic/2"
 ScreeningTimeoutSeconds = Annotated[int, Field(ge=5, le=60)]
@@ -121,7 +124,7 @@ class ScreeningRunSummary(BaseModel):
     quality_percent: dict[FixtureModel, float | None]
 
 
-class PrepareLiveScreening(BaseModel):
+class _PrepareIsolatedTest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     provider_name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,120}$")
@@ -137,6 +140,10 @@ class PrepareLiveScreening(BaseModel):
     paid_ceiling_usd: Literal[0] = 0
 
 
+class PrepareLiveScreening(_PrepareIsolatedTest):
+    dataset_version: LiveDatasetVersion = DATASET_VERSION
+
+
 class LiveScreeningPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     run_id: UUID
@@ -145,14 +152,28 @@ class LiveScreeningPlan(BaseModel):
     model: str
     endpoint: str
     expires_at: AwareDatetime
-    dataset_version: Literal["jarvis-screening/1"] = DATASET_VERSION
+    dataset_version: LiveDatasetVersion = DATASET_VERSION
     scoring_version: Literal["deterministic/1", "deterministic/2"] = LIVE_SCORER_VERSION
-    maximum_requests: Literal[5] = 5
+    maximum_requests: Literal[2, 5] = 5
     maximum_output_tokens_per_request: Literal[256] = 256
     timeout_seconds_per_request: ScreeningTimeoutSeconds = 5
     paid_ceiling_usd: Literal[0] = 0
     concurrency: Literal[1] = 1
-    requests: list[dict] = Field(min_length=5, max_length=5)
+    requests: list[dict] = Field(min_length=2, max_length=5)
+
+    @model_validator(mode="after")
+    def match_dataset_bounds(self):
+        diagnostic = self.dataset_version == GEMINI_JSON_DIAGNOSTIC
+        if (
+            self.maximum_requests != (2 if diagnostic else 5)
+            or len(self.requests) != self.maximum_requests
+        ):
+            raise ValueError("The request count must match the selected dataset.")
+        if diagnostic and (
+            self.integration != "gemini" or self.model != GEMINI_JSON_DIAGNOSTIC_MODEL
+        ):
+            raise ValueError("The diagnostic requires the exact supported Gemini model.")
+        return self
 
 
 class PreparedLiveScreening(BaseModel):
@@ -201,7 +222,7 @@ class LiveScreeningRecord(BaseModel):
     report: LiveScreeningResult | None = None
 
 
-class PrepareManualModelTest(PrepareLiveScreening):
+class PrepareManualModelTest(_PrepareIsolatedTest):
     prompt: str = Field(min_length=1, max_length=2000, repr=False)
 
     @model_validator(mode="after")
