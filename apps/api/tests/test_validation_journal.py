@@ -5109,17 +5109,19 @@ def _reopen_launcher_fixture(claim):
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Private Windows message pipe")
-@pytest.mark.parametrize("case", ["ok", "fail", "mismatch", "lost", "untrusted", "unstaged"])
-def test_protected_single_gate_launcher(monkeypatch, case):
+@pytest.mark.parametrize(
+    "case", ["ok", "fail", "mismatch", "lost", "untrusted", "unstaged", "unregistered"]
+)
+def test_protected_single_gate_launcher(monkeypatch, case, native_delivery_bundle):
     from contextlib import contextmanager
     from datetime import timedelta
     from types import SimpleNamespace as NS
-    from uuid import uuid4
 
     from app.validation_journal import guest_launcher as launcher
     from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence
     from app.validation_runner.media import NativeMediaDelivery
 
+    _, effects, registration, _, _ = native_delivery_bundle
     events = []
     claim = GuestBootClaim(
         journal_id=case,
@@ -5127,7 +5129,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
         attachment_id="attach",
         registration_id="registration",
         enrollment_id="enrollment",
-        vm_id=uuid4(),
+        vm_id=registration.binding.vm_id,
         command_run_id="gate",
         capsule_digest="2" * 64,
         plan_hash="3" * 64,
@@ -5142,7 +5144,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
     fence.enrollment, fence.activation = claim.enrollment_id, claim.activation_digest
 
     def preflight(*args):
-        assert args[2] == "registration"
+        assert args[2] is registration
         assert args[3:5] == (claim.enrollment_id, claim.activation_digest)
         events.append("preflight")
         if case == "unstaged":
@@ -5180,7 +5182,8 @@ def test_protected_single_gate_launcher(monkeypatch, case):
 
     fence.running_gate = run
     fence.measured = measured
-    fence.delivery = media.effects = NS(exchange_started_gate=exchange)
+    fence.delivery = media.effects = effects
+    monkeypatch.setattr(effects, "exchange_started_gate", exchange)
     monkeypatch.setattr(
         launcher, "sys", NS(flags=NS(isolated=case != "untrusted"), modules=launcher.sys.modules)
     )
@@ -5189,7 +5192,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
         return launcher.run_protected_gate(
             fence,
             media,
-            NS(registration="registration"),
+            NS(registration=object() if case == "unregistered" else registration),
             None,
             registry_root=None,
             enrollment_digest=None,
@@ -5208,7 +5211,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
     else:
         with pytest.raises(OSError if case == "lost" else DomainError):
             execute()
-    if case == "untrusted":
+    if case in {"untrusted", "unregistered"}:
         assert not events
     elif case == "unstaged":
         assert events == ["preflight"]
@@ -5223,7 +5226,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", ["ok", "unstaged", "unbound_monitor", "foreign", "failed"])
-def test_enrolled_gate_preserves_media_custody(monkeypatch, case):
+def test_enrolled_gate_preserves_media_custody(monkeypatch, case, native_delivery_bundle):
     from contextlib import contextmanager
     from types import SimpleNamespace as NS
 
@@ -5232,20 +5235,21 @@ def test_enrolled_gate_preserves_media_custody(monkeypatch, case):
     from app.validation_runner.media import NativeMediaDelivery
     from app.validation_runner.windows_credential_store import StagedGuestChannelKeys
 
+    _, effects, registration, capsule, _ = native_delivery_bundle
     events = []
     fence = object.__new__(GuestBootFence)
     fence.enrollment, fence.activation = "enrollment", "activation"
     fence.guard = lambda: None
     delivery = object.__new__(NativeMediaDelivery)
-    registration, snapshot = object(), object()
-    capsule = NS(execution_plan=object())
+    snapshot = object()
     intent = NS(registration=registration)
 
     def verify_detachment(detached):
         assert detached is intent
         events.append("detachment acknowledged")
 
-    fence.delivery = delivery.effects = NS(require_detached=verify_detachment)
+    fence.delivery = delivery.effects = effects
+    monkeypatch.setattr(effects, "require_detached", verify_detachment)
     monkeypatch.setattr(launcher, "os", NS(name="nt"))
     monkeypatch.setattr(launcher, "sys", NS(flags=NS(isolated=True), modules=launcher.sys.modules))
 
