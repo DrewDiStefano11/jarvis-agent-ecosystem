@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from app.models.improvement_backlog import ImprovementBacklogSelection
 from app.models.self_improvement import (
@@ -31,6 +31,14 @@ class ImprovementSchedulePolicy(Contract):
     planner_profile_pool: tuple[Digest, ...] = Field(default=(), max_length=4)
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32, strict=True)
     maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
+    maximum_review_pending_drafts: int = Field(default=0, ge=0, le=8, strict=True)
+
+    @model_serializer(mode="wrap")
+    def preserve_existing_policy_identity(self, handler):
+        data = handler(self)
+        if self.maximum_review_pending_drafts == 0:
+            data.pop("maximum_review_pending_drafts", None)
+        return data
 
     @model_validator(mode="after")
     def activation(self):
@@ -117,5 +125,6 @@ class ImprovementScheduleStatus(Contract):
     result: ImprovementScheduleResult | None = None
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32)
     maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
+    maximum_review_pending_drafts: int = Field(default=0, ge=0, le=8, strict=True)
     refills: tuple[ImprovementScheduleRefill, ...] = Field(default=(), max_length=32)
     pending_refill: ImprovementScheduleRefillIntent | None = None

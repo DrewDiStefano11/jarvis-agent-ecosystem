@@ -109,6 +109,7 @@ from app.self_build.native_commit_router import operator_router as native_commit
 from app.self_build.native_commit_router import router as native_commit_router
 from app.self_build.router import router as self_build_router
 from app.self_build.service import WorkspaceService
+from app.self_improvement.draft_capacity import configured_review_pending_limit
 from app.self_improvement.router import router as self_improvement_router
 from app.self_improvement.schedule import ImprovementScheduler, resources_available
 from app.services.events import EventBroker
@@ -987,7 +988,9 @@ def create_app(
         context_status = snapshot["context_status"]
         return SystemStatus(
             developmentCapacity=development_capacity_status(
-                repository.session_factory, settings.development_max_active_tasks
+                repository.session_factory,
+                settings.development_max_active_tasks,
+                review_pending_limit=configured_review_pending_limit(settings),
             )
             if database_reachable and schema_current
             else DevelopmentCapacityStatus(

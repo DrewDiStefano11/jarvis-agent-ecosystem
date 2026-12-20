@@ -525,8 +525,26 @@ def review_handoff(service, actor, authority, value, publication):
 
     def pause_task(session):
         current_receipt(session)
-        service.dispatches.repository.leases.pause_for_review_in_session(
+        leases = service.dispatches.repository.leases
+        leases.pause_for_review_in_session(
             session, value.task_id, authority.worker_id, authority.lease_token, reference
+        )
+        leases._add_event(
+            session,
+            "development.draft_review_handoff",
+            "Validated native draft delivered for independent review",
+            task_id=value.task_id,
+            worker_id=authority.worker_id,
+            actor_identity_id=actor.actor_id,
+            payload={
+                "runId": value.runtime_run_id,
+                "attemptId": value.attempt_id,
+                "checkpointId": checkpoint_id,
+                "reviewProof": proof,
+                "publicationId": publication.operation_id,
+                "publicationDigest": publication.digest,
+                "prNumber": publication.pr_number,
+            },
         )
 
     snapshot = runtime.read_run_authorized(value.runtime_run_id, actor)
