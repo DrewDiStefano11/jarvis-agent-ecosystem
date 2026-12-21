@@ -48,7 +48,13 @@ def run_check(name: str, arguments: list[str], out: Path, timeout: float) -> dic
                 "reason": "process_unavailable",
                 "log": log.name,
             }
-    status = "PASS" if result.returncode == 0 else "BLOCKED" if result.returncode == 2 else "FAIL"
+    status = (
+        "PASS"
+        if result.returncode == 0
+        else "BLOCKED"
+        if result.returncode == 2
+        else "FAIL"
+    )
     return {
         "name": name,
         "status": status,
@@ -57,7 +63,9 @@ def run_check(name: str, arguments: list[str], out: Path, timeout: float) -> dic
     }
 
 
-def validate_model_evidence(check: dict, path: Path, *, provider: str, model: str) -> dict:
+def validate_model_evidence(
+    check: dict, path: Path, *, provider: str, model: str
+) -> dict:
     """Require fresh real-inference identity and all case verdicts, not just exit 0."""
     sys.path.insert(0, str(ROOT / "apps/api"))
     from app.model_evaluation.cases import all_cases
@@ -70,7 +78,8 @@ def validate_model_evidence(check: dict, path: Path, *, provider: str, model: st
         case_ids = [case["case_id"] for case in evidence["cases"]]
         expected_ids = {case.case_id for case in all_cases()}
         valid = (
-            inference == {"mode": "installed_local", "provider": provider, "model": model}
+            inference
+            == {"mode": "installed_local", "provider": provider, "model": model}
             and len(case_ids) == len(expected_ids)
             and set(case_ids) == expected_ids
             and all(case["passed"] is True for case in evidence["cases"])
@@ -121,7 +130,8 @@ def validate_production_evidence(
         check["exit_code"] == 1
         and evidence.verdict == "fail"
         and (
-            evidence.terminal_state in {"blocked", "paused", "awaiting_approval", "cancelled"}
+            evidence.terminal_state
+            in {"blocked", "paused", "awaiting_approval", "cancelled"}
             or (
                 evidence.terminal_state in {"queued", "in_progress"}
                 and evidence.failure_reason
@@ -156,7 +166,9 @@ def evaluate_reliability(runtime_home: Path, window_days: int) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=ROOT / ".local/permanent-host-acceptance")
+    parser.add_argument(
+        "--out", type=Path, default=ROOT / ".local/permanent-host-acceptance"
+    )
     parser.add_argument(
         "--reliability-runtime-home",
         type=Path,
@@ -214,7 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= args.reliability_window_days <= 60:
         parser.error("reliability window must be between 1 and 60 days")
     # A new directory prevents a previous run's green artifact from satisfying this run.
-    out = args.out / (datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12])
+    out = args.out / (
+        datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
+    )
     out.mkdir(parents=True, exist_ok=False)
     checks = []
     reliability_check = None
@@ -365,7 +379,9 @@ def main(argv: list[str] | None = None) -> int:
             "Reliability evidence is only PASS after the supervisor recorded every UTC day of the requested window without supervisor or termination failures.",
         ],
     }
-    (out / "acceptance.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (out / "acceptance.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
     lines = [
         "# Permanent-host acceptance",
         "",
@@ -378,7 +394,10 @@ def main(argv: list[str] | None = None) -> int:
             f"- reliability window observed: {reliability_check['observedDays']}/"
             f"{reliability_check['windowDays']} UTC days"
         )
-    lines += ["", *[f"- {item['id']}: {item['name']} — {item['status']}" for item in criteria]]
+    lines += [
+        "",
+        *[f"- {item['id']}: {item['name']} — {item['status']}" for item in criteria],
+    ]
     (out / "acceptance.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Acceptance evidence: {out}")
     if any(check["status"] == "FAIL" for check in checks):
