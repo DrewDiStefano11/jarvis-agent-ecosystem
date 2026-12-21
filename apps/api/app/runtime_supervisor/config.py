@@ -308,6 +308,7 @@ class SupervisorConfig:
     ollama_url: str
     health_interval_seconds: float
     health_failure_limit: int
+    worker_liveness_failure_limit: int
     startup_timeout_seconds: float
     graceful_shutdown_seconds: float
     restart_initial_seconds: float
@@ -471,6 +472,9 @@ class SupervisorConfig:
                 values, "JARVIS_SUPERVISOR_HEALTH_INTERVAL_SECONDS", 5, 0.1, 300
             ),
             health_failure_limit=_int(values, "JARVIS_SUPERVISOR_HEALTH_FAILURE_LIMIT", 3, 1, 100),
+            worker_liveness_failure_limit=_int(
+                values, "JARVIS_SUPERVISOR_WORKER_LIVENESS_FAILURE_LIMIT", 3, 1, 100
+            ),
             startup_timeout_seconds=_float(
                 values, "JARVIS_SUPERVISOR_STARTUP_TIMEOUT_SECONDS", 60, 1, 600
             ),

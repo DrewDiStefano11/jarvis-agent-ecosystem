@@ -130,6 +130,15 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
         )
         print(f"Last application clean shutdown: {payload.get('lastApplicationCleanShutdown')}")
         print(f"Last supervisor clean shutdown: {payload.get('lastCleanSupervisorShutdown')}")
+        reliability = payload.get("reliability")
+        if isinstance(reliability, dict):
+            print(
+                f"Reliability: status={reliability.get('status', 'unknown')} "
+                f"windowDays={reliability.get('windowDays', 0)} "
+                f"observedDays={reliability.get('observedDays', 0)} "
+                f"supervisorFailures={reliability.get('supervisorFailures', 0)} "
+                f"terminationFailures={reliability.get('terminationFailures', 0)}"
+            )
         print(f"Logs: {payload.get('logsDirectory')}")
         print(f"Backups: {payload.get('backupsDirectory')}")
         return

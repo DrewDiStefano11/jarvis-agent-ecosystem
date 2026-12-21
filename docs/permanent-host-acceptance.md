@@ -38,6 +38,9 @@ python scripts/permanent-host-acceptance.py --local-model --provider ollama --mo
 
 # PERMANENT HOST ONLY: continue an existing explicitly queued authorized goal.
 python scripts/permanent-host-acceptance.py --local-model --provider ollama --model EXACT_INSTALLED_MODEL --task-id EXISTING_TASK_ID --worker-id AUTHORIZED_WORKER_ID
+
+# PERMANENT HOST ONLY: evaluate the supervisor's durable seven-day reliability ledger.
+python scripts/permanent-host-acceptance.py --reliability-runtime-home "C:\Users\OWNER\AppData\Local\Jarvis\Supervisor\INSTALL_HASH"
 ```
 
 Configure local-only provider settings and worker authority using the existing [worker setup](autonomous-worker.md) before live checks. The runner never sets those trusted flags itself. Model preflight checks health and exact model availability. Evaluation covers classification, decomposition, assignment, planning, specialist output, review, correction, synthesis and trust/structured-output cases. This is a bounded model case suite; it does not by itself prove production coordination. The optional task uses the production harness and durable checkpoints; it requires existing context/team/decomposition and refuses missing authority. It is skipped if model evaluation is not passing. A pending/backoff production result is nonpassing; resume the same task after eligibility rather than create duplicate tasks.
@@ -46,13 +49,26 @@ Each invocation creates a fresh run directory under ignored `.local/permanent-ho
 
 Statuses are `PASS`, `FAIL`, `BLOCKED`, and `NOT TESTED`. Exit 1 means an executed check failed. Exit 2 means acceptance remains incomplete or blocked. Individual green controls cannot produce full readiness; all six operational criteria retain `NOT TESTED` until their complete host evidence is evaluated independently. This initial runner does not aggregate external attestations or substitute assertions for actual host security evidence.
 
+`--reliability-runtime-home` is the one explicit exception for Criterion A: it reads only the
+supervisor-owned `reliability.json` ledger from the given verified runtime home and adds a
+`reliability-window` check. The default window is seven UTC days (`--reliability-window-days`, 1–60).
+The check is `PASS` only when the supervisor recorded every UTC day in the window with no recorded
+supervisor failure or unconfirmed process termination. It is `BLOCKED` when the window is incomplete
+or no supervisor run is recorded, and `FAIL` when a failure or termination failure is recorded; the
+same result is copied to Criterion A and `FAIL` produces exit 1. A `PASS` here attests only to the
+ledger's bounded runtime-recovery history and does not establish production readiness or replace the
+remaining Criterion A evidence below (real logon/reboot, workload, restore rehearsal, and power
+behavior). The runtime home path is the supervisor's actual runtime home (`status --json` reports
+`runtimeHome`); run the command on the permanent host after the ledger has accumulated the full
+window.
+
 ## Remaining host checklist
 
 Record tested source SHA, configuration/safety fingerprints, timestamps, exact commands, artifact hashes, and actual outcomes for each item. Use FAIL for observed defects, BLOCKED for missing prerequisites, NOT TESTED for unexecuted checks. Never convert missing evidence to PASS.
 
 | Criterion | Required host evidence |
 |---|---|
-| A Runtime | Supervised bounded soak with repeated goal cycles; API/worker simultaneous interruption; no duplicate effects; retained checkpoint recovery; logs/disk budgets; restore a verified backup into a disposable database and migrate/check integrity. Test current-user autostart after real logon/reboot separately. Record sleep/power availability without changing host settings automatically. |
+| A Runtime | Supervised bounded soak with repeated goal cycles; API/worker simultaneous interruption; no duplicate effects; retained checkpoint recovery; logs/disk budgets; restore a verified backup into a disposable database and migrate/check integrity. Run the reliability-ledger window check above after seven continuous days. Test current-user autostart after real logon/reboot separately. Record sleep/power availability without changing host settings automatically. |
 | B Autonomous work | Multiple ordinary goals through the actual dashboard and configured model; inspect selected skills, durable dependency ordering, agent outputs, independent review, retries and final artifacts. Seed a defect only in an approved disposable repository, independently approve exact source mutation/validation, compare before/after tests and prepare a reviewable change. Record sequential production specialist limitation. |
 | C Remote | Follow [direct TLS remote setup](remote-operation.md) and [browser setup](remote-browser-operation.md) with owner-managed certificate/secret and private-network access. From a separate authorized device, verify submit/status/result, cancel/pause, revoked/expired authority, malformed inputs, wrong Host/origin, denied controls and emergency stop. Browser sessions and native controls have deterministic process/TLS coverage; separate-device host acceptance remains required. Do not expose the local listener or bypass Origin rejection. |
 | D Self-debugging | Inject a known failure only in disposable data; record Doctor diagnosis, deduplicated evidence/proposal, independently approved correction workspace, reproducer, failed-before/passed-after tests and independent review. A textual diagnosis alone does not pass repair. |

@@ -18,7 +18,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 import psutil
@@ -32,6 +32,7 @@ from app.runtime_supervisor.io import (
     ensure_supervisor_homes,
     read_json,
     utc_now,
+    verified_runtime_home,
 )
 from app.runtime_supervisor.logging_utils import (
     child_output_logger,
@@ -39,6 +40,7 @@ from app.runtime_supervisor.logging_utils import (
     configure_logging,
 )
 from app.runtime_supervisor.ownership import SingletonLock, process_identity
+from app.runtime_supervisor.reliability import record_event, summarize
 from app.runtime_supervisor.windows_console import ensure_hidden_console
 from app.runtime_supervisor.windows_job import WindowsJob
 
@@ -65,6 +67,7 @@ class ManagedProcess:
     restart_count: int = 0
     consecutive_failures: int = 0
     health_failures: int = 0
+    liveness_failures: int = 0
     next_restart_at: float = 0
     started_at: float | None = None
     started_at_utc: str | None = None
@@ -81,6 +84,7 @@ Probe = Callable[..., HealthResult]
 PortOwner = Callable[[int, int, str], bool]
 FORCED_TERMINATION_SECONDS = 5
 SHUTDOWN_CONFIRMATION_OVERHEAD_SECONDS = 10
+_CURRENT_PID = os.getpid()
 
 
 def _owns_connected_loopback(
@@ -154,6 +158,47 @@ def process_owns_port(pid: int, port: int, host: str = "127.0.0.1") -> bool:
         except (psutil.Error, OSError):
             continue
     return False
+
+
+def _process_running(process: psutil.Process) -> bool:
+    try:
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except (psutil.Error, OSError):
+        return False
+
+
+def _descendant_processes(pid: int) -> list[psutil.Process]:
+    # Never inspect the supervisor itself (fake processes in tests reuse its
+    # PID) and only enumerate direct descendants of the owned child.
+    if pid <= 0 or pid == _CURRENT_PID:
+        return []
+    try:
+        parent = psutil.Process(pid)
+        children = parent.children(recursive=True)
+    except (psutil.Error, OSError):
+        return []
+    return [child for child in children if _process_running(child)]
+
+
+def _terminate_descendants(processes: list[psutil.Process], log: Any) -> bool:
+    for child in processes:
+        try:
+            if _process_running(child):
+                child.kill()
+        except (psutil.Error, OSError):
+            continue
+    confirmed = True
+    for child in processes:
+        if not _process_running(child):
+            continue
+        try:
+            child.wait(timeout=FORCED_TERMINATION_SECONDS)
+        except (psutil.Error, OSError):
+            pass
+        if _process_running(child):
+            confirmed = False
+            log.warning("could not confirm descendant termination pid=%s", child.pid)
+    return confirmed
 
 
 def _git_sha(repository: Path) -> str | None:
@@ -252,8 +297,14 @@ class RuntimeSupervisor:
         self.stop_requested = False
         self.stopping = False
         prior_state = read_json(config.state_path)
+        self.prior_state = prior_state
+        self.prior_unclean_shutdown = bool(
+            prior_state and prior_state.get("supervisorState") not in {None, "stopped", "failed"}
+        )
         prior_shutdown = prior_state.get("lastCleanSupervisorShutdown") if prior_state else None
         self.last_clean_shutdown = prior_shutdown if isinstance(prior_shutdown, str) else None
+        self._reliability_day: str | None = None
+        self._ollama_available: bool | None = None
         self.last_api_health: HealthResult | None = None
         self.last_system_status: dict[str, object] | None = None
         self.ollama_health = HealthResult(True, "not_required")
@@ -284,6 +335,45 @@ class RuntimeSupervisor:
             )
         )
 
+    def _record_reliability(
+        self,
+        kind: str,
+        *,
+        component: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        if not verified_runtime_home(self.config.runtime_home, self.config.repository):
+            return
+        safe_detail = detail
+        if safe_detail is not None:
+            for secret in self.secret_values:
+                safe_detail = safe_detail.replace(secret, "[REDACTED]")
+        try:
+            record_event(
+                self.config.runtime_home,
+                kind,
+                component=component,
+                detail=safe_detail,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            if self.logger is not None:
+                component_logger(self.logger, "reliability").warning(
+                    "could not update reliability ledger: %s", exc
+                )
+
+    def _record_daily_heartbeat(self) -> None:
+        today = datetime.now(UTC).date().isoformat()
+        if self._reliability_day == today:
+            return
+        self._reliability_day = today
+        self._record_reliability("supervisor.activeDay", detail=f"day={today}")
+
+    def _reliability_summary(self) -> dict[str, Any] | None:
+        try:
+            return summarize(self.config.runtime_home)
+        except (OSError, ValueError, TypeError):
+            return None
+
     def run(self) -> int:
         validate_frontend_build(self.config)
         ensure_supervisor_homes(
@@ -304,12 +394,21 @@ class RuntimeSupervisor:
             log.error("startup refused: another supervisor owns this installation")
             return 2
         supervisor_failure: str | None = None
+        exit_code = 0
         try:
             ensure_hidden_console()
             self.job = WindowsJob()
             self._install_signal_handlers()
             self.config.stop_request_path.unlink(missing_ok=True)
             log.info("starting instance=%s git_sha=%s", self.instance_id, self.git_sha or "unknown")
+            if self.prior_unclean_shutdown:
+                previous = (self.prior_state or {}).get("supervisorState")
+                self._record_reliability(
+                    "supervisor.uncleanShutdownDetected",
+                    detail=f"previousState={str(previous or 'unknown')[:40]}",
+                )
+            self._record_reliability("supervisor.started", detail=f"instance={self.instance_id}")
+            self._record_daily_heartbeat()
             self._write_state("starting")
             self._probe_dependencies()
             self._start_ordered()
@@ -319,31 +418,70 @@ class RuntimeSupervisor:
                     break
                 self._monitor_once()
                 self._periodic_backup()
+                self._record_daily_heartbeat()
                 self._write_state(self._aggregate_state())
                 self.sleep(self.config.health_interval_seconds)
-            return 0
+            exit_code = 0
         except BaseException as exc:
             log.exception("supervisor failure: %s", exc)
             supervisor_failure = str(exc)[:500]
-            return 1
+            exit_code = 1
         finally:
             self.stopping = True
             self.backup_cancel.set()
-            self._shutdown_all()
-            self._drain_periodic_backup()
-            self._refresh_application_shutdown_metadata()
-            if supervisor_failure is None:
-                self.last_clean_shutdown = utc_now()
-                self._write_state("stopped")
-            else:
-                self._write_state("failed", supervisor_failure=supervisor_failure)
-            if self.job is not None:
-                self.job.close()
-            lock.release()
+            cleanup_failure: str | None = None
+            try:
+                cleanup_result = self._shutdown_all()
+                if cleanup_result is False:
+                    surviving = [
+                        name
+                        for name, managed in self.processes.items()
+                        if managed.termination_failed
+                        or (managed.process is not None and managed.process.poll() is None)
+                    ]
+                    cleanup_failure = "managed processes were not confirmed terminated: " + (
+                        ", ".join(surviving) or "unknown"
+                    )
+            except BaseException as exc:
+                log.exception("shutdown failed: %s", exc)
+                cleanup_failure = f"shutdown failed: {exc}"
+            try:
+                self._drain_periodic_backup()
+            except BaseException as exc:
+                log.exception("periodic backup drain failed: %s", exc)
+                if cleanup_failure is None:
+                    cleanup_failure = f"periodic backup drain failed: {exc}"
+            try:
+                self._refresh_application_shutdown_metadata()
+            except Exception as exc:
+                log.warning("could not refresh application shutdown metadata: %s", exc)
+            if supervisor_failure is None and cleanup_failure is not None:
+                supervisor_failure = cleanup_failure[:500]
+                exit_code = 1
+            try:
+                if supervisor_failure is None:
+                    self.last_clean_shutdown = utc_now()
+                    self._record_reliability("supervisor.cleanShutdown")
+                    self._write_state("stopped")
+                else:
+                    self._record_reliability("supervisor.failed", detail=supervisor_failure)
+                    self._write_state("failed", supervisor_failure=supervisor_failure)
+            except BaseException as exc:
+                log.exception("could not persist final supervisor state: %s", exc)
+                exit_code = 1
+            try:
+                if self.job is not None:
+                    self.job.close()
+            except BaseException as exc:
+                log.exception("could not close Windows Job Object: %s", exc)
+                exit_code = 1
+            finally:
+                lock.release()
             if supervisor_failure is None:
                 log.info("supervisor stopped cleanly")
             else:
                 log.error("supervisor stopped after failure")
+        return exit_code
 
     def _install_signal_handlers(self) -> None:
         def request_stop(_signum: int, _frame: object) -> None:
@@ -356,10 +494,20 @@ class RuntimeSupervisor:
                 pass
 
     def _probe_dependencies(self) -> None:
-        if self.config.ollama_relevant:
-            self.ollama_health = self.probe(self.config.ollama_url, timeout=2)
-        else:
+        if not self.config.ollama_relevant:
             self.ollama_health = HealthResult(True, "not_required")
+            self._ollama_available = None
+            return
+        previous = self._ollama_available
+        self.ollama_health = self.probe(self.config.ollama_url, timeout=2)
+        available = self.ollama_health.available
+        self._ollama_available = available
+        if not available and previous is not False:
+            self._record_reliability(
+                "ollama.unavailable", detail="ollama endpoint did not answer a health probe"
+            )
+        elif available and previous is False:
+            self._record_reliability("ollama.recovered", detail="ollama endpoint answered again")
 
     def _start_ordered(self) -> None:
         self._start_process(self.processes["api"])
@@ -398,7 +546,7 @@ class RuntimeSupervisor:
             return False
         if self._terminate(managed, reason="health startup timeout"):
             managed.process = None
-        self._record_failure(managed, "health startup timeout")
+        self._record_failure(managed, "health startup timeout", event="process.startupTimeout")
         return False
 
     def _dependencies_ready(self, name: str) -> bool:
@@ -467,8 +615,10 @@ class RuntimeSupervisor:
                     return
             managed.state = "running"
             managed.health = "starting"
+            managed.health_detail = None
             managed.termination_failed = False
             managed.health_failures = 0
+            managed.liveness_failures = 0
             managed.started_at = now
             managed.started_at_utc = utc_now()
             managed.reader_threads = []
@@ -488,6 +638,7 @@ class RuntimeSupervisor:
                     thread.start()
                     managed.reader_threads.append(thread)
             log.info("started pid=%s restart_count=%s", process.pid, managed.restart_count)
+            self._record_reliability("process.started", component=managed.definition.name)
         except (OSError, ValueError) as exc:
             self._record_failure(managed, f"start failed: {exc}")
 
@@ -587,7 +738,9 @@ class RuntimeSupervisor:
         self._probe_dependencies()
         self._record_known_good()
 
-    def _record_failure(self, managed: ManagedProcess, reason: str) -> None:
+    def _record_failure(
+        self, managed: ManagedProcess, reason: str, *, event: str = "process.failure"
+    ) -> None:
         managed.state = "failed"
         managed.health = "failed"
         managed.last_failure = f"{utc_now()} {reason}"[:600]
@@ -604,18 +757,20 @@ class RuntimeSupervisor:
         component_logger(self.logger, managed.definition.name).warning(  # type: ignore[arg-type]
             "%s; retry in %.1fs", reason, delay
         )
+        self._record_reliability(event, component=managed.definition.name, detail=reason)
 
     def _terminate(self, managed: ManagedProcess, *, reason: str) -> bool:
         process = managed.process
         if process is None:
             return True
+        log = component_logger(self.logger, managed.definition.name)  # type: ignore[arg-type]
         if process.poll() is not None:
             managed.last_exit_code = process.poll()
             managed.termination_failed = False
             managed.state = "stopped"
             managed.health = "stopped"
             return True
-        log = component_logger(self.logger, managed.definition.name)  # type: ignore[arg-type]
+        descendants = _descendant_processes(process.pid)
         log.info("graceful stop requested: %s", reason)
         try:
             if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT"):
@@ -631,19 +786,44 @@ class RuntimeSupervisor:
             except (subprocess.TimeoutExpired, OSError):
                 log.error("process did not exit after forced termination")
         managed.last_exit_code = process.poll()
-        if managed.last_exit_code is None:
+        # Windows virtual-environment launchers keep the real interpreter in a
+        # child process; terminate any managed descendants left behind as well.
+        descendants_terminated = _terminate_descendants(descendants, log)
+        if managed.last_exit_code is None or not descendants_terminated:
             managed.termination_failed = True
             managed.state = "failed"
             managed.health = "failed"
+            if managed.last_exit_code is None:
+                log.error("process did not exit after forced termination")
+            else:
+                log.error("managed descendant process survived termination")
+            self._record_reliability(
+                "process.terminationFailure",
+                component=managed.definition.name,
+                detail=reason,
+            )
             return False
         managed.termination_failed = False
         managed.state = "stopped"
         managed.health = "stopped"
         return True
 
-    def _shutdown_all(self) -> None:
+    def _shutdown_all(self) -> bool:
+        cleaned = True
         for name in ("autonomous_worker", "web", "api"):
-            self._terminate(self.processes[name], reason="supervisor shutdown")
+            managed = self.processes[name]
+            if managed.process is None:
+                continue
+            try:
+                if not self._terminate(managed, reason="supervisor shutdown"):
+                    cleaned = False
+            except Exception as exc:
+                cleaned = False
+                managed.termination_failed = True
+                component_logger(self.logger, name).error(  # type: ignore[arg-type]
+                    "error while stopping process: %s", exc
+                )
+        return cleaned
 
     def _refresh_application_shutdown_metadata(self) -> None:
         if not self.config.database_path.is_file():
@@ -683,13 +863,47 @@ class RuntimeSupervisor:
 
     def _load_system_status(self) -> None:
         result = self.probe(f"{self.config.api_url}/api/system/status", expect_json=True, timeout=2)
-        if result.available and result.payload:
-            self.last_system_status = result.payload
-            worker = self.processes["autonomous_worker"]
-            if worker.definition.enabled:
-                value = result.payload.get("autonomousWorker")
-                if isinstance(value, dict) and isinstance(value.get("status"), str):
-                    worker.health = str(value["status"])
+        if not (result.available and result.payload):
+            return
+        self.last_system_status = result.payload
+        worker = self.processes["autonomous_worker"]
+        if not worker.definition.enabled:
+            return
+        value = result.payload.get("autonomousWorker")
+        if not isinstance(value, dict) or not isinstance(value.get("status"), str):
+            return
+        process = worker.process
+        if process is None or process.poll() is not None or worker.termination_failed:
+            return
+        status_text = str(value["status"])
+        reason_code = value.get("reasonCode")
+        if status_text == "degraded" and reason_code == "autonomous_worker_unavailable":
+            worker.health = status_text
+            worker.health_detail = "worker heartbeat unavailable"
+            worker.liveness_failures += 1
+            if worker.liveness_failures >= self.config.worker_liveness_failure_limit:
+                if self.logger is not None:
+                    component_logger(self.logger, "autonomous_worker").warning(
+                        "worker heartbeat unavailable for %s consecutive checks; restarting worker",
+                        worker.liveness_failures,
+                    )
+                self._record_reliability(
+                    "worker.livenessRecovery",
+                    component="autonomous_worker",
+                    detail="restarting worker after missing heartbeat",
+                )
+                if self._terminate(worker, reason="worker heartbeat unavailable"):
+                    worker.process = None
+                self._record_failure(worker, "worker heartbeat unavailable")
+            return
+        worker.liveness_failures = 0
+        worker.health = status_text
+        if status_text == "healthy":
+            worker.health_detail = None
+        elif isinstance(reason_code, str) and reason_code:
+            worker.health_detail = reason_code[:120]
+        else:
+            worker.health_detail = worker.health_detail or status_text
 
     def _record_known_good(self) -> None:
         required_healthy = all(
@@ -775,11 +989,13 @@ class RuntimeSupervisor:
         if failure is None:
             self.last_backup_failure = None
             component_logger(self.logger, "backup").info("periodic SQLite backup completed")  # type: ignore[arg-type]
+            self._record_reliability("backup.success")
         elif isinstance(failure, BackupCancelled):
             component_logger(self.logger, "backup").info("periodic backup cancelled for shutdown")  # type: ignore[arg-type]
         else:
             self.last_backup_failure = f"{utc_now()} {failure}"[:600]
             component_logger(self.logger, "backup").error("periodic backup failed: %s", failure)  # type: ignore[arg-type]
+            self._record_reliability("backup.failure", detail=str(failure))
 
     def _aggregate_state(self) -> str:
         enabled = [item for item in self.processes.values() if item.definition.enabled]
@@ -809,6 +1025,8 @@ class RuntimeSupervisor:
             "failureHistory": managed.failure_history,
             "lastExitCode": managed.last_exit_code,
             "startedAt": managed.started_at_utc,
+            "terminationFailed": managed.termination_failed,
+            "livenessFailures": managed.liveness_failures,
         }
 
     def _write_state(self, supervisor_state: str, **extra: object) -> None:
@@ -870,6 +1088,7 @@ class RuntimeSupervisor:
             "logsDirectory": str(self.config.logs_directory),
             "backupsDirectory": str(self.config.backups_directory),
             "knownGood": read_json(self.config.runtime_home / "known-good.json"),
+            "reliability": self._reliability_summary(),
         }
         state.update(extra)
         atomic_write_json(self.config.state_path, state)

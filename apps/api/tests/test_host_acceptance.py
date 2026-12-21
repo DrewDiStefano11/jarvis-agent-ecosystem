@@ -304,3 +304,87 @@ def test_requested_preflight_failure_blocks_live_work(tmp_path, monkeypatch, opt
         ("installed-local-evaluation", "BLOCKED"),
         ("authorized-production-task", "BLOCKED"),
     ]
+
+
+def _write_reliability_window(home: Path, *, days: int, failure: bool = False) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor.reliability import record_event
+
+    now = datetime.now(UTC)
+    start = now - timedelta(days=days - 1)
+    record_event(home, "supervisor.started", at=start)
+    for offset in range(days):
+        record_event(home, "supervisor.activeDay", at=start + timedelta(days=offset))
+    if failure:
+        record_event(home, "supervisor.failed", at=now, detail="simulated failure")
+
+
+def test_reliability_window_check_passes_only_with_complete_ledger(tmp_path):
+    home = tmp_path / "runtime"
+    _write_reliability_window(home, days=7)
+    assert (
+        host.main(
+            [
+                "--out",
+                str(tmp_path / "out"),
+                "--reliability-runtime-home",
+                str(home),
+            ]
+        )
+        == 2
+    )
+    report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_text())
+    check = report["checks"][0]
+    assert check["name"] == "reliability-window"
+    assert check["status"] == "PASS"
+    assert check["observedDays"] == 7
+    assert check["windowComplete"] is True
+    assert check["summary"]["status"] == "pass"
+    criteria = {row["id"]: row["status"] for row in report["criteria"]}
+    assert criteria == {
+        "A": "PASS",
+        "B": "NOT TESTED",
+        "C": "NOT TESTED",
+        "D": "NOT TESTED",
+        "E": "NOT TESTED",
+        "F": "NOT TESTED",
+    }
+    assert report["production_ready"] is False
+    markdown = next((tmp_path / "out").glob("*/acceptance.md")).read_text(encoding="utf-8")
+    assert "reliability window observed: 7/7 UTC days" in markdown
+    assert "A: Recoverable 24/7 runtime — PASS" in markdown
+
+
+def test_incomplete_or_failed_reliability_ledger_blocks_criterion_a(tmp_path, monkeypatch):
+    incomplete = tmp_path / "incomplete"
+    _write_reliability_window(incomplete, days=4)
+    assert (
+        host.main(["--out", str(tmp_path / "out-a"), "--reliability-runtime-home", str(incomplete)])
+        == 2
+    )
+    report = json.loads(next((tmp_path / "out-a").glob("*/acceptance.json")).read_text())
+    assert report["checks"][0]["status"] == "BLOCKED"
+    assert report["checks"][0]["observedDays"] == 4
+    assert {row["id"]: row["status"] for row in report["criteria"]}["A"] == "BLOCKED"
+
+    failed = tmp_path / "failed"
+    _write_reliability_window(failed, days=7, failure=True)
+    assert (
+        host.main(["--out", str(tmp_path / "out-b"), "--reliability-runtime-home", str(failed)])
+        == 1
+    )
+    report = json.loads(next((tmp_path / "out-b").glob("*/acceptance.json")).read_text())
+    assert report["checks"][0]["status"] == "FAIL"
+    assert report["overall"] == "FAIL"
+    assert {row["id"]: row["status"] for row in report["criteria"]}["A"] == "FAIL"
+
+
+def test_reliability_window_option_validation(tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        host.main(["--out", str(tmp_path), "--reliability-window-days", "0"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        host.main(["--out", str(tmp_path), "--reliability-window-days", "61"])
+    assert exc.value.code == 2
+    assert list(tmp_path.iterdir()) == []
