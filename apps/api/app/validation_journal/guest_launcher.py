@@ -14,6 +14,7 @@ from typing import NamedTuple
 from app.models.development_validation import Digest
 from app.models.guest_observation import GuestCommandBinding
 from app.models.native_delivery import NativeDeliveryIntent
+from app.models.validation_cleanup import StorageRegistration
 from app.models.validation_execution import Identifier
 from app.models.validation_journal import JournalSnapshot
 from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence, refuse
@@ -413,6 +414,7 @@ def _preflight(
         or not sys.flags.isolated
         or type(fence) is not GuestBootFence
         or type(delivery) is not NativeMediaDelivery
+        or type(registration) is not StorageRegistration
         or delivery.effects is not fence.delivery
     ):
         refuse()
@@ -425,6 +427,20 @@ def _preflight(
             enrollment_digest=enrollment_digest,
             fence=fence,
             registration=registration,
+        )
+    from app.operating_hyperv import require_operating_hyperv
+
+    journal = fence.delivery.service
+    with journal.repository.leases._write() as session:
+        journal._fence(
+            fence.delivery.actor, fence.delivery.workspace_id, fence.delivery.request, session
+        )
+        require_operating_hyperv(
+            journal,
+            session,
+            fence.delivery.request,
+            registration.binding,
+            enrollment_sha256=enrollment_digest,
         )
     verify_protected_start(
         registry_root,

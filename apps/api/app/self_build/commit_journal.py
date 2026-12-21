@@ -23,6 +23,7 @@ from app.models.git_execution import (
     NativeCommitRecord,
     NativeCommitRecovery,
 )
+from app.operating_native_commit import COMMIT_DECISION, history, require_live
 from app.self_build.commit_progress import advance, apply_progress
 from app.self_build.policy import digest
 
@@ -62,7 +63,7 @@ class NativeCommitJournal:
             snapshot = GitChangeObservation.model_validate(payload["snapshot"])
             metadata = CommitMetadataSnapshot.model_validate(payload["gitMetadata"])
             valid = (
-                event.event_type == APPROVED
+                event.event_type in {APPROVED, COMMIT_DECISION}
                 and event.task_id == row.task_id
                 and event.actor not in {actor.actor_id, row.actor_id}
                 and NativeCommitPlan.model_validate(payload["plan"]) == plan
@@ -71,6 +72,11 @@ class NativeCommitJournal:
                 and expiry.tzinfo is not None
                 and expiry > datetime.now(UTC)
             )
+            if valid and event.event_type == COMMIT_DECISION:
+                if "recovery" in payload or "originalApprovalId" in payload:
+                    self.fail("GIT_COMMIT_EXECUTION_APPROVAL_REQUIRED", 403)
+                require_live(self.service, session, event, actor, row, plan, request)
+                return snapshot, metadata
             if valid and ("recovery" in payload or "originalApprovalId" in payload):
                 recovery = NativeCommitRecovery.model_validate(payload["recovery"])
                 original = self.intent(session, row.id, request.command_id, row.actor_id)
@@ -173,7 +179,7 @@ class NativeCommitJournal:
                 or digest(snapshot.model_dump(mode="json")) != record.plan.snapshot_digest
                 or metadata.snapshot_digest != record.plan.git_metadata_snapshot_digest
                 or original is None
-                or original.event_type != APPROVED
+                or original.event_type not in {APPROVED, COMMIT_DECISION}
                 or original.task_id != row.task_id
                 or original.actor == row.actor_id
                 or NativeCommitPlan.model_validate(original.payload["payload"]["plan"])
@@ -184,6 +190,8 @@ class NativeCommitJournal:
                 != metadata
             ):
                 self.fail("GIT_COMMIT_EXECUTION_JOURNAL_INVALID")
+            if original.event_type == COMMIT_DECISION:
+                history(session, original, row, record.plan, command_id)
             return record, snapshot
         except (KeyError, TypeError, ValueError):
             self.fail("GIT_COMMIT_EXECUTION_JOURNAL_INVALID")
@@ -379,7 +387,9 @@ class NativeCommitJournal:
         try:
             with self.repository.sessions() as session:
                 row = self.repository.lookup(session, workspace_id)
-                self.preparation.workspace.authorize(actor, row.task_id, session)
+                self.preparation.workspace.authorize_evidence(
+                    actor, row.task_id, workspace_id, session
+                )
                 self.service.permission(actor, row, session)
                 current = self.intent(session, workspace_id, command_id, row.actor_id)
                 if current is None:
@@ -458,7 +468,9 @@ class NativeCommitJournal:
         try:
             with self.repository.sessions() as session:
                 row = self.repository.lookup(session, workspace_id)
-                self.preparation.workspace.authorize(actor, row.task_id, session)
+                self.preparation.workspace.authorize_evidence(
+                    actor, row.task_id, workspace_id, session
+                )
                 self.service.permission(actor, row, session)
                 original = self.intent(session, workspace_id, command_id, row.actor_id)
                 if original is None:

@@ -27,7 +27,7 @@ class PublicationValidationConsumer:
         self.service = service
         self.boundary_guard = verified_boundary_guard
 
-    def require(self, actor, plan):
+    def require(self, actor, plan, *, protected_state_reader=None):
         if self.service is None or not callable(self.boundary_guard):
             fail("GITHUB_VALIDATION_ISOLATION_UNAVAILABLE")
         require_guard(self.boundary_guard, "GITHUB_VALIDATION_ISOLATION_UNAVAILABLE")
@@ -52,8 +52,17 @@ class PublicationValidationConsumer:
             fail("GITHUB_VALIDATION_SCOPE_CHANGED")
         # B freshly resolves independent approval, native final checkpoint,
         # current source/policy/freshness and authenticated measured receipts.
+        options = (
+            {"protected_state_reader": protected_state_reader}
+            if protected_state_reader is not None
+            else {}
+        )
         result = self.service.assess(
-            actor, plan.workspace_id, plan.validation_journal_id, now=datetime.now(UTC)
+            actor,
+            plan.workspace_id,
+            plan.validation_journal_id,
+            now=datetime.now(UTC),
+            **options,
         )
         require_guard(self.boundary_guard, "GITHUB_VALIDATION_ISOLATION_UNAVAILABLE")
         if result.ready is not True:

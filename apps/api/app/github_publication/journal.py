@@ -67,8 +67,48 @@ class PublicationJournal:
     def read(self, actor, workspace_id, operation_id):
         with self.repository.sessions() as session:
             row = self.repository.lookup(session, workspace_id)
-            self.service.native.preparation.workspace.authorize(actor, row.task_id, session)
+            self.service.native.preparation.workspace.authorize_evidence(
+                actor, row.task_id, workspace_id, session
+            )
             return fold(self.entries(session, row, operation_id))
+
+    def acknowledged_draft(self, session, actor, row, request, plan):
+        """Read an already completed draft and link its effect receipt to the queued approval."""
+        operation_id = "publication-" + digest(
+            dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
+        )
+        try:
+            entries = self.entries(session, row, operation_id)
+        except DomainError as error:
+            if error.code != "GITHUB_PUBLICATION_NOT_FOUND":
+                raise
+            return None
+        snapshot = fold(entries)
+        if snapshot.plan != plan:
+            fail()
+        if snapshot.pr_number is None or self.checkpoint(actor, snapshot)[0] is None:
+            return None
+        created = next(entry for entry in entries if entry.kind == "pr_created")
+        receipts = session.scalars(
+            select(AuditEventRow)
+            .where(
+                AuditEventRow.event_type == EVENT,
+                AuditEventRow.task_id == row.task_id,
+                AuditEventRow.payload["payload"]["operationId"].as_string() == operation_id,
+                AuditEventRow.payload["payload"]["entry"]["sequence"].as_integer()
+                == created.sequence,
+            )
+            .limit(2)
+        ).all()
+        if len(receipts) != 1:
+            fail()
+        receipt = receipts[0].payload["payload"]
+        if (
+            receipt.get("commandId") != request.command_id
+            or receipt.get("approvalId") != request.approval_id
+        ):
+            fail()
+        return snapshot
 
     def append(
         self, actor, request, operation_id, plan, kind, fs_guard, *, expected=None, **evidence

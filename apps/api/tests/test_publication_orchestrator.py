@@ -114,9 +114,114 @@ def test_blocked_known_pr_advances_only_when_retry_is_due(monkeypatch, retry_due
         assert not seen
 
 
+def authorize_fixture_draft(c, service, plan):
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+
+    from app.db.models import AgentPermissionAssignmentRow, IdentityPermissionRow
+    from app.development_agent.native_queue import original_state
+    from app.models.operational_authorization import (
+        ApproveOperatingDraft,
+        OperatingDraftLimits,
+        RuntimeGrantIntent,
+        RuntimeGrantLimits,
+        RuntimeGrantRequest,
+        SourceValidationLimits,
+    )
+    from tests.test_operational_authorization import policy_fixture, policy_request, signed_readback
+
+    app = c.app
+    with c.native.repository.sessions() as session:
+        row = c.native.repository.lookup(session, plan.workspace_id)
+        reservation_plan = c.native.repository.contract(row).plan
+    fixture = policy_fixture(app, c.actor, c.native.preparation.workspace, None, reservation_plan)
+    source = build_execution_plan(original_state(c.record.plan), boundary="publication")
+    policy = fixture.policy.model_copy(
+        update={
+            "runtime_grants": RuntimeGrantLimits(lifetime_seconds=300, maximum_renewals=0),
+            "source_validation": SourceValidationLimits(
+                allowed_paths=tuple(change.path for change in source.code_state.changes),
+                allowed_gates=tuple(gate.gate for gate in source.validation.gates),
+                validation_policy_sha256=source.validation.policy_digest,
+                lifetime_seconds=300,
+            ),
+            "native_commit_lifetime_seconds": 300,
+            "draft_publication": OperatingDraftLimits(
+                repository_id=plan.repository_id,
+                base_branch=plan.base_branch,
+                branch_prefix="codex/",
+                publisher_policy_sha256=service.policy_digest,
+                lifetime_seconds=300,
+            ),
+        }
+    )
+    approved = fixture.authorization.approve(fixture.operator, policy_request(policy))
+    receipt = fixture.authorization.accept_readback(
+        fixture.operator, signed_readback(fixture, approved)
+    )
+    intent = RuntimeGrantIntent(
+        policy_id=approved.policy_id,
+        receipt_id=receipt.receipt_id,
+        repository_id=reservation_plan.repository_id,
+        runtime_run_id=plan.runtime_run_id,
+        base_sha=reservation_plan.base_sha,
+        expected_plan_hash=reservation_plan.plan_hash,
+        worker_id=c.request.worker_id,
+        lease_token=c.request.lease_token,
+    )
+    with app.state.task_leases._write() as session:
+        assignments = session.scalars(
+            select(AgentPermissionAssignmentRow)
+            .join(IdentityPermissionRow)
+            .where(
+                AgentPermissionAssignmentRow.agent_id == c.actor.actor_id,
+                IdentityPermissionRow.stable_key.in_(("runtime.read", "runtime.execute")),
+            )
+        ).all()
+        assert len(assignments) == 2
+        for assignment in assignments:
+            assignment.revoked_at = datetime.now(UTC)
+    grants = app.state.operating_runtime_grants
+    grant = grants.issue(
+        c.actor,
+        RuntimeGrantRequest(
+            **intent.model_dump(),
+            expected_grant_plan_sha256=grants.preview(c.actor, intent).plan_sha256,
+        ),
+    )
+    app.state.github_publication_service = service
+    request = ApproveOperatingDraft(
+        **intent.model_dump(),
+        grant_id=grant.grant_id,
+        command_id="publication-proof",
+        native_command_id=plan.native_command_id,
+        validation_journal_id=plan.validation_journal_id,
+        expected_publication_plan_hash=plan.plan_hash,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/self-build/workspaces/{plan.workspace_id}/publication/operating-policy",
+            json=request.model_dump(mode="json"),
+            headers={"x-jarvis-actor-id": c.actor.actor_id},
+        )
+    assert response.status_code == 200, response.text
+    return PublicationRequest(
+        command_id=request.command_id,
+        expected_plan_hash=plan.plan_hash,
+        approval_id=response.json()["data"]["approval_id"],
+        worker_id=request.worker_id,
+        lease_token=request.lease_token,
+    )
+
+
 # Real Git checkpoint and restart can exceed the default during setup alone.
 @pytest.mark.timeout(1350)
-def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeypatch):
+@pytest.mark.parametrize("workspace", ["delegated_runtime"], indirect=True)
+@pytest.mark.parametrize("native_test_source_path", ["docs/example.md"], indirect=True)
+@pytest.mark.parametrize("delegated", [False, True])
+def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeypatch, delegated):
     c = context
 
     class FixtureCommitGate:
@@ -191,14 +296,17 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
     plan = service.preview(
         c.actor, c.record.workspace_id, c.record.command_id, "fixture-validation"
     )
-    approved = service.approve(operator, plan, expected_plan_hash=plan.plan_hash)
-    request = PublicationRequest(
-        command_id="publication-proof",
-        expected_plan_hash=plan.plan_hash,
-        approval_id=approved["approval_id"],
-        worker_id=c.request.worker_id,
-        lease_token=c.request.lease_token,
-    )
+    if delegated:
+        request = authorize_fixture_draft(c, service, plan)
+    else:
+        approved = service.approve(operator, plan, expected_plan_hash=plan.plan_hash)
+        request = PublicationRequest(
+            command_id="publication-proof",
+            expected_plan_hash=plan.plan_hash,
+            approval_id=approved["approval_id"],
+            worker_id=c.request.worker_id,
+            lease_token=c.request.lease_token,
+        )
     branch, remote, prs, posts = plan.branch, [None], [], {"git": 0, "pr": 0}
     calls, attempts = [], []
 
@@ -299,7 +407,9 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
         dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
     )
     with pytest.raises(DomainError) as missing:
-        PublicationJournal(service).read(c.actor, plan.workspace_id, operation_id)
+        PublicationJournal(service).read(
+            service.execution_actor(c.actor, request, plan), plan.workspace_id, operation_id
+        )
     assert missing.value.code == "GITHUB_PUBLICATION_NOT_FOUND"
 
     uncertain = advance()
@@ -317,6 +427,9 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
         previous_calls = calls.copy()
         assert advance() == recovered
         assert calls == previous_calls and attempts == [True, True]
+
+    if delegated:
+        return
 
     # A consumes a protected historical reference, never caller-supplied source.
     from app.github_publication.source_link import read_source_link

@@ -118,7 +118,7 @@ def test_legacy_inspection_preserves_original_serialized_hash():
 
 
 @pytest.fixture
-def applied(editing):
+def applied(editing, native_test_source_path):
     app, actor, operator, mutation, request, target, _ = editing
     result = mutation.apply(actor, request)
     assert result.state == "complete"
@@ -151,7 +151,7 @@ def applied(editing):
     )
     selection = CommitSelection(
         source_edit_record_id=request.editing_record_id,
-        selection=("source.py",),
+        selection=(native_test_source_path,),
         metadata=CommitMetadata(author=person, committer=person, message="Verified source edit\n"),
     )
     workspace_id = result.plan.workspace_id

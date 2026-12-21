@@ -92,6 +92,7 @@ class ValidationJournalService:
         boundary="publication",
         queue_id=None,
         dispatch_id=None,
+        committed_head=False,
     ):
         row, run = self._context(actor, workspace_id, session, write=False)
         if queue_id is None:
@@ -101,7 +102,7 @@ class ValidationJournalService:
             if not callable(read_for_queue):
                 fail("VALIDATION_QUEUE_REQUIRED", "Trusted validation queue is unavailable.", 403)
             state, queued_plan_hash = read_for_queue(
-                row, session, queue_id, dispatch_id=dispatch_id
+                row, session, queue_id, dispatch_id=dispatch_id, committed_head=committed_head
             )
         if (
             state.repository_identity != row.repository_identity
@@ -431,7 +432,7 @@ class ValidationJournalService:
             row = session.get(DevelopmentWorkspaceRow, workspace_id)
             if row is None:
                 fail("VALIDATION_WORKSPACE_NOT_FOUND", "Workspace was not found.", 404)
-            self.workspace.authorize(actor, row.task_id, session)
+            self.workspace.authorize_evidence(actor, row.task_id, workspace_id, session)
             entries = self._entries(session, row.task_id, journal_id)
             if not entries:
                 fail("VALIDATION_JOURNAL_NOT_FOUND", "Validation journal was not found.", 404)
@@ -788,14 +789,26 @@ class ValidationJournalService:
                 403,
             )
 
-    def assess(self, actor, workspace_id, journal_id, *, now, max_age_seconds=3600):
+    def assess(
+        self,
+        actor,
+        workspace_id,
+        journal_id,
+        *,
+        now,
+        max_age_seconds=3600,
+        protected_state_reader=None,
+    ):
         """Assess final acknowledged history; this grants no execution authority."""
         snapshot = self._final_snapshot(actor, workspace_id, journal_id)
         with self.repository.sessions() as session:
             row = session.get(DevelopmentWorkspaceRow, workspace_id)
-            self.workspace.authorize(actor, row.task_id, session)
+            self.workspace.authorize_evidence(actor, row.task_id, workspace_id, session)
             approved_hash = self._approved_hash(session, row, snapshot)
-            current_state = self.state_reader(row, session)
+            if protected_state_reader is None:
+                current_state = self.state_reader(row, session)
+            else:
+                current_state = protected_state_reader(row, session)
         receipts = tuple(step.receipt for step in snapshot.steps if step.receipt is not None)
         return assess_receipts(
             current_state,

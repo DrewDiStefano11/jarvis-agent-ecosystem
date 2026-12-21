@@ -67,7 +67,6 @@ def workspace_binding(app, row, session):
 
 def capture(app, actor, workspace_id, request, *, finalize=None):
     executor = app.state.development_executor
-    plan = native_plan(executor, actor, workspace_id, request)
     native = app.state.self_build_native_commit_service
     from app.self_build.commit_journal import NativeCommitJournal
 
@@ -77,6 +76,16 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
         if error.code != "GIT_COMMIT_EXECUTION_NOT_FOUND":
             raise
         current = None
+    if (
+        current is not None
+        and current.state == "checkpointed"
+        and current.original_approval_id == request.approval_id
+        and current.plan.plan_hash == request.expected_plan_hash
+    ):
+        plan = current.plan
+    else:
+        plan = native_plan(executor, actor, workspace_id, request)
+
     if current is not None:
 
         def measured(state, history, preview, guard):
@@ -154,13 +163,37 @@ class QueuedCommitStateReader:
         actor, _, _, request = workspace_binding(self.app, row, session)
         return capture(self.app, actor, row.id, request)
 
-    def read_for_queue(self, row, session, queue_id, *, dispatch_id=None):
+    def read_for_queue(self, row, session, queue_id, *, dispatch_id=None, committed_head=False):
+        from app.self_build.commit_journal import NativeCommitJournal
+
         actor, _, selection, request = workspace_binding(self.app, row, session)
         if selection.queue_id != queue_id or (
             dispatch_id is not None and selection.dispatch_id != dispatch_id
         ):
             refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
-        return capture(self.app, actor, row.id, request), selection.validation_execution_plan_hash
+        if not committed_head:
+            return capture(
+                self.app, actor, row.id, request
+            ), selection.validation_execution_plan_hash
+
+        commit = NativeCommitJournal(self.service).history(actor, row.id, request.command_id)
+        if commit.current.state != "checkpointed":
+            refuse("DEVELOPMENT_NATIVE_COMMIT_PENDING")
+        original = original_state(commit.original.plan)
+        if (
+            build_execution_plan(original, boundary="publication").execution_plan_hash
+            != selection.validation_execution_plan_hash
+        ):
+            refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+        expected = original.model_copy(
+            update={
+                "head_sha": commit.original.plan.preparation.plan.proposal.prospective_commit_sha
+            }
+        )
+        measured = capture(self.app, actor, row.id, request)
+        if measured != expected:
+            refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+        return measured, build_execution_plan(expected, boundary="publication").execution_plan_hash
 
     @property
     def service(self):

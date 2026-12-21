@@ -85,6 +85,39 @@ def test_contiguous_exact_head_observation_reports_manual_readiness():
     assert fold(entries).plan == plan()
 
 
+def test_acknowledged_draft_requires_checkpoint_and_original_approval_receipt(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.github_publication.journal import PublicationJournal
+    from app.models.publication_lifecycle import PublicationRequest
+
+    entries = history()
+    snapshot = fold(entries)
+    journal = PublicationJournal.__new__(PublicationJournal)
+    request = PublicationRequest(
+        command_id="draft",
+        expected_plan_hash=snapshot.plan.plan_hash,
+        approval_id="approved",
+        worker_id="worker",
+        lease_token="fixture-lease",
+    )
+    event = SimpleNamespace(
+        payload={"payload": {"commandId": request.command_id, "approvalId": request.approval_id}},
+    )
+    session = SimpleNamespace(scalars=lambda _: SimpleNamespace(all=lambda: [event]))
+    actor, row = object(), SimpleNamespace(task_id=snapshot.plan.task_id)
+    monkeypatch.setattr(journal, "entries", lambda *_: entries)
+    checkpointed = None
+    monkeypatch.setattr(journal, "checkpoint", lambda *_: (checkpointed, None, None))
+    assert journal.acknowledged_draft(session, actor, row, request, snapshot.plan) is None
+    checkpointed = object()
+    assert journal.acknowledged_draft(session, actor, row, request, snapshot.plan) == snapshot
+    event.payload["payload"]["approvalId"] = "foreign-approval"
+    with pytest.raises(DomainError) as error:
+        journal.acknowledged_draft(session, actor, row, request, snapshot.plan)
+    assert error.value.code == "GITHUB_PUBLICATION_JOURNAL_INVALID"
+
+
 @pytest.mark.parametrize("state", ["failed", "cancelled", "skipped", "stale"])
 def test_nonpassing_checks_never_complete_publication(state):
     entries = history()

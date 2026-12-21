@@ -42,6 +42,11 @@ from tests.test_self_build_workspaces import workspace as workspace
 @pytest.fixture
 def candidate(workspace):
     app, worker, service, reservation, _, _ = workspace
+    plan = service.preview(worker, reservation)
+    return policy_fixture(app, worker, service, reservation, plan)
+
+
+def policy_fixture(app, worker, service, reservation, plan):
     access = app.state.remote_control_service.access
     operator = access.authenticate("Bearer " + "x" * 48, secure_transport=True)
     key = Ed25519PrivateKey.generate()
@@ -65,7 +70,6 @@ def candidate(workspace):
         approved_artifacts=artifacts,
     )
     app.state.settings.operating_verifier_trust_json = trust.model_dump_json()
-    plan = service.preview(worker, reservation)
     with app.state.repository.session_factory() as session:
         run = service.repository.runtime(session, plan.runtime_run_id)
         spec = json.loads(run.specification_json)

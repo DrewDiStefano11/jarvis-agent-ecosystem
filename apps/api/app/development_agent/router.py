@@ -268,6 +268,32 @@ def queue_native_commit(
     )
 
 
+@router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/native-commit/queue/operating-policy",
+    response_model=TypedApiResponse[NativeQueueSelection],
+)
+def queue_policy_commit(
+    workspace_id: str,
+    dispatch_id: str,
+    body: QueueDevelopmentCommit,
+    request: Request,
+    principal: Actor,
+):
+    from app.development_agent.native_queue import enqueue
+
+    return TypedApiResponse(
+        data=enqueue(
+            request.app.state.development_executor,
+            None,
+            principal,
+            workspace_id,
+            dispatch_id,
+            body,
+            kind="commit",
+        )
+    )
+
+
 @operator_router.post(
     "/{workspace_id}/iterations/{dispatch_id}/native-commit/validation/approve",
     response_model=TypedApiResponse[JournalApproval],
@@ -327,6 +353,32 @@ def queue_publication(
             request.app.state.development_executor,
             principal,
             owner,
+            workspace_id,
+            dispatch_id,
+            body,
+            kind="publication",
+        )
+    )
+
+
+@router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/publication/queue/operating-policy",
+    response_model=TypedApiResponse[NativeQueueSelection],
+)
+def queue_policy_publication(
+    workspace_id: str,
+    dispatch_id: str,
+    body: QueueDevelopmentPublication,
+    request: Request,
+    principal: Actor,
+):
+    from app.development_agent.native_queue import enqueue
+
+    return TypedApiResponse(
+        data=enqueue(
+            request.app.state.development_executor,
+            None,
+            principal,
             workspace_id,
             dispatch_id,
             body,

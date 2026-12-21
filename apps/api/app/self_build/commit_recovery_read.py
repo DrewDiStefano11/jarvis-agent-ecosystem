@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
 
+from app.agent_runtime.authorization import ScopedRuntimeEvidenceActor
 from app.models.git_execution import NativeCommitRecovery
 from app.self_build.checkout_driver import pin_read_tree
 from app.self_build.commit_journal import NativeCommitJournal
@@ -45,8 +46,13 @@ def inspect_recovery(service, actor, workspace_id, command_id, finalize=None, *,
 
     def live():
         with service.repository.sessions() as session:
+            options = (
+                {"publication_evidence": True}
+                if isinstance(actor, ScopedRuntimeEvidenceActor)
+                else {}
+            )
             row, attempt, policy, current_creation, nonce = service.preparation.live(
-                actor, workspace_id, session, request=request
+                actor, workspace_id, session, request=request, **options
             )
             service.permission(actor, row, session)
             if attempt != proposal.lineage.attempt_id or current_creation != creation:

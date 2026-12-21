@@ -17,6 +17,7 @@ from app.models.validation_cleanup import (
     StorageRegistration,
 )
 from app.models.validation_isolation import SourceCapsule
+from app.operating_hyperv import require_operating_hyperv
 from app.tool_execution.filesystem import windows_directory, windows_final_path
 from app.validation_journal.native_delivery import NativeDeliveryJournal
 from app.validation_runner.cleanup import deletion_handle, private_acl, private_windows_acl
@@ -102,6 +103,16 @@ def stage_native_source(
 
     medium = build_source_media(capsule, payload, authority_check=authority_check)
     guard()
+    with journal.repository.leases._write() as session:
+        journal._fence(actor, workspace_id, request, session)
+        require_operating_hyperv(
+            journal,
+            session,
+            request,
+            binding,
+            enrollment_sha256=enrollment_digest,
+            image_byte_count=len(medium),
+        )
     try:
         if resume_registration_digest is None:
             staged = _stage_files(

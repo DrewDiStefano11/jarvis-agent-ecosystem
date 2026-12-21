@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import AwareDatetime, Field, field_validator, model_serializer, model_validator
 
@@ -48,6 +49,29 @@ class WorkspaceTarget(Contract):
 class RuntimeGrantLimits(Contract):
     lifetime_seconds: int = Field(ge=1, le=300, strict=True)
     maximum_renewals: int = Field(ge=0, le=16, strict=True)
+
+
+class OperatingHyperVLimits(Contract):
+    vm_id: UUID
+    provisioning_sha256: Digest
+    source_image_max_bytes: int = Field(ge=1, le=140_000_000, strict=True)
+
+    @field_validator("vm_id")
+    @classmethod
+    def nonzero_vm(cls, value):
+        if not value.int:
+            raise ValueError("a specific enrolled VM is required")
+        return value
+
+
+class OperatingDraftLimits(Contract):
+    repository_id: int = Field(gt=0, strict=True)
+    base_branch: str = Field(min_length=1, max_length=200)
+    branch_prefix: str = Field(
+        pattern=r"^codex/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]*$", max_length=120
+    )
+    publisher_policy_sha256: Digest
+    lifetime_seconds: int = Field(ge=1, le=3600, strict=True)
 
 
 class SourceValidationLimits(Contract):
@@ -114,6 +138,9 @@ class OperatingPolicy(Contract):
     additional_targets: tuple[WorkspaceTarget, ...] = Field(default=(), max_length=7)
     runtime_grants: RuntimeGrantLimits | None = None
     source_validation: SourceValidationLimits | None = None
+    hyper_v: OperatingHyperVLimits | None = None
+    native_commit_lifetime_seconds: int | None = Field(default=None, ge=1, le=3600, strict=True)
+    draft_publication: OperatingDraftLimits | None = None
     artifacts: ArtifactMeasurement
     verifier_trust_sha256: Digest
     starts_at: AwareDatetime
@@ -128,6 +155,12 @@ class OperatingPolicy(Contract):
             raise ValueError("each task may appear only once in the policy")
         if self.source_validation is not None and self.runtime_grants is None:
             raise ValueError("source validation requires an explicit runtime grant scope")
+        if self.hyper_v is not None and self.source_validation is None:
+            raise ValueError("Hyper-V requires an explicit protected source validation scope")
+        if self.native_commit_lifetime_seconds is not None and self.source_validation is None:
+            raise ValueError("native commit requires an explicit protected source validation scope")
+        if self.draft_publication is not None and self.source_validation is None:
+            raise ValueError("draft publication requires an explicit protected source scope")
         return self
 
     @model_serializer(mode="wrap")
@@ -139,6 +172,12 @@ class OperatingPolicy(Contract):
             payload.pop("runtime_grants", None)
         if self.source_validation is None:
             payload.pop("source_validation", None)
+        if self.hyper_v is None:
+            payload.pop("hyper_v", None)
+        if self.native_commit_lifetime_seconds is None:
+            payload.pop("native_commit_lifetime_seconds", None)
+        if self.draft_publication is None:
+            payload.pop("draft_publication", None)
         return payload
 
     def targets(self):
@@ -210,7 +249,12 @@ class RuntimeGrantRequest(RuntimeGrantIntent):
 
 
 RuntimeGrantUse = Literal[
-    "runtime.read", "runtime.heartbeat", "workspace.reserve", "source.validate"
+    "runtime.read",
+    "runtime.heartbeat",
+    "workspace.reserve",
+    "source.validate",
+    "git.commit",
+    "github.draft",
 ]
 
 
@@ -229,7 +273,7 @@ class RuntimeGrantPlan(Contract):
     worker_id: Identifier
     lease_attempt: int = Field(ge=1, strict=True)
     lease_sha256: Digest
-    uses: tuple[RuntimeGrantUse, ...] = Field(min_length=3, max_length=4)
+    uses: tuple[RuntimeGrantUse, ...] = Field(min_length=3, max_length=6)
     lifetime_seconds: int = Field(ge=1, le=300, strict=True)
     maximum_renewals: int = Field(ge=0, le=16, strict=True)
 
@@ -257,6 +301,50 @@ class UseRuntimeGrant(RuntimeGrantIntent):
     grant_id: Identifier
 
 
+class ApproveOperatingNativeCommit(UseRuntimeGrant):
+    command_id: Identifier
+    preparation_command_id: Identifier
+    inspection_approval_id: Identifier
+    expected_inspection_plan_hash: Digest
+    expected_native_plan_hash: Digest
+
+
+class NativeCommitDecision(WorkspaceIntent):
+    policy_id: Identifier
+    policy_sha256: Digest
+    approved_by: Identifier
+    receipt_id: Identifier
+    expected_plan_hash: Digest
+    worker_id: Identifier
+    runtime_grant_plan_sha256: Digest
+    command_id: Identifier
+    workspace_id: Identifier
+    native_plan_hash: Digest
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class ApproveOperatingDraft(UseRuntimeGrant):
+    command_id: Identifier
+    native_command_id: Identifier
+    validation_journal_id: Identifier
+    expected_publication_plan_hash: Digest
+
+
+class DraftPublicationDecision(WorkspaceIntent):
+    policy_id: Identifier
+    policy_sha256: Digest
+    approved_by: Identifier
+    receipt_id: Identifier
+    expected_plan_hash: Digest
+    worker_id: Identifier
+    runtime_grant_plan_sha256: Digest
+    command_id: Identifier
+    publication_plan_hash: Digest
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
 class OperatingHeartbeatRequest(UseRuntimeGrant):
     command: HeartbeatCommand
 
@@ -264,6 +352,7 @@ class OperatingHeartbeatRequest(UseRuntimeGrant):
 class ApproveOperatingSourceValidation(UseRuntimeGrant):
     queue_id: Digest
     expected_execution_plan_hash: Digest
+    committed_head: bool = Field(default=False, strict=True)
 
 
 class SourceValidationBinding(WorkspaceIntent):
@@ -277,6 +366,7 @@ class SourceValidationBinding(WorkspaceIntent):
     runtime_grant_plan_sha256: Digest
     execution_plan_hash: Digest
     queue_id: Digest
+    committed_head: bool = Field(default=False, strict=True)
 
 
 class WorkspacePolicyEvaluation(Contract):

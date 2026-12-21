@@ -30,7 +30,7 @@ pytest_plugins = ["tests.test_self_build_git_inspection"]
 
 
 @pytest.fixture
-def editing(creation, request):
+def editing(creation, native_test_source_path, request):
     from contextlib import ExitStack
     from types import SimpleNamespace
 
@@ -68,7 +68,7 @@ def editing(creation, request):
     policy = creator.workspace.policies.get("jarvis")
     target = Path(policy.worktree_root) / workspace_id
     operation = getattr(request, "param", "modify")
-    source_path = "new.py" if operation == "add" else "source.py"
+    source_path = "new.py" if operation == "add" else native_test_source_path
     before, after = content(b"value = 1\n", "100644"), content(b"value = 2\n", "100644")
     change = SourceChange(
         path=source_path,

@@ -1202,6 +1202,7 @@ def operating_source(journal, request):
     from app.models.development_validation import FileChange
     from app.models.operational_authorization import (
         ApproveOperatingSourceValidation,
+        OperatingHyperVLimits,
         RuntimeGrantIntent,
         RuntimeGrantLimits,
         RuntimeGrantRequest,
@@ -1229,10 +1230,17 @@ def operating_source(journal, request):
     )
     service.state_reader.queue_id = "b" * 64
 
-    def read_for_queue(row, session, queue_id, *, dispatch_id=None):
+    def read_for_queue(row, session, queue_id, *, dispatch_id=None, committed_head=False):
         if queue_id != service.state_reader.queue_id:
             raise DomainError("VALIDATION_QUEUE_CHANGED", "Native queue changed.", 409)
         measured = service.state_reader(row, session)
+        if committed_head:
+            committed = getattr(service.state_reader, "committed", None)
+            if committed is None:
+                raise DomainError(
+                    "VALIDATION_COMMIT_PENDING", "Native commit awaits checkpoint.", 409
+                )
+            measured = measured.model_copy(update={"head_sha": committed})
         return measured, build_execution_plan(measured, boundary="publication").execution_plan_hash
 
     service.state_reader.read_for_queue = read_for_queue
@@ -1248,6 +1256,29 @@ def operating_source(journal, request):
             ),
         }
     )
+    if getattr(request, "param", None) == "hyperv":
+        from hashlib import sha256
+
+        artifacts = trust.trust.approved_artifacts.model_copy(
+            update={
+                "host_id": sha256(b"12345678-1234-1234-1234-123456789abd").hexdigest(),
+            }
+        )
+        trust.trust = trust.trust.model_copy(update={"approved_artifacts": artifacts})
+        app.state.settings.operating_verifier_trust_json = trust.trust.model_dump_json()
+        from app.self_build.policy import digest
+
+        policy = policy.model_copy(
+            update={
+                "artifacts": artifacts,
+                "verifier_trust_sha256": digest(trust.trust.model_dump(mode="json")),
+                "hyper_v": OperatingHyperVLimits(
+                    vm_id="12345678-1234-1234-1234-123456789abc",
+                    provisioning_sha256="5" * 64,
+                    source_image_max_bytes=4096,
+                ),
+            }
+        )
     approved = trust.authorization.approve(operator, policy_request(policy))
     readback = trust.authorization.accept_readback(operator, signed_readback(trust, approved))
     intent = RuntimeGrantIntent(
@@ -1276,6 +1307,79 @@ def operating_source(journal, request):
         journal_request,
         grant_request,
     )
+
+
+@pytest.mark.parametrize("operating_source", ["hyperv"], indirect=True)
+def test_operating_hyperv_scope_pins_host_enrollment_vm_limits_and_source(operating_source):
+    from uuid import UUID
+
+    from app.models.hyper_v_control import HyperVBinding
+    from app.operating_hyperv import require_operating_hyperv
+
+    delegated, actor, _, workspace_id, approval, request, _ = operating_source
+    journal = delegated.journal
+    decision = delegated.approve(actor, workspace_id, approval)
+    protected = request.model_copy(
+        update={
+            "approval_id": decision.approval_id,
+            "expected_plan_hash": decision.plan.execution_plan_hash,
+        }
+    )
+    binding = HyperVBinding(
+        host_identity="host-1",
+        host_machine_guid="12345678-1234-1234-1234-123456789abd",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        ownership_digest="a" * 64,
+        provisioning_digest="5" * 64,
+        capsule_digest="b" * 64,
+    )
+    with journal.repository.leases._write() as session:
+        journal._fence(actor, workspace_id, protected, session)
+        require_operating_hyperv(
+            journal,
+            session,
+            protected,
+            binding,
+            enrollment_sha256="b" * 64,
+            image_byte_count=4096,
+        )
+        for change in (
+            {"host_machine_guid": UUID("12345678-1234-1234-1234-123456789aba")},
+            {"vm_id": UUID("12345678-1234-1234-1234-123456789abe")},
+            {"provisioning_digest": "9" * 64},
+        ):
+            with pytest.raises(DomainError) as denied:
+                require_operating_hyperv(
+                    journal, session, protected, binding.model_copy(update=change)
+                )
+            assert denied.value.code == "OPERATING_HYPERV_SCOPE_DENIED"
+        for changed_limit in ({"enrollment_sha256": "9" * 64}, {"image_byte_count": 4097}):
+            with pytest.raises(DomainError) as denied:
+                require_operating_hyperv(journal, session, protected, binding, **changed_limit)
+            assert denied.value.code == "OPERATING_HYPERV_SCOPE_DENIED"
+
+
+def test_operating_source_requires_a_distinct_committed_head_decision(operating_source):
+    from app.development_validation.evidence import build_execution_plan
+
+    delegated, actor, _, workspace_id, approval, _, _ = operating_source
+    parent = delegated.approve(actor, workspace_id, approval)
+    changed = parent.plan.code_state.model_copy(update={"head_sha": "4" * 40})
+    expected = build_execution_plan(changed, boundary="publication")
+    next_approval = approval.model_copy(
+        update={
+            "committed_head": True,
+            "expected_execution_plan_hash": expected.execution_plan_hash,
+        }
+    )
+    with pytest.raises(DomainError) as pending:
+        delegated.approve(actor, workspace_id, next_approval)
+    assert pending.value.code == "VALIDATION_COMMIT_PENDING"
+    delegated.journal.state_reader.committed = changed.head_sha
+    committed = delegated.approve(actor, workspace_id, next_approval)
+    assert committed.approval_id != parent.approval_id
+    assert committed.plan == expected
+    assert delegated.approve(actor, workspace_id, next_approval) == committed
 
 
 def test_operating_source_decision_is_durable_and_survives_runtime_renewal(operating_source):
@@ -5005,17 +5109,19 @@ def _reopen_launcher_fixture(claim):
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Private Windows message pipe")
-@pytest.mark.parametrize("case", ["ok", "fail", "mismatch", "lost", "untrusted", "unstaged"])
-def test_protected_single_gate_launcher(monkeypatch, case):
+@pytest.mark.parametrize(
+    "case", ["ok", "fail", "mismatch", "lost", "untrusted", "unstaged", "unregistered"]
+)
+def test_protected_single_gate_launcher(monkeypatch, case, native_delivery_bundle):
     from contextlib import contextmanager
     from datetime import timedelta
     from types import SimpleNamespace as NS
-    from uuid import uuid4
 
     from app.validation_journal import guest_launcher as launcher
     from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence
     from app.validation_runner.media import NativeMediaDelivery
 
+    _, effects, registration, _, _ = native_delivery_bundle
     events = []
     claim = GuestBootClaim(
         journal_id=case,
@@ -5023,7 +5129,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
         attachment_id="attach",
         registration_id="registration",
         enrollment_id="enrollment",
-        vm_id=uuid4(),
+        vm_id=registration.binding.vm_id,
         command_run_id="gate",
         capsule_digest="2" * 64,
         plan_hash="3" * 64,
@@ -5038,7 +5144,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
     fence.enrollment, fence.activation = claim.enrollment_id, claim.activation_digest
 
     def preflight(*args):
-        assert args[2] == "registration"
+        assert args[2] is registration
         assert args[3:5] == (claim.enrollment_id, claim.activation_digest)
         events.append("preflight")
         if case == "unstaged":
@@ -5076,7 +5182,8 @@ def test_protected_single_gate_launcher(monkeypatch, case):
 
     fence.running_gate = run
     fence.measured = measured
-    fence.delivery = media.effects = NS(exchange_started_gate=exchange)
+    fence.delivery = media.effects = effects
+    monkeypatch.setattr(effects, "exchange_started_gate", exchange)
     monkeypatch.setattr(
         launcher, "sys", NS(flags=NS(isolated=case != "untrusted"), modules=launcher.sys.modules)
     )
@@ -5085,7 +5192,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
         return launcher.run_protected_gate(
             fence,
             media,
-            NS(registration="registration"),
+            NS(registration=object() if case == "unregistered" else registration),
             None,
             registry_root=None,
             enrollment_digest=None,
@@ -5104,7 +5211,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
     else:
         with pytest.raises(OSError if case == "lost" else DomainError):
             execute()
-    if case == "untrusted":
+    if case in {"untrusted", "unregistered"}:
         assert not events
     elif case == "unstaged":
         assert events == ["preflight"]
@@ -5119,7 +5226,7 @@ def test_protected_single_gate_launcher(monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", ["ok", "unstaged", "unbound_monitor", "foreign", "failed"])
-def test_enrolled_gate_preserves_media_custody(monkeypatch, case):
+def test_enrolled_gate_preserves_media_custody(monkeypatch, case, native_delivery_bundle):
     from contextlib import contextmanager
     from types import SimpleNamespace as NS
 
@@ -5128,20 +5235,21 @@ def test_enrolled_gate_preserves_media_custody(monkeypatch, case):
     from app.validation_runner.media import NativeMediaDelivery
     from app.validation_runner.windows_credential_store import StagedGuestChannelKeys
 
+    _, effects, registration, capsule, _ = native_delivery_bundle
     events = []
     fence = object.__new__(GuestBootFence)
     fence.enrollment, fence.activation = "enrollment", "activation"
     fence.guard = lambda: None
     delivery = object.__new__(NativeMediaDelivery)
-    registration, snapshot = object(), object()
-    capsule = NS(execution_plan=object())
+    snapshot = object()
     intent = NS(registration=registration)
 
     def verify_detachment(detached):
         assert detached is intent
         events.append("detachment acknowledged")
 
-    fence.delivery = delivery.effects = NS(require_detached=verify_detachment)
+    fence.delivery = delivery.effects = effects
+    monkeypatch.setattr(effects, "require_detached", verify_detachment)
     monkeypatch.setattr(launcher, "os", NS(name="nt"))
     monkeypatch.setattr(launcher, "sys", NS(flags=NS(isolated=True), modules=launcher.sys.modules))
 
