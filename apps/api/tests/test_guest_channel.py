@@ -430,9 +430,7 @@ def _activation_preflight_fixture(tmp_path):
     child_digest = "3" * 64
     (root / "hyper-v-validation-control.ps1").write_bytes(b"synthetic control script\n")
     (root / "start-enrolled-guest.ps1").write_bytes(b"synthetic start script\n")
-    records = {
-        name: sha256(f"record:{name}".encode()).hexdigest() for name in sorted(_RECORDS)
-    }
+    records = {name: sha256(f"record:{name}".encode()).hexdigest() for name in sorted(_RECORDS)}
     records["hyper-v-validation-control.ps1"] = sha256(
         (root / "hyper-v-validation-control.ps1").read_bytes()
     ).hexdigest()
@@ -479,9 +477,11 @@ def _activation_preflight_fixture(tmp_path):
         service_sid="S-1-5-32-544",
         entries=(),
     )
-    storage_raw = RegisteredValidationVm(
-        registration=registration, journal_id="journal-1"
-    ).model_dump_json().encode()
+    storage_raw = (
+        RegisteredValidationVm(registration=registration, journal_id="journal-1")
+        .model_dump_json()
+        .encode()
+    )
     storage_digest = sha256(storage_raw).hexdigest()
     (root / f"controller-storage-{storage_digest}.json").write_bytes(storage_raw)
 
@@ -577,7 +577,9 @@ def _checks_by_name(report):
 def test_activation_preflight_ready_when_all_prerequisites_pass(tmp_path):
     from app.validation_runner.activation_preflight import evaluate_activation_preflight
 
-    report = evaluate_activation_preflight(**_preflight_kwargs(_activation_preflight_fixture(tmp_path)))
+    report = evaluate_activation_preflight(
+        **_preflight_kwargs(_activation_preflight_fixture(tmp_path))
+    )
     assert report.ready
     assert report.overall.code == "READY_FOR_ACTIVATION"
     assert report.exit_code() == 0
@@ -686,7 +688,11 @@ def test_activation_preflight_missing_watchdog_distinguished_from_platform(tmp_p
 
 @pytest.mark.parametrize(
     "result,code",
-    [("missing", "APPROVAL_MISSING"), ("expired", "APPROVAL_EXPIRED"), ("revoked", "APPROVAL_REVOKED")],
+    [
+        ("missing", "APPROVAL_MISSING"),
+        ("expired", "APPROVAL_EXPIRED"),
+        ("revoked", "APPROVAL_REVOKED"),
+    ],
 )
 def test_activation_preflight_approval_failures_distinguished(tmp_path, result, code):
     from app.validation_runner.activation_preflight import evaluate_activation_preflight
@@ -836,6 +842,7 @@ def test_activation_preflight_cli_records_only_never_claims_ready(tmp_path):
     result = subprocess.run(
         [
             sys.executable,
+            "-I",
             str(script),
             "--json",
             "--registry-root",

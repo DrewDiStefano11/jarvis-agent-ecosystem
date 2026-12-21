@@ -35,9 +35,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps" / "api"))
 
-from app.core.errors import DomainError  # noqa: E402
-from app.models.hyper_v_control import HyperVBinding  # noqa: E402
-from app.validation_runner.activation_preflight import evaluate_activation_preflight  # noqa: E402
+from app.core.errors import DomainError
+from app.models.hyper_v_control import HyperVBinding
+from app.validation_runner.activation_preflight import evaluate_activation_preflight
 
 
 def _load_bounded_json(path: Path) -> dict:
@@ -69,7 +69,9 @@ def _read_only_vm_probe(config_path: Path):
 
     def read_only(current, operation):
         if current != binding or operation != "inspect":
-            raise DomainError("HYPERV_ACCEPTANCE_READ_ONLY", "Read-only inspection required.", 409)
+            raise DomainError(
+                "HYPERV_ACCEPTANCE_READ_ONLY", "Read-only inspection required.", 409
+            )
 
     transport = NativeHyperVTransport(**config["transport"], authority_check=read_only)
     adapter = NativeHyperVAdapter(transport, authority_check=read_only)
@@ -89,7 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-journal-id")
     parser.add_argument("--binding-json", type=Path)
     parser.add_argument("--readonly-acceptance-config", type=Path)
-    parser.add_argument("--json", action="store_true", help="Print only the JSON report")
+    parser.add_argument(
+        "--json", action="store_true", help="Print only the JSON report"
+    )
     parser.add_argument(
         "--out",
         type=Path,
