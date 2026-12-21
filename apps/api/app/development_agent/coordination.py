@@ -13,6 +13,7 @@ from app.models.development_capacity import DevelopmentCapacityStatus
 from app.models.development_dispatch import DevelopmentAdmission
 from app.self_build.policy import digest
 from app.self_improvement.backlog_repository import active_task_scope
+from app.self_improvement.draft_capacity import settled_review_draft
 
 
 def overlapping_paths(left, right):
@@ -57,22 +58,40 @@ def validated_active_admissions(session):
     return validated
 
 
-def development_capacity_status(sessions, maximum_active_tasks):
+def execution_capacity(session, rows, review_pending_limit):
+    parked = (
+        sum(settled_review_draft(session, session.get(TaskRow, owner.task_id)) for _, owner in rows)
+        if review_pending_limit
+        else 0
+    )
+    return len(rows) - parked, parked
+
+
+def development_capacity_status(sessions, maximum_active_tasks, *, review_pending_limit=0):
     unavailable = DevelopmentCapacityStatus(maximumActiveTasks=maximum_active_tasks)
     try:
         with sessions() as session:
-            count = len(validated_active_admissions(session))
+            count, parked = execution_capacity(
+                session, validated_active_admissions(session), review_pending_limit
+            )
         return DevelopmentCapacityStatus(
             maximumActiveTasks=maximum_active_tasks,
             admittedTasks=count,
-            status="waiting" if count >= maximum_active_tasks else "available",
+            status="waiting"
+            if (
+                count >= maximum_active_tasks
+                or (review_pending_limit and parked >= review_pending_limit)
+            )
+            else "available",
             observedAt=datetime.now(UTC),
         )
     except (DomainError, SQLAlchemyError, ValueError, TypeError):
         return unavailable
 
 
-def require_independent_scope(session, workspace, plan, *, maximum_active_tasks=1):
+def require_independent_scope(
+    session, workspace, plan, *, maximum_active_tasks=1, review_pending_limit=0
+):
     if type(maximum_active_tasks) is not int or not 1 <= maximum_active_tasks <= 4:
         refuse("DEVELOPMENT_TASK_CAPACITY_INVALID")
     rows = validated_active_admissions(session)
@@ -103,5 +122,9 @@ def require_independent_scope(session, workspace, plan, *, maximum_active_tasks=
     # Count globally, including other repositories. All records above were
     # validated first; malformed ownership cannot hide behind a capacity refusal.
     # This is advisory in preview and runs under BEGIN IMMEDIATE in admit().
-    if not already_admitted and len(rows) >= maximum_active_tasks:
-        refuse("DEVELOPMENT_TASK_CAPACITY_BUSY")
+    if not already_admitted:
+        count, parked = execution_capacity(session, rows, review_pending_limit)
+        if review_pending_limit and parked >= review_pending_limit:
+            refuse("DEVELOPMENT_REVIEW_CAPACITY_BUSY")
+        if count >= maximum_active_tasks:
+            refuse("DEVELOPMENT_TASK_CAPACITY_BUSY")

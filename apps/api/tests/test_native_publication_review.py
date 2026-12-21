@@ -444,6 +444,7 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     from app.github_publication.lifecycle import fold
     from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
     from app.remote_control.access import RemoteControlAccess
+    from app.self_improvement.draft_capacity import settled_review_draft
     from tests.test_development_execution import prepare_native_pr_handoff_boundary
 
     await prepare_native_pr_handoff_boundary(development, monkeypatch)
@@ -451,7 +452,9 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     native = app.state.self_build_native_commit_service
     with native.repository.leases._write() as session:
         row = native.repository.lookup(session, context.workspace_id)
-        publication_id = session.get(TaskRow, row.task_id).result.removeprefix("publication:")
+        task = session.get(TaskRow, row.task_id)
+        assert settled_review_draft(session, task)
+        publication_id = task.result.removeprefix("publication:")
         publication = fold(
             app.state.native_publication_review_service.journal.entries(
                 session, row, publication_id
@@ -469,6 +472,14 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
             },
         )
         event.id = "publication-boundary-fixture"
+    available = development_capacity_status(
+        app.state.repository.session_factory, 1, review_pending_limit=2
+    )
+    assert available.status == "available" and available.admittedTasks == 0
+    full = development_capacity_status(
+        app.state.repository.session_factory, 1, review_pending_limit=1
+    )
+    assert full.status == "waiting" and full.admittedTasks == 0
     for key in ("results.read", "results.review", "runtime.read"):
         permission = _find_permission(app.state.identity_service, key)
         if permission is None:
