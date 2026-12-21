@@ -209,6 +209,31 @@ class AgentRuntimeService:
                     actor, command.command_type, specification=target, session=session
                 )
 
+        return self._handle_with_authority(
+            command, context, require_execution_enabled, execution_fence, commit_guard
+        )
+
+    def handle_leased_policy_heartbeat(
+        self, command, actor, context, *, execution_fence, commit_guard
+    ) -> RuntimeCommandResult:
+        """Only the protected runtime-grant consumer supplies this fenced context."""
+        if (
+            type(command) is not HeartbeatCommand
+            or context.actor != actor
+            or context.permission_key != "runtime.execute"
+            or context.resource_id != execution_fence.task_id
+            or context.decision.decisive_rule != "operating_runtime_grant"
+            or not context.decision.allowed
+            or context.allowed_by_admin
+            or not callable(commit_guard)
+        ):
+            raise RuntimePermissionDeniedError()
+        command = self._command_with_verified_actor(command, actor)
+        return self._handle_with_authority(command, context, True, execution_fence, commit_guard)
+
+    def _handle_with_authority(
+        self, command, context, require_execution_enabled, execution_fence, commit_guard
+    ):
         authorization_token = self._authorization_context.set(context)
         execution_token = self._execution_enabled_required.set(require_execution_enabled)
         fence_token = self._execution_fence.set(execution_fence)

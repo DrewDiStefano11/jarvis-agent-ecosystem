@@ -530,6 +530,11 @@ def create_app(
 
     app.state.operating_authorization = OperatingAuthorization(app)
     app.state.self_build_workspace_service = WorkspaceService(app)
+    from app.operating_runtime_grants import OperatingRuntimeGrants
+    from app.operating_runtime_router import router as operating_runtime_router
+
+    app.state.operating_runtime_grants = OperatingRuntimeGrants(app)
+    app.include_router(operating_runtime_router)
     app.state.self_build_git_service = GitInspectionService(app)
     app.state.self_build_creation_service = AdmittedWorkspaceCreationService(app)
     app.state.self_build_commit_service = CommitPreparationService(app)

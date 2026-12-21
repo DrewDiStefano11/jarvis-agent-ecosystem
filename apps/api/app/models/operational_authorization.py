@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, Field, model_serializer, model_validator
 
+from app.models.agent_runtime import HeartbeatCommand
 from app.models.self_build import Commit, Contract, Digest, Identifier, WorkspaceIntent
 
 PublicKey = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -43,6 +44,11 @@ class WorkspaceTarget(Contract):
     run_spec_sha256: Digest
 
 
+class RuntimeGrantLimits(Contract):
+    lifetime_seconds: int = Field(ge=1, le=300, strict=True)
+    maximum_renewals: int = Field(ge=0, le=16, strict=True)
+
+
 class OperatingPolicy(Contract):
     schema_version: Literal["1.0"] = "1.0"
     operation: Literal["workspace.reserve"] = "workspace.reserve"
@@ -54,6 +60,7 @@ class OperatingPolicy(Contract):
     # The immutable native run specification includes any selected model.
     run_spec_sha256: Digest
     additional_targets: tuple[WorkspaceTarget, ...] = Field(default=(), max_length=7)
+    runtime_grants: RuntimeGrantLimits | None = None
     artifacts: ArtifactMeasurement
     verifier_trust_sha256: Digest
     starts_at: AwareDatetime
@@ -73,6 +80,8 @@ class OperatingPolicy(Contract):
         payload = handler(self)
         if not self.additional_targets:
             payload.pop("additional_targets", None)
+        if self.runtime_grants is None:
+            payload.pop("runtime_grants", None)
         return payload
 
     def targets(self):
@@ -127,6 +136,70 @@ class PolicyWorkspaceRequest(WorkspaceIntent):
     expected_plan_hash: Digest
     worker_id: Identifier
     lease_token: str = Field(min_length=1, max_length=200, repr=False)
+    runtime_grant_id: Identifier | None = None
+
+
+class RuntimeGrantIntent(WorkspaceIntent):
+    policy_id: Identifier
+    receipt_id: Identifier
+    expected_plan_hash: Digest
+    worker_id: Identifier
+    lease_token: str = Field(min_length=1, max_length=200, repr=False)
+
+
+class RuntimeGrantRequest(RuntimeGrantIntent):
+    expected_grant_plan_sha256: Digest
+    previous_grant_id: Identifier | None = None
+
+
+RuntimeGrantUse = Literal["runtime.read", "runtime.heartbeat", "workspace.reserve"]
+
+
+class RuntimeGrantPlan(Contract):
+    schema_version: Literal["1.0"] = "1.0"
+    operation: Literal["runtime.grant"] = "runtime.grant"
+    policy_id: Identifier
+    policy_sha256: Digest
+    approved_by: Identifier
+    receipt_id: Identifier
+    workspace_plan_sha256: Digest
+    task_id: Identifier
+    run_id: Identifier
+    runtime_actor_id: Identifier
+    native_attempt_id: Identifier
+    worker_id: Identifier
+    lease_attempt: int = Field(ge=1, strict=True)
+    lease_sha256: Digest
+    uses: tuple[Literal["runtime.read"], Literal["runtime.heartbeat"], Literal["workspace.reserve"]]
+    lifetime_seconds: int = Field(ge=1, le=300, strict=True)
+    maximum_renewals: int = Field(ge=0, le=16, strict=True)
+
+
+class RuntimeGrantPreview(Contract):
+    plan: RuntimeGrantPlan
+    plan_sha256: Digest
+
+
+class RuntimeGrantRecord(Contract):
+    plan: RuntimeGrantPlan
+    plan_sha256: Digest
+    previous_grant_id: Identifier | None
+    renewal_number: int = Field(ge=0, le=16, strict=True)
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class RuntimeGrant(Contract):
+    grant_id: Identifier
+    record: RuntimeGrantRecord
+
+
+class UseRuntimeGrant(RuntimeGrantIntent):
+    grant_id: Identifier
+
+
+class OperatingHeartbeatRequest(UseRuntimeGrant):
+    command: HeartbeatCommand
 
 
 class WorkspacePolicyEvaluation(Contract):
