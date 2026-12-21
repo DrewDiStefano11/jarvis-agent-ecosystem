@@ -91,6 +91,36 @@ pnpm --dir apps/web build
   (`start` exits `2` on stale/missing build metadata). No Alembic migration is
   needed between `9036fdaba12f` and `d27cbcce8f14` (`0` schema revisions added).
 
+### Partial-upgrade recovery & rollback to `9036fdaba12f8a272979461f463c2566d25f26c7`
+
+The Step 0 upgrade preserves the SQLite database (and WAL/SHM sidecars), `.env`,
+the non-elevated Windows service user SID, Windows DPAPI provider keys (Groq,
+Gemini, OpenRouter), `controller-enrollment-v1.json`, `Jarvis.ValidationCollector.v1`,
+`<runtimeHome>\reliability.json`, and all `9036fdaba12f` staging receipts. If an
+upgrade step fails mid-flight or operator rollback is authorized:
+
+1. Activate **Emergency Stop** if any runtime or task is active, and revoke any
+   newly created operating policies.
+2. If a gate attachment or boot claim exists, settle it first through the
+   original watchdog / maintenance `reconcile` under separate maintenance
+   authority and confirm enrolled VM `State == Off` with DVD media detached.
+3. As the standard service user in `<deployed-checkout>`, run
+   `.\scripts\jarvis.ps1 stop --json` and confirm `result: "stopped"` and
+   `terminationFailed: false`.
+4. Checkout rollback baseline `git checkout --detach 9036fdaba12f8a272979461f463c2566d25f26c7`
+   and run `pnpm --dir apps/web build` (required so `dist/runtime-supervisor.json`
+   matches the rolled-back web bundle). Repoint protected maintenance/controller
+   references to the preserved `9036fdaba12f` release pins.
+5. Keep the active SQLite database intact (`0` schema migrations differ between
+   `9036fdaba12f` and `d27cbcce8f14`). Restoring a `.sqlite3` backup over the
+   live database discards post-backup append-only audit rows — rehearse any
+   restore into a disposable path first and never overwrite the active database
+   without separate explicit operator approval.
+6. Run `.\scripts\jarvis.ps1 doctor --json`, `.\scripts\jarvis.ps1 start --json`,
+   and `.\scripts\jarvis.ps1 status --json`, then re-verify DPAPI
+   credential-present flags for Groq, Gemini, and OpenRouter in Resources & AI
+   Providers.
+
 ### Bounded worker heartbeat diagnosis & recovery decision tree
 
 Inspect `GET /api/system/status` (`autonomousWorker`), `.\scripts\jarvis.ps1 status --json`
@@ -243,35 +273,67 @@ Expected output: one JSON report. Checks 1–11 must read `PLATFORM_WINDOWS`,
 `CONFIGURATION_PRESENT`, `ENROLLMENT_PINNED`, `ACTIVATION_PINNED`,
 `STORAGE_PINNED`, `START_SCRIPT_PINNED`, `CONTROL_SCRIPT_PINNED`,
 `MAINTENANCE_PROFILE_PINNED`, `VM_OFF_PINNED_CONFIGURATION`, and (with `-I`)
-`WATCHDOG_AVAILABLE`. Exit `2` with overall `APPROVAL_NOT_SUPPLIED` or
-`SOURCE_NOT_SUPPLIED` is **expected** in standalone CLI mode: those two
-journal-bound prerequisites are verified inside the protected controller in
-Step 4, not reconstructed by the CLI. Preserve `--out` JSON as gate evidence.
+`WATCHDOG_AVAILABLE`.
 
-If **any** check reports `status: "fail"` (exit `1`), or if exit `2` reports
-`MISSING_CONFIGURATION` / `PLATFORM_UNAVAILABLE`, **stop immediately** and use
-the recovery table below. Do not proceed to Step 4 on a failed preflight.
+### Preflight input availability & result interpretation
 
-## Step 4 — Independent stop approval, then one boot (existing approvals)
+- **Inputs available before Step 2 (baseline host records):** `--registry-root`,
+  `--enrollment-sha256`, `--enrollment-id`, `--start-script-sha256`
+  (`a51a0b66218bd7c45c6673f44075eeb874ca0090078dda5ebcb76b65c30333ff`),
+  `--binding-json`, and `--readonly-acceptance-config`.
+- **Inputs available only after Step 2 completes (per-gate artifacts):**
+  `--storage-sha256` (`controller-storage-<pin>.json`),
+  `--expected-registration-id`, `--expected-journal-id`,
+  `--activation-sha256` (`controller-activation-<pin>.json`), and
+  `--maintenance-profile-sha256` (`controller-maintenance-<pin>.json`).
 
-1. **Operator approval:** approve and checkpoint the exact stop intent
-   under the separate maintenance identity and a current maintenance lease
-   (checklist step 5). Historical cancelled runs and expired approvals stay
-   closed — create a fresh approval for this gate; never reuse one.
-2. In the elevated isolated protected process
-   (`.\apps\api\.venv\Scripts\python.exe -I` with
-   `JARVIS_PROTECTED_ENROLLMENT_ROOT` and
-   `JARVIS_PROTECTED_MAINTENANCE_SHA256` exported), launch exactly one boot via
-   `validation_journal.guest_launcher.run_configured_protected_gate` with
+| Preflight invocation mode | Exit code & `overall_code` | Required checks state | Codex decision |
+|---|---|---|---|
+| Inspect-enabled CLI (`--readonly-acceptance-config` supplied, `-I` flag used) | **Exit `2`** (`BLOCKED`), `overall_code: "APPROVAL_NOT_SUPPLIED"` (or `"SOURCE_NOT_SUPPLIED"`) | Checks 1–11 all `status: "pass"` (`VM_OFF_PINNED_CONFIGURATION` & `WATCHDOG_AVAILABLE` included); checks 12–13 `blocked` (`*_NOT_SUPPLIED`); checks 14–15 `not_supplied` | **EXPECTED CLI PASS — PROCEED TO STEP 4.** Do **not** misinterpret this exit `2` as a failure: journal-bound approval and staged-source custody are verified inside `run_configured_protected_gate`. Preserve `--out` JSON. |
+| Records-only CLI (`--binding-json` only, `--readonly-acceptance-config` omitted) | **Exit `2`** (`BLOCKED`), `overall_code: "VM_INSPECTION_NOT_SUPPLIED"` | Checks 1–9 and 11 `pass`, check 10 `blocked` | **INCOMPLETE.** Confirms record digests only; re-run with `--readonly-acceptance-config` so live VM `Off`/Generation-2/network-disconnected state is verified before Step 4. |
+| In-controller boot preflight (inside `run_configured_protected_gate`) | Internal pass (`0` equivalent) | Checks 1–13 all verified against live protected SQLite sessions | Controller proceeds to one-shot boot claim and watchdog spawn. |
+| Missing/malformed CLI pin or non-Windows interpreter | **Exit `2`** (`BLOCKED`), `overall_code: "MISSING_CONFIGURATION"` or `"PLATFORM_UNAVAILABLE"` | Configuration or platform check failed | **HARD STOP.** Re-copy exact pins from protected host records and invoke `.\apps\api\.venv\Scripts\python.exe -I`. |
+| Any integrity, VM state, or watchdog failure (e.g. `-I` omitted → `WATCHDOG_NOT_ISOLATED`) | **Exit `1`** (`FAIL`), any check `status: "fail"` | One or more prerequisite checks failed | **HARD STOP.** Do **not** proceed to Step 4; use the recovery table below. |
+
+## Step 4 — Independent stop approval, watchdog readiness, and one boot (existing approvals)
+
+1. **Operator approval & lease window (`validation.maintenance_stop`):**
+   Approve and checkpoint the exact stop intent under a **separate maintenance
+   actor, task, run, worker, and current live maintenance lease** (source
+   execution actors and maintenance workers cannot self-approve). The stop-plan
+   deadline is capped at **5 minutes** from maintenance lease acquisition, and
+   the boot claim reserves **155 seconds** of that stop window — acquire the
+   maintenance lease and approve the stop intent immediately before Step 4.2 so
+   at least 155 seconds remain. Historical cancelled runs and expired or revoked
+   approvals stay permanently closed — create a fresh stop approval for each
+   gate; never refresh or reuse an old approval ID.
+2. **Confirm watchdog environment & launch one boot:** In the elevated isolated
+   protected process (`.\apps\api\.venv\Scripts\python.exe -I` with
+   `$env:JARVIS_PROTECTED_ENROLLMENT_ROOT` and
+   `$env:JARVIS_PROTECTED_MAINTENANCE_SHA256` exported), launch exactly one boot
+   via `validation_journal.guest_launcher.run_configured_protected_gate` with
    the original `attachment_id` and `stop_approval_id`. The controller re-runs
-   boot-path preflight (maintenance profile, storage pin, enrollment,
-   activation, start script), issues the one-shot boot claim, spawns the
-   independent watchdog, and only then starts the VM.
-3. Accept the gate only with all of: authenticated guest challenge,
-   verified signed measurement, acknowledged independent stop, fresh
-   matched Off observation, acknowledged detachment. Set
-   `advance_after_settlement=True` only when the controller should advance
-   the ordered journal after settlement passes.
+   boot-path preflight, creates `<protected-registry-root>\start-<ClaimDigest>.claim`,
+   spawns the independent watchdog process over a private two-end Windows
+   message pipe, waits for a fresh watchdog response before calling
+   `scripts\start-enrolled-guest.ps1`, and rechecks watchdog liveness throughout
+   guest I/O.
+3. **Settlement acceptance:** Accept the gate only with all of: authenticated
+   guest challenge on Hyper-V port `19033`, verified signed measurement on
+   `AF_HYPERV` / `AF_VSOCK` port `19030`, acknowledged independent watchdog
+   stop, a fresh inspect-only `Off` observation, and acknowledged DVD
+   detachment. Set `advance_after_settlement=True` only when the controller
+   should advance the ordered journal after settlement passes.
+4. **Ambiguous `.claim` marker & human-intervention rule:** If startup is
+   interrupted after creating `start-<ClaimDigest>.claim` (leaving a `0x00` byte
+   before `running:<ClaimDigest>`), or if watchdog/transport communication fails
+   even after a measurement was committed, an `Off` VM observation **cannot**
+   settle the claim or release quarantined capacity. Codex must **stop
+   immediately**, activate **Emergency Stop**, preserve the `.claim` file,
+   SQLite database, and journals untouched, and request operator-authorized
+   protected maintenance `reconcile` (`OwnedVmContainmentService`). Never delete
+   a `.claim` file, kill the watchdog on a join timeout, or retry a claimed
+   start/stop/detach.
 
 ## Step 5 — Evidence for acceptance
 
