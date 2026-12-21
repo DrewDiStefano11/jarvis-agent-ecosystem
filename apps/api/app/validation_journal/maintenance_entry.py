@@ -17,6 +17,7 @@ from app.core.errors import DomainError
 from app.development_agent.native_validation import configure_commit_validation
 from app.development_validation.evidence import ReceiptVerifier
 from app.models.development_validation import Contract, Digest
+from app.models.operational_authorization import VerifierTrust
 from app.models.validation_execution import Identifier
 from app.self_build.git_image import pinned_image
 from app.self_build.policy import RepositoryPolicy
@@ -48,6 +49,7 @@ class ProtectedRuntimeProfile(Contract):
     git_sha256: Digest
     collector_id: Identifier
     receipt_key_id: Identifier
+    operating_verifier_trust: VerifierTrust | None = None
 
 
 class MaintenanceProfile(ProtectedRuntimeProfile):
@@ -293,6 +295,11 @@ def _open_runtime(profile):
         JARVIS_SELF_BUILD_REPOSITORIES_JSON=json.dumps(policies),
         JARVIS_SELF_BUILD_GIT_EXECUTABLE=str(profile.git_executable),
         JARVIS_SELF_BUILD_GIT_SHA256=profile.git_sha256,
+        JARVIS_OPERATING_VERIFIER_TRUST_JSON=(
+            profile.operating_verifier_trust.model_dump_json()
+            if profile.operating_verifier_trust is not None
+            else ""
+        ),
         JARVIS_REMOTE_CONTROL_ENABLED=True,
         JARVIS_REMOTE_OPERATOR_ID=profile.operator_id,
         JARVIS_REMOTE_OPERATOR_TOKEN=token_urlsafe(48),

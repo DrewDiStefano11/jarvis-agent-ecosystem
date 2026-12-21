@@ -79,7 +79,12 @@ class OperatingRuntimeGrants:
             worker_id=lease.worker_id,
             lease_attempt=lease.attempt_number,
             lease_sha256=digest(lease.lease_token),
-            uses=("runtime.read", "runtime.heartbeat", "workspace.reserve"),
+            uses=(
+                "runtime.read",
+                "runtime.heartbeat",
+                "workspace.reserve",
+                *(("source.validate",) if approval.policy.source_validation is not None else ()),
+            ),
             lifetime_seconds=limits.lifetime_seconds,
             maximum_renewals=limits.maximum_renewals,
         )
@@ -193,6 +198,16 @@ class OperatingRuntimeGrants:
             deny("OPERATING_RUNTIME_GRANT_REQUIRED")
         self._require_live(grant, now, deadline)
         return grant, run
+
+    def require_current_plan(self, session, actor, request, plan_sha256, use):
+        """Resolve a renewal by immutable original grant plan, only inside a native gate."""
+        now = datetime.now(UTC)
+        plan, deadline, _ = self._plan(session, actor, request, now)
+        grant = self._latest(session, plan)
+        if grant is None or grant.record.plan_sha256 != plan_sha256 or use not in plan.uses:
+            deny("OPERATING_RUNTIME_GRANT_REQUIRED")
+        self._require_live(grant, now, deadline)
+        return grant
 
     def read_run(self, actor, request):
         with self.leases.session_factory() as session:
