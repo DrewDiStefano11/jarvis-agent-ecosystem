@@ -3,7 +3,7 @@
 from datetime import timedelta
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, model_serializer, model_validator
 
 from app.models.self_build import Commit, Contract, Digest, Identifier, WorkspaceIntent
 
@@ -38,6 +38,11 @@ class VerifierTrust(Contract):
         return self
 
 
+class WorkspaceTarget(Contract):
+    task_id: Identifier
+    run_spec_sha256: Digest
+
+
 class OperatingPolicy(Contract):
     schema_version: Literal["1.0"] = "1.0"
     operation: Literal["workspace.reserve"] = "workspace.reserve"
@@ -48,6 +53,7 @@ class OperatingPolicy(Contract):
     base_sha: Commit
     # The immutable native run specification includes any selected model.
     run_spec_sha256: Digest
+    additional_targets: tuple[WorkspaceTarget, ...] = Field(default=(), max_length=7)
     artifacts: ArtifactMeasurement
     verifier_trust_sha256: Digest
     starts_at: AwareDatetime
@@ -58,7 +64,22 @@ class OperatingPolicy(Contract):
     def require_finite_window(self):
         if not timedelta(0) < self.expires_at - self.starts_at <= timedelta(days=7):
             raise ValueError("policy lifetime must be positive and at most seven days")
+        if len({target.task_id for target in self.targets()}) != len(self.additional_targets) + 1:
+            raise ValueError("each task may appear only once in the policy")
         return self
+
+    @model_serializer(mode="wrap")
+    def preserve_single_task_policy_identity(self, handler):
+        payload = handler(self)
+        if not self.additional_targets:
+            payload.pop("additional_targets", None)
+        return payload
+
+    def targets(self):
+        return (
+            WorkspaceTarget(task_id=self.task_id, run_spec_sha256=self.run_spec_sha256),
+            *self.additional_targets,
+        )
 
 
 class ApproveOperatingPolicy(Contract):
