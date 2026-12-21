@@ -1,46 +1,235 @@
 # Minimal protected Hyper-V activation procedure (permanent host)
 
-Exact next-session procedure for one protected guest gate. It inserts the
-read-only preflight from [hyperv-activation-preflight](../hyperv-activation-preflight.md)
-into the existing [permanent-host activation checklist](USER_ACTION_QUEUE.md)
-without repeating completed setup. All digest pins, IDs and paths below come
-from the original protected host operator records — never estimate,
-regenerate or edit a record to make a pin match. Spending ceiling remains
-$0; every step that creates, approves or boots anything keeps its existing
-independent operator approval.
+Exact next-session procedure for upgrading the permanent host from baseline
+`9036fdaba12f8a272979461f463c2566d25f26c7` to
+`d27cbcce8f1438d26a45e0eb48df7a9109ff8de2` and executing one protected guest
+gate. It aligns the read-only preflight from
+[hyperv-activation-preflight](../hyperv-activation-preflight.md) with the
+[permanent-host activation checklist](USER_ACTION_QUEUE.md) without repeating
+completed setup. All digest pins, IDs and paths below come from the original
+protected host operator records — never estimate, regenerate or edit a record
+to make a pin match. Spending ceiling remains $0; every step that creates,
+approves or boots anything keeps its existing independent operator approval.
 
 Already completed — do **not** repeat without fresh evidence: database/schema
-and outbox reachable after restart, controller package and collector
-credential staged under protected custody, inert guest image with matching
-readback, Hyper-V services running. Preserve all of it.
+and outbox reachable after restart, baseline VM enrollment
+(`controller-enrollment-v1.json`) and collector credential
+(`Jarvis.ValidationCollector.v1`) staged under protected custody, Hyper-V
+services running, and all seven pinned host/offline scripts unchanged. Preserve
+all of it, including the `9036fdaba12f8a272979461f463c2566d25f26c7` staging
+receipts and rollback artifacts.
 
-## Step 0 — Confirm the live host still matches those records
+## Execution contexts and elevation boundaries
+
+Never mix standard-user supervisor operations with elevated protected
+controller operations:
+
+1. **Standard interactive service-user PowerShell (non-elevated, working directory `<deployed-checkout>`):**
+   - Run all `.\scripts\jarvis.ps1 ...` commands, `git` checkout updates,
+     `pnpm --dir apps/web build`, `scripts\permanent-host-acceptance.py`, and
+     loopback dashboard / Windows DPAPI provider checks here.
+   - This preserves `%LOCALAPPDATA%\Jarvis\Supervisor\<install-hash>`,
+     current-user Task Scheduler ownership, and user-bound DPAPI provider keys.
+2. **Elevated protected Administrator PowerShell (`BUILTIN\Administrators`, SID `S-1-5-32-544`, working directory `<deployed-checkout>`):**
+   - Run `scripts\probe-validation-isolation.ps1`,
+     `.\apps\api\.venv\Scripts\python.exe -I scripts\hyperv-activation-preflight.py`,
+     `stage_protected_gate_source`, `seal_assigned_guest_partition`, and
+     `run_configured_protected_gate` here.
+   - Always invoke `.\apps\api\.venv\Scripts\python.exe -I` (never bare
+     `python`): `.venv` supplies `app`/`pydantic` packages while `-I` enforces
+     `sys.flags.isolated == True` required by `_configured_profile`,
+     `_open_protected_journal`, `seal_assigned_guest_partition`, and the
+     watchdog check.
+   - When calling `open_protected_controller` entry points
+     (`run_configured_protected_gate`, `advance_configured_settled_gate`,
+     `stage_configured_successor_gate`), export
+     `$env:JARVIS_PROTECTED_ENROLLMENT_ROOT = '<protected-registry-root>'` and
+     `$env:JARVIS_PROTECTED_MAINTENANCE_SHA256 = '<maintenance-profile-pin>'`
+     in that isolated process context.
+
+## Step 0 — Safe supervisor backup, upgrade to `d27cbcce8f14`, and worker heartbeat recovery
+
+Run from `<deployed-checkout>` as the **existing standard service user**
+(note: `scripts\hyperv-activation-preflight.py` and supervisor worker-liveness
+auto-recovery exist only after checking out `d27cbcce8f1438d26a45e0eb48df7a9109ff8de2`):
 
 ```powershell
-cd <deployed-checkout>
-.\scripts\jarvis.ps1 status
-.\scripts\jarvis.ps1 doctor
+Set-Location <deployed-checkout>
+git rev-parse HEAD
+.\scripts\jarvis.ps1 status --json
+.\scripts\jarvis.ps1 doctor --json
+.\scripts\jarvis.ps1 runtime-doctor --json
+.\scripts\jarvis.ps1 backup --json
+.\scripts\jarvis.ps1 verify-backup --json
+.\scripts\jarvis.ps1 stop --json
+
+git fetch origin
+git checkout --detach d27cbcce8f1438d26a45e0eb48df7a9109ff8de2
+pnpm --dir apps/web build
+
+.\scripts\jarvis.ps1 doctor --json
+.\scripts\jarvis.ps1 start --json
+.\scripts\jarvis.ps1 status --json
+.\scripts\jarvis.ps1 runtime-doctor --json
 ```
 
-Expected: API healthy; record supervisor child state, worker reason code,
-last heartbeat and lease state. For `autonomous_worker_unavailable`, follow
-checklist step 1 (managed worker child/backoff/logs, approved supervisor
-restart, fresh registered heartbeat) **before** admitting any work.
-`autonomous_worker_status_unavailable` is a different fault — investigate
-the runtime status query/state instead.
+**Command ordering & exit-code rules (`app.runtime_supervisor.cli`):**
 
-## Step 1 — Read-only activation preflight (new, no approval to run)
+- `status --json` **always exits `0`** (even when stopped or degraded); inspect
+  `supervisorState`, `gitSha`, `runtimeHome`, `processes`, and `apiHealth` in
+  the JSON output rather than relying on `$LASTEXITCODE`.
+- `backup --json` and `verify-backup --json` must exit `0` (`valid: true`)
+  before `stop`. Exit `1` (`valid: false`) or `2` (disk/SQLite error) blocks
+  maintenance.
+- `stop --json` must exit `0` with `result: "stopped"` and
+  `terminationFailed: false` on every managed child before changing Git `HEAD`.
+  Exit `1` (`stop_pending` or `refused`) means a child or descendant has not
+  confirmed exit — stop and inspect `<runtimeHome>\logs\supervisor.log` and
+  process ownership rather than switching branches underneath live handles.
+- `pnpm --dir apps/web build` is **mandatory** before `start` so
+  `apps/web/dist/runtime-supervisor.json` matches configured `.env` endpoints
+  (`start` exits `2` on stale/missing build metadata). No Alembic migration is
+  needed between `9036fdaba12f` and `d27cbcce8f14` (`0` schema revisions added).
 
-Run from the deployed checkout as the existing protected service identity,
-with every pin copied from the original protected records:
+### Bounded worker heartbeat diagnosis & recovery decision tree
+
+Inspect `GET /api/system/status` (`autonomousWorker`), `.\scripts\jarvis.ps1 status --json`
+(`processes.autonomous_worker`), `.\scripts\jarvis.ps1 doctor --json`, and
+`.\scripts\jarvis.ps1 runtime-doctor --json` before admitting any task:
+
+| Observed `autonomousWorker` state / reasonCode | Meaning | Safe recovery action |
+|---|---|---|
+| `status: "healthy"`, `reasonCode: null`, fresh `lastWorkerHeartbeat` | Worker registered and heartbeating within `JARVIS_AUTONOMOUS_WORKER_LEASE_SECONDS` (default 60s) | Ready. Verify live Ollama reachability separately via `doctor --json` / `runtime-doctor --json` (`providerReady: true` in `/api/system/status` checks router registration only, not live Ollama HTTP or installed model presence). |
+| `status: "disabled"` (`enabled: false`) | `JARVIS_AUTONOMOUS_WORKER_ENABLED=false` | Expected until opt-in worker flags (`JARVIS_AUTONOMOUS_WORKER_ENABLED=true`, `JARVIS_MODEL_EXECUTION_MODE=local_only`, `JARVIS_AUTONOMOUS_WORKER_ACTOR_ID`, `JARVIS_AUTONOMOUS_WORKER_INSTANCE_ID`) are configured in `.env`, followed by one `.\scripts\jarvis.ps1 restart --json`. |
+| `reasonCode: "model_execution_disabled"` | Worker enabled, but `JARVIS_MODEL_EXECUTION_MODE` is not `local_only` (or `free_only`) | Supervisor will **not** restart the worker. Set `JARVIS_MODEL_EXECUTION_MODE=local_only` in `.env` and run one `.\scripts\jarvis.ps1 restart --json`. |
+| `reasonCode: "no_local_provider_available"` | No local provider registered (`JARVIS_MODEL_OLLAMA_ENABLED=false`), or `doctor`/`runtime-doctor` reports Ollama unreachable / model missing | Start owner-managed local Ollama (`OLLAMA_NO_CLOUD=1`) and confirm `JARVIS_MODEL_OLLAMA_MODEL` is installed (`ollama list`). Supervisor monitors but never starts Ollama and never restarts the worker on this code. |
+| `reasonCode: "autonomous_worker_unavailable"` | Worker enabled and local provider registered, but no live heartbeat inside lease window | Check `processes.autonomous_worker` (`state`, `livenessFailures`, `restartCount`, `nextRetryAt`, `terminationFailed`) and `<runtimeHome>\logs\autonomous_worker.log`. On `d27cbcce8f14`, the supervisor auto-restarts an unresponsive worker after 3 consecutive monitor checks (`workerLivenessFailureLimit=3`). Run **at most one** `.\scripts\jarvis.ps1 restart --json` if the supervisor was stale or `.env` changed; if no heartbeat registers within 60s, **STOP** and inspect actor/identity errors in `autonomous_worker.log` — never restart in a loop. |
+| `execution_lease_lost`, `model_execution_outbox_exhausted`, `model_result_corrupt`, `autonomous_runtime_state_corrupt`, `autonomous_worker_status_unavailable`, `schema_unavailable`, or `terminationFailed: true` | Active lease lost, outbox exhausted, ledger integrity fault, DB query fault, or unconfirmed child termination | **HARD STOP.** Do **not** restart services repeatedly and do not delete the database. Activate Emergency Stop if work is active, preserve `<runtimeHome>\logs\*` and SQLite sidecars, and follow `docs/recovery.md`. |
+
+## Step 1 — Matched `d27cbcce8f14` artifact rebuild, preservation, and baseline isolation probe
+
+**Operator approval required for staging.** Upgrading from `9036fdaba12f` to
+`d27cbcce8f14` changes 11 of 44 validation policy files in
+`app.development_validation.evidence.build_execution_plan`
+(`policy_fingerprint` changes from
+`de4ac5dc48f8ef256bd0115a01a67c97c68ab06369aa619bec3aa6f46e4b6dba` to
+`2b2e7976e0d4b01fb90e0d691baebfde2a55719717201677af76002b25e8304c`;
+`implementation` changes to
+`4456d265c153cf1514c1ff2e8f18b0596484eb19e026ad6d7a0eafd0080e5b53`). Both the
+Windows controller package and the offline inert Linux guest template must carry
+that identical fingerprint before any gate is staged or booted:
+
+1. **Preserve rollback artifacts untouched:** Do **not** overwrite or delete the
+   existing `9036fdaba12f` release folder under `<protected-registry-root>`,
+   its `C:\Program Files\JarvisValidation-20261212\controller-runtime-*`
+   package, its inert guest template, `controller-enrollment-v1.json`, or
+   original staging receipts.
+2. **Rebuild matched controller & inert guest template (host-custody installer):**
+   Using the permanent host's existing protected staging account and host-local
+   builder (stored in protected operator custody outside Git), stage a **new**
+   sibling release directory matching `^release-[a-f0-9]{7,40}$` (for example
+   `<protected-registry-root>\release-d27cbcce8f1438d26a45e0eb48df7a9109ff8de2`,
+   ACL restricted to `BUILTIN\Administrators` `S-1-5-32-544`, holding the three
+   distinct 32-byte `boot.key`, `command.key`, and `observation.key` files),
+   the matching `controller-runtime-<release>` package, and the rebuilt offline
+   inert Linux ext4 guest template from `d27cbcce8f1438d26a45e0eb48df7a9109ff8de2`.
+3. **Independent readback & pin verification:** Run the host's pinned
+   read-only artifact reader (`Action: "IndependentInstalledArtifactReadback"`)
+   under an independent Windows identity and record the new
+   `Release`, `EnrollmentSha256` (unchanged), `ControllerManifestSha256`,
+   `ControllerFilesVerified`, `InertGuestTemplateSha256`, and
+   `InertGuestTemplateBytes`, confirming 84 guest Python source files and
+   `policy_fingerprint == 2b2e7976e0d4b01fb90e0d691baebfde2a55719717201677af76002b25e8304c`.
+   If the host-custody builder is unavailable or any digest/ACL/fingerprint
+   mismatches, **stop immediately** — do not stage a gate or modify
+   `9036fdaba12f` records.
+4. **Pre-staging host isolation probe (elevated read-only check):** Before
+   staging Gate 1's source, run:
+   ```powershell
+   .\scripts\probe-validation-isolation.ps1 -DeploymentRole production
+   ```
+   Confirm Hyper-V (`vmms`), Python `AF_HYPERV` socket support, host
+   `MachineGuid`, and enrolled VM `Off` state match baseline records.
+
+### Why `controller-activation-v1.json` is absent before gate sealing (expected vs. failure)
+
+- **Expected absence before Step 2 finishes:** Baseline enrollment
+  (`scripts\provision-validation-vm.ps1` + `controller-enrollment-v1.json`)
+  leaves `executionEnabled: false` and creates only the diagnostic child disk
+  (`guest.vhdx`, `enrolled.childSha256`). Both `guest_registry.py` and
+  `scripts\start-enrolled-guest.ps1` **refuse** to boot when
+  `serviceDiskSha256 == enrolled.childSha256`. No valid activation record can
+  exist until a specific gate's source ISO is staged, its credential partition
+  is sealed, and its per-gate differencing overlay
+  `service-<storage-sha256>.vhdx` is created and hashed.
+- **Versioned per-gate records replace `controller-activation-v1.json`:** Each
+  prepared gate installs `controller-activation-<activation-sha256>.json`
+  binding `enrollmentId`, `enrollmentSha256`, `storageSha256`,
+  `serviceDiskName: "service-<storage-sha256>.vhdx"`, `serviceDiskSha256`,
+  `role: "protected-validation"`, `executionEnabled: true`, and
+  `additionalSpendingCents: 0` (`controller-activation-v1.json` is a legacy
+  fallback filename only).
+- **Decision rule for Codex:** Absence of `controller-activation-*.json` (and
+  `controller-activation-v1.json`) **before** Step 2's VHDX overlay and
+  protected activation issuance is **expected** — do not run
+  `hyperv-activation-preflight.py` yet and **never** hand-write an activation
+  JSON. `ACTIVATION_RECORD_MISSING` or `ACTIVATION_*` mismatch **after** Step 2
+  activation issuance is a **genuine exit-`1` failure** requiring protected
+  installer reconciliation.
+
+## Step 2 — Stage this gate's source, seal partition, overlay VHDX, and issue gate activation (existing approvals)
+
+Follow checklist steps 4–5 in order for the started journal gate:
+
+1. **Stage immutable source ISO:** Acknowledge the started journal checkpoint
+   and invoke `app.validation_journal.maintenance_entry.stage_protected_gate_source`
+   under `.\apps\api\.venv\Scripts\python.exe -I` in the elevated protected
+   process. Verify the returned `SourceCapsule`, `controller-storage-<storage-pin>.json`
+   digest (`<storage-pin>`), `registration_id`, ISO digest/size, and
+   acknowledged `attachment_id`. (If interrupted after the storage record was
+   pinned, pass `resume_registration_digest='<storage-pin>'`; a missing or
+   mismatched pin requires protected reconciliation.)
+2. **Generate preboot bundle & offline reservation partition:** Build the
+   secret-free `preboot_bundle` via `NativeDeliveryJournal.preboot_bundle` and
+   pass it to the pinned offline Linux reservation builder (positional
+   arguments; requires `/usr/sbin/debugfs` and `/usr/sbin/e2fsck`):
+   ```bash
+   python3 scripts/prepare-guest-key-reservations.py \
+     <inert-guest-template.ext4> <inert-template-sha256> \
+     <prepared-partition.ext4> <layout.json> \
+     --bundle <preboot-bundle.json> --bundle-sha256 <bundle-sha256>
+   ```
+   Record the printed `Image SHA-256` and `Layout SHA-256` (`<layout-pin>`).
+3. **Seal partition on Windows & install VHDX service disk:** In the elevated
+   isolated Windows process (`.\apps\api\.venv\Scripts\python.exe -I`), call
+   `app.validation_runner.guest_partition.seal_assigned_guest_partition` with
+   `release='release-d27cbcce8f1438d26a45e0eb48df7a9109ff8de2'`, creating
+   `<protected-registry-root>\<release>\assigned-root-<layout-pin>.ext4`.
+   Independently read back its SHA-256 and byte count, install it into the
+   approved differencing overlay
+   `<protected-registry-root>\<vmName>\service-<storage-pin>.vhdx` parented on
+   `noble.vhdx`, and hash `service-<storage-pin>.vhdx`.
+4. **Issue gate activation & maintenance profile records (protected installer):**
+   Using the host's protected operator deployment tool, install
+   `controller-activation-<activation-pin>.json` (binding `<storage-pin>` and
+   `service-<storage-pin>.vhdx`) and
+   `controller-maintenance-<maintenance-profile-pin>.json` (binding
+   `registration_id`, `enrollment_id`, `<storage-pin>`, `<enrollment-pin>`,
+   `<activation-pin>`, and `powershell_digest`).
+
+## Step 3 — Read-only pre-boot activation preflight (mandatory before boot claim, no approval to run)
+
+Now that `<storage-pin>`, `<activation-pin>`, and `<maintenance-profile-pin>`
+exist for this gate — and **before** any one-shot boot claim or VM start — run
+from `<deployed-checkout>` in the elevated protected shell:
 
 ```powershell
-python -I scripts\hyperv-activation-preflight.py --json `
+.\apps\api\.venv\Scripts\python.exe -I scripts\hyperv-activation-preflight.py --json `
   --registry-root <protected-registry-root> `
   --enrollment-sha256 <enrollment-pin> `
   --activation-sha256 <activation-pin> `
   --enrollment-id <enrollment-id> `
-  --start-script-sha256 <start-script-pin> `
+  --start-script-sha256 a51a0b66218bd7c45c6673f44075eeb874ca0090078dda5ebcb76b65c30333ff `
   --storage-sha256 <storage-pin> `
   --maintenance-profile-sha256 <maintenance-profile-pin> `
   --expected-registration-id <registration-id> `
@@ -50,44 +239,31 @@ python -I scripts\hyperv-activation-preflight.py --json `
   --out <operator-evidence-dir>\preflight-<gate>.json
 ```
 
-Expected output: one JSON report. Record checks must read
-`ENROLLMENT_PINNED`, `ACTIVATION_PINNED`, `STORAGE_PINNED`,
-`START_SCRIPT_PINNED`, `CONTROL_SCRIPT_PINNED`,
-`MAINTENANCE_PROFILE_PINNED` and, with the read-only inspect config,
-`VM_OFF_PINNED_CONFIGURATION`. With `-I` (isolated interpreter) the watchdog
-check must read `WATCHDOG_AVAILABLE`. Exit `2` with overall
-`APPROVAL_NOT_SUPPLIED` or `SOURCE_NOT_SUPPLIED` is **expected** in this
-mode: those two prerequisites are journal-bound and are verified by the
-protected controller in Step 3, not by this standalone tool. Preserve the
-`--out` JSON as gate evidence.
+Expected output: one JSON report. Checks 1–11 must read `PLATFORM_WINDOWS`,
+`CONFIGURATION_PRESENT`, `ENROLLMENT_PINNED`, `ACTIVATION_PINNED`,
+`STORAGE_PINNED`, `START_SCRIPT_PINNED`, `CONTROL_SCRIPT_PINNED`,
+`MAINTENANCE_PROFILE_PINNED`, `VM_OFF_PINNED_CONFIGURATION`, and (with `-I`)
+`WATCHDOG_AVAILABLE`. Exit `2` with overall `APPROVAL_NOT_SUPPLIED` or
+`SOURCE_NOT_SUPPLIED` is **expected** in standalone CLI mode: those two
+journal-bound prerequisites are verified inside the protected controller in
+Step 4, not reconstructed by the CLI. Preserve `--out` JSON as gate evidence.
 
-**Approval checkpoint:** none required — this step changes nothing.
+If **any** check reports `status: "fail"` (exit `1`), or if exit `2` reports
+`MISSING_CONFIGURATION` / `PLATFORM_UNAVAILABLE`, **stop immediately** and use
+the recovery table below. Do not proceed to Step 4 on a failed preflight.
 
-If any blocking check fails, stop and use the recovery table below. Do not
-proceed to Step 2 on a failed preflight.
-
-## Step 2 — Stage this gate's source (existing approval)
-
-Follow checklist step 4 unchanged: acknowledge the started journal
-checkpoint, stage via
-`validation_journal.maintenance_entry.stage_protected_gate_source`, verify
-capsule/storage/ISO digest and size, retain the acknowledged attachment
-intent. If staging was interrupted after the storage record was pinned,
-pass that digest as `resume_registration_digest`; a missing or mismatched
-pin means protected reconciliation, not re-staging over it. Then prepare
-the preboot bundle, seal the assigned partition offline/protected as
-described there, and independently read back the sealed disk chain.
-
-## Step 3 — Independent stop approval, then one boot (existing approvals)
+## Step 4 — Independent stop approval, then one boot (existing approvals)
 
 1. **Operator approval:** approve and checkpoint the exact stop intent
    under the separate maintenance identity and a current maintenance lease
    (checklist step 5). Historical cancelled runs and expired approvals stay
    closed — create a fresh approval for this gate; never reuse one.
-2. Launch exactly one boot through
+2. In the elevated isolated protected process
+   (`.\apps\api\.venv\Scripts\python.exe -I` with
+   `JARVIS_PROTECTED_ENROLLMENT_ROOT` and
+   `JARVIS_PROTECTED_MAINTENANCE_SHA256` exported), launch exactly one boot via
    `validation_journal.guest_launcher.run_configured_protected_gate` with
-   the original attachment and stop-approval IDs, from the isolated
-   protected controller process. The controller itself re-runs the
+   the original `attachment_id` and `stop_approval_id`. The controller re-runs
    boot-path preflight (maintenance profile, storage pin, enrollment,
    activation, start script), issues the one-shot boot claim, spawns the
    independent watchdog, and only then starts the VM.
@@ -97,15 +273,16 @@ described there, and independently read back the sealed disk chain.
    `advance_after_settlement=True` only when the controller should advance
    the ordered journal after settlement passes.
 
-## Step 4 — Evidence for acceptance
+## Step 5 — Evidence for acceptance
 
-Preserve together, named by gate: the Step 1 preflight JSON; host probe
-output (`scripts\probe-validation-isolation.ps1 -DeploymentRole production`);
-stage/seal readbacks (capsule, storage pin, ISO digest/size, sealed disk
-digest); stop-approval ID and checkpoint; watchdog settlement; signed guest
-measurement; fresh Off observation; detachment acknowledgement; journal
-snapshot after advancement. Browser/UI or fixture evidence never substitutes
-for these hardware-bound artifacts.
+Preserve together, named by gate: Step 1 artifact readback & host probe output
+(`scripts\probe-validation-isolation.ps1 -DeploymentRole production`); Step 2
+stage/seal readbacks (capsule, storage pin, ISO digest/size, layout digest,
+sealed partition digest, `service-<storage-pin>.vhdx` digest, activation pin);
+Step 3 preflight JSON; Step 4 stop-approval ID and checkpoint, watchdog
+settlement, signed guest measurement, fresh Off observation, detachment
+acknowledgement, and journal snapshot after advancement. Browser/UI or fixture
+evidence never substitutes for these hardware-bound artifacts.
 
 ## Recovery table (from preflight overall code)
 
