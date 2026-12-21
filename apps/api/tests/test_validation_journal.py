@@ -15,6 +15,7 @@ from app.models.validation_journal import JournalRequest
 from app.validation_journal.service import ValidationJournalService
 from tests.agent_runtime_testkit import ts
 from tests.guest_evidence_testkit import frame_pair
+from tests.test_operational_authorization import candidate as source_verifier  # noqa: F401
 from tests.test_validation_evidence import KEY, receipt, state
 
 pytest_plugins = ["tests.test_self_build_workspaces"]
@@ -1193,6 +1194,196 @@ def entries(app):
                 .order_by(AuditEventRow.sequence_number)
             )
         )
+
+
+@pytest.fixture
+def operating_source(journal, request):
+    from app.development_validation.evidence import build_execution_plan
+    from app.models.development_validation import FileChange
+    from app.models.operational_authorization import (
+        ApproveOperatingSourceValidation,
+        RuntimeGrantIntent,
+        RuntimeGrantLimits,
+        RuntimeGrantRequest,
+        SourceValidationLimits,
+    )
+    from app.operating_source_validation import OperatingSourceValidation
+    from tests.test_operational_authorization import (
+        policy_request,
+        signed_readback,
+    )
+
+    app, actor, operator, service, workspace_id, journal_request = journal
+    # Reuse the equipment and immutable pins of the independent-verifier fixture.
+    trust = request.getfixturevalue("source_verifier")
+    read_native = service.state_reader
+    change = FileChange(
+        path="docs/example.md",
+        before_hash="1" * 64,
+        after_hash="2" * 64,
+        before_mode="100644",
+        after_mode="100644",
+    )
+    service.state_reader = lambda row, session: read_native(row, session).model_copy(
+        update={"changes": (change,)}
+    )
+    service.state_reader.queue_id = "b" * 64
+
+    def read_for_queue(row, session, queue_id, *, dispatch_id=None):
+        if queue_id != service.state_reader.queue_id:
+            raise DomainError("VALIDATION_QUEUE_CHANGED", "Native queue changed.", 409)
+        measured = service.state_reader(row, session)
+        return measured, build_execution_plan(measured, boundary="publication").execution_plan_hash
+
+    service.state_reader.read_for_queue = read_for_queue
+    plan = service.preview(actor, workspace_id)
+    policy = trust.policy.model_copy(
+        update={
+            "runtime_grants": RuntimeGrantLimits(lifetime_seconds=90, maximum_renewals=1),
+            "source_validation": SourceValidationLimits(
+                allowed_paths=(change.path,),
+                allowed_gates=tuple(g.gate for g in plan.validation.gates),
+                validation_policy_sha256=plan.validation.policy_digest,
+                lifetime_seconds=120,
+            ),
+        }
+    )
+    approved = trust.authorization.approve(operator, policy_request(policy))
+    readback = trust.authorization.accept_readback(operator, signed_readback(trust, approved))
+    intent = RuntimeGrantIntent(
+        **trust.reservation.model_dump(exclude={"approval_id"}),
+        policy_id=approved.policy_id,
+        receipt_id=readback.receipt_id,
+    )
+    grants = app.state.operating_runtime_grants
+    grant_request = RuntimeGrantRequest(
+        **intent.model_dump(),
+        expected_grant_plan_sha256=grants.preview(actor, intent).plan_sha256,
+    )
+    grant = grants.issue(actor, grant_request)
+    approval = ApproveOperatingSourceValidation(
+        **intent.model_dump(),
+        grant_id=grant.grant_id,
+        queue_id="b" * 64,
+        expected_execution_plan_hash=plan.execution_plan_hash,
+    )
+    return (
+        OperatingSourceValidation(service),
+        actor,
+        operator,
+        workspace_id,
+        approval,
+        journal_request,
+        grant_request,
+    )
+
+
+def test_operating_source_decision_is_durable_and_survives_runtime_renewal(operating_source):
+    from types import SimpleNamespace
+
+    from app.operating_source_validation import SOURCE_DECISION, OperatingSourceValidation
+    from app.validation_journal.guest_command import _native_deadline
+
+    delegated, actor, operator, workspace_id, approval, request, grant_request = operating_source
+    decision = delegated.approve(actor, workspace_id, approval)
+    assert decision.approved_by == operator.actor_id
+    app = delegated.app
+    journal = ValidationJournalService(
+        app,
+        state_reader=delegated.journal.state_reader,
+        receipt_verifier=delegated.journal.verifier,
+    )
+    grants = app.state.operating_runtime_grants
+    renewed = grants.issue(
+        actor, grant_request.model_copy(update={"previous_grant_id": approval.grant_id})
+    )
+    assert (
+        OperatingSourceValidation(journal).approve(
+            actor, workspace_id, approval.model_copy(update={"grant_id": renewed.grant_id})
+        )
+        == decision
+    )
+    protected = request.model_copy(
+        update={
+            "approval_id": decision.approval_id,
+            "expected_plan_hash": decision.plan.execution_plan_hash,
+        }
+    )
+    snapshot = journal.prepare(actor, workspace_id, protected)
+    assert journal.prepare(actor, workspace_id, protected) == snapshot
+    with app.state.repository.session_factory() as session:
+        gate = SimpleNamespace(
+            owner=snapshot.intent.owner, gate=snapshot.intent.plan.commands[0].gate
+        )
+        assert (
+            _native_deadline(journal, actor, protected, gate, snapshot, session)
+            <= renewed.record.expires_at
+        )
+        for model in (AuditEventRow, OutboxEventRow):
+            assert (
+                len(session.scalars(select(model).where(model.event_type == SOURCE_DECISION)).all())
+                == 1
+            )
+
+
+@pytest.mark.parametrize(
+    "invalid", ["plan", "lease", "stop", "revocation", "expiry", "audit", "queue"]
+)
+def test_operating_source_decision_denies_invalid_authority(operating_source, invalid, monkeypatch):
+    from app.models.operational_authorization import RevokeOperatingPolicy
+
+    delegated, actor, operator, workspace_id, approval, request, _ = operating_source
+    if invalid == "plan":
+        approval = approval.model_copy(update={"expected_execution_plan_hash": "9" * 64})
+        with pytest.raises(DomainError):
+            delegated.approve(actor, workspace_id, approval)
+        return
+    decision = delegated.approve(actor, workspace_id, approval)
+    protected = request.model_copy(
+        update={
+            "approval_id": decision.approval_id,
+            "expected_plan_hash": decision.plan.execution_plan_hash,
+        }
+    )
+    if invalid == "lease":
+        protected = protected.model_copy(update={"lease_token": "wrong-lease"})
+    elif invalid == "queue":
+        delegated.journal.state_reader.queue_id = "f" * 64
+    elif invalid == "expiry":
+        from app import operating_source_validation
+
+        class SourceClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return decision.expires_at
+
+        monkeypatch.setattr(operating_source_validation, "datetime", SourceClock)
+    elif invalid == "revocation":
+        with delegated.app.state.repository.session_factory() as session:
+            policy, _ = delegated.authorization.current(
+                session, approval.policy_id, datetime.now(UTC)
+            )
+        delegated.authorization.revoke(
+            operator,
+            approval.policy_id,
+            RevokeOperatingPolicy(expected_policy_sha256=policy.policy_sha256),
+        )
+    else:
+        with delegated.app.state.repository.session_factory.begin() as session:
+            if invalid == "stop":
+                session.get(SystemStateRow, 1).emergency_stop = True
+            else:
+                event = session.get(AuditEventRow, decision.approval_id)
+                event.payload = {
+                    **event.payload,
+                    "payload": {
+                        **event.payload["payload"],
+                        "decision_sha256": "0" * 64,
+                    },
+                }
+    with pytest.raises(DomainError):
+        delegated.journal.prepare(actor, workspace_id, protected)
+    assert not entries(delegated.app)
 
 
 @pytest.fixture
@@ -3595,6 +3786,7 @@ def test_protected_maintenance_reopens_runtime_without_starting_server(
     monkeypatch.setenv("JARVIS_AUTO_MIGRATE", "true")
     monkeypatch.setenv("JARVIS_DEVELOPMENT_ENABLED", "true")
     monkeypatch.setenv("JARVIS_DEVELOPMENT_PROVIDER", "verified")
+    monkeypatch.setenv("JARVIS_OPERATING_VERIFIER_TRUST_JSON", "untrusted worker environment")
     acls = []
     monkeypatch.setattr(maintenance_entry, "private_acl", lambda fd, sid: acls.append(sid))
     monkeypatch.setattr(
@@ -3614,6 +3806,7 @@ def test_protected_maintenance_reopens_runtime_without_starting_server(
         assert reopened.app.state.settings.model_execution_mode == "disabled"
         assert not reopened.app.state.development_provider_settings.enabled
         assert not reopened.app.state.settings.auto_migrate
+        assert not reopened.app.state.settings.operating_verifier_trust_json
         yield reopened
 
     monkeypatch.setattr(maintenance_entry, "pinned_maintenance_watch", watch)

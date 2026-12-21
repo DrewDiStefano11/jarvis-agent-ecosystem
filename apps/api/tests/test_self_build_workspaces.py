@@ -149,9 +149,14 @@ def workspace(tmp_path, request):
         actor_id, AssignPermissionRequest(effect="allow", **scope)
     )
     runtime = app.state.agent_runtime_service
+    specification = make_spec(agent_id=actor_id, task_id=task_id)
+    if getattr(request, "param", None) == "delegated_runtime":
+        specification = specification.model_copy(
+            update={"deadline": datetime.now(UTC) + timedelta(hours=2)}
+        )
     runtime.handle_authorized(
         CreateAgentRunCommand(
-            specification=make_spec(agent_id=actor_id, task_id=task_id),
+            specification=specification,
             command_id="create",
             expected_run_version=0,
             timestamp=ts(0),
@@ -610,6 +615,30 @@ def test_operator_approval_is_durable_exact_and_live(workspace, boundary):
     with pytest.raises((DomainError, AgentRuntimeError)):
         service.reserve(actor, request)
     with app.state.repository.session_factory() as session:
+        assert session.scalar(select(DevelopmentWorkspaceRow)) is None
+        assert (
+            session.scalar(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type == "self_build.workspace.reserved"
+                )
+            )
+            is None
+        )
+
+
+def test_approver_task_deny_invalidates_existing_reservation_approval(workspace):
+    app, actor, service, request, scope, _ = workspace
+    access = app.state.remote_control_service.access
+    app.state.identity_service.assign_permission(
+        access.actor_id, AssignPermissionRequest(effect="deny", **scope)
+    )
+
+    with pytest.raises(DomainError) as failure:
+        service.reserve(actor, request)
+
+    assert failure.value.code == "SELF_BUILD_PERMISSION_DENIED"
+    with app.state.repository.session_factory() as session:
+        assert session.get(AuditEventRow, request.approval_id) is not None
         assert session.scalar(select(DevelopmentWorkspaceRow)) is None
         assert (
             session.scalar(

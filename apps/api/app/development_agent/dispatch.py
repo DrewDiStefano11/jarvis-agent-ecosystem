@@ -32,12 +32,14 @@ from app.models.development_dispatch import (
 from app.models.domain import Task
 from app.self_build.policy import digest
 from app.self_improvement.backlog_repository import ImprovementBacklogRepository
+from app.self_improvement.draft_capacity import configured_review_pending_limit
 
 POLICY_SOURCE_PATHS = (
     "autonomous_worker/service.py",
     "autonomous_worker/__main__.py",
     "self_improvement/schedule.py",
     "self_improvement/backlog_repository.py",
+    "self_improvement/draft_capacity.py",
     "self_improvement/backlog_selection.py",
     "self_improvement/engine.py",
     "models/improvement_backlog.py",
@@ -260,6 +262,7 @@ class DevelopmentDispatchService:
             row,
             provisional,
             maximum_active_tasks=self.app.state.settings.development_max_active_tasks,
+            review_pending_limit=configured_review_pending_limit(self.app.state.settings),
         )
         return row, provisional.model_copy(
             update={"plan_hash": digest(provisional.model_dump(mode="json", exclude={"plan_hash"}))}

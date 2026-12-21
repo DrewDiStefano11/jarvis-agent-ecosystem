@@ -609,6 +609,25 @@ def test_active_improvement_policy_requires_bounded_integer(value):
         ImprovementSchedulePolicy(maximum_active_tasks=value)
 
 
+@pytest.mark.parametrize("source", ["draft_capacity.py", "native_queue.py"])
+def test_draft_capacity_source_changes_invalidate_scheduling_policy(monkeypatch, source):
+    from pathlib import Path
+
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+    from app.self_improvement.schedule import policy_digest
+
+    policy = ImprovementSchedulePolicy(maximum_review_pending_drafts=2)
+    before = policy_digest(policy)
+    read_text = Path.read_text
+
+    def changed(path, *args, **kwargs):
+        data = read_text(path, *args, **kwargs)
+        return data + "\n# different policy implementation" if path.name == source else data
+
+    monkeypatch.setattr(Path, "read_text", changed)
+    assert policy_digest(policy) != before
+
+
 @pytest.mark.asyncio
 async def test_independent_refill_uses_free_slot_while_failed_owner_remains(
     schedule_app, monkeypatch
@@ -661,6 +680,129 @@ def finish_scheduled_task(app, task_id):
         task_id, worker.id, lease.leaseToken, "Fixture evidence gathering completed"
     )
     assert result.status == "completed"
+
+
+def _record_draft_handoff_fixture(app, task_id, actor_id):
+    from app.db.models import AgentRuntimeCheckpointRow, AgentRuntimeRunRow, TaskRow
+    from app.models.agent_runtime import AgentRunCheckpoint, AgentRunSnapshot, PauseReason
+    from tests.agent_runtime_testkit import make_spec, ts
+
+    # This test covers scheduling accounting after a native handoff. No PR is sent.
+    spec = make_spec(task_id=task_id, agent_id=actor_id)
+    metadata = {
+        "publicationId": "publication-fixture",
+        "publicationDigest": "a" * 64,
+        "prNumber": 7,
+    }
+    checkpoint = AgentRunCheckpoint(
+        checkpoint_id="review-checkpoint",
+        run_id=spec.run_id,
+        attempt_id="attempt-1",
+        checkpoint_sequence=1,
+        run_version=7,
+        event_sequence=7,
+        timestamp=ts(7),
+        state_reference="development:fixture",
+        integrity_digest="sha256:" + "b" * 64,
+        resume_cursor="native-review",
+        metadata=metadata,
+    )
+    snapshot = AgentRunSnapshot(
+        specification=spec,
+        state="paused",
+        version=9,
+        event_sequence_number=9,
+        attempt_count=1,
+        active_attempt_id=checkpoint.attempt_id,
+        latest_checkpoint_id=checkpoint.checkpoint_id,
+        created_at=ts(0),
+        paused_at=ts(9),
+        pause_reason=PauseReason(
+            code="development_pull_request_review_required",
+            detail="Native draft awaits review.",
+            timestamp=ts(8),
+            resume_state="running",
+            metadata=metadata,
+        ),
+    )
+    leases = app.state.task_leases
+    worker = leases.register_worker("native-review-fixture", "native-review-fixture")
+    _, lease = leases.acquire_task(worker.id, task_id=task_id)
+    with leases._write() as session:
+        leases.pause_for_review_in_session(
+            session, task_id, worker.id, lease.leaseToken, "publication:publication-fixture"
+        )
+        assert session.get(TaskRow, task_id).status == "under_review"
+        session.add(
+            AgentRuntimeRunRow(
+                run_id=spec.run_id,
+                task_id=task_id,
+                agent_id=actor_id,
+                state="paused",
+                version=9,
+                event_sequence_number=9,
+                attempt_count=1,
+                active_attempt_id=checkpoint.attempt_id,
+                latest_checkpoint_id=checkpoint.checkpoint_id,
+                recovery_status="none",
+                created_at=ts(0),
+                updated_at=ts(9),
+                specification_json=spec.model_dump_json(),
+                snapshot_json=snapshot.model_dump_json(),
+            )
+        )
+        session.flush()
+        session.add(
+            AgentRuntimeCheckpointRow(
+                checkpoint_id=checkpoint.checkpoint_id,
+                run_id=spec.run_id,
+                attempt_id=checkpoint.attempt_id,
+                checkpoint_sequence=1,
+                contract_json=checkpoint.model_dump_json(),
+            )
+        )
+        leases._add_event(
+            session,
+            "development.draft_review_handoff",
+            "Native draft fixture",
+            task_id=task_id,
+            actor_identity_id=actor_id,
+            payload={
+                **metadata,
+                "runId": spec.run_id,
+                "attemptId": checkpoint.attempt_id,
+                "checkpointId": checkpoint.checkpoint_id,
+                "reviewProof": "b" * 64,
+            },
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft_limit", [0, 1, 2])
+async def test_settled_draft_retains_scope_and_obeys_separate_review_capacity(
+    schedule_app, draft_limit
+):
+    from app.db.models import AgentRuntimeCheckpointRow
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    scheduler.policy = scheduler.policy.model_copy(
+        update={"maximum_review_pending_drafts": draft_limit}
+    )
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    _record_draft_handoff_fixture(app, first.task_id, actor.actor_id)
+    with app.state.repository.session_factory() as session:
+        backlog = scheduler.backlog.backlog
+        total, scopes = backlog.active_scopes_in_session(session)
+        assert total == len(scopes) == 1
+        assert backlog.draft_aware_capacity(session) == (0, 1)
+    next_result = await scheduler.tick(now + timedelta(seconds=1))
+    assert (next_result.task_id != first.task_id) == (draft_limit == 2)
+    assert len(backlog.entries()) == (2 if draft_limit == 2 else 1)
+    with app.state.task_leases._write() as session:
+        checkpoint = session.get(AgentRuntimeCheckpointRow, ("review-checkpoint", "run-1"))
+        checkpoint.contract_json = "{}"
+        assert backlog.draft_aware_capacity(session) == (2 if draft_limit == 2 else 1, 0)
 
 
 @pytest.mark.asyncio

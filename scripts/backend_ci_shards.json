@@ -107,6 +107,8 @@
     "tests/test_git_change_verifier.py",
     "tests/test_git_commit_preparation.py",
     "tests/test_self_build_workspaces.py",
+    "tests/test_operational_authorization.py",
+    "tests/test_operating_runtime_grants.py",
     "tests/test_self_build_git_observer.py",
     "tests/test_self_build_git_inspection.py",
     "tests/test_agent_runtime_authorization.py",

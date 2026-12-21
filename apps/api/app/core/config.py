@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     self_build_repositories_json: str = Field(
         "{}", alias="JARVIS_SELF_BUILD_REPOSITORIES_JSON", max_length=32768
     )
+    operating_verifier_trust_json: str = Field(
+        "", alias="JARVIS_OPERATING_VERIFIER_TRUST_JSON", max_length=8192
+    )
 
     self_build_git_executable: str = Field(
         "", alias="JARVIS_SELF_BUILD_GIT_EXECUTABLE", max_length=1000

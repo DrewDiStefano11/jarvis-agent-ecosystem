@@ -10,6 +10,7 @@ from app.models.git_inspection import (
     RepositoryInspection,
     RepositoryInspectionPlan,
 )
+from app.models.operational_authorization import PolicyWorkspaceRequest, WorkspacePolicyEvaluation
 from app.models.self_build import (
     AbandonWorkspaceRequest,
     ReserveWorkspaceRequest,
@@ -40,6 +41,26 @@ def preview(body: WorkspaceIntent, request: Request, runtime_actor: Actor):
 def reserve(body: ReserveWorkspaceRequest, request: Request, runtime_actor: Actor):
     return TypedApiResponse(
         data=request.app.state.self_build_workspace_service.reserve(runtime_actor, body)
+    )
+
+
+@router.post(
+    "/operating-policy/evaluate", response_model=TypedApiResponse[WorkspacePolicyEvaluation]
+)
+def evaluate_policy(body: PolicyWorkspaceRequest, request: Request, runtime_actor: Actor):
+    return TypedApiResponse(
+        data=request.app.state.self_build_workspace_service.evaluate_policy_reservation(
+            runtime_actor, body
+        )
+    )
+
+
+@router.post("/operating-policy/reserve", response_model=TypedApiResponse[WorkspaceReservation])
+def reserve_under_policy(body: PolicyWorkspaceRequest, request: Request, runtime_actor: Actor):
+    return TypedApiResponse(
+        data=request.app.state.self_build_workspace_service.reserve_under_policy(
+            runtime_actor, body
+        )
     )
 
 

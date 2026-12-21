@@ -109,6 +109,7 @@ from app.self_build.native_commit_router import operator_router as native_commit
 from app.self_build.native_commit_router import router as native_commit_router
 from app.self_build.router import router as self_build_router
 from app.self_build.service import WorkspaceService
+from app.self_improvement.draft_capacity import configured_review_pending_limit
 from app.self_improvement.router import router as self_improvement_router
 from app.self_improvement.schedule import ImprovementScheduler, resources_available
 from app.services.events import EventBroker
@@ -462,6 +463,9 @@ def create_app(
         app.include_router(native_commit_operator_router)
         app.include_router(publication_operator_router)
         app.include_router(development_operator_router)
+        from app.operating_policy_router import router as operating_policy_router
+
+        app.include_router(operating_policy_router)
     from app.provider_configuration.groq_capacity import GroqCapacityStore
 
     app.state.groq_capacity = GroqCapacityStore(app)
@@ -522,7 +526,15 @@ def create_app(
     app.state.autonomous_worker_service.coordinator = app.state.coordinator_service
     app.state.tool_execution_service = ToolExecutionService(app)
     app.state.autonomous_worker_service.tool_executor = app.state.tool_execution_service
+    from app.operational_authorization import OperatingAuthorization
+
+    app.state.operating_authorization = OperatingAuthorization(app)
     app.state.self_build_workspace_service = WorkspaceService(app)
+    from app.operating_runtime_grants import OperatingRuntimeGrants
+    from app.operating_runtime_router import router as operating_runtime_router
+
+    app.state.operating_runtime_grants = OperatingRuntimeGrants(app)
+    app.include_router(operating_runtime_router)
     app.state.self_build_git_service = GitInspectionService(app)
     app.state.self_build_creation_service = AdmittedWorkspaceCreationService(app)
     app.state.self_build_commit_service = CommitPreparationService(app)
@@ -976,7 +988,9 @@ def create_app(
         context_status = snapshot["context_status"]
         return SystemStatus(
             developmentCapacity=development_capacity_status(
-                repository.session_factory, settings.development_max_active_tasks
+                repository.session_factory,
+                settings.development_max_active_tasks,
+                review_pending_limit=configured_review_pending_limit(settings),
             )
             if database_reachable and schema_current
             else DevelopmentCapacityStatus(

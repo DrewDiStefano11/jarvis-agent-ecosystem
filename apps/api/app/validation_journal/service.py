@@ -29,6 +29,7 @@ from app.models.validation_journal import (
     JournalOwner,
 )
 from app.models.validation_verdict import ValidationVerdict
+from app.operating_source_validation import SOURCE_DECISION, OperatingSourceValidation
 from app.validation_journal.reducer import ZERO_DIGEST, fold
 
 
@@ -82,15 +83,35 @@ class ValidationJournalService:
             )
         return row, run
 
-    def _plan(self, actor, workspace_id, session, *, boundary="publication"):
+    def _plan(
+        self,
+        actor,
+        workspace_id,
+        session,
+        *,
+        boundary="publication",
+        queue_id=None,
+        dispatch_id=None,
+    ):
         row, run = self._context(actor, workspace_id, session, write=False)
-        state = self.state_reader(row, session)
+        if queue_id is None:
+            state = self.state_reader(row, session)
+        else:
+            read_for_queue = getattr(self.state_reader, "read_for_queue", None)
+            if not callable(read_for_queue):
+                fail("VALIDATION_QUEUE_REQUIRED", "Trusted validation queue is unavailable.", 403)
+            state, queued_plan_hash = read_for_queue(
+                row, session, queue_id, dispatch_id=dispatch_id
+            )
         if (
             state.repository_identity != row.repository_identity
             or state.base_sha != row.plan_json["base_sha"]
         ):
             fail("VALIDATION_SOURCE_MISMATCH", "Trusted source identity differs from workspace.")
-        return row, run, build_execution_plan(state, boundary=boundary)
+        plan = build_execution_plan(state, boundary=boundary)
+        if queue_id is not None and plan.execution_plan_hash != queued_plan_hash:
+            fail("VALIDATION_PLAN_CHANGED", "Acknowledged validation queue differs from source.")
+        return row, run, plan
 
     def preview(self, actor, workspace_id):
         with self.repository.sessions() as session:
@@ -171,6 +192,11 @@ class ValidationJournalService:
         ):
             fail("VALIDATION_OWNER_MISMATCH", "Validation requires the original workspace lease.")
         event = session.get(AuditEventRow, request.approval_id)
+        if event is not None and event.event_type == SOURCE_DECISION:
+            plan, _ = OperatingSourceValidation(self).require_live(
+                session, actor, request, event, row
+            )
+            return row, run, plan
         try:
             payload = event.payload["payload"]
             expires = datetime.fromisoformat(payload["expiresAt"])
@@ -731,6 +757,15 @@ class ValidationJournalService:
         # Approval is independently persisted authority, never a receipt echo.
         owner = snapshot.intent.owner
         approval = session.get(AuditEventRow, owner.approval_id)
+        if approval is not None and approval.event_type == SOURCE_DECISION:
+            if (owner.workspace_id, owner.task_id, owner.runtime_run_id) != (
+                row.id,
+                row.task_id,
+                row.runtime_run_id,
+            ):
+                fail("VALIDATION_APPROVAL_REQUIRED", "Source decision owner changed.", 403)
+            OperatingSourceValidation.history(session, approval, row, snapshot.intent.plan)
+            return snapshot.intent.plan.execution_plan_hash
         try:
             approved = approval.payload["payload"]
             if (

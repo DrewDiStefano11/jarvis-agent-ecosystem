@@ -23,6 +23,7 @@ from app.models.improvement_backlog import (
 )
 from app.models.self_improvement import Analysis
 from app.self_improvement.backlog_selection import SELECTABLE, material_evidence, scope_key
+from app.self_improvement.draft_capacity import settled_review_draft
 from app.self_improvement.engine import digest
 from app.self_improvement.repository import ImprovementRecordRow
 
@@ -40,7 +41,7 @@ def active_task_scope(task=TaskRow):
     )
 
 
-def _reviewed_successors(successor):
+def _reviewed_successors(successor, parent_id=TaskRow.id):
     return (
         select(successor.id)
         .join(
@@ -49,8 +50,8 @@ def _reviewed_successors(successor):
         )
         .join(ModelExecutionRow, ModelExecutionRow.execution_id == ResultReviewRow.execution_id)
         .where(
-            successor.parent_task_id == TaskRow.id,
-            ModelExecutionRow.task_id == TaskRow.id,
+            successor.parent_task_id == parent_id,
+            ModelExecutionRow.task_id == parent_id,
             ResultReviewRow.decision == "accept",
         )
         .correlate(TaskRow)
@@ -184,7 +185,7 @@ class ImprovementBacklogRepository:
         return exhausted
 
     @staticmethod
-    def active_scopes_in_session(session):
+    def active_rows(session):
         successor = aliased(TaskRow)
         active_successor = exists(
             _reviewed_successors(successor).where(active_task_scope(successor))
@@ -224,7 +225,44 @@ class ImprovementBacklogRepository:
             # Derive current semantic identity from immutable evidence. Older
             # entry hashes remain historical provenance and are never rewritten.
             scopes.add(scope_key(analysis, proposal))
+        return rows, scopes
+
+    @staticmethod
+    def active_scopes_in_session(session):
+        rows, scopes = ImprovementBacklogRepository.active_rows(session)
         return len(rows), scopes
+
+    @staticmethod
+    def draft_aware_capacity(session):
+        """Park only settled drafts. Active semantic scopes remain reserved."""
+        rows, _ = ImprovementBacklogRepository.active_rows(session)
+        executable, parked_drafts = 0, set()
+        for row, _ in rows:
+            entry = ImprovementBacklogEntry.model_validate(row.payload)
+            parent = session.get(TaskRow, entry.task_id)
+            child = aliased(TaskRow)
+            child_ids = _reviewed_successors(child, parent.id)
+            active = session.scalars(
+                select(TaskRow)
+                .where(
+                    active_task_scope(),
+                    or_(
+                        TaskRow.id == parent.id,
+                        TaskRow.id.in_(child_ids),
+                    ),
+                )
+                .limit(MAX_ACTIVE_BACKLOG + 1)
+            ).all()
+            if not active or len(active) > MAX_ACTIVE_BACKLOG:
+                raise DomainError(
+                    "IMPROVEMENT_BACKLOG_LINEAGE_INVALID",
+                    "Active task lineage is inconsistent.",
+                    409,
+                )
+            drafts = {task.id for task in active if settled_review_draft(session, task)}
+            parked_drafts.update(drafts)
+            executable += len(drafts) < len(active)
+        return executable, len(parked_drafts)
 
     @staticmethod
     def validate_lineage(session, entry):
