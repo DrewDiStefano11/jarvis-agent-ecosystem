@@ -399,3 +399,478 @@ def test_enrolled_media_lifetime_excludes_uncertain_detach(case, monkeypatch):
         "release",
         "release",
     ]
+
+
+# --- Protected Hyper-V activation preflight (read-only operator diagnostic) ---
+#
+# These fixtures are synthetic protected records. Passing them proves the
+# diagnostic distinguishes failure stages; it never proves host readiness.
+
+
+def _activation_preflight_fixture(tmp_path):
+    import json
+    from hashlib import sha256
+
+    from app.models.hyper_v_control import HyperVBinding
+    from app.models.validation_cleanup import RegisteredValidationVm, StorageRegistration
+    from app.models.validation_journal import JournalOwner
+    from app.validation_runner.guest_registry import _RECORDS
+
+    binding = HyperVBinding(
+        host_identity="test-host",
+        host_machine_guid="aaaaaaaa-1234-1234-1234-123456789abc",
+        vm_id="12345678-1234-1234-1234-123456789abc",
+        ownership_digest="a" * 64,
+        provisioning_digest="b" * 64,
+        capsule_digest="c" * 64,
+    )
+    root = tmp_path / "registry"
+    root.mkdir()
+    enrollment_id = "guest-" + "1" * 32
+    child_digest = "3" * 64
+    (root / "hyper-v-validation-control.ps1").write_bytes(b"synthetic control script\n")
+    (root / "start-enrolled-guest.ps1").write_bytes(b"synthetic start script\n")
+    records = {name: sha256(f"record:{name}".encode()).hexdigest() for name in sorted(_RECORDS)}
+    records["hyper-v-validation-control.ps1"] = sha256(
+        (root / "hyper-v-validation-control.ps1").read_bytes()
+    ).hexdigest()
+    enrollment = {
+        "schemaVersion": "1.0",
+        "enrollmentId": enrollment_id,
+        "role": "offline-validation",
+        "hostMachineGuid": str(binding.host_machine_guid),
+        "vmId": str(binding.vm_id),
+        "vmName": "jarvis-validation-" + "2" * 32,
+        "ownershipDigest": binding.ownership_digest,
+        "parentSha256": "4" * 64,
+        "childSha256": child_digest,
+        "cpuCount": 2,
+        "memoryBytes": 4294967296,
+        "diskBytes": 8589934592,
+        "records": records,
+        "registeredUtc": "2026-12-01T00:00:00+00:00",
+        "executionEnabled": False,
+        "automaticStartEnabled": False,
+        "productionKeysEnrolled": False,
+        "additionalSpendingCents": 0,
+    }
+    enrollment_raw = json.dumps(enrollment).encode()
+    enrollment_digest = sha256(enrollment_raw).hexdigest()
+    (root / "controller-enrollment-v1.json").write_bytes(enrollment_raw)
+
+    owner = JournalOwner(
+        workspace_id="workspace",
+        task_id="task",
+        runtime_run_id="run",
+        attempt_id="attempt",
+        worker_id="worker",
+        approval_id="approval",
+        lease_fingerprint="d" * 64,
+    )
+    registration = StorageRegistration(
+        binding=binding,
+        owner=owner,
+        journal_digest="e" * 64,
+        dedicated_root_identity={"volume_id": 1, "file_id": 1},
+        allocation_identity={"volume_id": 1, "file_id": 2},
+        allocation_name="jarvis-validation-" + "2" * 32,
+        service_sid="S-1-5-32-544",
+        entries=(),
+    )
+    storage_raw = (
+        RegisteredValidationVm(registration=registration, journal_id="journal-1")
+        .model_dump_json()
+        .encode()
+    )
+    storage_digest = sha256(storage_raw).hexdigest()
+    (root / f"controller-storage-{storage_digest}.json").write_bytes(storage_raw)
+
+    activation = {
+        "enrollmentSha256": enrollment_digest,
+        "enrollmentId": enrollment_id,
+        "role": "protected-validation",
+        "executionEnabled": True,
+        "additionalSpendingCents": 0,
+        "serviceDiskSha256": "6" * 64,
+        "storageSha256": storage_digest,
+        "serviceDiskName": f"service-{storage_digest}.vhdx",
+    }
+    activation_raw = json.dumps(activation).encode()
+    activation_digest = sha256(activation_raw).hexdigest()
+    (root / f"controller-activation-{activation_digest}.json").write_bytes(activation_raw)
+
+    profile = {
+        "database": str(tmp_path / "runtime.sqlite"),
+        "database_owner": "S-1-5-32-544",
+        "operator_id": "operator",
+        "repositories": {
+            "fixture": {
+                "repository_identity": "github.com/fixture/repo",
+                "primary_root": str(tmp_path / "repo"),
+                "worktree_root": str(tmp_path / "worktrees"),
+            }
+        },
+        "git_executable": str(tmp_path / "git.exe"),
+        "git_sha256": "f" * 64,
+        "collector_id": "collector",
+        "receipt_key_id": "receipt",
+        "system_root": str(tmp_path / "Windows"),
+        "registration_id": "registration-1",
+        "enrollment_id": enrollment_id,
+        "storage_digest": storage_digest,
+        "enrollment_digest": enrollment_digest,
+        "activation_digest": activation_digest,
+        "powershell_digest": "7" * 64,
+    }
+    profile_raw = json.dumps(profile).encode()
+    profile_digest = sha256(profile_raw).hexdigest()
+    (root / f"controller-maintenance-{profile_digest}.json").write_bytes(profile_raw)
+
+    return {
+        "root": root,
+        "binding": binding,
+        "enrollment_id": enrollment_id,
+        "enrollment_digest": enrollment_digest,
+        "activation_digest": activation_digest,
+        "activation": activation,
+        "child_digest": child_digest,
+        "storage_digest": storage_digest,
+        "profile_digest": profile_digest,
+        "start_script_digest": sha256(b"synthetic start script\n").hexdigest(),
+    }
+
+
+def _preflight_kwargs(fixture):
+    return {
+        "registry_root": fixture["root"],
+        "enrollment_digest": fixture["enrollment_digest"],
+        "activation_digest": fixture["activation_digest"],
+        "enrollment_id": fixture["enrollment_id"],
+        "binding": fixture["binding"],
+        "start_script_digest": fixture["start_script_digest"],
+        "storage_digest": fixture["storage_digest"],
+        "maintenance_profile_digest": fixture["profile_digest"],
+        "expected_registration_id": "registration-1",
+        "expected_journal_id": "journal-1",
+        "platform": "nt",
+        "isolated": True,
+        "vm_inspect": lambda: {
+            "state": "off",
+            "generation": 2,
+            "cpu_count": 2,
+            "memory_startup_bytes": 4294967296,
+            "connected_network_adapters": 0,
+            "checkpoint_count": 0,
+            "dynamic_memory": False,
+            "automatic_start": "nothing",
+        },
+        "approval_probe": lambda: "current",
+        "source_probe": lambda: True,
+        "watchdog_probe": lambda: True,
+    }
+
+
+def _checks_by_name(report):
+    return {check.name: check for check in report.checks}
+
+
+def test_activation_preflight_ready_when_all_prerequisites_pass(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    report = evaluate_activation_preflight(
+        **_preflight_kwargs(_activation_preflight_fixture(tmp_path))
+    )
+    assert report.ready
+    assert report.overall.code == "READY_FOR_ACTIVATION"
+    assert report.exit_code() == 0
+    # Post-boot checks are reported as not supplied and never block preflight.
+    checks = _checks_by_name(report)
+    assert checks["guest_attestation"].status == "not_supplied"
+    assert checks["guest_attestation"].blocking is False
+    assert checks["detachment"].blocking is False
+
+
+def test_activation_preflight_missing_activation_record_blocks_before_enrollment_claims(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    (fixture["root"] / f"controller-activation-{fixture['activation_digest']}.json").unlink()
+    report = evaluate_activation_preflight(**_preflight_kwargs(fixture))
+    checks = _checks_by_name(report)
+    assert checks["enrollment_record"].status == "pass"
+    # Partial settlement after the storage pin still distinguishes the missing stage.
+    assert checks["storage_registration"].status == "pass"
+    assert report.overall.code == "ACTIVATION_RECORD_MISSING"
+    assert report.overall.category == "configuration"
+    assert report.exit_code() == 2
+
+
+def test_activation_preflight_wrong_vm_identity_is_enrollment_mismatch(tmp_path):
+    from uuid import UUID
+
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["binding"] = fixture["binding"].model_copy(
+        update={"vm_id": UUID("bbbbbbbb-1234-1234-1234-123456789abc")}
+    )
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == "ENROLLMENT_BINDING_MISMATCH"
+    assert report.overall.detail == "vm_identity_mismatch"
+    assert report.exit_code() == 1
+
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["enrollment_id"] = "guest-" + "9" * 32
+    report = evaluate_activation_preflight(**kwargs)
+    assert _checks_by_name(report)["enrollment_record"].code == "ENROLLMENT_ID_MISMATCH"
+
+
+@pytest.mark.parametrize(
+    "mutation,detail",
+    [
+        ({"serviceDiskSha256": "3" * 64}, "service_disk_mismatch"),
+        ({"serviceDiskName": "service-" + "7" * 64 + ".vhdx"}, "service_disk_name_mismatch"),
+    ],
+)
+def test_activation_preflight_wrong_disk_attachment_is_distinguished(tmp_path, mutation, detail):
+    import json
+    from hashlib import sha256
+
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    activation = {**fixture["activation"], **mutation}
+    raw = json.dumps(activation).encode()
+    digest = sha256(raw).hexdigest()
+    (fixture["root"] / f"controller-activation-{digest}.json").write_bytes(raw)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["activation_digest"] = digest
+    report = evaluate_activation_preflight(**kwargs)
+    check = _checks_by_name(report)["activation_record"]
+    assert check.status == "fail"
+    assert check.code == "ACTIVATION_SERVICE_DISK_INVALID"
+    assert check.detail == detail
+    assert check.category == "disk"
+
+
+def test_activation_preflight_invalid_hashes_are_distinguished(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["enrollment_digest"] = "0" * 64
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == "ENROLLMENT_DIGEST_MISMATCH"
+
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["start_script_digest"] = "0" * 64
+    report = evaluate_activation_preflight(**kwargs)
+    assert _checks_by_name(report)["start_script"].code == "START_SCRIPT_DIGEST_MISMATCH"
+    assert report.exit_code() == 1
+
+
+def test_activation_preflight_missing_watchdog_distinguished_from_platform(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["watchdog_probe"] = lambda: False
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == "WATCHDOG_UNAVAILABLE"
+
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["watchdog_probe"] = None
+    kwargs["isolated"] = False
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == "WATCHDOG_NOT_ISOLATED"
+
+
+@pytest.mark.parametrize(
+    "result,code",
+    [
+        ("missing", "APPROVAL_MISSING"),
+        ("expired", "APPROVAL_EXPIRED"),
+        ("revoked", "APPROVAL_REVOKED"),
+    ],
+)
+def test_activation_preflight_approval_failures_distinguished(tmp_path, result, code):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["approval_probe"] = lambda: result
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == code
+    assert report.exit_code() == 1
+
+
+@pytest.mark.parametrize(
+    "observed,code",
+    [
+        ({"state": "running"}, "VM_STATE_NOT_OFF"),
+        ({"state": "paused"}, "VM_STATE_NOT_OFF"),
+        ({"generation": 1}, "VM_GENERATION_MISMATCH"),
+    ],
+)
+def test_activation_preflight_interrupted_boot_preparation_detected(tmp_path, observed, code):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    base = _preflight_kwargs(fixture)["vm_inspect"]()
+
+    def inspect():
+        return {**base, **observed}
+
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["vm_inspect"] = inspect
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == code
+
+
+def test_activation_preflight_failed_guest_validation_is_attestation_failure(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["attestation_probe"] = lambda: False
+    report = evaluate_activation_preflight(**kwargs)
+    assert not report.ready
+    assert report.overall.code == "GUEST_ATTESTATION_FAILED"
+
+
+def test_activation_preflight_interrupted_shutdown_is_detachment_failure(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["detachment_probe"] = lambda: False
+    report = evaluate_activation_preflight(**kwargs)
+    assert not report.ready
+    assert report.overall.code == "SHUTDOWN_INCOMPLETE"
+
+
+def test_activation_preflight_missing_storage_record_after_activation_distinguished(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    (fixture["root"] / f"controller-storage-{fixture['storage_digest']}.json").unlink()
+    report = evaluate_activation_preflight(**_preflight_kwargs(fixture))
+    checks = _checks_by_name(report)
+    assert checks["activation_record"].status == "pass"
+    assert checks["storage_registration"].code == "STORAGE_RECORD_MISSING"
+    assert report.overall.code == "STORAGE_RECORD_MISSING"
+
+
+def test_activation_preflight_platform_and_configuration_blockers(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["platform"] = "posix"
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == "PLATFORM_UNAVAILABLE"
+    assert report.exit_code() == 2
+    # Record checks still ran and passed; platform does not masquerade as enrollment damage.
+    assert _checks_by_name(report)["enrollment_record"].status == "pass"
+
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["registry_root"] = tmp_path / "missing-root"
+    report = evaluate_activation_preflight(**kwargs)
+    assert _checks_by_name(report)["configuration"].code == "MISSING_CONFIGURATION"
+
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["enrollment_digest"] = "not-a-digest"
+    report = evaluate_activation_preflight(**kwargs)
+    check = _checks_by_name(report)["configuration"]
+    assert check.code == "MISSING_CONFIGURATION"
+    assert check.detail == "pin_or_root:enrollment_digest"
+
+
+def test_activation_preflight_revoked_authority_never_calls_probes(tmp_path):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    called = []
+
+    def authority():
+        raise PermissionError
+
+    kwargs = _preflight_kwargs(fixture)
+    kwargs["vm_inspect"] = lambda: called.append(True)
+    kwargs["authority_check"] = authority
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == "AUTHORITY_UNAVAILABLE"
+    assert called == []
+
+
+def test_activation_preflight_is_read_only(tmp_path):
+    import json
+    from hashlib import sha256
+
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+
+    def snapshot(root):
+        return {
+            str(path.relative_to(root)): (
+                sha256(path.read_bytes()).hexdigest(),
+                path.stat().st_mtime_ns,
+            )
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+        }
+
+    before = snapshot(fixture["root"])
+    report = evaluate_activation_preflight(**_preflight_kwargs(fixture))
+    assert report.ready
+    assert snapshot(fixture["root"]) == before
+    json.dumps(report.to_dict())
+
+
+def test_activation_preflight_cli_records_only_never_claims_ready(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    binding_path = tmp_path / "binding.json"
+    binding_path.write_text(fixture["binding"].model_dump_json(), encoding="utf-8")
+    script = Path(__file__).resolve().parents[3] / "scripts" / "hyperv-activation-preflight.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(script),
+            "--json",
+            "--registry-root",
+            str(fixture["root"]),
+            "--enrollment-sha256",
+            fixture["enrollment_digest"],
+            "--activation-sha256",
+            fixture["activation_digest"],
+            "--enrollment-id",
+            fixture["enrollment_id"],
+            "--start-script-sha256",
+            fixture["start_script_digest"],
+            "--storage-sha256",
+            fixture["storage_digest"],
+            "--maintenance-profile-sha256",
+            fixture["profile_digest"],
+            "--binding-json",
+            str(binding_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    report = json.loads(result.stdout)
+    assert report["ready_for_activation"] is False
+    checks = {check["name"]: check for check in report["checks"]}
+    assert checks["enrollment_record"]["status"] == "pass"
+    assert checks["activation_record"]["status"] == "pass"
+    assert checks["vm_inspection"]["status"] == "not_supplied"
