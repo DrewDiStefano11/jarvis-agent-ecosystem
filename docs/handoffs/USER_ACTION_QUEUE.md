@@ -1,6 +1,24 @@
 # Permanent-host activation checklist
 
-Use this checklist with the original, protected host operator records. Those records hold the deployed paths, approval IDs and pins. The remote checkout has no authority to reconstruct them.
+Use this authoritative checklist with the original, protected host operator records and the companion per-gate command runbook in [hyperv-activation-host-procedure.md](hyperv-activation-host-procedure.md). Those host records hold the deployed paths, approval IDs and pins. The remote checkout has no authority to reconstruct them.
+
+## Release freeze & tonight's execution summary (2026-12-21)
+
+- **Assessment:** **CONDITIONAL GO** — all 12 campaign integration PRs (`#235`–`#250`) are merged and verified (`0` Alembic migrations added, backward-compatible defaults, unchanged `controller-enrollment-v1.json` and 7 pinned PowerShell/offline scripts, permanent $0 spend ceiling). Execution tonight is conditioned strictly on (1) confirming a live autonomous worker heartbeat and local Ollama availability in Step 1, and (2) operator-authorized rebuild, pinning, and independent readback of the matched controller package and offline inert guest template in Step 2.
+- **Recommended release SHA (`main` executable freeze):** `d27cbcce8f1438d26a45e0eb48df7a9109ff8de2` (tree `706ec69391cb5fd00c5a659b19cc41516a0e6efe`; identical executable tree verified 11/11 on hosted CI run `50850126060` + `#248` 11/11 run `50580675573`). Documentation-only gap-closure PR `#251` (`docs/pre-host-activation-gap-closure`) modifies only `docs/handoffs/USER_ACTION_QUEUE.md` and `docs/handoffs/hyperv-activation-host-procedure.md` and leaves `policy_fingerprint` (`2b2e7976e0d4b01fb90e0d691baebfde2a55719717201677af76002b25e8304c`) and all executable code unchanged; deploy PR `#251`'s merged `main` SHA if merged before the session, otherwise deploy `d27cbcce8f1438d26a45e0eb48df7a9109ff8de2` while referencing PR `#251`.
+- **Last-known-good rollback SHA:** `9036fdaba12f8a272979461f463c2566d25f26c7` (PR `#224`, `policy_fingerprint` `de4ac5dc48f8ef256bd0115a01a67c97c68ab06369aa619bec3aa6f46e4b6dba`). Preserve its `<protected-registry-root>\release-*` folder, `controller-runtime-*` package, inert guest template, and staging receipts untouched.
+- **Exact first action for tonight's Codex session:** Open a **non-elevated** PowerShell window as the existing Windows service user in `<deployed-checkout>` and run:
+  ```powershell
+  Set-Location <deployed-checkout>
+  git rev-parse HEAD
+  .\scripts\jarvis.ps1 status --json
+  .\scripts\jarvis.ps1 doctor --json
+  .\scripts\jarvis.ps1 runtime-doctor --json
+  .\scripts\jarvis.ps1 backup --json
+  .\scripts\jarvis.ps1 verify-backup --json
+  ```
+  Confirm `backup` and `verify-backup` both exit `0` (`valid: true`) before running `.\scripts\jarvis.ps1 stop --json` and proceeding through Step 1 below and Step 0 of [hyperv-activation-host-procedure.md](hyperv-activation-host-procedure.md).
+- **Required independent operator approvals (hash- & revision-bound, never reused across revisions):** (1) Step 2 matched controller/guest staging & readback; (2) Step 3 workspace creation, development admission, source mutation, and source validation plan (`2b2e7976e0d4...`); (3) Step 4 per-gate `controller-activation-<pin>.json` & `controller-maintenance-<pin>.json` issuance; (4) Step 5 per-gate `validation.maintenance_stop` intent under a distinct maintenance identity and <=5-minute lease (>=155s remaining at boot claim); (5) Step 6 native Git commit plan and scoped GitHub draft PR publication plan; (6) separate approval before any database backup restore or rollback.
 
 ## Already completed
 
@@ -21,8 +39,38 @@ Use this checklist with the original, protected host operator records. Those rec
 8. **Optional local DPAPI credential entry (post-upgrade).** Step 1 already deploys the `d27cbcce8f14` API and UI under the existing SQLite database, Windows service user SID, and DPAPI context and verifies the three stored keys (Groq, Gemini, OpenRouter) in Resources & AI Providers (`credential_present` flags and SHA-256 key fingerprints). If any of those three are unavailable after restart, stop and verify Windows user identity, database path, and DPAPI context before attempting any replacement. When authorized by the operator, enter the remaining 15 provider credentials locally through the Resources & AI Providers password form with their profiles **disabled**. Leave `JARVIS_MODEL_EXECUTION_MODE=local_only` and `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=false`.
 9. **Optional after initial activation.** Once physical boot, recovery, native commit and draft publication have live acceptance, begin the seven-day reliability observation. Record the start UTC, accepted SHA, run IDs, service health and heartbeat, lease recovery and outstanding effects. A restart during the overnight session does not count as this drill. Separately consent to a one-request Groq acceptance only with current account evidence and the exact approved zero-cost request.
 
-## Remaining host evidence and blockers
+## Operational, dashboard, and zero-cost model verification
 
-- Confirm the deployed worker and supervisor are healthy with a fresh registered heartbeat. The overnight record ended with an unavailable worker, and its current host status is unknown.
-- Rebuild and pin the controller and guest artifacts for the reviewed commit. Verify the Windows seal, VHDX overlay, activation, independent watchdog and successive physical boots using the original host authority and protected pins. Those host records and the host-local dependency audit are unavailable in the remote checkout.
-- Complete native commit and live draft publication acceptance, protected credential readback and entry, and the post-acceptance reliability observation on the permanent host.
+### Dashboard and loopback API acceptance evidence
+
+Capture both loopback API JSON (`X-Jarvis-Actor-Id` where task-scoped) and local UI confirmation for each operational state:
+
+| Area | Authoritative CLI / API verification | Loopback dashboard view | Passing host evidence |
+|---|---|---|---|
+| Supervisor status | `.\scripts\jarvis.ps1 status --json` (`status` always exits `0`; read JSON) | Loopback URL printed by `status` | `supervisorState: "running"`, `ownership: "owned"`, `gitSha` matches deployed release, `processes.{api,web,autonomous_worker}` alive with `terminationFailed: false` |
+| Worker health | `GET /api/health` and `GET /api/system/status` (`autonomousWorker`); `.\scripts\jarvis.ps1 runtime-doctor --json` | Mission Control → System Health | `autonomousWorker.status == "healthy"`, `reasonCode == null`, `lastWorkerHeartbeat` within `JARVIS_AUTONOMOUS_WORKER_LEASE_SECONDS` (60s) |
+| Model readiness | `.\scripts\jarvis.ps1 doctor --json`, `.\scripts\jarvis.ps1 runtime-doctor --json`, `scripts\permanent-host-acceptance.py --discover --runtime-diagnostics` | Resources & AI Providers | Live Ollama HTTP reachable, exact installed model listed and qualified (`providerReady: true` in `/api/system/status` checks router registration only) |
+| Task progress | `GET /api/tasks/{task_id}`, `GET /api/model-executions?taskId={task_id}` | Mission Control → Tasks & Activity | Single active lease/attempt, monotonic runtime checkpoints, no duplicate dispatches |
+| Approval state | Workspace, admission, validation, commit, and publication preview/approval audit records | Mission Control → Approvals & Planning review | Exact plan/policy SHA-256 recorded per approval; expired/cancelled approvals remain closed |
+| Emergency stop | `status --json` (`emergencyStop`), `GET /api/system/status` | Mission Control → Emergency Stop | Inactive during authorized work; when toggled during recovery drill, worker halts acquisition and discards in-flight commits while API/UI stay inspectable |
+| Audit & gate evidence | Append-only SQLite audit/outbox rows; `.local/permanent-host-acceptance/<run>/acceptance.json`; per-gate `--out` preflight & receipt files | Mission Control → Activity / Runtime History | `outboxExhaustedCount == 0`, contiguous journal digests, hardware-bound guest receipts preserved outside Git |
+| Reliability status | `status --json` (`reliability` summary) and `<runtimeHome>\reliability.json` | System Health / supervisor status | Day 0–6 shows `status: "blocked"`, `windowComplete: false`, `observedDays >= 1`, and zero supervisor or termination failures (`permanent-host-acceptance.py --reliability-runtime-home "<runtimeHome>"` turns `PASS` only after 7 complete UTC days; see [permanent-host-acceptance.md](../permanent-host-acceptance.md)) |
+
+### Model availability and permanent $0 spend ceiling checklist
+
+- **Distinguish configuration readiness from live model availability:** `/api/system/status` reports `providerReady: true` whenever `JARVIS_MODEL_OLLAMA_ENABLED=true` registers a structural loopback adapter (`app/main.py`), even if the Ollama daemon is stopped or the model tag is absent. Verify actual live model availability and role qualification before admitting `task-8449a9f61e`:
+  ```powershell
+  .\apps\api\.venv\Scripts\python.exe scripts\ai-capacity-status.py
+  .\apps\api\.venv\Scripts\python.exe scripts\permanent-host-acceptance.py --discover --runtime-diagnostics
+  .\apps\api\.venv\Scripts\python.exe scripts\model_qualify.py --role coding --provider ollama --model <EXACT_INSTALLED_MODEL>
+  .\apps\api\.venv\Scripts\python.exe scripts\permanent-host-acceptance.py --local-model --provider ollama --model <EXACT_INSTALLED_MODEL>
+  ```
+- **Required zero-cost local-only settings:** `JARVIS_MODEL_EXECUTION_MODE=local_only`, `JARVIS_MODEL_OLLAMA_ENABLED=true`, `JARVIS_MODEL_OLLAMA_BASE_URL=http://127.0.0.1:11434`, `JARVIS_MODEL_ALLOW_REMOTE=false`, `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=false`, and `OLLAMA_NO_CLOUD=1` on the owner-managed Ollama service (`-cloud` / `:cloud` model suffixes are refused).
+- **No fallback and hard $0 ceiling (`paid_ceiling_usd = 0`, `additionalSpendingCents = 0`):** Provider errors, timeouts (`model_execution_timeout`), rate limits, or malformed JSON (`model_output_invalid` after at most `JARVIS_AUTONOMOUS_WORKER_MAX_REPAIR_CALLS=1`) pause or block the run cleanly and **never** fall back to another model, account, or hosted API. Any later optional `free_only` Groq bootstrap requires fresh (<15 min) nonbillable `GroqAccountEvidence`, durable 4-window (`rpm`/`rpd`/`tpm`/`tpd`) reservations, and separate owner activation.
+
+## Remaining host-only evidence and blockers
+
+- **Host-only (Step 1):** Confirm the deployed supervisor, live local Ollama daemon (`OLLAMA_NO_CLOUD=1`), and autonomous worker are healthy with a fresh registered heartbeat after upgrading `<deployed-checkout>` to `d27cbcce8f1438d26a45e0eb48df7a9109ff8de2`.
+- **Host-only + operator approval (Step 2):** Rebuild, pin, and independently read back the matched `d27cbcce8f14` Windows controller package and offline inert Linux guest template (`policy_fingerprint` `2b2e7976e0d4b01fb90e0d691baebfde2a55719717201677af76002b25e8304c`) using the permanent host's protected installer while preserving `9036fdaba12f` rollback artifacts.
+- **Host-only + operator approvals (Steps 3–6):** Inspect `task-8449a9f61e`, execute a fresh native attempt/workspace, complete per-gate Windows partition sealing, `service-<storage-pin>.vhdx` overlay, `controller-activation-<pin>.json` issuance, pre-boot `hyperv-activation-preflight.py`, watchdog-guarded physical Hyper-V boot/detachment, native Git commit, committed-head validation receipts, and unmerged draft PR publication.
+- **Deferrable post-activation (Steps 8–9):** Verify DPAPI readback for Groq/Gemini/OpenRouter, optionally enter the remaining 15 disabled provider keys locally, and begin the 7-UTC-day `reliability.json` observation window after physical cycle and recovery acceptance pass.
