@@ -37,9 +37,15 @@ from app.runtime_supervisor.config import (
 )
 from app.runtime_supervisor.doctor import run_doctor
 from app.runtime_supervisor.health import HealthResult, probe_http
-from app.runtime_supervisor.io import atomic_write_json, ensure_runtime_home, read_json
+from app.runtime_supervisor.io import (
+    atomic_write_json,
+    ensure_runtime_home,
+    ensure_supervisor_homes,
+    read_json,
+)
 from app.runtime_supervisor.logging_utils import child_output_logger
 from app.runtime_supervisor.ownership import SingletonLock, process_identity, state_ownership
+from app.runtime_supervisor.reliability import summarize
 from app.runtime_supervisor.status import load_recorded_status, load_status
 from app.runtime_supervisor.supervisor import (
     RuntimeSupervisor,
@@ -1954,3 +1960,385 @@ def test_foreground_daemon_exit_reaches_scheduler(
         cli, "_spawn_daemon", lambda *_: pytest.fail("scheduled daemon must not detach")
     )
     assert cli.main(["--repository", str(config.repository), "daemon"]) == daemon_exit
+
+
+def enabled_worker_config(tmp_path: Path, **environment: str) -> SupervisorConfig:
+    return make_config(
+        tmp_path,
+        JARVIS_AUTONOMOUS_WORKER_ENABLED="true",
+        JARVIS_MODEL_EXECUTION_MODE="local_only",
+        JARVIS_MODEL_OLLAMA_ENABLED="true",
+        JARVIS_AUTONOMOUS_WORKER_ACTOR_ID="worker-actor",
+        JARVIS_AUTONOMOUS_WORKER_INSTANCE_ID="worker-instance",
+        **environment,
+    )
+
+
+def test_worker_liveness_failure_restarts_worker_after_threshold(tmp_path: Path) -> None:
+    config = enabled_worker_config(
+        tmp_path,
+        JARVIS_SUPERVISOR_WORKER_LIVENESS_FAILURE_LIMIT="2",
+        JARVIS_SUPERVISOR_RESTART_INITIAL_SECONDS="0.1",
+    )
+    ensure_runtime_home(config.runtime_home, config.repository)
+    labels: list[str] = []
+
+    def factory(argv: list[str], **_kwargs: object) -> FakeProcess:
+        labels.append(
+            "api"
+            if "app.runtime_supervisor.api_child" in argv
+            else "worker"
+            if "app.autonomous_worker" in argv
+            else "web"
+        )
+        return FakeProcess(argv)
+
+    def probe(url: str, **_kwargs: object) -> HealthResult:
+        if url.endswith("/api/system/status"):
+            return HealthResult(
+                True,
+                "healthy",
+                payload={
+                    "autonomousWorker": {
+                        "status": "degraded",
+                        "reasonCode": "autonomous_worker_unavailable",
+                    }
+                },
+            )
+        return HealthResult(True, "healthy")
+
+    supervisor = RuntimeSupervisor(
+        config,
+        process_factory=factory,
+        probe=probe,
+        port_owner=lambda *_args: True,
+        sleep=lambda _value: None,
+    )
+    attach_logger(supervisor)
+    supervisor._start_ordered()
+    worker = supervisor.processes["autonomous_worker"]
+    assert labels == ["api", "web", "worker"]
+    assert worker.process is not None
+    assert worker.liveness_failures == 1
+    assert worker.health == "degraded"
+
+    supervisor._monitor_once()
+
+    assert worker.process is None
+    assert worker.termination_failed is False
+    assert worker.state == "failed"
+    assert worker.health == "failed"
+    assert worker.restart_count == 1
+    assert worker.liveness_failures == 2
+    summary = summarize(config.runtime_home)
+    assert summary["workerLivenessRecoveries"] == 1
+    assert summary["processFailures"]["autonomous_worker"] == 1
+    assert summary["processStarts"]["autonomous_worker"] == 1
+
+
+def test_worker_liveness_counter_resets_for_healthy_or_non_liveness_status(tmp_path: Path) -> None:
+    config = enabled_worker_config(tmp_path, JARVIS_SUPERVISOR_WORKER_LIVENESS_FAILURE_LIMIT="2")
+    payload: dict[str, object] = {
+        "autonomousWorker": {
+            "status": "degraded",
+            "reasonCode": "autonomous_worker_unavailable",
+        }
+    }
+    supervisor = RuntimeSupervisor(
+        config,
+        probe=lambda *_args, **_kwargs: HealthResult(True, "healthy", payload=payload),
+    )
+    attach_logger(supervisor)
+    worker = supervisor.processes["autonomous_worker"]
+    process = FakeProcess([])
+    worker.process = process
+
+    supervisor._load_system_status()
+    assert worker.liveness_failures == 1
+    assert worker.health == "degraded"
+    payload["autonomousWorker"] = {
+        "status": "degraded",
+        "reasonCode": "free_capacity_unavailable",
+    }
+    supervisor._load_system_status()
+    assert worker.liveness_failures == 0
+    assert worker.health == "degraded"
+    assert worker.health_detail == "free_capacity_unavailable"
+    assert worker.process is process
+    assert worker.restart_count == 0
+
+    supervisor._load_system_status()
+    assert worker.process is process
+    assert worker.restart_count == 0
+    payload["autonomousWorker"] = {
+        "status": "degraded",
+        "reasonCode": "autonomous_worker_unavailable",
+    }
+    supervisor._load_system_status()
+    assert worker.liveness_failures == 1
+    payload["autonomousWorker"] = {"status": "healthy"}
+    supervisor._load_system_status()
+    assert worker.liveness_failures == 0
+    assert worker.health == "healthy"
+    assert worker.health_detail is None
+    assert worker.process is process
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_worker_liveness_ignores_missing_heartbeat_when_process_not_running(
+    tmp_path: Path, alive: bool
+) -> None:
+    config = enabled_worker_config(tmp_path, JARVIS_SUPERVISOR_WORKER_LIVENESS_FAILURE_LIMIT="1")
+    supervisor = RuntimeSupervisor(
+        config,
+        probe=lambda *_args, **_kwargs: HealthResult(
+            True,
+            "healthy",
+            payload={
+                "autonomousWorker": {
+                    "status": "degraded",
+                    "reasonCode": "autonomous_worker_unavailable",
+                }
+            },
+        ),
+    )
+    attach_logger(supervisor)
+    worker = supervisor.processes["autonomous_worker"]
+    if alive:
+        worker.process = FakeProcess([])
+        worker.process.returncode = 3  # type: ignore[attr-defined]
+    supervisor._load_system_status()
+    assert worker.liveness_failures == 0
+    assert worker.restart_count == 0
+    assert worker.process is None or worker.process.returncode == 3
+
+
+class FakeDescendant:
+    def __init__(self, *, killable: bool = True) -> None:
+        self.pid = 987654
+        self.running = True
+        self.killed = False
+        self.killable = killable
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def status(self) -> str:
+        return psutil.STATUS_RUNNING if self.running else psutil.STATUS_ZOMBIE
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.killable:
+            self.running = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        if self.running:
+            raise psutil.TimeoutExpired(5)
+        return 0
+
+
+def test_terminate_kills_managed_descendants_after_parent_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = enabled_worker_config(tmp_path)
+    descendant = FakeDescendant()
+    monkeypatch.setattr(
+        "app.runtime_supervisor.supervisor._descendant_processes",
+        lambda _pid: [descendant],
+    )
+    supervisor = RuntimeSupervisor(config)
+    attach_logger(supervisor)
+    worker = supervisor.processes["autonomous_worker"]
+    worker.process = FakeProcess([])
+
+    assert supervisor._terminate(worker, reason="test") is True
+
+    assert descendant.killed is True
+    assert descendant.running is False
+    assert worker.state == "stopped"
+    assert worker.termination_failed is False
+
+
+def test_terminate_reports_failure_when_managed_descendant_survives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = enabled_worker_config(tmp_path)
+    ensure_runtime_home(config.runtime_home, config.repository)
+    descendant = FakeDescendant(killable=False)
+    monkeypatch.setattr(
+        "app.runtime_supervisor.supervisor._descendant_processes",
+        lambda _pid: [descendant],
+    )
+    supervisor = RuntimeSupervisor(config)
+    attach_logger(supervisor)
+    worker = supervisor.processes["autonomous_worker"]
+    processed = FakeProcess([])
+    worker.process = processed
+
+    assert supervisor._terminate(worker, reason="test") is False
+
+    assert processed.returncode == 0
+    assert descendant.killed is True
+    assert descendant.running is True
+    assert worker.termination_failed is True
+    assert worker.state == "failed"
+    assert worker.health == "failed"
+    assert worker.process is processed
+    summary = summarize(config.runtime_home)
+    assert summary["terminationFailures"] == 1
+    assert summary["status"] == "fail"
+
+
+def test_supervisor_run_treats_unconfirmed_shutdown_as_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    supervisor = RuntimeSupervisor(config)
+
+    class FakeJob:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", FakeJob)
+    monkeypatch.setattr(supervisor, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(supervisor, "_probe_dependencies", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_ordered", lambda: None)
+    monkeypatch.setattr(supervisor, "_shutdown_all", lambda: False)
+    supervisor.stop_requested = True
+
+    assert supervisor.run() == 1
+    state = read_json(config.state_path)
+    assert state is not None
+    assert state["supervisorState"] == "failed"
+    assert "not confirmed terminated" in str(state["supervisor_failure"])
+    assert state["lastCleanSupervisorShutdown"] is None
+    summary = summarize(config.runtime_home)
+    assert summary["supervisorFailures"] == 1
+    assert summary["cleanShutdowns"] == 0
+
+
+def test_supervisor_run_releases_lock_when_job_close_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    supervisor = RuntimeSupervisor(config)
+    released: list[bool] = []
+    original_release = SingletonLock.release
+
+    def track_release(self: SingletonLock) -> None:
+        released.append(True)
+        original_release(self)
+
+    class FailingJob:
+        def close(self) -> None:
+            raise OSError("job handle stuck")
+
+    monkeypatch.setattr(SingletonLock, "release", track_release)
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", FailingJob)
+    monkeypatch.setattr(supervisor, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(supervisor, "_probe_dependencies", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_ordered", lambda: None)
+    supervisor.stop_requested = True
+
+    assert supervisor.run() == 1
+    assert released == [True]
+    state = read_json(config.state_path)
+    assert state is not None
+    assert state["supervisorState"] == "stopped"
+
+
+def test_supervisor_run_records_reliability_and_detects_unclean_previous_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path, JARVIS_TEST_SECRET="do-not-leak")
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    atomic_write_json(config.state_path, {"supervisorState": "running", "pid": 999})
+    supervisor = RuntimeSupervisor(config)
+
+    class FakeJob:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", FakeJob)
+    monkeypatch.setattr(supervisor, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(supervisor, "_probe_dependencies", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_ordered", lambda: None)
+    supervisor.stop_requested = True
+
+    assert supervisor.run() == 0
+    summary = summarize(config.runtime_home)
+    assert summary["supervisorStarts"] == 1
+    assert summary["cleanShutdowns"] == 1
+    assert summary["uncleanShutdownsDetected"] == 1
+    assert summary["activeDays"] >= 1
+    assert summary["observedDays"] >= 1
+    assert summary["status"] == "blocked"
+    state = read_json(config.state_path)
+    assert state is not None
+    assert isinstance(state["reliability"], dict)
+    assert state["reliability"]["supervisorStarts"] == 1
+    raw_ledger = (config.runtime_home / "reliability.json").read_text(encoding="utf-8")
+    raw_state = config.state_path.read_text(encoding="utf-8")
+    assert "do-not-leak" not in raw_ledger
+    assert "do-not-leak" not in raw_state
+
+
+def test_supervisor_reliability_detail_is_redacted_and_bounded(tmp_path: Path) -> None:
+    config = make_config(tmp_path, JARVIS_TEST_SECRET="do-not-leak")
+    ensure_runtime_home(config.runtime_home, config.repository)
+    supervisor = RuntimeSupervisor(config)
+    supervisor._record_reliability(
+        "supervisor.failed",
+        detail="failed do-not-leak\n" + "x" * 500,
+    )
+    summary = summarize(config.runtime_home)
+    event = summary["recentEvents"][-1]
+    assert "do-not-leak" not in (event["detail"] or "")
+    assert "\n" not in (event["detail"] or "")
+    assert len(event["detail"] or "") <= 240
+    assert "[REDACTED]" in (event["detail"] or "")
+    assert summary["supervisorFailures"] == 1
+    assert summary["status"] == "fail"
+
+
+def test_doctor_reports_uninstalled_or_unqueryable_autostart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    statuses = {
+        "not_installed": AutostartStatus(
+            supported=True, installed=False, task_name=config.task_name, detail="not installed"
+        ),
+        "installed": AutostartStatus(
+            supported=True,
+            installed=True,
+            task_name=config.task_name,
+            detail="installed for current-user logon",
+        ),
+        "query_failed": AutostartStatus(
+            supported=False,
+            installed=False,
+            task_name=config.task_name,
+            detail="Task Scheduler query failed",
+            query_failed=True,
+        ),
+    }
+    for case, status in statuses.items():
+        monkeypatch.setattr(
+            "app.runtime_supervisor.doctor.autostart.status", lambda _c, s=status: s
+        )
+        checks = {item["name"]: item for item in run_doctor(config)["checks"]}
+        autostart_check = checks["autostart"]
+        if case == "installed":
+            assert autostart_check["status"] == "pass"
+            assert config.task_name in autostart_check["detail"]
+        elif case == "not_installed":
+            assert autostart_check["status"] == "warning"
+            assert "not installed" in autostart_check["detail"]
+            assert "autostart install" in autostart_check["detail"]
+        else:
+            assert autostart_check["status"] == "warning"
+            assert "could not verify" in autostart_check["detail"]

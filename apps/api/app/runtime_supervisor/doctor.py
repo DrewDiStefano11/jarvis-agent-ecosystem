@@ -234,13 +234,22 @@ def run_doctor(config: SupervisorConfig) -> dict[str, Any]:
     )
     checks.append(_check("disk_space", disk_status, f"{free} bytes free"))
     startup = autostart.status(config)
-    checks.append(
-        _check(
-            "autostart",
-            "pass" if startup.supported else "warning",
-            startup.detail,
+    if startup.query_failed:
+        autostart_check = "warning"
+        autostart_detail = f"could not verify logon task {startup.task_name}: {startup.detail}"
+    elif not startup.supported:
+        autostart_check = "warning"
+        autostart_detail = startup.detail
+    elif startup.installed:
+        autostart_check = "pass"
+        autostart_detail = f"{startup.task_name}: {startup.detail}"
+    else:
+        autostart_check = "warning"
+        autostart_detail = (
+            f"{startup.task_name} is not installed; run 'jarvis autostart install' "
+            "to start JARVIS after logon"
         )
-    )
+    checks.append(_check("autostart", autostart_check, autostart_detail))
     return {
         "status": "fail"
         if any(item["status"] == "fail" for item in checks)

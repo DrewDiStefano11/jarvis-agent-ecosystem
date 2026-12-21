@@ -9,6 +9,7 @@ from app.runtime_supervisor.backup import last_backup
 from app.runtime_supervisor.config import SupervisorConfig, SupervisorCoordination
 from app.runtime_supervisor.io import read_json
 from app.runtime_supervisor.ownership import state_ownership
+from app.runtime_supervisor.reliability import summarize
 
 
 def _git_sha(repository: Path) -> str | None:
@@ -49,6 +50,9 @@ def load_recorded_status(config: SupervisorConfig | SupervisorCoordination) -> d
     result = dict(state)
     result["currentGitSha"] = _git_sha(config.repository)
     result["ownership"] = ownership
+    runtime_home = getattr(config, "runtime_home", None)
+    if "reliability" not in result and runtime_home is not None:
+        result["reliability"] = summarize(runtime_home)
     if declared == "stopped" and ownership == "running":
         result["supervisorState"] = "stopping"
     if ownership == "stale" and declared not in {"stopped", "failed"}:
@@ -102,6 +106,7 @@ def load_status(config: SupervisorConfig) -> dict[str, Any]:
             "knownGood": read_json(config.runtime_home / "known-good.json"),
             "lastApplicationCleanShutdown": None,
             "lastCleanSupervisorShutdown": None,
+            "reliability": summarize(config.runtime_home),
             "logsDirectory": str(config.logs_directory),
             "backupsDirectory": str(config.backups_directory),
         }

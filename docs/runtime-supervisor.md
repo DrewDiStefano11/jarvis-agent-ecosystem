@@ -51,9 +51,21 @@ bound socket that cannot accept connections fails the ownership check.
 
 On Windows, the detached supervisor allocates a hidden console for process-group shutdown signals,
 and children enter a kill-on-close Job Object. Normal stop is still graceful: the supervisor signals
-worker, web, and API in reverse order, waits the configured grace period, and forces only a child it
-directly created if the grace period expires. Closing the Job Object is a final orphan safety net if
-the supervisor itself crashes.
+worker, web, and API in reverse order, waits the configured grace period, and if the grace period
+expires kills the child it directly created plus any still-running descendants it observed before
+signaling. Capturing the child tree matters because a Windows virtual-environment launcher keeps the
+real interpreter in a child process; killing only the launcher can orphan an interpreter that still
+holds a port or the database. Closing the Job Object is a final orphan safety net if the supervisor
+itself crashes.
+
+Shutdown is only recorded as clean after the supervisor confirms that every managed process it
+started has exited and that no captured descendant survived. Each process state includes
+`terminationFailed` and `livenessFailures`, and an unconfirmed termination records a
+`process.terminationFailure` reliability event. The supervisor writes `supervisorState: "failed"`
+(and exits nonzero so Task Scheduler retries) instead of a clean stop when cleanup cannot be
+confirmed. Final state writing, Job Object closing, and lock release each run in exception-safe
+blocks, so a failure in one cleanup step cannot leave the singleton lock held or skip closing the
+Job Object.
 
 ## Prerequisites and stable setup
 
@@ -90,8 +102,10 @@ Run doctor before the first start:
 Doctor is read-only. It checks the OS, repository layout, Python virtual environment, Node, frontend
 dependencies/build, database location, runtime-home ownership/writability, configured ports,
 loopback bindings, worker configuration, relevant Ollama availability, Git SHA/worktree state, disk
-space, and Task Scheduler availability/registration. It does not install packages, build the web UI,
-create a database, change ports, or register startup.
+space, and Task Scheduler availability/registration. A supported but uninstalled logon task, an
+unavailable Task Scheduler, or a failed query is reported as a warning with remediation detail
+instead of a silent pass. It does not install packages, build the web UI, create a database, change
+ports, or register startup.
 
 ## Operator commands
 
@@ -108,9 +122,10 @@ Append `--json` to `status` or `doctor` for machine-readable output. Start and s
 Restart refuses to start a replacement if the prior supervisor has not confirmed shutdown.
 
 Status includes the supervisor identity/state, repository, supervised Git SHA, runtime home, uptime,
-process PID/state/health/restart history, API application health, web availability, worker
-enablement/health, relevant Ollama dependency health, emergency-stop state, database backup metadata,
-disk state, application clean-shutdown metadata, supervisor clean shutdown, and known-good metadata.
+process PID/state/health/restart history (`terminationFailed` and `livenessFailures` included), API
+application health, web availability, worker enablement/health, relevant Ollama dependency health,
+emergency-stop state, database backup metadata, disk state, application clean-shutdown metadata,
+supervisor clean shutdown, known-good metadata, and the rolling reliability summary described below.
 
 ## Deterministic startup and health
 
@@ -128,6 +143,17 @@ The supervisor distinguishes an alive process, an available endpoint, the applic
 FastAPI: recovery-required state, emergency stop, a stale worker, or another authoritative application
 condition must remain inspectable. A crashed child is restarted. An unavailable required endpoint is
 restarted after three consecutive failed probes by default.
+
+The autonomous worker has no HTTP health endpoint, so the supervisor also checks its application
+liveness record in `/api/system/status`. When `autonomousWorker.status` is `degraded` with
+`reasonCode: "autonomous_worker_unavailable"` (no live worker heartbeat inside the worker lease)
+for `JARVIS_SUPERVISOR_WORKER_LIVENESS_FAILURE_LIMIT` consecutive monitor checks (default three),
+the supervisor terminates and schedules a restart of the live but unresponsive worker process with
+the same exponential backoff and bounded history as other failures. Transient startup registration
+or a recovered heartbeat resets the consecutive counter. Non-liveness application states such as
+`free_capacity_unavailable`, `no_local_provider_available`, emergency stop, or corrupt runtime state
+do not restart the worker. An unavailable API is handled by API endpoint health, not counted as a
+worker liveness failure.
 
 Each failure increments a bounded 20-entry history and schedules exponential backoff. Defaults begin
 at one second and cap at five minutes. A process that remains alive for five minutes resets its
@@ -172,7 +198,7 @@ default repository-keyed location and is reported separately by `status` and `do
 Files include:
 
 - coordination `state.json`, the lifetime lock, and the authenticated stop-request file;
-- runtime-home `known-good.json` and `last-backup.json`;
+- runtime-home `known-good.json`, `last-backup.json`, and `reliability.json`;
 - `logs\supervisor.log` for supervisor events;
 - `logs\api.log`, `logs\web.log`, and `logs\autonomous_worker.log` for child output;
 - `backups\jarvis-<UTC timestamp>.sqlite3` and matching JSON manifests;
@@ -202,6 +228,35 @@ Restore is deliberately manual and is not performed by this supervisor. Stop Jar
 current database and WAL/SHM sidecars, verify the chosen backup hash and integrity, and follow the
 repository migration/recovery guidance before replacing any data.
 
+## Durable reliability ledger
+
+Process failure history in `state.json` describes only the current supervisor instance. For
+multi-day reliability evidence the supervisor also maintains a small durable ledger in the verified
+runtime home at `reliability.json`. It is intentionally separate from the application SQLite
+database, so it remains writable while the API is down, migrating, or restarting.
+
+The ledger aggregates bounded per-UTC-day counters for a rolling window:
+
+- supervisor starts, active days, clean shutdowns, failures, and detected previous unclean shutdowns;
+- per-process starts, failures, and startup timeouts (API, web, autonomous worker);
+- worker liveness recoveries, termination failures, backup successes/failures, and Ollama
+  unavailable/recovered observations.
+
+While running, the supervisor records one `supervisor.activeDay` marker per UTC day so a quiet but
+healthy installation still accumulates complete-day coverage. A previous state that was not
+`stopped` or `failed` is recorded as an unclean shutdown detection on the next start. Daily counters
+and recent events are retained for 14 days; recent events are capped at 100 entries with 240-character
+single-line details, and configured secret values are redacted before anything is written. The
+ledger never stores the process environment.
+
+`status --json` and `state.json` embed a summary with `windowDays` (default 7), `observedDays`,
+`windowComplete`, `activeDays`, event counts, and a `status` of `pass`, `blocked`, or `fail`.
+`blocked` means the requested window is incomplete or the supervisor has not started; `fail` means a
+recorded supervisor failure or unconfirmed process termination. The summary is informational for
+operators and is consumed only when explicitly requested by permanent-host acceptance. An operating
+supervisor must actually run across every UTC day of the window for it to pass; tests or
+backfilled files do not establish host reliability.
+
 ## Current-user logon auto-start
 
 Install, inspect, or remove the optional scheduled task:
@@ -227,9 +282,10 @@ unavailable scheduler remains distinguishable from a failed query.
 
 ## Configuration
 
-The safe defaults in `.env.example` cover health cadence, health-failure threshold, graceful timeout,
-restart/backoff bounds, log size/retention, backup interval/retention, disk thresholds, and the web
-loopback port. Keep overrides in an untracked repository/app `.env` or the process environment.
+The safe defaults in `.env.example` cover health cadence, health-failure threshold, worker-liveness
+threshold, graceful timeout, restart/backoff bounds, log size/retention, backup interval/retention,
+disk thresholds, and the web loopback port. Keep overrides in an untracked repository/app `.env` or
+the process environment.
 
 The supervisor rejects non-loopback API, web, and Ollama URLs before launching children. Its web
 origin and Vite API/WebSocket endpoints must also match the exact host and port of the processes it
@@ -240,7 +296,15 @@ into a shell command. Do not place credentials in supervisor settings or its run
 ## Recovery and limitations
 
 If a child crashes, use `status` to see its exit code, last failure, restart count/history, next retry,
-and health. When the supervisor is launched by the updated scheduled task, Task Scheduler owns its foreground daemon and retries a nonzero exit up to three times at one-minute intervals. A clean operator stop exits successfully and is not retried. Existing task registrations require explicit `autostart install` to adopt this policy. A supervisor launched manually through `start` or `restart` is detached and is not covered by Task Scheduler failure retries. A stale state is recoverable because a new daemon must first acquire the OS lock.
+health, liveness failures, and termination confirmation. When a forced stop cannot confirm that the
+process or a managed descendant exited, the child is retained as failed with `terminationFailed: true`
+and the supervisor records a failure rather than a clean shutdown. When the supervisor is launched by
+the updated scheduled task, Task Scheduler owns its foreground daemon and retries a nonzero exit up to
+three times at one-minute intervals. A clean operator stop exits successfully and is not retried.
+Existing task registrations require explicit `autostart install` to adopt this policy. A supervisor
+launched manually through `start` or `restart` is detached and is not covered by Task Scheduler failure
+retries. A stale state is recoverable because a new daemon must first acquire the OS lock and records
+the unclean previous state in the reliability ledger on its next start.
 The worker records a successful heartbeat before polling for work. Transient SQLite write contention defers that poll until the next configured interval.
 The operator command will not kill a stale PID. Inspect `logs\supervisor.log` and Task Manager before
 manually stopping any process whose ownership cannot be proven.

@@ -48,13 +48,7 @@ def run_check(name: str, arguments: list[str], out: Path, timeout: float) -> dic
                 "reason": "process_unavailable",
                 "log": log.name,
             }
-    status = (
-        "PASS"
-        if result.returncode == 0
-        else "BLOCKED"
-        if result.returncode == 2
-        else "FAIL"
-    )
+    status = "PASS" if result.returncode == 0 else "BLOCKED" if result.returncode == 2 else "FAIL"
     return {
         "name": name,
         "status": status,
@@ -63,9 +57,7 @@ def run_check(name: str, arguments: list[str], out: Path, timeout: float) -> dic
     }
 
 
-def validate_model_evidence(
-    check: dict, path: Path, *, provider: str, model: str
-) -> dict:
+def validate_model_evidence(check: dict, path: Path, *, provider: str, model: str) -> dict:
     """Require fresh real-inference identity and all case verdicts, not just exit 0."""
     sys.path.insert(0, str(ROOT / "apps/api"))
     from app.model_evaluation.cases import all_cases
@@ -78,8 +70,7 @@ def validate_model_evidence(
         case_ids = [case["case_id"] for case in evidence["cases"]]
         expected_ids = {case.case_id for case in all_cases()}
         valid = (
-            inference
-            == {"mode": "installed_local", "provider": provider, "model": model}
+            inference == {"mode": "installed_local", "provider": provider, "model": model}
             and len(case_ids) == len(expected_ids)
             and set(case_ids) == expected_ids
             and all(case["passed"] is True for case in evidence["cases"])
@@ -130,8 +121,7 @@ def validate_production_evidence(
         check["exit_code"] == 1
         and evidence.verdict == "fail"
         and (
-            evidence.terminal_state
-            in {"blocked", "paused", "awaiting_approval", "cancelled"}
+            evidence.terminal_state in {"blocked", "paused", "awaiting_approval", "cancelled"}
             or (
                 evidence.terminal_state in {"queued", "in_progress"}
                 and evidence.failure_reason
@@ -147,10 +137,37 @@ def validate_production_evidence(
     }
 
 
+def evaluate_reliability(runtime_home: Path, window_days: int) -> dict:
+    """Aggregate the supervisor's durable runtime ledger into an acceptance check."""
+    sys.path.insert(0, str(ROOT / "apps/api"))
+    from app.runtime_supervisor.reliability import summarize
+
+    summary = summarize(runtime_home, window_days=window_days)
+    status = {"pass": "PASS", "fail": "FAIL"}.get(summary["status"], "BLOCKED")
+    return {
+        "name": "reliability-window",
+        "status": status,
+        "windowDays": summary["windowDays"],
+        "observedDays": summary["observedDays"],
+        "windowComplete": summary["windowComplete"],
+        "summary": summary,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / ".local/permanent-host-acceptance")
     parser.add_argument(
-        "--out", type=Path, default=ROOT / ".local/permanent-host-acceptance"
+        "--reliability-runtime-home",
+        type=Path,
+        default=None,
+        help="Aggregate the supervisor reliability ledger from this runtime home",
+    )
+    parser.add_argument(
+        "--reliability-window-days",
+        type=int,
+        default=7,
+        help="Rolling UTC-day window for reliability evidence (7 days by default)",
     )
     parser.add_argument(
         "--fixture-controls",
@@ -194,12 +211,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--task-id requires --local-model and --worker-id")
     if args.worker_id and not args.task_id:
         parser.error("--worker-id requires --task-id")
+    if not 1 <= args.reliability_window_days <= 60:
+        parser.error("reliability window must be between 1 and 60 days")
     # A new directory prevents a previous run's green artifact from satisfying this run.
-    out = args.out / (
-        datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
-    )
+    out = args.out / (datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12])
     out.mkdir(parents=True, exist_ok=False)
     checks = []
+    reliability_check = None
+    if args.reliability_runtime_home:
+        reliability_check = evaluate_reliability(
+            args.reliability_runtime_home.resolve(), args.reliability_window_days
+        )
+        checks.append(reliability_check)
     if args.discover:
         checks.append(
             run_check(
@@ -319,24 +342,30 @@ def main(argv: list[str] | None = None) -> int:
         if any(c["status"] == "BLOCKED" for c in checks)
         else "NOT TESTED"
     )
+    criteria = [
+        {
+            "id": key,
+            "name": name,
+            "status": reliability_check["status"]
+            if reliability_check is not None and key == "A"
+            else "NOT TESTED",
+        }
+        for key, name in CRITERIA.items()
+    ]
     report = {
         "schema_version": "1.0",
         "captured_at": datetime.now(UTC).isoformat(),
         "overall": overall,
         "production_ready": False,
         "checks": checks,
-        "criteria": [
-            {"id": key, "name": name, "status": "NOT TESTED"}
-            for key, name in CRITERIA.items()
-        ],
+        "criteria": criteria,
         "limitations": [
             "Fixture controls cannot establish production readiness.",
             "Reboot recovery, separate-device TLS, isolation, sustained workload and controlled repair/improvement require separate host evidence.",
+            "Reliability evidence is only PASS after the supervisor recorded every UTC day of the requested window without supervisor or termination failures.",
         ],
     }
-    (out / "acceptance.json").write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
-    )
+    (out / "acceptance.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     lines = [
         "# Permanent-host acceptance",
         "",
@@ -344,7 +373,12 @@ def main(argv: list[str] | None = None) -> int:
         "",
     ]
     lines += [f"- {check['name']}: {check['status']}" for check in checks]
-    lines += ["", *[f"- {key}: {name} — NOT TESTED" for key, name in CRITERIA.items()]]
+    if reliability_check is not None:
+        lines.append(
+            f"- reliability window observed: {reliability_check['observedDays']}/"
+            f"{reliability_check['windowDays']} UTC days"
+        )
+    lines += ["", *[f"- {item['id']}: {item['name']} — {item['status']}" for item in criteria]]
     (out / "acceptance.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Acceptance evidence: {out}")
     if any(check["status"] == "FAIL" for check in checks):
