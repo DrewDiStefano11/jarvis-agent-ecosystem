@@ -202,15 +202,18 @@ class PublicationService:
         return self._scoped_actor(actor, workspace_id, check)
 
     def execution_actor(self, actor, request, plan, *, session=None):
+        approval_id = getattr(request, "approval_id", None)
+        if not isinstance(approval_id, str) or not approval_id:
+            return actor
         if session is None:
             with self.native.repository.sessions() as read_session:
                 return self.execution_actor(actor, request, plan, session=read_session)
-        event = session.get(AuditEventRow, request.approval_id)
+        event = session.get(AuditEventRow, approval_id)
         if event is None or event.event_type != DRAFT_DECISION:
             return actor
 
         def check(current_session, principal, row):
-            event = current_session.get(AuditEventRow, request.approval_id)
+            event = current_session.get(AuditEventRow, approval_id)
             if (
                 request.expected_plan_hash != plan.plan_hash
                 or row.task_id != plan.task_id
