@@ -60,7 +60,7 @@ This checklist is strictly for reviewers and repository owners. Reviewers must c
 ## Final Pre-Merge Verification
 
 - [ ] Re-verify the exact head SHA immediately before merge to ensure no late pushes occurred.
-- [ ] Confirm that "no unresolved threads" is backed by actual, independent human review.
-  - *Warning:* "No unresolved threads" does not mean an independent review occurred.
+- [ ] Verify independent review under the rules in force on the base branch. The [single-owner review conditions](../CONTRIBUTING.md#independent-review-in-a-single-owner-repository) allow automated review without an additional human reviewer. Record evidence and resolve findings. An empty thread list proves neither.
+- [ ] For automated review, verify independence, read-only access, complete coverage and passing hosted CI for this revision. Check the additional security review, authority analysis and Drew's explicit acceptance when required.
 - [ ] Ensure that documentation matches the final repository state.
   - *Warning:* Documentation claims must match repository state.

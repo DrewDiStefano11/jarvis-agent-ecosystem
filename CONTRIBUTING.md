@@ -55,6 +55,7 @@ Elevated scrutiny is required for changes touching the following domains. Any mo
 - Shell execution and subprocess wrappers.
 - Handling of secrets and credentials.
 - Human-in-the-loop approvals and authorization gates.
+- Repository governance and review requirements.
 - Tool adapters and external integrations.
 - Model context generation and payload handling.
 - Authentication mechanisms.
@@ -95,6 +96,42 @@ that require every hosted job to finish before a merge.
 Only Drew may authorize merging. This policy grants no automatic merge,
 deployment, production execution or spending authority. It does not change
 runtime approval, containment, emergency stop, resource or security controls.
+
+### Independent review in a single-owner repository
+
+While Drew is the sole owner and only collaborator, independent automated
+review can satisfy step 4 for every change, including security and governance
+changes. An additional human reviewer is optional. Outside this single-owner
+model, independent human review remains required for code changes.
+
+Changes to these rules require a separate documentation-only PR, review
+under the policy already on the base branch and Drew's explicit acceptance.
+They take effect only after merge. Open PRs using the new option need fresh
+review against the updated base.
+
+- Record the reviewer, evidence of separation and access limits, base and
+  head SHAs, candidate tree, complete diff inspected, validation evidence,
+  coverage gaps, findings and dispositions in a durable PR record. Identify
+  automated reviews as such. Reviewers must be independent of the author,
+  implementer and publisher.
+- Run each automated review in a fresh, separate context with read-only
+  access to the candidate. It may report findings but cannot change the
+  implementation, approve its own work, resolve threads or merge. Require
+  successful hosted CI on the exact candidate for this option. A reaction,
+  an unexplained clean result or an incomplete diff is insufficient.
+- Security-sensitive changes listed above also require a separate independent
+  security review, relevant security regression tests and Drew's recorded
+  acceptance of the exact head, tree, findings and residual risks. For changes
+  to authorization, trust or security policy, both reviews must trace who
+  can grant and exercise authority and examine evidence for denied operations,
+  self-authorization, revocation and recovery wherever applicable.
+- Repeat automated reviews and CI if the head or candidate tree changes.
+  Missing evidence, unverified independence or incomplete coverage blocks
+  merging until corrected and independently reviewed. A fresh automated
+  review can close these gaps. Recheck sole-owner eligibility and current
+  authorization before merging. Withdrawn acceptance is invalid.
+- Only Drew can authorize merge. Separate runtime, publication, trust
+  enrollment and deployment controls remain in force.
 
 ## Backend CI shards
 
