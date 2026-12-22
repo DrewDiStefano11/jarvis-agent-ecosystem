@@ -81,8 +81,9 @@ pnpm --dir apps/web build
 - `backup --json` and `verify-backup --json` must exit `0` (`valid: true`)
   before `stop`. Exit `1` (`valid: false`) or `2` (disk/SQLite error) blocks
   maintenance.
-- `stop --json` must exit `0` with `result: "stopped"` and
-  `terminationFailed: false` on every managed child before changing Git `HEAD`.
+- `stop --json` must exit `0` with `result: "stopped"` (or `"already_stopped"`
+  when not running) and `terminationFailed: false` on every managed child before
+  changing Git `HEAD`.
   Exit `1` (`stop_pending` or `refused`) means a child or descendant has not
   confirmed exit — stop and inspect `<runtimeHome>\logs\supervisor.log` and
   process ownership rather than switching branches underneath live handles.
@@ -133,7 +134,7 @@ Inspect `GET /api/system/status` (`autonomousWorker`), `.\scripts\jarvis.ps1 sta
 | `status: "disabled"` (`enabled: false`) | `JARVIS_AUTONOMOUS_WORKER_ENABLED=false` | Expected until opt-in worker flags (`JARVIS_AUTONOMOUS_WORKER_ENABLED=true`, `JARVIS_MODEL_EXECUTION_MODE=local_only`, `JARVIS_AUTONOMOUS_WORKER_ACTOR_ID`, `JARVIS_AUTONOMOUS_WORKER_INSTANCE_ID`) are configured in `.env`, followed by one `.\scripts\jarvis.ps1 restart --json`. |
 | `reasonCode: "model_execution_disabled"` | Worker enabled, but `JARVIS_MODEL_EXECUTION_MODE` is not `local_only` (or `free_only`) | Supervisor will **not** restart the worker. Set `JARVIS_MODEL_EXECUTION_MODE=local_only` in `.env` and run one `.\scripts\jarvis.ps1 restart --json`. |
 | `reasonCode: "no_local_provider_available"` | No local provider registered (`JARVIS_MODEL_OLLAMA_ENABLED=false`), or `doctor`/`runtime-doctor` reports Ollama unreachable / model missing | Start owner-managed local Ollama (`OLLAMA_NO_CLOUD=1`) and confirm `JARVIS_MODEL_OLLAMA_MODEL` is installed (`ollama list`). Supervisor monitors but never starts Ollama and never restarts the worker on this code. |
-| `reasonCode: "autonomous_worker_unavailable"` | Worker enabled and local provider registered, but no live heartbeat inside lease window | Check `processes.autonomous_worker` (`state`, `livenessFailures`, `restartCount`, `nextRetryAt`, `terminationFailed`) and `<runtimeHome>\logs\autonomous_worker.log`. On `d27cbcce8f14`, the supervisor auto-restarts an unresponsive worker after 3 consecutive monitor checks (`workerLivenessFailureLimit=3`). Run **at most one** `.\scripts\jarvis.ps1 restart --json` if the supervisor was stale or `.env` changed; if no heartbeat registers within 60s, **STOP** and inspect actor/identity errors in `autonomous_worker.log` — never restart in a loop. |
+| `reasonCode: "autonomous_worker_unavailable"` | Worker enabled and local provider registered, but no live heartbeat inside lease window | Check `processes.autonomous_worker` (`processState`, `healthState`, `livenessFailures`, `restartCount`, `nextRestartInSeconds`, `terminationFailed`) and `<runtimeHome>\logs\autonomous_worker.log`. On `d27cbcce8f14`, the supervisor auto-restarts an unresponsive worker after 3 consecutive monitor checks (`workerLivenessFailureLimit=3`). Run **at most one** `.\scripts\jarvis.ps1 restart --json` if the supervisor was stale or `.env` changed; if no heartbeat registers within 60s, **STOP** and inspect actor/identity errors in `autonomous_worker.log` — never restart in a loop. |
 | `execution_lease_lost`, `model_execution_outbox_exhausted`, `model_result_corrupt`, `autonomous_runtime_state_corrupt`, `autonomous_worker_status_unavailable`, `schema_unavailable`, or `terminationFailed: true` | Active lease lost, outbox exhausted, ledger integrity fault, DB query fault, or unconfirmed child termination | **HARD STOP.** Do **not** restart services repeatedly and do not delete the database. Activate Emergency Stop if work is active, preserve `<runtimeHome>\logs\*` and SQLite sidecars, and follow `docs/recovery.md`. |
 
 ## Step 1 — Matched `d27cbcce8f14` artifact rebuild, preservation, and baseline isolation probe
@@ -259,7 +260,7 @@ from `<deployed-checkout>` in the elevated protected shell:
   --enrollment-sha256 <enrollment-pin> `
   --activation-sha256 <activation-pin> `
   --enrollment-id <enrollment-id> `
-  --start-script-sha256 a51a0b66218bd7c45c6673f44075eeb874ca0090078dda5ebcb76b65c30333ff `
+  --start-script-sha256 <start-script-pin> `
   --storage-sha256 <storage-pin> `
   --maintenance-profile-sha256 <maintenance-profile-pin> `
   --expected-registration-id <registration-id> `
@@ -269,7 +270,9 @@ from `<deployed-checkout>` in the elevated protected shell:
   --out <operator-evidence-dir>\preflight-<gate>.json
 ```
 
-Expected output: one JSON report. Checks 1–11 must read `PLATFORM_WINDOWS`,
+Expected output: one JSON report (14 checks in standalone CLI mode, since the
+conditional `authority` failure row is omitted when `authority_check=None`).
+Checks 1–10 must report `status: "pass"`: `PLATFORM_WINDOWS`,
 `CONFIGURATION_PRESENT`, `ENROLLMENT_PINNED`, `ACTIVATION_PINNED`,
 `STORAGE_PINNED`, `START_SCRIPT_PINNED`, `CONTROL_SCRIPT_PINNED`,
 `MAINTENANCE_PROFILE_PINNED`, `VM_OFF_PINNED_CONFIGURATION`, and (with `-I`)
@@ -279,7 +282,9 @@ Expected output: one JSON report. Checks 1–11 must read `PLATFORM_WINDOWS`,
 
 - **Inputs available before Step 2 (baseline host records):** `--registry-root`,
   `--enrollment-sha256`, `--enrollment-id`, `--start-script-sha256`
-  (`a51a0b66218bd7c45c6673f44075eeb874ca0090078dda5ebcb76b65c30333ff`),
+  (`<start-script-pin>` from the protected staging receipt for
+  `<protected-registry-root>\start-enrolled-guest.ps1`; note LF `a51a0b66...` vs.
+  Windows `core.autocrlf` CRLF `bb6373d2...` — always pass the staged record pin),
   `--binding-json`, and `--readonly-acceptance-config`.
 - **Inputs available only after Step 2 completes (per-gate artifacts):**
   `--storage-sha256` (`controller-storage-<pin>.json`),
@@ -289,9 +294,9 @@ Expected output: one JSON report. Checks 1–11 must read `PLATFORM_WINDOWS`,
 
 | Preflight invocation mode | Exit code & `overall_code` | Required checks state | Codex decision |
 |---|---|---|---|
-| Inspect-enabled CLI (`--readonly-acceptance-config` supplied, `-I` flag used) | **Exit `2`** (`BLOCKED`), `overall_code: "APPROVAL_NOT_SUPPLIED"` (or `"SOURCE_NOT_SUPPLIED"`) | Checks 1–11 all `status: "pass"` (`VM_OFF_PINNED_CONFIGURATION` & `WATCHDOG_AVAILABLE` included); checks 12–13 `blocked` (`*_NOT_SUPPLIED`); checks 14–15 `not_supplied` | **EXPECTED CLI PASS — PROCEED TO STEP 4.** Do **not** misinterpret this exit `2` as a failure: journal-bound approval and staged-source custody are verified inside `run_configured_protected_gate`. Preserve `--out` JSON. |
-| Records-only CLI (`--binding-json` only, `--readonly-acceptance-config` omitted) | **Exit `2`** (`BLOCKED`), `overall_code: "VM_INSPECTION_NOT_SUPPLIED"` | Checks 1–9 and 11 `pass`, check 10 `blocked` | **INCOMPLETE.** Confirms record digests only; re-run with `--readonly-acceptance-config` so live VM `Off`/Generation-2/network-disconnected state is verified before Step 4. |
-| In-controller boot preflight (inside `run_configured_protected_gate`) | Internal pass (`0` equivalent) | Checks 1–13 all verified against live protected SQLite sessions | Controller proceeds to one-shot boot claim and watchdog spawn. |
+| Inspect-enabled CLI (`--readonly-acceptance-config` supplied, `-I` flag used) | **Exit `2`** (`BLOCKED`), `overall_code: "APPROVAL_NOT_SUPPLIED"` (or `"SOURCE_NOT_SUPPLIED"`) | Checks 1–10 all `status: "pass"` (`VM_OFF_PINNED_CONFIGURATION` & `WATCHDOG_AVAILABLE` included); checks 11–12 `status: "not_supplied"` (`blocking: true`, `*_NOT_SUPPLIED`); checks 13–14 `status: "not_supplied"` (`blocking: false`) | **EXPECTED CLI PASS — PROCEED TO STEP 4.** Do **not** misinterpret this exit `2` as a failure: journal-bound approval and staged-source custody are verified inside `run_configured_protected_gate`. Preserve `--out` JSON. |
+| Records-only CLI (`--binding-json` only, `--readonly-acceptance-config` omitted) | **Exit `2`** (`BLOCKED`), `overall_code: "VM_INSPECTION_NOT_SUPPLIED"` | Checks 1–8 and 10 `status: "pass"`, check 9 `status: "not_supplied"` | **INCOMPLETE.** Confirms record digests only; re-run with `--readonly-acceptance-config` so live VM `Off`/Generation-2/network-disconnected state is verified before Step 4. |
+| In-controller boot preflight (inside `run_configured_protected_gate`) | Internal pass (`0` equivalent) | All blocking prerequisites verified against live protected SQLite sessions | Controller proceeds to one-shot boot claim and watchdog spawn. |
 | Missing/malformed CLI pin or non-Windows interpreter | **Exit `2`** (`BLOCKED`), `overall_code: "MISSING_CONFIGURATION"` or `"PLATFORM_UNAVAILABLE"` | Configuration or platform check failed | **HARD STOP.** Re-copy exact pins from protected host records and invoke `.\apps\api\.venv\Scripts\python.exe -I`. |
 | Any integrity, VM state, or watchdog failure (e.g. `-I` omitted → `WATCHDOG_NOT_ISOLATED`) | **Exit `1`** (`FAIL`), any check `status: "fail"` | One or more prerequisite checks failed | **HARD STOP.** Do **not** proceed to Step 4; use the recovery table below. |
 
@@ -356,7 +361,7 @@ evidence never substitutes for these hardware-bound artifacts.
 | `ENROLLMENT_*` / `ACTIVATION_*` / `STORAGE_*` / `*_SCRIPT_*` / `MAINTENANCE_PROFILE_*` mismatch | A pinned record or artifact changed, or the wrong VM/files are bound | Stop and reconcile against the original protected records and installer. A changed ACL, identity or digest is never fixed by editing the record to match |
 | `VM_STATE_NOT_OFF` / `VM_GENERATION_MISMATCH` / `VM_CONFIGURATION_MISMATCH` | Enrolled VM is running/paused/saved, wrong generation, or configuration drifted from enrollment | Do not start. Use only the original authorized inspect/stop reconciliation under separate maintenance authority; verify against enrollment CPU/memory and disconnected networking before any new approval |
 | `WATCHDOG_*` | Independent watchdog cannot be spawned (not isolated, wrong platform) | Re-run the controller/preflight under the isolated protected interpreter; never claim a boot without a live watchdog |
-| `APPROVAL_MISSING` / `APPROVAL_EXPIRED` / `APPROVAL_REVOKED` | No current checkpointed stop approval for this gate | Obtain a fresh stop approval under the separate maintenance identity/lease (Step 3.1). Expired approvals are never refreshed in place |
+| `APPROVAL_MISSING` / `APPROVAL_EXPIRED` / `APPROVAL_REVOKED` | No current checkpointed stop approval for this gate | Obtain a fresh stop approval under the separate maintenance identity/lease (Step 4.1). Expired approvals are never refreshed in place |
 | `SOURCE_INTEGRITY_MISMATCH` | Staged source does not match the acknowledged intent | Quarantine the allocation; re-stage only through the original source approval and storage pin resume path |
 | `GUEST_ATTESTATION_FAILED` | Guest measurement did not authenticate for this gate | Treat the gate as failed/uncertain; follow checklist step 7 reconciliation. Never re-dispatch the same command |
 | `SHUTDOWN_INCOMPLETE` | Stop or detachment not acknowledged | Keep capacity quarantined; resume only via `advance_configured_settled_gate(..., recover_detachment=True)` with the original IDs, or protected reconciliation. Never delete the claim and never release quarantined capacity on an Off sample alone |
