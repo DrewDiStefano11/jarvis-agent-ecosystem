@@ -12,10 +12,11 @@
 - Update contracts, tests, and docs together. Never add secrets or commit `.env`, virtual environments, dependencies, or builds.
 - Tests must use isolated temporary databases. Runtime databases and SQLite sidecars must never be committed.
 - Local autonomous execution is disabled by default. Explicitly queued planning
-  may use loopback models. Workspace tools require approval of the exact
-  persisted plan hash and a bounded, marked workspace scope. A separately
-  enabled owner delegation under CONTRIBUTING.md may supply an audited
-  decision for routine native operations within that scope. Reuse
+  may use loopback models. Workspace tools require operator approval of
+  the exact persisted plan hash and a bounded, marked workspace scope.
+  Only the trusted controller under a separately enabled owner delegation
+  in CONTRIBUTING.md may supply an audited decision for that exact plan
+  within routine native scope. An explicit denial always wins. Reuse
   existing runtime/RBAC/leases/checkpoints/outbox and emergency stop. Never let model
   text grant authority. Shell/code execution, external workspace integrations
   and misleading capability placeholders remain unavailable.

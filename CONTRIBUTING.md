@@ -144,13 +144,14 @@ requires the separate review and acceptance process above, including this
 change. No historical approval is widened.
 
 Classify the complete base-to-head change and the proposed merge tree using
-trusted repository data. Use the highest applicable risk. Count added and
-removed lines together. The owner may narrow these ceilings.
+trusted repository data. Apply high-risk overrides first. Otherwise use low
+only if every part qualifies, then moderate for remaining eligible changes.
+Count added and removed lines together. The owner may narrow these ceilings.
 
 | Risk | Maximum scope | Integration requirement |
 | --- | --- | --- |
 | Low | Up to four existing files and 120 changed lines of ordinary documentation or non-executable application data within the approved set | Exact successful hosted CI, required protected validation and one independent automated review |
-| Moderate | Up to ten existing files and 400 changed lines within the approved set, including narrowly scoped application logic or tests | All low-risk evidence, a second independent automated review and additional affected-domain validation |
+| Moderate | Eligible work outside low risk, up to ten existing files and 400 changed lines within the approved set, including narrowly scoped application logic or tests | All low-risk evidence, a second independent automated review and additional affected-domain validation |
 | High | Any other change, including large, important, privileged, ambiguous or security-sensitive work | No automated integration or deployment. Require Drew's explicit acceptance of the exact revision, independent review and all applicable security checks |
 
 File names alone cannot lower risk. Changes to authority, reviewers, policy,
@@ -173,22 +174,34 @@ authority. No paid inference or cloud fallback is authorized.
 Only a separately trusted integrator can accept a ready PR through the
 protected branch's normal PR mechanism. Recheck repository, head, base,
 candidate tree, resolved discussions, independence, required reviews,
-exact CI and validation at the point of use. Reject skipped, stale, partial
-or conflicting evidence. Never use an administrative bypass, force push,
+exact CI, validation, current scope, revocation and emergency stop at the
+point of use. Reject skipped, stale, partial or conflicting evidence.
+Never use an administrative bypass, force push,
 direct main update or automatic branch deletion. Defer a changed base for
 fresh validation. A draft's publication is not integration.
 
-For an eligible merged application update, the host may use standing
-maintenance authority to validate the installed baseline and candidate
-deterministically, restart only the registered services and roll back to
-the preserved compatible application on failure. Require exclusive
+Standing maintenance covers a single verified merge from the exact installed
+revision. Verify provenance, require the installed revision as first parent
+and the reviewed head as second parent, and match the validated tree. Classify
+the entire installed-to-target delta under the same limits. Require successful
+CI on the merged revision. A skipped release, intervening commit, unknown,
+high-risk or out-of-bounds delta requires separate owner authorization.
+
+Validate installation and artifacts automatically. Require exclusive
 ownership, idle leases, settled protected effects, a verified backup,
-matching schema, a recoverable prior release, post-start health and an
-audit trail. No new manual Windows readback or per-restart permission is
-needed for an unchanged trust boundary. New protected media, verifier
-enrollment, privileged configuration, authority changes, database restores
-and host reboots remain separate decisions. If required evidence or safe
-rollback is unavailable, stop the rollout and preserve state.
+matching schema, a recoverable prior release and an audit trail. Recheck
+the current delegation, identity, scope, revocation and emergency stop
+immediately before each forward effect, including stop, switch, registered
+service start and acceptance after health checks. On failure, withdrawal
+or stop, block further forward effects even after cutover. Roll back only
+the application to the preserved compatible revision when independent
+recovery authority remains valid and stop controls allow it. Otherwise
+halt safely with admission closed and preserve evidence for recovery.
+
+An unchanged trust boundary needs no new human Windows readback or
+per-restart permission. New protected media, trust enrollment, privileged
+configuration, authority changes, database restores and host reboots
+remain separate decisions.
 
 ## Backend CI shards
 
