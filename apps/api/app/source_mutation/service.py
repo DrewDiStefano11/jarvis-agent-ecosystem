@@ -8,7 +8,6 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.agent_runtime.authorization import RuntimeActorContext
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.db.models import AuditEventRow
 from app.models import source_mutation as contracts
@@ -21,6 +20,7 @@ from app.models.source_mutation import (
     MutationRecord,
     OriginalIdentity,
 )
+from app.operating_development import decision_sponsor
 from app.self_build.checkout_driver import CheckoutDriver
 from app.self_build.creation_service import (
     CREATION_POLICY_DIGEST,
@@ -218,9 +218,7 @@ class SourceMutationService:
             valid = False
         if not valid:
             refuse("SOURCE_MUTATION_APPROVAL_REQUIRED")
-        self.operator(
-            RuntimeActorContext(actor_id=event.actor, stable_key="persisted-operator"), row, session
-        )
+        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
         return row, plan, proposal, creation, nonce
 
     def intent(self, stored, plan, session):

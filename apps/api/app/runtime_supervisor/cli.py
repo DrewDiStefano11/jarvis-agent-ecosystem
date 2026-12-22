@@ -224,11 +224,15 @@ def start(config: SupervisorConfig) -> dict[str, Any]:
     }
 
 
-def stop(config: SupervisorConfig | SupervisorCoordination) -> dict[str, Any]:
+def stop(
+    config: SupervisorConfig | SupervisorCoordination, *, expected_instance: str | None = None
+) -> dict[str, Any]:
     current = load_recorded_status(config)
     if current.get("ownership") != "running":
         return {"result": "already_stopped", **current}
     instance_id = current.get("instanceId")
+    if expected_instance is not None and instance_id != expected_instance:
+        return {"result": "refused", "detail": "supervisor ownership changed"}
     if not isinstance(instance_id, str):
         return {"result": "refused", "detail": "running state lacks an instance identity"}
     atomic_write_json(

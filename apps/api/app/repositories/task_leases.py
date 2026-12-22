@@ -307,6 +307,10 @@ class TaskLeaseRepository:
                     "WORKER_NOT_ACTIVE", "Only an active worker may acquire tasks.", 409
                 )
             self._require_execution_enabled(session)
+            from app.routine_deployment import admission_closed
+
+            if admission_closed(session):
+                return None
             duration = lease_seconds or worker.lease_seconds or self.default_lease_seconds
             dependency = aliased(TaskRow)
             unsatisfied_dependency = exists(

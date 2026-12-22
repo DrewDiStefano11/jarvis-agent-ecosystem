@@ -6,7 +6,6 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from app.agent_runtime.authorization import RuntimeActorContext
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, SystemStateRow
 from app.models import git_inspection as inspection_contracts
@@ -16,6 +15,7 @@ from app.models.git_inspection import (
     RepositoryInspectionPlan,
     RepositoryObservation,
 )
+from app.operating_development import decision_sponsor
 from app.runtime_supervisor import windows_job as job_module
 from app.self_build import git_image as image_module
 from app.self_build import git_namespace_watch as namespace_watch_module
@@ -196,9 +196,7 @@ class GitInspectionService:
                 "Current operator approval of the exact Git inspection plan is required.",
                 403,
             )
-        self.operator(
-            RuntimeActorContext(actor_id=event.actor, stable_key="persisted-operator"), row, session
-        )
+        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
         return row, plan, self.workspace.policies.get(row.repository_id)
 
     def inspect(self, actor, workspace_id, request):

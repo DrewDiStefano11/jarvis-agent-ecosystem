@@ -1,0 +1,237 @@
+"""Service-owner execution only. Never runs the application under a privileged controller."""
+
+import os
+import re
+import subprocess
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic, sleep
+
+from pydantic import Field, model_validator
+
+from app.models.self_build import Contract, Digest
+from app.routine_deployment import _check
+from app.runtime_supervisor import cli
+from app.runtime_supervisor.frontend_build import inspect_frontend_build
+from app.runtime_supervisor.health import probe_http
+from app.runtime_supervisor.ownership import SingletonLock
+from app.runtime_supervisor.release_checkout import LocalCheckout, ReleasePins
+from app.runtime_supervisor.status import load_recorded_status
+from app.self_build.git_image import pinned_image
+from app.self_build.policy import digest
+from app.tool_execution.filesystem import check_stat
+
+
+class ServicePins(Contract):
+    checkout: ReleasePins
+    owner_sid: str = Field(pattern=r"^S-1-5-21-(?:[0-9]+-){3}[0-9]+$")
+    task_sha256: Digest
+    powershell_sha256: Digest
+    wrapper: Path
+    wrapper_sha256: Digest
+    database: Path
+    runtime_home: Path
+    coordination_home: Path
+    frontend_sha256: Digest
+
+    @model_validator(mode="after")
+    def require_stable_installation(self):
+        if any(
+            not path.is_absolute() or path.drive.startswith("\\\\") or ".." in path.parts
+            for path in (self.wrapper, self.database, self.runtime_home, self.coordination_home)
+        ):
+            raise ValueError("an enrolled local installation is required")
+        # The current CI contract does not export an authenticated built bundle.
+        if any(path.startswith("apps/web/") for path in self.checkout.allowed_paths):
+            raise ValueError("web source needs a separate authenticated build release")
+        return self
+
+
+def frontend_digest(config):
+    root = config.web_directory / "dist"
+
+    def inventory(path):
+        check_stat(path.lstat(), directory=True, internal=True)
+        for item in path.iterdir():
+            if item.is_dir():
+                yield from inventory(item)
+            else:
+                check_stat(item.lstat(), internal=True)
+                _check(item.stat().st_size <= 64 * 1024 * 1024)
+                yield item.relative_to(root).as_posix(), sha256(item.read_bytes()).hexdigest()
+
+    measured = dict(inventory(root))
+    _check("index.html" in measured and inspect_frontend_build(config)[0])
+    return digest(measured)
+
+
+@contextmanager
+def exclusive(path):
+    lock = SingletonLock(path)
+    _check(lock.acquire(), "ROUTINE_MAINTENANCE_BUSY")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+class WindowsServices:
+    def __init__(self, config, pins):
+        self.config = config
+        self.pins = pins
+        self.checkout = LocalCheckout(pins.checkout)
+        self.owned = None
+        self.starting = None
+        _check(
+            config.repository == pins.checkout.repository
+            and config.runtime_home == pins.runtime_home
+            and config.coordination_home == pins.coordination_home
+            and config.database_path == pins.database,
+            "ROUTINE_HOST_CHANGED",
+        )
+
+    def task(self, *, start=False):
+        """Check the exact existing task, principal and wrapper in the owner's Windows session."""
+        _check(
+            os.name == "nt" and re.fullmatch("JarvisSupervisor-[0-9a-f]{12}", self.config.task_name)
+        )
+        root = Path(os.environ["SystemRoot"])
+        powershell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = rf"""
+$ErrorActionPreference='Stop'
+$id=[Security.Principal.WindowsIdentity]::GetCurrent()
+$p=[Security.Principal.WindowsPrincipal]::new($id)
+if ($id.User.Value -ne '{self.pins.owner_sid}' -or $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{exit 10}}
+$task=Get-ScheduledTask -TaskPath '\' -TaskName '{self.config.task_name}'
+$xml=Export-ScheduledTask -InputObject $task
+$bytes=[Text.Encoding]::UTF8.GetBytes($xml.Replace([string][char]13,''))
+$hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-','')
+if ($hash -ne '{self.pins.task_sha256}' -or $task.State -eq 'Disabled' -or $task.Principal.RunLevel -ne 'Limited') {{exit 11}}
+"""
+        if start:
+            script += (
+                "if ($task.State -ne 'Ready') {exit 12}\nStart-ScheduledTask -InputObject $task\n"
+            )
+        with (
+            pinned_image(self.pins.wrapper, self.pins.wrapper_sha256),
+            pinned_image(powershell, self.pins.powershell_sha256) as launch,
+        ):
+            result = subprocess.run(
+                [str(powershell), "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", script],
+                **launch,
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                env={
+                    "SystemRoot": str(root),
+                    "WINDIR": str(root),
+                    "PATH": str(root / "System32"),
+                    "PSModulePath": str(powershell.parent / "Modules"),
+                },
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        _check(result.returncode == 0, "ROUTINE_REGISTERED_TASK_CHANGED")
+
+    def files(self):
+        with pinned_image(self.pins.wrapper, self.pins.wrapper_sha256):
+            _check(
+                frontend_digest(self.config) == self.pins.frontend_sha256, "ROUTINE_ASSETS_CHANGED"
+            )
+
+    def _live(self, record, revision):
+        return (
+            record.get("ownership") == "running"
+            and record.get("instanceId")
+            and record.get("repository") == str(self.config.repository)
+            and record.get("runtimeHome") == str(self.config.runtime_home)
+            and record.get("gitSha") == record.get("currentGitSha") == revision
+        )
+
+    def _healthy(self, record, revision):
+        try:
+            age = (datetime.now(UTC) - datetime.fromisoformat(record["updatedAt"])).total_seconds()
+            return (
+                self._live(record, revision)
+                and 0 <= age <= max(30, self.config.health_interval_seconds * 3)
+                and record["supervisorState"] == "running"
+                and record["emergencyStop"] is False
+                and record["disk"]["critical"] is False
+                and record["disk"]["warning"] is False
+                and record["worker"]["enabled"] is True
+                and all(
+                    record[k]["status"] == "healthy"
+                    for k in ("worker", "apiHealth", "webHealth", "ollama")
+                )
+                and all(
+                    record["processes"][k]["processState"] == "running"
+                    for k in ("api", "web", "autonomous_worker")
+                )
+                and probe_http(self.config.api_url + "/api/health", expect_json=True).status
+                == "healthy"
+                and probe_http(self.config.web_url + "/").status == "healthy"
+            )
+        except (KeyError, ValueError, TypeError):
+            return False
+
+    def health(self, revision):
+        self.files()
+        self.task()
+        self.checkout.require_position(revision)
+        _check(self.starting in (None, revision))
+        deadline = monotonic() + min(300, self.config.startup_timeout_seconds)
+        first = None
+        while True:
+            status = load_recorded_status(self.config)
+            if self._healthy(status, revision):
+                identity = status["instanceId"]
+                _check(self.owned in (None, identity), "ROUTINE_SUPERVISOR_CHANGED")
+                if self.starting is None or first == identity:
+                    self.owned = identity
+                    self.starting = None
+                    return
+                first = identity
+            else:
+                first = None
+            _check(
+                self.starting is not None
+                and monotonic() < deadline
+                and status.get("emergencyStop") is not True,
+                "ROUTINE_SERVICE_UNHEALTHY",
+            )
+            sleep(min(self.config.health_interval_seconds, 5))
+
+    def stop(self, candidate):
+        self.task()
+        record = load_recorded_status(self.config)
+        if record.get("ownership") == "not_running" and self.owned is None:
+            return
+        revision = self.checkout.require_position(candidate.code.base_sha, candidate.revision)
+        _check(
+            self._live(record, revision) and self.owned in (None, record["instanceId"]),
+            "ROUTINE_SUPERVISOR_CHANGED",
+        )
+        result = cli.stop(self.config, expected_instance=record["instanceId"])
+        _check(
+            result["result"] == "stopped"
+            and load_recorded_status(self.config)["ownership"] == "not_running",
+            "ROUTINE_STOP_UNCONFIRMED",
+        )
+        self.owned = None
+        self.starting = None
+
+    def switch(self, candidate, revision):
+        with exclusive(self.config.lock_path):
+            _check(load_recorded_status(self.config)["ownership"] == "not_running")
+            self.checkout.switch(candidate, revision)
+
+    def start(self, revision):
+        self.files()
+        self.checkout.require_position(revision)
+        _check(
+            load_recorded_status(self.config)["ownership"] == "not_running" and self.owned is None
+        )
+        self.task(start=True)
+        self.starting = revision

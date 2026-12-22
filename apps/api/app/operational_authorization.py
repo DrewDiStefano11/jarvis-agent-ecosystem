@@ -4,7 +4,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from secrets import token_hex
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 
 from app.core.errors import DomainError
@@ -13,6 +13,8 @@ from app.models.agent_runtime import AgentRunSnapshot
 from app.models.operational_authorization import (
     AcceptedArtifactReadback,
     ApprovedOperatingPolicy,
+    InstallationTrust,
+    MachineInstallationTrust,
     PolicyRevocation,
     SignedArtifactReadback,
     VerifierTrust,
@@ -29,6 +31,12 @@ DECISION_ISSUER = "operating-policy-service"
 
 def deny(code):
     raise DomainError(code, "Current independent operating authority is required.", 403)
+
+
+def policy_issuer(approval):
+    if approval.policy.standing_evidence_sha256 is not None:
+        return DECISION_ISSUER
+    return approval.approved_by
 
 
 def readback_message(readback):
@@ -66,7 +74,7 @@ class OperatingAuthorization:
         if not raw:
             deny("OPERATING_POLICY_DISABLED")
         try:
-            return VerifierTrust.model_validate_json(raw)
+            return TypeAdapter(InstallationTrust).validate_json(raw)
         except ValidationError:
             deny("OPERATING_VERIFIER_TRUST_INVALID")
 
@@ -125,7 +133,7 @@ class OperatingAuthorization:
             deny("OPERATING_POLICY_INVALID")
         if (
             approval.policy_id != row.id
-            or approval.approved_by != row.actor
+            or policy_issuer(approval) != row.actor
             or approval.policy.task_id != row.task_id
             or approval.policy_sha256 != digest(approval.policy.model_dump(mode="json"))
         ):
@@ -158,7 +166,14 @@ class OperatingAuthorization:
             policy.artifacts != trust.approved_artifacts
             or policy.verifier_trust_sha256 != digest(trust.model_dump(mode="json"))
             or trust.verifier_id in {policy.runtime_actor_id, approval.approved_by}
-            or trust.staging_principal_id == policy.runtime_actor_id
+            or (
+                isinstance(trust, VerifierTrust)
+                and trust.staging_principal_id == policy.runtime_actor_id
+            )
+            or (
+                isinstance(trust, MachineInstallationTrust)
+                and policy.standing_evidence_sha256 is None
+            )
         ):
             deny("OPERATING_VERIFIER_TRUST_CHANGED")
         operator = self.app.state.agent_runtime_service.authorizer.authenticate(
@@ -168,7 +183,16 @@ class OperatingAuthorization:
         self.app.state.self_build_workspace_service.authorize(
             operator, policy.task_id, session, write=True
         )
+        if policy.standing_evidence_sha256 is not None:
+            from app.operating_standing import require_scope
+
+            require_scope(session, approval, trust)
         return approval, trust
+
+    def issue_standing(self, actor, request):
+        from app.operating_standing import issue
+
+        return issue(self, actor, request)
 
     def approve(self, actor, request):
         policy = request.policy
@@ -179,7 +203,9 @@ class OperatingAuthorization:
             policy_sha = digest(policy.model_dump(mode="json"))
             now = datetime.now(UTC)
             if (
-                policy_sha != request.expected_policy_sha256
+                isinstance(trust, MachineInstallationTrust)
+                or policy.standing_evidence_sha256 is not None
+                or policy_sha != request.expected_policy_sha256
                 or policy.expires_at <= now
                 or policy.artifacts != trust.approved_artifacts
                 or policy.verifier_trust_sha256 != digest(trust.model_dump(mode="json"))
@@ -257,11 +283,58 @@ class OperatingAuthorization:
             deny("OPERATING_READBACK_UNAUTHENTICATED")
 
     def accept_readback(self, actor, signed):
+        return self._accept_readback(actor, signed, standing=False)
+
+    def accept_standing_readback(self, actor, signed):
+        return self._accept_readback(actor, signed, standing=True)
+
+    def standing_receipt(self, actor, policy_id):
+        with self.leases.session_factory() as session:
+            now = datetime.now(UTC)
+            approval, trust = self.current(session, policy_id, now)
+            if (
+                approval.policy.standing_evidence_sha256 is None
+                or approval.policy.runtime_actor_id != actor.actor_id
+            ):
+                deny("STANDING_OWNER_REQUIRED")
+            event = self.linked_event(session, approval, READBACK_ACCEPTED)
+            if event is None:
+                raise DomainError("INSTALLATION_CHECK_PENDING", "Installation check pending.", 409)
+            if (
+                event.actor != trust.verifier_id
+                or event.event_session_id != self.system(session).event_session_id
+            ):
+                deny("OPERATING_EVIDENCE_INVALID")
+            try:
+                signed = SignedArtifactReadback.model_validate(event.payload["payload"]["receipt"])
+            except (KeyError, TypeError, ValueError):
+                deny("OPERATING_EVIDENCE_INVALID")
+            self.verify_readback(approval, trust, signed, now)
+            return AcceptedArtifactReadback(receipt_id=event.id, readback=signed.readback)
+
+    def _accept_readback(self, actor, signed, *, standing, installed=False):
         with self.leases._write() as session:
-            self.operator(actor, session)
+            if not standing and not installed:
+                self.operator(actor, session)
             now = datetime.now(UTC)
             approval, trust = self.current(session, signed.readback.policy_id, now)
+            if installed != isinstance(trust, MachineInstallationTrust) or (
+                installed
+                and (
+                    actor is not None
+                    or standing
+                    or approval.policy.standing_evidence_sha256 is None
+                )
+            ):
+                deny("OPERATING_READBACK_SOURCE_DENIED")
+            if standing and (
+                approval.policy.standing_evidence_sha256 is None
+                or actor.actor_id != approval.policy.runtime_actor_id
+            ):
+                deny("STANDING_OWNER_REQUIRED")
             self.verify_readback(approval, trust, signed, now)
+            if installed and now - signed.readback.observed_at > timedelta(minutes=5):
+                deny("OPERATING_READBACK_MISMATCH")
             prior = self.linked_event(session, approval, READBACK_ACCEPTED)
             payload = {"policy_id": approval.policy_id, "receipt": signed.model_dump(mode="json")}
             if prior is not None:

@@ -10,7 +10,7 @@ from app.models.operational_authorization import (
     RuntimeGrantIntent,
 )
 from app.operating_source_validation import require_source_scope
-from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny
+from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny, policy_issuer
 from app.self_build.policy import digest
 
 COMMIT_DECISION = "self_build.commit_execution.policy_approved"
@@ -42,7 +42,7 @@ def history(session, event, row, plan, command_id):
             or event.actor != DECISION_ISSUER
             or event.task_id != row.task_id
             or origin.event_type != POLICY_APPROVED
-            or origin.actor != approved.approved_by
+            or origin.actor != policy_issuer(approved)
             or origin.task_id != approved.policy.task_id
             or event.event_session_id != origin.event_session_id
             or event.sequence_number <= origin.sequence_number

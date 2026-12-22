@@ -94,6 +94,12 @@ class ImprovementScheduler:
         state = session.get(SystemStateRow, 1)
         if state is None or state.emergency_stop:
             raise DomainError("EMERGENCY_STOP_ACTIVE", "Scheduling is stopped.", 423)
+        from app.routine_deployment import admission_closed
+
+        if admission_closed(session):
+            raise DomainError(
+                "ROUTINE_DEPLOYMENT_ACTIVE", "Scheduling is paused for deployment.", 409
+            )
         decision = self.identity.check_resource_access(
             policy.actor_id,
             "administrative_function",

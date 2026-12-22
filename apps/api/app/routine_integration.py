@@ -1,0 +1,462 @@
+"""Protected integrator. Never mount these effects on a runtime or publisher route."""
+
+import ast
+import base64
+import re
+from dataclasses import dataclass
+from hashlib import sha1, sha256
+
+from app.core.errors import DomainError
+from app.github_publication.collector import collect
+from app.github_publication.readiness import assess
+from app.github_publication.reviewer_app import ReviewerApp
+from app.models.development_validation import FileChange
+from app.routine_changes import Change, Risk, classify, routine_path
+
+ACTIONS = 15368
+CI_JOBS = frozenset(
+    {
+        "backend-static",
+        "backend-migrations",
+        "backend-git-linux",
+        "backend-tests-runtime",
+        "backend-tests-autonomy",
+        "backend-tests-models",
+        "backend-tests-system",
+        "backend",
+        "frontend",
+        "repository-integrity",
+        "runtime-browser",
+    }
+)
+
+
+@dataclass(frozen=True)
+class IntegrationScope:
+    allowed_paths: tuple[str, ...]
+    publisher_ids: tuple[int, ...]
+    workflow_id: int
+    integrator_id: int
+    second_reviewer: ReviewerApp | None = None
+
+
+@dataclass(frozen=True)
+class Result:
+    state: str
+    tree: str
+    risk: Risk
+    commit: str | None = None
+
+
+def require(condition, code="ROUTINE_INTEGRATION_UNAVAILABLE"):
+    if not condition:
+        raise DomainError(code, "Routine integration evidence is missing or changed.", 409)
+
+
+def _sha(value):
+    require(isinstance(value, str) and re.fullmatch("[a-f0-9]{40}", value))
+    return value
+
+
+def _tree(reader, commit, parents=None):
+    obj = reader._get("/git/commits/" + _sha(commit))
+    require(obj["sha"] == commit)
+    if parents is not None:
+        require([entry["sha"] for entry in obj["parents"]] == parents)
+    return _sha(obj["tree"]["sha"])
+
+
+def _inventory(reader, tree):
+    result = reader._get("/git/trees/" + tree, params={"recursive": "1"})
+    require(result["sha"] == tree and result["truncated"] is False)
+    entries = result["tree"]
+    require(isinstance(entries, list) and 0 < len(entries) <= 20000)
+    require(len({item["path"].casefold() for item in entries}) == len(entries))
+    return {
+        item["path"]: (item["mode"], item["type"], _sha(item["sha"]))
+        for item in entries
+        if item["type"] != "tree"
+    }
+
+
+def _blob(reader, entry):
+    mode, kind, oid = entry
+    require(mode == "100644" and kind == "blob")
+    data = reader._get("/git/blobs/" + oid)
+    require(data["sha"] == oid and data["encoding"] == "base64" and 0 < data["size"] <= 65536)
+    raw = base64.b64decode(data["content"].replace("\n", ""), validate=True)
+    require(
+        len(raw) == data["size"] and sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() == oid
+    )
+    return raw
+
+
+def _changes(reader, code, allowed):
+    before = _inventory(reader, _tree(reader, code.base_sha))
+    head_tree = _tree(reader, code.head_sha, [code.base_sha])
+    after = _inventory(reader, head_tree)
+    require(before.keys() == after.keys(), "ROUTINE_OPERATOR_REVIEW_REQUIRED")
+    paths = sorted(path for path in before if before[path] != after[path])
+    require(1 <= len(paths) <= 10 and paths == [item.path for item in code.changes])
+    changes = []
+    for path, expected in zip(paths, code.changes, strict=True):
+        require(routine_path(path) and path in allowed, "ROUTINE_OPERATOR_REVIEW_REQUIRED")
+        old = _blob(reader, before[path])
+        new = _blob(reader, after[path])
+        require(
+            expected
+            == FileChange(
+                path=path,
+                before_hash=sha256(old).hexdigest(),
+                after_hash=sha256(new).hexdigest(),
+                before_mode=before[path][0],
+                after_mode=after[path][0],
+            ),
+            "ROUTINE_VALIDATED_BYTES_CHANGED",
+        )
+        changes.append(Change(path, old, new, before[path][0], after[path][0]))
+    risk = classify(changes, allowed)
+    require(risk != Risk.HIGH, "ROUTINE_OPERATOR_REVIEW_REQUIRED")
+    return changes, head_tree, risk
+
+
+def _affected_domain(changes):
+    """Constrain executable deltas beyond ordinary CI without importing candidate code."""
+    for change in changes:
+        old, new = change.before.decode(), change.after.decode()
+        if change.path.endswith(".py"):
+
+            def shape(source):
+                tree = ast.parse(source)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+                        require(-1000000 <= node.value <= 1000000)
+                        node.value = 0
+                    if isinstance(node, ast.BinOp) and isinstance(
+                        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+                    ):
+                        node.op = ast.Add()
+                return ast.dump(tree)
+
+            require(shape(old) == shape(new), "ROUTINE_OPERATOR_REVIEW_REQUIRED")
+        elif change.path.endswith(".ts"):
+            # Only bounded numeric literals in pre-approved pure modules.
+            pattern = r"(?<![\w.$])\d{1,6}(?:\.\d{1,6})?(?![\w.$])"
+            require(
+                re.sub(pattern, "#", old) == re.sub(pattern, "#", new),
+                "ROUTINE_OPERATOR_REVIEW_REQUIRED",
+            )
+        elif change.path.endswith(".md"):
+            require(not re.search(r"(?i)<(?:script|iframe|object)|javascript:|data:text", new))
+
+
+def _strict(reader):
+    # The merge API compares only the head. An enforced up-to-date-base
+    # check on GitHub closes the race between our final base read and PUT.
+    rules = reader.rules()
+    strict = any(
+        rule["type"] == "required_status_checks"
+        and rule["parameters"].get("strict_required_status_checks_policy") is True
+        and any(
+            check.get("context") in CI_JOBS and check.get("integration_id") == ACTIONS
+            for check in rule["parameters"]["required_status_checks"]
+        )
+        for rule in rules
+    )
+    if not strict:
+        current = reader.protection().get("required_status_checks") or {}
+        strict = current.get("strict") is True and any(
+            check.get("context") in CI_JOBS and check.get("app_id") == ACTIONS
+            for check in current.get("checks", [])
+        )
+    require(strict, "ROUTINE_STRICT_BASE_REQUIRED")
+
+
+def _ci(reader, scope, number, branch, code, *, merged=None):
+    sha = merged or code.head_sha
+    trigger = "push" if merged else "pull_request"
+    runs = reader._get(
+        f"/actions/workflows/{scope.workflow_id}/runs",
+        params={"head_sha": sha, "event": trigger, "per_page": 100},
+    )
+    require(0 < runs["total_count"] == len(runs["workflow_runs"]) <= 100)
+    run = max(runs["workflow_runs"], key=lambda r: r["id"])
+    require(
+        run["path"] == ".github/workflows/ci.yml"
+        and run["workflow_id"] == scope.workflow_id
+        and run["event"] == trigger
+        and run["head_branch"] == branch
+        and type(run["run_attempt"]) is int
+        and run["run_attempt"] > 0
+        and run["repository"]["id"] == run["head_repository"]["id"] == reader.target.repository_id
+        and run["head_sha"] == sha
+        and (
+            merged is not None
+            or (
+                len(run["pull_requests"]) == 1
+                and run["pull_requests"][0]["number"] == number
+                and run["pull_requests"][0]["base"]["sha"] == code.base_sha
+                and run["pull_requests"][0]["head"]["sha"] == code.head_sha
+            )
+        )
+        and run["status"] == "completed"
+        and run["conclusion"] == "success",
+        "ROUTINE_EXACT_CI_REQUIRED",
+    )
+    checks = [
+        item for item in reader.checks(sha) if item["check_suite"]["id"] == run["check_suite_id"]
+    ]
+    require(
+        len(checks) == len(CI_JOBS)
+        and {item["name"] for item in checks} == CI_JOBS
+        and all(
+            item["app"]["id"] == ACTIONS
+            and item["status"] == "completed"
+            and item["head_sha"] == sha
+            and item["conclusion"] == "success"
+            for item in checks
+        ),
+        "ROUTINE_EXACT_CI_REQUIRED",
+    )
+    return run["id"], run["run_attempt"]
+
+
+def _reviews(reader, scope, number, code, risk):
+    first = reader.target.reviewer_app
+    require(first is not None, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
+    apps = [first]
+    if risk == Risk.MODERATE:
+        second = scope.second_reviewer
+        require(
+            second is not None
+            and second.app_id != first.app_id
+            and second.installation_id != first.installation_id
+            and second.bot_id != first.bot_id
+            and second.slug != first.slug
+            and second.public_key().public_numbers() != first.public_key().public_numbers(),
+            "ROUTINE_SECOND_REVIEW_REQUIRED",
+        )
+        apps.append(second)
+    reviews = reader.reviews(number)
+    confirmed = []
+    for app in apps:
+        require(app.bot_id not in (*scope.publisher_ids, scope.integrator_id))
+        matches = [
+            item
+            for item in reviews
+            if item["user"]["id"] == app.bot_id and item["state"] not in {"PENDING", "COMMENTED"}
+        ]
+        require(matches, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
+        latest = max(matches, key=lambda item: item["id"])
+        require(
+            app.confirms(reader.target, number, code.base_sha, code.head_sha, latest),
+            "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+        )
+        confirmed.append(latest["id"])
+    return confirmed
+
+
+class RoutineIntegrator:
+    """One externally triggered step with protected validation and durable effect claims."""
+
+    def __init__(self, reader, scope):
+        self.reader = reader
+        self.scope = scope
+
+    def _current(self, number, branch, code):
+        reader = self.reader
+        target = reader.target
+        require(
+            target.base_branch == "main"
+            and re.fullmatch(r"codex/jarvis-[a-f0-9]{32}", branch)
+            and target.branch(branch) == branch
+            and code.repository_identity == f"github.com/{target.owner}/{target.name}".lower()
+            and self.scope.integrator_id not in self.scope.publisher_ids
+            and reader._request("GET", "/user")["id"] == self.scope.integrator_id
+        )
+        repo = reader.repository()
+        require(
+            repo["permissions"]["admin"] is False
+            and repo["permissions"]["push"] is True
+            and repo["delete_branch_on_merge"] is False
+            and repo["allow_merge_commit"] is True
+        )
+        current = reader.base_details()
+        pr = reader.pull_request(number)
+        require(
+            current["protected"] is True
+            and current["sha"] == code.base_sha
+            and pr["number"] == number
+            and pr["user"]["id"] in self.scope.publisher_ids
+            and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == target.repository_id
+            and pr["head"]["ref"] == branch
+            and pr["head"]["sha"] == code.head_sha
+            and pr["base"]["ref"] == target.base_branch
+            and pr["base"]["sha"] == code.base_sha
+            and pr["state"] == "open"
+            and pr["merged"] is False,
+            "ROUTINE_REVISION_CHANGED",
+        )
+        return pr
+
+    def advance(self, number, branch, code, *, revalidate, claim):
+        try:
+            return self._advance(number, branch, code, revalidate, claim)
+        except (
+            AttributeError,
+            TypeError,
+            KeyError,
+            ValueError,
+            SyntaxError,
+            RecursionError,
+            IndexError,
+        ):
+            raise DomainError(
+                "ROUTINE_EVIDENCE_INVALID", "Incomplete release evidence.", 409
+            ) from None
+
+    def _advance(self, number, branch, code, revalidate, claim):
+        reader, scope = self.reader, self.scope
+        require(revalidate() == code)
+        pr = self._current(number, branch, code)
+        changes, tree, risk = _changes(reader, code, scope.allowed_paths)
+        if risk == Risk.MODERATE:
+            _affected_domain(changes)
+        observed = collect(
+            reader, number, code.base_sha, publisher_ids=(*scope.publisher_ids, scope.integrator_id)
+        )
+        require(observed.head_sha == code.head_sha and observed.draft == pr["draft"])
+        blockers = set(assess(observed).blockers)
+        if pr["draft"]:
+            blockers -= {"pr_is_draft", "independent_review_missing", "merge_policy_unconfirmed"}
+        require(not blockers, "ROUTINE_PR_NOT_READY")
+        run, attempt = _ci(reader, scope, number, branch, code)
+        evidence = dict(
+            pr=number,
+            base=code.base_sha,
+            head=code.head_sha,
+            tree=tree,
+            workflow_run=run,
+            attempt=attempt,
+            risk=risk.value,
+        )
+        if pr["draft"]:
+            require(pr["mergeable_state"] == "draft" and revalidate() == code)
+            require(self._current(number, branch, code) == pr)
+            claim("ready", evidence)
+            response = reader._request(
+                "POST",
+                "/graphql",
+                body={
+                    "query": "mutation($id: ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { id isDraft headRefOid baseRefOid } } }",
+                    "variables": {"id": pr["node_id"]},
+                },
+            )
+            require(
+                not response.get("errors")
+                and response["data"]["markPullRequestReadyForReview"]["pullRequest"]
+                == {
+                    "id": pr["node_id"],
+                    "isDraft": False,
+                    "headRefOid": code.head_sha,
+                    "baseRefOid": code.base_sha,
+                }
+            )
+            return Result("ready_for_review", tree, risk)
+        _strict(reader)
+        parents = [code.base_sha, code.head_sha]
+        require(_tree(reader, pr["merge_commit_sha"], parents) == tree)
+        evidence["review_ids"] = _reviews(reader, scope, number, code, risk)
+        require(revalidate() == code)
+        final = self._current(number, branch, code)
+        require(
+            final["mergeable_state"] == "clean"
+            and final["mergeable"] is True
+            and final["draft"] is False
+            and final["merge_commit_sha"] == pr["merge_commit_sha"]
+        )
+        claim("merge", evidence)
+        target = reader.target
+        result = reader._request(
+            "PUT",
+            f"/repos/{target.owner}/{target.name}/pulls/{number}/merge",
+            body={"sha": code.head_sha, "merge_method": "merge"},
+        )
+        require(result["merged"] is True)
+        commit = _sha(result["sha"])
+        merged = reader.pull_request(number)
+        require(
+            merged["merged"] is True
+            and merged["merged_by"]["id"] == scope.integrator_id
+            and merged["merge_commit_sha"] == commit
+            and merged["head"]["sha"] == code.head_sha
+            and reader.base_ref() == commit
+            and _tree(reader, commit, parents) == tree,
+            "ROUTINE_POST_MERGE_MISMATCH",
+        )
+        return Result("merged", tree, risk, commit)
+
+    def validate_release(self, evidence, branch, code, result):
+        """Read-only, after the ordinary merge. Require the exact push suite on main."""
+        try:
+            current = self.reader.base_details()
+            require(
+                result.state == "merged"
+                and result.commit
+                and current["protected"] is True
+                and current["sha"] == result.commit
+                and self.reader.target.base_branch == "main"
+                and evidence["base"] == code.base_sha
+                and evidence["head"] == code.head_sha
+                and self.reconcile(evidence, branch) == result,
+                "ROUTINE_POST_MERGE_MISMATCH",
+            )
+            changes, tree, risk = _changes(self.reader, code, self.scope.allowed_paths)
+            require(tree == result.tree and risk == result.risk)
+            if risk == Risk.MODERATE:
+                _affected_domain(changes)
+            require(
+                _reviews(self.reader, self.scope, evidence["pr"], code, risk)
+                == evidence["review_ids"]
+            )
+            return _ci(self.reader, self.scope, None, "main", code, merged=result.commit)
+        except (
+            AttributeError,
+            IndexError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RecursionError,
+            SyntaxError,
+        ):
+            raise DomainError(
+                "ROUTINE_RELEASE_INVALID", "Incomplete merged release.", 409
+            ) from None
+
+    def reconcile(self, evidence, branch):
+        """Resolve an ambiguous write by reading. Never retry the merge here."""
+        try:
+            reader = self.reader
+            reader.repository()
+            current = reader.pull_request(evidence["pr"])
+            commit = _sha(current["merge_commit_sha"])
+            risk = Risk(evidence["risk"])
+            require(
+                risk != Risk.HIGH
+                and current["merged"] is True
+                and current["merged_by"]["id"] == self.scope.integrator_id
+                and current["number"] == evidence["pr"]
+                and current["head"]["ref"] == branch
+                and current["head"]["sha"] == evidence["head"]
+                and current["base"]["ref"] == reader.target.base_branch
+                and current["base"]["repo"]["id"] == reader.target.repository_id
+                and current["head"]["repo"]["id"] == reader.target.repository_id
+                and reader.base_ref() == commit
+                and _tree(reader, commit, [evidence["base"], evidence["head"]]) == evidence["tree"],
+                "ROUTINE_POST_MERGE_MISMATCH",
+            )
+            return Result("merged", evidence["tree"], risk, commit)
+        except (TypeError, ValueError, KeyError, AttributeError):
+            raise DomainError(
+                "ROUTINE_RECONCILIATION_REQUIRED", "Unsettled merge claim.", 409
+            ) from None

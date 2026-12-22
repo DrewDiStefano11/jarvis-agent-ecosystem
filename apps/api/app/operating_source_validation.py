@@ -11,7 +11,7 @@ from app.models.operational_authorization import (
     SourceValidationBinding,
 )
 from app.models.validation_journal import JournalApproval
-from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny
+from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny, policy_issuer
 from app.self_build.policy import digest
 
 SOURCE_DECISION = "development_validation.policy_approved"
@@ -167,7 +167,7 @@ class OperatingSourceValidation:
                 or event.actor != DECISION_ISSUER
                 or event.task_id != row.task_id
                 or issuer.event_type != POLICY_APPROVED
-                or issuer.actor != approval.approved_by
+                or issuer.actor != policy_issuer(approval)
                 or issuer.task_id != approval.policy.task_id
                 or issuer.event_session_id != event.event_session_id
                 or issuer.sequence_number >= event.sequence_number
