@@ -171,14 +171,18 @@ execution, elevation, credential access or permission to alter safeguards.
 Keep independent containment and privileged operations under separate
 authority. No paid inference or cloud fallback is authorized.
 
-Only a separately trusted integrator can accept a ready PR through the
-protected branch's normal PR mechanism. Recheck repository, head, base,
+Only a separately trusted integrator may mark a qualifying draft ready
+for independent review. Before doing so verify current delegation, scope,
+revocation, stop state, repository protections, publisher, base, head,
+tree, risk, resolved discussions, exact CI and protected validation.
+Readiness grants no permission to merge. After independent review, only
+that integrator may exercise standing merge authority through a normal
+protected PR. Recheck repository, head, base,
 candidate tree, resolved discussions, independence, required reviews,
 exact CI, validation, current scope, revocation and emergency stop at the
 point of use. Reject skipped, stale, partial or conflicting evidence.
-Never use an administrative bypass, force push,
-direct main update or automatic branch deletion. Defer a changed base for
-fresh validation. A draft's publication is not integration.
+Never use an administrative bypass, force push, direct main update or
+automatic branch deletion. Defer a changed base for fresh validation.
 
 Standing maintenance covers a single verified merge from the exact installed
 revision. Verify provenance, require the installed revision as first parent
