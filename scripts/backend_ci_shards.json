@@ -1,5 +1,8 @@
 {
   "runtime": [
+    "tests/test_routine_changes.py",
+    "tests/test_standing_authorization.py",
+    "tests/test_standing_native.py",
     "tests/test_agent_runtime_attempts.py",
     "tests/test_agent_runtime_contracts.py",
     "tests/test_agent_runtime_state_machine.py",
@@ -26,6 +29,9 @@
     "tests/test_workspace_creation_service.py"
   ],
   "autonomy": [
+    "tests/test_automatic_installation.py",
+    "tests/test_routine_integration.py",
+    "tests/test_routine_merge_authority.py",
     "tests/test_agent_runtime_idempotency.py",
     "tests/test_agent_runtime_ledger.py",
     "tests/test_agent_runtime_lineage_pagination.py",
@@ -104,6 +110,10 @@
     "tests/test_development_agent.py"
   ],
   "system": [
+    "tests/test_release_checkout.py",
+    "tests/test_routine_deployment.py",
+    "tests/test_routine_host.py",
+    "tests/test_windows_release.py",
     "tests/test_git_process.py",
     "tests/test_git_change_verifier.py",
     "tests/test_git_commit_preparation.py",

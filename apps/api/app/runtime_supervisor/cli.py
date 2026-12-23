@@ -224,16 +224,24 @@ def start(config: SupervisorConfig) -> dict[str, Any]:
     }
 
 
-def stop(config: SupervisorConfig | SupervisorCoordination) -> dict[str, Any]:
+def stop(
+    config: SupervisorConfig | SupervisorCoordination,
+    *,
+    expected_instance: str | None = None,
+    before_effect=None,
+) -> dict[str, Any]:
     current = load_recorded_status(config)
     if current.get("ownership") != "running":
         return {"result": "already_stopped", **current}
     instance_id = current.get("instanceId")
+    if expected_instance is not None and instance_id != expected_instance:
+        return {"result": "refused", "detail": "supervisor ownership changed"}
     if not isinstance(instance_id, str):
         return {"result": "refused", "detail": "running state lacks an instance identity"}
     atomic_write_json(
         config.stop_request_path,
         {"kind": "jarvis-supervisor-stop", "instanceId": instance_id, "requestedAt": utc_now()},
+        before_replace=before_effect,
     )
     configured_wait = current.get("shutdownWaitSeconds")
     if isinstance(configured_wait, (int, float)) and 1 <= configured_wait <= 3600:

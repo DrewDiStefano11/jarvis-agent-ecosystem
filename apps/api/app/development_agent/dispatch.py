@@ -30,11 +30,16 @@ from app.models.development_dispatch import (
     EditingBinding,
 )
 from app.models.domain import Task
+from app.operating_development import admission_sponsor
+from app.operational_authorization import DECISION_ISSUER
 from app.self_build.policy import digest
 from app.self_improvement.backlog_repository import ImprovementBacklogRepository
 from app.self_improvement.draft_capacity import configured_review_pending_limit
 
 POLICY_SOURCE_PATHS = (
+    "operating_development.py",
+    "operating_standing.py",
+    "routine_changes.py",
     "autonomous_worker/service.py",
     "autonomous_worker/__main__.py",
     "self_improvement/schedule.py",
@@ -70,6 +75,8 @@ POLICY_SOURCE_PATHS = (
     "development_agent/proposals.py",
     "development_agent/execution.py",
     "development_agent/native_queue.py",
+    "development_agent/standing_worker.py",
+    "development_agent/standing_start.py",
     "repositories/task_leases.py",
     "development_agent/native_validation.py",
     "models/development_native.py",
@@ -346,11 +353,12 @@ class DevelopmentDispatchService:
             or plan.lease_fingerprint != digest(authority.lease_token)
         ):
             refuse("DEVELOPMENT_ADMISSION_CONFLICT")
-        self.creation.operator(
-            RuntimeActorContext(actor_id=record.approved_by, stable_key="persisted-operator"),
-            workspace_row,
-            session,
+        sponsor = (
+            admission_sponsor(self.app, session, actor, workspace_row, authority, plan)
+            if record.approved_by == DECISION_ISSUER
+            else RuntimeActorContext(actor_id=record.approved_by, stable_key="persisted-operator")
         )
+        self.creation.operator(sponsor, workspace_row, session)
         return record, integrity
 
     def root_slot(self, record):
@@ -495,29 +503,48 @@ class DevelopmentDispatchService:
 
     @protected_storage
     def admit(
-        self, operator, actor, workspace_id, authority, selection, limits, expected_plan_hash
+        self,
+        operator,
+        actor,
+        workspace_id,
+        authority,
+        selection,
+        limits,
+        expected_plan_hash,
+        *,
+        standing_use=None,
     ):
         limits = DevelopmentLimits.model_validate(limits.model_dump(mode="json", warnings=False))
 
         def finalize(context, guard):
             with self.repository.leases._write() as session:
                 row, plan = self.plan(session, actor, authority, context, limits)
-                self.creation.operator(operator, row, session)
+                issuer = operator
+                if standing_use is not None:
+                    sponsor = admission_sponsor(
+                        self.app, session, actor, row, authority, plan, use=standing_use
+                    )
+                    self.creation.operator(sponsor, row, session)
+                    issuer = RuntimeActorContext(
+                        actor_id=DECISION_ISSUER, stable_key=DECISION_ISSUER
+                    )
+                else:
+                    self.creation.operator(operator, row, session)
                 if plan.plan_hash != expected_plan_hash:
                     refuse("DEVELOPMENT_PLAN_CHANGED")
                 stored = session.get(DevelopmentAdmissionRow, row.task_id)
                 if stored is not None:
                     record, _ = self.root(session, actor, row, authority)
-                    if record.plan != plan or record.approved_by != operator.actor_id:
+                    if record.plan != plan or record.approved_by != issuer.actor_id:
                         refuse("DEVELOPMENT_ADMISSION_CONFLICT")
                 else:
                     event = self.creation.git.event(
-                        session, row, operator, "development.admitted", self.approval_payload(plan)
+                        session, row, issuer, "development.admitted", self.approval_payload(plan)
                     )
                     record = DevelopmentAdmission(
                         plan=plan,
                         approval_id=event.id,
-                        approved_by=operator.actor_id,
+                        approved_by=issuer.actor_id,
                         admitted_at=datetime.now(UTC),
                     )
                     session.add(

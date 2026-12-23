@@ -295,6 +295,8 @@ class TaskLeaseRepository:
         worker_id: str,
         lease_seconds: int | None = None,
         task_id: str | None = None,
+        *,
+        commit_guard=None,
     ) -> tuple[Task, TaskLease] | None:
         self.recover_expired_leases()
         now = datetime.now(UTC)
@@ -307,6 +309,10 @@ class TaskLeaseRepository:
                     "WORKER_NOT_ACTIVE", "Only an active worker may acquire tasks.", 409
                 )
             self._require_execution_enabled(session)
+            from app.routine_deployment import admission_closed
+
+            if admission_closed(session):
+                return None
             duration = lease_seconds or worker.lease_seconds or self.default_lease_seconds
             dependency = aliased(TaskRow)
             unsatisfied_dependency = exists(
@@ -372,6 +378,8 @@ class TaskLeaseRepository:
             task = session.scalar(task_query.limit(1))
             if task is None:
                 return None
+            if commit_guard is not None:
+                commit_guard(session)
             previous = task.status
             attempt_number = (
                 int(

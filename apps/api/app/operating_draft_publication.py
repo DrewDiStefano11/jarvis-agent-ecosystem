@@ -33,7 +33,7 @@ def _sponsor(service, session, row, identity):
     service.permission(operator, row, session)
 
 
-def _recorded_decision(event, actor, row, plan, request):
+def _recorded_decision(event, owner_id, row, plan, request):
     try:
         payload = event.payload["payload"]
         checked = DraftPublicationDecision.model_validate(payload["decision"])
@@ -41,7 +41,7 @@ def _recorded_decision(event, actor, row, plan, request):
             event.event_type != DRAFT_DECISION
             or event.actor != DECISION_ISSUER
             or event.task_id != row.task_id
-            or actor.actor_id != row.actor_id
+            or owner_id != row.actor_id
             or checked.approved_by == row.actor_id
             or checked.runtime_run_id != row.runtime_run_id
             or checked.repository_id != row.repository_id
@@ -83,10 +83,14 @@ def _require_policy_binding(session, event, row, plan, checked, approved):
 
 
 def require_retained_provenance(service, session, event, actor, row, plan, request):
-    """Verify historical decision identity for handoff of an already acknowledged draft."""
+    require_retained_owner(service, session, event, actor.actor_id, row, plan, request)
+
+
+def require_retained_owner(service, session, event, owner_id, row, plan, request):
+    """Compare immutable prior owner data without granting it execution authority."""
     if request.expected_plan_hash != plan.plan_hash:
         deny("OPERATING_DRAFT_DECISION_INVALID")
-    checked = _recorded_decision(event, actor, row, plan, request)
+    checked = _recorded_decision(event, owner_id, row, plan, request)
     approved = service.native.app.state.operating_authorization.approval_record(
         session, checked.policy_id, allow_stop=True
     )
@@ -96,7 +100,7 @@ def require_retained_provenance(service, session, event, actor, row, plan, reque
 def _decision(service, session, event, actor, row, plan, request):
     app = service.native.app
     now = datetime.now(UTC)
-    checked = _recorded_decision(event, actor, row, plan, request)
+    checked = _recorded_decision(event, actor.actor_id, row, plan, request)
     if not checked.issued_at <= now < checked.expires_at:
         deny("OPERATING_DRAFT_DECISION_INVALID")
     approved, _ = app.state.operating_authorization.current(session, checked.policy_id, now)

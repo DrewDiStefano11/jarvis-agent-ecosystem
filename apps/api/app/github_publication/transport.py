@@ -10,6 +10,7 @@ import httpx
 
 from app.core.errors import DomainError
 from app.github_publication.reviewer_app import ReviewerApp
+from app.github_publication.validation_consumer import require_guard
 from app.github_publication.windows_credential_reader import CredentialBroker
 
 
@@ -105,7 +106,9 @@ class GitHubReader:
     def _get(self, suffix, *, params=None):
         return self._request("GET", self._prefix + suffix, params=params)
 
-    def _request(self, method, path, *, params=None, body=None):
+    def _request(
+        self, method, path, *, params=None, body=None, before_send=None, expected_status=200
+    ):
         try:
             token = self._broker.resolve()
             raw_token = token.get_secret_value()
@@ -119,6 +122,8 @@ class GitHubReader:
             raise DomainError(
                 "GITHUB_CREDENTIAL_UNAVAILABLE", "Operator credential unavailable.", 503
             ) from None
+        if before_send is not None:
+            require_guard(before_send, "GITHUB_REQUEST_AUTHORITY_CHANGED")
         try:
             with self._client.stream(
                 method,
@@ -183,7 +188,7 @@ class GitHubReader:
                     raise DomainError(
                         "GITHUB_RESOURCE_UNAVAILABLE", "GitHub resource unavailable.", 404
                     )
-                if response.status_code != 200:
+                if response.status_code != expected_status:
                     raise DomainError(
                         "GITHUB_RESPONSE_REJECTED", "Unexpected GitHub response.", 502
                     )
@@ -241,7 +246,20 @@ class GitHubReader:
             protected = payload["protected"]
             if type(protected) is not bool:
                 raise ValueError
-            return dict(sha=sha, protected=protected)
+            # The contents-readable branch endpoint distinguishes classic protection
+            # from the overall protected flag, which also includes active rulesets.
+            protection = payload.get("protection")
+            statuses = (
+                protection.get("required_status_checks") if isinstance(protection, dict) else None
+            )
+            classic_disabled = (
+                isinstance(statuses, dict)
+                and protection.get("enabled") is False
+                and statuses.get("enforcement_level") == "off"
+                and statuses.get("checks") == []
+                and statuses.get("contexts") == []
+            )
+            return dict(sha=sha, protected=protected, classic_disabled=classic_disabled)
         except (KeyError, TypeError, ValueError):
             raise DomainError(
                 "GITHUB_BASE_IDENTITY_INVALID", "GitHub base branch identity unavailable.", 502
@@ -272,44 +290,65 @@ class GitHubReader:
     def rules(self):
         return self._pages("/rules/branches/" + quote(self.target.base_branch, safe=""))
 
-    def confirms_no_classic_rules(self, base_sha):
-        """Positive GitHub evidence for repositories protected solely by rulesets."""
-        query = """query($owner:String!,$name:String!,$ref:String!){
-          repository(owner:$owner,name:$name){databaseId viewerPermission
-            ref(qualifiedName:$ref){name target{oid} branchProtectionRule{id}}
-            branchProtectionRules(first:1){totalCount nodes{id}}
-          }
-        }"""
-        payload = self._request(
-            "POST",
-            "/graphql",
-            body={
-                "query": query,
-                "variables": {
-                    "owner": self.target.owner,
-                    "name": self.target.name,
-                    "ref": "refs/heads/" + self.target.base_branch,
-                },
-            },
-        )
-        try:
-            repository = payload["data"]["repository"]
-            ref = repository["ref"]
-            rules = repository["branchProtectionRules"]
-            return (
-                "errors" not in payload
-                and type(repository["databaseId"]) is int
-                and repository["databaseId"] == self.target.repository_id
-                and repository["viewerPermission"] == "ADMIN"
-                and ref["name"] == self.target.base_branch
-                and ref["target"]["oid"] == base_sha
-                and ref["branchProtectionRule"] is None
-                and type(rules["totalCount"]) is int
-                and rules["totalCount"] == 0
-                and rules["nodes"] == []
+    def ruleset(self, identifier):
+        if type(identifier) is not int or identifier <= 0:
+            raise DomainError("GITHUB_RULESET_INVALID", "Invalid repository ruleset.")
+        return self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
+
+    def publish_integration_check(self, prepare, expected_app_id):
+        """Independent check host only. Rebuild the check after resolving credentials."""
+        from app.routine_merge_authority import GOVERNANCE_CHECK
+
+        payload = prepare()
+        if (
+            payload["name"] != GOVERNANCE_CHECK
+            or payload["status"] != "completed"
+            or payload["conclusion"] != "success"
+        ):
+            raise DomainError(
+                "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid integration check.", 409
             )
-        except (KeyError, TypeError):
-            return False
+
+        def before_send():
+            if prepare() != payload:
+                raise DomainError(
+                    "ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409
+                )
+
+        result = self._request(
+            "POST",
+            self._prefix + "/check-runs",
+            body=payload,
+            before_send=before_send,
+            expected_status=201,
+        )
+        if (
+            result.get("app", {}).get("id") != expected_app_id
+            or not all(result.get(key) == payload[key] for key in payload)
+            or type(result.get("id")) is not int
+            or result["id"] <= 0
+        ):
+            raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
+        return result["id"]
+
+    def invalidate_integration_check(self, identifier, expected_app_id, before_send):
+        from app.routine_merge_authority import GOVERNANCE_CHECK
+
+        if type(identifier) is not int or identifier <= 0:
+            raise DomainError("ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check ID.", 409)
+        path = f"/check-runs/{identifier}"
+        check = self._get(path)
+        if (
+            check.get("name") != GOVERNANCE_CHECK
+            or check.get("app", {}).get("id") != expected_app_id
+        ):
+            raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
+        self._request(
+            "PATCH",
+            self._prefix + path,
+            body={"status": "completed", "conclusion": "failure"},
+            before_send=lambda: require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED"),
+        )
 
     def review_threads(self, number):
         if type(number) is not int or number <= 0:

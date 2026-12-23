@@ -1,0 +1,496 @@
+"""Installed-only authorities for a protected, destination-restricted GitHub merge."""
+
+import json
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+from urllib.parse import quote
+
+import httpx
+import jwt
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from pydantic import Field, SecretStr
+
+from app.core.errors import DomainError
+from app.models.self_build import Commit, Contract, Digest
+from app.self_build.policy import digest
+
+PositiveID = Annotated[int, Field(strict=True, gt=0)]
+PublicKey = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Signature = Annotated[str, Field(pattern=r"^[0-9a-f]{128}$")]
+HOST = "https://api.github.com"
+GOVERNANCE_CHECK = "jarvis/integration-authority"
+CANARY_CASES = frozenset(
+    {
+        "protected_main_merge",
+        "retarget_denied_with_both_refs_unchanged",
+        "missing_protection_evidence_denied",
+        "required_check_denied",
+        "required_review_denied",
+        "high_risk_without_owner_acceptance_denied",
+    }
+)
+
+
+class MergeAppPins(Contract):
+    app_id: PositiveID
+    installation_id: PositiveID
+    bot_id: PositiveID
+    owner_id: PositiveID
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,38}$")
+    destination_ruleset_id: PositiveID
+    destination_bypass_app_ids: tuple[PositiveID, ...] = Field(default=(), max_length=16)
+    governance_app_id: PositiveID
+    rules_verifier_key: PublicKey
+    canary_sha256: Digest
+
+
+class RulesetReadback(Contract):
+    repository_id: PositiveID
+    app_id: PositiveID
+    installation_id: PositiveID
+    canary_repository_id: PositiveID
+    canary_sha256: Digest
+    canary_cases: tuple[str, ...] = Field(max_length=len(CANARY_CASES))
+    observed_at: datetime
+    rulesets: tuple[dict, ...] = Field(min_length=2, max_length=32)
+
+
+class GitHubCanary(Contract):
+    """Owner-enrolled observations from the disposable repository, never embedded fixtures."""
+
+    repository_id: PositiveID
+    app_id: PositiveID
+    destination_ruleset_id: PositiveID
+    pr: PositiveID
+    approved_head: Commit
+    denied_head: Commit
+    denied_destination: str = Field(pattern=r"^refs/heads/[A-Za-z0-9._/-]+$", max_length=220)
+    main_before_denial: Commit
+    main_after_denial: Commit
+    alternate_before_denial: Commit
+    alternate_after_denial: Commit
+    final_main: Commit
+    merge_commit: Commit
+    # GitHub request or rule-evaluation identifiers kept in the owner audit record.
+    github_evidence: dict[str, str] = Field(max_length=len(CANARY_CASES))
+
+    def validate_for(self, target, pins):
+        _require(
+            self.repository_id != target.repository_id
+            and self.denied_destination != "refs/heads/main"
+            and self.app_id == pins.app_id
+            and digest(self.model_dump(mode="json")) == pins.canary_sha256
+            and self.approved_head == self.denied_head
+            and self.main_before_denial == self.main_after_denial
+            and self.alternate_before_denial == self.alternate_after_denial
+            and self.final_main == self.merge_commit != self.main_after_denial
+            and self.github_evidence.keys() == CANARY_CASES
+            and all(0 < len(value) <= 200 for value in self.github_evidence.values())
+        )
+
+
+class SignedRulesetReadback(Contract):
+    evidence: RulesetReadback
+    signature: Signature
+
+
+class CertifiedCanary(Contract):
+    observed: GitHubCanary
+    signature: Signature
+
+
+def signature_message(domain, record):
+    return domain + b"\0" + digest(record.model_dump(mode="json")).encode("ascii")
+
+
+def _verify_signature(key, signature, domain, record, error):
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(
+            bytes.fromhex(signature), signature_message(domain, record)
+        )
+    except (InvalidSignature, ValueError, TypeError):
+        raise DomainError(error, "Independent signature could not be verified.", 409) from None
+
+
+def _require(condition, code="ROUTINE_DESTINATION_UNVERIFIED"):
+    if not condition:
+        raise DomainError(code, "Current protected merge authority is required.", 409)
+
+
+def _ruleset_shape(item):
+    return {key: item[key] for key in ("id", "target", "enforcement", "conditions", "rules")}
+
+
+def _destination(destination, pins):
+    _require(
+        destination["enforcement"] == "active"
+        and destination["target"] == "branch"
+        and destination["conditions"]
+        == {"ref_name": {"include": ["~ALL"], "exclude": ["refs/heads/main"]}}
+        and isinstance(destination["bypass_actors"], list)
+        and all(
+            (
+                actor["actor_type"] == "Integration"
+                and type(actor["actor_id"]) is int
+                and actor["actor_id"] in pins.destination_bypass_app_ids
+                and actor["actor_id"] != pins.app_id
+                and actor["bypass_mode"] == "always"
+            )
+            or actor == {"actor_type": "User", "actor_id": pins.owner_id, "bypass_mode": "always"}
+            for actor in destination["bypass_actors"]
+        )
+    )
+    matches = [rule for rule in destination["rules"] if rule["type"] == "update"]
+    _require(
+        len(matches) == 1 and matches[0]["parameters"]["update_allows_fetch_and_merge"] is False
+    )
+
+
+def certify_github_canary(reader, production_target, pins, record, signing_key):
+    """Re-read the disposable repository's merge and destination denial from GitHub."""
+    from app.routine_integration import verify_main_rules
+
+    try:
+        record = GitHubCanary.model_validate(record)
+        record.validate_for(production_target, pins)
+        _require(
+            reader.target.repository_id == record.repository_id
+            and reader.target.base_branch == "main"
+            and signing_key.public_key().public_bytes_raw().hex() == pins.rules_verifier_key
+        )
+        _require(reader.repository()["owner"]["id"] == pins.owner_id)
+        _destination(reader.ruleset(record.destination_ruleset_id), pins)
+        base = reader.base_details()
+        main_rules = reader.rules()
+        sources = {rule["ruleset_id"] for rule in main_rules}
+        _require(
+            base["protected"] is True
+            and base["classic_disabled"] is True
+            and bool(sources)
+            and len(sources) <= 31
+            and record.destination_ruleset_id not in sources
+            and all(reader.ruleset(identifier)["bypass_actors"] == [] for identifier in sources)
+        )
+        verify_main_rules(main_rules, governance_app_id=pins.governance_app_id)
+        pr = reader.pull_request(record.pr)
+        merge = reader._get(f"/git/commits/{record.merge_commit}")
+        alternate = reader._get(
+            "/branches/" + quote(record.denied_destination.removeprefix("refs/heads/"), safe="")
+        )
+        _require(
+            pr["merged"] is True
+            and pr["merge_commit_sha"] == record.merge_commit
+            and pr["merged_by"]["id"] == pins.bot_id
+            and pr["merged_by"]["type"] == "Bot"
+            and pr["merged_by"]["login"] == pins.slug + "[bot]"
+            and pr["base"]["ref"] == "main"
+            and pr["head"]["sha"] == record.approved_head
+            and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == record.repository_id
+            and reader.base_ref() == record.final_main
+            and merge["sha"] == record.merge_commit
+            and [parent["sha"] for parent in merge["parents"]]
+            == [record.main_before_denial, record.approved_head]
+            and alternate["commit"]["sha"] == record.alternate_after_denial
+        )
+        number = int(record.github_evidence["retarget_denied_with_both_refs_unchanged"])
+        _require(number > 0)
+        denial = reader._get(f"/rulesets/rule-suites/{number}")
+        _require(
+            denial["repository_id"] == record.repository_id
+            and denial["actor_id"] == pins.bot_id
+            and denial["ref"] == record.denied_destination
+            and denial["before_sha"] == record.alternate_before_denial
+            and denial["result"] == "fail"
+            and any(
+                item["rule_source"].get("id") == record.destination_ruleset_id
+                and item["rule_type"] == "update"
+                and item["enforcement"] == "active"
+                and item["result"] == "fail"
+                for item in denial["rule_evaluations"]
+            )
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise DomainError(
+            "ROUTINE_DESTINATION_UNVERIFIED", "Incomplete GitHub canary evidence.", 409
+        ) from None
+    return CertifiedCanary(
+        observed=record,
+        signature=signing_key.sign(signature_message(b"jarvis-github-canary-v1", record)).hex(),
+    )
+
+
+def verify_rules(reader, pins, signed, now):
+    """Match the independent bypass readback to live GitHub rules and destination."""
+    try:
+        signed = SignedRulesetReadback.model_validate(signed)
+        evidence = signed.evidence
+        _verify_signature(
+            pins.rules_verifier_key,
+            signed.signature,
+            b"jarvis-ruleset-readback-v1",
+            evidence,
+            "ROUTINE_DESTINATION_UNVERIFIED",
+        )
+        _require(
+            evidence.repository_id == reader.target.repository_id
+            and reader.target.base_branch == "main"
+            and evidence.app_id == pins.app_id
+            and evidence.installation_id == pins.installation_id
+            and evidence.canary_repository_id != evidence.repository_id
+            and evidence.canary_sha256 == pins.canary_sha256
+            and frozenset(evidence.canary_cases) == CANARY_CASES
+            and timedelta(0) <= now - evidence.observed_at <= timedelta(seconds=60)
+        )
+        rulesets = {item["id"]: item for item in evidence.rulesets}
+        _require(len(rulesets) == len(evidence.rulesets))
+        _destination(rulesets[pins.destination_ruleset_id], pins)
+        effective = reader.rules()
+        sources = {rule["ruleset_id"] for rule in effective}
+        _require(
+            bool(sources)
+            and pins.destination_ruleset_id not in sources
+            and set(rulesets) == sources | {pins.destination_ruleset_id}
+        )
+        for identifier, snapshot in rulesets.items():
+            current = reader.ruleset(identifier)
+            _require(
+                snapshot["target"] == "branch"
+                and snapshot["enforcement"] == "active"
+                and _ruleset_shape(current) == _ruleset_shape(snapshot)
+                and (
+                    "bypass_actors" not in current
+                    or current["bypass_actors"] == snapshot["bypass_actors"]
+                )
+            )
+            if identifier in sources:
+                _require(snapshot["bypass_actors"] == [])
+        _require(
+            any(
+                rulesets[identifier]["conditions"]
+                == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}
+                and {"required_status_checks", "pull_request"}
+                <= {rule["type"] for rule in rulesets[identifier]["rules"]}
+                for identifier in sources
+            )
+        )
+        return effective, digest([rulesets[key] for key in sorted(rulesets)])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise DomainError(
+            "ROUTINE_DESTINATION_UNVERIFIED", "Incomplete ruleset or canary evidence.", 409
+        ) from None
+
+
+def seal_ruleset_readback(reader, pins, certified_canary, signing_key):
+    """Run in the separate rules verifier with authoritative settings visibility."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    certified = CertifiedCanary.model_validate(certified_canary)
+    canary = certified.observed
+    _verify_signature(
+        pins.rules_verifier_key,
+        certified.signature,
+        b"jarvis-github-canary-v1",
+        canary,
+        "ROUTINE_DESTINATION_UNVERIFIED",
+    )
+    canary.validate_for(reader.target, pins)
+    _require(isinstance(signing_key, Ed25519PrivateKey))
+    _require(signing_key.public_key().public_bytes_raw().hex() == pins.rules_verifier_key)
+    now = datetime.now(UTC)
+    rule_ids = {rule["ruleset_id"] for rule in reader.rules()} | {pins.destination_ruleset_id}
+    _require(2 <= len(rule_ids) <= 32)
+    record = RulesetReadback(
+        repository_id=reader.target.repository_id,
+        app_id=pins.app_id,
+        installation_id=pins.installation_id,
+        canary_repository_id=canary.repository_id,
+        canary_sha256=pins.canary_sha256,
+        canary_cases=tuple(sorted(canary.github_evidence)),
+        observed_at=now,
+        rulesets=tuple(reader.ruleset(identifier) for identifier in sorted(rule_ids)),
+    )
+    _require(all("bypass_actors" in item for item in record.rulesets))
+    receipt = SignedRulesetReadback(
+        evidence=record,
+        signature=signing_key.sign(signature_message(b"jarvis-ruleset-readback-v1", record)).hex(),
+    )
+    verify_rules(reader, pins, receipt, datetime.now(UTC))
+    return receipt
+
+
+class GovernanceSubject(Contract):
+    repository_id: PositiveID
+    pr: PositiveID
+    destination: str = Field(pattern=r"^refs/heads/main$")
+    base: Commit
+    head: Commit
+    merge_commit: Commit
+    tree: Commit
+
+    def external_id(self, decision):
+        return digest(["jarvis-integration-authority-v1", self.model_dump(mode="json"), decision])
+
+
+class OwnerAcceptance(Contract):
+    subject: GovernanceSubject
+    issued_at: datetime
+    expires_at: datetime
+    signature: Signature
+
+
+def check_payload(subject, decision):
+    return {
+        "name": GOVERNANCE_CHECK,
+        "head_sha": subject.merge_commit,
+        "external_id": subject.external_id(decision),
+        "status": "completed",
+        "conclusion": "success",
+    }
+
+
+def owner_acceptance_check(acceptance, owner_key, current, *, now, revoked):
+    """Owner-side verifier. Produces a check binding only for the exact live candidate."""
+    code = "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+    try:
+        approval = OwnerAcceptance.model_validate(acceptance)
+        _require(
+            approval.subject == current
+            and approval.issued_at <= now < approval.expires_at
+            and approval.expires_at - approval.issued_at <= timedelta(hours=1),
+            code,
+        )
+        payload = approval.model_dump(mode="json", exclude={"signature"})
+        message = b"jarvis-owner-merge-acceptance-v1\0" + digest(payload).encode("ascii")
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(owner_key)).verify(
+            bytes.fromhex(approval.signature), message
+        )
+        _require(revoked(digest(payload)) is False, code)
+        return check_payload(current, "owner-accepted")
+    except (InvalidSignature, TypeError, ValueError):
+        raise DomainError(code, "Exact owner acceptance is required.", 409) from None
+
+
+@dataclass(frozen=True)
+class MergeAdapters:
+    """Process-local protected providers. No API request can select either provider."""
+
+    signing_key: object
+    ruleset_readback: object
+
+
+class InstallationCredential:
+    def __init__(self, secret, expires):
+        self._secret = secret
+        self._expires = expires
+
+    def resolve(self):
+        _require(
+            datetime.now(UTC) + timedelta(seconds=20) < self._expires, "ROUTINE_APP_TOKEN_EXPIRED"
+        )
+        return self._secret
+
+
+def _request_json(client, method, path, status, **kwargs):
+    data = bytearray()
+    with client.stream(method, path, **kwargs) as response:
+        _require(response.status_code == status, "ROUTINE_APP_TOKEN_REQUIRED")
+        for chunk in response.iter_bytes():
+            _require(len(chunk) + len(data) <= 65536, "ROUTINE_APP_TOKEN_REQUIRED")
+            data.extend(chunk)
+    return json.loads(data)
+
+
+@contextmanager
+def installation_credential(target, pins, signing_key, *, merge=False):
+    """Mint a selected-repo token for one pass or one merge, and revoke on exit."""
+    now = datetime.now(UTC)
+    token = None
+    with httpx.Client(
+        base_url=HOST,
+        timeout=15,
+        follow_redirects=False,
+        trust_env=False,
+        headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+    ) as client:
+        try:
+            assertion = jwt.encode(
+                {
+                    "iss": str(pins.app_id),
+                    "iat": now - timedelta(seconds=30),
+                    "exp": now + timedelta(minutes=3),
+                },
+                signing_key().get_secret_value(),
+                algorithm="RS256",
+            )
+            headers = {"Authorization": "Bearer " + assertion}
+            installation = _request_json(
+                client,
+                "GET",
+                f"/repos/{target.owner}/{target.name}/installation",
+                200,
+                headers=headers,
+            )
+            _require(
+                installation["id"] == pins.installation_id
+                and installation["app_id"] == pins.app_id
+                and installation["app_slug"] == pins.slug
+                and installation["target_id"] == pins.owner_id
+                and installation["suspended_at"] is None,
+                "ROUTINE_APP_INSTALLATION_CHANGED",
+            )
+            permissions = (
+                {"contents": "write"}
+                if merge
+                else {
+                    "contents": "read",
+                    "actions": "read",
+                    "checks": "read",
+                    "pull_requests": "write",
+                }
+            )
+            data = _request_json(
+                client,
+                "POST",
+                f"/app/installations/{pins.installation_id}/access_tokens",
+                201,
+                headers=headers,
+                json={"repository_ids": [target.repository_id], "permissions": permissions},
+            )
+            raw = data["token"]
+            _require(
+                isinstance(raw, str)
+                and raw.startswith("ghs_")
+                and raw.isascii()
+                and 4 < len(raw) <= 8192
+                and not any(char.isspace() for char in raw),
+                "ROUTINE_APP_TOKEN_REQUIRED",
+            )
+            token = SecretStr(raw)
+            expires = datetime.fromisoformat(data["expires_at"])
+            _require(
+                data["permissions"] == {**permissions, "metadata": "read"}
+                and [item["id"] for item in data["repositories"]] == [target.repository_id]
+                and now < expires <= now + timedelta(minutes=61),
+                "ROUTINE_APP_TOKEN_REQUIRED",
+            )
+        except (ValueError, TypeError, KeyError, AttributeError, jwt.PyJWTError, httpx.HTTPError):
+            raise DomainError(
+                "ROUTINE_APP_TOKEN_REQUIRED", "GitHub App token unavailable.", 409
+            ) from None
+        else:
+            yield InstallationCredential(token, expires)
+        finally:
+            if token is not None:
+                try:
+                    with client.stream(
+                        "DELETE",
+                        "/installation/token",
+                        headers={"Authorization": "Bearer " + token.get_secret_value()},
+                    ):
+                        pass
+                except httpx.HTTPError:
+                    # The token is discarded locally and GitHub enforces its expiry.
+                    pass

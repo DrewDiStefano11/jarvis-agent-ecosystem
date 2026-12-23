@@ -107,6 +107,7 @@ def create_backup(
     config: SupervisorConfig,
     *,
     cancel_requested: Callable[[], bool] | None = None,
+    preserve_existing: bool = False,
 ) -> dict[str, Any]:
     if not verified_runtime_home(config.runtime_home, config.repository):
         raise BackupError("refusing backup outside the verified supervisor runtime home")
@@ -114,7 +115,9 @@ def create_backup(
     if not lock.acquire():
         raise BackupError("another SQLite backup is already running")
     try:
-        return _create_backup(config, cancel_requested=cancel_requested)
+        return _create_backup(
+            config, cancel_requested=cancel_requested, preserve_existing=preserve_existing
+        )
     finally:
         lock.release()
 
@@ -123,6 +126,7 @@ def _create_backup(
     config: SupervisorConfig,
     *,
     cancel_requested: Callable[[], bool] | None = None,
+    preserve_existing: bool = False,
 ) -> dict[str, Any]:
     if not config.database_path.is_file():
         raise BackupError(f"database does not exist: {config.database_path}")
@@ -183,7 +187,7 @@ def _create_backup(
         _raise_if_cancelled(cancel_requested)
         atomic_write_json(final_path.with_suffix(".json"), manifest)
         os.replace(partial_path, final_path)
-        removed = prune_backups(config)
+        removed = [] if preserve_existing else prune_backups(config)
         manifest["retentionRemoved"] = [item.name for item in removed]
         atomic_write_json(config.runtime_home / "last-backup.json", manifest)
         return manifest

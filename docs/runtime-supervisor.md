@@ -40,6 +40,14 @@ PID to be terminated. Lock, state, and stop-request files stay in a repository-k
 directory under local application data even when the configurable runtime home changes, so operator
 commands cannot lose or duplicate a running installation.
 
+A Windows boot task can run in session 0 while the operator uses an interactive desktop.
+If Windows denies a limited process handle, the supervisor reads one local Windows
+[Process performance snapshot](https://learn.microsoft.com/windows/win32/perfctrs/retrieving-counter-data).
+It matches the PID and raw creation time at 100-nanosecond precision in the same live
+instance and verifies the time base against its own direct process creation time.
+Missing counters, conflicting entries or a timestamp mismatch leave ownership stale.
+This check requires no elevation or permission changes and does not grant process control.
+
 Health probes verify that the listening socket belongs to the managed process or its live direct
 child, accommodating the Windows virtual-environment Python launcher. When Windows attributes
 only a bound socket to the process, the supervisor opens a short connection to the configured

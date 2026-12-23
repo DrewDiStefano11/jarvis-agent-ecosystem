@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import signal
 import sys
+from dataclasses import dataclass
 from hashlib import sha256
 
 from sqlalchemy.exc import OperationalError
@@ -94,6 +95,9 @@ def _install_stop_handlers(loop, stop: asyncio.Event) -> None:
 async def _worker_loop(app, service, worker, stop):
     settings = app.state.settings
     while not stop.is_set():
+        guard = getattr(app.state, "standing_worker_guard", None)
+        if guard is not None:
+            guard()
         try:
             app.state.task_leases.heartbeat_worker(worker.id)
         except OperationalError as exc:
@@ -122,7 +126,88 @@ def _slot_instance(instance, index):
     return "autonomous-slot-" + sha256(f"{instance}:{index}".encode()).hexdigest()
 
 
-async def run() -> None:
+@dataclass(frozen=True)
+class InstalledWorker:
+    """Process-local dependencies from the trusted launcher, never user settings."""
+
+    receipt_verifier: object
+    verified_boundary_guard: object
+    target: object | None = None
+    publisher_ids: tuple[int, ...] = ()
+    hosted_ci_guard: object | None = None
+
+
+def _install_worker(app, installation):
+    from app.development_agent.native_validation import configure_commit_validation
+    from app.development_validation.evidence import ReceiptVerifier
+    from app.github_publication.deployment import configure
+    from app.github_publication.transport import RepositoryTarget
+    from app.github_publication.validation_consumer import require_guard
+    from app.operational_authorization import deny
+
+    unavailable = "STANDING_WORKER_INSTALLATION_REQUIRED"
+    if not getattr(app.state.settings, "operating_verifier_trust_json", None):
+        if installation is not None:
+            deny(unavailable)
+        return
+    auth = app.state.operating_authorization
+    trust = auth.trust()
+    if trust.standing is None and installation is None:
+        return
+    if (
+        trust.standing is None
+        or type(installation) is not InstalledWorker
+        or isinstance(installation.receipt_verifier, ReceiptVerifier)
+        or not callable(getattr(installation.receipt_verifier, "verify", None))
+        or app.state.settings.autonomous_worker_max_concurrency != 1
+    ):
+        deny(unavailable)
+
+    def current():
+        require_guard(installation.verified_boundary_guard, unavailable)
+        if auth.trust() != trust:
+            deny(unavailable)
+
+    current()
+    journal = configure_commit_validation(
+        app, receipt_verifier=installation.receipt_verifier, verified_boundary_guard=current
+    )
+    draft = trust.standing.draft_publication
+    target = installation.target
+    if draft is None:
+        if (
+            target is not None
+            or installation.publisher_ids
+            or installation.hosted_ci_guard is not None
+        ):
+            deny(unavailable)
+    else:
+        if (
+            type(target) is not RepositoryTarget
+            or target.repository_id != draft.repository_id
+            or target.base_branch != draft.base_branch
+            or not draft.branch_prefix.startswith(target.branch_prefix)
+            or not callable(installation.hosted_ci_guard)
+        ):
+            deny(unavailable)
+        service = configure(
+            app,
+            target=target,
+            publisher_ids=installation.publisher_ids,
+            credential_target="Jarvis/GitHub/standing-draft",
+            validation_service=journal,
+            verified_boundary_guard=current,
+            hosted_ci_guard=installation.hosted_ci_guard,
+            native_commit_validation_consumer=app.state.native_commit_validation_consumer,
+        )
+        if service.policy_digest != draft.publisher_policy_sha256:
+            deny(unavailable)
+    current()
+    auth.runtime_installation = (trust, installation.verified_boundary_guard)
+    app.state.standing_worker_guard = current
+
+
+async def run(*, installation: InstalledWorker | None = None) -> None:
     # The sidecar shares durable services with the API, but it is not an API
     # restart and must never run simulator crash-recovery initialization.
     app = _create_worker_app()
@@ -131,6 +216,7 @@ async def run() -> None:
     workers, jobs = [], []
     try:
         service.validate_enabled()
+        _install_worker(app, installation)
         concurrency = settings.autonomous_worker_max_concurrency
         if type(concurrency) is not int or not 1 <= concurrency <= 4:
             raise AutonomousWorkerError("AUTONOMOUS_WORKER_CONCURRENCY_INVALID")

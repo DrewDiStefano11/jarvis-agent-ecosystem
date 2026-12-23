@@ -6,7 +6,6 @@ from pathlib import Path
 from secrets import token_hex
 from uuid import uuid4
 
-from app.agent_runtime.authorization import RuntimeActorContext
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow
@@ -17,6 +16,7 @@ from app.models.workspace_creation import (
     WorkspaceCreationPlan,
     WorkspaceCreationRecord,
 )
+from app.operating_development import decision_sponsor
 from app.runtime_supervisor import windows_job
 from app.self_build import (
     atomic_directory,
@@ -197,9 +197,7 @@ class WorkspaceCreationService:
             fail(
                 "SELF_BUILD_APPROVAL_REQUIRED", "Current exact operator approval is required.", 403
             )
-        self.operator(
-            RuntimeActorContext(actor_id=event.actor, stable_key="persisted-operator"), row, session
-        )
+        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
         return row, plan, run.active_attempt_id
 
     def intent(self, row):
