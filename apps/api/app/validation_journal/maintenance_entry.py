@@ -203,6 +203,11 @@ def open_protected_runtime(profile, *, authority_check):
         private_acl(database, profile.database_owner)
         app = _open_runtime(profile)
         stack.callback(app.state.engine.dispose)
+        trust = profile.operating_verifier_trust
+        if trust is not None and trust.standing is not None:
+            auth = app.state.operating_authorization
+            auth.runtime_installation = (trust, authority_check)
+            stack.callback(setattr, auth, "runtime_installation", None)
         authority_check()
         yield app
 

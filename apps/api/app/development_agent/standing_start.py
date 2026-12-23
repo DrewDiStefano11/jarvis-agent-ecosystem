@@ -42,7 +42,7 @@ def _eligible(worker, actor, worker_id, trust, task_id, session):
         or policy.maximum_active_tasks != 1
         or settings.autonomous_worker_actor_id != actor.actor_id
         or actor.actor_id != scope.runtime_actor_id
-        or auth.trust() != trust
+        or auth.require_installation() != trust
         or task is None
         or task.status not in {"queued", "in_progress"}
         or task.retry_count

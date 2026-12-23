@@ -118,6 +118,7 @@ def configure(c, *, attest=True, **updates):
     scope = StandingDevelopment.model_validate(scope.model_dump() | updates)
     c.trust = VerifierTrust.model_validate(c.trust.model_dump() | {"standing": scope})
     c.app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    c.authorization.runtime_installation = (c.trust, lambda: None)
     if attest:
         attest_review(c)
     return scope
@@ -675,3 +676,55 @@ def test_standing_routes_refuse_second_attempt_and_replaced_lease_before_first_g
                 json=payload.model_dump(mode="json"),
             )
             assert response.status_code == 403 and "STANDING_AUTHORITY_CHANGED" in response.text
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_shared_database_and_trust_cannot_delegate_runtime_installation(candidate):
+    from app.main import create_app
+
+    c = candidate
+    intent = start(c)
+    configure(c)
+    approval = c.authorization.issue_standing(c.worker, intent)
+    work, grant, _ = reserve(c, intent, approval)
+    preview = RuntimeGrantIntent.model_validate(work.model_dump(exclude={"runtime_grant_id"}))
+    renewal = RuntimeGrantRequest(
+        **preview.model_dump(),
+        previous_grant_id=grant.grant_id,
+        expected_grant_plan_sha256=grant.record.plan_sha256,
+    )
+    other = create_app(database_url=str(c.app.state.engine.url), recover_interrupted_workflow=False)
+    try:
+        settings = other.state.settings
+        settings.self_build_enabled = True
+        settings.self_build_repositories_json = c.app.state.settings.self_build_repositories_json
+        settings.operating_verifier_trust_json = c.trust.model_dump_json()
+        missing = other.state.operating_authorization
+        assert missing.trust() == c.trust
+        assert missing.runtime_installation is None
+        with missing.leases.session_factory() as session:
+            assert missing.approval_record(session, approval.policy_id) == approval
+            with pytest.raises(DomainError) as denial:
+                missing.current(session, approval.policy_id, datetime.now(UTC))
+            assert denial.value.code == "STANDING_INSTALLATION_REQUIRED"
+        with TestClient(other) as client:
+            for suffix, body in (
+                ("standing", intent),
+                ("standing/receipt", intent),
+                ("preview", preview),
+                ("grants", renewal),
+            ):
+                response = client.post(
+                    "/api/operating-runtime/" + suffix,
+                    headers={"X-Jarvis-Actor-Id": c.worker.actor_id},
+                    json=body.model_dump(mode="json"),
+                )
+                assert (
+                    response.status_code == 403
+                    and "STANDING_INSTALLATION_REQUIRED" in response.text
+                ), response.text
+        with pytest.raises(DomainError) as denied:
+            other.state.self_build_workspace_service.reserve_under_policy(c.worker, work)
+        assert denied.value.code == "STANDING_INSTALLATION_REQUIRED"
+    finally:
+        other.state.engine.dispose()

@@ -10,6 +10,7 @@ import httpx
 
 from app.core.errors import DomainError
 from app.github_publication.reviewer_app import ReviewerApp
+from app.github_publication.validation_consumer import require_guard
 from app.github_publication.windows_credential_reader import CredentialBroker
 
 
@@ -105,7 +106,7 @@ class GitHubReader:
     def _get(self, suffix, *, params=None):
         return self._request("GET", self._prefix + suffix, params=params)
 
-    def _request(self, method, path, *, params=None, body=None):
+    def _request(self, method, path, *, params=None, body=None, before_send=None):
         try:
             token = self._broker.resolve()
             raw_token = token.get_secret_value()
@@ -119,6 +120,8 @@ class GitHubReader:
             raise DomainError(
                 "GITHUB_CREDENTIAL_UNAVAILABLE", "Operator credential unavailable.", 503
             ) from None
+        if before_send is not None:
+            require_guard(before_send, "GITHUB_REQUEST_AUTHORITY_CHANGED")
         try:
             with self._client.stream(
                 method,

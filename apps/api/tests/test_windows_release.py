@@ -36,6 +36,8 @@ def status(config, sha):
         ownership="running",
         supervisorState="running",
         instanceId="owned-1",
+        pid=101,
+        processIdentity="windows-filetime:501",
         repository=str(config.repository),
         runtimeHome=str(config.runtime_home),
         updatedAt=datetime.now(UTC).isoformat(),
@@ -72,11 +74,14 @@ def service(installed, monkeypatch, tmp_path):
     monkeypatch.setattr(rw, "load_recorded_status", lambda _: dict(payload))
     monkeypatch.setattr(rw, "probe_http", lambda *a, **k: HealthResult(True, "healthy"))
     log = []
-    monkeypatch.setattr(
-        rw.WindowsServices,
-        "task",
-        lambda self, *, start=False, before_effect=None: log.append(start),
-    )
+
+    def task(self, *, start=False, before_effect=None, inspect_pid=None):
+        log.append(start)
+        if start or inspect_pid:
+            return (b"a" * 32, 100, "windows-filetime:500")
+
+    monkeypatch.setattr(rw.WindowsServices, "task", task)
+    monkeypatch.setattr(rw, "process_identity", lambda pid: f"windows-filetime:{pid + 400}")
     monkeypatch.setattr(rw, "sleep", lambda _: None)
     return rw.WindowsServices(config, pins), candidate, payload, log
 
@@ -214,7 +219,7 @@ def test_revocation_after_readback_prevents_stop_and_checkout(service, monkeypat
 
 
 @pytest.mark.parametrize("allowed", [True, False])
-def test_registered_start_needs_live_permission_after_task_readback(tmp_path, allowed):
+def test_registered_start_needs_live_permission_after_task_readback(tmp_path, allowed, monkeypatch):
     import sys
 
     ready = tmp_path / "checked"
@@ -225,7 +230,8 @@ def test_registered_start_needs_live_permission_after_task_readback(tmp_path, al
         "-c",
         "import sys\nfrom pathlib import Path\n"
         "Path(sys.argv[1]).touch()\nprint('READY', flush=True)\n"
-        "if sys.stdin.readline().strip() == 'START': Path(sys.argv[2]).touch()",
+        "if sys.stdin.readline().strip() == 'START': Path(sys.argv[2]).touch()\n"
+        "print('a'*32, 100)",
         str(ready),
         str(started),
     ]
@@ -236,7 +242,14 @@ def test_registered_start_needs_live_permission_after_task_readback(tmp_path, al
             raise DomainError("REVOKED", "revoked", 409)
 
     if allowed:
-        rw._start_after_readback(command, {}, guard)
+        monkeypatch.setattr(
+            rw, "process_identity", lambda pid: "windows-filetime:234567890123456789"
+        )
+        assert rw._start_after_readback(command, {}, guard) == (
+            b"a" * 32,
+            100,
+            "windows-filetime:234567890123456789",
+        )
     else:
         with pytest.raises(DomainError, match="revoked"):
             rw._start_after_readback(command, {}, guard)
@@ -269,3 +282,52 @@ def test_service_replacement_during_final_probe_is_rejected_by_last_read(service
     server.confirm(candidate.code.base_sha)
     with pytest.raises(DomainError):
         server.confirm(candidate.code.base_sha, probe=False)
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [b"", b"0" * 32 + b" 3\n", b"a" * 32 + b" 0\n", b"a" * 32 + b" 2\nextra", b"a" * 32 + b" 2\n"],
+)
+def test_rejects_missing_malformed_and_preexisting_invocations(receipt, monkeypatch):
+    monkeypatch.setattr(rw, "process_identity", lambda pid: "windows-filetime:499")
+    with pytest.raises(DomainError):
+        rw._invocation(receipt, earliest=500)
+
+
+def test_cli_daemon_cannot_be_first_or_replacement_owner(service, monkeypatch):
+    server, candidate, payload, _ = service
+    base = candidate.code.base_sha
+    readback = None
+
+    def task(*, start=False, before_effect=None, inspect_pid=None):
+        return readback if inspect_pid else None
+
+    monkeypatch.setattr(server, "task", task)
+    with pytest.raises(DomainError):
+        server.health(base)
+    assert server.owned is None
+    server.starting = base
+    server.invocation = (b"a" * 32, 100, "windows-filetime:500")
+    observed = []
+    for invalid in [
+        None,
+        (b"b" * 32, 100, "windows-filetime:500"),
+        (b"a" * 32, 100, "windows-filetime:501"),
+        (b"a" * 32, 99, "windows-filetime:499"),
+    ]:
+        readback = invalid
+        with pytest.raises(DomainError):
+            server.health(base, observed=observed.append)
+        assert observed == [] and server.owned is None
+    readback = server.invocation
+    server.health(base, observed=observed.append)
+    assert observed == ["owned-1"]
+    readback = None
+    with pytest.raises(DomainError):
+        server.confirm(base)
+    with pytest.raises(DomainError):
+        server.stop(candidate, before_effect=lambda: pytest.fail("foreign process"))
+    assert not server.config.stop_request_path.exists()
+    payload.update(pid=102, processIdentity="windows-filetime:502")
+    with pytest.raises(DomainError):
+        server.confirm(base, probe=False)

@@ -217,7 +217,12 @@ def _ci(reader, scope, number, branch, code, *, merged=None):
 
 
 def _reviews(reader, scope, number, code, risk):
-    first = reader.target.reviewer_app
+    return confirmed_reviews(reader.target, scope, number, code, risk, reader.reviews(number))
+
+
+def confirmed_reviews(target, scope, number, code, risk, reviews):
+    """Offline check of the exact approvals selected from one remote response."""
+    first = target.reviewer_app
     require(first is not None, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
     apps = [first]
     if risk == Risk.MODERATE:
@@ -232,7 +237,6 @@ def _reviews(reader, scope, number, code, risk):
             "ROUTINE_SECOND_REVIEW_REQUIRED",
         )
         apps.append(second)
-    reviews = reader.reviews(number)
     confirmed = []
     for app in apps:
         require(app.bot_id not in (*scope.publisher_ids, scope.integrator_id))
@@ -244,7 +248,7 @@ def _reviews(reader, scope, number, code, risk):
         require(matches, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
         latest = max(matches, key=lambda item: item["id"])
         require(
-            app.confirms(reader.target, number, code.base_sha, code.head_sha, latest),
+            app.confirms(target, number, code.base_sha, code.head_sha, latest),
             "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
         )
         confirmed.append(latest["id"])
@@ -362,6 +366,7 @@ class RoutineIntegrator:
             response = reader._request(
                 "POST",
                 "/graphql",
+                before_send=lambda: claim("ready", evidence, before_send=True),
                 body={
                     "query": "mutation($id: ID!, $request: String!) { markPullRequestReadyForReview(input:{pullRequestId:$id, clientMutationId:$request}) { clientMutationId pullRequest { id number isDraft headRefOid baseRefOid } } }",
                     "variables": {"id": pr["node_id"], "request": request_id},
@@ -389,8 +394,10 @@ class RoutineIntegrator:
         require(revalidate() == code)
         _strict(reader)
         require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
+        reviews = reader.reviews(number)
         require(
-            _reviews(reader, scope, number, code, risk) == evidence["review_ids"],
+            confirmed_reviews(reader.target, scope, number, code, risk, reviews)
+            == evidence["review_ids"],
             "ROUTINE_REVIEWS_CHANGED",
         )
         final = self._current(number, branch, code)
@@ -402,12 +409,14 @@ class RoutineIntegrator:
             and final["merge_commit_sha"] == pr["merge_commit_sha"]
         )
         require(
-            claim("merge", evidence) == readiness_identity(evidence), "ROUTINE_READINESS_REQUIRED"
+            claim("merge", evidence, reviews=reviews) == readiness_identity(evidence),
+            "ROUTINE_READINESS_REQUIRED",
         )
         target = reader.target
         result = reader._request(
             "PUT",
             f"/repos/{target.owner}/{target.name}/pulls/{number}/merge",
+            before_send=lambda: claim("merge", evidence, reviews=reviews, before_send=True),
             body={"sha": code.head_sha, "merge_method": "merge"},
         )
         require(result["merged"] is True)

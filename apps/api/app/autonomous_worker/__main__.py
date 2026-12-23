@@ -203,7 +203,7 @@ def _install_worker(app, installation):
         if service.policy_digest != draft.publisher_policy_sha256:
             deny(unavailable)
     current()
-    auth.worker_installation = (trust, installation.verified_boundary_guard)
+    auth.runtime_installation = (trust, installation.verified_boundary_guard)
     app.state.standing_worker_guard = current
 
 

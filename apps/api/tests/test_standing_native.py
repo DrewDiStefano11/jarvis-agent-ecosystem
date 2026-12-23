@@ -168,7 +168,7 @@ def test_revocation_between_inspection_and_creation_prevents_materialization(
         if not valid:
             raise DomainError("INSTALLATION_WITHDRAWN", "Installation withdrawn.", 403)
 
-    c.authorization.worker_installation = (c.trust, live)
+    c.authorization.runtime_installation = (c.trust, live)
 
     def stop_after_inspection(*args):
         nonlocal valid

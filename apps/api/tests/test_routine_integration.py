@@ -3,7 +3,7 @@
 import base64
 import time
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha1, sha256
 
 import pytest
@@ -224,6 +224,7 @@ class Provider:
     def _request(self, method, path, **kwargs):
         if method == "GET" and path == "/user":
             return {"id": 11}
+        kwargs.pop("before_send")()
         self.events.append((method, path, kwargs))
         if method == "POST":
             assert path == "/graphql"
@@ -249,7 +250,9 @@ class Provider:
         return {"merged": True, "sha": MERGED}
 
     def advance(self):
-        def claim(phase, evidence):
+        def claim(phase, evidence, *, reviews=(), before_send=False):
+            if before_send:
+                return
             self.claims.append((phase, evidence))
             return "ready-id" if phase == "ready" else readiness_identity(evidence)
 
@@ -310,7 +313,13 @@ def protected(tmp_path, repo, monkeypatch):
             service, repo.scope, installation_guard=lambda: None
         )
         host.authorized = lambda session, reference: approval
-        host._publication = lambda reference, reader: (snapshot, repo.code)
+        measurement = NS(finished_at=datetime.now(UTC))
+        validation = NS(
+            digest=snapshot.plan.validation_journal_digest,
+            intent=NS(plan=NS(code_state=repo.code)),
+            steps=(NS(receipt=NS(measurement=measurement)),),
+        )
+        host._publication = lambda reference, reader: (snapshot, validation)
         monkeypatch.setattr(
             app.state.agent_runtime_service, "authenticate_actor", lambda actor: actor
         )
@@ -342,6 +351,7 @@ def protected(tmp_path, repo, monkeypatch):
             event=event,
             cancel=cancel,
             integration=integration,
+            measurement=measurement,
         )
     finally:
         app.state.engine.dispose()
@@ -445,6 +455,134 @@ def test_rejection_during_final_remote_checks_blocks_write(protected, repo, phas
         is None
     )
     assert len(repo.events) == (0 if phase == "ready" else 1)
+
+
+def _advance_clock(monkeypatch, protected, fault):
+    from types import SimpleNamespace
+
+    from app.github_publication import reviewer_app
+
+    seconds = 61 if fault == "review" else 15
+    later = datetime.now(UTC) + timedelta(seconds=seconds)
+    monkeypatch.setattr(
+        protected.integration, "datetime", SimpleNamespace(now=lambda zone: later.astimezone(zone))
+    )
+    monkeypatch.setattr(reviewer_app, "time", SimpleNamespace(time=later.timestamp))
+
+
+@pytest.mark.parametrize(
+    "phase,fault", [("ready", "receipt"), ("merge", "receipt"), ("merge", "review")]
+)
+def test_expiry_on_final_provider_read_blocks_claim(protected, repo, phase, fault, monkeypatch):
+    p = protected
+    repo.pr.update(draft=True, mergeable_state="draft")
+    if phase == "merge":
+        p.host.advance(p.ref)
+        repo.pr.update(mergeable_state="clean")
+    if fault == "receipt":
+        p.measurement.finished_at -= timedelta(seconds=3590)
+    remote = repo._request
+    users = []
+
+    def read(method, path, **kwargs):
+        if path == "/user":
+            users.append(method)
+        return remote(method, path, **kwargs)
+
+    pull = repo.pull_request
+
+    def final_pull(number):
+        result = pull(number)
+        if len(users) == 2:
+            _advance_clock(monkeypatch, p, fault)
+        return result
+
+    repo._request = read
+    repo.pull_request = final_pull
+    with pytest.raises(DomainError) as held:
+        p.host.advance(p.ref)
+    assert held.value.code == (
+        "ROUTINE_VALIDATION_EXPIRED" if fault == "receipt" else "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+    )
+    assert len(users) == 2
+    assert (
+        p.event(p.integration.READY_CLAIM if phase == "ready" else p.integration.MERGE_CLAIM)
+        is None
+    )
+    assert len(repo.events) == (0 if phase == "ready" else 1)
+
+
+@pytest.mark.parametrize(
+    "phase,fault",
+    [
+        ("ready", "cancel"),
+        ("ready", "receipt"),
+        ("merge", "revoke"),
+        ("merge", "cancel"),
+        ("merge", "review"),
+    ],
+)
+def test_credential_resolution_after_claim_cannot_outlive_authority(
+    protected, repo, phase, fault, monkeypatch
+):
+    import httpx
+    from pydantic import SecretStr
+
+    from app.github_publication.transport import GitHubReader
+
+    p = protected
+    repo.pr.update(draft=True, mergeable_state="draft")
+    if phase == "merge":
+        p.host.advance(p.ref)
+        repo.pr.update(mergeable_state="clean")
+    if fault == "receipt":
+        p.measurement.finished_at -= timedelta(seconds=3590)
+    claim = p.integration.READY_CLAIM if phase == "ready" else p.integration.MERGE_CLAIM
+    resolved, sent = [], []
+
+    def revoked(session, ref):
+        raise DomainError("ROUTINE_AUTHORITY_CHANGED", "revoked", 409)
+
+    class Store:
+        def resolve(self):
+            resolved.append(p.event(claim))
+            if fault == "cancel":
+                p.cancel()
+            elif fault == "revoke":
+                p.host.authorized = revoked
+            else:
+                _advance_clock(monkeypatch, p, fault)
+            return SecretStr("fixture")
+
+    def transport(request):
+        sent.append(request.method)
+        return httpx.Response(200, json={})
+
+    reader = GitHubReader(repo.target, Store(), transport=httpx.MockTransport(transport))
+    original = repo._request
+
+    def request(method, path, **kwargs):
+        if method == "GET":
+            return original(method, path, **kwargs)
+        return reader._request(method, path, **kwargs)
+
+    repo._request = request
+    try:
+        with pytest.raises(DomainError) as held:
+            p.host.advance(p.ref)
+        assert (
+            held.value.code
+            == {
+                "cancel": "ROUTINE_HANDOFF_REQUIRED",
+                "revoke": "ROUTINE_AUTHORITY_CHANGED",
+                "receipt": "ROUTINE_VALIDATION_EXPIRED",
+                "review": "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+            }[fault]
+        )
+        assert len(resolved) == 1 and resolved[0] is not None
+        assert not sent
+    finally:
+        reader.close()
 
 
 def test_exact_low_risk_pr_uses_one_review_normal_merge_and_postmerge_tree(repo):
@@ -625,7 +763,7 @@ def test_fresh_validation_and_effect_claim_precede_the_only_write(repo, defect):
                 return repo.code.model_copy(update={"head_sha": MERGED})
         return repo.code
 
-    def claim(phase, evidence):
+    def claim(phase, evidence, *, reviews=()):
         assert phase == "merge"
         if defect in {"claimed", "authority_changed"}:
             raise DomainError("ROUTINE_CLAIM_CONFLICT", "blocked", 409)

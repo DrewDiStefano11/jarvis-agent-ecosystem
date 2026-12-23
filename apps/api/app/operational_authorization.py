@@ -68,7 +68,7 @@ class OperatingAuthorization:
     def __init__(self, app):
         self.app = app
         self.leases = app.state.task_leases
-        self.worker_installation = None
+        self.runtime_installation = None
 
     def trust(self):
         raw = self.app.state.settings.operating_verifier_trust_json
@@ -78,16 +78,22 @@ class OperatingAuthorization:
             trust = TypeAdapter(InstallationTrust).validate_json(raw)
         except ValidationError:
             deny("OPERATING_VERIFIER_TRUST_INVALID")
-        # The installed worker binds its own live guard. All native effect
+        # Each enrolled process binds its own live guard. All native effect
         # fences and renewal paths resolve trust again, including mid-poll.
-        if self.worker_installation is not None:
+        if self.runtime_installation is not None:
             from app.github_publication.validation_consumer import require_guard
 
-            expected, guard = self.worker_installation
+            expected, guard = self.runtime_installation
             require_guard(guard, "STANDING_WORKER_INSTALLATION_REQUIRED")
             if trust != expected:
                 deny("STANDING_AUTHORITY_CHANGED")
         return trust
+
+    def require_installation(self):
+        # Public verifier settings and a shared database are not runtime authority.
+        if self.runtime_installation is None:
+            deny("STANDING_INSTALLATION_REQUIRED")
+        return self.trust()
 
     @staticmethod
     def system(session, *, allow_stop=False):
@@ -169,6 +175,8 @@ class OperatingAuthorization:
         trust = self.trust()
         approval = self.approval_record(session, policy_id)
         policy = approval.policy
+        if policy.standing_evidence_sha256 is not None and self.runtime_installation is None:
+            deny("STANDING_INSTALLATION_REQUIRED")
         if not max(policy.starts_at, approval.approved_at) <= now < policy.expires_at:
             deny("OPERATING_POLICY_EXPIRED")
         if self.linked_event(session, approval, POLICY_REVOKED) is not None:

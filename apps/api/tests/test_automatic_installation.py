@@ -52,6 +52,7 @@ def machine(c, *, attest=True):
         standing=scope,
     )
     c.app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    c.authorization.runtime_installation = (c.trust, lambda: None)
     if attest:
         attest_review(c)
     report = dict(
@@ -309,6 +310,7 @@ def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate
     )
     sensor.trust = c.trust = sensor.trust.model_copy(update={"standing": scope})
     c.app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    c.authorization.runtime_installation = (c.trust, lambda: None)
     attest_review(c)
     approval = c.authorization.issue_standing(c.worker, start(c))
     ref = DraftReference(approval.policy_id, "jarvis-" + "1" * 32, "op-001")
@@ -348,6 +350,7 @@ def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate
         plan=SimpleNamespace(commit_sha=code.head_sha, approved_base_sha=code.base_sha),
     )
     integration._handoff = lambda session, actor, row, current: None
+    integration._fresh = lambda kind, evidence, current, validation, reviews: None
     claim.update(node_id="test-pr", repository_id=1234, integrator_id=3)
     with pytest.raises(DomainError):
         integration._event(ref, MERGE_CLAIM, claim, snapshot=snapshot)

@@ -23,7 +23,14 @@ from app.operating_draft_publication import DRAFT_DECISION, require_retained_pro
 from app.operating_standing import require_scope
 from app.operational_authorization import POLICY_REVOKED
 from app.routine_changes import routine_path
-from app.routine_integration import Result, RoutineIntegrator, _changes, readiness_identity, require
+from app.routine_integration import (
+    Result,
+    RoutineIntegrator,
+    _changes,
+    confirmed_reviews,
+    readiness_identity,
+    require,
+)
 from app.self_build.commit_journal import NativeCommitJournal
 from app.self_build.policy import digest
 from app.self_improvement.draft_capacity import settled_review_draft
@@ -228,7 +235,39 @@ class ProtectedIntegration:
             actor, plan, protected_state_reader=retained_state
         )
         require(checked.intent.plan.code_state == code, "ROUTINE_VALIDATED_BYTES_CHANGED")
-        return snapshot, checked.intent.plan.code_state
+        return snapshot, checked
+
+    def _fresh(self, kind, evidence, snapshot, validation, reviews):
+        # The remote reads run before acquiring the writer. Recheck the local
+        # proof and the already authenticated final journal immediately at claim.
+        require(
+            validation is not None and validation.digest == snapshot.plan.validation_journal_digest,
+            "ROUTINE_VALIDATION_CHANGED",
+        )
+        if kind == MERGE_CLAIM:
+            require(
+                confirmed_reviews(
+                    self.service.target,
+                    self.scope,
+                    evidence["pr"],
+                    validation.intent.plan.code_state,
+                    evidence["risk"],
+                    reviews,
+                )
+                == evidence["review_ids"],
+                "ROUTINE_REVIEWS_CHANGED",
+            )
+        now = datetime.now(UTC)
+        # Same inclusive one-hour window as ValidationJournalService.assess.
+        require(
+            validation.steps
+            and all(
+                step.receipt is not None
+                and timedelta(0) <= now - step.receipt.measurement.finished_at <= timedelta(hours=1)
+                for step in validation.steps
+            ),
+            "ROUTINE_VALIDATION_EXPIRED",
+        )
 
     def _ready_binding(self, approved, evidence):
         return {
@@ -265,12 +304,22 @@ class ProtectedIntegration:
         )
         return confirmed.id
 
-    def _event(self, ref, kind, evidence, *, snapshot=None):
+    def _event(
+        self, ref, kind, evidence, *, snapshot=None, validation=None, reviews=(), before_send=False
+    ):
         receipt = None
         with self.leases._write() as session:
             approved = self.authorized(session, ref)
             prior = self.auth.linked_event(session, approved, kind)
-            require(prior is None, "ROUTINE_RELEASE_CLAIMED")
+            if before_send:
+                require(
+                    kind in {READY_CLAIM, MERGE_CLAIM}
+                    and prior is not None
+                    and prior.event_session_id == self.auth.system(session).event_session_id,
+                    "ROUTINE_RELEASE_RECORD_INVALID",
+                )
+            else:
+                require(prior is None, "ROUTINE_RELEASE_CLAIMED")
             if kind in {READY_CLAIM, READY_CONFIRMED, MERGE_CLAIM}:
                 require(snapshot is not None, "ROUTINE_HANDOFF_REQUIRED")
                 actor = self.app.state.agent_runtime_service.authenticate_actor(
@@ -303,6 +352,13 @@ class ProtectedIntegration:
                         session, ref, approved, evidence
                     )
                     receipt = readiness_identity(evidence)
+                if kind in {READY_CLAIM, MERGE_CLAIM}:
+                    self._fresh(kind, evidence, snapshot, validation, reviews)
+            if before_send:
+                # Recheck the committed claim after credential resolution. Exit
+                # the local transaction before the transport is allowed to send.
+                require(self.evidence(prior, ref) == evidence, "ROUTINE_RELEASE_RECORD_INVALID")
+                return
             data = {**asdict(ref), "evidence": evidence, "at": datetime.now(UTC).isoformat()}
             event_id = self.auth.emit(
                 session,
@@ -382,21 +438,30 @@ class ProtectedIntegration:
         )
         try:
             engine = RoutineIntegrator(reader, self.scope)
-            snapshot, code = self._publication(ref, reader)
+            snapshot, validation = self._publication(ref, reader)
+            code = validation.intent.plan.code_state
 
             def revalidate():
-                checked, state = self._publication(ref, reader)
-                require(checked == snapshot, "ROUTINE_DRAFT_CHANGED")
-                return state
+                checked, current = self._publication(ref, reader)
+                require(checked == snapshot and current == validation, "ROUTINE_DRAFT_CHANGED")
+                return current.intent.plan.code_state
 
-            def acquire(phase, evidence):
+            def acquire(phase, evidence, *, reviews=(), before_send=False):
                 require_guard(self.service.hosted_ci_guard, "GITHUB_HOSTED_CI_COST_UNVERIFIED")
                 kind = {
                     "ready": READY_CLAIM,
                     "ready_confirmed": READY_CONFIRMED,
                     "merge": MERGE_CLAIM,
                 }[phase]
-                return self._event(ref, kind, evidence, snapshot=snapshot)
+                return self._event(
+                    ref,
+                    kind,
+                    evidence,
+                    snapshot=snapshot,
+                    validation=validation,
+                    reviews=reviews,
+                    before_send=before_send,
+                )
 
             if pending:
                 require(

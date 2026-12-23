@@ -242,7 +242,7 @@ def issue(authorization, actor, request):
     workspace = app.state.self_build_workspace_service
     with authorization.leases._write() as session:
         state = authorization.system(session)
-        trust = authorization.trust()
+        trust = authorization.require_installation()
         scope = trust.standing
         if scope is None or actor.actor_id != scope.runtime_actor_id:
             deny("STANDING_AUTHORITY_DISABLED")
