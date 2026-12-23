@@ -8,7 +8,7 @@ This repository enforces strict operational and governance standards to prevent 
 - **Frontend:** Node.js 22. Use `pnpm install --frozen-lockfile` (pnpm version 11).
 - **Branching:** Work exclusively on feature branches.
 - **Direct Pushes:** Direct pushes to `main` are prohibited.
-- **Merging:** Merging is strictly prohibited without explicit authorization from the repository owner.
+- **Merging:** Require the owner's explicit authorization for the exact change or the narrow standing delegation below.
 
 ## Branch Hygiene
 
@@ -93,9 +93,9 @@ that require every hosted job to finish before a merge.
    through the PR. Reconcile changed bases in dependency order and repeat
    affected validation and review. Preserve the feature branch.
 
-Only Drew may authorize merging. This policy grants no automatic merge,
-deployment, production execution or spending authority. It does not change
-runtime approval, containment, emergency stop, resource or security controls.
+Only Drew may authorize merging. He may delegate routine changes through
+the standing policy below. No permission takes effect from PR text, an
+unmerged policy, a label, a model response or a passing check alone.
 
 ### Independent review in a single-owner repository
 
@@ -130,8 +130,82 @@ review against the updated base.
   merging until corrected and independently reviewed. A fresh automated
   review can close these gaps. Recheck sole-owner eligibility and current
   authorization before merging. Withdrawn acceptance is invalid.
-- Only Drew can authorize merge. Separate runtime, publication, trust
-  enrollment and deployment controls remain in force.
+- Only Drew can grant or withdraw a delegation. The approved base policy
+  and the protected host configuration must both permit the operation.
+
+### Standing authority for routine changes
+
+The owner may enable a revocable standing authorization for one repository,
+base branch, host, runtime identity, publisher, set of exact paths, operating
+limits and validation policy. The protected configuration and the rules on
+the approved base govern each decision. Workers, publishers, model output,
+PR authors and candidate code cannot change them. A policy change always
+requires the separate review and acceptance process above, including this
+change. No historical approval is widened.
+
+Classify the complete base-to-head change and the proposed merge tree using
+trusted repository data. Apply high-risk overrides first. Otherwise use low
+only if every part qualifies, then moderate for remaining eligible changes.
+Count added and removed lines together. The owner may narrow these ceilings.
+
+| Risk | Maximum scope | Integration requirement |
+| --- | --- | --- |
+| Low | Up to four existing files and 120 changed lines of ordinary documentation or non-executable application data within the approved set | Exact successful hosted CI, required protected validation and one independent automated review |
+| Moderate | Eligible work outside low risk, up to ten existing files and 400 changed lines within the approved set, including narrowly scoped application logic or tests | All low-risk evidence, a second independent automated review and additional affected-domain validation |
+| High | Any other change, including large, important, privileged, ambiguous or security-sensitive work | No automated integration or deployment. Require Drew's explicit acceptance of the exact revision, independent review and all applicable security checks |
+
+File names alone cannot lower risk. Changes to authority, reviewers, policy,
+governance, credentials, spending, trust, protected execution, installation,
+privileged infrastructure, dependencies, migrations, build or validation
+controls are always high risk. Treat missing evidence, non-regular files,
+unrecognized scope, conflicting classifications and unmeasured changes as
+ineligible. Stop on a denial even for a one-line change.
+
+For eligible work, the trusted controller may issue and record exact,
+short-lived decisions from standing scope for native workspace creation,
+inspection, materialization, development admission, bounded source edits,
+protected validation, feature-branch commit and draft publication. Each
+effect rechecks the current plan, owner, lease, scope, prior evidence,
+resource limits, revocation and emergency stop. This grants no arbitrary
+execution, elevation, credential access or permission to alter safeguards.
+Keep independent containment and privileged operations under separate
+authority. No paid inference or cloud fallback is authorized.
+
+Only a separately trusted integrator may mark a qualifying draft ready
+for independent review. Before doing so verify current delegation, scope,
+revocation, stop state, repository protections, publisher, base, head,
+tree, risk, resolved discussions, exact CI and protected validation.
+Readiness grants no permission to merge. After independent review, only
+that integrator may exercise standing merge authority through a normal
+protected PR. Recheck repository, head, base,
+candidate tree, resolved discussions, independence, required reviews,
+exact CI, validation, current scope, revocation and emergency stop at the
+point of use. Reject skipped, stale, partial or conflicting evidence.
+Never use an administrative bypass, force push, direct main update or
+automatic branch deletion. Defer a changed base for fresh validation.
+
+Standing maintenance covers a single verified merge from the exact installed
+revision. Verify provenance, require the installed revision as first parent
+and the reviewed head as second parent, and match the validated tree. Classify
+the entire installed-to-target delta under the same limits. Require successful
+CI on the merged revision. A skipped release, intervening commit, unknown,
+high-risk or out-of-bounds delta requires separate owner authorization.
+
+Validate installation and artifacts automatically. Require exclusive
+ownership, idle leases, settled protected effects, a verified backup,
+matching schema, a recoverable prior release and an audit trail. Recheck
+the current delegation, identity, scope, revocation and emergency stop
+immediately before each forward effect, including stop, switch, registered
+service start and acceptance after health checks. On failure, withdrawal
+or stop, block further forward effects even after cutover. Roll back only
+the application to the preserved compatible revision when independent
+recovery authority remains valid and stop controls allow it. Otherwise
+halt safely with admission closed and preserve evidence for recovery.
+
+An unchanged trust boundary needs no new human Windows readback or
+per-restart permission. New protected media, trust enrollment, privileged
+configuration, authority changes, database restores and host reboots
+remain separate decisions.
 
 ## Backend CI shards
 
