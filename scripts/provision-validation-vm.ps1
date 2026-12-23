@@ -75,12 +75,14 @@ $existing = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -eq $plan.vmName
 $storageExists = Test-Path -LiteralPath $vmRoot -ErrorAction Stop
 if ($existing.Count -or $storageExists) {
     if (-not $Inspect) { throw 'Existing VM or storage requires reconciliation; run with -Inspect.' }
+    if ($existing.Count -gt 1) { throw 'ambiguous VM inventory' }
     $state = if ($existing.Count) { 'vm_present' } else { 'storage_only' }
     @{
         state = $state
+        vmState = if ($existing.Count) { [string]$existing[0].State } else { $null }
         storagePresent = $storageExists
         reconciliationRequired = $true
-        executionEnabled = $false
+        executionEnabled = $null
     } | ConvertTo-Json -Compress
     return
 }
@@ -89,11 +91,11 @@ if ($freeMemory -lt ([long]$plan.memoryBytes + 536870912)) { throw 'insufficient
 if ((Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors -lt $plan.cpuCount) { throw 'insufficient CPU' }
 $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($plan.storageRoot))
 if ($volume.AvailableFreeSpace -lt ([long]$plan.diskBytes + 1073741824)) { throw 'insufficient current disk space' }
-$base = Get-VHD -Path $plan.imagePath
-if ($base.Size -gt $plan.diskBytes -or $base.ParentPath) { throw 'unsupported parent disk' }
 $image = [IO.File]::Open($plan.imagePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try {
     if ($image.Length -gt 68719476736) { throw 'image size limit' }
+    $base = Get-VHD -Path $plan.imagePath
+    if ($base.Size -gt $plan.diskBytes -or $base.ParentPath) { throw 'unsupported parent disk' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $actualHash = ([BitConverter]::ToString($sha.ComputeHash($image))).Replace('-','').ToLowerInvariant() }
     finally { $sha.Dispose() }
@@ -101,6 +103,7 @@ try {
     if ($Inspect) {
         @{
             state = 'prerequisites_verified'
+            vmState = $null
             storagePresent = $false
             reconciliationRequired = $false
             executionEnabled = $false

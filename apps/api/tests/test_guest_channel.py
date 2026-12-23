@@ -75,7 +75,9 @@ def test_provisioning_inspection_is_read_only(tmp_path, monkeypatch, has_vm, has
         function Get-Service($Name) { @{ Status = 'Running' } }
         function Get-VM {
             [CmdletBinding()] param()
-            if ($env:JARVIS_TEST_VM_NAME) { @{ Name = $env:JARVIS_TEST_VM_NAME } }
+            if ($env:JARVIS_TEST_VM_NAME) {
+                @{ Name = $env:JARVIS_TEST_VM_NAME; State = 'Running' }
+            }
         }
         function Get-CimInstance($Name) {
             @{ FreePhysicalMemory = 8388608; NumberOfLogicalProcessors = 4 }
@@ -98,9 +100,10 @@ def test_provisioning_inspection_is_read_only(tmp_path, monkeypatch, has_vm, has
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == {
             "state": state,
+            "vmState": "Running" if has_vm else None,
             "storagePresent": has_storage,
             "reconciliationRequired": has_vm or has_storage,
-            "executionEnabled": False,
+            "executionEnabled": None if has_vm or has_storage else False,
         }
         assert (tmp_path / vm_name).exists() is has_storage
 

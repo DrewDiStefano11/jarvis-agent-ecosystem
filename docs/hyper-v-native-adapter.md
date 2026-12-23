@@ -56,9 +56,14 @@ Run the same script with `-PlanPath $planPath -ExpectedPlanSha256 $planSha256 -I
 to classify the host before provisioning or after an interruption. A clean result
 (`prerequisites_verified`) verifies current capacity and the parent image bytes.
 `vm_present` and `storage_only` report inventory for protected reconciliation.
+`vmState` reports the observed state when a VM is present. An existing
+installation has an unknown `executionEnabled` value until independently verified.
 For either existing state, use the original plan and enrollment records to
 independently verify ownership, disk chain and containment before resuming.
-Inspection can be repeated and leaves execution disabled in all three states.
+Inspection can be repeated without changing the VM or its execution authorization.
+The provisioner remains part of the enrollment's pinned evidence. Preserve its
+original bytes in any existing registry and use the independently authorized
+enrollment procedure when creating a new registry.
 
 The operator must supply an already licensed, offline-prepared image with pinned
 dependencies, no personal/host credentials, no signing key and a restricted test
