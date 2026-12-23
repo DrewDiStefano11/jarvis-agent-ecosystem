@@ -599,6 +599,83 @@ async def test_connection_test_saves_only_after_authenticated_catalog(profile_ap
     assert calls == ["GET", "GET", "GET", "GET"]
 
 
+def test_saved_retest_sends_one_planning_case_on_an_activated_route(profile_app, monkeypatch):
+    import asyncio
+    from hashlib import sha256
+
+    import httpx
+
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.provider_configuration import OnboardProvider
+    from app.provider_configuration.onboarding import onboarding_status, tick_provider_onboarding
+    from tests.test_free_ai_capacity import allowance
+
+    app, actor = profile_app
+    saved = save_with_intercepted_acceptance(
+        app.state.provider_configuration_service,
+        actor,
+        draft(
+            enabled=True,
+            allowance=allowance(
+                models={"vendor/model"}, credential_fingerprint=sha256(SECRET.encode()).hexdigest()
+            ),
+        ),
+    )
+    monkeypatch.setenv("JARVIS_MODEL_EXECUTION_MODE", "free_only")
+    monkeypatch.setenv("JARVIS_MODEL_VERIFIED_CLOUD_ENABLED", "true")
+    reopened = create_app(database_url=app.state.settings.database_url)
+    service = reopened.state.provider_configuration_service
+    sent = []
+
+    def respond(request):
+        sent.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "vendor/model"}]})
+        body = json.loads(request.content)
+        assert body["model"] == "vendor/model" and "tools" not in body
+        assert body["max_completion_tokens"] == 512
+        return httpx.Response(
+            200,
+            json={
+                "model": "vendor/model",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"steps":["backup","migrate","deploy","verify"],"on_failed_verification":"stop_and_restore"}',
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 23, "total_tokens": 143},
+            },
+        )
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            base_url="https://api.groq.com/openai/v1/", transport=httpx.MockTransport(respond)
+        ) as client:
+            monkeypatch.setattr(
+                OpenAICompatibleProvider, "_client_or_new", lambda self: (client, False)
+            )
+            service.onboard(
+                actor,
+                OnboardProvider(integration="groq", expected_revision=saved.revision),
+                retest=True,
+            )
+            await tick_provider_onboarding(service, client=client)
+            await tick_provider_onboarding(service, client=client)
+
+    try:
+        asyncio.run(exercise())
+        outcome = onboarding_status(service, actor, [saved])["groq"].live_test
+        assert outcome.status == "passed", outcome
+        assert outcome.planning_passed and outcome.output_tokens == 23
+        assert SECRET not in outcome.model_dump_json()
+        assert sent == [("GET", "/openai/v1/models"), ("POST", "/openai/v1/chat/completions")]
+    finally:
+        reopened.state.engine.dispose()
+
+
 def test_model_operator_setup_is_narrow_idempotent_and_never_reactivates(profile_app):
     from app.provider_configuration.provisioning import configure_model_operator
 
@@ -680,13 +757,13 @@ def test_aggregate_startup_bounds_reject_a_save_without_losing_prior_profiles(
             "gemini",
             "gemini-fixture",
             "models/gemini-fixture",
-            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
         ),
         (
             "gemini",
             "models/gemini-fixture",
             "models/gemini-fixture",
-            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
         ),
     ],
 )
@@ -707,6 +784,17 @@ async def test_metadata_check_is_audited_bounded_and_does_not_activate(
 
     def respond(request):
         calls.append((request.method, str(request.url)))
+        if integration == "gemini":
+            assert request.headers["x-goog-api-key"] == SECRET
+            assert "Authorization" not in request.headers
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": catalog_id, "supportedGenerationMethods": ["generateContent"]}
+                    ]
+                },
+            )
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
         return httpx.Response(200, json={"data": [{"id": catalog_id}]})
 
@@ -730,6 +818,39 @@ async def test_metadata_check_is_audited_bounded_and_does_not_activate(
         ).all()
         assert len(audit) == 2
         assert SECRET not in str([event.payload for event in audit])
+
+
+async def test_catalog_followup_uses_fixed_cohere_endpoint_and_encoded_cursor(profile_app):
+    import httpx
+
+    from app.provider_configuration.metadata import check_profile_metadata
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    service.save(actor, draft(provider_name="cohere", integration="cohere"))
+    cursors = []
+
+    def respond(request):
+        assert request.url.host == "api.cohere.com" and request.url.path == "/v1/models"
+        assert request.url.params["endpoint"] == "chat"
+        assert request.headers["Authorization"] == f"Bearer {SECRET}"
+        cursor = request.url.params.get("page_token")
+        cursors.append(cursor)
+        payload = (
+            {
+                "models": [{"name": "vendor/first"}, {"name": "legacy (retired)"}],
+                "next_page_token": "next+/&=",
+            }
+            if cursor is None
+            else {"models": [{"name": "vendor/model"}]}
+        )
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await check_profile_metadata(service, actor, "cohere", 1, client=client)
+    assert cursors == [None, "next+/&="]
+    assert result.models == ["vendor/first", "vendor/model"]
+    assert result.catalog_complete and result.model_count == 2
 
 
 @pytest.mark.parametrize(
@@ -1250,7 +1371,7 @@ def test_all_hosted_credentials_coexist_and_remain_ineligible(profile_app):
             {"data": [{"id": "vendor/model"}]},
             200,
             "catalog_confirmed",
-            True,
+            None,
         ),
         (
             "siliconflow",
@@ -1349,7 +1470,7 @@ async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
             assert request.url.path == "/v1/models"
         assert request.headers.get("Authorization") == (
             None
-            if integration in {"kilo", "aionlabs", "aihubmix", "nvidia_nim", "typhoon"}
+            if integration in {"kilo", "aionlabs", "aihubmix", "nvidia_nim", "typhoon", "novita"}
             else f"Bearer {key}"
         )
         return httpx.Response(status, json=payload)

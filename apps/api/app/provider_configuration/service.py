@@ -196,7 +196,9 @@ class ProviderConfigurationService:
                 or (retest and job.status not in {"queued", "discovering"})
                 or (job.status == "blocked" and job.blocker == "permission_revoked")
             ):
-                queue_discovery(self, session, row, actor.actor_id, datetime.now(UTC))
+                queue_discovery(
+                    self, session, row, actor.actor_id, datetime.now(UTC), retest=retest
+                )
             result = self.view(row, configuration)
         self.app.state.repository.refresh_event_cursor()
         return result

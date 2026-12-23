@@ -86,6 +86,34 @@ describe('AI provider configuration', () => {
     expect(screen.getByText('No live provider profiles configured yet')).toBeInTheDocument()
   })
 
+  it('shows a persisted live planning observation in the existing inspector', () => {
+    const profile = {
+      provider_name: 'groq', integration: 'groq', selected_model: 'fixture-model',
+      priority: 50, model_assignments: {}, enabled: true, revision: 1,
+      credential_configured: true, state: 'configured',
+    }
+    const live_test = {
+      status: 'passed', planning_passed: true, prompt: 'Synthetic planning prompt',
+      response: 'Sanitized planning response', latency_ms: 240,
+      input_tokens: 120, output_tokens: 23, last_successful_at: '2026-12-23T15:00:00Z',
+    }
+    vi.mocked(useAppStore).mockReturnValue({
+      providers: { ...providers, data: {
+        ...providers.data,
+        profiles: [profile],
+        onboarding: { groq: { status: 'checked', live_test } },
+      } },
+      runtime: { actorId: 'model-operator' },
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<Models />)
+    fireEvent.click(screen.getByRole('button', { name: 'Routing & Capacity' }))
+    const inspector = within(screen.getByRole('complementary', { name: 'Provider and quota inspector' }))
+    expect(inspector.getByText('240 ms')).toBeInTheDocument()
+    expect(inspector.getByText('143')).toBeInTheDocument()
+    fireEvent.click(inspector.getByText('Latest live test · passed'))
+    expect(inspector.getByText('Sanitized planning response')).toBeInTheDocument()
+  })
+
   it('attributes recent manual observations only to the exact provider and model', () => {
     const profile = {
       provider_name: 'primary', integration: 'groq', selected_model: 'model-a',

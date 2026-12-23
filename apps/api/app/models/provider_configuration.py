@@ -195,6 +195,8 @@ class ProviderMetadataView(BaseModel):
     ]
     exact_model_available: bool | None = None
     latency_ms: int | None = Field(default=None, ge=0)
+    model_count: int | None = Field(default=None, ge=0, le=6144)
+    catalog_complete: bool | None = None
     models: list[str] = Field(default_factory=list, max_length=256)
     credential_authenticated: bool | None = None
     provider_key_usage_usd: float | None = Field(default=None, ge=0, le=10**12)
@@ -205,6 +207,7 @@ class ProviderOnboardingView(BaseModel):
     profile_revision: int
     status: Literal["queued", "discovering", "checked", "blocked"]
     catalog: ProviderMetadataView | None = None
+    live_test: ProviderLiveTestView | None = None
     recent_tests: list[ProviderConnectionObservation] = Field(default_factory=list, max_length=5)
     last_checked_at: datetime | None = None
     next_check_at: datetime | None = None
@@ -223,3 +226,19 @@ class ProviderConnectionObservation(BaseModel):
         "invalid_catalog",
     ]
     latency_ms: int | None = Field(default=None, ge=0)
+
+
+class ProviderLiveTestView(BaseModel):
+    test_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    status: Literal["queued", "running", "passed", "failed", "blocked", "interrupted"]
+    requested_at: datetime
+    finished_at: datetime | None = None
+    last_successful_at: datetime | None = None
+    model: str | None = Field(default=None, max_length=200)
+    reason: str | None = Field(default=None, pattern=r"^[a-z0-9_]{1,80}$")
+    prompt: str | None = Field(default=None, max_length=2048)
+    response: str | None = Field(default=None, max_length=2048)
+    latency_ms: int | None = Field(default=None, ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    planning_passed: bool | None = None

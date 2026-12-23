@@ -9,8 +9,10 @@ integrations, Cloudflare's account-specific
 setup, custom profile names and exact model settings. Ollama remains a
 keyless loopback integration configured on the host.
 
-Test & Save verifies the key and reads the model catalog before storing a
-credential. On success, it writes the protected profile, catalog observation
+Test & Save checks the documented model catalog before storing a credential.
+For integrations whose official catalog is public, JARVIS shows the key as
+unverified unless the integration has a separate read-only key check.
+On success, it writes the protected profile, catalog observation
 and future refresh together. A failed replacement preserves the existing
 credential and profile. **Test** queues a new check for a saved revision
 without changing its routing configuration. The API scheduler claims work
@@ -30,6 +32,24 @@ labels and quotas are informational. Hosted smoke tests, qualification and
 activation still require independently verified account and exact-model
 evidence under the existing policy. Validate live qualification separately
 using the provider's authorized nonbillable path.
+
+The saved-provider **Test** action can run one synthetic planning case on
+an existing native route when verified cloud inference is enabled, the
+active profile and exact catalog model match the independently verified
+allowance, and the native quota and emergency-stop guards permit it. The
+worker commits the dispatch claim before egress and records an interrupted
+attempt without resending it. The **Provider & Quota Inspector** shows
+the bounded prompt, redacted response, measured usage and planning verdict.
+The check does not assign roles or activate an unverified route. Hosted
+Resources continues to use its separately approved exact screening plans.
+
+Gemini uses the [native model listing](https://ai.google.dev/api/models)
+with the API key in the request header. Gemini and [Cohere](https://docs.cohere.com/v2/reference/list-models)
+use their documented cursors with a bounded page count. SambaNova, NVIDIA
+NIM, Kilo, Typhoon, AIHubMix, AionLabs, SentioGate, Pollinations and Chutes
+appear in the standard catalog picker. Public model listings for these
+integrations establish discovery only. Pollinations also provides a
+[read-only key-scoped usage endpoint](https://gen.pollinations.ai/docs/tag/account).
 
 ## Public candidate evidence — December 3, 2026
 

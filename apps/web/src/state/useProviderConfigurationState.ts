@@ -38,16 +38,33 @@ export interface ProviderConfiguration {
     profile_revision: number
     status: 'queued' | 'discovering' | 'checked' | 'blocked'
     catalog: ProviderMetadata | null
+    live_test?: ProviderLiveTest | null
     last_checked_at: string | null
     next_check_at: string | null
     blocker: 'verified_evidence_required' | 'credential_unavailable' | 'permission_revoked' | null
     recent_tests?: { tested_at: string; state: string; latency_ms: number | null }[]
   }>
 }
+export interface ProviderLiveTest {
+  status: 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'interrupted'
+  requested_at: string
+  finished_at?: string | null
+  last_successful_at?: string | null
+  model?: string | null
+  reason?: string | null
+  prompt?: string | null
+  response?: string | null
+  latency_ms?: number | null
+  input_tokens?: number | null
+  output_tokens?: number | null
+  planning_passed?: boolean | null
+}
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
   credential_authenticated?: boolean | null; provider_key_usage_usd?: number | null
   latency_ms?: number | null
+  model_count?: number | null
+  catalog_complete?: boolean | null
   openrouter_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
 }
 export interface GroqSmokeResult {

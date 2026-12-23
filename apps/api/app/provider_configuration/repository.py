@@ -49,6 +49,7 @@ class ProviderOnboardingRow(Base):
     next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     catalog: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    live_test: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     blocker: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 

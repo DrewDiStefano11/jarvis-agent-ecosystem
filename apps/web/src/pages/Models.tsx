@@ -12,7 +12,8 @@ import { hostedResources } from '../api/resourcesSession'
 import { showcaseProvidersCatalog, type ShowcaseProviderCatalogEntry } from '../api/showcase'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
-import { textCapabilities, type ProviderProfile } from '../state/useProviderConfigurationState'
+import { textCapabilities, type ProviderLiveTest, type ProviderProfile } from '../state/useProviderConfigurationState'
+import type { LiveScreeningSummary } from '../state/screeningBenchmark'
 import '../styles/providers.css'
 
 type RoutingTierId = 'chat' | 'code' | 'reasoning' | 'edge'
@@ -28,6 +29,9 @@ type ProviderCatalogEntry = Omit<ShowcaseProviderCatalogEntry,
   quotaRemainingPct: number | null
   lastSuccessfulTest?: string
   costCeiling?: string
+  connection?: string
+  liveTest?: ProviderLiveTest | null
+  screening?: LiveScreeningSummary
 }
 
 interface RoutingTierMeta {
@@ -104,6 +108,13 @@ const connectionErrors: Record<string, string> = {
 const connectionStates: Record<string, string> = {
   authentication_failed: 'Key rejected', rate_limited: 'Rate limited',
   unavailable: 'Unavailable', invalid_catalog: 'Invalid response',
+}
+
+const liveTestReasons: Record<string, string> = {
+  verified_route_required: 'Requires an enabled, verified zero-cost route for this exact model.',
+  approved_model_not_in_catalog: 'The approved model was absent from the current catalog.',
+  previous_dispatch_uncertain: 'The previous dispatch was interrupted and was not replayed.',
+  catalog_unavailable: 'Catalog discovery failed before inference could run.',
 }
 
 export function Models() {
@@ -189,17 +200,21 @@ export function Models() {
     const form = event.currentTarget
     const fields = new FormData(form)
     const apiKey = String(fields.get('api_key') ?? '')
+    const integration = selected?.integration ?? String(fields.get('integration'))
     form.reset()
     setBusy(true); setMessage('Testing provider connection…')
     try {
       const operator = hostedResources ? providers.hostedActorId : runtime.actorId || await providers.configureOperator()
       await providers.onboardProvider({
-        integration: selected?.integration ?? String(fields.get('integration')),
+        integration,
         ...(apiKey ? { api_key: apiKey } : {}),
         ...(selected ? { provider_name: selected.provider_name, expected_revision: selected.revision } : {}),
       }, operator)
       setSelection('')
-      setMessage('Connection verified and provider saved.')
+      setMessage(integrations.find(item => item.id === integration)?.metadata_check === 'public_catalog'
+        && !integrations.find(item => item.id === integration)?.credential_test_supported
+        ? 'Catalog checked and provider saved. The public catalog cannot verify the key.'
+        : 'Connection verified and provider saved.')
     } catch (error) {
       const reason = error instanceof ApiError ? connectionErrors[error.code] : undefined
       setMessage(reason ?? 'Could not test and save the provider. Check the key and try again.')
@@ -208,7 +223,7 @@ export function Models() {
 
   async function testSaved(profile: ProviderProfile) {
     setBusy(true); setMessage('')
-    try { await providers.retestProvider(profile) }
+    try { await providers.retestProvider(profile); setSelectedProviderId(profile.provider_name) }
     catch { setMessage('Could not queue the connection test. Check the saved key and try again.') }
     finally { setBusy(false) }
   }
@@ -290,8 +305,8 @@ export function Models() {
 
   const { refreshLiveScreening } = providers
   useEffect(() => {
-    if (expanded) void refreshLiveScreening?.().catch(() => undefined)
-  }, [expanded, refreshLiveScreening])
+    if (expanded || (view === 'routing' && !isShowcase && hasProfiles)) void refreshLiveScreening?.().catch(() => undefined)
+  }, [expanded, hasProfiles, isShowcase, refreshLiveScreening, view])
 
   const integrations = providers.data?.integrations ?? providers.localIntegrations ?? []
   const savedProfiles = providers.data?.profiles ?? []
@@ -308,18 +323,29 @@ export function Models() {
           && acceptance.plan.profile_revision === profile.revision
           && acceptance.plan.evidence.model === profile.selected_model ? acceptance : null
         const obs = matchesAcceptance?.quota_observation
+        const onboarding = providers.data?.onboarding?.[profile.provider_name]
+        const catalog = onboarding?.catalog
+        const daily = catalog?.openrouter_daily_quota
+        const liveTest = onboarding?.live_test
+        const latestScreening = providers.liveScreeningRuns?.find(run => run.provider_name === profile.provider_name && run.integration === profile.integration && run.model === profile.selected_model)
         const limitRpd = matchesAcceptance?.plan.evidence.limits.rpd ?? 0
         const quotaRemainingPct = obs && limitRpd > 0
           ? Math.min(100, Math.max(0, Math.round((obs.rpd_remaining / limitRpd) * 100)))
-          : null
+          : daily ? Math.round(daily.remaining / daily.limit * 100) : null
         const tests = (manualTestRuns ?? []).filter(run => run.provider_name === profile.provider_name
           && run.integration === profile.integration && run.model === profile.selected_model)
         const completed = tests.filter(run => run.status === 'completed')
-        const observed = completed.length + tests.filter(run => run.status === 'failed').length
+        const liveObserved = liveTest?.status === 'passed' || liveTest?.status === 'failed'
+        const liveResponded = liveObserved && liveTest?.response != null
+        const observed = completed.length + tests.filter(run => run.status === 'failed').length + Number(liveObserved)
         const latencies = completed.flatMap(run => run.measurement ? [run.measurement.latency_ms] : [])
+        if (liveResponded && liveTest?.latency_ms != null) latencies.push(liveTest.latency_ms)
         const tokens = tests.flatMap(run => [run.measurement?.input_tokens, run.measurement?.output_tokens])
           .filter((value): value is number => value != null)
-        const lastSuccessfulTest = completed.flatMap(run => run.finished_at ? [run.finished_at] : [])
+        if (liveTest?.input_tokens != null) tokens.push(liveTest.input_tokens)
+        if (liveTest?.output_tokens != null) tokens.push(liveTest.output_tokens)
+        const lastSuccessfulTest = [...completed.flatMap(run => run.finished_at ? [run.finished_at] : []),
+          ...(liveTest?.last_successful_at ? [liveTest.last_successful_at] : [])]
           .sort((left, right) => Date.parse(right) - Date.parse(left))[0]
         return {
           provider_name: profile.provider_name,
@@ -327,21 +353,25 @@ export function Models() {
           selected_model: profile.selected_model,
           role: profile.enabled ? 'Enabled in configuration' : 'Disabled in configuration',
           state: profile.state,
+          connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated ? 'Authenticated' : 'Public catalog available'
+            : catalog ? connectionStates[catalog.state] : undefined,
           quotaLabel: obs
             ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining when measured`
-            : 'Measured after executed requests',
+            : daily ? `${daily.remaining} / ${daily.limit} free requests when measured` : 'No quota observation',
           quotaRemainingPct,
-          resetWindow: obs?.rpd_resets_at ?? 'Unmeasured until live request',
+          resetWindow: obs?.rpd_resets_at ?? (daily ? new Date(daily.observed_at).toLocaleString() : 'Unmeasured'),
           avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : null,
-          reliabilityPct: observed ? Math.round(completed.length / observed * 100) : null,
+          reliabilityPct: observed ? Math.round((completed.length + Number(liveResponded)) / observed * 100) : null,
           tokensRecorded: tokens.length ? tokens.reduce((sum, value) => sum + value, 0) : null,
           lastSuccessfulTest,
+          liveTest,
+          screening: latestScreening,
           capabilities: Object.keys(profile.model_assignments),
         }
       })
     }
     return showcaseProvidersCatalog
-  }, [useShowcaseCatalog, providers.data, acceptance, manualTestRuns])
+  }, [useShowcaseCatalog, providers.data, providers.liveScreeningRuns, acceptance, manualTestRuns])
 
   const inspectedProvider = useMemo(
     () => catalogEntries.find(item => item.provider_name === selectedProviderId) ?? catalogEntries[0],
@@ -718,14 +748,14 @@ export function Models() {
                   <SemiGaugeArc
                     title="Mean Latency"
                     valueText={useShowcaseCatalog && !inspectedProvider.avgLatencyMs ? 'Offline' : inspectedProvider.avgLatencyMs == null ? 'Unmeasured' : `${inspectedProvider.avgLatencyMs} ms`}
-                    sub={useShowcaseCatalog ? (inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Host unreachable') : 'Successful manual tests'}
+                    sub={useShowcaseCatalog ? (inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Host unreachable') : 'Successful requests'}
                     pct={inspectedProvider.avgLatencyMs != null && (!useShowcaseCatalog || inspectedProvider.avgLatencyMs > 0) ? Math.max(12, Math.min(100, Math.round(100 - inspectedProvider.avgLatencyMs / 15))) : 0}
                     color="#a78bfa"
                   />
                   <SemiGaugeArc
                     title="Reliability"
                     valueText={inspectedProvider.reliabilityPct == null || (useShowcaseCatalog && !inspectedProvider.reliabilityPct) ? '—' : `${inspectedProvider.reliabilityPct}%`}
-                    sub={useShowcaseCatalog ? (inspectedProvider.reliabilityPct ? 'Success rate' : 'No executions') : 'Manual test success rate'}
+                    sub={useShowcaseCatalog ? (inspectedProvider.reliabilityPct ? 'Success rate' : 'No executions') : 'Observed test responses'}
                     pct={inspectedProvider.reliabilityPct}
                     color="#34d399"
                   />
@@ -743,11 +773,20 @@ export function Models() {
 
                 <div className="res-kv-block">
                   <div className="res-kv-row"><span>Role</span><strong>{inspectedProvider.role}</strong></div>
-                  <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'Reported manual test tokens'}</span><strong>{useShowcaseCatalog && !inspectedProvider.tokensRecorded ? 'Unmeasured' : inspectedProvider.tokensRecorded?.toLocaleString() ?? 'Unmeasured'}</strong></div>
+                  {!useShowcaseCatalog && <div className="res-kv-row"><span>Connection</span><strong>{inspectedProvider.connection ?? 'Untested'}</strong></div>}
+                  <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'Reported test tokens'}</span><strong>{useShowcaseCatalog && !inspectedProvider.tokensRecorded ? 'Unmeasured' : inspectedProvider.tokensRecorded?.toLocaleString() ?? 'Unmeasured'}</strong></div>
                   {useShowcaseCatalog ? <div className="res-kv-row"><span>Cost cap</span><strong>{inspectedProvider.costCeiling}</strong></div>
-                    : <div className="res-kv-row"><span>Last successful manual test</span><strong>{inspectedProvider.lastSuccessfulTest
+                    : <div className="res-kv-row"><span>Last successful test</span><strong>{inspectedProvider.lastSuccessfulTest
                       ? <time dateTime={inspectedProvider.lastSuccessfulTest}>{new Date(inspectedProvider.lastSuccessfulTest).toLocaleString()}</time>
                       : 'No successful test recorded'}</strong></div>}
+                  {inspectedProvider.screening && <div className="res-kv-row"><span>Live capability screening</span><strong>{inspectedProvider.screening.quality_percent == null ? inspectedProvider.screening.status : `${inspectedProvider.screening.quality_percent}%`}</strong></div>}
+                  {inspectedProvider.liveTest && <details>
+                    <summary>Latest live test · {inspectedProvider.liveTest.status}</summary>
+                    {inspectedProvider.liveTest.reason && <p>{liveTestReasons[inspectedProvider.liveTest.reason] ?? inspectedProvider.liveTest.reason.replaceAll('_', ' ')}</p>}
+                    {inspectedProvider.liveTest.planning_passed != null && <p>Planning check {inspectedProvider.liveTest.planning_passed ? 'passed' : 'failed'}</p>}
+                    {inspectedProvider.liveTest.prompt && <><strong>Prompt</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.liveTest.prompt}</pre></>}
+                    {inspectedProvider.liveTest.response && <><strong>Response</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.liveTest.response}</pre></>}
+                  </details>}
                 </div>
               </>
             ) : (
@@ -784,7 +823,7 @@ export function Models() {
               <form className="res-provider-onboard" key={selection} onSubmit={event => void onboard(event)}>
                 <label>Provider<select name="integration" defaultValue={selected?.integration ?? ''} disabled={Boolean(selected)} required>
                   {!selected && <option value="">Select a provider</option>}
-                  {integrations.filter(item => item.credential_test_supported ?? item.metadata_check === 'credentialed')
+                  {integrations.filter(item => item.metadata_check !== 'unavailable')
                     .map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
                 </select></label>
                 <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} required placeholder={selected ? 'Enter replacement key' : 'Enter API key'} /></label>
@@ -826,13 +865,13 @@ export function Models() {
                       <ChevronDown size={14} />
                     </button>
                     <span role="status" className={'res-provider-state' + (status === 'Connected' ? ' is-connected' : metadata && !testing ? ' is-result' : '')}>{status}</span>
-                    <span className="res-provider-model-count">{metadata?.models.length ?? '—'} discovered <span aria-hidden="true">·</span> 0 qualified</span>
+                    <span className="res-provider-model-count">{metadata?.model_count ?? metadata?.models.length ?? '—'} discovered <span aria-hidden="true">·</span> 0 qualified</span>
                     {lastTest ? <time className="res-provider-tested" dateTime={lastTest}>{new Date(lastTest).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time> : <span className="res-provider-tested">Never tested</span>}
                     <button type="button" className="res-provider-secondary" aria-label={`Test ${label}`} disabled={busy || testing || !profile.credential_configured || !integration || integration.metadata_check === 'unavailable'} onClick={() => void testSaved(profile)}>Test</button>
                     <details className="res-provider-options">
                       <summary aria-label={`Options for ${label}`}><Ellipsis size={17} /></summary>
                       <div>
-                        <button type="button" disabled={busy || !integration?.credential_test_supported} onClick={event => { event.currentTarget.closest('details')?.removeAttribute('open'); setSelection(profile.provider_name); setMessage('') }}>Replace API key</button>
+                        <button type="button" disabled={busy || !integration || integration.metadata_check === 'unavailable'} onClick={event => { event.currentTarget.closest('details')?.removeAttribute('open'); setSelection(profile.provider_name); setMessage('') }}>Replace API key</button>
                         <button type="button" disabled={busy || (!profile.enabled && !job)} onClick={() => void manage(profile, 'disable')}>Disable provider</button>
                         <button type="button" disabled={busy} onClick={() => void manage(profile, 'remove')}>Remove provider</button>
                       </div>
@@ -846,7 +885,11 @@ export function Models() {
                     </div>
                     <div>
                       <h4>Qualification</h4>
-                      <p>{job?.blocker === 'verified_evidence_required' ? 'Hosted qualification awaits authorized account and model evidence.' : 'No automatic qualification result recorded.'}</p>
+                      <p>{job?.live_test?.planning_passed
+                        ? 'Live planning check passed. Full qualification is pending.'
+                        : job?.blocker === 'verified_evidence_required' && !profile.enabled
+                          ? 'Hosted qualification awaits authorized account and model evidence.'
+                          : 'No automatic qualification result recorded.'}</p>
                       {screenings.map(run => <p key={run.run_id}>{run.model} screening: {run.quality_percent == null ? run.status : `${run.quality_percent}%`}</p>)}
                       <h4>Assigned roles</h4>
                       {Object.entries(profile.model_assignments ?? {}).length ? <ul>{Object.entries(profile.model_assignments).map(([role, model]) => <li key={role}>{role.replaceAll('_', ' ')} <code>{model}</code></li>)}</ul> : <p>No roles assigned.</p>}

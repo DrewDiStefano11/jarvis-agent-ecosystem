@@ -24,7 +24,7 @@ _METADATA_TIMEOUT_SECONDS = 8
 
 _CATALOG_ENDPOINTS = {
     "groq": "https://api.groq.com/openai/v1/models",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/models",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
     "mistral": "https://api.mistral.ai/v1/models",
     "sambanova": "https://api.sambanova.ai/v1/models",
     "cohere": "https://api.cohere.com/v1/models?endpoint=chat&page_size=256",
@@ -50,8 +50,16 @@ _PUBLIC_CATALOGS = {
     "aihubmix",
     "nvidia_nim",
     "typhoon",
+    "sambanova",
+    "sentio_gate",
+    "novita",
 }
-_AUTH_REQUIRED_CATALOGS = {"cohere", "mistral", "novita", "siliconflow", "hyperbolic"}
+_AUTH_REQUIRED_CATALOGS = {"cohere", "mistral", "siliconflow", "hyperbolic"}
+_KEY_CHECK_ENDPOINTS = {"pollinations": "https://gen.pollinations.ai/account/key/usage"}
+_CATALOG_PAGINATION = {
+    "cohere": ("next_page_token", "page_token"),
+    "gemini": ("nextPageToken", "pageToken"),
+}
 _LABELS = {
     "gemini": "Google Gemini",
     "openrouter": "OpenRouter",
@@ -62,6 +70,8 @@ _LABELS = {
     "aionlabs": "AionLabs",
     "aihubmix": "AIHubMix",
     "siliconflow": "SiliconFlow",
+    "sentio_gate": "SentioGate",
+    "kilo": "Kilo",
 }
 
 
@@ -91,7 +101,11 @@ def supports_catalog(integration):
 
 
 def supports_credential_test(integration):
-    return integration in _AUTH_REQUIRED_CATALOGS or integration in {"groq", "gemini", "openrouter"}
+    return (
+        integration in _AUTH_REQUIRED_CATALOGS
+        or integration in _KEY_CHECK_ENDPOINTS
+        or integration in {"groq", "gemini", "openrouter"}
+    )
 
 
 def _profile(service, actor, session, name, revision, expected_digest=None):
@@ -111,13 +125,26 @@ def _profile(service, actor, session, name, revision, expected_digest=None):
 
 
 async def _metadata_response(
-    client, credential, endpoint, *, max_bytes=262144, json_content_type=False, array_catalog=False
+    client,
+    credential,
+    endpoint,
+    *,
+    max_bytes=262144,
+    json_content_type=False,
+    array_catalog=False,
+    google_key_header=False,
 ):
+    headers = {}
+    if credential:
+        key = credential.get_secret_value()
+        headers = (
+            {"x-goog-api-key": key} if google_key_header else {"Authorization": f"Bearer {key}"}
+        )
     async with client.stream(
         "GET",
         endpoint,
         headers={
-            **({"Authorization": f"Bearer {credential.get_secret_value()}"} if credential else {}),
+            **headers,
             **({"Content-Type": "application/json"} if json_content_type else {}),
             "Accept": "application/json",
             "Accept-Encoding": "identity",
@@ -127,6 +154,23 @@ async def _metadata_response(
     ) as response:
         if response.status_code in {401, 403, 498}:
             return "authentication_failed", None
+        if response.status_code == 400 and google_key_header:
+            # Inspect only Google's structured error reason. Never return the error body.
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=8192):
+                body.extend(chunk)
+                if len(body) > 8192:
+                    return "unavailable", None
+            try:
+                error = json.loads(body)["error"]
+                if any(
+                    isinstance(detail, dict) and detail.get("reason") == "API_KEY_INVALID"
+                    for detail in error.get("details", [])
+                ):
+                    return "authentication_failed", None
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                pass
+            return "unavailable", None
         if response.status_code == 429:
             return "rate_limited", None
         if response.status_code == 404:
@@ -154,46 +198,63 @@ def _catalog_model_id(integration, model):
     return model.removeprefix("models/") if integration == "gemini" else model
 
 
-async def _catalog(client, credential, endpoint, integration):
-    allows_larger_listing = integration in _PUBLIC_CATALOGS or integration in {
-        "novita",
-        "openrouter",
-    }
-    max_bytes = 1048576 if allows_larger_listing else 262144
-    status, payload = await _metadata_response(
-        client,
-        credential,
-        endpoint,
-        max_bytes=2 * max_bytes if integration == "aihubmix" else max_bytes,
-        json_content_type=integration == "novita",
-        array_catalog=integration == "typhoon",
-    )
-    if status != "ok":
-        return ("unavailable" if status == "not_found" else status), [], False
-
-    cohere = integration == "cohere"
-    records = payload.get("models" if cohere else "data")
-    if not isinstance(records, list) or len(records) > 2048:
-        return "invalid_catalog", [], False
-    model_field = {"cohere": "name", "aihubmix": "model_id"}.get(integration, "id")
-    models = []
-    for record in records:
-        model = record.get(model_field) if isinstance(record, dict) else None
-        if not isinstance(model, str):
+async def _catalog(client, credential, endpoint, integration, *, recheck=None):
+    max_bytes = 2_097_152 if integration == "aihubmix" else 1_048_576
+    collections = {"cohere": "models", "gemini": "models"}
+    fields = {"cohere": "name", "gemini": "name", "aihubmix": "model_id"}
+    models = set()
+    url = endpoint
+    page = _CATALOG_PAGINATION.get(integration)
+    seen_tokens = set()
+    for _ in range(3 if page and recheck is not None else 1):
+        if recheck is not None:
+            recheck()
+        status, payload = await _metadata_response(
+            client,
+            credential,
+            url,
+            max_bytes=max_bytes,
+            json_content_type=integration == "novita",
+            array_catalog=integration == "typhoon",
+            google_key_header=integration == "gemini",
+        )
+        if status != "ok":
+            return ("unavailable" if status == "not_found" else status), [], False
+        records = payload.get(collections.get(integration, "data"))
+        if not isinstance(records, list) or len(records) > 2048:
             return "invalid_catalog", [], False
-        if not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model):
-            # The AIHubMix public listing includes legacy IDs with parentheses.
-            if integration == "aihubmix":
-                continue
+        for record in records:
+            model = record.get(fields.get(integration, "id")) if isinstance(record, dict) else None
+            if not isinstance(model, str):
+                return "invalid_catalog", [], False
+            if credential is not None and credential.get_secret_value() in model:
+                return "invalid_catalog", [], False
+            if integration == "gemini":
+                methods = record.get("supportedGenerationMethods", record.get("supportedActions"))
+                if isinstance(methods, list) and not {
+                    "generateContent",
+                    "generate_content",
+                }.intersection(action for action in methods if isinstance(action, str)):
+                    continue
+            if not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model):
+                if integration in {"aihubmix", "cohere", "mistral", "novita"}:
+                    continue
+                return "invalid_catalog", [], False
+            canonical = _catalog_model_id(integration, model)
+            if not canonical:
+                return "invalid_catalog", [], False
+            validate_safe_identifier(canonical)
+            models.add(canonical)
+        token = payload.get(page[0]) if page is not None else None
+        if not token:
+            return "catalog_confirmed", sorted(models), True
+        if not isinstance(token, str) or len(token) > 512 or token in seen_tokens:
             return "invalid_catalog", [], False
-        if credential is not None and credential.get_secret_value() in model:
+        if credential is not None and credential.get_secret_value() in token:
             return "invalid_catalog", [], False
-        canonical_id = _catalog_model_id(integration, model)
-        if not canonical_id:
-            return "invalid_catalog", [], False
-        validate_safe_identifier(canonical_id)
-        models.append(canonical_id)
-    return "catalog_confirmed", sorted(set(models)), not (cohere and payload.get("next_page_token"))
+        seen_tokens.add(token)
+        url = httpx.URL(endpoint).copy_set_param(page[1], token)
+    return "catalog_confirmed", sorted(models), False
 
 
 def _openrouter_daily_quota(account, started_at, observed_at):
@@ -257,6 +318,9 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
             **result,
             "state": state,
             "models": [model for model in models if model.endswith(":free")][:256],
+            "model_count": sum(model.endswith(":free") for model in models)
+            if state == "catalog_confirmed"
+            else None,
         }
 
     # Only canonical author/slug paths are accepted. The API may resolve an alias,
@@ -311,8 +375,24 @@ async def probe_catalog(
                         client, credential, selected_model, recheck
                     )
                 else:
+                    key_status = None
+                    key_endpoint = _KEY_CHECK_ENDPOINTS.get(integration)
+                    if key_endpoint and credential:
+                        key_status, _ = await _metadata_response(client, credential, key_endpoint)
+                        if key_status != "ok":
+                            return {
+                                "state": key_status if key_status != "not_found" else "unavailable",
+                                "credential_authenticated": False
+                                if key_status == "authentication_failed"
+                                else None,
+                                "latency_ms": round((monotonic() - started) * 1000),
+                            }
                     state, models, complete = await _catalog(
-                        client, credential, endpoint, integration
+                        client,
+                        None if public_catalog else credential,
+                        endpoint,
+                        integration,
+                        recheck=recheck,
                     )
                     available = (
                         (
@@ -324,16 +404,21 @@ async def probe_catalog(
                     )
                     metadata = {
                         "state": state,
+                        "model_count": len(models) if state == "catalog_confirmed" else None,
+                        "catalog_complete": complete if state == "catalog_confirmed" else None,
                         "models": models[:256],
                         "exact_model_available": available,
                         "credential_authenticated": (
                             False
                             if not public_catalog and state == "authentication_failed"
                             else True
-                            if state == "catalog_confirmed"
-                            and (
-                                integration in _AUTH_REQUIRED_CATALOGS
-                                or (credential_test and supports_credential_test(integration))
+                            if key_status == "ok"
+                            or (
+                                state == "catalog_confirmed"
+                                and (
+                                    integration in _AUTH_REQUIRED_CATALOGS
+                                    or (credential_test and supports_credential_test(integration))
+                                )
                             )
                             else None
                         ),
@@ -372,7 +457,12 @@ async def check_profile_metadata(
             raise DomainError(
                 "MODEL_CREDENTIAL_UNAVAILABLE", "Store a protected credential first.", 409
             )
-        credential = None if public_catalog else service.open_credential(row, configuration)
+        credential = (
+            service.open_credential(row, configuration)
+            if row.encrypted_credential
+            and (not public_catalog or integration in _KEY_CHECK_ENDPOINTS)
+            else None
+        )
         expected_digest = row.private_digest
         selected_model = "" if catalog_only else configuration.selected_model
         service.app.state.task_leases._add_event(
