@@ -40,8 +40,8 @@ or executor lease expiry, without granting model authority over other VMs.
 
 ## Explicit nonbillable operator provisioning procedure
 
-`scripts/provision-validation-vm.ps1` does nothing without
-`-ApproveProvisioning`. It requires the SHA-256 of the exact reviewed plan bytes,
+`scripts/provision-validation-vm.ps1` requires `-ApproveProvisioning` to make
+changes. It requires the SHA-256 of the exact reviewed plan bytes,
 checks the current host MachineGuid and a pre-existing marked storage root,
 requires existing image licensing confirmation with additionalSpendingCents=0,
 checks bounded memory/CPU/disk and current capacity, and hashes the approved parent
@@ -51,6 +51,14 @@ checkpoints disabled, network adapters removed and guest integration services
 disabled. It enables host VM resource metering. It never installs Windows
 features, reboots, downloads an image, starts a guest, or changes global Hyper-V
 settings. It is not called by the application or model tools.
+
+Run the same script with `-PlanPath $planPath -ExpectedPlanSha256 $planSha256 -Inspect`
+to classify the host before provisioning or after an interruption. A clean result
+(`prerequisites_verified`) verifies current capacity and the parent image bytes.
+`vm_present` and `storage_only` report inventory for protected reconciliation.
+For either existing state, use the original plan and enrollment records to
+independently verify ownership, disk chain and containment before resuming.
+Inspection can be repeated and leaves execution disabled in all three states.
 
 The operator must supply an already licensed, offline-prepared image with pinned
 dependencies, no personal/host credentials, no signing key and a restricted test

@@ -18,6 +18,93 @@ def receive_bytes(raw):
         return channel.receive_frame(first, authority_check=lambda: None)
 
 
+@pytest.mark.parametrize(
+    ("has_vm", "has_storage", "state"),
+    [
+        (False, False, "prerequisites_verified"),
+        (True, True, "vm_present"),
+        (True, False, "vm_present"),
+        (False, True, "storage_only"),
+    ],
+)
+def test_provisioning_inspection_is_read_only(tmp_path, monkeypatch, has_vm, has_storage, state):
+    import json
+    import shutil
+    import subprocess
+    import sys
+    from hashlib import sha256
+    from pathlib import Path
+
+    powershell = shutil.which("powershell.exe") if sys.platform == "win32" else None
+    if powershell is None:
+        pytest.skip("Windows PowerShell is required for the simulated Hyper-V cmdlets")
+
+    host = "fixture-host"
+    vm_name = "jarvis-validation-" + "a" * 32
+    (tmp_path / ".jarvis-runner-root.json").write_text(
+        json.dumps({"hostMachineGuid": host}), encoding="utf-8"
+    )
+    if has_storage:
+        (tmp_path / vm_name).mkdir()
+    image = tmp_path / "image.vhdx"
+    image.write_bytes(b"fixture")
+    plan_path = tmp_path / "plan.json"
+    plan = {
+        "schemaVersion": "1.0",
+        "hostMachineGuid": host,
+        "storageRoot": str(tmp_path),
+        "imagePath": str(image),
+        "imageSha256": sha256(image.read_bytes()).hexdigest(),
+        "vmName": vm_name,
+        "ownershipDigest": "b" * 64,
+        "memoryBytes": 2147483648,
+        "cpuCount": 1,
+        "diskBytes": 1073741824,
+        "existingImageLicenseConfirmed": True,
+        "additionalSpendingCents": 0,
+    }
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    script = Path(__file__).resolve().parents[3] / "scripts" / "provision-validation-vm.ps1"
+    monkeypatch.setenv("JARVIS_TEST_SCRIPT_PATH", str(script))
+    monkeypatch.setenv("JARVIS_TEST_PLAN_PATH", str(plan_path))
+    monkeypatch.setenv("JARVIS_TEST_PLAN_SHA256", sha256(plan_path.read_bytes()).hexdigest())
+    monkeypatch.setenv("JARVIS_TEST_VM_NAME", vm_name if has_vm else "")
+    command = """
+        function Get-ItemProperty($LiteralPath) { @{ MachineGuid = 'fixture-host' } }
+        function Import-Module { [CmdletBinding()] param($Name) }
+        function Get-Service($Name) { @{ Status = 'Running' } }
+        function Get-VM {
+            [CmdletBinding()] param()
+            if ($env:JARVIS_TEST_VM_NAME) { @{ Name = $env:JARVIS_TEST_VM_NAME } }
+        }
+        function Get-CimInstance($Name) {
+            @{ FreePhysicalMemory = 8388608; NumberOfLogicalProcessors = 4 }
+        }
+        function Get-VHD($Path) { @{ Size = 1073741824; ParentPath = $null } }
+        function New-Item { throw 'unexpected storage write' }
+        function New-VHD { throw 'unexpected disk write' }
+        function New-VM { throw 'unexpected VM creation' }
+        & $env:JARVIS_TEST_SCRIPT_PATH -PlanPath $env:JARVIS_TEST_PLAN_PATH `
+            -ExpectedPlanSha256 $env:JARVIS_TEST_PLAN_SHA256 -Inspect
+    """
+    command = " ".join(line.strip().rstrip("`") for line in command.splitlines())
+    for _ in range(2):
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {
+            "state": state,
+            "storagePresent": has_storage,
+            "reconciliationRequired": has_vm or has_storage,
+            "executionEnabled": False,
+        }
+        assert (tmp_path / vm_name).exists() is has_storage
+
+
 def test_versioned_frame_roundtrip_and_fragmented_delivery():
     first, second = frame_pair()
     with first, second:

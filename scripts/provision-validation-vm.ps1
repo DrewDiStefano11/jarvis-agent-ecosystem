@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$PlanPath,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$ExpectedPlanSha256,
-    [switch]$ApproveProvisioning
+    [switch]$ApproveProvisioning,
+    [switch]$Inspect
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -17,7 +18,8 @@ function Assert-LocalPath([string]$Value, [bool]$Directory) {
         $current = if ($current.PSIsContainer) { $current.Parent } else { $current.Directory }
     }
 }
-if (-not $ApproveProvisioning) { throw 'Explicit operator approval is required; no effects performed.' }
+if ($Inspect -and $ApproveProvisioning) { throw 'Choose inspection or approved provisioning.' }
+if (-not ($Inspect -or $ApproveProvisioning)) { throw 'Explicit operator approval is required; no effects performed.' }
 Assert-LocalPath $PlanPath $false
 $planStream = [IO.File]::Open($PlanPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try {
@@ -68,7 +70,20 @@ if ((Get-Content -LiteralPath $rootMarker -Raw | ConvertFrom-Json).hostMachineGu
 $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
 Import-Module Hyper-V -ErrorAction Stop
 if ((Get-Service vmms).Status -ne 'Running') { throw 'Hyper-V unavailable; do not auto-enable it' }
-if (Get-VM -Name $plan.vmName -ErrorAction SilentlyContinue) { throw 'existing VM requires recovery' }
+$vmRoot = Join-Path $plan.storageRoot $plan.vmName
+$existing = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -eq $plan.vmName })
+$storageExists = Test-Path -LiteralPath $vmRoot -ErrorAction Stop
+if ($existing.Count -or $storageExists) {
+    if (-not $Inspect) { throw 'Existing VM or storage requires reconciliation; run with -Inspect.' }
+    $state = if ($existing.Count) { 'vm_present' } else { 'storage_only' }
+    @{
+        state = $state
+        storagePresent = $storageExists
+        reconciliationRequired = $true
+        executionEnabled = $false
+    } | ConvertTo-Json -Compress
+    return
+}
 $freeMemory = [long](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1024
 if ($freeMemory -lt ([long]$plan.memoryBytes + 536870912)) { throw 'insufficient current memory' }
 if ((Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors -lt $plan.cpuCount) { throw 'insufficient CPU' }
@@ -83,7 +98,15 @@ try {
     try { $actualHash = ([BitConverter]::ToString($sha.ComputeHash($image))).Replace('-','').ToLowerInvariant() }
     finally { $sha.Dispose() }
     if ($actualHash -cne $plan.imageSha256) { throw 'image bytes changed' }
-    $vmRoot = Join-Path $plan.storageRoot $plan.vmName
+    if ($Inspect) {
+        @{
+            state = 'prerequisites_verified'
+            storagePresent = $false
+            reconciliationRequired = $false
+            executionEnabled = $false
+        } | ConvertTo-Json -Compress
+        return
+    }
     if (Test-Path -LiteralPath $vmRoot) { throw 'existing storage requires recovery' }
     # Creation can leave an uncertain stopped VM/disk after interruption. Never
     # blindly repeat or recursively remove it; retain the exact name for recovery.
