@@ -138,6 +138,11 @@ class ProviderConfigurationService:
             credential_configured=bool(row.encrypted_credential),
             credential_evidence_matches=matches,
             credential_fingerprint=credential_fingerprint,
+            standing_route_active=self.app.state.standing_routes.active(
+                row.provider_name, row.private_digest
+            )
+            if getattr(self.app.state, "standing_routes", None) is not None
+            else False,
             state="restart_required"
             if state == "configured"
             and not self.app.state.provider_configuration.current(row.provider_name)
@@ -193,8 +198,7 @@ class ProviderConfigurationService:
             if (
                 job is None
                 or job.revision != row.revision
-                or (retest and job.status not in {"queued", "discovering"})
-                or (job.status == "blocked" and job.blocker == "permission_revoked")
+                or job.status not in {"queued", "discovering"}
             ):
                 queue_discovery(
                     self, session, row, actor.actor_id, datetime.now(UTC), retest=retest
@@ -226,6 +230,8 @@ class ProviderConfigurationService:
             row = existing[0] if existing else None
             if not isinstance(body, SaveProviderProfile):
                 body = resolve_change(body, provider_name, existing)
+            elif existing and existing[1].standing_route_disabled and not body.enabled:
+                body = body.model_copy(update={"standing_route_disabled": True})
             body = SaveProviderProfile.model_validate(body.model_dump())
             configuration = ProviderProfileConfiguration.model_validate(
                 body.model_dump(exclude={"api_key", "clear_credential", "expected_revision"})
@@ -386,7 +392,6 @@ class ProviderConfigurationService:
                     catalog=catalog,
                     qualify=(
                         self.credential_vault is None
-                        and configuration.integration == "groq"
                         and (body.api_key is not None or confirm_groq_free)
                     ),
                     confirm_groq_free=confirm_groq_free,

@@ -9,6 +9,8 @@ from app.core.config import Settings
 from app.core.errors import DomainError
 from app.db.models import SystemStateRow
 from app.provider_configuration.repository import ProviderConfigurationRepository
+from app.provider_configuration.standing import approved_grants
+from app.provider_configuration.standing import names as standing_names
 
 
 class ProviderConfigurationSnapshot:
@@ -19,6 +21,7 @@ class ProviderConfigurationSnapshot:
         self.versions = {}
         self.errors = {}
         self.available = True
+        self.standing_names = standing_names(settings)
         grants = {grant.provider: grant for grant in settings.parsed_free_allowances()}
         try:
             with sessions() as session:
@@ -39,6 +42,9 @@ class ProviderConfigurationSnapshot:
                         grants[name] = configuration.allowance
         except SQLAlchemyError:
             self.available = False
+        for name in self.standing_names:
+            grants.pop(name, None)
+        grants.update(approved_grants(settings))
         self.grants = list(grants.values())
 
     def current(self, name):
@@ -68,6 +74,8 @@ class ProviderConfigurationSnapshot:
             return False
 
     def resolve(self, grant):
+        if grant.provider in self.standing_names:
+            return None
         if grant.provider not in self.versions:
             return os.environ.get(grant.credential_env)
         if not self.current(grant.provider):

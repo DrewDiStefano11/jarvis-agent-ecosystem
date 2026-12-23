@@ -57,6 +57,7 @@ class ProviderProfileConfiguration(BaseModel):
     model_assignments: dict[TextCapability, str] = Field(default_factory=dict, max_length=6)
     enabled: bool = False
     removed: bool = False
+    standing_route_disabled: bool = False
     allowance: FreeAllowance | None = Field(default=None, repr=False)
 
     _safe_identifiers = field_validator("provider_name", "selected_model")(validate_safe_identifier)
@@ -131,6 +132,8 @@ class ProviderProfileView(BaseModel):
     priority: int
     model_assignments: dict[TextCapability, str]
     enabled: bool
+    standing_route_active: bool = False
+    standing_route_disabled: bool = False
     removed: bool = False
     revision: int
     credential_configured: bool
@@ -190,6 +193,7 @@ class ProviderMetadataView(BaseModel):
     state: Literal[
         "catalog_confirmed",
         "authentication_failed",
+        "provider_forbidden",
         "rate_limited",
         "unavailable",
         "invalid_catalog",
@@ -209,6 +213,7 @@ class ProviderOnboardingView(BaseModel):
     status: Literal["queued", "discovering", "checked", "blocked"]
     catalog: ProviderMetadataView | None = None
     live_test: ProviderLiveTestView | None = None
+    groq_daily_quota: OpenRouterDailyQuotaObservation | None = None
     recent_tests: list[ProviderConnectionObservation] = Field(default_factory=list, max_length=5)
     last_checked_at: datetime | None = None
     next_check_at: datetime | None = None
@@ -222,6 +227,7 @@ class ProviderConnectionObservation(BaseModel):
     state: Literal[
         "catalog_confirmed",
         "authentication_failed",
+        "provider_forbidden",
         "rate_limited",
         "unavailable",
         "invalid_catalog",
@@ -246,3 +252,8 @@ class ProviderLiveTestView(BaseModel):
     quality_percent: float | None = Field(default=None, ge=0, le=100)
     qualification_checks: dict[str, str] | None = None
     screened_role: Literal["bounded_text_planning"] | None = None
+    measured_responses: int | None = Field(default=None, ge=0)
+    expected_responses: int | None = Field(default=None, ge=1)
+    mean_latency_ms: int | None = Field(default=None, ge=0)
+    reported_input_tokens: int | None = Field(default=None, ge=0)
+    reported_output_tokens: int | None = Field(default=None, ge=0)

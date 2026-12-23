@@ -152,6 +152,8 @@ async def _metadata_response(
         timeout=5,
         follow_redirects=False,
     ) as response:
+        if response.status_code == 403 and response.request.url.host == "api.hyperbolic.ai":
+            return "provider_forbidden", None
         if response.status_code in {401, 403, 498}:
             return "authentication_failed", None
         if response.status_code == 400 and google_key_header:
@@ -196,6 +198,27 @@ async def _metadata_response(
 def _catalog_model_id(integration, model):
     # Google's catalog uses resource names while chat completions use bare model IDs.
     return model.removeprefix("models/") if integration == "gemini" else model
+
+
+async def mistral_api_budget_reason(key, *, client=None):
+    """Read the API refusal reason without recording account billing details."""
+    owned = client is None
+    if owned:
+        client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5)
+    try:
+        state, result = await _metadata_response(
+            client, key, "https://api.mistral.ai/v1/billing/spending-limits/me", max_bytes=32768
+        )
+        blocked = result.get("blocked") if state == "ok" else None
+        api = blocked.get("api") if isinstance(blocked, dict) else None
+        if isinstance(api, dict) and api.get("reason") == "no_api_budget_configured":
+            return "mistral_no_api_budget"
+    except (httpx.HTTPError, TimeoutError, ValueError, RecursionError):
+        pass
+    finally:
+        if owned:
+            await client.aclose()
+    return "mistral_zero_cost_api_unverified"
 
 
 async def _catalog(client, credential, endpoint, integration, *, recheck=None):
@@ -410,7 +433,8 @@ async def probe_catalog(
                         "exact_model_available": available,
                         "credential_authenticated": (
                             False
-                            if not public_catalog and state == "authentication_failed"
+                            if not public_catalog
+                            and state in {"authentication_failed", "provider_forbidden"}
                             else True
                             if key_status == "ok"
                             or (

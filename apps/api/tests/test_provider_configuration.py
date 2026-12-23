@@ -596,6 +596,14 @@ async def test_connection_test_saves_only_after_authenticated_catalog(profile_ap
         ]["groq"]
         assert updated["last_checked_at"] > check["last_checked_at"]
         assert len(updated["recent_tests"]) == 2
+        from app.models.provider_configuration import OnboardProvider
+
+        saved_body = OnboardProvider(integration="groq", expected_revision=1)
+        profile = service.onboard(actor, saved_body)
+        pending = onboarding.onboarding_status(service, actor, [profile])["groq"]
+        assert pending.status == "queued"
+        service.onboard(actor, saved_body)
+        assert onboarding.onboarding_status(service, actor, [profile])["groq"] == pending
     assert calls == ["GET", "GET", "GET", "GET"]
 
 
@@ -868,6 +876,176 @@ def test_model_operator_setup_is_narrow_idempotent_and_never_reactivates(profile
     identity.transition(actor_id, "suspended")
     with pytest.raises(DomainError, match="reactivate"):
         configure_model_operator(app)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "openrouter"])
+async def test_host_scope_admits_only_current_screened_route(profile_app, monkeypatch, provider):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    import httpx
+
+    from app.model_providers.errors import UnknownProviderError
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.ai_capacity import FreeAllowance
+    from app.models.provider_configuration import ManageProvider, OnboardProvider
+    from app.provider_configuration import onboarding
+
+    initial, actor = profile_app
+    now = datetime.now(UTC)
+    model = "gemini-fixture" if provider == "gemini" else "fixture/model:free"
+    grant = FreeAllowance(
+        provider=provider,
+        integration=provider,
+        account_id="fixture-account",
+        shared_bucket="fixture-account-allowance",
+        models={model},
+        credential_env="FIXTURE_API_KEY",
+        credential_fingerprint=sha256(SECRET.encode()).hexdigest(),
+        evidence_reference="fixture://independent-zero-cost-evidence",
+        verified_at=now,
+        valid_until=now + timedelta(minutes=10),
+        window_start=now - timedelta(minutes=1),
+        resets_at=now + timedelta(minutes=10),
+        remaining_requests=6,
+        nonbillable=True,
+        automatic_recharge=False,
+        credit_consumption=False,
+        billing_enabled=False,
+    )
+    monkeypatch.setenv("JARVIS_MODEL_EXECUTION_MODE", "free_only")
+    monkeypatch.setenv("JARVIS_MODEL_VERIFIED_CLOUD_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS", provider)
+    monkeypatch.setenv("JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED", "true")
+    monkeypatch.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", f"[{grant.model_dump_json()}]")
+    app = create_app(database_url=initial.state.settings.database_url)
+    service = app.state.provider_configuration_service
+    sent = []
+
+    def respond(request):
+        if request.method == "GET":
+            if provider == "gemini":
+                return httpx.Response(
+                    200,
+                    json={
+                        "models": [
+                            {"name": f"models/{model}"},
+                            {
+                                "name": "models/embedding-fixture",
+                                "supportedGenerationMethods": ["embedContent"],
+                            },
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/key"):
+                return httpx.Response(200, json={"data": {"is_free_tier": True}})
+            return httpx.Response(200, json={"data": [{"id": model}, {"id": "fixture/paid"}]})
+        body = json.loads(request.content)
+        assert body["model"] == model and "tools" not in body
+        if provider == "openrouter":
+            assert body["provider"]["max_price"] == {"prompt": 0, "completion": 0, "request": 0}
+            assert body["provider"]["allow_fallbacks"] is False
+        answers = (
+            {"status": "pending", "may_deploy": False},
+            {"expression": "max(lower,min(value,upper))"},
+            {"expression": "start <= index < end", "cause": "inclusive_end"},
+            {"jobs": 4, "limiting_budget": "tokens"},
+            {
+                "steps": ["backup", "migrate", "deploy", "verify"],
+                "on_failed_verification": "stop_and_restore",
+            },
+        )
+        answer = answers[len(sent)]
+        sent.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "usage": {"prompt_tokens": 21, "completion_tokens": 8, "total_tokens": 29},
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(answer)}}],
+            },
+        )
+
+    original_probe = onboarding.probe_catalog
+    registry = app.state.model_router.registry
+    try:
+        async with httpx.AsyncClient(
+            base_url=compatible_endpoint(grant), transport=httpx.MockTransport(respond)
+        ) as client:
+
+            async def probe(*args, **kwargs):
+                return await original_probe(*args, **kwargs, client=client)
+
+            monkeypatch.setattr(onboarding, "probe_catalog", probe)
+            monkeypatch.setattr(
+                OpenAICompatibleProvider, "_client_or_new", lambda self: (client, False)
+            )
+            profile = await onboarding.test_and_save_provider(
+                service, actor, OnboardProvider(integration=provider, api_key=SECRET)
+            )
+            with pytest.raises(UnknownProviderError):
+                registry.get(provider)
+            await onboarding.tick_provider_onboarding(service, client=client)
+            result = onboarding.onboarding_status(service, actor, [profile])[provider].live_test
+            assert result.status == "passed", result.model_dump_json()
+            assert result.screened_role == "bounded_text_planning"
+            assert result.reported_input_tokens == 105 and result.reported_output_tokens == 40
+            assert len(sent) == 5
+            route = registry.get(provider)
+            assert route.default_model == model
+            assert service.list(actor)[0].standing_route_active
+            route.free_capacity.reserve(grant, model)
+            assert not route.free_eligible(model)
+            service.save(
+                actor,
+                ManageProvider(action="remove", expected_revision=profile.revision),
+                name=provider,
+            )
+            assert not route.configuration_guard()
+            with pytest.raises(UnknownProviderError):
+                registry.get(provider)
+    finally:
+        app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mistral_uses_the_developer_api_budget_block(profile_app, monkeypatch):
+    import httpx
+
+    from app.models.provider_configuration import OnboardProvider
+    from app.provider_configuration import onboarding
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    original_probe = onboarding.probe_catalog
+    paths = []
+
+    def respond(request):
+        assert request.method == "GET" and request.url.host == "api.mistral.ai"
+        paths.append(request.url.path)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "mistral-fixture"}]})
+        return httpx.Response(
+            200, json={"blocked": {"api": {"reason": "no_api_budget_configured"}}}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+
+        async def probe(*args, **kwargs):
+            return await original_probe(*args, **kwargs, client=client)
+
+        monkeypatch.setattr(onboarding, "probe_catalog", probe)
+        profile = await onboarding.test_and_save_provider(
+            service, actor, OnboardProvider(integration="mistral", api_key=SECRET)
+        )
+        await onboarding.tick_provider_onboarding(service, client=client)
+        status = onboarding.onboarding_status(service, actor, [profile])["mistral"]
+        assert status.catalog.credential_authenticated
+        assert status.live_test.reason == "mistral_no_api_budget"
+        assert status.live_test.latency_ms is None
+        assert paths == ["/v1/models", "/v1/models", "/v1/billing/spending-limits/me"]
 
 
 def test_profile_cannot_shadow_local_provider_or_rotate_accounts(profile_app):

@@ -46,8 +46,24 @@ operator permission, emergency stop and Groq quota before sending. It records th
 exact request plan and per-case evidence in the audit log. An interrupted
 dispatch is never replayed automatically. The **Provider & Quota Inspector**
 shows the screen results and the planning request's redacted answer, latency and
-usage. Production activation remains a separate owner decision with verified
-account evidence, host settings and eligible routing policy.
+usage. The same bounded suite can also run for exact Google Gemini, OpenRouter,
+Kilo, Typhoon, Cohere and AIHubMix models covered by current, key-bound evidence.
+Use the host's `JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON` for synthetic-only
+allowances. The four manual adapters require their existing provider-specific
+allowance types. Catalog access and trial credits alone do not authorize a test.
+
+For ordinary bounded text planning, the owner can list profile names in
+`JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS` and supply current, independently verified
+exact-model allowances in the existing `JARVIS_MODEL_FREE_ALLOWANCES_JSON`.
+Standing routing supports Groq, Google Gemini and OpenRouter. It requires
+`free_only` execution and `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. OpenRouter
+also requires the owner to independently verify that upstream keys are disabled
+and set `JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED=true`.
+JARVIS activates each covered model after a passing screen on the same key and
+profile revision. Credential changes, removal, emergency stop, expired evidence
+and exhausted quota make the route unavailable. Groq production still requires
+the independently verified native receipt for its canonical account. The
+owner-attested Groq qualification receipt is limited to synthetic tests.
 
 On an already active verified native route, **Test** can also run the existing
 single synthetic planning check. Hosted Resources uses its existing approved

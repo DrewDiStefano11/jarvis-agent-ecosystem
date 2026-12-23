@@ -15,14 +15,15 @@ from app.models.provider_configuration import (
     ProviderOnboardingView,
     SaveProviderProfile,
 )
+from app.provider_configuration.active_planning import test_active_planning_route
+from app.provider_configuration.groq_repository import rate_scope
 from app.provider_configuration.metadata import (
     check_profile_metadata,
     probe_catalog,
     supports_catalog,
     supports_credential_test,
 )
-from app.provider_configuration.native_qualification import WINDOW, qualify_saved_groq
-from app.provider_configuration.native_test import test_active_planning_route
+from app.provider_configuration.native_qualification import WINDOW, qualify_saved_provider
 from app.provider_configuration.repository import ProviderOnboardingRow
 
 _CLAIM_TTL = timedelta(seconds=90)
@@ -50,6 +51,7 @@ def resolve_change(body, name, existing):
     fields = configuration.model_dump()
     if isinstance(body, ManageProvider):
         fields["enabled"] = False
+        fields["standing_route_disabled"] = True
         clear = configuration.removed or body.action != "disable"
         if clear:
             fields["allowance"] = None
@@ -68,6 +70,8 @@ def resolve_change(body, name, existing):
         _credential_required()
     if body.api_key is not None:
         fields.update(enabled=False, allowance=None, removed=False)
+        if configuration.removed:
+            fields["standing_route_disabled"] = False
     return SaveProviderProfile(
         **fields, api_key=body.api_key, expected_revision=body.expected_revision
     )
@@ -138,6 +142,10 @@ async def test_and_save_provider(service, actor, body):
             "authentication_failed": (
                 "MODEL_TEST_AUTHENTICATION_FAILED",
                 "The provider rejected the API key.",
+            ),
+            "provider_forbidden": (
+                "MODEL_TEST_PROVIDER_FORBIDDEN",
+                "The provider returned HTTP 403. Verify the key's account API access.",
             ),
             "rate_limited": (
                 "MODEL_TEST_RATE_LIMITED",
@@ -236,6 +244,9 @@ def onboarding_status(service, actor, profiles):
     revisions = {profile.provider_name: profile.revision for profile in profiles}
     if not revisions:
         return {}
+    groq_profiles = {
+        profile.provider_name: profile for profile in profiles if profile.integration == "groq"
+    }
     with service.repository.sessions() as session:
         service.authorize(actor, session)
         payload = AuditEventRow.payload["payload"]
@@ -263,12 +274,39 @@ def onboarding_status(service, actor, profiles):
         rows = session.scalars(
             select(ProviderOnboardingRow).where(ProviderOnboardingRow.provider_name.in_(revisions))
         )
+
+        def groq_quota(row):
+            profile = groq_profiles.get(row.provider_name)
+            if profile is None or not profile.credential_fingerprint or not row.live_test:
+                return None
+            model = row.live_test.get("model")
+            if model is None or row.live_test.get("status") != "passed":
+                return None
+            repo = service.app.state.groq_capacity.repository
+            try:
+                receipt = repo.qualification_receipt(
+                    session, row.provider_name, model, profile.credential_fingerprint
+                )
+                if receipt is None:
+                    return None
+                _, ledger = repo.rate(session, rate_scope(receipt.plan.evidence.account_id, model))
+            except DomainError:
+                return None
+            if ledger.remote_rpd_limit is None or ledger.remote_rpd_remaining is None:
+                return None
+            return {
+                "limit": ledger.remote_rpd_limit,
+                "remaining": ledger.remote_rpd_remaining,
+                "observed_at": ledger.last_seen,
+            }
+
         return {
             row.provider_name: ProviderOnboardingView(
                 profile_revision=row.revision,
                 status=row.status,
                 catalog=row.catalog,
                 live_test=row.live_test,
+                groq_daily_quota=groq_quota(row),
                 last_checked_at=_utc(row.last_checked_at),
                 next_check_at=None if row.claim_token else _utc(row.next_check_at),
                 blocker=row.blocker,
@@ -414,7 +452,7 @@ async def tick_provider_onboarding(service, *, client=None):
                 return authorize_request(session, live_test_id=intent["test_id"])
 
             args = (service, actor, name, revision, catalog, intent, authorize_live)
-            live_result = await qualify_saved_groq(*args)
+            live_result = await qualify_saved_provider(*args, client=client)
             if live_result is None:
                 live_result = await test_active_planning_route(*args)
     except DomainError as error:
@@ -450,6 +488,14 @@ async def tick_provider_onboarding(service, *, client=None):
                         **(
                             {"screenedRole": live_result["screened_role"]}
                             if live_result.get("screened_role")
+                            else {}
+                        ),
+                        **(
+                            {
+                                "profileDigest": live_result["profile_digest"],
+                                "routeAuthority": live_result["route_authority"],
+                            }
+                            if live_result.get("route_authority")
                             else {}
                         ),
                     },

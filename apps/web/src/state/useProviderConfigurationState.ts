@@ -25,6 +25,7 @@ export interface ProviderProfile {
   provider_name: string; integration: string
   selected_model: string; priority: number; model_assignments: Partial<Record<typeof textCapabilities[number], string>>
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
+  standing_route_active?: boolean
   credential_fingerprint?: string | null
   removed?: boolean
 }
@@ -39,6 +40,7 @@ export interface ProviderConfiguration {
     status: 'queued' | 'discovering' | 'checked' | 'blocked'
     catalog: ProviderMetadata | null
     live_test?: ProviderLiveTest | null
+    groq_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
     last_checked_at: string | null
     next_check_at: string | null
     blocker: 'verified_evidence_required' | 'credential_unavailable' | 'permission_revoked' | null
@@ -61,6 +63,11 @@ export interface ProviderLiveTest {
   quality_percent?: number | null
   qualification_checks?: Record<string, string> | null
   screened_role?: 'bounded_text_planning' | null
+  measured_responses?: number | null
+  expected_responses?: number | null
+  mean_latency_ms?: number | null
+  reported_input_tokens?: number | null
+  reported_output_tokens?: number | null
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]

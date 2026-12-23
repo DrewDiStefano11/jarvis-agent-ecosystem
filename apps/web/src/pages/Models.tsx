@@ -98,6 +98,7 @@ function stateAccent(state: string) {
 
 const connectionErrors: Record<string, string> = {
   MODEL_TEST_AUTHENTICATION_FAILED: 'The provider rejected the API key. Check the key and try again.',
+  MODEL_TEST_PROVIDER_FORBIDDEN: 'The provider returned HTTP 403. Verify that this account has API access.',
   MODEL_TEST_RATE_LIMITED: 'The provider rate-limited the test. Try again later.',
   MODEL_TEST_INVALID_RESPONSE: 'The provider returned an invalid model catalog.',
   MODEL_TEST_UNAVAILABLE: 'The provider could not be reached or verified. Try again later.',
@@ -107,13 +108,24 @@ const connectionErrors: Record<string, string> = {
 
 const connectionStates: Record<string, string> = {
   authentication_failed: 'Key rejected', rate_limited: 'Rate limited',
+  provider_forbidden: 'API access forbidden (403)',
   unavailable: 'Unavailable', invalid_catalog: 'Invalid response',
 }
 
 const liveTestReasons: Record<string, string> = {
+  provider_forbidden: 'The provider returned HTTP 403. Verify that this account has API access.',
   verified_route_required: 'Requires an enabled, verified zero-cost route for this exact model.',
   groq_free_account_evidence_required: 'Confirm the saved key belongs to your Groq Free organization in Provider settings.',
   groq_bootstrap_already_consumed: 'The earlier Groq bootstrap needs review before another request can be sent.',
+  mistral_no_api_budget: 'Mistral reports that this developer key has no API budget configured.',
+  mistral_zero_cost_api_unverified: 'Mistral’s zero-cost developer API entitlement could not be verified for this key.',
+  siliconflow_region_pricing_unverified: 'Verify a zero-priced chat model for this key on the SiliconFlow international endpoint.',
+  hyperbolic_free_account_unverified: 'Hyperbolic requires verified free API access for this key and exact model.',
+  cloudflare_neuron_budget_required: 'Workers AI requires a verified account and a model-specific neuron budget.',
+  verified_free_route_required: 'This provider needs a verified zero-cost chat model, account, and quota before inference.',
+  verified_free_allowance_expired: 'The exact model’s verified account allowance expired.',
+  qualification_quota_unavailable: 'Verified free quota cannot cover the benchmark.',
+  provider_key_not_verified: 'The catalog did not confirm the saved key for inference.',
   groq_free_account_evidence_expired: 'The verified Groq Free organization evidence expired.',
   groq_quota_unavailable: 'The verified Groq quota is unavailable.',
   qualification_authority_changed: 'Qualification authorization changed during the test.',
@@ -340,7 +352,7 @@ export function Models() {
         const obs = matchesAcceptance?.quota_observation
         const onboarding = providers.data?.onboarding?.[profile.provider_name]
         const catalog = onboarding?.catalog
-        const daily = catalog?.openrouter_daily_quota
+        const daily = onboarding?.groq_daily_quota ?? catalog?.openrouter_daily_quota
         const liveTest = onboarding?.live_test
         const latestScreening = providers.liveScreeningRuns?.find(run => run.provider_name === profile.provider_name && run.integration === profile.integration && run.model === profile.selected_model)
         const limitRpd = matchesAcceptance?.plan.evidence.limits.rpd ?? 0
@@ -354,11 +366,14 @@ export function Models() {
         const liveResponded = liveObserved && liveTest?.response != null
         const observed = completed.length + tests.filter(run => run.status === 'failed').length + Number(liveObserved)
         const latencies = completed.flatMap(run => run.measurement ? [run.measurement.latency_ms] : [])
-        if (liveResponded && liveTest?.latency_ms != null) latencies.push(liveTest.latency_ms)
+        const liveLatency = liveTest?.mean_latency_ms ?? liveTest?.latency_ms
+        if (liveObserved && liveLatency != null) latencies.push(liveLatency)
         const tokens = tests.flatMap(run => [run.measurement?.input_tokens, run.measurement?.output_tokens])
           .filter((value): value is number => value != null)
-        if (liveTest?.input_tokens != null) tokens.push(liveTest.input_tokens)
-        if (liveTest?.output_tokens != null) tokens.push(liveTest.output_tokens)
+        const liveInputTokens = liveTest?.reported_input_tokens ?? liveTest?.input_tokens
+        const liveOutputTokens = liveTest?.reported_output_tokens ?? liveTest?.output_tokens
+        if (liveInputTokens != null) tokens.push(liveInputTokens)
+        if (liveOutputTokens != null) tokens.push(liveOutputTokens)
         const lastSuccessfulTest = [...completed.flatMap(run => run.finished_at ? [run.finished_at] : []),
           ...(liveTest?.last_successful_at ? [liveTest.last_successful_at] : [])]
           .sort((left, right) => Date.parse(right) - Date.parse(left))[0]
@@ -366,10 +381,11 @@ export function Models() {
           provider_name: profile.provider_name,
           integration: profile.integration,
           selected_model: profile.selected_model || liveTest?.model || '',
-          role: profile.enabled ? 'Enabled in configuration'
+          role: profile.standing_route_active ? 'Bounded text planning active' : profile.enabled ? 'Enabled in configuration'
             : liveTest?.screened_role || (liveTest?.status === 'passed' && liveTest.qualification_checks) ? 'Bounded text planning screened'
             : 'Disabled in configuration',
-          state: !profile.enabled && liveTest?.status === 'passed' && liveTest.qualification_checks
+          state: profile.standing_route_active ? 'active under standing authorization'
+            : !profile.enabled && liveTest?.status === 'passed' && liveTest.qualification_checks
             ? 'qualified · routing inactive' : profile.state,
           connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated ? 'Authenticated' : 'Public catalog available'
             : catalog ? connectionStates[catalog.state] : undefined,
@@ -379,12 +395,14 @@ export function Models() {
           quotaRemainingPct,
           resetWindow: obs?.rpd_resets_at ?? (daily ? new Date(daily.observed_at).toLocaleString() : 'Unmeasured'),
           avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : null,
-          reliabilityPct: observed ? Math.round((completed.length + Number(liveResponded)) / observed * 100) : null,
+          reliabilityPct: liveTest?.expected_responses && liveTest.measured_responses != null
+            ? Math.round(100 * liveTest.measured_responses / liveTest.expected_responses)
+            : observed ? Math.round((completed.length + Number(liveResponded)) / observed * 100) : null,
           tokensRecorded: tokens.length ? tokens.reduce((sum, value) => sum + value, 0) : null,
           lastSuccessfulTest,
           liveTest,
           screening: latestScreening,
-          capabilities: Object.keys(profile.model_assignments),
+          capabilities: profile.standing_route_active ? ['chat'] : Object.keys(profile.model_assignments),
         }
       })
     }

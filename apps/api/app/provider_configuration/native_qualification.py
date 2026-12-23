@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 from hashlib import sha256
+from statistics import mean
 from uuid import UUID
 
 from app.agent_runtime.errors import AgentRuntimeError
@@ -11,13 +12,13 @@ from app.model_evaluation.live_screening import ScreeningProvider
 from app.model_evaluation.runner import build_request
 from app.model_evaluation.screening import score_screening_provider
 from app.model_evaluation.screening_cases import SCREENING_CASES
-from app.model_providers.contracts import ModelCapability
-from app.model_providers.free_endpoints import compatible_endpoint
-from app.model_providers.openai_compatible import OpenAICompatibleProvider
+from app.model_providers.errors import ModelProviderError
 from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT, FreeAllowance
 from app.models.groq_acceptance import PrepareGroqAcceptance
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL, LiveScreeningPlan
 from app.provider_configuration.groq_repository import GroqRepository
+from app.provider_configuration.metadata import mistral_api_budget_reason
+from app.provider_configuration.standing import QUALIFICATION_SUPPORTED, fingerprint, make_adapter
 from app.self_build.policy import digest
 
 MODEL = GROQ_REASONING_DIAGNOSTIC_MODEL
@@ -73,6 +74,7 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
     if service.credential_vault is not None:
         return None
     repository = GroqRepository(service.app)
+    standing = state.standing_routes.grants.get(name)
 
     def binding(session):
         authorization = authorize(session)
@@ -91,11 +93,18 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         if not row.encrypted_credential:
             return {"reason": "credential_unavailable"}
         key = service.open_credential(row, profile)
-        fingerprint = sha256(key.get_secret_value().encode()).hexdigest()
-        receipt = repository.qualification_receipt(session, name, MODEL, fingerprint)
+        key_hash = sha256(key.get_secret_value().encode()).hexdigest()
+        receipt = (
+            repository.qualification_receipt(
+                session, name, MODEL, key_hash, account_id=standing.account_id
+            )
+            if standing is not None and standing.credential_fingerprint == key_hash
+            else None
+        )
+        receipt = receipt or repository.qualification_receipt(session, name, MODEL, key_hash)
         if receipt is None:
             if authorization.get("confirmGroqFree") is True:
-                return {"bootstrap_fingerprint": fingerprint}
+                return {"bootstrap_fingerprint": key_hash}
             return {"reason": "groq_free_account_evidence_required"}
         evidence = receipt.plan.evidence
         verified_at = evidence.verified_at
@@ -159,36 +168,173 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         billing_enabled=False,
     )
 
+    production_grant = None
+    if standing is not None and (
+        standing.account_id == evidence.account_id
+        and standing.credential_fingerprint == evidence.credential_fingerprint
+    ):
+        try:
+            service.require_account_evidence(standing, MODEL)
+        except ModelProviderError:
+            pass
+        else:
+            production_grant = standing
+    return await _run(
+        service,
+        actor,
+        revision,
+        intent,
+        grant,
+        key,
+        profile_digest,
+        expires_at,
+        lambda session: binding(session) == current,
+        receipt_id=receipt.id,
+        production_grant=production_grant,
+    )
+
+
+_QUALIFICATION_BLOCKERS = {
+    "siliconflow": "siliconflow_region_pricing_unverified",
+    "hyperbolic": "hyperbolic_free_account_unverified",
+    "cloudflare": "cloudflare_neuron_budget_required",
+}
+
+
+async def qualify_saved_provider(
+    service, actor, name, revision, catalog, intent, authorize, *, client=None
+):
+    state = service.app.state
+    if service.credential_vault is not None:
+        return None
+    with service.repository.sessions() as session:
+        service.authorize(actor, session)
+        authorize(session)
+        existing = service.repository.read(session, name)
+    if existing is None or existing[0].revision != revision:
+        return {"status": "blocked", "reason": "qualification_authority_changed"}
+    _, profile = existing
+    if profile.integration == "groq":
+        return await qualify_saved_groq(service, actor, name, revision, catalog, intent, authorize)
+    if profile.enabled and name not in state.standing_routes.grants:
+        return None
+    if catalog is None or catalog.state != "catalog_confirmed":
+        return {
+            "status": "blocked",
+            "reason": catalog.state if catalog is not None else "catalog_unavailable",
+        }
+    if catalog.credential_authenticated is False:
+        return {"status": "blocked", "reason": "provider_key_not_verified"}
+    if profile.integration == "mistral" and catalog.credential_authenticated is True:
+        with service.repository.sessions() as session:
+            authorize(session)
+            service.authorize(actor, session)
+            current = service.repository.read(session, name)
+            if (
+                current is None
+                or current[0].revision != revision
+                or not current[0].encrypted_credential
+            ):
+                return {"status": "blocked", "reason": "qualification_authority_changed"}
+            key = service.open_credential(*current)
+        reason = await mistral_api_budget_reason(key, client=client)
+        return {"status": "blocked", "reason": reason}
+    grant = state.standing_routes.qualification_grants.get(name)
+    if grant is None or grant.integration not in QUALIFICATION_SUPPORTED:
+        return {
+            "status": "blocked",
+            "reason": _QUALIFICATION_BLOCKERS.get(
+                profile.integration, "verified_free_route_required"
+            ),
+        }
+    model = next(iter(grant.models))
+    if not (model in catalog.models or catalog.exact_model_available is True):
+        return {"status": "blocked", "reason": "approved_model_not_in_catalog", "model": model}
+
+    def binding(session):
+        authorize(session)
+        service.authorize(actor, session)
+        saved = service.repository.read(session, name)
+        control = session.get(SystemStateRow, 1)
+        if saved is None or control is None or control.emergency_stop:
+            return None
+        row, configuration = saved
+        if (
+            row.revision != revision
+            or not row.encrypted_credential
+            or configuration.integration != grant.integration
+            or configuration.selected_model not in {"", model}
+        ):
+            return None
+        service.require_account_evidence(grant, model)
+        key = service.open_credential(row, configuration)
+        if sha256(key.get_secret_value().encode()).hexdigest() != grant.credential_fingerprint:
+            return None
+        return row.private_digest, key
+
+    try:
+        with service.repository.sessions() as session:
+            current = binding(session)
+    except ModelProviderError:
+        return {"status": "blocked", "reason": "verified_free_allowance_expired", "model": model}
+    if current is None:
+        return {"status": "blocked", "reason": "qualification_authority_changed", "model": model}
+    expires = min(
+        datetime.fromisoformat(intent["requested_at"]) + WINDOW,
+        grant.valid_until,
+        grant.resets_at,
+    )
+    return await _run(
+        service,
+        actor,
+        revision,
+        intent,
+        grant,
+        current[1],
+        current[0],
+        expires,
+        lambda session: binding(session) == current,
+        production_grant=grant if state.standing_routes.grants.get(name) == grant else None,
+    )
+
+
+async def _run(
+    service,
+    actor,
+    revision,
+    intent,
+    grant,
+    key,
+    profile_digest,
+    expires_at,
+    authorized,
+    *,
+    receipt_id=None,
+    production_grant=None,
+):
+    state = service.app.state
+    model = next(iter(grant.models))
+    name = grant.provider
+    blocked = {"status": "blocked", "model": model}
+    now = GroqRepository.now
+
     def check(session):
-        return repository.now() < expires_at and binding(session) == current
+        return now() < expires_at and authorized(session)
 
     def guard():
         try:
             with service.repository.sessions() as session:
                 return check(session)
-        except (AgentRuntimeError, DomainError):
+        except (AgentRuntimeError, DomainError, ModelProviderError):
             return False
 
-    endpoint = compatible_endpoint(grant)
-    adapter = OpenAICompatibleProvider(
-        name=name,
-        base_url=endpoint,
-        api_key=key,
-        default_model=MODEL,
-        capabilities=frozenset({ModelCapability.CHAT, ModelCapability.TEXT_GENERATION}),
-        execution_mode="free_only",
-        free_allowance=grant,
-        groq_capacity=state.groq_capacity,
-        configuration_guard=guard,
-        strict_screening=True,
-        groq_low_reasoning=True,
-    )
+    adapter = make_adapter(state, grant, key, guard, screening=True, timeout=_TIMEOUT)
     plan = LiveScreeningPlan(
         run_id=UUID(intent["test_id"]),
         provider_name=name,
-        integration="groq",
-        model=MODEL,
-        endpoint=endpoint + "chat/completions",
+        integration=grant.integration,
+        model=model,
+        endpoint=adapter.base_url + "chat/completions",
         expires_at=expires_at,
         timeout_seconds_per_request=_TIMEOUT,
         requests=[
@@ -197,8 +343,15 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         ],
     )
     plan_hash = digest(plan.model_dump(mode="json"))
-    if not state.groq_capacity.available(grant, MODEL, 1):
-        return {**blocked, "reason": "groq_quota_unavailable"}
+    if grant.integration == "groq":
+        if not state.groq_capacity.available(grant, model, 1):
+            return {**blocked, "reason": "groq_quota_unavailable"}
+    else:
+        adapter.free_capacity.configure([grant])
+        if not adapter.free_capacity.available(
+            grant, model, required_requests=len(SCREENING_CASES)
+        ):
+            return {**blocked, "reason": "qualification_quota_unavailable"}
 
     with state.task_leases._write() as session:
         if not check(session):
@@ -212,7 +365,7 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
                 "testId": intent["test_id"],
                 "profileRevision": revision,
                 "profileDigest": profile_digest,
-                "receiptId": receipt.id,
+                "receiptId": receipt_id,
                 "planHash": plan_hash,
                 "plan": plan.model_dump(mode="json"),
             },
@@ -238,9 +391,16 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
             )
         state.repository.refresh_event_cursor()
 
+    # New providers start with the small structured response case. The existing
+    # Groq sequence stays fixed to its previously verified benchmark.
+    ordered_cases = tuple(cases.values())
+    if grant.integration != "groq":
+        ordered_cases = tuple(
+            sorted(ordered_cases, key=lambda item: item.task.category != "instruction_following")
+        )
     scored = await score_screening_provider(
         provider,
-        tuple(item.case for item in cases.values()),
+        tuple(item.case for item in ordered_cases),
         1,
         response_for=provider.response_for,
         record_usage=True,
@@ -257,11 +417,32 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         None,
     )
     result = {
-        "model": MODEL,
+        "model": model,
         "qualification_checks": results,
         "quality_percent": scored.quality_percent,
         "planning_passed": results.get("planning") == "ok",
     }
+    responses = [
+        attempt
+        for task in scored.tasks
+        for attempt in task.attempts
+        if attempt.response is not None
+    ]
+    latencies = [attempt.latency_ms for attempt in responses if attempt.latency_ms is not None]
+    usage = {
+        field: [getattr(attempt, field) for attempt in responses]
+        for field in ("input_tokens", "output_tokens")
+    }
+    result.update(
+        measured_responses=len(responses),
+        expected_responses=len(cases),
+        mean_latency_ms=round(mean(latencies)) if latencies else None,
+        **{
+            f"reported_{field}": sum(values)
+            for field, values in usage.items()
+            if values and all(value is not None for value in values)
+        },
+    )
     if planning and planning.attempts and planning.attempts[0].response is not None:
         attempt = planning.attempts[0]
         case = cases[planning.task_id].case
@@ -279,7 +460,12 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
             **result,
             "status": "passed",
             "screened_role": "bounded_text_planning",
-            "last_successful_at": repository.now().isoformat(),
+            "last_successful_at": now().isoformat(),
+            **(
+                {"route_authority": fingerprint(production_grant), "profile_digest": profile_digest}
+                if production_grant is not None
+                else {}
+            ),
         }
     reason = next(iter(provider.failures.values()), "qualification_checks_failed")
     return {**result, "status": "failed", "reason": reason}
