@@ -27,37 +27,36 @@ refresh. **Remove provider** also revokes the stored credential and removes
 the profile from the active list. Its audit trail and benchmark history are
 retained. Restore it from **Removed providers** with a new key.
 
-Catalog discovery uses fixed read-only endpoints. The native Groq
-**Test & Save** and **Test** actions authorize a qualification run for the
-saved profile revision and exact `openai/gpt-oss-120b` model. Confirm in **Test &
-Save** that the key belongs to your Groq Free organization. For an existing
-inactive Groq profile, the same form can reuse the protected key. With that
-confirmation and an authenticated catalog match, JARVIS automatically runs the
-one-request bootstrap and records the validated reply and provider quota.
-The receipt identifies the owner's confirmation separately from provider
-measurements. The local qualification quota is shared across such confirmations
-and a confirmation cannot replenish it or authorize production inference.
-Native Test & Save also accepts a saved owner confirmation for the displayed
-exact eligible models on Gemini, OpenRouter, Kilo, Cohere, AIHubMix and Typhoon.
-Gemini requires an unbilled Free Tier project, Cohere a trial key, and the
-gateways require their stated free-route and fallback restrictions. Typhoon's
-official research endpoint is available at no charge. A successful screen
-remains visible separately from an interrupted or blocked later attempt.
-Owner confirmation permits synthetic qualification only.
+Catalog discovery uses fixed read-only endpoints. **Test & Save** can record
+the owner's consent for an exact model and saved key. Retests reuse that
+consent while the credential and scope remain valid. Account-dependent billing
+requires current nonbillable evidence for the exact key and route before the
+worker dispatches. Earlier owner-attested Groq runs remain available in the
+inspector. A new Groq run requires a current native receipt for the verified
+organization and model.
 
-Qualification can run while production routing is disabled. An authorization
-expires after five minutes or when its account evidence expires, whichever comes
-first. Each of the five synthetic checks has an eight-second timeout and a
-256-token output limit. The worker rechecks the saved revision, account receipt,
-operator permission, emergency stop and Groq quota before sending. It records the
-exact request plan and per-case evidence in the audit log. An interrupted
-dispatch is never replayed automatically. The **Provider & Quota Inspector**
-shows the screen results and the planning request's redacted answer, latency and
-usage. The same bounded suite can also run for exact Google Gemini, OpenRouter,
-Kilo, Typhoon, Cohere and AIHubMix models covered by current, key-bound evidence.
-Use the host's `JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON` for synthetic-only
-allowances. The four manual adapters require their existing provider-specific
-allowance types. Catalog access and trial credits alone do not authorize a test.
+Qualification can run while production routing is inactive. For independently
+verified allowances, the host must request `free_only` execution and set
+`JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. The host can separately enable
+synthetic-only screening for the official Typhoon research endpoint with
+`JARVIS_NATIVE_QUALIFICATION_ENABLED=true`.
+
+Each qualification authorization expires after five minutes or when the
+account evidence expires. The five synthetic checks use bounded requests and
+outputs. The worker rechecks the saved revision, operator permission, host
+policy, emergency stop and quota before dispatch. The audit log records the
+plan, per-case evidence and measured results. An interrupted dispatch is never
+replayed automatically. Use `JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON` for
+current, key-bound screening allowances on Gemini, OpenRouter, Kilo, Typhoon,
+Cohere, AIHubMix or SambaNova. SambaNova screening is limited to an exact
+`gpt-oss-120b` Free-plan grant with confirmed absence of a payment method.
+
+The **Provider & Quota Inspector** retains measured results after an unsuccessful
+retest and displays provider-reported counters separately from documented limits
+and local qualification budgets. Gauges show the remaining percentage at the
+last observation. Gemini and Cohere screening grades bare JSON separately from
+answer correctness and can rescore archived replies with a single complete
+Markdown fence without making another request.
 
 For ordinary bounded text planning, the owner can list profile names in
 `JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS` and supply current, independently verified
@@ -69,8 +68,7 @@ and set `JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED=true`.
 JARVIS activates each covered model after a passing screen on the same key and
 profile revision. Credential changes, removal, emergency stop, expired evidence
 and exhausted quota make the route unavailable. Groq production still requires
-the independently verified native receipt for its canonical account. The
-owner-attested Groq qualification receipt is limited to synthetic tests.
+the independently verified native receipt for its canonical account.
 
 On an already active verified native route, **Test** can also run the existing
 single synthetic planning check. Hosted Resources uses its existing approved

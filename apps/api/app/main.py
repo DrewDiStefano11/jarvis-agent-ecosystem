@@ -483,6 +483,12 @@ def create_app(
     from app.provider_configuration.groq_capacity import GroqCapacityStore
 
     app.state.groq_capacity = GroqCapacityStore(app)
+    from functools import partial
+
+    from app.provider_configuration.quota_observations import capture
+
+    app.state.provider_quota_observer = partial(capture, app)
+    app.state.provider_runtime_controls = controls
     app.state.model_router = build_model_router(
         settings,
         session_factory,
@@ -490,6 +496,7 @@ def create_app(
         configuration_guard=provider_configuration.live,
         model_assignments=provider_configuration.assignments(),
         groq_capacity=app.state.groq_capacity,
+        quota_observer=app.state.provider_quota_observer,
     )
     app.state.model_execution_repository = ModelExecutionRepository(
         session_factory,

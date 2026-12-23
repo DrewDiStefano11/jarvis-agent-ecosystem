@@ -114,7 +114,7 @@ class FreeAllowance(BaseModel):
         return self
 
 
-ManualOnlyIntegration = Literal["kilo", "typhoon", "cohere", "aihubmix"]
+ManualOnlyIntegration = Literal["kilo", "typhoon", "cohere", "aihubmix", "sambanova"]
 
 
 class ManualOnlyAllowance(FreeAllowance):
@@ -145,6 +145,13 @@ class TyphoonManualAllowance(ManualOnlyAllowance):
     models: frozenset[Literal["typhoon-v2.5-30b-a3b-instruct", "typhoon-v2.1-12b-instruct"]] = (
         Field(min_length=1, max_length=1)
     )
+
+
+class SambaNovaManualAllowance(ManualOnlyAllowance):
+    integration: Literal["sambanova"]
+    models: frozenset[Literal["gpt-oss-120b"]] = Field(min_length=1, max_length=1)
+    remaining_requests: int = Field(ge=0, le=20, strict=True)
+    free_plan_without_payment_method: Literal[True]
 
 
 class CohereManualAllowance(ManualOnlyAllowance):

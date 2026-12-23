@@ -41,12 +41,24 @@ export interface ProviderConfiguration {
     catalog: ProviderMetadata | null
     live_test?: ProviderLiveTest | null
     last_qualification?: ProviderLiveTest | null
+    last_inference?: ProviderLiveTest | null
+    quota_observations?: ProviderQuotaObservation[]
     groq_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
     last_checked_at: string | null
     next_check_at: string | null
     blocker: 'verified_evidence_required' | 'credential_unavailable' | 'permission_revoked' | null
     recent_tests?: { tested_at: string; state: string; latency_ms: number | null }[]
   }>
+}
+export interface ProviderQuotaObservation {
+  source: 'provider' | 'documented' | 'local'
+  unit: 'requests' | 'tokens' | 'credits' | 'neurons'
+  window: 'minute' | 'day' | 'month' | 'lifetime' | 'unspecified'
+  limit?: number | null
+  remaining?: number | null
+  used?: number | null
+  resets_at?: string | null
+  observed_at?: string | null
 }
 export interface ProviderLiveTest {
   status: 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'interrupted'
@@ -62,6 +74,9 @@ export interface ProviderLiveTest {
   output_tokens?: number | null
   planning_passed?: boolean | null
   quality_percent?: number | null
+  structured_responses?: number | null
+  rescored_from_archive?: boolean
+  original_quality_percent?: number | null
   qualification_checks?: Record<string, string> | null
   screened_role?: 'bounded_text_planning' | null
   qualification_authority?: 'owner_attested' | 'provider_documented' | 'verified_allowance' | null

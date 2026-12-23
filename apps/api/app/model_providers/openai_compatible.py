@@ -80,6 +80,8 @@ class OpenAICompatibleProvider(ProviderBase):
         groq_capacity=None,
         strict_screening: bool = False,
         groq_low_reasoning: bool = False,
+        screening_json_object: bool = False,
+        quota_observer=None,
     ) -> None:
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ProviderConfigurationError("provider name must contain 1 to 120 characters")
@@ -155,6 +157,8 @@ class OpenAICompatibleProvider(ProviderBase):
         ):
             raise ProviderConfigurationError("Groq low reasoning requires the exact guarded model")
         self.groq_low_reasoning = groq_low_reasoning
+        self.screening_json_object = screening_json_object and strict_screening
+        self.quota_observer = quota_observer
         if isinstance(free_allowance, ManualOnlyAllowance) and not strict_screening:
             raise ProviderConfigurationError(
                 "This provider requires isolated manual test admission"
@@ -302,6 +306,8 @@ class OpenAICompatibleProvider(ProviderBase):
                     "schema": request.output_schema.json_schema,
                 },
             }
+        if self.screening_json_object and not request.tools and "response_format" not in payload:
+            payload["response_format"] = {"type": "json_object"}
         if self.strict_screening and self.free_allowance.integration == "openrouter":
             payload["provider"] = {
                 "allow_fallbacks": False,
@@ -392,6 +398,8 @@ class OpenAICompatibleProvider(ProviderBase):
                 headers=self._headers() if self._client is not None else None,
                 timeout=request.timeout_seconds or self.timeout_seconds,
             )
+            if self.quota_observer is not None and self.free_allowance is not None:
+                self.quota_observer(self.free_allowance, model, response.headers)
             if groq_context is not None:
                 groq_context["received_at"] = datetime.now(UTC)
                 if response.status_code == 429:

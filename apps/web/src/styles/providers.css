@@ -211,6 +211,15 @@
   display: block;
   user-select: none;
 }
+.res-provider-graph-scroll {
+  width: 310px;
+  height: 362px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.res-provider-graph-scroll > svg { display: block; }
 
 .res-svg-interactive {
   cursor: pointer;
@@ -392,6 +401,15 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.015em;
 }
+.res-quota-observation {
+  gap: 0.6rem;
+  margin-top: 0.35rem;
+}
+
+.res-quota-observation span:last-child {
+  text-align: right;
+}
+
 .res-quota-meta-row {
   display: flex;
   justify-content: space-between;

@@ -13,7 +13,7 @@ from app.core.errors import DomainError
 from app.db.models import IdentityAgentRow, SystemStateRow
 from app.model_evaluation.runner import build_request
 from app.model_evaluation.screening import score_screening_provider
-from app.model_evaluation.screening_cases import SCREENING_CASES
+from app.model_evaluation.screening_cases import SCREENING_CASES, normalize_json_answer
 from app.model_providers.contracts import ModelCapability, ModelExecutionRequest, ModelOutputSchema
 from app.model_providers.errors import (
     ErrorCategory,
@@ -84,7 +84,7 @@ class ScreeningProvider:
     inference_mode = "approved_provider"
     is_local = False
 
-    def __init__(self, adapter, capacity, plan, *, require_full_quota=True):
+    def __init__(self, adapter, capacity, plan, *, require_full_quota=True, normalize_json=False):
         self.adapter = adapter
         self.capacity = capacity
         self.timeout_seconds = plan.timeout_seconds_per_request
@@ -97,6 +97,7 @@ class ScreeningProvider:
         self.failures = {}
         self.halted = False
         self.require_full_quota = require_full_quota
+        self.normalize_json = normalize_json
 
     async def generate(self, request):
         case_id = request.task_id.split(":")[0]
@@ -144,6 +145,8 @@ class ScreeningProvider:
         # Retain only the evaluator's bounded, redacted answer for the report.
         if len(result.content) <= 2048:
             self.responses[case_id] = redact_secrets(result.content)
+            if self.normalize_json:
+                return result.model_copy(update={"content": normalize_json_answer(result.content)})
         return result
 
     def response_for(self, case_id, repetition):

@@ -13,8 +13,8 @@ from app.model_evaluation.runner import build_request
 from app.model_evaluation.screening import score_screening_provider
 from app.model_evaluation.screening_cases import SCREENING_CASES
 from app.model_providers.errors import ModelProviderError
+from app.model_providers.free_capacity import bucket_key, window_key
 from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT, FreeAllowance
-from app.models.groq_acceptance import PrepareGroqAcceptance
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL, LiveScreeningPlan
 from app.provider_configuration.groq_repository import GroqRepository
 from app.provider_configuration.metadata import mistral_api_budget_reason
@@ -30,48 +30,6 @@ from app.self_build.policy import digest
 MODEL = GROQ_REASONING_DIAGNOSTIC_MODEL
 WINDOW = timedelta(minutes=5)
 _TIMEOUT = 8
-_FREE_LIMITS = {"rpm": 10, "rpd": 100, "tpm": 8000, "tpd": 200000}
-_FREE_LIMITS_REFERENCE = "https://console.groq.com/docs/rate-limits"
-
-
-async def _bootstrap_confirmed_key(service, actor, name, revision, fingerprint, intent, authorize):
-    acceptance = service.app.state.groq_acceptance_service
-    now = acceptance.repository.now()
-    reference = f"jarvis:operator-groq-free/{intent['test_id']}"
-    evidence = {
-        "account_id": GROQ_ONBOARDING_ACCOUNT,
-        "model": MODEL,
-        "credential_fingerprint": fingerprint,
-        "plan": "Free",
-        "nonbillable": True,
-        "billing_enabled": False,
-        "credit_consumption": False,
-        "automatic_recharge": False,
-        "limits": _FREE_LIMITS,
-        "verified_at": now,
-        "valid_until": now + timedelta(minutes=15),
-        "evidence_references": [reference, _FREE_LIMITS_REFERENCE],
-        "account_key_association_confirmed": True,
-    }
-    evidence["evidence_digest"] = digest(
-        {
-            **evidence,
-            "verified_at": now.isoformat(),
-            "valid_until": evidence["valid_until"].isoformat(),
-        }
-    )
-    plan = acceptance.prepare(
-        actor,
-        PrepareGroqAcceptance(
-            provider_name=name, expected_revision=revision, account_evidence=evidence
-        ),
-        onboarding_authorize=authorize,
-    )
-    # A consumed or uncertain bootstrap stays consumed, including across aliases and key rotations.
-    if plan.plan.evidence.evidence_references[0] != reference:
-        return None
-    acceptance.approve(actor, plan.id, plan.plan_hash, onboarding_authorize=authorize)
-    return await acceptance.execute(actor, plan.id, plan.plan_hash, onboarding_authorize=authorize)
 
 
 async def qualify_saved_groq(service, actor, name, revision, catalog, intent, authorize):
@@ -79,11 +37,12 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
     state = service.app.state
     if service.credential_vault is not None:
         return None
+    controls = state.provider_runtime_controls
     repository = GroqRepository(service.app)
     standing = state.standing_routes.grants.get(name)
 
     def binding(session):
-        authorization = authorize(session)
+        authorize(session)
         service.authorize(actor, session)
         current = service.repository.read(session, name)
         if current is None or current[0].revision != revision:
@@ -111,19 +70,14 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         )
         receipt = receipt or repository.qualification_receipt(session, name, MODEL, key_hash)
         if receipt is None:
-            if authorization.get("confirmGroqFree") is True:
-                return {"bootstrap_fingerprint": key_hash}
             return {"reason": "groq_free_account_evidence_required"}
         evidence = receipt.plan.evidence
         verified_at = evidence.verified_at
         valid_until = evidence.valid_until
-        if (
-            evidence.account_id == GROQ_ONBOARDING_ACCOUNT
-            and confirmation(session, row, profile) is not None
-        ):
-            # Reuse the saved owner scope for this synthetic run and the same quota ledger.
-            verified_at = datetime.fromisoformat(intent["requested_at"])
-            valid_until = verified_at + timedelta(minutes=15)
+        if evidence.account_id == GROQ_ONBOARDING_ACCOUNT:
+            return {"reason": "current_nonbillable_evidence_required"}
+        if not controls.verified_cloud_requested:
+            return {"reason": "qualification_host_disabled"}
         if not verified_at <= repository.now() < valid_until:
             return {"reason": "groq_free_account_evidence_expired"}
         return row.private_digest, receipt, key, verified_at, valid_until
@@ -139,21 +93,8 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         return {**blocked, "reason": "credential_unavailable"}
     if MODEL not in catalog.models:
         return {**blocked, "reason": "approved_model_not_in_catalog"}
-    if isinstance(current, dict) and "bootstrap_fingerprint" in current:
-        receipt = await _bootstrap_confirmed_key(
-            service, actor, name, revision, current["bootstrap_fingerprint"], intent, authorize
-        )
-        if receipt is None or not receipt.initialized_capacity:
-            return {
-                **blocked,
-                "reason": receipt.result_code if receipt else "groq_bootstrap_already_consumed",
-            }
-        with service.repository.sessions() as session:
-            current = binding(session)
     if isinstance(current, dict):
         return {**blocked, **current}
-    if current is None:
-        return {**blocked, "reason": "qualification_authority_changed"}
 
     profile_digest, receipt, key, verified_at, valid_until = current
     evidence = receipt.plan.evidence
@@ -207,6 +148,7 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
 
 
 _QUALIFICATION_BLOCKERS = {
+    "sambanova": "sambanova_free_account_unverified",
     "siliconflow": "siliconflow_region_pricing_unverified",
     "hyperbolic": "hyperbolic_free_account_unverified",
     "cloudflare": "cloudflare_neuron_budget_required",
@@ -253,6 +195,7 @@ async def qualify_saved_provider(
         return {"status": "blocked", "reason": reason}
     grant = state.standing_routes.qualification_grants.get(name)
     owner_scope = grant is None
+    controls = state.provider_runtime_controls
     proof = None
     if owner_scope and profile.integration in MODELS and saved_row.encrypted_credential:
         with service.repository.sessions() as session:
@@ -266,6 +209,8 @@ async def qualify_saved_provider(
             proof = confirmation(session, *current)
             if proof is None and profile.integration != "typhoon":
                 return {"status": "blocked", "reason": "confirm_free_model_in_provider_settings"}
+            if profile.integration != "typhoon":
+                return {"status": "blocked", "reason": "current_nonbillable_evidence_required"}
             key = service.open_credential(*current)
             grant = qualification_allowance(profile, key, proof, intent["requested_at"])
     if grant is None or grant.integration not in QUALIFICATION_SUPPORTED:
@@ -275,6 +220,10 @@ async def qualify_saved_provider(
                 profile.integration, "verified_free_route_required"
             ),
         }
+    if not (
+        controls.native_qualification_enabled if owner_scope else controls.verified_cloud_requested
+    ):
+        return {"status": "blocked", "reason": "qualification_host_disabled"}
     model = next(iter(grant.models))
     if not (model in catalog.models or catalog.exact_model_available is True):
         return {"status": "blocked", "reason": "approved_model_not_in_catalog", "model": model}
@@ -285,6 +234,12 @@ async def qualify_saved_provider(
         saved = service.repository.read(session, name)
         control = session.get(SystemStateRow, 1)
         if saved is None or control is None or control.emergency_stop:
+            return None
+        if not (
+            controls.native_qualification_enabled
+            if owner_scope
+            else controls.verified_cloud_requested
+        ):
             return None
         row, configuration = saved
         if (
@@ -384,6 +339,7 @@ async def _run(
         ],
     )
     plan_hash = digest(plan.model_dump(mode="json"))
+    local_quota = None
     if grant.integration == "groq":
         if not state.groq_capacity.available(grant, model, 1):
             return {**blocked, "reason": "groq_quota_unavailable"}
@@ -392,6 +348,16 @@ async def _run(
         minimum_requests = 1 if grant.integration == "typhoon" else len(SCREENING_CASES)
         if not adapter.free_capacity.available(grant, model, required_requests=minimum_requests):
             return {**blocked, "reason": "qualification_quota_unavailable"}
+        local_quota = {
+            "bucket": bucket_key(grant),
+            "window": window_key(grant),
+            "limit": grant.remaining_requests,
+            "period": (
+                {"cohere": "month", "aihubmix": "lifetime"}.get(grant.integration, "day")
+                if qualification_authority != "verified_allowance"
+                else "unspecified"
+            ),
+        }
 
     with state.task_leases._write() as session:
         if not check(session):
@@ -409,6 +375,7 @@ async def _run(
                 "qualificationAuthority": qualification_authority,
                 "planHash": plan_hash,
                 "plan": plan.model_dump(mode="json"),
+                "localQuota": local_quota,
             },
         )
     state.repository.refresh_event_cursor()
@@ -417,6 +384,7 @@ async def _run(
         state.model_router.capacity,
         plan,
         require_full_quota=grant.integration != "typhoon",
+        normalize_json=True,
     )
     cases = {item.case.case_id: item for item in SCREENING_CASES}
 
@@ -483,6 +451,12 @@ async def _run(
     result.update(
         measured_responses=len(responses),
         expected_responses=len(cases),
+        structured_responses=sum(
+            cases[task.task_id].case.expectations[0].check(attempt.response, None).passed
+            for task in scored.tasks
+            for attempt in task.attempts
+            if attempt.response is not None
+        ),
         mean_latency_ms=round(mean(latencies)) if latencies else None,
         **{
             f"reported_{field}": sum(values)

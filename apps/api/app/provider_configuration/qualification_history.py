@@ -7,12 +7,14 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.db.models import AuditEventRow
-from app.model_evaluation.screening_cases import SCREENING_CASES
+from app.model_evaluation.runner import EvalFailureCode, score_expectations
+from app.model_evaluation.screening_cases import SCREENING_CASES, normalize_json_answer
 from app.models.provider_configuration import ProviderLiveTestView
 from app.models.screening_benchmark import ScreeningTaskResult
 from app.self_build.policy import digest
 
 _CASES = {item.case.case_id: item.task.category for item in SCREENING_CASES}
+_EXPECTATIONS = {item.case.case_id: item.case.expectations for item in SCREENING_CASES}
 
 
 def _utc(value):
@@ -125,3 +127,99 @@ def latest_qualification(session, row, profile):
         except (ValidationError, ValueError, KeyError, TypeError):
             continue
     return None
+
+
+def latest_inference(session, row, profile):
+    if not row.encrypted_credential or profile.removed:
+        return None
+    payload = AuditEventRow.payload["payload"]
+    evidence = session.scalar(
+        select(AuditEventRow)
+        .where(
+            AuditEventRow.event_type.in_(
+                ("model.provider.live_test_completed", "model.provider.inference_preserved")
+            ),
+            payload["providerName"].as_string() == row.provider_name,
+            payload["profileDigest"].as_string() == row.private_digest,
+            payload["inferenceResult"]["measured_responses"].as_integer() > 0,
+        )
+        .order_by(AuditEventRow.timestamp.desc(), AuditEventRow.id.desc())
+        .limit(1)
+    )
+    return evidence.payload["payload"]["inferenceResult"] if evidence else None
+
+
+def rescore_archived_screening(session, row, profile, latest):
+    """Score retained live answers under the current JSON policy without provider calls."""
+    if (
+        profile.integration not in {"gemini", "cohere"}
+        or not latest
+        or latest.get("status") != "failed"
+        or latest.get("structured_responses") is not None
+        or latest.get("reason") != "qualification_checks_failed"
+    ):
+        return None
+    payload = AuditEventRow.payload["payload"]
+    test_id = latest["test_id"]
+    admission = session.scalar(
+        select(AuditEventRow).where(
+            AuditEventRow.event_type == "model.provider.qualification_authorized",
+            payload["testId"].as_string() == test_id,
+            payload["profileDigest"].as_string() == row.private_digest,
+        )
+    )
+    if admission is None:
+        return None
+    evidence = admission.payload["payload"]
+    plan = evidence["plan"]
+    plan_hash = evidence["planHash"]
+    if (
+        digest(plan) != plan_hash
+        or plan.get("provider_name") != row.provider_name
+        or plan.get("model") != latest.get("model")
+    ):
+        return None
+    events = session.scalars(
+        select(AuditEventRow).where(
+            AuditEventRow.event_type == "model.provider.qualification_case_completed",
+            payload["testId"].as_string() == test_id,
+            payload["planHash"].as_string() == plan_hash,
+        )
+    )
+    tasks = [
+        ScreeningTaskResult.model_validate(event.payload["payload"]["case"]) for event in events
+    ]
+    if len(tasks) != len(_CASES) or {case.task_id for case in tasks} != set(_CASES):
+        return None
+    outcomes = {}
+    scores = []
+    structured = 0
+    for task in tasks:
+        if len(task.attempts) != 1 or task.attempts[0].response is None:
+            return None
+        response = task.attempts[0].response
+        expectations = _EXPECTATIONS[task.task_id]
+        structured += expectations[0].check(response, None).passed
+        results, code = score_expectations(expectations, normalize_json_answer(response))
+        outcomes[_CASES[task.task_id]] = (
+            "response_format_invalid" if not results[0].passed else code.value
+        )
+        scores.append(sum(check.passed for check in results) / len(results))
+    passed = all(outcome == EvalFailureCode.OK for outcome in outcomes.values())
+    return ProviderLiveTestView.model_validate(
+        {
+            **latest,
+            "status": "passed" if passed else "failed",
+            "reason": None if passed else latest["reason"],
+            "screened_role": "bounded_text_planning" if passed else None,
+            "last_successful_at": latest.get("finished_at")
+            if passed
+            else latest.get("last_successful_at"),
+            "planning_passed": outcomes["planning"] == "ok",
+            "quality_percent": round(mean(scores) * 100, 2),
+            "qualification_checks": outcomes,
+            "structured_responses": structured,
+            "rescored_from_archive": True,
+            "original_quality_percent": latest.get("quality_percent"),
+        }
+    )

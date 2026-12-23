@@ -14,6 +14,7 @@ from app.models.ai_capacity import (
     FreeAllowance,
     KiloManualAllowance,
     ManualOnlyIntegration,
+    SambaNovaManualAllowance,
     TyphoonManualAllowance,
 )
 
@@ -140,6 +141,7 @@ class _PrepareIsolatedTest(BaseModel):
     evidence: (
         FreeAllowance
         | KiloManualAllowance
+        | SambaNovaManualAllowance
         | TyphoonManualAllowance
         | CohereManualAllowance
         | AIHubMixManualAllowance

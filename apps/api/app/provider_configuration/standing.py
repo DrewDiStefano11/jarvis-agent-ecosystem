@@ -16,6 +16,7 @@ from app.models.ai_capacity import (
     CohereManualAllowance,
     FreeAllowance,
     KiloManualAllowance,
+    SambaNovaManualAllowance,
     TyphoonManualAllowance,
 )
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL
@@ -23,12 +24,13 @@ from app.provider_configuration.repository import ProviderOnboardingRow
 from app.self_build.policy import digest
 
 SUPPORTED = {"groq", "gemini", "openrouter"}
-QUALIFICATION_SUPPORTED = SUPPORTED | {"aihubmix", "cohere", "kilo", "typhoon"}
+QUALIFICATION_SUPPORTED = SUPPORTED | {"aihubmix", "cohere", "kilo", "sambanova", "typhoon"}
 QualificationAllowance = (
     FreeAllowance
     | AIHubMixManualAllowance
     | CohereManualAllowance
     | KiloManualAllowance
+    | SambaNovaManualAllowance
     | TyphoonManualAllowance
 )
 
@@ -100,6 +102,8 @@ def make_adapter(state, grant, key, guard, *, screening=False, timeout=8):
         configuration_guard=guard,
         strict_screening=screening or grant.integration == "openrouter",
         groq_low_reasoning=screening and grant.integration == "groq",
+        screening_json_object=screening and grant.integration in {"gemini", "cohere"},
+        quota_observer=getattr(state, "provider_quota_observer", None),
     )
 
 

@@ -12,7 +12,7 @@ import { hostedResources } from '../api/resourcesSession'
 import { showcaseProvidersCatalog, type ShowcaseProviderCatalogEntry } from '../api/showcase'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
-import { textCapabilities, type ProviderConfiguration, type ProviderLiveTest, type ProviderProfile } from '../state/useProviderConfigurationState'
+import { textCapabilities, type ProviderConfiguration, type ProviderLiveTest, type ProviderProfile, type ProviderQuotaObservation } from '../state/useProviderConfigurationState'
 import type { LiveScreeningSummary } from '../state/screeningBenchmark'
 import '../styles/providers.css'
 
@@ -32,6 +32,8 @@ type ProviderCatalogEntry = Omit<ShowcaseProviderCatalogEntry,
   connection?: string
   liveTest?: ProviderLiveTest | null
   lastQualification?: ProviderLiveTest | null
+  measurement?: ProviderLiveTest | null
+  quotas?: ProviderQuotaObservation[]
   screening?: LiveScreeningSummary
 }
 
@@ -115,13 +117,16 @@ const connectionStates: Record<string, string> = {
 
 const liveTestReasons: Record<string, string> = {
   provider_forbidden: 'The provider returned HTTP 403. Verify that this account has API access.',
+  current_nonbillable_evidence_required: 'Current account or route evidence must establish that inference cannot be charged.',
+  qualification_host_disabled: 'This host has not authorized this qualification pathway.',
   payment_required: 'The provider requires payment. Qualification requests have stopped for this key.',
   confirm_free_model_in_provider_settings: 'Confirm the exact free model and key settings in Test & Save.',
   verified_route_required: 'Requires an enabled, verified zero-cost route for this exact model.',
-  groq_free_account_evidence_required: 'Confirm the saved key belongs to your Groq Free organization in Provider settings.',
+  groq_free_account_evidence_required: 'A current verified Groq Free organization receipt is required for this key.',
   groq_bootstrap_already_consumed: 'The earlier Groq bootstrap needs review before another request can be sent.',
   mistral_no_api_budget: 'Mistral reports that this developer key has no API budget configured.',
   mistral_zero_cost_api_unverified: 'Mistral’s zero-cost developer API entitlement could not be verified for this key.',
+  sambanova_free_account_unverified: 'SambaNova requires current Free plan evidence for this key and model, with no payment method configured.',
   siliconflow_region_pricing_unverified: 'Verify a zero-priced chat model for this key on the SiliconFlow international endpoint.',
   hyperbolic_free_account_unverified: 'Hyperbolic requires verified free API access for this key and exact model.',
   cloudflare_neuron_budget_required: 'Workers AI requires a verified account and a model-specific neuron budget.',
@@ -153,11 +158,42 @@ function qualificationFor(job?: NonNullable<ProviderConfiguration['onboarding']>
     ?? (job?.live_test?.status === 'passed' && job.live_test.qualification_checks ? job.live_test : null)
 }
 
+const quotaSources = { provider: 'Provider-reported', documented: 'Documented', local: 'Local qualification budget' }
+
+function quotaName(quota: ProviderQuotaObservation) {
+  const unit = quota.unit.charAt(0).toUpperCase() + quota.unit.slice(1)
+  if (quota.window === 'lifetime') return `Lifetime ${quota.unit}`
+  return quota.window === 'unspecified' ? unit : `${unit} per ${quota.window}`
+}
+
+function routingStatus(profile: ProviderProfile, job: NonNullable<ProviderConfiguration['onboarding']>[string] | undefined, qualified: boolean, measured: boolean) {
+  const catalog = job?.catalog
+  const test = job?.live_test
+  if (catalog?.state === 'authentication_failed' || catalog?.state === 'provider_forbidden'
+    || test?.reason === 'authentication_failure' || test?.reason === 'provider_forbidden') return 'authentication failed'
+  if (test?.reason === 'hard_quota_exhausted' || test?.reason === 'qualification_quota_unavailable'
+    || test?.reason === 'groq_quota_unavailable') return 'quota exhausted'
+  if (test?.reason === 'temporary_rate_limit' || catalog?.state === 'rate_limited') return 'rate limited'
+  if (test?.reason === 'payment_required') return 'authorization required'
+  if (profile.standing_route_active) return 'routing active'
+  if (qualified) return 'qualified · routing inactive'
+  if (test?.status === 'queued' || test?.status === 'running') return 'qualification pending'
+  if (test?.reason === 'qualification_checks_failed' && measured) return 'inference verified · qualification failed'
+  if (catalog?.state === 'unavailable' || test?.reason === 'provider_unavailable'
+    || test?.reason === 'timeout') return measured ? 'inference verified · qualification failed' : 'provider unavailable'
+  if (test?.status === 'failed') return measured ? 'inference verified · qualification failed' : 'qualification failed'
+  if (test?.status === 'blocked' || job?.blocker) return measured ? 'inference verified · authorization required' : 'authorization required'
+  if (measured) return 'inference verified'
+  if (catalog?.state === 'catalog_confirmed') return catalog.credential_authenticated ? 'connected' : 'catalog available'
+  return profile.state
+}
+
 export function Models() {
   const { providers, runtime, system, demoPulse } = useAppStore()
   const { setActive } = providers
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const [view, setView] = useState<'routing' | 'config'>(() => (!isShowcase || hostedResources ? 'config' : 'routing'))
+  const [providerScroll, setProviderScroll] = useState(0)
   const [onboardIntegration, setOnboardIntegration] = useState('')
   const [selection, setSelection] = useState('')
   const [expanded, setExpanded] = useState('')
@@ -362,22 +398,25 @@ export function Models() {
   const catalogEntries = useMemo<ProviderCatalogEntry[]>(() => {
     if (!useShowcaseCatalog) {
       return (providers.data?.profiles ?? []).map(profile => {
-        const matchesAcceptance = profile.integration === 'groq'
-          && acceptance?.plan.provider_name === profile.provider_name
-          && acceptance.plan.profile_revision === profile.revision
-          && (!profile.selected_model || acceptance.plan.evidence.model === profile.selected_model) ? acceptance : null
-        const obs = matchesAcceptance?.quota_observation
         const onboarding = providers.data?.onboarding?.[profile.provider_name]
         const catalog = onboarding?.catalog
-        const daily = onboarding?.groq_daily_quota ?? catalog?.openrouter_daily_quota
+        const daily = catalog?.openrouter_daily_quota
         const liveTest = onboarding?.live_test
         const lastQualification = qualificationFor(onboarding)
-        const measurement = lastQualification ?? liveTest
+        const measurement = lastQualification ?? onboarding?.last_inference ?? liveTest
         const latestScreening = providers.liveScreeningRuns?.find(run => run.provider_name === profile.provider_name && run.integration === profile.integration && run.model === profile.selected_model)
-        const limitRpd = matchesAcceptance?.plan.evidence.limits.rpd ?? 0
-        const quotaRemainingPct = obs && limitRpd > 0
-          ? Math.min(100, Math.max(0, Math.round((obs.rpd_remaining / limitRpd) * 100)))
-          : daily ? Math.round(daily.remaining / daily.limit * 100) : null
+        const quotas = [...(onboarding?.quota_observations ?? [])]
+        if (daily && daily.limit > 0) quotas.push({
+          source: 'provider', unit: 'requests', window: 'day', limit: daily.limit,
+          remaining: daily.remaining, used: daily.limit - daily.remaining, observed_at: daily.observed_at,
+        })
+        const primaryQuota = quotas.find(quota => quota.source === 'provider' && quota.unit === 'requests'
+          && ['day', 'month', 'lifetime'].includes(quota.window) && quota.remaining != null)
+          ?? quotas.find(quota => quota.source === 'provider' && quota.remaining != null)
+          ?? quotas.find(quota => quota.source === 'local' && quota.remaining != null)
+        const quotaRemainingPct = primaryQuota?.limit && primaryQuota.remaining != null
+          ? Math.min(100, Math.max(0, Math.round(100 * primaryQuota.remaining / primaryQuota.limit)))
+          : null
         const tests = (manualTestRuns ?? []).filter(run => run.provider_name === profile.provider_name
           && run.integration === profile.integration && run.model === profile.selected_model)
         const completed = tests.filter(run => run.status === 'completed')
@@ -394,7 +433,8 @@ export function Models() {
         if (liveInputTokens != null) tokens.push(liveInputTokens)
         if (liveOutputTokens != null) tokens.push(liveOutputTokens)
         const lastSuccessfulTest = [...completed.flatMap(run => run.finished_at ? [run.finished_at] : []),
-          ...(measurement?.last_successful_at ? [measurement.last_successful_at] : [])]
+          ...(measurement?.last_successful_at ? [measurement.last_successful_at]
+            : (liveResponded || measurement?.measured_responses) && measurement?.finished_at ? [measurement.finished_at] : [])]
           .sort((left, right) => Date.parse(right) - Date.parse(left))[0]
         return {
           provider_name: profile.provider_name,
@@ -403,16 +443,15 @@ export function Models() {
           role: profile.standing_route_active ? 'Bounded text planning active' : profile.enabled ? 'Enabled in configuration'
             : lastQualification ? 'Bounded text planning screened'
             : 'Disabled in configuration',
-          state: profile.standing_route_active ? 'active under standing authorization'
-            : !profile.enabled && lastQualification
-            ? 'qualified · routing inactive' : profile.state,
+          state: routingStatus(profile, onboarding, Boolean(lastQualification), liveResponded || Boolean(measurement?.measured_responses)),
           connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated || lastQualification ? 'Authenticated' : 'Public catalog available'
             : catalog ? connectionStates[catalog.state] : undefined,
-          quotaLabel: obs
-            ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining when measured`
-            : daily ? `${daily.remaining} / ${daily.limit} free requests when measured` : 'No quota observation',
+          quotaLabel: primaryQuota && quotaRemainingPct != null
+            ? `${quotaRemainingPct}% remaining · ${quotaName(primaryQuota)}` : 'Remaining allowance unavailable',
           quotaRemainingPct,
-          resetWindow: obs?.rpd_resets_at ?? (daily ? new Date(daily.observed_at).toLocaleString() : 'Unmeasured'),
+          resetWindow: primaryQuota?.resets_at ? `Reset ${new Date(primaryQuota.resets_at).toLocaleString()}` : '',
+          quotas,
+          measurement,
           avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : null,
           reliabilityPct: measurement?.expected_responses && measurement.measured_responses != null
             ? Math.round(100 * measurement.measured_responses / measurement.expected_responses)
@@ -427,20 +466,22 @@ export function Models() {
       })
     }
     return showcaseProvidersCatalog
-  }, [useShowcaseCatalog, providers.data, providers.liveScreeningRuns, acceptance, manualTestRuns])
+  }, [useShowcaseCatalog, providers.data, providers.liveScreeningRuns, manualTestRuns])
 
   const inspectedProvider = useMemo(
     () => catalogEntries.find(item => item.provider_name === selectedProviderId) ?? catalogEntries[0],
     [catalogEntries, selectedProviderId],
   )
-  const graphEntries = useMemo(() => {
-    if (useShowcaseCatalog) return catalogEntries.slice(0, 5)
-    const priority = (entry: ProviderCatalogEntry) =>
-      Number(entry.provider_name === selectedProviderId) * 2 + Number(Boolean(entry.lastQualification))
-    return [...catalogEntries].sort((left, right) => priority(right) - priority(left)).slice(0, 5)
-  }, [catalogEntries, selectedProviderId, useShowcaseCatalog])
+  const graphEntries = useMemo(() => useShowcaseCatalog
+    ? catalogEntries
+    : [...catalogEntries].sort((left, right) => left.provider_name.localeCompare(right.provider_name, 'en')),
+  [catalogEntries, useShowcaseCatalog])
+  const providerGap = graphEntries.length > 1 ? 300 / (Math.min(graphEntries.length, 5) - 1) : 0
+  const providerCenter = (index: number) => graphEntries.length === 1 ? 205 : 55 + index * providerGap
+  const providerContentHeight = Math.max(362, (graphEntries.length - 1) * providerGap + 62)
+  const providerOffset = Math.min(providerScroll, providerContentHeight - 362)
   const qualificationTotals = catalogEntries.reduce((totals, entry) => {
-    const report = entry.lastQualification
+    const report = entry.measurement
     return {
       input: totals.input + (report?.reported_input_tokens ?? report?.input_tokens ?? 0),
       output: totals.output + (report?.reported_output_tokens ?? report?.output_tokens ?? 0),
@@ -584,9 +625,8 @@ export function Models() {
 
                   {/* Hub -> Provider Curves */}
                   {graphEntries.map((entry, idx) => {
-                    const count = graphEntries.length
-                    const gap = count <= 1 ? 0 : 300 / (count - 1)
-                    const centerY = count === 1 ? 205 : 55 + idx * gap
+                    const centerY = providerCenter(idx) - providerOffset
+                    if (centerY < 24 || centerY > 386) return null
                     const isHighlighted = (!activeTier || Boolean(tierMatchSet?.has(entry.provider_name)))
                       && (inspectedProvider?.provider_name === entry.provider_name || Boolean(activeTier))
                     const accent = stateAccent(entry.state)
@@ -663,10 +703,13 @@ export function Models() {
                   </g>
 
                   {/* Provider Modules (Right Column Inside Flow) */}
+                  <foreignObject x="526" y="24" width="310" height="362">
+                    <div className="res-provider-graph-scroll" role="region" aria-label="Configured provider cards" tabIndex={0}
+                      ref={node => { if (node && node.scrollTop !== providerOffset) node.scrollTop = providerOffset }}
+                      onScroll={event => setProviderScroll(event.currentTarget.scrollTop)}>
+                    <svg width="292" height={providerContentHeight} viewBox={`0 0 292 ${providerContentHeight}`}>
                   {graphEntries.map((entry, idx) => {
-                    const count = graphEntries.length
-                    const gap = count <= 1 ? 0 : 300 / (count - 1)
-                    const centerY = count === 1 ? 205 : 55 + idx * gap
+                    const centerY = providerCenter(idx)
                     const isSelected = inspectedProvider?.provider_name === entry.provider_name
                     const dimmed = Boolean(activeTier && !tierMatchSet?.has(entry.provider_name))
                     const accent = stateAccent(entry.state)
@@ -680,10 +723,11 @@ export function Models() {
                       <g
                         key={entry.provider_name}
                         className={`res-svg-interactive${dimmed ? ' is-dimmed' : ''}`}
-                        transform={`translate(526 ${centerY - 31})`}
+                        transform={`translate(0 ${centerY - 55})`}
                         role="button"
                         tabIndex={0}
                         aria-label={`Inspect provider ${entry.provider_name}`}
+                        aria-pressed={isSelected}
                         onClick={() => setSelectedProviderId(entry.provider_name)}
                         onKeyDown={event => {
                           if (event.key === 'Enter' || event.key === ' ') {
@@ -714,6 +758,7 @@ export function Models() {
 
                         {/* Circular Allowance Ring Gauge */}
                         <g transform="translate(260 31)">
+                          <title>{entry.quotaRemainingPct == null ? 'Remaining allowance unavailable' : entry.quotaLabel}</title>
                           <circle r="19" fill="none" stroke="rgba(255,255,255,0.09)" strokeWidth="3.8" />
                           <circle
                             r="19"
@@ -732,6 +777,9 @@ export function Models() {
                       </g>
                     )
                   })}
+                    </svg>
+                    </div>
+                  </foreignObject>
                 </svg>
                 )}
               </div>
@@ -811,6 +859,18 @@ export function Models() {
                     <span>{inspectedProvider.resetWindow}</span>
                   </div>
                   <div className="res-quota-big">{inspectedProvider.quotaLabel}</div>
+                  {inspectedProvider.quotas?.map((quota, index) => (
+                    <div className="res-quota-meta-row res-quota-observation" key={`${quota.source}-${quota.unit}-${quota.window}-${index}`}>
+                      <span>{quotaName(quota)} · {quotaSources[quota.source]}</span>
+                      <span>{[
+                        quota.limit != null && `${quota.limit.toLocaleString()} total`,
+                        quota.used != null && `${quota.used.toLocaleString()} consumed`,
+                        quota.remaining != null && `${quota.remaining.toLocaleString()} remaining`,
+                        quota.resets_at && `reset ${new Date(quota.resets_at).toLocaleString()}`,
+                        quota.observed_at && `observed ${new Date(quota.observed_at).toLocaleString()}`,
+                      ].filter(Boolean).join(' · ')}</span>
+                    </div>
+                  ))}
                   <div className="res-quota-track" aria-hidden="true">
                     <div className="res-quota-fill" style={{ width: `${inspectedProvider.quotaRemainingPct ?? 0}%` }} />
                   </div>
@@ -854,17 +914,26 @@ export function Models() {
                   {inspectedProvider.screening && <div className="res-kv-row"><span>Live capability screening</span><strong>{inspectedProvider.screening.quality_percent == null ? inspectedProvider.screening.status : `${inspectedProvider.screening.quality_percent}%`}</strong></div>}
                   {inspectedProvider.lastQualification && inspectedProvider.lastQualification.finished_at !== inspectedProvider.liveTest?.finished_at && <details>
                     <summary>Last successful qualification · {inspectedProvider.lastQualification.quality_percent}%</summary>
+                    {inspectedProvider.lastQualification.structured_responses != null && <p>Bare JSON responses {inspectedProvider.lastQualification.structured_responses} of {inspectedProvider.lastQualification.expected_responses}</p>}
+                    {inspectedProvider.lastQualification.rescored_from_archive && <p>Rescored from stored live replies. Original score {inspectedProvider.lastQualification.original_quality_percent}%.</p>}
                     <ul>{Object.keys(inspectedProvider.lastQualification.qualification_checks ?? {}).map(check => (
                       <li key={check}>{check.replaceAll('_', ' ')} · passed</li>
                     ))}</ul>
                     {inspectedProvider.lastQualification.prompt && <><strong>Prompt</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.lastQualification.prompt}</pre></>}
                     {inspectedProvider.lastQualification.response && <><strong>Response</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.lastQualification.response}</pre></>}
                   </details>}
+                  {inspectedProvider.measurement && !inspectedProvider.lastQualification
+                    && inspectedProvider.measurement.finished_at !== inspectedProvider.liveTest?.finished_at
+                    && inspectedProvider.measurement.quality_percent != null && (
+                      <div className="res-kv-row"><span>Last measured qualification score</span><strong>{inspectedProvider.measurement.quality_percent}%</strong></div>
+                    )}
                   {inspectedProvider.liveTest && <details>
                     <summary>Latest live test · {inspectedProvider.liveTest.status}</summary>
                     {inspectedProvider.liveTest.reason && <p>{liveTestReasons[inspectedProvider.liveTest.reason] ?? inspectedProvider.liveTest.reason.replaceAll('_', ' ')}</p>}
                     {inspectedProvider.liveTest.qualification_authority === 'owner_attested' && <p>Free-model scope confirmed by the owner.</p>}
                     {inspectedProvider.liveTest.quality_percent != null && <p>Qualification score {inspectedProvider.liveTest.quality_percent}%</p>}
+                    {inspectedProvider.liveTest.structured_responses != null && <p>Bare JSON responses {inspectedProvider.liveTest.structured_responses} of {inspectedProvider.liveTest.expected_responses}</p>}
+                    {inspectedProvider.liveTest.rescored_from_archive && <p>Rescored from stored live replies. Original score {inspectedProvider.liveTest.original_quality_percent}%.</p>}
                     {inspectedProvider.liveTest.qualification_checks
                       ? <ul>{Object.entries(inspectedProvider.liveTest.qualification_checks).map(([check, result]) => (
                           <li key={check}>{check.replaceAll('_', ' ')} · {result === 'ok' ? 'passed' : result.replaceAll('_', ' ')}</li>

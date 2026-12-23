@@ -7,6 +7,7 @@ MANUAL_ONLY_ENDPOINTS = {
     "typhoon": "https://api.opentyphoon.ai/v1/",
     "cohere": "https://api.cohere.ai/compatibility/v1/",
     "aihubmix": "https://aihubmix.com/v1/",
+    "sambanova": "https://api.sambanova.ai/v1/",
 }
 
 

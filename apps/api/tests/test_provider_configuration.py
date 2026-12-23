@@ -623,6 +623,7 @@ async def test_saved_groq_qualifies_before_production_activation(
     from app.models.groq_acceptance import PrepareGroqAcceptance
     from app.models.provider_configuration import ManageProvider, OnboardProvider
     from app.provider_configuration import onboarding
+    from app.provider_configuration.bootstrap import ProviderRuntimeControls
     from app.provider_configuration.native_qualification import MODEL
     from app.provider_configuration.onboarding import (
         onboarding_status,
@@ -633,6 +634,9 @@ async def test_saved_groq_qualifies_before_production_activation(
     )
 
     app, actor = profile_app
+    app.state.provider_runtime_controls = ProviderRuntimeControls(
+        JARVIS_MODEL_EXECUTION_MODE="free_only", JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True
+    )
     service = app.state.provider_configuration_service
     benchmark_answers = iter(
         [
@@ -702,11 +706,6 @@ async def test_saved_groq_qualifies_before_production_activation(
             OpenAICompatibleProvider, "_client_or_new", lambda self: (client, False)
         )
         acceptance = app.state.groq_acceptance_service
-        execute = acceptance.execute
-
-        async def execute_fixture(*args, **kwargs):
-            return await execute(*args, **kwargs, client=client)
-
         saved = await connect(service, actor, OnboardProvider(integration="groq", api_key=SECRET))
         assert onboarding_status(service, actor, [saved])["groq"].live_test.status == "queued"
         await tick_provider_onboarding(service, client=client)
@@ -715,7 +714,6 @@ async def test_saved_groq_qualifies_before_production_activation(
         assert inference_calls == []
 
         if inline_confirmation:
-            monkeypatch.setattr(acceptance, "execute", execute_fixture)
             saved = await connect(
                 service,
                 actor,
@@ -723,6 +721,13 @@ async def test_saved_groq_qualifies_before_production_activation(
                     integration="groq", expected_revision=saved.revision, confirm_groq_free=True
                 ),
             )
+            await tick_provider_onboarding(service, client=client)
+            assert (
+                onboarding_status(service, actor, [saved])["groq"].live_test.reason
+                == "groq_free_account_evidence_required"
+            )
+            assert inference_calls == []
+            return
         else:
             now = datetime.now(UTC)
             view = acceptance.prepare(
@@ -780,6 +785,7 @@ async def test_saved_groq_qualifies_before_production_activation(
         )["groq"]
         assert after_reopen.live_test.status == "queued"
         assert after_reopen.last_qualification == result
+        assert after_reopen.last_inference == result
     finally:
         reopened.state.engine.dispose()
     with service.repository.sessions() as session:
@@ -1061,9 +1067,7 @@ async def test_mistral_uses_the_developer_api_budget_block(profile_app, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_owner_scope_uses_protected_key_and_stops_after_payment_required(
-    profile_app, monkeypatch
-):
+async def test_owner_scope_does_not_create_nonbillable_account_evidence(profile_app, monkeypatch):
     import httpx
 
     from app.model_providers.openai_compatible import OpenAICompatibleProvider
@@ -1116,7 +1120,7 @@ async def test_owner_scope_uses_protected_key_and_stops_after_payment_required(
         await onboarding.tick_provider_onboarding(service, client=client)
         assert (
             onboarding.onboarding_status(service, actor, [profile])["gemini"].live_test.reason
-            == "payment_required"
+            == "current_nonbillable_evidence_required"
         )
         service.onboard(
             actor,
@@ -1124,7 +1128,7 @@ async def test_owner_scope_uses_protected_key_and_stops_after_payment_required(
             retest=True,
         )
         await onboarding.tick_provider_onboarding(service, client=client)
-        assert len(sent) == 1
+        assert sent == []
 
 
 def test_profile_cannot_shadow_local_provider_or_rotate_accounts(profile_app):

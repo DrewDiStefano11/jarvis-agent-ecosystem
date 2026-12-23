@@ -26,7 +26,12 @@ from app.provider_configuration.metadata import (
 )
 from app.provider_configuration.native_qualification import WINDOW, qualify_saved_provider
 from app.provider_configuration.owner_qualification import MODELS
-from app.provider_configuration.qualification_history import latest_qualification
+from app.provider_configuration.qualification_history import (
+    latest_inference,
+    latest_qualification,
+    rescore_archived_screening,
+)
+from app.provider_configuration.quota_observations import latest_observations
 from app.provider_configuration.repository import ProviderOnboardingRow
 
 _CLAIM_TTL = timedelta(seconds=90)
@@ -206,6 +211,22 @@ def queue_discovery(
         row.blocker = None
         row.live_test = None
     if request_inference or catalog is not None:
+        if row.live_test and row.live_test.get("measured_responses"):
+            current = service.repository.read(session, profile.provider_name)
+            if current and latest_inference(session, *current) is None:
+                service.app.state.task_leases._add_event(
+                    session,
+                    "model.provider.inference_preserved",
+                    "Preserved stored provider measurements before retest",
+                    actor_identity_id=actor_id,
+                    payload={
+                        "providerName": profile.provider_name,
+                        "profileDigest": current[0].private_digest,
+                        "inferenceResult": ProviderLiveTestView.model_validate(
+                            row.live_test
+                        ).model_dump(mode="json"),
+                    },
+                )
         previous_success = row.live_test.get("last_successful_at") if row.live_test else None
         row.live_test = {
             "test_id": uuid4().hex,
@@ -323,15 +344,30 @@ def onboarding_status(service, actor, profiles):
             row = rows.get(name)
             current = service.repository.read(session, name)
             qualification = latest_qualification(session, *current) if current else None
+            latest = row.live_test if row else None
+            measured = latest_inference(session, *current) if current else None
+            archived = latest if (latest or {}).get("measured_responses") else measured
+            replay = rescore_archived_screening(session, *current, archived) if current else None
+            if qualification is None and replay is not None and replay.status == "passed":
+                qualification = replay
             if row is None and qualification is None:
                 continue
             result[name] = ProviderOnboardingView(
                 profile_revision=profile.revision,
                 status=row.status if row else "checked",
                 catalog=row.catalog if row else None,
-                live_test=row.live_test if row else None,
+                live_test=replay if replay is not None and archived is latest else latest,
+                last_inference=replay if replay is not None else archived,
                 last_qualification=qualification,
                 groq_daily_quota=groq_quota(name, qualification),
+                quota_observations=latest_observations(
+                    service,
+                    session,
+                    profile,
+                    row,
+                    qualification,
+                    current[0].private_digest if current else None,
+                ),
                 last_checked_at=_utc(row.last_checked_at) if row else None,
                 next_check_at=_utc(row.next_check_at) if row and not row.claim_token else None,
                 blocker=row.blocker if row else None,
@@ -511,6 +547,15 @@ async def tick_provider_onboarding(service, *, client=None):
                         "status": live_result["status"],
                         "reason": live_result.get("reason"),
                         **({"profileDigest": saved[0].private_digest} if saved else {}),
+                        **(
+                            {
+                                "inferenceResult": ProviderLiveTestView.model_validate(
+                                    row.live_test
+                                ).model_dump(mode="json"),
+                            }
+                            if saved and live_result.get("measured_responses")
+                            else {}
+                        ),
                         **(
                             {
                                 "qualificationResult": ProviderLiveTestView.model_validate(

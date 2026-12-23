@@ -14,6 +14,7 @@ class ProviderRuntimeControls(BaseSettings):
         "disabled", alias="JARVIS_MODEL_EXECUTION_MODE"
     )
     cloud_enabled: bool = Field(False, alias="JARVIS_MODEL_VERIFIED_CLOUD_ENABLED")
+    native_qualification_enabled: bool = Field(False, alias="JARVIS_NATIVE_QUALIFICATION_ENABLED")
     worker_enabled: bool = Field(False, alias="JARVIS_AUTONOMOUS_WORKER_ENABLED")
 
     @property

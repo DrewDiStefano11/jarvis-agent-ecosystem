@@ -6,15 +6,7 @@ from hashlib import sha256
 from sqlalchemy import select
 
 from app.db.models import AuditEventRow
-from app.models.ai_capacity import (
-    AIHUBMIX_TRIAL_END,
-    AIHUBMIX_TRIAL_START,
-    AIHubMixManualAllowance,
-    CohereManualAllowance,
-    FreeAllowance,
-    KiloManualAllowance,
-    TyphoonManualAllowance,
-)
+from app.models.ai_capacity import TyphoonManualAllowance
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL
 
 MODELS = {
@@ -79,41 +71,18 @@ def billing_blocked(session, row):
 
 def qualification_allowance(profile, key, proof, requested_at):
     """Supply a conservative local cap; the provider still enforces its own allowance."""
-    integration = profile.integration
-    if integration not in MODELS or integration == "groq":
+    if profile.integration != "typhoon":
         return None
-    if proof is None and integration != "typhoon":
-        return None
-    model = MODELS[integration]
+    model = MODELS["typhoon"]
     if profile.selected_model not in {"", model}:
         return None
     now = datetime.fromisoformat(requested_at).astimezone(UTC)
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1)
-    limit = 5
-    allowance = FreeAllowance
-    extra = {}
-    if integration == "typhoon":
-        allowance = TyphoonManualAllowance
-        limit = 10
-    elif integration == "kilo":
-        allowance = KiloManualAllowance
-        extra = {"external_billing_enabled": False}
-    elif integration == "cohere":
-        allowance = CohereManualAllowance
-        start = start.replace(day=1)
-        end = (start + timedelta(days=32)).replace(day=1)
-        limit = 10
-        extra = {"key_tier": "trial"}
-    elif integration == "aihubmix":
-        allowance = AIHubMixManualAllowance
-        start, end = AIHUBMIX_TRIAL_START, AIHUBMIX_TRIAL_END
-        limit = 10
-        extra = {"fallback_disabled": True, "request_weight": 1}
-    return allowance(
+    return TyphoonManualAllowance(
         provider=profile.provider_name,
-        integration=integration,
-        account_id=f"jarvis-local-qualification-{integration}",
+        integration="typhoon",
+        account_id="jarvis-local-qualification-typhoon",
         shared_bucket="synthetic-screening",
         models={model},
         credential_env="JARVIS_PROTECTED_PROVIDER_KEY",
@@ -127,10 +96,9 @@ def qualification_allowance(profile, key, proof, requested_at):
         valid_until=end,
         window_start=start,
         resets_at=end,
-        remaining_requests=limit,
+        remaining_requests=10,
         nonbillable=True,
         automatic_recharge=False,
         credit_consumption=False,
         billing_enabled=False,
-        **extra,
     )

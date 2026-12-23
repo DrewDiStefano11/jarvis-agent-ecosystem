@@ -209,12 +209,25 @@ class ProviderMetadataView(BaseModel):
     openrouter_daily_quota: OpenRouterDailyQuotaObservation | None = None
 
 
+class ProviderQuotaObservation(BaseModel):
+    source: Literal["provider", "documented", "local"]
+    unit: Literal["requests", "tokens", "credits", "neurons"]
+    window: Literal["minute", "day", "month", "lifetime", "unspecified"]
+    limit: float | None = Field(default=None, gt=0)
+    remaining: float | None = Field(default=None, ge=0)
+    used: float | None = Field(default=None, ge=0)
+    resets_at: datetime | None = None
+    observed_at: datetime | None = None
+
+
 class ProviderOnboardingView(BaseModel):
     profile_revision: int
     status: Literal["queued", "discovering", "checked", "blocked"]
     catalog: ProviderMetadataView | None = None
     live_test: ProviderLiveTestView | None = None
     last_qualification: ProviderLiveTestView | None = None
+    last_inference: ProviderLiveTestView | None = None
+    quota_observations: list[ProviderQuotaObservation] = Field(default_factory=list)
     groq_daily_quota: OpenRouterDailyQuotaObservation | None = None
     recent_tests: list[ProviderConnectionObservation] = Field(default_factory=list, max_length=5)
     last_checked_at: datetime | None = None
@@ -258,6 +271,9 @@ class ProviderLiveTestView(BaseModel):
         Literal["owner_attested", "provider_documented", "verified_allowance"] | None
     ) = None
     measured_responses: int | None = Field(default=None, ge=0)
+    structured_responses: int | None = Field(default=None, ge=0)
+    rescored_from_archive: bool = False
+    original_quality_percent: float | None = Field(default=None, ge=0, le=100)
     expected_responses: int | None = Field(default=None, ge=1)
     mean_latency_ms: int | None = Field(default=None, ge=0)
     reported_input_tokens: int | None = Field(default=None, ge=0)
