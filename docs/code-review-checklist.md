@@ -59,8 +59,16 @@ This checklist is strictly for reviewers and repository owners. Reviewers must c
 
 ## Final Pre-Merge Verification
 
+- [ ] Apply the [standing authority rules](../CONTRIBUTING.md#standing-authority-for-routine-changes) on the approved base to the complete diff and actual candidate tree. Escalate unclassified, sensitive, large or important work. Neither the PR author nor a worker may choose its risk or approve its integration.
+- [ ] For unattended integration verify the current owner delegation, all exact hosted jobs, protected validation, reviewer independence and findings. Moderate risk requires the second independent review and additional validation. Recheck branch protections, revocation and emergency stop. Otherwise hold for explicit review.
 - [ ] Re-verify the exact head SHA immediately before merge to ensure no late pushes occurred.
 - [ ] Verify independent review under the rules in force on the base branch. The [single-owner review conditions](../CONTRIBUTING.md#independent-review-in-a-single-owner-repository) allow automated review without an additional human reviewer. Record evidence and resolve findings. An empty thread list proves neither.
 - [ ] For automated review, verify independence, read-only access, complete coverage and passing hosted CI for this revision. Check the additional security review, authority analysis and Drew's explicit acceptance when required.
 - [ ] Ensure that documentation matches the final repository state.
   - *Warning:* Documentation claims must match repository state.
+
+## Post-merge checks for unattended application deployment
+
+- [ ] Verify the complete installed-to-target delta and both parents of the single eligible merge. Refuse skipped releases. Require exact merged CI, a compatible recovery point, exclusive ownership, idle leases, unchanged protected inputs and settled protected effects.
+- [ ] Recheck identity, delegation, scope, revocation and stop state before every forward maintenance effect. On loss of authority halt forward progress. Use only independently authorized compatible recovery or leave admission closed. Require new independent authorization if the trust boundary changes.
+- [ ] After startup, confirm the exact running revision, supervisor ownership and healthy service readback before reopening admission.
