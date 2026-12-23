@@ -18,10 +18,11 @@ from starlette.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.staticfiles import StaticFiles
 
 from app.core.errors import DomainError
-from app.main import create_app
+from app.main import create_app, run_scheduled_work
 from app.model_evaluation.live_screening import LiveScreeningService
 from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_acceptance import GroqAcceptanceService
+from app.provider_configuration.onboarding import tick_provider_onboarding
 from app.provider_configuration.provisioning import configure_model_operator
 from app.provider_configuration.router import configuration_actor, configuration_routes
 from app.provider_configuration.service import ProviderConfigurationService
@@ -35,6 +36,8 @@ _PREFIX = "/api/resources/model-configuration"
 _ROUTES = {
     ("GET", "/profiles"),
     ("POST", "/profiles"),
+    ("POST", "/profiles/onboard"),
+    ("POST", "/profiles/{provider_name}/manage"),
     ("POST", "/profiles/{provider_name}/metadata"),
     ("GET", "/benchmarks/groq-smoke"),
     ("GET", "/benchmarks/screening/fixtures"),
@@ -211,12 +214,22 @@ def build_resources_deployment(
     @asynccontextmanager
     async def lifespan(_):
         expire = None
+        onboarding = asyncio.create_task(
+            run_scheduled_work(
+                core.state.repository,
+                lambda: tick_provider_onboarding(service),
+                "Provider catalog refresh deferred.",
+                interval=10,
+            )
+        )
         if vault.expires_at is not None:
             delay = max(0.0, (vault.expires_at - datetime.now(UTC)).total_seconds())
             expire = asyncio.get_running_loop().call_later(delay, vault.close)
         try:
             yield
         finally:
+            onboarding.cancel()
+            await asyncio.gather(onboarding, return_exceptions=True)
             if expire is not None:
                 expire.cancel()
             vault.close()

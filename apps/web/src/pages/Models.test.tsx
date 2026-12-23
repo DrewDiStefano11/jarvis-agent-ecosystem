@@ -6,7 +6,7 @@ import type { ManualModelTestSummary } from '../state/screeningBenchmark'
 
 vi.mock('../state/AppStore', () => ({ useAppStore: vi.fn() }))
 const providers = {
-  setActive: vi.fn(), configureOperator: vi.fn(), saveProvider: vi.fn(), refreshProviders: vi.fn(),
+  setActive: vi.fn(), configureOperator: vi.fn(), saveProvider: vi.fn(), onboardProvider: vi.fn(), refreshProviders: vi.fn(),
   loading: false, error: null,
   data: { integrations: [
     { id: 'groq', label: 'Groq', metadata_check: 'credentialed', inference_supported: true },
@@ -17,6 +17,7 @@ const providers = {
 beforeEach(() => {
   vi.clearAllMocks()
   providers.saveProvider.mockResolvedValue(undefined)
+  providers.onboardProvider.mockResolvedValue({ provider_name: 'sentio_gate' })
   vi.mocked(useAppStore).mockReturnValue({ providers, runtime: { actorId: 'model-operator' } } as unknown as ReturnType<typeof useAppStore>)
 })
 
@@ -40,7 +41,7 @@ describe('AI provider configuration', () => {
     render(<Models/>)
     expect(providers.setActive).toHaveBeenCalledWith(true)
     expect(screen.getByText(/Hosted execution: inactive/)).toBeInTheDocument()
-    const input = screen.getByLabelText('API key') as HTMLInputElement
+    const input = screen.getByLabelText('Advanced API key') as HTMLInputElement
     fireEvent.change(input, { target: { value: 'gsk_synthetic_secret_for_form' } })
     fireEvent.change(screen.getByLabelText('Exact model'), { target: { value: 'vendor/model' } })
     fireEvent.change(screen.getByLabelText('code generation'), { target: { value: 'vendor/code' } })
@@ -58,18 +59,20 @@ describe('AI provider configuration', () => {
 
   it('uses the server catalog and saves a credential without guessing a model', async () => {
     render(<Models />)
-    fireEvent.change(screen.getByLabelText('Integration'), { target: { value: 'sentio_gate' } })
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'sentio_gate' } })
     const key = screen.getByLabelText('API key') as HTMLInputElement
     fireEvent.change(key, { target: { value: 'synthetic-form-input' } })
     fireEvent.submit(key.form!)
-    await waitFor(() => expect(providers.saveProvider).toHaveBeenCalledWith(expect.objectContaining({
-      provider_name: 'sentio_gate', integration: 'sentio_gate', selected_model: '', enabled: false,
-    })))
+    await waitFor(() => expect(providers.onboardProvider).toHaveBeenCalledExactlyOnceWith({
+      integration: 'sentio_gate', api_key: 'synthetic-form-input',
+    }))
     expect(key.value).toBe('')
+    expect(screen.getByText('Provider saved. Model discovery is queued.')).toBeInTheDocument()
+    expect(providers.saveProvider).not.toHaveBeenCalled()
   })
 
   it('does not echo secret-bearing request errors', async () => {
-    providers.saveProvider.mockRejectedValueOnce(new Error('gsk_error_must_remain_private'))
+    providers.onboardProvider.mockRejectedValueOnce(new Error('gsk_error_must_remain_private'))
     render(<Models/>)
     fireEvent.submit(screen.getByLabelText('API key').closest('form')!)
     await screen.findByText(/Provider was not saved/)

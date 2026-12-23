@@ -261,7 +261,7 @@ class SystemStatus(ContractModel):
     lastSynchronizedAt: datetime
     storageBackend: str = "sqlite"
     databaseHealthy: bool = True
-    databaseRevision: str = "20261218_manual_test_history"
+    databaseRevision: str = "20261223_provider_onboarding"
     schemaCurrent: bool = True
     eventSessionId: str
     outboxPendingCount: int = 0

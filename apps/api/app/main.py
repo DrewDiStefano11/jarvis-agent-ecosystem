@@ -120,7 +120,7 @@ from app.team_selection.router import router as team_selection_router
 from app.tool_execution.router import router as tool_execution_router
 from app.tool_execution.service import ToolExecutionService
 
-DATABASE_REVISION = "20261218_manual_test_history"
+DATABASE_REVISION = "20261223_provider_onboarding"
 IdempotencyKeyHeader = Annotated[
     str | None,
     Header(
@@ -153,6 +153,24 @@ def _upgrade_database(settings: Settings) -> None:
     command.upgrade(config, "head")
 
 
+async def run_scheduled_work(repository, tick, warning_message, *, interval=60) -> None:
+    while True:
+        try:
+            reachable, current = repository.health_probe(DATABASE_REVISION)
+            if reachable and current:
+                await tick()
+        except (
+            AgentRuntimeError,
+            DomainError,
+            ValueError,
+            OSError,
+            SQLAlchemyError,
+            RuntimeError,
+        ):
+            logging.getLogger(__name__).warning(warning_message)
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     if getattr(app.state, "protected_maintenance_only", False):
@@ -167,6 +185,7 @@ async def _lifespan(app: FastAPI):
     office_recovery_task = None
     improvement_schedule_task = None
     publication_watch_task = None
+    provider_onboarding_task = None
     publication_watch_stop = Event()
     startup_completed = False
 
@@ -196,26 +215,6 @@ async def _lifespan(app: FastAPI):
                 logging.getLogger(__name__).warning(
                     "Office reconciliation will retry after a database error."
                 )
-
-    async def run_scheduled_work(tick, warning_message) -> None:
-        while True:
-            # One cycle per bounded tick; time-window identity and native claims
-            # arbitrate duplicate processes and recover unfinished captures.
-            try:
-                reachable, current = repository.health_probe(DATABASE_REVISION)
-                if reachable and current:
-                    await tick()
-            except (
-                AgentRuntimeError,
-                DomainError,
-                ValueError,
-                OSError,
-                SQLAlchemyError,
-                RuntimeError,
-            ):
-                # No exception content: source evidence can contain sensitive data.
-                logging.getLogger(__name__).warning(warning_message)
-            await asyncio.sleep(60)
 
     async def tick_improvement_schedule() -> None:
         scheduler = app.state.improvement_scheduler
@@ -254,11 +253,22 @@ async def _lifespan(app: FastAPI):
             app.state.office_service.reconcile()
             repository.refresh_event_cursor()
         office_recovery_task = asyncio.create_task(reconcile_office())
+        from app.provider_configuration.onboarding import tick_provider_onboarding
+
+        provider_onboarding_task = asyncio.create_task(
+            run_scheduled_work(
+                repository,
+                lambda: tick_provider_onboarding(app.state.provider_configuration_service),
+                "Provider catalog refresh deferred.",
+                interval=10,
+            )
+        )
         app.state.lease_recovery_task = lease_recovery_task
         app.state.office_recovery_task = office_recovery_task
         if settings.improvement_schedule_policy.enabled:
             improvement_schedule_task = asyncio.create_task(
                 run_scheduled_work(
+                    repository,
                     tick_improvement_schedule,
                     "Scheduled improvement deferred. Inspect operator policy and native state.",
                 )
@@ -267,6 +277,7 @@ async def _lifespan(app: FastAPI):
         if settings.native_publication_watch_policy.enabled:
             publication_watch_task = asyncio.create_task(
                 run_scheduled_work(
+                    repository,
                     tick_publication_watch,
                     "Scheduled publication observation deferred. Inspect operator policy and native state.",
                 )
@@ -278,6 +289,9 @@ async def _lifespan(app: FastAPI):
         yield
     finally:
         publication_watch_stop.set()
+        if provider_onboarding_task:
+            provider_onboarding_task.cancel()
+            await asyncio.gather(provider_onboarding_task, return_exceptions=True)
         if improvement_schedule_task:
             improvement_schedule_task.cancel()
             try:

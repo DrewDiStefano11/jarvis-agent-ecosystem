@@ -16,6 +16,8 @@ from app.model_evaluation.screening_history import (
 from app.model_providers.errors import ModelProviderError
 from app.model_providers.free_capacity import require_allowance, require_nonbillable_account
 from app.models.provider_configuration import (
+    ManageProvider,
+    OnboardProvider,
     ProviderProfileConfiguration,
     ProviderProfileView,
     SaveProviderProfile,
@@ -25,6 +27,7 @@ from app.provider_configuration.repository import (
     CONFIGURED,
     ModelProviderProfileRow,
     ProviderConfigurationRepository,
+    ProviderOnboardingRow,
     canonical_payload,
     private_digest,
 )
@@ -165,32 +168,73 @@ class ProviderConfigurationService:
             if row.encrypted_credential:
                 reject_match(self.readable_credential(row, current))
 
-    def save(self, actor, body: SaveProviderProfile):
-        body = SaveProviderProfile.model_validate(body.model_dump())
-        configuration = ProviderProfileConfiguration.model_validate(
-            body.model_dump(exclude={"api_key", "clear_credential", "expected_revision"})
-        )
-        if self.credential_vault is not None and (
-            configuration.enabled or configuration.allowance or configuration.model_assignments
-        ):
+    def _current_revision(self, session, name, expected):
+        existing = self.repository.read(session, name, lock=True)
+        if expected != (existing[0].revision if existing else 0):
             raise DomainError(
-                "MODEL_REMOTE_DISABLED_PROFILES_ONLY",
-                "Remote Resources accepts disabled profiles with no routing assignments.",
-                403,
+                "MODEL_CONFIGURATION_CHANGED",
+                "Refresh the current provider configuration before saving.",
+                409,
             )
+        return existing
+
+    def onboard(self, actor, body: OnboardProvider):
+        from app.provider_configuration.onboarding import queue_discovery, resolve_change
+
+        if body.api_key is not None or body.expected_revision == 0:
+            return self.save(actor, body)
+        name = body.provider_name or body.integration.value
         with self.app.state.task_leases._write() as session:
             self.authorize(actor, session)
-            names = self.repository.names(session)
-            saved = {name: self.repository.read(session, name) for name in names}
-            self._reject_credentials_in_metadata(configuration, body.api_key, saved.values())
-            existing = saved.get(body.provider_name)
+            existing = self._current_revision(session, name, body.expected_revision)
+            resolve_change(body, name, existing)
+            row, configuration = existing
+            job = session.get(ProviderOnboardingRow, name, with_for_update=True)
+            if (
+                job is None
+                or job.revision != row.revision
+                or (job.status == "blocked" and job.blocker == "permission_revoked")
+            ):
+                queue_discovery(self, session, row, actor.actor_id, datetime.now(UTC))
+            result = self.view(row, configuration)
+        self.app.state.repository.refresh_event_cursor()
+        return result
+
+    def save(
+        self, actor, body: SaveProviderProfile | OnboardProvider | ManageProvider, *, name=None
+    ):
+        from app.provider_configuration.onboarding import queue_discovery, resolve_change
+
+        onboarding = isinstance(body, OnboardProvider)
+        provider_name = (
+            name
+            if isinstance(body, ManageProvider)
+            else (body.provider_name or body.integration.value)
+        )
+        with self.app.state.task_leases._write() as session:
+            self.authorize(actor, session)
+            existing = self._current_revision(session, provider_name, body.expected_revision)
             row = existing[0] if existing else None
-            if body.expected_revision != (row.revision if row else 0):
+            if not isinstance(body, SaveProviderProfile):
+                body = resolve_change(body, provider_name, existing)
+            body = SaveProviderProfile.model_validate(body.model_dump())
+            configuration = ProviderProfileConfiguration.model_validate(
+                body.model_dump(exclude={"api_key", "clear_credential", "expected_revision"})
+            )
+            if self.credential_vault is not None and (
+                configuration.enabled or configuration.allowance or configuration.model_assignments
+            ):
                 raise DomainError(
-                    "MODEL_CONFIGURATION_CHANGED",
-                    "Refresh the current provider configuration before saving.",
-                    409,
+                    "MODEL_REMOTE_DISABLED_PROFILES_ONLY",
+                    "Remote Resources accepts disabled profiles with no routing assignments.",
+                    403,
                 )
+            names = self.repository.names(session)
+            saved = {
+                name: existing if name == provider_name else self.repository.read(session, name)
+                for name in names
+            }
+            self._reject_credentials_in_metadata(configuration, body.api_key, saved.values())
             if existing and existing[1].integration != body.integration:
                 raise DomainError(
                     "MODEL_CONFIGURATION_INTEGRATION_CHANGED",
@@ -323,6 +367,14 @@ class ProviderConfigurationService:
             row.private_digest, row.last_audit_id = fingerprint, event.id
             row.updated_at = datetime.now(UTC)
             session.flush()
+            if onboarding:
+                queue_discovery(self, session, row, actor.actor_id, row.updated_at)
+            else:
+                pending = session.get(
+                    ProviderOnboardingRow, body.provider_name, with_for_update=True
+                )
+                if pending is not None:
+                    session.delete(pending)
             result = self.view(row, configuration)
         self.app.state.repository.refresh_event_cursor()
         return result

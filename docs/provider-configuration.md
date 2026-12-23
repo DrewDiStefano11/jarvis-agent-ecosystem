@@ -1,5 +1,33 @@
 # Hosted provider configuration
 
+## Add a provider
+
+In **Resources → Provider settings**, select a provider, enter its API key,
+and select **Save**. The dropdown comes from the server's supported catalog
+integrations. Use **Advanced settings** for Cloudflare's account-specific
+setup, custom profile names and exact model settings. Ollama remains a
+keyless loopback integration configured on the host.
+
+Save stores the credential using the existing protected store and queues
+catalog discovery in the same transaction. The API scheduler claims work
+for the saved revision and resumes interrupted reads after the claim expires.
+It refreshes catalogs daily and waits an hour after a rate limit. A rejected
+key requires operator action. The dashboard reports confirmed catalogs,
+available authentication and quota observations, and the last check time.
+
+To queue discovery for an existing profile, select **Edit**, leave its key
+field blank and save. Key replacement disables the previous route and
+clears its current allowance. **Disable provider** stops routing and catalog
+refresh. **Remove provider** also revokes the stored credential and removes
+the profile from the active list. Its audit trail and benchmark history are
+retained. Restore it from **Removed providers** with a new key.
+
+Catalog discovery uses fixed read-only endpoints. Provider listings, free
+labels and quotas are informational. Hosted smoke tests, qualification and
+activation still require independently verified account and exact-model
+evidence under the existing policy. Validate live qualification separately
+using the provider's authorized nonbillable path.
+
 ## Public candidate evidence — December 3, 2026
 
 This is public documentation research, not verified account allowance or activation

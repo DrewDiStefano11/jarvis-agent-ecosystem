@@ -73,7 +73,7 @@ def supported_integrations():
                 "public_catalog"
                 if identifier in _PUBLIC_CATALOGS
                 else "credentialed"
-                if identifier in _CATALOG_ENDPOINTS or identifier == "openrouter"
+                if supports_catalog(identifier)
                 else "unavailable"
             ),
             inference_supported=identifier in {"groq", "gemini", "openrouter", "cloudflare"},
@@ -82,6 +82,10 @@ def supported_integrations():
         )
         for identifier in HostedIntegration
     ]
+
+
+def supports_catalog(integration):
+    return integration in _CATALOG_ENDPOINTS or integration == "openrouter"
 
 
 def _profile(service, actor, session, name, revision, expected_digest=None):
@@ -281,9 +285,13 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
     }
 
 
-async def check_profile_metadata(service, actor, name, revision, *, client=None):
+async def check_profile_metadata(
+    service, actor, name, revision, *, client=None, catalog_only=False, fence=None
+):
     check_id = uuid4().hex
     with service.app.state.task_leases._write() as session:
+        if fence is not None:
+            fence(session)
         row, configuration = _profile(service, actor, session, name, revision)
         is_openrouter = configuration.integration == "openrouter"
         integration = configuration.integration
@@ -301,7 +309,7 @@ async def check_profile_metadata(service, actor, name, revision, *, client=None)
             )
         credential = None if public_catalog else service.open_credential(row, configuration)
         expected_digest = row.private_digest
-        selected_model = configuration.selected_model
+        selected_model = "" if catalog_only else configuration.selected_model
         service.app.state.task_leases._add_event(
             session,
             "model.provider.metadata_requested",
@@ -313,6 +321,8 @@ async def check_profile_metadata(service, actor, name, revision, *, client=None)
 
     def recheck():
         with service.repository.sessions() as session:
+            if fence is not None:
+                fence(session)
             _profile(service, actor, session, name, revision, expected_digest)
 
     recheck()
@@ -367,6 +377,8 @@ async def check_profile_metadata(service, actor, name, revision, *, client=None)
         **metadata,
     )
     with service.app.state.task_leases._write() as session:
+        if fence is not None:
+            fence(session)
         _profile(service, actor, session, name, revision, expected_digest)
         service.app.state.task_leases._add_event(
             session,

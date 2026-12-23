@@ -25,12 +25,22 @@ export interface ProviderProfile {
   selected_model: string; priority: number; model_assignments: Partial<Record<typeof textCapabilities[number], string>>
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
   credential_fingerprint?: string | null
+  removed?: boolean
 }
 export interface ProviderConfiguration {
   integrations: ProviderIntegration[]; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
   cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'temporary_encrypted' | 'persistent_encrypted' | 'unavailable'
   live_screening_available?: boolean
   credential_expires_at?: string | null
+  removed_profiles?: ProviderProfile[]
+  onboarding?: Record<string, {
+    profile_revision: number
+    status: 'queued' | 'discovering' | 'checked' | 'blocked'
+    catalog: ProviderMetadata | null
+    last_checked_at: string | null
+    next_check_at: string | null
+    blocker: 'verified_evidence_required' | 'credential_unavailable' | 'permission_revoked' | null
+  }>
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
@@ -109,6 +119,16 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     if (active) void Promise.resolve().then(() => { if (!cancelled) void refreshProviders() })
     return () => { cancelled = true; generation.current += 1 }
   }, [active, refreshProviders])
+  const hasPendingDiscovery = Object.values(projection.data?.onboarding ?? {}).some(
+    job => job.status === 'queued' || job.status === 'discovering',
+  )
+  useEffect(() => {
+    if (!active || !actorId || !hasPendingDiscovery) return
+    const timer = window.setInterval(() => {
+      if (currentActor.current === actorId && !document.hidden) void refreshProviders()
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [active, actorId, hasPendingDiscovery, refreshProviders])
   const signInHosted = useCallback(async (token: string) => {
     setResourcesToken(token.trim())
     try {
@@ -158,6 +178,24 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const saveProvider = useCallback(async (body: unknown) => {
     await request<ProviderProfile>('/api/model-configuration/profiles', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
+    })
+    if (currentActor.current === actorId) await refreshProviders()
+  }, [actorId, refreshProviders])
+  const onboardProvider = useCallback(async (body: {
+    integration: string; api_key?: string; provider_name?: string; expected_revision?: number
+  }) => {
+    const profile = await request<ProviderProfile>('/api/model-configuration/profiles/onboard', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
+    })
+    if (currentActor.current === actorId) await refreshProviders()
+    return profile
+  }, [actorId, refreshProviders])
+  const manageProvider = useCallback(async (
+    provider: ProviderProfile, action: 'disable' | 'remove_credential' | 'remove',
+  ) => {
+    await request<ProviderProfile>(`/api/model-configuration/profiles/${encodeURIComponent(provider.provider_name)}/manage`, {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId },
+      body: JSON.stringify({ expected_revision: provider.revision, action }),
     })
     if (currentActor.current === actorId) await refreshProviders()
   }, [actorId, refreshProviders])
@@ -386,7 +424,7 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
-  return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, refreshProviders, checkMetadata, metadata,
+  return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, onboardProvider, manageProvider, refreshProviders, checkMetadata, metadata,
     prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
     runScreeningFixtures, openScreeningRun, refreshScreeningHistory,
     liveScreeningRuns: liveRuns?.actorId === actorId ? liveRuns.runs : null,

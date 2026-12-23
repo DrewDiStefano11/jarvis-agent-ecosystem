@@ -1,0 +1,229 @@
+"""Durable, read-only catalog work using the saved provider revision and operator."""
+
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from app.agent_runtime.authorization import IdentityRuntimeAuthorizer
+from app.agent_runtime.errors import AgentRuntimeError
+from app.core.errors import DomainError
+from app.db.models import AuditEventRow
+from app.models.provider_configuration import (
+    ManageProvider,
+    ProviderOnboardingView,
+    SaveProviderProfile,
+)
+from app.provider_configuration.metadata import check_profile_metadata, supports_catalog
+from app.provider_configuration.repository import ProviderOnboardingRow
+
+_CLAIM_TTL = timedelta(minutes=1)
+_REFRESH_INTERVAL = timedelta(days=1)
+_RATE_LIMIT_INTERVAL = timedelta(hours=1)
+_QUEUED = "model.provider.discovery_queued"
+
+
+def resolve_change(body, name, existing):
+    if existing is None:
+        require_catalog(body.integration)
+        if body.api_key is None:
+            _credential_required()
+        return SaveProviderProfile(
+            provider_name=name,
+            integration=body.integration,
+            selected_model="",
+            api_key=body.api_key,
+            expected_revision=0,
+        )
+
+    row, configuration = existing
+    fields = configuration.model_dump()
+    if isinstance(body, ManageProvider):
+        fields["enabled"] = False
+        clear = configuration.removed or body.action != "disable"
+        if clear:
+            fields["allowance"] = None
+        if body.action == "remove":
+            fields.update(removed=True, selected_model="", model_assignments={})
+        return SaveProviderProfile(
+            **fields, clear_credential=clear, expected_revision=body.expected_revision
+        )
+
+    if configuration.integration != body.integration:
+        raise DomainError(
+            "MODEL_CONFIGURATION_INTEGRATION_CHANGED", "Use the profile's saved integration.", 409
+        )
+    require_catalog(body.integration)
+    if body.api_key is None and not row.encrypted_credential:
+        _credential_required()
+    if body.api_key is not None:
+        fields.update(enabled=False, allowance=None, removed=False)
+    return SaveProviderProfile(
+        **fields, api_key=body.api_key, expected_revision=body.expected_revision
+    )
+
+
+def require_catalog(integration):
+    if not supports_catalog(integration):
+        raise DomainError(
+            "MODEL_METADATA_UNSUPPORTED", "Use advanced settings for this integration.", 409
+        )
+
+
+def _credential_required():
+    raise DomainError(
+        "MODEL_CREDENTIAL_UNAVAILABLE", "Enter an API key to save this provider.", 422
+    )
+
+
+def queue_discovery(service, session, profile, actor_id, now):
+    row = session.get(ProviderOnboardingRow, profile.provider_name, with_for_update=True)
+    if row is None:
+        row = ProviderOnboardingRow(provider_name=profile.provider_name)
+        session.add(row)
+    row.actor_id = actor_id
+    row.revision = profile.revision
+    row.status = "queued"
+    row.claim_token = None
+    row.next_check_at = now
+    row.last_checked_at = None
+    row.catalog = None
+    row.blocker = None
+    service.app.state.task_leases._add_event(
+        session,
+        _QUEUED,
+        "Operator scheduled provider catalog discovery",
+        actor_identity_id=actor_id,
+        payload={"providerName": profile.provider_name, "profileRevision": profile.revision},
+    )
+
+
+def _utc(value):
+    return value.replace(tzinfo=UTC) if value is not None and value.tzinfo is None else value
+
+
+def onboarding_status(service, actor, profiles):
+    revisions = {profile.provider_name: profile.revision for profile in profiles}
+    if not revisions:
+        return {}
+    with service.repository.sessions() as session:
+        service.authorize(actor, session)
+        rows = session.scalars(
+            select(ProviderOnboardingRow).where(ProviderOnboardingRow.provider_name.in_(revisions))
+        )
+        return {
+            row.provider_name: ProviderOnboardingView(
+                profile_revision=row.revision,
+                status=row.status,
+                catalog=row.catalog,
+                last_checked_at=_utc(row.last_checked_at),
+                next_check_at=None if row.claim_token else _utc(row.next_check_at),
+                blocker=row.blocker,
+            )
+            for row in rows
+            if revisions[row.provider_name] == row.revision
+        }
+
+
+def _claim(service):
+    now = datetime.now(UTC)
+    with service.app.state.task_leases._write() as session:
+        row = session.scalar(
+            select(ProviderOnboardingRow)
+            .where(ProviderOnboardingRow.next_check_at <= now)
+            .order_by(ProviderOnboardingRow.next_check_at, ProviderOnboardingRow.provider_name)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if row is None:
+            return None
+        row.claim_token = uuid4().hex
+        row.next_check_at = now + _CLAIM_TTL
+        row.status = "discovering"
+        return row.provider_name, row.revision, row.actor_id, row.claim_token
+
+
+async def tick_provider_onboarding(service, *, client=None):
+    claimed = _claim(service)
+    if claimed is None:
+        return
+    name, revision, actor_id, token = claimed
+
+    def fence(session, *, lock=False):
+        row = session.get(ProviderOnboardingRow, name, with_for_update=lock or None)
+        if (
+            row is None
+            or row.revision != revision
+            or row.claim_token != token
+            or row.next_check_at is None
+            or _utc(row.next_check_at) <= datetime.now(UTC)
+        ):
+            raise DomainError("MODEL_DISCOVERY_CLAIM_LOST", "Catalog work was superseded.", 409)
+        return row
+
+    def authorize_request(session):
+        fence(session)
+        payload = AuditEventRow.payload["payload"]
+        proof = session.scalar(
+            select(AuditEventRow.id)
+            .where(
+                AuditEventRow.event_type == _QUEUED,
+                AuditEventRow.actor == actor_id,
+                payload["providerName"].as_string() == name,
+                payload["profileRevision"].as_integer() == revision,
+            )
+            .limit(1)
+        )
+        if proof is None:
+            raise DomainError(
+                "MODEL_CONFIGURATION_PERMISSION_DENIED", "Provider discovery is unauthorized.", 403
+            )
+
+    catalog = blocker = None
+    try:
+        actor = IdentityRuntimeAuthorizer(service.identity).authenticate(actor_id)
+        catalog = await check_profile_metadata(
+            service,
+            actor,
+            name,
+            revision,
+            client=client,
+            catalog_only=True,
+            fence=authorize_request,
+        )
+    except AgentRuntimeError:
+        blocker = "permission_revoked"
+    except DomainError as error:
+        if error.code in {"MODEL_CONFIGURATION_CHANGED", "MODEL_DISCOVERY_CLAIM_LOST"}:
+            return
+        if error.code == "MODEL_CONFIGURATION_PERMISSION_DENIED":
+            blocker = "permission_revoked"
+        elif error.code in {
+            "MODEL_CREDENTIAL_UNAVAILABLE",
+            "MODEL_CREDENTIAL_PLATFORM_UNSUPPORTED",
+        }:
+            blocker = "credential_unavailable"
+        else:
+            raise
+
+    now = datetime.now(UTC)
+    try:
+        with service.app.state.task_leases._write() as session:
+            row = fence(session, lock=True)
+            row.claim_token = None
+            row.last_checked_at = now
+            row.status = "checked" if catalog else "blocked"
+            row.catalog = catalog.model_dump(mode="json") if catalog else None
+            row.blocker = blocker
+            row.next_check_at = None
+            if catalog and catalog.state == "catalog_confirmed":
+                row.next_check_at = now + _REFRESH_INTERVAL
+                row.blocker = "verified_evidence_required"
+            elif catalog and catalog.state in {"rate_limited", "unavailable", "invalid_catalog"}:
+                interval = (
+                    _RATE_LIMIT_INTERVAL if catalog.state == "rate_limited" else _REFRESH_INTERVAL
+                )
+                row.next_check_at = now + interval
+    except DomainError as error:
+        if error.code != "MODEL_DISCOVERY_CLAIM_LOST":
+            raise

@@ -37,6 +37,21 @@ class ModelProviderProfileRow(Base):
     __table_args__ = (CheckConstraint("revision > 0", name="ck_model_profile_revision"),)
 
 
+class ProviderOnboardingRow(Base):
+    __tablename__ = "model_provider_onboarding"
+    provider_name: Mapped[str] = mapped_column(
+        ForeignKey("model_provider_profiles.provider_name"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(Integer)
+    actor_id: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(20))
+    claim_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    catalog: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    blocker: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+
 def private_digest(payload, encrypted):
     return digest(
         {
@@ -58,11 +73,11 @@ class ProviderConfigurationRepository:
     def __init__(self, sessions):
         self.sessions = sessions
 
-    def read(self, session, name):
+    def read(self, session, name, *, lock=False):
         from app.provider_configuration.proofs import latest_proof
 
+        row = session.get(ModelProviderProfileRow, name, with_for_update=lock or None)
         latest = latest_proof(session, CONFIGURED, "providerName", name, "profileRevision")
-        row = session.get(ModelProviderProfileRow, name)
         if row is None:
             if latest is not None:
                 raise DomainError(

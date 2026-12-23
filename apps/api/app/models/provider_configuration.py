@@ -1,5 +1,7 @@
 """Write-only credentials and safe operator provider projections."""
 
+from __future__ import annotations
+
 import re
 from datetime import datetime
 from enum import StrEnum
@@ -53,12 +55,15 @@ class ProviderProfileConfiguration(BaseModel):
     priority: int = Field(default=50, ge=0, le=100, strict=True)
     model_assignments: dict[TextCapability, str] = Field(default_factory=dict, max_length=6)
     enabled: bool = False
+    removed: bool = False
     allowance: FreeAllowance | None = Field(default=None, repr=False)
 
     _safe_identifiers = field_validator("provider_name", "selected_model")(validate_safe_identifier)
 
     @model_validator(mode="after")
     def verified_selection(self):
+        if self.removed and (self.enabled or self.allowance is not None or self.model_assignments):
+            raise ValueError("MODEL_REMOVED_PROFILE_INVALID")
         for model in self.model_assignments.values():
             if not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model):
                 raise ValueError("MODEL_ASSIGNMENT_INVALID")
@@ -76,25 +81,44 @@ class ProviderProfileConfiguration(BaseModel):
         return self
 
 
+def _bounded_credential(value):
+    if value is not None and not re.fullmatch(
+        r"[A-Za-z0-9_.=+/-]{8,4096}", value.get_secret_value()
+    ):
+        raise ValueError("MODEL_CREDENTIAL_INVALID")
+    return value
+
+
 class SaveProviderProfile(ProviderProfileConfiguration):
     api_key: SecretStr | None = Field(default=None, repr=False)
     clear_credential: bool = False
     expected_revision: int = Field(ge=0, le=2147483646, strict=True)
 
-    @field_validator("api_key")
-    @classmethod
-    def bounded_credential(cls, value):
-        if value is not None and not re.fullmatch(
-            r"[A-Za-z0-9_.=+/-]{8,4096}", value.get_secret_value()
-        ):
-            raise ValueError("MODEL_CREDENTIAL_INVALID")
-        return value
+    _validate_credential = field_validator("api_key")(_bounded_credential)
 
     @model_validator(mode="after")
     def exclusive_credential_action(self):
         if self.clear_credential and self.api_key is not None:
             raise ValueError("MODEL_CREDENTIAL_ACTION_INVALID")
+        if self.removed and not self.clear_credential:
+            raise ValueError("MODEL_REMOVED_PROFILE_INVALID")
         return self
+
+
+class OnboardProvider(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    integration: HostedIntegration
+    api_key: SecretStr | None = Field(default=None, repr=False)
+    provider_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,120}$")
+    expected_revision: int = Field(default=0, ge=0, le=2147483646, strict=True)
+
+    _validate_credential = field_validator("api_key")(_bounded_credential)
+
+
+class ManageProvider(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1, le=2147483646, strict=True)
+    action: Literal["disable", "remove_credential", "remove"]
 
 
 class ProviderProfileView(BaseModel):
@@ -105,6 +129,7 @@ class ProviderProfileView(BaseModel):
     priority: int
     model_assignments: dict[TextCapability, str]
     enabled: bool
+    removed: bool = False
     revision: int
     credential_configured: bool
     credential_evidence_matches: bool
@@ -134,6 +159,7 @@ class ModelOperatorSetupView(BaseModel):
 
 class ModelConfigurationView(BaseModel):
     profiles: list[ProviderProfileView]
+    removed_profiles: list[ProviderProfileView] = Field(default_factory=list)
     integrations: list[ProviderIntegrationView]
     execution_mode: Literal["disabled", "local_only", "free_only"]
     cloud_execution_enabled: bool
@@ -142,6 +168,7 @@ class ModelConfigurationView(BaseModel):
         "windows_dpapi", "temporary_encrypted", "persistent_encrypted", "unavailable"
     ]
     credential_expires_at: datetime | None = None
+    onboarding: dict[str, ProviderOnboardingView] = Field(default_factory=dict)
 
 
 class ProviderMetadataRequest(BaseModel):
@@ -170,3 +197,14 @@ class ProviderMetadataView(BaseModel):
     credential_authenticated: bool | None = None
     provider_key_usage_usd: float | None = Field(default=None, ge=0, le=10**12)
     openrouter_daily_quota: OpenRouterDailyQuotaObservation | None = None
+
+
+class ProviderOnboardingView(BaseModel):
+    profile_revision: int
+    status: Literal["queued", "discovering", "checked", "blocked"]
+    catalog: ProviderMetadataView | None = None
+    last_checked_at: datetime | None = None
+    next_check_at: datetime | None = None
+    blocker: (
+        Literal["verified_evidence_required", "credential_unavailable", "permission_revoked"] | None
+    ) = None

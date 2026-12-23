@@ -105,6 +105,7 @@ export function Models() {
   useEffect(() => { setActive(true); return () => setActive(false) }, [setActive])
 
   const selected = providers.data?.profiles.find(profile => profile.provider_name === selection)
+    ?? providers.data?.removed_profiles?.find(profile => profile.provider_name === selection)
   const acceptance = providers.acceptance
   const preparedProfile = providers.data?.profiles.find(profile => profile.provider_name === acceptance?.plan.provider_name)
   const canSendAcceptance = Boolean(
@@ -164,6 +165,42 @@ export function Models() {
       setMessage(hostedResources ? 'Provider saved.' : 'Provider saved. Restart local services after configuration changes.')
     } catch {
       setMessage('Provider was not saved. Check the current revision, model, protected credential and verified nonbillable allowance, then refresh and retry.')
+    } finally { setBusy(false) }
+  }
+
+  async function onboard(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const fields = new FormData(form)
+    const apiKey = String(fields.get('api_key') ?? '')
+    form.reset()
+    setBusy(true); setMessage('')
+    try {
+      const profile = await providers.onboardProvider({
+        integration: selected?.integration ?? String(fields.get('integration')),
+        ...(apiKey ? { api_key: apiKey } : {}),
+        ...(selected ? { provider_name: selected.provider_name, expected_revision: selected.revision } : {}),
+      })
+      setSelection(profile.provider_name)
+      setMessage('Provider saved. Model discovery is queued.')
+    } catch {
+      setMessage('Provider was not saved. Check the API key format, protected storage and saved profile, then retry.')
+    } finally { setBusy(false) }
+  }
+
+  async function manage(action: 'disable' | 'remove_credential' | 'remove') {
+    if (!selected) return
+    setBusy(true); setMessage('')
+    try {
+      await providers.manageProvider(selected, action)
+      if (action === 'remove') {
+        setSelection('')
+        setMessage('Provider removed. Its benchmark and audit history are retained.')
+      } else {
+        setMessage(action === 'disable' ? 'Provider disabled.' : 'Provider credential removed.')
+      }
+    } catch {
+      setMessage('Provider settings changed or access expired. Refresh providers and retry.')
     } finally { setBusy(false) }
   }
 
@@ -769,6 +806,9 @@ export function Models() {
                     {providers.data.profiles.map(profile => {
                       const integration = providers.data?.integrations?.find(item => item.id === profile.integration)
                       const check = integration?.metadata_check
+                      const onboarding = providers.data?.onboarding?.[profile.provider_name]
+                      const metadata = providers.metadata?.provider_name === profile.provider_name
+                        ? providers.metadata : onboarding?.catalog
                       return (
                       <article className="res-saved-card" key={profile.provider_name}>
                         <h3>{profile.provider_name}</h3>
@@ -777,6 +817,11 @@ export function Models() {
                           {integration.manual_test_supported ? 'Individual model tests available with verified no-cost account evidence.' : 'Hosted inference unavailable for this integration.'}
                         </p>}
                         {check === 'unavailable' && <p>Connection and model discovery checks unavailable.</p>}
+                        {onboarding?.status === 'queued' && <p role="status">Model discovery queued.</p>}
+                        {onboarding?.status === 'discovering' && <p role="status">Discovering models.</p>}
+                        {onboarding?.last_checked_at && <p>Last catalog check {new Date(onboarding.last_checked_at).toLocaleString()}.</p>}
+                        {onboarding?.blocker === 'credential_unavailable' && <p>Replace the credential to resume discovery.</p>}
+                        {onboarding?.blocker === 'permission_revoked' && <p>Save this profile as an authorized model operator to resume discovery.</p>}
                         {profile.credential_fingerprint && <p>Stored credential SHA-256 (for matching verified evidence): <code>{profile.credential_fingerprint}</code></p>}
                         <div className="res-btn-row">
                           <button className="secondary" onClick={() => { setSelection(profile.provider_name); setMessage('') }}>Edit {profile.provider_name}</button>
@@ -786,39 +831,39 @@ export function Models() {
                             </button>
                           )}
                         </div>
-                        {providers.metadata?.provider_name === profile.provider_name && (
+                        {metadata && (
                           <>
                             <p role="status">
-                              Model metadata: {providers.metadata.state.replaceAll('_', ' ')}. Selected model available: {providers.metadata.exact_model_available === null ? 'unknown' : providers.metadata.exact_model_available ? 'yes' : 'no'}. Inference and nonbillable eligibility require separate verification.
+                              {metadata.state === 'catalog_confirmed' ? 'Model catalog available' : metadata.state.replaceAll('_', ' ')}. {onboarding?.blocker === 'verified_evidence_required' && !profile.enabled ? 'Current verified account and model evidence is required before hosted qualification.' : ''}
                             </p>
-                            {providers.metadata.state === 'authentication_failed' && <p>
+                            {metadata.state === 'authentication_failed' && <p>
                               {integration?.label ?? profile.integration} rejected the saved credential. Check its model access or replace it.
                             </p>}
-                            {providers.metadata.state === 'rate_limited' && <p>
-                              {integration?.label ?? profile.integration} rate-limited the metadata request. Try again after its reset window.
+                            {metadata.state === 'rate_limited' && <p>
+                              {integration?.label ?? profile.integration} rate-limited the metadata request. JARVIS will retry scheduled checks after a delay.
                             </p>}
-                            {providers.metadata.state === 'invalid_catalog' && <p>
+                            {metadata.state === 'invalid_catalog' && <p>
                               {integration?.label ?? profile.integration} returned a catalog that Resources could not validate.
                             </p>}
-                            {providers.metadata.state === 'unavailable' && <p>
+                            {metadata.state === 'unavailable' && <p>
                               Check {integration?.label ?? profile.integration} availability and try the metadata check again.
                             </p>}
-                            {typeof providers.metadata.credential_authenticated === 'boolean' && (
-                              <p>Credential authentication: {providers.metadata.credential_authenticated ? 'verified' : 'failed'}.</p>
+                            {typeof metadata.credential_authenticated === 'boolean' && (
+                              <p>Credential authentication: {metadata.credential_authenticated ? 'verified' : 'failed'}.</p>
                             )}
-                            {typeof providers.metadata.provider_key_usage_usd === 'number' && (
-                              <p>Provider-reported key usage: {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }).format(providers.metadata.provider_key_usage_usd)}.</p>
+                            {typeof metadata.provider_key_usage_usd === 'number' && (
+                              <p>Provider-reported key usage: {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }).format(metadata.provider_key_usage_usd)}.</p>
                             )}
-                            {providers.metadata.openrouter_daily_quota && (
+                            {metadata.openrouter_daily_quota && (
                               <p>
-                                Provider-reported daily free requests: {providers.metadata.openrouter_daily_quota.remaining} remaining of {providers.metadata.openrouter_daily_quota.limit}.
-                                {' '}Observed {new Date(providers.metadata.openrouter_daily_quota.observed_at).toLocaleString(undefined, { timeZone: 'UTC', timeZoneName: 'short' })}. Separate billing and upstream key checks still apply.
+                                Provider-reported daily free requests: {metadata.openrouter_daily_quota.remaining} remaining of {metadata.openrouter_daily_quota.limit}.
+                                {' '}Observed {new Date(metadata.openrouter_daily_quota.observed_at).toLocaleString(undefined, { timeZone: 'UTC', timeZoneName: 'short' })}. Separate billing and upstream key checks still apply.
                               </p>
                             )}
-                            {providers.metadata.models.length > 0 && (
+                            {metadata.models.length > 0 && (
                               <details>
-                                <summary>Discovered models ({providers.metadata.models.length})</summary>
-                                <ul>{providers.metadata.models.map(model => <li key={model}><code>{model}</code></li>)}</ul>
+                                <summary>Discovered models ({metadata.models.length})</summary>
+                                <ul>{metadata.models.map(model => <li key={model}><code>{model}</code></li>)}</ul>
                               </details>
                             )}
                           </>
@@ -827,6 +872,15 @@ export function Models() {
                       )
                     })}
                     <button className="secondary" onClick={() => { setSelection(''); setMessage('') }}>Add provider</button>
+                    {Boolean(providers.data.removed_profiles?.length) && <details>
+                      <summary>Removed providers</summary>
+                      {providers.data.removed_profiles?.map(profile => (
+                        <button className="secondary" type="button" key={profile.provider_name}
+                          onClick={() => { setSelection(profile.provider_name); setMessage('') }}>
+                          Restore {profile.provider_name}
+                        </button>
+                      ))}
+                    </details>}
                   </section>
                 </>
               )}
@@ -849,14 +903,31 @@ export function Models() {
                   <LocalQualificationReview key={runtime.actorId} actorId={runtime.actorId} />
                 )}
                 <section className="panel" aria-label="Provider settings">
-                  <h2>{selected ? `Edit ${selected.provider_name}` : 'Add provider'}</h2>
-                  <form key={selection} onSubmit={event => void save(event)}>
+                  <h2>{selected ? `${selected.removed ? 'Restore' : 'Edit'} ${selected.provider_name}` : 'Add provider'}</h2>
+                  {(!selected || providers.data.integrations.find(item => item.id === selected.integration)?.metadata_check !== 'unavailable') && (
+                    <form key={selection} onSubmit={event => void onboard(event)}>
+                      <label>Provider<select name="integration" defaultValue={selected?.integration} disabled={Boolean(selected)} required>
+                        {!selected && <option value="">Select a provider</option>}
+                        {providers.data.integrations.filter(item => item.metadata_check !== 'unavailable').map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+                      </select></label>
+                      <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} required={!selected?.credential_configured} placeholder={selected?.credential_configured ? 'Leave blank to use stored key' : undefined} /></label>
+                      <button disabled={busy || providers.data.credential_storage === 'unavailable'} type="submit">Save</button>
+                    </form>
+                  )}
+                  {selected && !selected.removed && <div className="res-btn-row">
+                    <button className="secondary" disabled={busy || (!selected.enabled && !providers.data.onboarding?.[selected.provider_name])} type="button" onClick={() => void manage('disable')}>Disable provider</button>
+                    <button className="secondary" disabled={busy || !selected.credential_configured} type="button" onClick={() => void manage('remove_credential')}>Remove credential</button>
+                    <button className="secondary" disabled={busy} type="button" onClick={() => void manage('remove')}>Remove provider</button>
+                  </div>}
+                  <details key={selection}>
+                    <summary>Advanced settings</summary>
+                  <form onSubmit={event => void save(event)}>
                     <label>Integration<select name="integration" defaultValue={selected?.integration ?? 'groq'} disabled={Boolean(selected)}>{providers.data.integrations?.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
                     <label>Profile name<input name="provider_name" pattern={'[A-Za-z0-9_\\-]+'} maxLength={120} defaultValue={selected?.provider_name ?? ''} placeholder="Defaults to the integration ID" readOnly={Boolean(selected)} /></label>
                     <label>Exact model<input name="selected_model" maxLength={200} defaultValue={selected?.selected_model ?? ''} placeholder="Optional for credential storage" list="provider-model-catalog" /></label>
-                    <datalist id="provider-model-catalog">{providers.metadata?.provider_name === selected?.provider_name && providers.metadata?.models.map(model => <option key={model} value={model} />)}</datalist>
+                    <datalist id="provider-model-catalog">{(providers.metadata?.provider_name === selected?.provider_name ? providers.metadata : providers.data.onboarding?.[selection]?.catalog)?.models.map(model => <option key={model} value={model} />)}</datalist>
                     <label>Priority (lower first)<input name="priority" type="number" min={0} max={100} required defaultValue={selected?.priority ?? 50} /></label>
-                    <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} aria-describedby="key-help" /></label>
+                    <label>Advanced API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} aria-describedby="key-help" /></label>
                     <p id="key-help">Leave blank to keep the stored key. The field clears when submitted.</p>
                     <label><input name="clear_credential" type="checkbox" />Remove stored credential</label>
                     {!hostedResources && <fieldset>
@@ -871,6 +942,7 @@ export function Models() {
                     <label><input name="enabled" type="checkbox" defaultChecked={selected?.enabled ?? false} disabled={Boolean(selected) && !providers.data.integrations?.find(item => item.id === selected?.integration)?.inference_supported} />Enable this profile when separately activated</label></>}
                     <button disabled={busy || providers.data.credential_storage === 'unavailable'} type="submit">{busy ? 'Saving…' : 'Save provider'}</button>
                   </form>
+                  </details>
                 </section>
 
                 <ScreeningBenchmarks

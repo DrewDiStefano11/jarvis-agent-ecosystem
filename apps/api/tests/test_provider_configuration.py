@@ -347,6 +347,192 @@ def test_configuration_http_is_local_origin_and_permission_scoped(profile_app):
         assert SECRET not in client.get(path, headers=headers).text
 
 
+def test_onboarding_save_starts_the_production_discovery_loop(profile_app, monkeypatch):
+    from time import monotonic, sleep
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app.main import run_scheduled_work
+    from app.provider_configuration import onboarding
+
+    app, actor = profile_app
+    path = "/api/model-configuration/profiles"
+    headers = {"Origin": app.state.settings.web_origin, "X-Jarvis-Actor-Id": actor.actor_id}
+    calls = []
+
+    def respond(request):
+        calls.append(str(request.url))
+        assert request.method == "GET"
+        assert request.headers["Authorization"] == f"Bearer {SECRET}"
+        return httpx.Response(200, json={"data": [{"id": "vendor/fixture"}]})
+
+    real_tick = onboarding.tick_provider_onboarding
+
+    async def fixture_tick(service):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await real_tick(service, client=client)
+
+    async def fast_schedule(repository, tick, warning, *, interval=60):
+        await run_scheduled_work(repository, tick, warning, interval=0.02)
+
+    monkeypatch.setattr(onboarding, "tick_provider_onboarding", fixture_tick)
+    monkeypatch.setattr("app.main.run_scheduled_work", fast_schedule)
+    with TestClient(app) as client:
+        request = {"integration": "groq", "api_key": SECRET}
+        saved = client.post(f"{path}/onboard", json=request, headers=headers)
+        assert saved.status_code == 200
+        assert SECRET not in saved.text
+        assert saved.json()["data"]["selected_model"] == ""
+        assert client.post(f"{path}/onboard", json=request, headers=headers).status_code == 409
+        until = monotonic() + 5
+        while True:
+            listing = client.get(path, headers=headers)
+            projection = listing.json()["data"]
+            progress = projection["onboarding"]["groq"]
+            if progress["status"] == "checked":
+                break
+            assert monotonic() < until
+            sleep(0.02)
+        assert SECRET not in listing.text
+        assert progress["catalog"]["models"] == ["vendor/fixture"]
+        assert progress["blocker"] == "verified_evidence_required"
+        assert not projection["profiles"][0]["enabled"]
+        assert not projection["cloud_execution_enabled"]
+    assert calls == ["https://api.groq.com/openai/v1/models"]
+
+
+@pytest.mark.parametrize(
+    ("status", "expected", "retry"),
+    [
+        (401, "authentication_failed", False),
+        (429, "rate_limited", True),
+        (503, "unavailable", True),
+    ],
+)
+async def test_onboarding_records_catalog_failures_with_bounded_retries(
+    profile_app, status, expected, retry
+):
+    import httpx
+
+    from app.models.provider_configuration import OnboardProvider
+    from app.provider_configuration.onboarding import onboarding_status, tick_provider_onboarding
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    saved = service.onboard(actor, OnboardProvider(integration="gemini", api_key=SECRET))
+    calls = []
+
+    def respond(request):
+        calls.append(request.method)
+        return httpx.Response(status, text=SECRET)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        await tick_provider_onboarding(service, client=client)
+        await tick_provider_onboarding(service, client=client)
+    progress = onboarding_status(service, actor, [saved])["gemini"]
+    assert progress.catalog.state == expected
+    assert (progress.next_check_at is not None) == retry
+    assert SECRET not in progress.model_dump_json()
+    assert calls == ["GET"]
+
+
+async def test_onboarding_recovers_claim_and_refreshes_existing_profile(profile_app, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    import httpx
+
+    from app.models.provider_configuration import OnboardProvider
+    from app.provider_configuration.onboarding import (
+        _claim,
+        onboarding_status,
+        tick_provider_onboarding,
+    )
+    from app.provider_configuration.repository import ProviderOnboardingRow
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    previous = service.save(actor, draft())
+    saved = service.onboard(
+        actor, OnboardProvider(integration="groq", expected_revision=previous.revision)
+    )
+    assert saved.revision == previous.revision
+    assert saved.selected_model == previous.selected_model
+    assert saved.credential_fingerprint == previous.credential_fingerprint
+    assert _claim(service) is not None
+    assert _claim(service) is None
+    calls = []
+
+    def respond(request):
+        assert request.headers["Authorization"] == f"Bearer {SECRET}"
+        calls.append(request.method)
+        return httpx.Response(200, json={"data": [{"id": f"vendor/model-{len(calls)}"}]})
+
+    reopened = create_app(database_url=database_url(tmp_path / "providers.db"))
+    restarted_service = reopened.state.provider_configuration_service
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            for attempt in range(1, 3):
+                with reopened.state.task_leases._write() as session:
+                    session.get(ProviderOnboardingRow, "groq").next_check_at = datetime.now(
+                        UTC
+                    ) - timedelta(seconds=1)
+                await tick_provider_onboarding(restarted_service, client=client)
+                progress = onboarding_status(restarted_service, actor, [saved])["groq"]
+                assert progress.catalog.models == [f"vendor/model-{attempt}"]
+        assert calls == ["GET", "GET"]
+    finally:
+        reopened.state.engine.dispose()
+
+
+async def test_onboarding_rotation_and_revocation_fence_inflight_work(profile_app):
+    import httpx
+
+    from app.models.provider_configuration import ManageProvider, OnboardProvider
+    from app.provider_configuration.onboarding import onboarding_status, tick_provider_onboarding
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    service.onboard(actor, OnboardProvider(integration="openrouter", api_key=SECRET))
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.url.path == "/api/v1/key"
+        service.onboard(
+            actor,
+            OnboardProvider(
+                integration="openrouter", api_key="replacement-key", expected_revision=1
+            ),
+        )
+        return httpx.Response(200, json={"data": {"is_free_tier": True, "usage": 0}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        await tick_provider_onboarding(service, client=client)
+        current = service.list(actor)
+        assert onboarding_status(service, actor, current)["openrouter"].status == "queued"
+        removed = service.save(
+            actor,
+            ManageProvider(action="remove_credential", expected_revision=2),
+            name="openrouter",
+        )
+        await tick_provider_onboarding(service, client=client)
+    assert calls == ["/api/v1/key"]
+    assert not removed.credential_configured
+    assert not onboarding_status(service, actor, [removed])
+
+    archived = service.save(
+        actor, ManageProvider(action="remove", expected_revision=3), name="openrouter"
+    )
+    assert archived.removed and not archived.enabled
+    restored = service.onboard(
+        actor,
+        OnboardProvider(integration="openrouter", api_key=SECRET, expected_revision=4),
+    )
+    assert not restored.removed and restored.credential_configured
+    assert onboarding_status(service, actor, [restored])["openrouter"].status == "queued"
+
+
 def test_model_operator_setup_is_narrow_idempotent_and_never_reactivates(profile_app):
     from app.provider_configuration.provisioning import configure_model_operator
 
