@@ -86,6 +86,49 @@ def machine(c, *, attest=True):
     )
 
 
+@pytest.mark.parametrize("fault", [None, "stale_readback", "wrong_key"])
+def test_installation_check_validates_empty_queue_without_attesting(
+    candidate, fault, tmp_path, monkeypatch, capsys
+):
+    import sys
+    from contextlib import contextmanager
+
+    from app import operating_installation, operating_release
+
+    sensor = machine(candidate, attest=False)
+    if fault == "stale_readback":
+        sensor.report["result"]["ObservedAtUtc"] = datetime.now(UTC) - timedelta(minutes=6)
+    if fault == "wrong_key":
+        sensor.signing_key = Ed25519PrivateKey.generate
+    protected = operating_installation.InstalledController(
+        sensor.app, tmp_path, sensor.trust, sensor.guard
+    )
+    monkeypatch.setattr(type(protected), "measure", lambda _: sensor.measure())
+    monkeypatch.setattr(type(protected), "signing_key", lambda _: sensor.signing_key())
+
+    @contextmanager
+    def installed(*, privileged):
+        assert not privileged
+        yield protected
+
+    def unexpected(*_):
+        pytest.fail("installation check must never issue receipts")
+
+    monkeypatch.setattr(operating_installation, "installed_controller", installed)
+    monkeypatch.setattr(operating_installation, "attest_pending", unexpected)
+    monkeypatch.setattr(operating_release, "attest_releases", unexpected)
+    monkeypatch.setattr(sys, "argv", ["operating_installation", "--check-installation"])
+    if fault is None:
+        operating_installation.main()
+        assert "matched enrollment" in capsys.readouterr().out
+    else:
+        with pytest.raises(SystemExit) as error:
+            operating_installation.main()
+        assert error.value.code == 1
+        assert not capsys.readouterr().out
+    assert sensor.count == [1]
+
+
 def test_automatic_measurement_issues_lease_bound_workspace_without_manual_verifier(candidate):
     c = candidate
     sensor = machine(c)

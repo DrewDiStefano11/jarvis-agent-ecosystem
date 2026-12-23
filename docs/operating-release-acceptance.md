@@ -16,6 +16,8 @@ The implementation accompanying governance PR #252 is a security-sensitive boots
 
 ### Enrollment and refusal checks
 
+- Before registering the measurement job, run `python -I -m app.operating_installation --check-installation` from its enrolled Windows context. Include `--enrolled-hyperv` for the privileged profile. Require a matching fresh installed-artifact readback and enrolled signing key even when the queue is empty. This check issues no receipts.
+
 - Use a provisioned, enabled `local-result-reviewer` with review permission and an identity distinct from the planner, target, worker and sponsor. Pin the independent reviewer's Ed25519 public key in `standing.reviewer_public_key`. Keep the signing key outside the API, worker, staging, installation and verifier identities. A local actor header or a recorded result review alone cannot start work.
 - The protected reviewer must evaluate the exact child request, review receipt, planner, evidence and enrolled scope before signing the bytes returned by `app.operating_standing.review_message`. These bytes include the current event session and trust digest. Deliver the detached hexadecimal signature through the host-only `accept_review(authorization, task_id, signature)` composition point. This application provides no signing service. Automatic approval based on a local identity claim is unsafe.
 - The worker checks the signature, current enrollment, reviewer permissions and source evidence before starting and whenever it uses the policy. A changed record or missing proof blocks admission. A task with an earlier decision cannot gain a fresh policy by rotating the event session, including after revocation.

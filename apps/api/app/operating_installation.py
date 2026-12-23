@@ -189,9 +189,22 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--enrolled-hyperv", action="store_true")
+    parser.add_argument(
+        "--check-installation",
+        action="store_true",
+        help="Verify the installed reader and signing key without issuing receipts.",
+    )
     args = parser.parse_args()
     try:
         with installed_controller(privileged=args.enrolled_hyperv) as protected:
+            if args.check_installation:
+                protected.validate()
+                public_key = protected.signing_key().public_key().public_bytes_raw().hex()
+                if public_key != protected.trust.public_key:
+                    deny("INSTALLATION_KEY_INVALID")
+                print("Installed artifact readback and verifier key matched enrollment.")
+                return
+
             from app.operating_release import attest_releases
 
             count = attest_pending(protected) + attest_releases(protected)
