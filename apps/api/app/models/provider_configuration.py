@@ -114,6 +114,7 @@ class OnboardProvider(BaseModel):
     provider_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,120}$")
     expected_revision: int = Field(default=0, ge=0, le=2147483646, strict=True)
     confirm_groq_free: Literal[True] | None = None
+    confirm_free_model: str | None = Field(default=None, max_length=200)
 
     _validate_credential = field_validator("api_key")(_bounded_credential)
 
@@ -213,6 +214,7 @@ class ProviderOnboardingView(BaseModel):
     status: Literal["queued", "discovering", "checked", "blocked"]
     catalog: ProviderMetadataView | None = None
     live_test: ProviderLiveTestView | None = None
+    last_qualification: ProviderLiveTestView | None = None
     groq_daily_quota: OpenRouterDailyQuotaObservation | None = None
     recent_tests: list[ProviderConnectionObservation] = Field(default_factory=list, max_length=5)
     last_checked_at: datetime | None = None
@@ -252,6 +254,9 @@ class ProviderLiveTestView(BaseModel):
     quality_percent: float | None = Field(default=None, ge=0, le=100)
     qualification_checks: dict[str, str] | None = None
     screened_role: Literal["bounded_text_planning"] | None = None
+    qualification_authority: (
+        Literal["owner_attested", "provider_documented", "verified_allowance"] | None
+    ) = None
     measured_responses: int | None = Field(default=None, ge=0)
     expected_responses: int | None = Field(default=None, ge=1)
     mean_latency_ms: int | None = Field(default=None, ge=0)

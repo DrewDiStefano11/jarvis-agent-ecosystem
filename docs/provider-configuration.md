@@ -37,6 +37,13 @@ one-request bootstrap and records the validated reply and provider quota.
 The receipt identifies the owner's confirmation separately from provider
 measurements. The local qualification quota is shared across such confirmations
 and a confirmation cannot replenish it or authorize production inference.
+Native Test & Save also accepts a saved owner confirmation for the displayed
+exact eligible models on Gemini, OpenRouter, Kilo, Cohere, AIHubMix and Typhoon.
+Gemini requires an unbilled Free Tier project, Cohere a trial key, and the
+gateways require their stated free-route and fallback restrictions. Typhoon's
+official research endpoint is available at no charge. A successful screen
+remains visible separately from an interrupted or blocked later attempt.
+Owner confirmation permits synthetic qualification only.
 
 Qualification can run while production routing is disabled. An authorization
 expires after five minutes or when its account evidence expires, whichever comes

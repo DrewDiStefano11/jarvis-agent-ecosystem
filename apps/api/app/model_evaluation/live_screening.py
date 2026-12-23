@@ -84,7 +84,7 @@ class ScreeningProvider:
     inference_mode = "approved_provider"
     is_local = False
 
-    def __init__(self, adapter, capacity, plan):
+    def __init__(self, adapter, capacity, plan, *, require_full_quota=True):
         self.adapter = adapter
         self.capacity = capacity
         self.timeout_seconds = plan.timeout_seconds_per_request
@@ -96,6 +96,7 @@ class ScreeningProvider:
         self.responses = {}
         self.failures = {}
         self.halted = False
+        self.require_full_quota = require_full_quota
 
     async def generate(self, request):
         case_id = request.task_id.split(":")[0]
@@ -116,11 +117,16 @@ class ScreeningProvider:
 
         try:
             result = await self.capacity.run(
-                lambda: self.adapter.execute(request, required_free_requests=remaining_requests),
+                lambda: self.adapter.execute(
+                    request,
+                    required_free_requests=remaining_requests if self.require_full_quota else 1,
+                ),
                 timeout_seconds=self.timeout_seconds,
             )
         except ModelProviderError as error:
-            self.failures[case_id] = error.category.value
+            self.failures[case_id] = (
+                "payment_required" if error.status_code == 402 else error.category.value
+            )
             self.halted = True
             raise
         except (Exception, asyncio.CancelledError):

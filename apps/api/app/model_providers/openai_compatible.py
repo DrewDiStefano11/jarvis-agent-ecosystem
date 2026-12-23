@@ -433,6 +433,18 @@ class OpenAICompatibleProvider(ProviderBase):
                 assert self.free_capacity is not None
                 self.free_capacity.exhaust(self.free_allowance)
             raise translated_error
+        if isinstance(self.free_allowance, AIHubMixManualAllowance) and (
+            response.headers.get("x-aihubmix-fallback", "").casefold() == "true"
+            or response.headers.get("x-aihubmix-model", model) != model
+        ):
+            assert self.free_capacity is not None
+            self.free_capacity.exhaust(self.free_allowance)
+            raise QuotaExhaustedError(
+                "AIHubMix reported a fallback outside the authorized free route",
+                provider=self.name,
+                model=model,
+                status_code=402,
+            )
         if (request.tools or self.free_allowance is not None) and (
             _contains_credential(body, self.api_key.get_secret_value())
             or _contains_credential(

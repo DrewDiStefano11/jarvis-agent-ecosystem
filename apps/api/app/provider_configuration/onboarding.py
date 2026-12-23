@@ -11,6 +11,7 @@ from app.core.errors import DomainError
 from app.db.models import AuditEventRow
 from app.models.provider_configuration import (
     ManageProvider,
+    ProviderLiveTestView,
     ProviderMetadataView,
     ProviderOnboardingView,
     SaveProviderProfile,
@@ -24,6 +25,8 @@ from app.provider_configuration.metadata import (
     supports_credential_test,
 )
 from app.provider_configuration.native_qualification import WINDOW, qualify_saved_provider
+from app.provider_configuration.owner_qualification import MODELS
+from app.provider_configuration.qualification_history import latest_qualification
 from app.provider_configuration.repository import ProviderOnboardingRow
 
 _CLAIM_TTL = timedelta(seconds=90)
@@ -91,14 +94,20 @@ def _credential_required():
 
 
 async def test_and_save_provider(service, actor, body):
-    confirm_free = body.confirm_groq_free is True
-    if confirm_free and (body.integration != "groq" or service.credential_vault is not None):
+    confirmed_model = body.confirm_free_model or (
+        MODELS["groq"] if body.confirm_groq_free else None
+    )
+    if confirmed_model and (
+        confirmed_model != MODELS.get(body.integration)
+        or service.credential_vault is not None
+        or (body.confirm_groq_free and body.integration != "groq")
+    ):
         raise DomainError(
             "MODEL_QUALIFICATION_CONFIRMATION_UNSUPPORTED",
-            "Free-account confirmation is supported for native Groq only.",
+            "Select the supported exact free model for this provider.",
             422,
         )
-    if body.api_key is None and not (confirm_free and body.expected_revision):
+    if body.api_key is None and not (confirmed_model and body.expected_revision):
         _credential_required()
     name = body.provider_name or body.integration.value
     if not supports_catalog(body.integration):
@@ -120,7 +129,9 @@ async def test_and_save_provider(service, actor, body):
             resolve_change(body, name, (row, profile))
             if profile.enabled:
                 raise DomainError(
-                    "MODEL_QUALIFICATION_PROFILE_ACTIVE", "Select an inactive Groq profile.", 409
+                    "MODEL_QUALIFICATION_PROFILE_ACTIVE",
+                    "Select an inactive provider profile.",
+                    409,
                 )
             key = service.open_credential(row, profile)
     result = await probe_catalog(body.integration, key, "", recheck, credential_test=True)
@@ -163,7 +174,7 @@ async def test_and_save_provider(service, actor, body):
     catalog = ProviderMetadataView(
         provider_name=name, profile_revision=body.expected_revision + 1, **result
     )
-    return service.save(actor, body, catalog=catalog, confirm_groq_free=confirm_free)
+    return service.save(actor, body, catalog=catalog, confirmed_model=confirmed_model)
 
 
 def queue_discovery(
@@ -271,21 +282,27 @@ def onboarding_status(service, actor, profiles):
                         "latency_ms": result.get("latencyMs"),
                     }
                 )
-        rows = session.scalars(
-            select(ProviderOnboardingRow).where(ProviderOnboardingRow.provider_name.in_(revisions))
-        )
+        rows = {
+            row.provider_name: row
+            for row in session.scalars(
+                select(ProviderOnboardingRow).where(
+                    ProviderOnboardingRow.provider_name.in_(revisions)
+                )
+            )
+            if row.revision == revisions[row.provider_name]
+        }
 
-        def groq_quota(row):
-            profile = groq_profiles.get(row.provider_name)
-            if profile is None or not profile.credential_fingerprint or not row.live_test:
+        def groq_quota(name, qualification):
+            profile = groq_profiles.get(name)
+            if profile is None or not profile.credential_fingerprint or qualification is None:
                 return None
-            model = row.live_test.get("model")
-            if model is None or row.live_test.get("status") != "passed":
+            model = qualification.model
+            if model is None:
                 return None
             repo = service.app.state.groq_capacity.repository
             try:
                 receipt = repo.qualification_receipt(
-                    session, row.provider_name, model, profile.credential_fingerprint
+                    session, name, model, profile.credential_fingerprint
                 )
                 if receipt is None:
                     return None
@@ -300,21 +317,27 @@ def onboarding_status(service, actor, profiles):
                 "observed_at": ledger.last_seen,
             }
 
-        return {
-            row.provider_name: ProviderOnboardingView(
-                profile_revision=row.revision,
-                status=row.status,
-                catalog=row.catalog,
-                live_test=row.live_test,
-                groq_daily_quota=groq_quota(row),
-                last_checked_at=_utc(row.last_checked_at),
-                next_check_at=None if row.claim_token else _utc(row.next_check_at),
-                blocker=row.blocker,
-                recent_tests=history[row.provider_name],
+        result = {}
+        for profile in profiles:
+            name = profile.provider_name
+            row = rows.get(name)
+            current = service.repository.read(session, name)
+            qualification = latest_qualification(session, *current) if current else None
+            if row is None and qualification is None:
+                continue
+            result[name] = ProviderOnboardingView(
+                profile_revision=profile.revision,
+                status=row.status if row else "checked",
+                catalog=row.catalog if row else None,
+                live_test=row.live_test if row else None,
+                last_qualification=qualification,
+                groq_daily_quota=groq_quota(name, qualification),
+                last_checked_at=_utc(row.last_checked_at) if row else None,
+                next_check_at=_utc(row.next_check_at) if row and not row.claim_token else None,
+                blocker=row.blocker if row else None,
+                recent_tests=history[name],
             )
-            for row in rows
-            if revisions[row.provider_name] == row.revision
-        }
+        return result
 
 
 def _claim(service):
@@ -474,6 +497,8 @@ async def tick_provider_onboarding(service, *, client=None):
             row.blocker = blocker
             if live_result is not None and row.live_test:
                 row.live_test = {**row.live_test, **live_result, "finished_at": now.isoformat()}
+                saved = service.repository.read(session, name)
+                qualified = live_result["status"] == "passed" and live_result.get("screened_role")
                 service.app.state.task_leases._add_event(
                     session,
                     "model.provider.live_test_completed",
@@ -485,6 +510,16 @@ async def tick_provider_onboarding(service, *, client=None):
                         "liveTestId": row.live_test["test_id"],
                         "status": live_result["status"],
                         "reason": live_result.get("reason"),
+                        **({"profileDigest": saved[0].private_digest} if saved else {}),
+                        **(
+                            {
+                                "qualificationResult": ProviderLiveTestView.model_validate(
+                                    row.live_test
+                                ).model_dump(mode="json"),
+                            }
+                            if qualified and saved
+                            else {}
+                        ),
                         **(
                             {"screenedRole": live_result["screened_role"]}
                             if live_result.get("screened_role")

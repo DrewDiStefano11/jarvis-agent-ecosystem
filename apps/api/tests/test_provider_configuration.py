@@ -770,6 +770,18 @@ async def test_saved_groq_qualifies_before_production_activation(
         result.latency_ms is not None and result.input_tokens == 120 and result.output_tokens == 23
     )
     assert "stop_and_restore" in result.response
+    service.onboard(
+        actor, OnboardProvider(integration="groq", expected_revision=saved.revision), retest=True
+    )
+    reopened = create_app(database_url=app.state.settings.database_url)
+    try:
+        after_reopen = onboarding_status(
+            reopened.state.provider_configuration_service, actor, [saved]
+        )["groq"]
+        assert after_reopen.live_test.status == "queued"
+        assert after_reopen.last_qualification == result
+    finally:
+        reopened.state.engine.dispose()
     with service.repository.sessions() as session:
         events = list(
             session.scalars(
@@ -1046,6 +1058,73 @@ async def test_mistral_uses_the_developer_api_budget_block(profile_app, monkeypa
         assert status.live_test.reason == "mistral_no_api_budget"
         assert status.live_test.latency_ms is None
         assert paths == ["/v1/models", "/v1/models", "/v1/billing/spending-limits/me"]
+
+
+@pytest.mark.asyncio
+async def test_owner_scope_uses_protected_key_and_stops_after_payment_required(
+    profile_app, monkeypatch
+):
+    import httpx
+
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.provider_configuration import OnboardProvider
+    from app.provider_configuration import onboarding
+    from app.provider_configuration.owner_qualification import MODELS
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    exact_model = MODELS["gemini"]
+    original_probe = onboarding.probe_catalog
+    sent = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": [{"name": f"models/{exact_model}"}]})
+        sent.append(json.loads(request.content))
+        assert sent[-1]["model"] == exact_model
+        return httpx.Response(402, json={"error": {"code": "payment_required"}})
+
+    async with httpx.AsyncClient(
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        transport=httpx.MockTransport(respond),
+    ) as client:
+
+        async def probe(*args, **kwargs):
+            return await original_probe(*args, **kwargs, client=client)
+
+        monkeypatch.setattr(onboarding, "probe_catalog", probe)
+        monkeypatch.setattr(
+            OpenAICompatibleProvider, "_client_or_new", lambda self: (client, False)
+        )
+        profile = await onboarding.test_and_save_provider(
+            service, actor, OnboardProvider(integration="gemini", api_key=SECRET)
+        )
+        await onboarding.tick_provider_onboarding(service, client=client)
+        assert not sent
+        assert onboarding.onboarding_status(service, actor, [profile])[
+            "gemini"
+        ].live_test.reason == ("confirm_free_model_in_provider_settings")
+        profile = await onboarding.test_and_save_provider(
+            service,
+            actor,
+            OnboardProvider(
+                integration="gemini",
+                expected_revision=profile.revision,
+                confirm_free_model=exact_model,
+            ),
+        )
+        await onboarding.tick_provider_onboarding(service, client=client)
+        assert (
+            onboarding.onboarding_status(service, actor, [profile])["gemini"].live_test.reason
+            == "payment_required"
+        )
+        service.onboard(
+            actor,
+            OnboardProvider(integration="gemini", expected_revision=profile.revision),
+            retest=True,
+        )
+        await onboarding.tick_provider_onboarding(service, client=client)
+        assert len(sent) == 1
 
 
 def test_profile_cannot_shadow_local_provider_or_rotate_accounts(profile_app):

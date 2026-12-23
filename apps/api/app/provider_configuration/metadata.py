@@ -19,6 +19,7 @@ from app.models.provider_configuration import (
     ProviderIntegrationView,
     ProviderMetadataView,
 )
+from app.provider_configuration.owner_qualification import MODELS
 
 _METADATA_TIMEOUT_SECONDS = 8
 
@@ -488,7 +489,9 @@ async def check_profile_metadata(
             else None
         )
         expected_digest = row.private_digest
-        selected_model = "" if catalog_only else configuration.selected_model
+        selected_model = configuration.selected_model
+        if catalog_only:
+            selected_model = "" if integration == "openrouter" else MODELS.get(integration, "")
         service.app.state.task_leases._add_event(
             session,
             "model.provider.metadata_requested",

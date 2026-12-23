@@ -130,6 +130,8 @@ def translate_http_error(
     common["status_code"] = status
     if status in (401, 403):
         return AuthenticationError("provider authentication or authorization failed", **common)
+    if status == 402:
+        return QuotaExhaustedError("provider requires payment", **common)
     if status in (400, 409, 422):
         return InvalidModelRequestError("provider rejected the model request", **common)
     if status == 404:

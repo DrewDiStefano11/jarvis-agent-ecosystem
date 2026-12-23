@@ -40,6 +40,7 @@ export interface ProviderConfiguration {
     status: 'queued' | 'discovering' | 'checked' | 'blocked'
     catalog: ProviderMetadata | null
     live_test?: ProviderLiveTest | null
+    last_qualification?: ProviderLiveTest | null
     groq_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
     last_checked_at: string | null
     next_check_at: string | null
@@ -63,6 +64,7 @@ export interface ProviderLiveTest {
   quality_percent?: number | null
   qualification_checks?: Record<string, string> | null
   screened_role?: 'bounded_text_planning' | null
+  qualification_authority?: 'owner_attested' | 'provider_documented' | 'verified_allowance' | null
   measured_responses?: number | null
   expected_responses?: number | null
   mean_latency_ms?: number | null
@@ -224,6 +226,7 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const onboardProvider = useCallback(async (body: {
     integration: string; api_key?: string; provider_name?: string; expected_revision?: number
     confirm_groq_free?: true
+    confirm_free_model?: string
   }, operator = actorId) => {
     const profile = await request<ProviderProfile>('/api/model-configuration/profiles/test-and-save', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': operator }, body: JSON.stringify(body),

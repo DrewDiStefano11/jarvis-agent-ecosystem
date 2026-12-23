@@ -22,6 +22,7 @@ from app.models.provider_configuration import (
     ProviderProfileView,
     SaveProviderProfile,
 )
+from app.provider_configuration.owner_qualification import EVENT as OWNER_QUALIFICATION
 from app.provider_configuration.protection import protect, unprotect
 from app.provider_configuration.repository import (
     CONFIGURED,
@@ -214,7 +215,7 @@ class ProviderConfigurationService:
         *,
         name=None,
         catalog=None,
-        confirm_groq_free=False,
+        confirmed_model=None,
     ):
         from app.provider_configuration.onboarding import queue_discovery, resolve_change
 
@@ -383,6 +384,24 @@ class ProviderConfigurationService:
             row.updated_at = datetime.now(UTC)
             session.flush()
             if onboarding:
+                if confirmed_model:
+                    if configuration.selected_model not in {"", confirmed_model}:
+                        raise DomainError(
+                            "MODEL_QUALIFICATION_SCOPE_MISMATCH", "Select the confirmed model.", 409
+                        )
+                    self.app.state.task_leases._add_event(
+                        session,
+                        OWNER_QUALIFICATION,
+                        "Owner confirmed synthetic inference at zero cost",
+                        actor_identity_id=actor.actor_id,
+                        payload={
+                            "providerName": row.provider_name,
+                            "profileRevision": row.revision,
+                            "profileDigest": row.private_digest,
+                            "model": confirmed_model,
+                            "paidCeilingUsd": 0,
+                        },
+                    )
                 queue_discovery(
                     self,
                     session,
@@ -392,9 +411,9 @@ class ProviderConfigurationService:
                     catalog=catalog,
                     qualify=(
                         self.credential_vault is None
-                        and (body.api_key is not None or confirm_groq_free)
+                        and (body.api_key is not None or confirmed_model)
                     ),
-                    confirm_groq_free=confirm_groq_free,
+                    confirm_groq_free=bool(confirmed_model and configuration.integration == "groq"),
                 )
             else:
                 pending = session.get(

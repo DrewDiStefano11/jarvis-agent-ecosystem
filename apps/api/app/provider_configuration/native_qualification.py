@@ -18,6 +18,12 @@ from app.models.groq_acceptance import PrepareGroqAcceptance
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL, LiveScreeningPlan
 from app.provider_configuration.groq_repository import GroqRepository
 from app.provider_configuration.metadata import mistral_api_budget_reason
+from app.provider_configuration.owner_qualification import (
+    MODELS,
+    billing_blocked,
+    confirmation,
+    qualification_allowance,
+)
 from app.provider_configuration.standing import QUALIFICATION_SUPPORTED, fingerprint, make_adapter
 from app.self_build.policy import digest
 
@@ -92,6 +98,8 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
             return {"reason": "approved_model_not_in_catalog", "model": profile.selected_model}
         if not row.encrypted_credential:
             return {"reason": "credential_unavailable"}
+        if billing_blocked(session, row):
+            return {"reason": "payment_required"}
         key = service.open_credential(row, profile)
         key_hash = sha256(key.get_secret_value().encode()).hexdigest()
         receipt = (
@@ -111,10 +119,9 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         valid_until = evidence.valid_until
         if (
             evidence.account_id == GROQ_ONBOARDING_ACCOUNT
-            and authorization.get("confirmGroqFree") is True
+            and confirmation(session, row, profile) is not None
         ):
-            # A fresh confirmation renews the qualification window for the same
-            # key without creating another receipt or replenishing its ledger.
+            # Reuse the saved owner scope for this synthetic run and the same quota ledger.
             verified_at = datetime.fromisoformat(intent["requested_at"])
             valid_until = verified_at + timedelta(minutes=15)
         if not verified_at <= repository.now() < valid_until:
@@ -191,6 +198,11 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         lambda session: binding(session) == current,
         receipt_id=receipt.id,
         production_grant=production_grant,
+        qualification_authority=(
+            "owner_attested"
+            if evidence.account_id == GROQ_ONBOARDING_ACCOUNT
+            else "verified_allowance"
+        ),
     )
 
 
@@ -213,7 +225,7 @@ async def qualify_saved_provider(
         existing = service.repository.read(session, name)
     if existing is None or existing[0].revision != revision:
         return {"status": "blocked", "reason": "qualification_authority_changed"}
-    _, profile = existing
+    saved_row, profile = existing
     if profile.integration == "groq":
         return await qualify_saved_groq(service, actor, name, revision, catalog, intent, authorize)
     if profile.enabled and name not in state.standing_routes.grants:
@@ -240,6 +252,22 @@ async def qualify_saved_provider(
         reason = await mistral_api_budget_reason(key, client=client)
         return {"status": "blocked", "reason": reason}
     grant = state.standing_routes.qualification_grants.get(name)
+    owner_scope = grant is None
+    proof = None
+    if owner_scope and profile.integration in MODELS and saved_row.encrypted_credential:
+        with service.repository.sessions() as session:
+            authorize(session)
+            service.authorize(actor, session)
+            current = service.repository.read(session, name)
+            if current is None or current[0].revision != revision:
+                return {"status": "blocked", "reason": "qualification_authority_changed"}
+            if billing_blocked(session, current[0]):
+                return {"status": "blocked", "reason": "payment_required"}
+            proof = confirmation(session, *current)
+            if proof is None and profile.integration != "typhoon":
+                return {"status": "blocked", "reason": "confirm_free_model_in_provider_settings"}
+            key = service.open_credential(*current)
+            grant = qualification_allowance(profile, key, proof, intent["requested_at"])
     if grant is None or grant.integration not in QUALIFICATION_SUPPORTED:
         return {
             "status": "blocked",
@@ -264,6 +292,8 @@ async def qualify_saved_provider(
             or not row.encrypted_credential
             or configuration.integration != grant.integration
             or configuration.selected_model not in {"", model}
+            or (owner_scope and confirmation(session, row, configuration) != proof)
+            or billing_blocked(session, row)
         ):
             return None
         service.require_account_evidence(grant, model)
@@ -294,7 +324,16 @@ async def qualify_saved_provider(
         current[0],
         expires,
         lambda session: binding(session) == current,
-        production_grant=grant if state.standing_routes.grants.get(name) == grant else None,
+        production_grant=grant
+        if not owner_scope and state.standing_routes.grants.get(name) == grant
+        else None,
+        qualification_authority=(
+            "verified_allowance"
+            if not owner_scope
+            else "owner_attested"
+            if proof
+            else "provider_documented"
+        ),
     )
 
 
@@ -311,6 +350,7 @@ async def _run(
     *,
     receipt_id=None,
     production_grant=None,
+    qualification_authority,
 ):
     state = service.app.state
     model = next(iter(grant.models))
@@ -328,7 +368,8 @@ async def _run(
         except (AgentRuntimeError, DomainError, ModelProviderError):
             return False
 
-    adapter = make_adapter(state, grant, key, guard, screening=True, timeout=_TIMEOUT)
+    timeout = 14 if grant.integration == "typhoon" else _TIMEOUT
+    adapter = make_adapter(state, grant, key, guard, screening=True, timeout=timeout)
     plan = LiveScreeningPlan(
         run_id=UUID(intent["test_id"]),
         provider_name=name,
@@ -336,7 +377,7 @@ async def _run(
         model=model,
         endpoint=adapter.base_url + "chat/completions",
         expires_at=expires_at,
-        timeout_seconds_per_request=_TIMEOUT,
+        timeout_seconds_per_request=timeout,
         requests=[
             adapter.completion_payload(build_request(item.case, repetition=1, repair=False))
             for item in SCREENING_CASES
@@ -348,9 +389,8 @@ async def _run(
             return {**blocked, "reason": "groq_quota_unavailable"}
     else:
         adapter.free_capacity.configure([grant])
-        if not adapter.free_capacity.available(
-            grant, model, required_requests=len(SCREENING_CASES)
-        ):
+        minimum_requests = 1 if grant.integration == "typhoon" else len(SCREENING_CASES)
+        if not adapter.free_capacity.available(grant, model, required_requests=minimum_requests):
             return {**blocked, "reason": "qualification_quota_unavailable"}
 
     with state.task_leases._write() as session:
@@ -366,12 +406,18 @@ async def _run(
                 "profileRevision": revision,
                 "profileDigest": profile_digest,
                 "receiptId": receipt_id,
+                "qualificationAuthority": qualification_authority,
                 "planHash": plan_hash,
                 "plan": plan.model_dump(mode="json"),
             },
         )
     state.repository.refresh_event_cursor()
-    provider = ScreeningProvider(adapter, state.model_router.capacity, plan)
+    provider = ScreeningProvider(
+        adapter,
+        state.model_router.capacity,
+        plan,
+        require_full_quota=grant.integration != "typhoon",
+    )
     cases = {item.case.case_id: item for item in SCREENING_CASES}
 
     def checkpoint(scored):
@@ -404,7 +450,7 @@ async def _run(
         1,
         response_for=provider.response_for,
         record_usage=True,
-        timeout_seconds=_TIMEOUT,
+        timeout_seconds=timeout,
         checkpoint=checkpoint,
     )
     results = {
@@ -418,6 +464,7 @@ async def _run(
     )
     result = {
         "model": model,
+        "qualification_authority": qualification_authority,
         "qualification_checks": results,
         "quality_percent": scored.quality_percent,
         "planning_passed": results.get("planning") == "ok",
@@ -467,5 +514,12 @@ async def _run(
                 else {}
             ),
         }
-    reason = next(iter(provider.failures.values()), "qualification_checks_failed")
+    reason = next(
+        (
+            value
+            for value in provider.failures.values()
+            if value != "skipped_after_provider_failure"
+        ),
+        "timeout" if "timeout" in results.values() else "qualification_checks_failed",
+    )
     return {**result, "status": "failed", "reason": reason}

@@ -12,7 +12,7 @@ import { hostedResources } from '../api/resourcesSession'
 import { showcaseProvidersCatalog, type ShowcaseProviderCatalogEntry } from '../api/showcase'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
-import { textCapabilities, type ProviderLiveTest, type ProviderProfile } from '../state/useProviderConfigurationState'
+import { textCapabilities, type ProviderConfiguration, type ProviderLiveTest, type ProviderProfile } from '../state/useProviderConfigurationState'
 import type { LiveScreeningSummary } from '../state/screeningBenchmark'
 import '../styles/providers.css'
 
@@ -31,6 +31,7 @@ type ProviderCatalogEntry = Omit<ShowcaseProviderCatalogEntry,
   costCeiling?: string
   connection?: string
   liveTest?: ProviderLiveTest | null
+  lastQualification?: ProviderLiveTest | null
   screening?: LiveScreeningSummary
 }
 
@@ -114,6 +115,8 @@ const connectionStates: Record<string, string> = {
 
 const liveTestReasons: Record<string, string> = {
   provider_forbidden: 'The provider returned HTTP 403. Verify that this account has API access.',
+  payment_required: 'The provider requires payment. Qualification requests have stopped for this key.',
+  confirm_free_model_in_provider_settings: 'Confirm the exact free model and key settings in Test & Save.',
   verified_route_required: 'Requires an enabled, verified zero-cost route for this exact model.',
   groq_free_account_evidence_required: 'Confirm the saved key belongs to your Groq Free organization in Provider settings.',
   groq_bootstrap_already_consumed: 'The earlier Groq bootstrap needs review before another request can be sent.',
@@ -135,6 +138,21 @@ const liveTestReasons: Record<string, string> = {
   catalog_unavailable: 'Catalog discovery failed before inference could run.',
 }
 
+const freeQualification = {
+  groq: ['openai/gpt-oss-120b', 'This key belongs to my Groq Free organization.'],
+  gemini: ['gemini-3.5-flash-lite', 'This key belongs to my Gemini Free Tier project with no linked billing or credits.'],
+  openrouter: ['google/gemma-4-31b-it:free', 'This OpenRouter key can use the free variant and its workspace has no upstream keys.'],
+  kilo: ['minimax/minimax-m2.1:free', 'This Kilo account has no external billing or upstream key routing for this model.'],
+  cohere: ['command-r7b-12-2024', 'This is my Cohere trial key.'],
+  aihubmix: ['gemma-4-31b-it-free', 'This is my AIHubMix no-top-up trial. Model mapping and paid fallback are off for this key.'],
+  typhoon: ['typhoon-v2.5-30b-a3b-instruct', 'This key belongs to the official Typhoon free research API.'],
+} as Record<string, readonly [string, string]>
+
+function qualificationFor(job?: NonNullable<ProviderConfiguration['onboarding']>[string]) {
+  return job?.last_qualification
+    ?? (job?.live_test?.status === 'passed' && job.live_test.qualification_checks ? job.live_test : null)
+}
+
 export function Models() {
   const { providers, runtime, system, demoPulse } = useAppStore()
   const { setActive } = providers
@@ -152,6 +170,7 @@ export function Models() {
 
   const selected = providers.data?.profiles.find(profile => profile.provider_name === selection)
     ?? providers.data?.removed_profiles?.find(profile => profile.provider_name === selection)
+  const qualificationScope = !hostedResources ? freeQualification[selected?.integration ?? onboardIntegration] : undefined
   const acceptance = providers.acceptance
   const preparedProfile = providers.data?.profiles.find(profile => profile.provider_name === acceptance?.plan.provider_name)
   const canSendAcceptance = Boolean(
@@ -220,8 +239,7 @@ export function Models() {
     const fields = new FormData(form)
     const apiKey = String(fields.get('api_key') ?? '')
     const integration = selected?.integration ?? String(fields.get('integration'))
-    const confirmedGroq = !hostedResources && integration === 'groq'
-      && fields.get('confirm_groq_free') === 'on'
+    const confirmedModel = fields.get('confirm_free_model') === 'on' ? qualificationScope?.[0] : undefined
     form.reset()
     setOnboardIntegration('')
     setBusy(true); setMessage('Testing provider connection…')
@@ -230,14 +248,14 @@ export function Models() {
       await providers.onboardProvider({
         integration,
         ...(apiKey ? { api_key: apiKey } : {}),
-        ...(confirmedGroq ? { confirm_groq_free: true } : {}),
+        ...(confirmedModel ? { confirm_free_model: confirmedModel } : {}),
         ...(selected ? { provider_name: selected.provider_name, expected_revision: selected.revision } : {}),
       }, operator)
       setSelection('')
       setMessage(integrations.find(item => item.id === integration)?.metadata_check === 'public_catalog'
         && !integrations.find(item => item.id === integration)?.credential_test_supported
         ? 'Catalog checked and provider saved. The public catalog cannot verify the key.'
-        : confirmedGroq ? 'Connection verified. Free-model qualification queued.' : 'Connection verified and provider saved.')
+        : confirmedModel ? 'Provider saved. Free-model qualification queued.' : 'Connection verified and provider saved.')
     } catch (error) {
       const reason = error instanceof ApiError ? connectionErrors[error.code] : undefined
       setMessage(reason ?? 'Could not test and save the provider. Check the key and try again.')
@@ -335,12 +353,11 @@ export function Models() {
   const savedProfiles = providers.data?.profiles ?? []
   const connected = savedProfiles.filter(profile => {
     const check = providers.data?.onboarding?.[profile.provider_name]
-    return check?.catalog?.credential_authenticated && check.catalog.state === 'catalog_confirmed'
+    return qualificationFor(check) || (check?.catalog?.credential_authenticated && check.catalog.state === 'catalog_confirmed')
   }).length
-  const qualified = savedProfiles.filter(profile => {
-    const test = providers.data?.onboarding?.[profile.provider_name]?.live_test
-    return test?.status === 'passed' && test.qualification_checks != null
-  }).length
+  const qualified = savedProfiles.filter(profile =>
+    qualificationFor(providers.data?.onboarding?.[profile.provider_name])
+  ).length
 
   const catalogEntries = useMemo<ProviderCatalogEntry[]>(() => {
     if (!useShowcaseCatalog) {
@@ -354,6 +371,8 @@ export function Models() {
         const catalog = onboarding?.catalog
         const daily = onboarding?.groq_daily_quota ?? catalog?.openrouter_daily_quota
         const liveTest = onboarding?.live_test
+        const lastQualification = qualificationFor(onboarding)
+        const measurement = lastQualification ?? liveTest
         const latestScreening = providers.liveScreeningRuns?.find(run => run.provider_name === profile.provider_name && run.integration === profile.integration && run.model === profile.selected_model)
         const limitRpd = matchesAcceptance?.plan.evidence.limits.rpd ?? 0
         const quotaRemainingPct = obs && limitRpd > 0
@@ -362,32 +381,32 @@ export function Models() {
         const tests = (manualTestRuns ?? []).filter(run => run.provider_name === profile.provider_name
           && run.integration === profile.integration && run.model === profile.selected_model)
         const completed = tests.filter(run => run.status === 'completed')
-        const liveObserved = liveTest?.status === 'passed' || liveTest?.status === 'failed'
-        const liveResponded = liveObserved && liveTest?.response != null
+        const liveObserved = measurement?.status === 'passed' || measurement?.status === 'failed'
+        const liveResponded = liveObserved && measurement?.response != null
         const observed = completed.length + tests.filter(run => run.status === 'failed').length + Number(liveObserved)
         const latencies = completed.flatMap(run => run.measurement ? [run.measurement.latency_ms] : [])
-        const liveLatency = liveTest?.mean_latency_ms ?? liveTest?.latency_ms
+        const liveLatency = measurement?.mean_latency_ms ?? measurement?.latency_ms
         if (liveObserved && liveLatency != null) latencies.push(liveLatency)
         const tokens = tests.flatMap(run => [run.measurement?.input_tokens, run.measurement?.output_tokens])
           .filter((value): value is number => value != null)
-        const liveInputTokens = liveTest?.reported_input_tokens ?? liveTest?.input_tokens
-        const liveOutputTokens = liveTest?.reported_output_tokens ?? liveTest?.output_tokens
+        const liveInputTokens = measurement?.reported_input_tokens ?? measurement?.input_tokens
+        const liveOutputTokens = measurement?.reported_output_tokens ?? measurement?.output_tokens
         if (liveInputTokens != null) tokens.push(liveInputTokens)
         if (liveOutputTokens != null) tokens.push(liveOutputTokens)
         const lastSuccessfulTest = [...completed.flatMap(run => run.finished_at ? [run.finished_at] : []),
-          ...(liveTest?.last_successful_at ? [liveTest.last_successful_at] : [])]
+          ...(measurement?.last_successful_at ? [measurement.last_successful_at] : [])]
           .sort((left, right) => Date.parse(right) - Date.parse(left))[0]
         return {
           provider_name: profile.provider_name,
           integration: profile.integration,
-          selected_model: profile.selected_model || liveTest?.model || '',
+          selected_model: profile.selected_model || measurement?.model || '',
           role: profile.standing_route_active ? 'Bounded text planning active' : profile.enabled ? 'Enabled in configuration'
-            : liveTest?.screened_role || (liveTest?.status === 'passed' && liveTest.qualification_checks) ? 'Bounded text planning screened'
+            : lastQualification ? 'Bounded text planning screened'
             : 'Disabled in configuration',
           state: profile.standing_route_active ? 'active under standing authorization'
-            : !profile.enabled && liveTest?.status === 'passed' && liveTest.qualification_checks
+            : !profile.enabled && lastQualification
             ? 'qualified · routing inactive' : profile.state,
-          connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated ? 'Authenticated' : 'Public catalog available'
+          connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated || lastQualification ? 'Authenticated' : 'Public catalog available'
             : catalog ? connectionStates[catalog.state] : undefined,
           quotaLabel: obs
             ? `${obs.rpd_remaining}${limitRpd > 0 ? ` / ${limitRpd}` : ''} RPD remaining when measured`
@@ -395,12 +414,13 @@ export function Models() {
           quotaRemainingPct,
           resetWindow: obs?.rpd_resets_at ?? (daily ? new Date(daily.observed_at).toLocaleString() : 'Unmeasured'),
           avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : null,
-          reliabilityPct: liveTest?.expected_responses && liveTest.measured_responses != null
-            ? Math.round(100 * liveTest.measured_responses / liveTest.expected_responses)
+          reliabilityPct: measurement?.expected_responses && measurement.measured_responses != null
+            ? Math.round(100 * measurement.measured_responses / measurement.expected_responses)
             : observed ? Math.round((completed.length + Number(liveResponded)) / observed * 100) : null,
           tokensRecorded: tokens.length ? tokens.reduce((sum, value) => sum + value, 0) : null,
           lastSuccessfulTest,
           liveTest,
+          lastQualification,
           screening: latestScreening,
           capabilities: profile.standing_route_active ? ['chat'] : Object.keys(profile.model_assignments),
         }
@@ -413,6 +433,22 @@ export function Models() {
     () => catalogEntries.find(item => item.provider_name === selectedProviderId) ?? catalogEntries[0],
     [catalogEntries, selectedProviderId],
   )
+  const graphEntries = useMemo(() => {
+    if (useShowcaseCatalog) return catalogEntries.slice(0, 5)
+    const priority = (entry: ProviderCatalogEntry) =>
+      Number(entry.provider_name === selectedProviderId) * 2 + Number(Boolean(entry.lastQualification))
+    return [...catalogEntries].sort((left, right) => priority(right) - priority(left)).slice(0, 5)
+  }, [catalogEntries, selectedProviderId, useShowcaseCatalog])
+  const qualificationTotals = catalogEntries.reduce((totals, entry) => {
+    const report = entry.lastQualification
+    return {
+      input: totals.input + (report?.reported_input_tokens ?? report?.input_tokens ?? 0),
+      output: totals.output + (report?.reported_output_tokens ?? report?.output_tokens ?? 0),
+    }
+  }, { input: 0, output: 0 })
+  const fleetInput = (inference?.recordedInputTokens ?? 0) + qualificationTotals.input
+  const fleetOutput = (inference?.recordedOutputTokens ?? 0) + qualificationTotals.output
+  const fleetTokens = fleetInput + fleetOutput
 
   const tierMatchSet = useMemo(() => {
     if (!activeTier) return null
@@ -547,8 +583,8 @@ export function Models() {
                   })}
 
                   {/* Hub -> Provider Curves */}
-                  {catalogEntries.slice(0, 5).map((entry, idx) => {
-                    const count = Math.min(5, catalogEntries.length)
+                  {graphEntries.map((entry, idx) => {
+                    const count = graphEntries.length
                     const gap = count <= 1 ? 0 : 300 / (count - 1)
                     const centerY = count === 1 ? 205 : 55 + idx * gap
                     const isHighlighted = (!activeTier || Boolean(tierMatchSet?.has(entry.provider_name)))
@@ -627,8 +663,8 @@ export function Models() {
                   </g>
 
                   {/* Provider Modules (Right Column Inside Flow) */}
-                  {catalogEntries.slice(0, 5).map((entry, idx) => {
-                    const count = Math.min(5, catalogEntries.length)
+                  {graphEntries.map((entry, idx) => {
+                    const count = graphEntries.length
                     const gap = count <= 1 ? 0 : 300 / (count - 1)
                     const centerY = count === 1 ? 205 : 55 + idx * gap
                     const isSelected = inspectedProvider?.provider_name === entry.provider_name
@@ -706,7 +742,7 @@ export function Models() {
               <div className="res-balance-card">
                 <div className="res-balance-head">
                   <span>{useShowcaseCatalog ? 'Recorded Token Share (Showcase)' : 'Fleet Tokens'}</span>
-                  <strong>{totalTokens > 0 ? `${(totalTokens / 1000).toFixed(1)}k tokens` : 'Unmeasured'}</strong>
+                  <strong>{fleetTokens > 0 ? `${fleetTokens.toLocaleString()} tokens` : 'Unmeasured'}</strong>
                 </div>
                 {useShowcaseCatalog && <div className="res-seg-track" aria-hidden="true">
                   {catalogEntries.filter(e => (e.tokensRecorded ?? 0) > 0).map(entry => (
@@ -721,7 +757,7 @@ export function Models() {
                   ))}
                 </div>}
                 <div className="res-balance-foot">
-                  <span>{totalTokens > 0 ? `${inference?.recordedInputTokens ?? 0} in / ${inference?.recordedOutputTokens ?? 0} out` : useShowcaseCatalog ? 'Zero metered billing' : 'No recorded usage'}</span>
+                  <span>{fleetTokens > 0 ? `${fleetInput} in / ${fleetOutput} out` : useShowcaseCatalog ? 'Zero metered billing' : 'No recorded usage'}</span>
                   {useShowcaseCatalog && <span>{catalogEntries[0]?.provider_name ?? 'No primary'}: {catalogEntries[0]?.tokensRecorded?.toLocaleString() ?? 0} tok</span>}
                 </div>
               </div>
@@ -816,9 +852,18 @@ export function Models() {
                       ? <time dateTime={inspectedProvider.lastSuccessfulTest}>{new Date(inspectedProvider.lastSuccessfulTest).toLocaleString()}</time>
                       : 'No successful test recorded'}</strong></div>}
                   {inspectedProvider.screening && <div className="res-kv-row"><span>Live capability screening</span><strong>{inspectedProvider.screening.quality_percent == null ? inspectedProvider.screening.status : `${inspectedProvider.screening.quality_percent}%`}</strong></div>}
+                  {inspectedProvider.lastQualification && inspectedProvider.lastQualification.finished_at !== inspectedProvider.liveTest?.finished_at && <details>
+                    <summary>Last successful qualification · {inspectedProvider.lastQualification.quality_percent}%</summary>
+                    <ul>{Object.keys(inspectedProvider.lastQualification.qualification_checks ?? {}).map(check => (
+                      <li key={check}>{check.replaceAll('_', ' ')} · passed</li>
+                    ))}</ul>
+                    {inspectedProvider.lastQualification.prompt && <><strong>Prompt</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.lastQualification.prompt}</pre></>}
+                    {inspectedProvider.lastQualification.response && <><strong>Response</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.lastQualification.response}</pre></>}
+                  </details>}
                   {inspectedProvider.liveTest && <details>
                     <summary>Latest live test · {inspectedProvider.liveTest.status}</summary>
                     {inspectedProvider.liveTest.reason && <p>{liveTestReasons[inspectedProvider.liveTest.reason] ?? inspectedProvider.liveTest.reason.replaceAll('_', ' ')}</p>}
+                    {inspectedProvider.liveTest.qualification_authority === 'owner_attested' && <p>Free-model scope confirmed by the owner.</p>}
                     {inspectedProvider.liveTest.quality_percent != null && <p>Qualification score {inspectedProvider.liveTest.quality_percent}%</p>}
                     {inspectedProvider.liveTest.qualification_checks
                       ? <ul>{Object.entries(inspectedProvider.liveTest.qualification_checks).map(([check, result]) => (
@@ -867,11 +912,11 @@ export function Models() {
                   {integrations.filter(item => item.metadata_check !== 'unavailable')
                     .map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
                 </select></label>
-                <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} required={hostedResources || selected?.integration !== 'groq' || !selected.credential_configured || selected.enabled} placeholder={selected ? 'Enter replacement key' : 'Enter API key'} /></label>
+                <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} required={!qualificationScope || !selected?.credential_configured || selected.enabled} placeholder={selected ? 'Enter replacement key' : 'Enter API key'} /></label>
                 <button disabled={busy || providers.data?.credential_storage === 'unavailable'} type="submit">{busy ? 'Working…' : 'Test & Save'}</button>
-                {!hostedResources && (selected?.integration ?? onboardIntegration) === 'groq' && (
-                  <label className="res-provider-free-confirm"><input type="checkbox" name="confirm_groq_free" />
-                    This key belongs to my Groq Free organization. Run a one-time smoke test and up to five synthetic requests on GPT-OSS 120B at a $0 spending limit.
+                {qualificationScope && (
+                  <label className="res-provider-free-confirm"><input type="checkbox" name="confirm_free_model" />
+                    {qualificationScope[1]} Authorize bounded $0 synthetic tests for {qualificationScope[0]}.
                   </label>
                 )}
               </form>
@@ -911,12 +956,15 @@ export function Models() {
                       <ChevronDown size={14} />
                     </button>
                     <span role="status" className={'res-provider-state' + (status === 'Connected' ? ' is-connected' : metadata && !testing ? ' is-result' : '')}>{status}</span>
-                    <span className="res-provider-model-count">{metadata?.model_count ?? metadata?.models.length ?? '—'} discovered <span aria-hidden="true">·</span> {job?.live_test?.status === 'passed' && job.live_test.qualification_checks ? 1 : 0} qualified</span>
+                    <span className="res-provider-model-count">{metadata?.model_count ?? metadata?.models.length ?? '—'} discovered <span aria-hidden="true">·</span> {qualificationFor(job) ? 1 : 0} qualified</span>
                     {lastTest ? <time className="res-provider-tested" dateTime={lastTest}>{new Date(lastTest).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time> : <span className="res-provider-tested">Never tested</span>}
                     <button type="button" className="res-provider-secondary" aria-label={`Test ${label}`} disabled={busy || testing || !profile.credential_configured || !integration || integration.metadata_check === 'unavailable'} onClick={() => void testSaved(profile)}>Test</button>
                     <details className="res-provider-options">
                       <summary aria-label={`Options for ${label}`}><Ellipsis size={17} /></summary>
                       <div>
+                        {!hostedResources && freeQualification[profile.integration] && !profile.enabled && profile.credential_configured && (
+                          <button type="button" disabled={busy} onClick={event => { event.currentTarget.closest('details')?.removeAttribute('open'); setSelection(profile.provider_name); setMessage('') }}>Confirm free-model scope</button>
+                        )}
                         <button type="button" disabled={busy || !integration || integration.metadata_check === 'unavailable'} onClick={event => { event.currentTarget.closest('details')?.removeAttribute('open'); setSelection(profile.provider_name); setMessage('') }}>Replace API key</button>
                         <button type="button" disabled={busy || (!profile.enabled && !job)} onClick={() => void manage(profile, 'disable')}>Disable provider</button>
                         <button type="button" disabled={busy} onClick={() => void manage(profile, 'remove')}>Remove provider</button>
