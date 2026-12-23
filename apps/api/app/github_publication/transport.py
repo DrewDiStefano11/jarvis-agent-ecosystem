@@ -288,6 +288,11 @@ class GitHubReader:
     def rules(self):
         return self._pages("/rules/branches/" + quote(self.target.base_branch, safe=""))
 
+    def ruleset(self, identifier):
+        if type(identifier) is not int or identifier <= 0:
+            raise DomainError("GITHUB_RULESET_INVALID", "Invalid repository ruleset.")
+        return self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
+
     def review_threads(self, number):
         if type(number) is not int or number <= 0:
             raise DomainError("GITHUB_PR_INVALID", "Invalid PR number.")

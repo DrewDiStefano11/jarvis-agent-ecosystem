@@ -202,15 +202,20 @@ class DeploymentWindow:
 
     @staticmethod
     def active(session):
+        _, release = DeploymentWindow.record(session)
+        return release
+
+    @staticmethod
+    def record(session):
         event = _latest(session)
         if event is None:
-            return None
+            return None, None
         body = event.payload["payload"]
         release = ApplicationRelease.model_validate(body["release"])
         _check(body["sha256"] == digest(release.model_dump(mode="json")))
-        return release
+        return event, release
 
-    def _write(self, session, kind, release, task_id, status, owner=None):
+    def _write(self, session, kind, release, task_id, status, owner=None, recovery_scope=None):
         value = release.model_dump(mode="json")
         self.auth.emit(
             session,
@@ -220,6 +225,7 @@ class DeploymentWindow:
             {
                 "release": value,
                 **({"owner": owner} if owner else {}),
+                **({"recovery_scope_sha256": recovery_scope} if recovery_scope else {}),
                 "sha256": digest(value),
                 "status": status,
                 "policy_id": release.policy_id,
@@ -227,10 +233,10 @@ class DeploymentWindow:
             },
         )
 
-    def enter(self, session, release, task_id, *, owner=None):
+    def enter(self, session, release, task_id, *, owner=None, recovery_scope=None):
         require_idle(session)
         _check(self.active(session) is None)
-        self._write(session, CLOSED, release, task_id, "pending", owner)
+        self._write(session, CLOSED, release, task_id, "pending", owner, recovery_scope)
 
     def finish(self, session, release, task_id, status, *, before_open=None):
         require_idle(session)
@@ -295,7 +301,7 @@ def _recover(host, candidate):
     # A request with no observation cannot identify a new running owner.
     _check(phase not in ("start_issued", "rollback_start_issued"), "ROUTINE_START_UNCERTAIN")
     revision, running = host.reconcile(candidate, owner)
-    if phase in ("backup_verified", "stop_requested"):
+    if phase in ("closed", "backup_verified", "stop_requested"):
         _check(running and revision == previous, "ROUTINE_SUPERVISOR_CHANGED")
         # No stop was issued. Preserve the original process and defer.
         return _accept(host, candidate, "deferred")

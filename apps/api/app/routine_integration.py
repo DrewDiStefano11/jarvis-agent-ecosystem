@@ -131,12 +131,30 @@ def _changes(reader, code, allowed):
 
 
 def _strict(reader):
-    # The ordinary merge API pins only the head. Require GitHub to enforce
-    # the current base, unskippable check identities and review discipline.
+    # Effective rules describe what applies to the branch, but omit who may
+    # bypass them. Accept only rulesets whose explicit exemption list is empty.
+    base = reader.base_details()
+    require(
+        base["protected"] is True and base["classic_disabled"] is True,
+        "ROUTINE_PROTECTION_UNVERIFIED",
+    )
+    rules = reader.rules()
+    sources = {rule["ruleset_id"] for rule in rules}
+    require(sources and len(sources) <= 32, "ROUTINE_PROTECTION_UNVERIFIED")
+    for source in sorted(sources):
+        require(type(source) is int and source > 0, "ROUTINE_PROTECTION_UNVERIFIED")
+        policy = reader.ruleset(source)
+        require(
+            policy["id"] == source
+            and policy["target"] == "branch"
+            and policy["enforcement"] == "active"
+            and policy.get("bypass_actors") == [],
+            "ROUTINE_PROTECTION_UNVERIFIED",
+        )
     contexts = set()
     strict = False
     review = False
-    for rule in reader.rules():
+    for rule in rules:
         params = rule.get("parameters") or {}
         if rule["type"] == "required_status_checks":
             strict |= params.get("strict_required_status_checks_policy") is True
@@ -151,19 +169,6 @@ def _strict(reader):
                 and params.get("dismiss_stale_reviews_on_push") is True
                 and params.get("required_review_thread_resolution") is True
             )
-    if not (strict and review and CI_JOBS <= contexts):
-        classic = reader.protection()
-        current = classic.get("required_status_checks") or {}
-        strict |= current.get("strict") is True
-        contexts.update(
-            item["context"] for item in current.get("checks", []) if item.get("app_id") == ACTIONS
-        )
-        approvals = classic.get("required_pull_request_reviews") or {}
-        review |= (
-            approvals.get("required_approving_review_count", 0) >= 1
-            and approvals.get("dismiss_stale_reviews") is True
-            and (classic.get("required_conversation_resolution") or {}).get("enabled") is True
-        )
     require(strict and review and CI_JOBS <= contexts, "ROUTINE_STRICT_BASE_REQUIRED")
 
 
@@ -412,26 +417,9 @@ class RoutineIntegrator:
             claim("merge", evidence, reviews=reviews) == readiness_identity(evidence),
             "ROUTINE_READINESS_REQUIRED",
         )
-        target = reader.target
-        result = reader._request(
-            "PUT",
-            f"/repos/{target.owner}/{target.name}/pulls/{number}/merge",
-            before_send=lambda: claim("merge", evidence, reviews=reviews, before_send=True),
-            body={"sha": code.head_sha, "merge_method": "merge"},
-        )
-        require(result["merged"] is True)
-        commit = _sha(result["sha"])
-        merged = reader.pull_request(number)
-        require(
-            merged["merged"] is True
-            and merged["merged_by"]["id"] == scope.integrator_id
-            and merged["merge_commit_sha"] == commit
-            and merged["head"]["sha"] == code.head_sha
-            and reader.base_ref() == commit
-            and _tree(reader, commit, parents) == tree,
-            "ROUTINE_POST_MERGE_MISMATCH",
-        )
-        return Result("merged", tree, risk, commit)
+        # GitHub's PR merge endpoints cannot atomically assert the destination.
+        # This claim records evidence for a later read-only reconciliation.
+        return Result("awaiting_protected_merge", tree, risk)
 
     def validate_release(self, evidence, branch, code, result):
         """Read-only, after the ordinary merge. Require the exact push suite on main."""

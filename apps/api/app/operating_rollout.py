@@ -12,7 +12,6 @@ from app.github_publication.windows_credential_reader import WindowsCredentialBr
 from app.operating_integration import StableCredential
 from app.operating_release import _latest, merged_release, release_proof, request_measurement
 from app.routine_deployment import (
-    CLOSED,
     ISSUER,
     OPENED,
     DeploymentWindow,
@@ -67,10 +66,9 @@ def _result(auth, session, approval, candidate):
     return None if data["status"] == "deferred" else data["status"]
 
 
-def _progress(host, session, approval, candidate):
+def _progress(session, closed, candidate):
     """Replay only this uninterrupted admission window, including the last observed owner."""
     invalid = "ROUTINE_RECOVERY_POINT_INVALID"
-    closed = _latest(host.auth, session, approval, CLOSED)
     _check(
         closed
         and closed.actor == ISSUER
@@ -112,7 +110,7 @@ def _progress(host, session, approval, candidate):
     for step in steps:
         body = step.payload["payload"]
         _check(
-            step.task_id == approval.policy.task_id
+            step.task_id == closed.task_id
             and body["policy_id"] == candidate.policy_id
             and body["revision"] == candidate.revision
             and body["phase"] in transitions.get(phase, ()),
@@ -180,10 +178,29 @@ class WindowsRollout(WindowsServices):
 
     def inspect(self, candidate):
         with self.leases.session_factory() as session:
-            approval, _, _ = self._bound(session, candidate)
             active = self.window.active(session)
-            terminal = _result(self.auth, session, approval, candidate)
-        return active, terminal
+            if active is not None:
+                self._recovery_binding(session, candidate)
+                return active, None
+            _check(self.ref is not None, "ROUTINE_RELEASE_CONFLICT")
+            approval, _, _ = self._bound(session, candidate)
+            return None, _result(self.auth, session, approval, candidate)
+
+    def _recovery_binding(self, session, candidate):
+        """Use only an active, locally claimed window and the installed recovery pins."""
+        require_guard(self.integration.guard, "ROUTINE_INSTALLATION_CHANGED")
+        self.auth.system(session)
+        closed, active = self.window.record(session)
+        _check(
+            closed is not None
+            and active == candidate
+            and candidate.repository_id == self.pins.checkout.repository_id
+            and digest(self.pins.model_dump(mode="json")) == self.fingerprint
+            and closed.payload["payload"].get("recovery_scope_sha256") == self.fingerprint,
+            "ROUTINE_RECOVERY_POINT_INVALID",
+        )
+        phase, owner = _progress(session, closed, candidate)
+        return closed, phase, owner
 
     def _boundary(self):
         require_guard(
@@ -194,20 +211,22 @@ class WindowsRollout(WindowsServices):
 
     def recovery_guard(self, candidate):
         # Recovery is an independent protected service pin, never inferred from
-        # merge authority, check success or a failed deployment. It cannot waive
-        # emergency stop, revoked enrollment or a conflicting maintenance window.
-        _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
-        self._boundary()
+        # the forward policy. It cannot waive emergency stop, changed recovery
+        # enrollment or a conflicting maintenance window.
+        self.task()
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases.session_factory() as session:
             require_idle(session)
-            approval, _, _ = self._bound(session, candidate)
-            _check(self.window.active(session) == candidate)
-            phase, owner = _progress(self, session, approval, candidate)
-            _check(phase != "closed", "ROUTINE_RECOVERY_POINT_INVALID")
+            _, phase, owner = self._recovery_binding(session, candidate)
+            _check(
+                self.pins.allow_application_recovery
+                or phase in ("closed", "backup_verified", "stop_requested"),
+                "ROUTINE_RECOVERY_UNAUTHORIZED",
+            )
             return phase, owner
 
     def guard(self, candidate):
+        _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
         self._boundary()
         with self.leases.session_factory() as session:
             require_idle(session)
@@ -246,24 +265,34 @@ class WindowsRollout(WindowsServices):
             approval, _, _ = self._bound(session, candidate, fresh=True)
             _check(_result(self.auth, session, approval, candidate) is None)
             _check(self.owned, "ROUTINE_SUPERVISOR_CHANGED")
-            self.window.enter(session, candidate, approval.policy.task_id, owner=self.owned)
+            self.window.enter(
+                session,
+                candidate,
+                approval.policy.task_id,
+                owner=self.owned,
+                recovery_scope=self.fingerprint,
+            )
         self.window_initialized = True
         self.leases.repository.refresh_event_cursor()
 
     def backup(self, candidate):
+        with self.leases.session_factory() as session:
+            self._bound(session, candidate, fresh=True)
+            _check(self.window.active(session) == candidate)
         return deployment_backup(self.config, self.pins.checkout, candidate)
 
     def record(self, candidate, phase, data):
         with self.leases._write() as session:
             require_idle(session)
-            approval, _, _ = self._bound(
-                session, candidate, fresh=phase in ("stop_issued", "start_issued")
-            )
-            _check(self.window.active(session) == candidate)
+            closed, _, _ = self._recovery_binding(session, candidate)
+            if phase.startswith("rollback_"):
+                _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
+            elif phase != "started":
+                self._bound(session, candidate, fresh=phase in ("stop_issued", "start_issued"))
             self.auth.emit(
                 session,
                 STEP,
-                approval.policy.task_id,
+                closed.task_id,
                 ISSUER,
                 {
                     "policy_id": candidate.policy_id,
@@ -273,14 +302,17 @@ class WindowsRollout(WindowsServices):
                     "at": datetime.now(UTC).isoformat(),
                 },
             )
-            _progress(self, session, approval, candidate)
+            _progress(session, closed, candidate)
         self.leases.repository.refresh_event_cursor()
 
     def finish(self, candidate, status):
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases._write() as session:
-            approval, _, _ = self._bound(session, candidate, fresh=status == "deployed")
-            phase, owner = _progress(self, session, approval, candidate)
+            closed, phase, owner = self._recovery_binding(session, candidate)
+            if status == "deployed":
+                self._bound(session, candidate, fresh=True)
+            elif status == "rolled_back":
+                _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
             valid = {
                 "deferred": ("closed", "backup_verified", "stop_requested"),
                 "deployed": ("started",),
@@ -296,7 +328,7 @@ class WindowsRollout(WindowsServices):
             self.window.finish(
                 session,
                 candidate,
-                approval.policy.task_id,
+                closed.task_id,
                 status,
                 before_open=lambda: self.confirm(revision, probe=False),
             )
@@ -304,15 +336,22 @@ class WindowsRollout(WindowsServices):
 
     def advance(self):
         with self.leases.session_factory() as session:
+            active = self.window.active(session)
+            self.window_initialized = active is not None
+            if active is not None:
+                self._recovery_binding(session, active)
+            elif self.ref is None:
+                return None
+        if active is not None:
+            return deploy(self, active)
+        with self.leases.session_factory() as session:
             approval, candidate, evidence, result = enrolled_release(
                 self.integration, session, self.ref, self.fingerprint
             )
-            active = self.window.active(session)
-            self.window_initialized = active is not None
             terminal = _result(self.auth, session, approval, candidate)
-            if active is None and terminal is None:
+            if terminal is None:
                 require_idle(session)
-        if active is not None or terminal is not None:
+        if terminal is not None:
             return deploy(self, candidate)
         # Do not schedule a heavy installation measurement for a pending CI run.
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")

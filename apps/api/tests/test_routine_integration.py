@@ -159,7 +159,7 @@ class Provider:
         )
 
     def base_details(self):
-        return dict(protected=self.protected, sha=self.live, classic_disabled=self.ruleset_only)
+        return dict(protected=self.protected, sha=self.live, classic_disabled=True)
 
     def base_ref(self):
         return self.live
@@ -171,6 +171,7 @@ class Provider:
     def rules(self):
         return [
             {
+                "ruleset_id": 42,
                 "type": "pull_request",
                 "parameters": {
                     "required_approving_review_count": 1,
@@ -179,6 +180,7 @@ class Provider:
                 },
             },
             {
+                "ruleset_id": 42,
                 "type": "required_status_checks",
                 "parameters": {
                     "strict_required_status_checks_policy": self.strict,
@@ -188,6 +190,10 @@ class Provider:
                 },
             },
         ]
+
+    def ruleset(self, identifier):
+        assert identifier == 42
+        return dict(id=42, target="branch", enforcement="active", bypass_actors=[])
 
     def protection(self):
         if self.ruleset_only:
@@ -246,11 +252,12 @@ class Provider:
                     }
                 }
             }
-        assert method == "PUT" and path == "/repos/operator/repository/pulls/12/merge"
-        assert kwargs["body"] == {"sha": HEAD, "merge_method": "merge"}
+        raise AssertionError("Unexpected write")
+
+    def protected_merge(self):
+        """Observe a fixture representing an ordinary merge by the enrolled user."""
         self.pr.update(merged=True, state="closed", merge_commit_sha=MERGED, merged_by={"id": 11})
         self.live = MERGED
-        return {"merged": True, "sha": MERGED}
 
     def advance(self):
         def claim(phase, evidence, *, reviews=(), before_send=False):
@@ -387,8 +394,10 @@ def test_only_durable_exact_integrator_readiness_allows_merge(protected, repo, d
 
         repo._get = changed
     if defect == "none":
+        assert p.host.advance(p.ref).state == "awaiting_protected_merge"
+        repo.protected_merge()
         assert p.host.advance(p.ref).state == "merged"
-        assert [e[0] for e in repo.events] == ["POST", "PUT"]
+        assert [e[0] for e in repo.events] == ["POST"]
         assert p.event(p.integration.MERGE_CLAIM)
     else:
         with pytest.raises(DomainError) as held:
@@ -520,9 +529,6 @@ def test_expiry_on_final_provider_read_blocks_claim(protected, repo, phase, faul
     [
         ("ready", "cancel"),
         ("ready", "receipt"),
-        ("merge", "revoke"),
-        ("merge", "cancel"),
-        ("merge", "review"),
     ],
 )
 def test_credential_resolution_after_claim_cannot_outlive_authority(
@@ -593,9 +599,46 @@ def test_exact_low_risk_pr_uses_one_review_normal_merge_and_postmerge_tree(repo,
     repo.ruleset_only = ruleset_only
     repo.bot_reviews.pop()
     result = repo.advance()
-    assert result.state == "merged" and result.commit == MERGED and result.tree == T1
+    assert (
+        result.state == "awaiting_protected_merge" and result.commit is None and result.tree == T1
+    )
     assert [entry[0] for entry in repo.claims] == ["merge"]
-    assert len(repo.events) == 1
+    assert not repo.events
+
+
+def test_pr_retargeted_at_claim_cannot_trigger_a_remote_write_or_release(protected, repo):
+    p = protected
+    repo.pr.update(draft=True, mergeable_state="draft")
+    p.host.advance(p.ref)
+    repo.pr.update(mergeable_state="clean")
+    original = p.host._event
+
+    def retarget(ref, kind, evidence, **kwargs):
+        result = original(ref, kind, evidence, **kwargs)
+        if kind == p.integration.MERGE_CLAIM:
+            repo.pr["base"]["ref"] = "different-branch"
+        return result
+
+    p.host._event = retarget
+    assert p.host.advance(p.ref).state == "awaiting_protected_merge"
+    repo.protected_merge()
+    with pytest.raises(DomainError):
+        p.host.advance(p.ref)
+    assert p.event(p.integration.MERGED) is None
+    assert [e[0] for e in repo.events] == ["POST"]
+
+
+@pytest.mark.parametrize("actor", [None, "RepositoryRole", "Team", "Integration", "DeployKey"])
+def test_missing_or_exempt_ruleset_cannot_authorize_an_effect(repo, actor):
+    ruleset = repo.ruleset(42)
+    if actor is None:
+        ruleset.pop("bypass_actors")
+    else:
+        ruleset["bypass_actors"] = [{"actor_id": 11, "actor_type": actor, "bypass_mode": "always"}]
+    repo.ruleset = lambda _: ruleset
+    with pytest.raises(DomainError, match="Routine integration evidence"):
+        repo.advance()
+    assert not repo.events and not repo.claims
 
 
 @pytest.mark.parametrize("ruleset_only", [False, True])
@@ -817,14 +860,15 @@ def test_release_profile_needs_separate_protected_opt_in_and_binds_reviewer(repo
 
 def test_reconcile_lost_merge_response_demands_integrator_identity_parents_and_tree(repo):
     engine = RoutineIntegrator(repo, repo.scope)
-    result = repo.advance()
+    repo.advance()
     evidence = repo.claims[0][1]
+    repo.protected_merge()
     repo.pr.pop("merged_by")
     with pytest.raises(DomainError):
         engine.reconcile(evidence, BRANCH)
     repo.pr["merged_by"] = {"id": 11}
-    assert engine.reconcile(evidence, BRANCH) == result
-    assert len(repo.events) == 1
+    assert engine.reconcile(evidence, BRANCH).commit == MERGED
+    assert not repo.events
     repo.pr["merged_by"] = {"id": 10}
     with pytest.raises(DomainError):
         engine.reconcile(evidence, BRANCH)
@@ -838,8 +882,10 @@ def test_reconcile_lost_merge_response_demands_integrator_identity_parents_and_t
 )
 def test_deployment_checks_merged_tree_and_exact_main_ci_without_policy_approval(repo, fault):
     engine = RoutineIntegrator(repo, repo.scope)
-    result = repo.advance()
+    repo.advance()
     _, claim = repo.claims[0]
+    repo.protected_merge()
+    result = engine.reconcile(claim, BRANCH)
     repo.run.update(event="push", id=19, head_branch="main", head_sha=MERGED, pull_requests=[])
     for item in repo.check_runs:
         item["head_sha"] = MERGED
@@ -866,7 +912,7 @@ def test_deployment_checks_merged_tree_and_exact_main_ci_without_policy_approval
             engine.validate_release(claim, BRANCH, repo.code, result)
     else:
         assert engine.validate_release(claim, BRANCH, repo.code, result) == (19, 1)
-    assert len(repo.events) == 1
+    assert not repo.events
 
 
 @pytest.mark.parametrize("defect", ["approval", "rerun", "requirement", "thread", "stale"])

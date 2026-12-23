@@ -136,6 +136,9 @@ def _release(session, event_session, active):
     )
     if active is not None:
         query = query.where(policy == active.policy_id)
+    else:
+        revoked, _ = _related(POLICY_REVOKED, policy)
+        query = query.where(~revoked.exists())
     rows = session.scalars(query.limit(2)).all()
     require(len(rows) <= 1 and (rows or active is None), "ROUTINE_RELEASE_CONFLICT")
     if not rows:
@@ -153,8 +156,9 @@ def rollout_once(app, scope, config, pins, *, installation_guard, settlement_gua
     )
     with host.leases.session_factory() as session:
         current = host.auth.system(session)
-        ref = _release(session, current.event_session_id, DeploymentWindow.active(session))
-    if ref is None:
+        active = DeploymentWindow.active(session)
+        ref = _release(session, current.event_session_id, None) if active is None else None
+    if ref is None and active is None:
         return None
     require_guard(settlement_guard, "ROUTINE_SETTLEMENT_REQUIRED")
     return WindowsRollout(host, config, pins, ref, settlement_guard=settlement_guard).advance()

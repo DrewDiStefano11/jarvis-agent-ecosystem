@@ -431,31 +431,57 @@ def test_moderate_release_waits_for_affected_domain_results():
     assert host.steps == ["inspect", "guard", "changes"]
 
 
-def test_interrupted_backup_cannot_stop_healthy_service_on_recovery(tmp_path):
+def _journal_host(app, candidate):
     from types import SimpleNamespace
 
+    from app.operating_rollout import WindowsRollout
+    from app.self_build.policy import digest
+
+    pins = SimpleNamespace(
+        allow_application_recovery=True,
+        checkout=SimpleNamespace(repository_id=candidate.repository_id),
+        model_dump=lambda **kwargs: {"fixture": "recovery-enrollment"},
+    )
+    approval = SimpleNamespace(
+        policy_id=candidate.policy_id, policy=SimpleNamespace(task_id="task-demo")
+    )
+    host = SimpleNamespace(
+        auth=app.state.operating_authorization,
+        leases=app.state.task_leases,
+        window=DeploymentWindow(app),
+        pins=pins,
+        fingerprint=digest(pins.model_dump()),
+        integration=SimpleNamespace(guard=lambda: None),
+        settlement_guard=lambda: None,
+        task=lambda: None,
+        _boundary=lambda: None,
+        _bound=lambda *args, **kwargs: (approval, None, None),
+        owned="original",
+    )
+    host._recovery_binding = lambda *args: WindowsRollout._recovery_binding(host, *args)
+    return host
+
+
+def test_forward_cutover_requires_enrolled_recovery():
+    from types import SimpleNamespace
+
+    from app.operating_rollout import WindowsRollout
+
+    host = SimpleNamespace(pins=SimpleNamespace(allow_application_recovery=False))
+    with pytest.raises(DomainError) as denied:
+        WindowsRollout.guard(host, release(change()))
+    assert denied.value.code == "ROUTINE_RECOVERY_UNAUTHORIZED"
+
+
+def test_interrupted_backup_cannot_stop_healthy_service_on_recovery(tmp_path):
     from app.operating_rollout import WindowsRollout
 
     app = create_app(database_url=database_url(tmp_path / "recovery.db"))
     try:
         candidate = release(change())
-        approval = SimpleNamespace(
-            policy_id=candidate.policy_id, policy=SimpleNamespace(task_id="task-demo")
-        )
-        host = SimpleNamespace(
-            auth=app.state.operating_authorization,
-            leases=app.state.task_leases,
-            window=DeploymentWindow(app),
-            pins=SimpleNamespace(allow_application_recovery=True),
-            settlement_guard=lambda: None,
-            _boundary=lambda: None,
-            _bound=lambda *args, **kwargs: (approval, None, None),
-        )
-        with host.leases._write() as session:
-            host.window.enter(session, candidate, "task-demo", owner="original")
-        with pytest.raises(DomainError) as missing:
-            WindowsRollout.recovery_guard(host, candidate)
-        assert missing.value.code == "ROUTINE_RECOVERY_POINT_INVALID"
+        host = _journal_host(app, candidate)
+        WindowsRollout.enter(host, candidate)
+        assert WindowsRollout.recovery_guard(host, candidate) == ("closed", "original")
         WindowsRollout.record(host, candidate, "backup_verified", {"sha256": "7" * 64})
         WindowsRollout.recovery_guard(host, candidate)
         for guard in (None, lambda: False, lambda: "uncertain"):
@@ -465,8 +491,7 @@ def test_interrupted_backup_cannot_stop_healthy_service_on_recovery(tmp_path):
             assert denied.value.code == "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED"
         host.settlement_guard = lambda: None
         host.pins.allow_application_recovery = False
-        with pytest.raises(DomainError):
-            WindowsRollout.recovery_guard(host, candidate)
+        assert WindowsRollout.recovery_guard(host, candidate) == ("backup_verified", "original")
         host.pins.allow_application_recovery = True
         with host.leases._write() as session:
             host.window.finish(session, candidate, "task-demo", "deferred")
@@ -627,26 +652,12 @@ def test_last_guard_cannot_accept_a_different_service(rollback, change_during_gu
 
 @pytest.mark.parametrize("verdict", ["deployed", "rolled_back"])
 def test_replay_binds_current_owner_and_holds_window_on_last_read(tmp_path, verdict):
-    from types import SimpleNamespace
-
     from app.operating_rollout import WindowsRollout
 
     app = create_app(database_url=database_url(tmp_path / "replay.db"))
     try:
         candidate = release(change())
-        approval = SimpleNamespace(
-            policy_id=candidate.policy_id, policy=SimpleNamespace(task_id="task-demo")
-        )
-        host = SimpleNamespace(
-            auth=app.state.operating_authorization,
-            leases=app.state.task_leases,
-            window=DeploymentWindow(app),
-            pins=SimpleNamespace(allow_application_recovery=True),
-            settlement_guard=lambda: None,
-            _boundary=lambda: None,
-            _bound=lambda *args, **kwargs: (approval, None, None),
-            owned="original",
-        )
+        host = _journal_host(app, candidate)
         WindowsRollout.enter(host, candidate)
 
         def step(phase, **data):
@@ -699,5 +710,97 @@ def test_replay_binds_current_owner_and_holds_window_on_last_read(tmp_path, verd
         WindowsRollout.finish(host, candidate, verdict)
         with host.leases.session_factory() as session:
             assert host.window.active(session) is None
+    finally:
+        app.state.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "closed",
+        "backup_verified",
+        "stop_requested",
+        "stop_issued",
+        "switch_requested",
+        "start_requested",
+        "start_issued",
+        "started",
+    ],
+)
+def test_revocation_never_grants_forward_authority_and_settles_owned_cutover(tmp_path, phase):
+    from app.operating_rollout import WindowsRollout
+    from app.operational_authorization import POLICY_REVOKED
+
+    app = create_app(database_url=database_url(tmp_path / "revoked.db"))
+    try:
+        candidate = release(change())
+        journal = _journal_host(app, candidate)
+        host = Host()
+        WindowsRollout.enter(journal, candidate)
+        host.active = candidate
+        steps = [
+            ("closed", {}),
+            ("backup_verified", {"sha256": "7" * 64}),
+            ("stop_requested", {}),
+            ("stop_issued", {}),
+            ("switch_requested", {}),
+            ("start_requested", {}),
+            ("start_issued", {}),
+            ("started", {"owner": "candidate"}),
+        ]
+        offset = [key for key, _ in steps].index(phase)
+        for name, data in steps[1 : offset + 1]:
+            WindowsRollout.record(journal, candidate, name, data)
+        original = journal._bound
+
+        def forward(session, *args, **kwargs):
+            if journal.auth.linked_event(session, original(session)[0], POLICY_REVOKED):
+                _check(False, "ROUTINE_AUTHORITY_CHANGED")
+            return original(session, *args, **kwargs)
+
+        journal._bound = forward
+        with journal.leases._write() as session:
+            journal.auth.emit(
+                session,
+                POLICY_REVOKED,
+                "task-demo",
+                "operator",
+                {"policy_id": candidate.policy_id},
+            )
+        with journal.leases.session_factory() as session, pytest.raises(DomainError):
+            journal._bound(session, candidate)
+        if phase == "start_issued":
+            # A successful scheduler start can be observed after revocation.
+            WindowsRollout.record(journal, candidate, "started", {"owner": "candidate"})
+        if offset >= 3:
+            host.running = offset >= 6
+            host.ref = MERGED if offset >= 5 else BASE
+            if host.running:
+                host.owner = host.instance = "candidate"
+        host.inspect = lambda current: WindowsRollout.inspect(journal, current)
+        host.recovery_guard = lambda current: WindowsRollout.recovery_guard(journal, current)
+        host.guard = lambda *_: pytest.fail("Recovery tried to use forward authority")
+        record = host.record
+
+        def step(current, name, data):
+            WindowsRollout.record(journal, current, name, data)
+            record(current, name, data)
+
+        host.record = step
+        finish = host.finish
+
+        def settle(current, status):
+            journal.owned = host.owner
+            journal.confirm = lambda revision, *, probe: host.confirm(revision)
+            WindowsRollout.finish(journal, current, status)
+            finish(current, status)
+
+        host.finish = settle
+        assert deploy(host, candidate) == ("deferred" if offset < 3 else "rolled_back")
+        assert host.running and host.ref == BASE
+        assert ("stop" in host.steps) is (offset >= 6)
+        assert "start-" + MERGED not in host.steps
+        with journal.leases.session_factory() as session:
+            assert journal.window.active(session) is None
     finally:
         app.state.engine.dispose()

@@ -19,6 +19,7 @@ from app.runtime_supervisor.release_checkout import LocalCheckout, ReleasePins, 
 from tests.test_routine_changes import DOC, change
 from tests.test_routine_deployment import release
 from tests.test_runtime_supervisor import create_database, make_config
+from tests.test_task_leases import database_url
 
 
 def test_rollout_backup_is_verified_and_never_rotates_existing_backups(tmp_path):
@@ -34,7 +35,10 @@ def test_rollout_backup_is_verified_and_never_rotates_existing_backups(tmp_path)
 
 @pytest.fixture
 def installed(tmp_path):
-    config = replace(make_config(tmp_path), backup_retention_count=1)
+    config = replace(
+        make_config(tmp_path, JARVIS_DATABASE_URL=database_url(tmp_path / "release.sqlite")),
+        backup_retention_count=1,
+    )
     ensure_runtime_home(config.runtime_home, config.repository)
     path = config.repository
     gitpath = Path(shutil.which("git")).resolve()
@@ -50,7 +54,9 @@ def installed(tmp_path):
     git("config", "commit.gpgsign", "false")
     git("config", "core.autocrlf", "false")
     git("remote", "add", "origin", "https://github.com/operator/repository.git")
-    (path / ".gitignore").write_text("apps/api/data/\n", encoding="utf-8")
+    (path / ".gitignore").write_text(
+        "apps/api/data/\napps/web/node_modules/\n.env\n", encoding="utf-8"
+    )
     item = change()
     (path / DOC).parent.mkdir()
     (path / DOC).write_bytes(item.before)

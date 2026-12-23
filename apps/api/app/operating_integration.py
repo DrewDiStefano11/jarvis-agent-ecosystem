@@ -27,6 +27,7 @@ from app.routine_integration import (
     Result,
     RoutineIntegrator,
     _changes,
+    _strict,
     confirmed_reviews,
     readiness_identity,
     require,
@@ -313,7 +314,7 @@ class ProtectedIntegration:
             prior = self.auth.linked_event(session, approved, kind)
             if before_send:
                 require(
-                    kind in {READY_CLAIM, MERGE_CLAIM}
+                    kind == READY_CLAIM
                     and prior is not None
                     and prior.event_session_id == self.auth.system(session).event_session_id,
                     "ROUTINE_RELEASE_RECORD_INVALID",
@@ -469,6 +470,7 @@ class ProtectedIntegration:
                     and pending["head"] == code.head_sha
                     and pending["base"] == code.base_sha
                 )
+                _strict(reader)
                 result = engine.reconcile(pending, snapshot.plan.branch)
             else:
                 result = engine.advance(

@@ -19,6 +19,7 @@ from app.runtime_supervisor.frontend_build import inspect_frontend_build
 from app.runtime_supervisor.health import probe_http
 from app.runtime_supervisor.ownership import SingletonLock, process_identity
 from app.runtime_supervisor.release_checkout import LocalCheckout, ReleasePins
+from app.runtime_supervisor.startup_integrity import startup_digest, verify_startup_wrapper
 from app.runtime_supervisor.status import load_recorded_status
 from app.self_build.git_image import pinned_image
 from app.self_build.policy import digest
@@ -37,17 +38,27 @@ class ServicePins(Contract):
     runtime_home: Path
     coordination_home: Path
     frontend_sha256: Digest
+    startup_sha256: Digest
+    python_home: Path
 
     @model_validator(mode="after")
     def require_stable_installation(self):
         if any(
             not path.is_absolute() or path.drive.startswith("\\\\") or ".." in path.parts
-            for path in (self.wrapper, self.database, self.runtime_home, self.coordination_home)
+            for path in (
+                self.wrapper,
+                self.database,
+                self.runtime_home,
+                self.coordination_home,
+                self.python_home,
+            )
         ):
             raise ValueError("an enrolled local installation is required")
         # The current CI contract does not export an authenticated built bundle.
         if any(path.startswith("apps/web/") for path in self.checkout.allowed_paths):
             raise ValueError("web source needs a separate authenticated build release")
+        if self.wrapper.suffix.lower() not in {".exe", ".ps1"}:
+            raise ValueError("the registered wrapper must be an executable or PowerShell script")
         return self
 
 
@@ -148,6 +159,14 @@ class WindowsServices:
         )
         root = Path(os.environ["SystemRoot"])
         powershell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        if self.pins.wrapper.suffix.lower() == ".ps1":
+            action = powershell
+            arguments = f'-NoProfile -NonInteractive -File "{self.pins.wrapper}"'
+        else:
+            action, arguments = self.pins.wrapper, ""
+        action, arguments, checkout = (
+            str(value).replace("'", "''") for value in (action, arguments, self.config.repository)
+        )
         script = rf"""
 $ErrorActionPreference='Stop'
 $id=[Security.Principal.WindowsIdentity]::GetCurrent()
@@ -163,6 +182,13 @@ $xml=Export-ScheduledTask -InputObject $task
 $bytes=[Text.Encoding]::UTF8.GetBytes($xml.Replace([string][char]13,''))
 $hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-','')
 if ($folder.GetTask($task.TaskName).Xml -cne $definition -or $hash -ne '{self.pins.task_sha256}' -or $task.State -eq 'Disabled' -or $task.Principal.RunLevel -ne 'Limited') {{exit 11}}
+$actions=@($task.Actions)
+if ($actions.Count -ne 1 -or $actions[0].Execute -ne '{action}' -or [string]$actions[0].Arguments -cne '{arguments}' -or $actions[0].WorkingDirectory -ne '{checkout}') {{exit 24}}
+$principal=$task.Principal.UserId
+if ($principal -notmatch '^S-1-') {{
+    $principal=[Security.Principal.NTAccount]::new($principal).Translate([Security.Principal.SecurityIdentifier]).Value
+}}
+if ($principal -cne '{self.pins.owner_sid}') {{exit 25}}
 """
         if start or inspect_pid is not None:
             if start:
@@ -273,9 +299,17 @@ if ($last.State -ne 4 -or [guid]$last.InstanceGuid -ne $guid -or $last.EnginePID
 
     def files(self):
         with pinned_image(self.pins.wrapper, self.pins.wrapper_sha256):
+            verify_startup_wrapper(self.pins.wrapper, self.pins.wrapper_sha256, self.pins.owner_sid)
             _check(
                 frontend_digest(self.config) == self.pins.frontend_sha256, "ROUTINE_ASSETS_CHANGED"
             )
+
+    def startup(self):
+        try:
+            measured = startup_digest(self.config, self.pins.python_home, self.pins.owner_sid)
+        except (OSError, ValueError):
+            _check(False, "ROUTINE_STARTUP_CHANGED")
+        _check(measured == self.pins.startup_sha256, "ROUTINE_STARTUP_CHANGED")
 
     def _live(self, record, revision):
         return (
@@ -348,6 +382,7 @@ if ($last.State -ne 4 -or [guid]$last.InstanceGuid -ne $guid -or $last.EnginePID
     def confirm(self, revision, *, probe=True):
         """Never learn ownership during final acceptance or after an interruption."""
         if probe:
+            self.startup()
             self.checkout.require_position(revision)
         record = load_recorded_status(self.config)
         _check(
@@ -360,6 +395,7 @@ if ($last.State -ne 4 -or [guid]$last.InstanceGuid -ne $guid -or $last.EnginePID
 
     def health(self, revision, *, observed=None):
         self.files()
+        self.startup()
         self.task()
         self.checkout.require_position(revision)
         _check(self.starting in (None, revision))
@@ -455,6 +491,7 @@ if ($last.State -ne 4 -or [guid]$last.InstanceGuid -ne $guid -or $last.EnginePID
         self._require_stopped()
 
         def authorize():
+            self.startup()
             before_effect()
             self._require_stopped()
 

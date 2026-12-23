@@ -88,6 +88,23 @@ def test_release_selection_requires_a_unique_matching_handoff(runtime):
         assert host._release(session, current, None) is None
 
 
+def test_revoked_release_cannot_block_an_eligible_successor(runtime):
+    with runtime.leases._write() as session:
+        current = runtime.system(session).event_session_id
+        for policy in ("revoked", "next"):
+            emit(
+                runtime,
+                session,
+                host.MERGED,
+                host.ISSUER,
+                policy_id=policy,
+                workspace_id="w",
+                operation_id="o",
+            )
+        emit(runtime, session, host.POLICY_REVOKED, "operator", policy_id="revoked")
+        assert host._release(session, current, None).policy_id == "next"
+
+
 def test_rejects_worker_and_publisher_contexts(runtime):
     app = runtime.app
     with pytest.raises(DomainError):

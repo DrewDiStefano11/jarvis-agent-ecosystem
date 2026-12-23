@@ -1,12 +1,13 @@
 """Exercises the installed supervisor adapter without modifying any scheduled task."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 
 import pytest
 
 from app.core.errors import DomainError
-from app.runtime_supervisor import cli
+from app.runtime_supervisor import cli, startup_integrity
 from app.runtime_supervisor import release_windows as rw
 from app.runtime_supervisor.health import HealthResult
 from app.runtime_supervisor.ownership import SingletonLock
@@ -56,8 +57,26 @@ def status(config, sha):
 @pytest.fixture
 def service(installed, monkeypatch, tmp_path):
     config, repo, candidate, git, prior = installed
+    home = tmp_path / "installed-tools"
+    home.mkdir()
+    python, node = home / "python.exe", home / "node.exe"
+    python.write_bytes(b"verified interpreter")
+    node.write_bytes(b"verified node")
+    config = replace(
+        config,
+        python_executable=python,
+        node_executable=node,
+        environment={
+            **config.environment,
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "JARVIS_SUPERVISOR_IMMUTABLE_STARTUP": "1",
+        },
+    )
+    monkeypatch.setattr(startup_integrity, "_directory", lambda *args: None)
+    monkeypatch.setattr(startup_integrity, "private_acl", lambda *args: None)
     payload = status(config, candidate.code.base_sha)
-    wrapper = tmp_path / "supervise.py"
+    wrapper = tmp_path / "supervise.ps1"
     wrapper.write_bytes(b"# private wrapper")
     pins = rw.ServicePins(
         checkout=repo.pins,
@@ -70,6 +89,8 @@ def service(installed, monkeypatch, tmp_path):
         runtime_home=config.runtime_home,
         coordination_home=config.coordination_home,
         frontend_sha256=rw.frontend_digest(config),
+        startup_sha256=startup_integrity.startup_digest(config, home, "S-1-5-21-1-2-3-4"),
+        python_home=home,
     )
     monkeypatch.setattr(rw, "load_recorded_status", lambda _: dict(payload))
     monkeypatch.setattr(rw, "probe_http", lambda *a, **k: HealthResult(True, "healthy"))
@@ -77,6 +98,8 @@ def service(installed, monkeypatch, tmp_path):
 
     def task(self, *, start=False, before_effect=None, inspect_pid=None):
         log.append(start)
+        if start:
+            before_effect()
         if start or inspect_pid:
             return (b"a" * 32, 100, "windows-filetime:500")
 
@@ -84,6 +107,34 @@ def service(installed, monkeypatch, tmp_path):
     monkeypatch.setattr(rw, "process_identity", lambda pid: f"windows-filetime:{pid + 400}")
     monkeypatch.setattr(rw, "sleep", lambda _: None)
     return rw.WindowsServices(config, pins), candidate, payload, log
+
+
+@pytest.mark.parametrize("kind", ("python", "node", "vite", "configuration", "ignored", "env"))
+def test_changed_startup_input_blocks_a_registered_launch(service, kind):
+    server, candidate, payload, log = service
+    base = candidate.code.base_sha
+    server.health(base)
+    server.stopped_owner = server.owned
+    server.owned = None
+    payload.update(ownership="not_running", supervisorState="stopped")
+    if kind == "env":
+        server.config = replace(
+            server.config,
+            environment={**server.config.environment, "PATH": str(server.config.repository)},
+        )
+    else:
+        target = {
+            "python": server.config.python_executable,
+            "node": server.config.node_executable,
+            "vite": server.config.web_directory / "node_modules/vite/bin/vite.js",
+            "configuration": server.config.repository / ".env",
+            "ignored": server.config.api_directory / "data/sitecustomize.py",
+        }[kind]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"changed installed input")
+    with pytest.raises(DomainError) as error:
+        server.start(base, before_effect=lambda: pytest.fail("launch was authorized"))
+    assert error.value.code == "ROUTINE_STARTUP_CHANGED"
 
 
 def test_registered_wrapper_and_fresh_ownership_checked_for_each_switch(service, monkeypatch):
