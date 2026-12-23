@@ -126,7 +126,7 @@ def record_event(
 def _assess(summary: dict[str, Any]) -> str:
     if summary["supervisorFailures"] > 0 or summary["terminationFailures"] > 0:
         return "fail"
-    if not summary["windowComplete"] or summary["supervisorStarts"] < 1:
+    if summary["activeDays"] != summary["windowDays"] or summary["supervisorStarts"] < 1:
         return "blocked"
     return "pass"
 
@@ -148,6 +148,8 @@ def summarize(
     days = raw_days if isinstance(raw_days, dict) else {}
     totals: dict[str, int] = {}
     observed_days: list[str] = []
+    active_days = 0
+    heartbeat = _counter_key("supervisor.activeDay", None)
     last_event_at: str | None = None
     for offset in range(window_days):
         day_key = (start_day + timedelta(days=offset)).isoformat()
@@ -163,6 +165,8 @@ def summarize(
                 and value >= 0
             ):
                 totals[key] = totals.get(key, 0) + value
+                if key == heartbeat and value > 0:
+                    active_days += 1
 
     def total(kind: str, component: str | None = None) -> int:
         return totals.get(_counter_key(kind, component), 0)
@@ -196,7 +200,7 @@ def summarize(
         "observedDays": len(observed_days),
         "observedDayList": observed_days,
         "windowComplete": len(observed_days) >= window_days,
-        "activeDays": total("supervisor.activeDay"),
+        "activeDays": active_days,
         "supervisorStarts": total("supervisor.started"),
         "cleanShutdowns": total("supervisor.cleanShutdown"),
         "supervisorFailures": total("supervisor.failed"),
