@@ -18,6 +18,7 @@ from app.routine_integration import (
     CI_JOBS,
     IntegrationScope,
     RoutineIntegrator,
+    readiness_identity,
 )
 from tests.test_routine_changes import CODE, DOC
 
@@ -230,12 +231,14 @@ class Provider:
             return {
                 "data": {
                     "markPullRequestReadyForReview": {
+                        "clientMutationId": kwargs["body"]["variables"]["request"],
                         "pullRequest": {
                             "id": "PR_12",
+                            "number": 12,
                             "isDraft": False,
                             "headRefOid": HEAD,
                             "baseRefOid": BASE,
-                        }
+                        },
                     }
                 }
             }
@@ -246,18 +249,202 @@ class Provider:
         return {"merged": True, "sha": MERGED}
 
     def advance(self):
+        def claim(phase, evidence):
+            self.claims.append((phase, evidence))
+            return "ready-id" if phase == "ready" else readiness_identity(evidence)
+
         return RoutineIntegrator(self, self.scope).advance(
             12,
             BRANCH,
             self.code,
             revalidate=lambda: self.code,
-            claim=lambda phase, evidence: self.claims.append((phase, evidence)),
+            claim=claim,
         )
 
 
 @pytest.fixture
 def repo(tmp_path):
     return Provider(tmp_path)
+
+
+@pytest.fixture
+def protected(tmp_path, repo, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from app import operating_integration as integration
+    from app.main import create_app
+    from app.routine_integration import require
+    from tests.test_task_leases import database_url
+
+    app = create_app(database_url=database_url(tmp_path / "readiness.db"))
+    try:
+        auth = app.state.operating_authorization
+        task = "task-demo"
+        ref = integration.DraftReference("policy", BRANCH.removeprefix("codex/"), "publication")
+        approval = NS(
+            policy_id=ref.policy_id,
+            policy_sha256="f" * 64,
+            policy=NS(runtime_actor_id="actor", task_id=task, base_sha=BASE),
+        )
+        snapshot = NS(
+            operation_id=ref.operation_id,
+            pr_number=12,
+            plan=NS(
+                branch=BRANCH,
+                repository_id=1,
+                commit_sha=HEAD,
+                approved_base_sha=BASE,
+                validation_journal_digest="e" * 64,
+            ),
+        )
+        service = NS(
+            native=NS(
+                app=app,
+                preparation=NS(runtime=app.state.agent_runtime_service),
+                repository=NS(lookup=lambda session, workspace: NS(task_id=task)),
+            ),
+            target=repo.target,
+            hosted_ci_guard=lambda: None,
+        )
+        host = integration.ProtectedIntegration(
+            service, repo.scope, installation_guard=lambda: None
+        )
+        host.authorized = lambda session, reference: approval
+        host._publication = lambda reference, reader: (snapshot, repo.code)
+        monkeypatch.setattr(
+            app.state.agent_runtime_service, "authenticate_actor", lambda actor: actor
+        )
+        monkeypatch.setattr(integration, "GitHubReader", lambda *args: repo)
+        monkeypatch.setattr(integration, "WindowsCredentialBroker", lambda name: None)
+        repo.close = lambda: None
+
+        def handoff(session, actor, row, current):
+            assert row.task_id == task and current == snapshot and actor == "actor"
+            require(
+                auth.linked_event(session, approval, "task.cancelled") is None,
+                "ROUTINE_HANDOFF_REQUIRED",
+            )
+
+        host._handoff = handoff
+
+        def cancel():
+            with auth.leases._write() as session:
+                auth.emit(session, "task.cancelled", task, "operator", {"policy_id": ref.policy_id})
+
+        def event(kind):
+            with auth.leases.session_factory() as session:
+                return auth.linked_event(session, approval, kind)
+
+        yield NS(
+            host=host,
+            ref=ref,
+            approval=approval,
+            event=event,
+            cancel=cancel,
+            integration=integration,
+        )
+    finally:
+        app.state.engine.dispose()
+
+
+@pytest.mark.parametrize("defect", ["none", "publisher", "node", "scope", "policy", "tree"])
+def test_only_durable_exact_integrator_readiness_allows_merge(protected, repo, defect):
+    p = protected
+    if defect != "publisher":
+        repo.pr.update(draft=True, mergeable_state="draft")
+        assert p.host.advance(p.ref).state == "ready_for_review"
+        assert p.event(p.integration.READY_CONFIRMED)
+        repo.pr.update(mergeable_state="clean")
+    if defect == "node":
+        repo.pr["node_id"] = "foreign"
+    elif defect == "scope":
+        p.host.scope = replace(repo.scope, allowed_paths=(DOC,))
+    elif defect == "policy":
+        p.approval.policy_sha256 = "1" * 64
+    elif defect == "tree":
+        original = repo._get
+
+        def changed(path, **kwargs):
+            if path == "/git/trees/" + "7" * 40:
+                return {**original("/git/trees/" + T1, **kwargs), "sha": "7" * 40}
+            data = original(path, **kwargs)
+            if path in {"/git/commits/" + HEAD, "/git/commits/" + TRIAL}:
+                data["tree"]["sha"] = "7" * 40
+            return data
+
+        repo._get = changed
+    if defect == "none":
+        assert p.host.advance(p.ref).state == "merged"
+        assert [e[0] for e in repo.events] == ["POST", "PUT"]
+        assert p.event(p.integration.MERGE_CLAIM)
+    else:
+        with pytest.raises(DomainError) as held:
+            p.host.advance(p.ref)
+        assert held.value.code == (
+            "ROUTINE_READINESS_REQUIRED" if defect == "publisher" else "ROUTINE_READINESS_CHANGED"
+        )
+        assert not p.event(p.integration.MERGE_CLAIM)
+        assert all(e[0] != "PUT" for e in repo.events)
+
+
+@pytest.mark.parametrize("defect", ["lost", "id", "number", "mutation"])
+def test_ambiguous_post_cannot_be_replayed_or_treated_as_success(protected, repo, defect):
+    p = protected
+    repo.pr.update(draft=True, mergeable_state="draft")
+    original = repo._request
+
+    def altered(method, path, **kwargs):
+        response = original(method, path, **kwargs)
+        if method == "POST":
+            data = response["data"]["markPullRequestReadyForReview"]
+            if defect == "lost":
+                raise DomainError("AMBIGUOUS", "lost response", 409)
+            if defect == "mutation":
+                data["clientMutationId"] = "foreign"
+            else:
+                data["pullRequest"][defect] = "foreign"
+        return response
+
+    repo._request = altered
+    with pytest.raises(DomainError):
+        p.host.advance(p.ref)
+    assert p.event(p.integration.READY_CLAIM)
+    assert p.event(p.integration.READY_CONFIRMED) is None
+    p.host._due = lambda *args: 1
+    for draft in (False, True):
+        repo.pr.update(draft=draft, mergeable_state="draft" if draft else "clean")
+        with pytest.raises(DomainError):
+            p.host.advance(p.ref)
+    assert [e[0] for e in repo.events] == ["POST"]
+
+
+@pytest.mark.parametrize("phase", ["ready", "merge"])
+def test_rejection_during_final_remote_checks_blocks_write(protected, repo, phase):
+    p = protected
+    repo.pr.update(draft=True, mergeable_state="draft")
+    if phase == "merge":
+        p.host.advance(p.ref)
+        repo.pr.update(mergeable_state="clean")
+    remote = repo._request
+    checks = []
+
+    def reject(method, path, **kwargs):
+        if path == "/user":
+            checks.append(method)
+            if len(checks) == 2:
+                p.cancel()
+        return remote(method, path, **kwargs)
+
+    repo._request = reject
+    with pytest.raises(DomainError) as held:
+        p.host.advance(p.ref)
+    assert held.value.code == "ROUTINE_HANDOFF_REQUIRED"
+    assert len(checks) == 2
+    assert (
+        p.event(p.integration.READY_CLAIM if phase == "ready" else p.integration.MERGE_CLAIM)
+        is None
+    )
+    assert len(repo.events) == (0 if phase == "ready" else 1)
 
 
 def test_exact_low_risk_pr_uses_one_review_normal_merge_and_postmerge_tree(repo):
@@ -273,7 +460,7 @@ def test_routine_draft_is_made_ready_separately_from_integration(repo):
     repo.bot_reviews.clear()
     result = repo.advance()
     assert result.state == "ready_for_review"
-    assert [entry[0] for entry in repo.claims] == ["ready"]
+    assert [entry[0] for entry in repo.claims] == ["ready", "ready_confirmed"]
     assert [entry[0] for entry in repo.events] == ["POST"]
 
 

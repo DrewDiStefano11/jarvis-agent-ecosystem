@@ -47,6 +47,14 @@ class Result:
     commit: str | None = None
 
 
+def readiness_identity(evidence):
+    # CI attempts and reviewer records can change between readiness and merge.
+    return {
+        k: evidence[k]
+        for k in ("pr", "node_id", "repository_id", "integrator_id", "base", "head", "tree", "risk")
+    }
+
+
 def require(condition, code="ROUTINE_INTEGRATION_UNAVAILABLE"):
     if not condition:
         raise DomainError(code, "Routine integration evidence is missing or changed.", 409)
@@ -274,6 +282,8 @@ class RoutineIntegrator:
             current["protected"] is True
             and current["sha"] == code.base_sha
             and pr["number"] == number
+            and isinstance(pr["node_id"], str)
+            and bool(pr["node_id"])
             and pr["user"]["id"] in self.scope.publisher_ids
             and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == target.repository_id
             and pr["head"]["ref"] == branch
@@ -331,6 +341,9 @@ class RoutineIntegrator:
         run, attempt = gates()
         evidence = dict(
             pr=number,
+            node_id=pr["node_id"],
+            repository_id=reader.target.repository_id,
+            integrator_id=scope.integrator_id,
             base=code.base_sha,
             head=code.head_sha,
             tree=tree,
@@ -344,25 +357,32 @@ class RoutineIntegrator:
             require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
             final = self._current(number, branch, code)
             require(final == pr and _tree(reader, final["merge_commit_sha"], parents) == tree)
-            claim("ready", evidence)
+            request_id = claim("ready", evidence)
+            require(isinstance(request_id, str) and request_id, "ROUTINE_READINESS_REQUIRED")
             response = reader._request(
                 "POST",
                 "/graphql",
                 body={
-                    "query": "mutation($id: ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { id isDraft headRefOid baseRefOid } } }",
-                    "variables": {"id": pr["node_id"]},
+                    "query": "mutation($id: ID!, $request: String!) { markPullRequestReadyForReview(input:{pullRequestId:$id, clientMutationId:$request}) { clientMutationId pullRequest { id number isDraft headRefOid baseRefOid } } }",
+                    "variables": {"id": pr["node_id"], "request": request_id},
                 },
             )
             require(
                 not response.get("errors")
+                and response["data"]["markPullRequestReadyForReview"]["clientMutationId"]
+                == request_id
+                and response["data"]["markPullRequestReadyForReview"]["pullRequest"]["isDraft"]
+                is False
                 and response["data"]["markPullRequestReadyForReview"]["pullRequest"]
                 == {
                     "id": pr["node_id"],
+                    "number": number,
                     "isDraft": False,
                     "headRefOid": code.head_sha,
                     "baseRefOid": code.base_sha,
                 }
             )
+            claim("ready_confirmed", {**evidence, "ready_claim_id": request_id})
             return Result("ready_for_review", tree, risk)
         _strict(reader)
         evidence["review_ids"] = _reviews(reader, scope, number, code, risk)
@@ -378,9 +398,12 @@ class RoutineIntegrator:
             final["mergeable_state"] == "clean"
             and final["mergeable"] is True
             and final["draft"] is False
+            and final["node_id"] == evidence["node_id"]
             and final["merge_commit_sha"] == pr["merge_commit_sha"]
         )
-        claim("merge", evidence)
+        require(
+            claim("merge", evidence) == readiness_identity(evidence), "ROUTINE_READINESS_REQUIRED"
+        )
         target = reader.target
         result = reader._request(
             "PUT",
@@ -449,6 +472,9 @@ class RoutineIntegrator:
                 and current["merged"] is True
                 and current["merged_by"]["id"] == self.scope.integrator_id
                 and current["number"] == evidence["pr"]
+                and current["node_id"] == evidence["node_id"]
+                and evidence["integrator_id"] == self.scope.integrator_id
+                and evidence["repository_id"] == reader.target.repository_id
                 and current["head"]["ref"] == branch
                 and current["head"]["sha"] == evidence["head"]
                 and current["base"]["ref"] == reader.target.base_branch

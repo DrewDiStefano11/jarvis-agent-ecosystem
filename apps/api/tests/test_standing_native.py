@@ -155,20 +155,36 @@ def test_standing_native_checkout_resumes_original_decisions_without_operator_or
     assert (c.target / DOC).read_bytes() == b"Original description\n"
 
 
-def test_revocation_between_inspection_and_creation_prevents_materialization(native, monkeypatch):
+@pytest.mark.parametrize("revoke", ["stop", "installation"])
+def test_revocation_between_inspection_and_creation_prevents_materialization(
+    native, monkeypatch, revoke
+):
     c = native
     git = c.app.state.self_build_git_service
     original = git.inspect
+    valid = True
+
+    def live():
+        if not valid:
+            raise DomainError("INSTALLATION_WITHDRAWN", "Installation withdrawn.", 403)
+
+    c.authorization.worker_installation = (c.trust, live)
 
     def stop_after_inspection(*args):
+        nonlocal valid
         result = original(*args)
+        if revoke == "installation":
+            valid = False
+            return result
         with c.app.state.task_leases._write() as session:
             session.get(SystemStateRow, 1).emergency_stop = True
         return result
 
     monkeypatch.setattr(git, "inspect", stop_after_inspection)
-    with pytest.raises(DomainError):
+    with pytest.raises(DomainError) as error:
         c.development.materialize(c.worker, c.workspace_id, c.use)
+    if revoke == "installation":
+        assert not valid and error.value.code == "INSTALLATION_WITHDRAWN"
     assert not c.target.exists()
 
 

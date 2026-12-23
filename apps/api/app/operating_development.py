@@ -346,6 +346,7 @@ class OperatingDevelopment:
         )
 
     def materialize(self, actor, workspace_id, use):
+        self.app.state.operating_authorization.trust()
         owner = {"worker_id": use.worker_id, "lease_token": use.lease_token}
         with self.leases._write() as session:
             row, plan = self.git.plan_in_session(actor, workspace_id, session)

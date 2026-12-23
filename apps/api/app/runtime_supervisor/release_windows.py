@@ -111,6 +111,7 @@ class WindowsServices:
         self.pins = pins
         self.checkout = LocalCheckout(pins.checkout)
         self.owned = None
+        self.stopped_owner = None
         self.starting = None
         _check(
             config.repository == pins.checkout.repository
@@ -191,7 +192,7 @@ Start-ScheduledTask -InputObject $task
             and record.get("gitSha") == record.get("currentGitSha") == revision
         )
 
-    def _healthy(self, record, revision):
+    def _healthy(self, record, revision, *, probe=True):
         try:
             age = (datetime.now(UTC) - datetime.fromisoformat(record["updatedAt"])).total_seconds()
             return (
@@ -210,14 +211,56 @@ Start-ScheduledTask -InputObject $task
                     record["processes"][k]["processState"] == "running"
                     for k in ("api", "web", "autonomous_worker")
                 )
-                and probe_http(self.config.api_url + "/api/health", expect_json=True).status
-                == "healthy"
-                and probe_http(self.config.web_url + "/").status == "healthy"
+                and (
+                    not probe
+                    or (
+                        probe_http(self.config.api_url + "/api/health", expect_json=True).status
+                        == "healthy"
+                        and probe_http(self.config.web_url + "/").status == "healthy"
+                    )
+                )
             )
         except (KeyError, ValueError, TypeError):
             return False
 
-    def health(self, revision):
+    def reconcile(self, candidate, owner):
+        """Only a persisted instance may be resumed by a new rollout process."""
+        revision = self.checkout.require_position(candidate.code.base_sha, candidate.revision)
+        record = load_recorded_status(self.config)
+        running = self._live(record, revision)
+        _check(
+            owner
+            and record.get("instanceId") == owner
+            and self.owned in (None, owner)
+            and (
+                running
+                or (
+                    record.get("ownership") == "not_running"
+                    and record.get("supervisorState") == "stopped"
+                    and record.get("currentGitSha") == revision
+                    and record.get("repository") == str(self.config.repository)
+                    and record.get("runtimeHome") == str(self.config.runtime_home)
+                )
+            ),
+            "ROUTINE_SUPERVISOR_CHANGED",
+        )
+        self.owned = owner if running else None
+        self.stopped_owner = None if running else owner
+        return revision, running
+
+    def confirm(self, revision, *, probe=True):
+        """Never learn ownership during final acceptance or after an interruption."""
+        if probe:
+            self.checkout.require_position(revision)
+        record = load_recorded_status(self.config)
+        _check(
+            self.owned
+            and self.owned == record.get("instanceId")
+            and self._healthy(record, revision, probe=probe),
+            "ROUTINE_SERVICE_UNHEALTHY",
+        )
+
+    def health(self, revision, *, observed=None):
         self.files()
         self.task()
         self.checkout.require_position(revision)
@@ -226,6 +269,12 @@ Start-ScheduledTask -InputObject $task
         first = None
         while True:
             status = load_recorded_status(self.config)
+            if self.starting and self._live(status, revision):
+                if self.owned is None:
+                    self.owned = status["instanceId"]
+                    if observed is not None:
+                        observed(self.owned)
+                _check(self.owned == status["instanceId"], "ROUTINE_SUPERVISOR_CHANGED")
             if self._healthy(status, revision):
                 identity = status["instanceId"]
                 _check(self.owned in (None, identity), "ROUTINE_SUPERVISOR_CHANGED")
@@ -248,36 +297,61 @@ Start-ScheduledTask -InputObject $task
         _check(callable(before_effect), "ROUTINE_AUTHORITY_REQUIRED")
         self.task()
         record = load_recorded_status(self.config)
-        if record.get("ownership") == "not_running" and self.owned is None:
-            return
         revision = self.checkout.require_position(candidate.code.base_sha, candidate.revision)
         _check(
-            self._live(record, revision) and self.owned in (None, record["instanceId"]),
+            self._live(record, revision) and self.owned == record["instanceId"],
             "ROUTINE_SUPERVISOR_CHANGED",
         )
+
+        def authorize():
+            before_effect()
+            current = load_recorded_status(self.config)
+            _check(
+                self._live(current, revision) and current["instanceId"] == self.owned,
+                "ROUTINE_SUPERVISOR_CHANGED",
+            )
+
         result = cli.stop(
-            self.config, expected_instance=record["instanceId"], before_effect=before_effect
+            self.config, expected_instance=record["instanceId"], before_effect=authorize
         )
+        settled = load_recorded_status(self.config)
         _check(
             result["result"] == "stopped"
-            and load_recorded_status(self.config)["ownership"] == "not_running",
+            and settled.get("ownership") == "not_running"
+            and settled.get("supervisorState") == "stopped"
+            and settled.get("instanceId") == self.owned,
             "ROUTINE_STOP_UNCONFIRMED",
         )
+        self.stopped_owner = self.owned
         self.owned = None
         self.starting = None
+
+    def _require_stopped(self):
+        record = load_recorded_status(self.config)
+        _check(
+            self.owned is None
+            and self.stopped_owner
+            and record.get("ownership") == "not_running"
+            and record.get("instanceId") == self.stopped_owner
+            and record.get("supervisorState") == "stopped",
+            "ROUTINE_STOP_UNCONFIRMED",
+        )
 
     def switch(self, candidate, revision, *, before_effect):
         _check(callable(before_effect), "ROUTINE_AUTHORITY_REQUIRED")
         with exclusive(self.config.lock_path):
-            _check(load_recorded_status(self.config)["ownership"] == "not_running")
+            self._require_stopped()
             self.checkout.switch(candidate, revision, before_effect=before_effect)
 
     def start(self, revision, *, before_effect):
         _check(callable(before_effect), "ROUTINE_AUTHORITY_REQUIRED")
         self.files()
         self.checkout.require_position(revision)
-        _check(
-            load_recorded_status(self.config)["ownership"] == "not_running" and self.owned is None
-        )
-        self.task(start=True, before_effect=before_effect)
+        self._require_stopped()
+
+        def authorize():
+            before_effect()
+            self._require_stopped()
+
+        self.task(start=True, before_effect=authorize)
         self.starting = revision

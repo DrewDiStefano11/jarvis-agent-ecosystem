@@ -68,15 +68,26 @@ class OperatingAuthorization:
     def __init__(self, app):
         self.app = app
         self.leases = app.state.task_leases
+        self.worker_installation = None
 
     def trust(self):
         raw = self.app.state.settings.operating_verifier_trust_json
         if not raw:
             deny("OPERATING_POLICY_DISABLED")
         try:
-            return TypeAdapter(InstallationTrust).validate_json(raw)
+            trust = TypeAdapter(InstallationTrust).validate_json(raw)
         except ValidationError:
             deny("OPERATING_VERIFIER_TRUST_INVALID")
+        # The installed worker binds its own live guard. All native effect
+        # fences and renewal paths resolve trust again, including mid-poll.
+        if self.worker_installation is not None:
+            from app.github_publication.validation_consumer import require_guard
+
+            expected, guard = self.worker_installation
+            require_guard(guard, "STANDING_WORKER_INSTALLATION_REQUIRED")
+            if trust != expected:
+                deny("STANDING_AUTHORITY_CHANGED")
+        return trust
 
     @staticmethod
     def system(session, *, allow_stop=False):
@@ -367,6 +378,10 @@ class OperatingAuthorization:
             deny("OPERATING_EVIDENCE_INVALID")
         if snapshot.specification.model_dump(mode="json") != specification:
             deny("OPERATING_EVIDENCE_INVALID")
+        if approval.policy.standing_evidence_sha256 is not None:
+            from app.operating_standing import original_owner
+
+            original_owner(session, plan.task_id, live=run)
         self.verify_readback(approval, trust, signed, now)
         reason = evaluate_workspace(approval.policy, plan, specification, actor.actor_id, now)
         if reason == "OPERATING_POLICY_ELIGIBLE" and plan.task_id != approval.policy.task_id:

@@ -23,7 +23,7 @@ from app.operating_draft_publication import DRAFT_DECISION, require_retained_pro
 from app.operating_standing import require_scope
 from app.operational_authorization import POLICY_REVOKED
 from app.routine_changes import routine_path
-from app.routine_integration import Result, RoutineIntegrator, _changes, require
+from app.routine_integration import Result, RoutineIntegrator, _changes, readiness_identity, require
 from app.self_build.commit_journal import NativeCommitJournal
 from app.self_build.policy import digest
 from app.self_improvement.draft_capacity import settled_review_draft
@@ -31,6 +31,7 @@ from app.self_improvement.draft_capacity import settled_review_draft
 ISSUER = "protected-routine-integrator"
 MERGE_CLAIM = "routine_release.merge_claimed"
 READY_CLAIM = "routine_release.ready_claimed"
+READY_CONFIRMED = "routine_release.ready_confirmed"
 MERGED = "routine_release.merged"
 WAITING = "routine_release.waiting"
 
@@ -229,13 +230,81 @@ class ProtectedIntegration:
         require(checked.intent.plan.code_state == code, "ROUTINE_VALIDATED_BYTES_CHANGED")
         return snapshot, checked.intent.plan.code_state
 
-    def _event(self, ref, kind, evidence):
+    def _ready_binding(self, approved, evidence):
+        return {
+            **readiness_identity(evidence),
+            "policy_sha256": approved.policy_sha256,
+            "scope_sha256": integration_fingerprint(self.scope, self.service.target),
+        }
+
+    def _require_ready(self, session, ref, approved, evidence, *, merge=None):
+        claim = self.auth.linked_event(session, approved, READY_CLAIM)
+        confirmed = self.auth.linked_event(session, approved, READY_CONFIRMED)
+        current = self.auth.system(session).event_session_id
+        require(
+            claim
+            and confirmed
+            and claim.event_session_id == confirmed.event_session_id == current
+            and claim.sequence_number < confirmed.sequence_number
+            and (
+                merge is None
+                or (
+                    merge.event_session_id == current
+                    and confirmed.sequence_number < merge.sequence_number
+                    and evidence.get("ready_confirmation_id") == confirmed.id
+                )
+            ),
+            "ROUTINE_READINESS_REQUIRED",
+        )
+        original = self.evidence(claim, ref)
+        require(
+            self.evidence(confirmed, ref) == {**original, "ready_claim_id": claim.id}
+            and original.get("binding") == self._ready_binding(approved, evidence)
+            and readiness_identity(original) == readiness_identity(evidence),
+            "ROUTINE_READINESS_CHANGED",
+        )
+        return confirmed.id
+
+    def _event(self, ref, kind, evidence, *, snapshot=None):
+        receipt = None
         with self.leases._write() as session:
             approved = self.authorized(session, ref)
             prior = self.auth.linked_event(session, approved, kind)
             require(prior is None, "ROUTINE_RELEASE_CLAIMED")
+            if kind in {READY_CLAIM, READY_CONFIRMED, MERGE_CLAIM}:
+                require(snapshot is not None, "ROUTINE_HANDOFF_REQUIRED")
+                actor = self.app.state.agent_runtime_service.authenticate_actor(
+                    approved.policy.runtime_actor_id
+                )
+                row = self.service.native.repository.lookup(session, ref.workspace_id)
+                require(
+                    row.task_id == approved.policy.task_id
+                    and snapshot.operation_id == ref.operation_id
+                    and snapshot.pr_number == evidence["pr"]
+                    and snapshot.plan.commit_sha == evidence["head"]
+                    and snapshot.plan.approved_base_sha
+                    == evidence["base"]
+                    == approved.policy.base_sha,
+                    "ROUTINE_HANDOFF_CHANGED",
+                )
+                # Operator rejection and the claim serialize on the same writer.
+                self._handoff(session, actor, row, snapshot)
+                evidence = {**evidence, "binding": self._ready_binding(approved, evidence)}
+                if kind == READY_CONFIRMED:
+                    claim = self.auth.linked_event(session, approved, READY_CLAIM)
+                    require(
+                        claim
+                        and claim.event_session_id == self.auth.system(session).event_session_id
+                        and evidence == {**self.evidence(claim, ref), "ready_claim_id": claim.id},
+                        "ROUTINE_READINESS_CHANGED",
+                    )
+                elif kind == MERGE_CLAIM:
+                    evidence["ready_confirmation_id"] = self._require_ready(
+                        session, ref, approved, evidence
+                    )
+                    receipt = readiness_identity(evidence)
             data = {**asdict(ref), "evidence": evidence, "at": datetime.now(UTC).isoformat()}
-            self.auth.emit(
+            event_id = self.auth.emit(
                 session,
                 kind,
                 approved.policy.task_id,
@@ -243,6 +312,7 @@ class ProtectedIntegration:
                 {**data, "digest": digest(data)},
             )
         self.leases.repository.refresh_event_cursor()
+        return event_id if kind == READY_CLAIM else receipt
 
     @staticmethod
     def evidence(event, ref):
@@ -303,6 +373,8 @@ class ProtectedIntegration:
             attempts = self._due(session, ref, approval)
             claim = self.auth.linked_event(session, approval, MERGE_CLAIM)
             pending = self.evidence(claim, ref) if claim else None
+            if claim:
+                self._require_ready(session, ref, approval, pending, merge=claim)
 
         reader = GitHubReader(
             self.service.target,
@@ -319,7 +391,12 @@ class ProtectedIntegration:
 
             def acquire(phase, evidence):
                 require_guard(self.service.hosted_ci_guard, "GITHUB_HOSTED_CI_COST_UNVERIFIED")
-                self._event(ref, READY_CLAIM if phase == "ready" else MERGE_CLAIM, evidence)
+                kind = {
+                    "ready": READY_CLAIM,
+                    "ready_confirmed": READY_CONFIRMED,
+                    "merge": MERGE_CLAIM,
+                }[phase]
+                return self._event(ref, kind, evidence, snapshot=snapshot)
 
             if pending:
                 require(

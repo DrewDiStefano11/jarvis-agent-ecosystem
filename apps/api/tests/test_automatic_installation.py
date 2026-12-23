@@ -273,7 +273,16 @@ def test_release_proof_is_bound_to_machine_installation_and_exact_merged_candida
 def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate):
     from dataclasses import asdict
 
-    from app.operating_integration import MERGE_CLAIM, MERGED, DraftReference, ProtectedIntegration
+    from app.github_publication.transport import RepositoryTarget
+    from app.operating_integration import (
+        MERGE_CLAIM,
+        MERGED,
+        READY_CLAIM,
+        READY_CONFIRMED,
+        DraftReference,
+        ProtectedIntegration,
+        integration_fingerprint,
+    )
     from app.operating_release import (
         attest_releases,
         merged_release,
@@ -281,15 +290,22 @@ def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate
         request_measurement,
     )
     from app.operating_rollout import enrolled_release
-    from app.routine_integration import Result
+    from app.routine_integration import IntegrationScope, Result
     from app.self_build.policy import digest
     from tests.test_routine_changes import change
     from tests.test_routine_deployment import release
 
     c = candidate
     sensor = machine(c, attest=False)
+    target = RepositoryTarget(1234, "owner", "repo", "main", "codex/")
+    integration_scope = IntegrationScope(
+        sensor.trust.standing.source_validation.allowed_paths, (1,), 2, 3
+    )
     scope = sensor.trust.standing.model_copy(
-        update={"integration_scope_sha256": "b" * 64, "deployment_scope_sha256": "f" * 64}
+        update={
+            "integration_scope_sha256": integration_fingerprint(integration_scope, target),
+            "deployment_scope_sha256": "f" * 64,
+        }
     )
     sensor.trust = c.trust = sensor.trust.model_copy(update={"standing": scope})
     c.app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
@@ -297,10 +313,20 @@ def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate
     approval = c.authorization.issue_standing(c.worker, start(c))
     ref = DraftReference(approval.policy_id, "jarvis-" + "1" * 32, "op-001")
     assert attest_pending(sensor) == 1
-    service = SimpleNamespace(native=c.app.state.self_build_native_commit_service)
+    # This fixture exercises installation proof from a simulated settled handoff.
+    service = SimpleNamespace(
+        native=SimpleNamespace(
+            app=c.app,
+            preparation=SimpleNamespace(runtime=c.app.state.agent_runtime_service),
+            repository=SimpleNamespace(
+                lookup=lambda session, workspace: SimpleNamespace(task_id=approval.policy.task_id)
+            ),
+        ),
+        target=target,
+    )
     integration = ProtectedIntegration(
         service,
-        SimpleNamespace(allowed_paths=scope.source_validation.allowed_paths),
+        integration_scope,
         installation_guard=lambda: None,
     )
     integration.authorized = lambda session, reference: c.authorization.approval_record(
@@ -316,7 +342,18 @@ def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate
         "tree": example.tree,
     }
     result = Result("merged", example.tree, example.risk, example.revision)
-    integration._event(ref, MERGE_CLAIM, claim)
+    snapshot = SimpleNamespace(
+        operation_id=ref.operation_id,
+        pr_number=12,
+        plan=SimpleNamespace(commit_sha=code.head_sha, approved_base_sha=code.base_sha),
+    )
+    integration._handoff = lambda session, actor, row, current: None
+    claim.update(node_id="test-pr", repository_id=1234, integrator_id=3)
+    with pytest.raises(DomainError):
+        integration._event(ref, MERGE_CLAIM, claim, snapshot=snapshot)
+    ready = integration._event(ref, READY_CLAIM, claim, snapshot=snapshot)
+    integration._event(ref, READY_CONFIRMED, {**claim, "ready_claim_id": ready}, snapshot=snapshot)
+    integration._event(ref, MERGE_CLAIM, claim, snapshot=snapshot)
     with pytest.raises(DomainError):
         request_measurement(integration, ref)
     integration._event(
@@ -337,7 +374,12 @@ def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate
     assert request_measurement(integration, ref)
     with c.authorization.leases.session_factory() as session:
         current, rev, evidence, observed = merged_release(c.authorization, session, ref)
-        assert current == approval and rev.code == code and claim == evidence and observed == result
+        assert (
+            current == approval
+            and rev.code == code
+            and claim.items() <= evidence.items()
+            and observed == result
+        )
         assert release_proof(c.authorization, session, approval, rev)
         with pytest.raises(DomainError):
             enrolled_release(integration, session, ref, "9" * 64)

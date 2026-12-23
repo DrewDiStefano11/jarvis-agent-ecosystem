@@ -42,7 +42,7 @@ def live_deadline(monkeypatch):
     original = test_self_build_workspaces.make_spec
 
     def current(**kwargs):
-        return original(**kwargs).model_copy(
+        return original(max_attempts=1, **kwargs).model_copy(
             update={"deadline": datetime.now(UTC) + timedelta(hours=2)}
         )
 
@@ -578,3 +578,100 @@ def test_standing_policy_never_reissued_after_event_rotation(candidate, revoke):
             )
             == 1
         )
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_withdrawing_live_installation_fences_existing_grant_mid_poll(candidate):
+    from types import SimpleNamespace
+
+    from app.autonomous_worker.__main__ import InstalledWorker, _install_worker
+    from app.models.operational_authorization import UseRuntimeGrant
+    from app.operating_development import GrantMonitor, OperatingDevelopment
+
+    c = candidate
+    intent = start(c)
+    configure(c, draft_publication=None)
+    valid = True
+
+    def guard():
+        if not valid:
+            raise DomainError("BOUNDARY_WITHDRAWN", "Installation withdrawn.", 403)
+
+    installation = InstalledWorker(SimpleNamespace(verify=lambda receipt: pytest.fail()), guard)
+    _install_worker(c.app, installation)
+    c.app.state.standing_worker_guard()
+    approved = c.authorization.issue_standing(c.worker, intent)
+    work, grant, reservation = reserve(c, intent, approved)
+    use = UseRuntimeGrant(**work.model_dump(exclude={"runtime_grant_id"}), grant_id=grant.grant_id)
+    monitor = GrantMonitor(c.app, c.worker, use)
+    valid = False
+    for effect in (
+        monitor.renew,
+        lambda: c.authorization.issue_standing(c.worker, intent),
+        lambda: OperatingDevelopment(c.app).materialize(c.worker, reservation.workspace_id, use),
+    ):
+        with pytest.raises(DomainError) as error:
+            effect()
+        assert error.value.code == "BOUNDARY_WITHDRAWN"
+    assert monitor.current == use
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_standing_routes_refuse_second_attempt_and_replaced_lease_before_first_grant(candidate):
+    from app.db.models import AgentRuntimeAttemptRow, TaskAttemptRow, TaskLeaseRow, TaskRow
+
+    c = candidate
+    intent = start(c)
+    configure(c)
+    headers = {"X-Jarvis-Actor-Id": c.worker.actor_id}
+    with TestClient(c.app) as client:
+
+        def rejected():
+            for suffix in ("standing", "standing/receipt"):
+                response = client.post(
+                    "/api/operating-runtime/" + suffix,
+                    headers=headers,
+                    json=intent.model_dump(mode="json"),
+                )
+                assert response.status_code == 403 and "STANDING_OWNER_REQUIRED" in response.text
+
+        run = c.app.state.agent_runtime_service.read_run_authorized(intent.runtime_run_id, c.worker)
+        for model, key, field, wrong, right in (
+            (TaskRow, c.policy.task_id, "retry_count", 1, 0),
+            (
+                AgentRuntimeAttemptRow,
+                (run.active_attempt_id, intent.runtime_run_id),
+                "attempt_number",
+                2,
+                1,
+            ),
+            (TaskLeaseRow, c.policy.task_id, "attempt_number", 2, 1),
+        ):
+            with c.app.state.task_leases._write() as session:
+                setattr(session.get(model, key), field, wrong)
+            rejected()
+            with c.app.state.task_leases._write() as session:
+                setattr(session.get(model, key), field, right)
+
+        approval = c.authorization.issue_standing(c.worker, intent)
+        receipt = c.authorization.accept_standing_readback(c.worker, signed_readback(c, approval))
+        work = reservation_request(c, approval, receipt.receipt_id)
+        preview = RuntimeGrantIntent.model_validate(work.model_dump(exclude={"runtime_grant_id"}))
+        plan = c.app.state.operating_runtime_grants.preview(c.worker, preview)
+        with c.app.state.task_leases._write() as session:
+            lease = session.get(TaskLeaseRow, c.policy.task_id)
+            attempt = session.scalar(
+                select(TaskAttemptRow).where(TaskAttemptRow.task_id == c.policy.task_id)
+            )
+            lease.lease_token = attempt.lease_token = "new-lease"
+        replaced = preview.model_copy(update={"lease_token": "new-lease"})
+        body = RuntimeGrantRequest(
+            **replaced.model_dump(), expected_grant_plan_sha256=plan.plan_sha256
+        )
+        for suffix, payload in (("preview", replaced), ("grants", body)):
+            response = client.post(
+                "/api/operating-runtime/" + suffix,
+                headers=headers,
+                json=payload.model_dump(mode="json"),
+            )
+            assert response.status_code == 403 and "STANDING_AUTHORITY_CHANGED" in response.text

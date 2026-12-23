@@ -67,6 +67,67 @@ def _result(auth, session, approval, candidate):
     return None if data["status"] == "deferred" else data["status"]
 
 
+def _progress(host, session, approval, candidate):
+    """Replay only this uninterrupted admission window, including the last observed owner."""
+    invalid = "ROUTINE_RECOVERY_POINT_INVALID"
+    closed = _latest(host.auth, session, approval, CLOSED)
+    _check(
+        closed
+        and closed.actor == ISSUER
+        and closed.payload["payload"]["sha256"] == digest(candidate.model_dump(mode="json")),
+        invalid,
+    )
+    owner = closed.payload["payload"].get("owner")
+    _check(isinstance(owner, str) and owner, invalid)
+    owners = {owner}
+    phase = "closed"
+    transitions = {
+        "closed": ("backup_verified",),
+        "backup_verified": ("stop_requested",),
+        "stop_requested": ("stop_issued",),
+        "stop_issued": ("switch_requested", "rollback_start_issued"),
+        "switch_requested": (
+            "start_requested",
+            "rollback_switch_requested",
+            "rollback_start_issued",
+        ),
+        "start_requested": ("start_issued", "rollback_switch_requested"),
+        "start_issued": ("started",),
+        "started": ("rollback_stop_issued",),
+        "rollback_stop_issued": ("rollback_switch_requested",),
+        "rollback_switch_requested": ("rollback_start_issued",),
+        "rollback_start_issued": ("rollback_started",),
+    }
+    steps = session.scalars(
+        select(AuditEventRow)
+        .where(
+            AuditEventRow.event_session_id == closed.event_session_id,
+            AuditEventRow.sequence_number > closed.sequence_number,
+            AuditEventRow.actor == ISSUER,
+            AuditEventRow.event_type == STEP,
+        )
+        .order_by(AuditEventRow.sequence_number)
+        .limit(len(transitions) + 1)
+    )
+    for step in steps:
+        body = step.payload["payload"]
+        _check(
+            step.task_id == approval.policy.task_id
+            and body["policy_id"] == candidate.policy_id
+            and body["revision"] == candidate.revision
+            and body["phase"] in transitions.get(phase, ()),
+            invalid,
+        )
+        phase, data = body["phase"], body["data"]
+        if phase == "backup_verified":
+            _check(re.fullmatch("[0-9a-f]{64}", data["sha256"]), invalid)
+        elif phase in ("started", "rollback_started"):
+            owner = data["owner"]
+            _check(isinstance(owner, str) and owner and owner not in owners, invalid)
+            owners.add(owner)
+    return phase, owner
+
+
 class WindowsRollout(WindowsServices):
     def __init__(self, integration, config, pins, ref, *, settlement_guard):
         super().__init__(config, pins)
@@ -142,30 +203,9 @@ class WindowsRollout(WindowsServices):
             require_idle(session)
             approval, _, _ = self._bound(session, candidate)
             _check(self.window.active(session) == candidate)
-            # Admission closes before backup. A crash in that interval must
-            # never trigger a service interruption on the next reconciliation.
-            closed = _latest(self.auth, session, approval, CLOSED)
-            _check(closed and closed.actor == ISSUER)
-            data = AuditEventRow.payload["payload"]
-            proofs = session.scalars(
-                select(AuditEventRow)
-                .where(
-                    AuditEventRow.event_session_id == closed.event_session_id,
-                    AuditEventRow.sequence_number > closed.sequence_number,
-                    AuditEventRow.task_id == approval.policy.task_id,
-                    AuditEventRow.actor == ISSUER,
-                    AuditEventRow.event_type == STEP,
-                    data["policy_id"].as_string() == candidate.policy_id,
-                    data["revision"].as_string() == candidate.revision,
-                    data["phase"].as_string() == "backup_verified",
-                )
-                .limit(2)
-            ).all()
-            _check(
-                len(proofs) == 1
-                and re.fullmatch("[0-9a-f]{64}", proofs[0].payload["payload"]["data"]["sha256"]),
-                "ROUTINE_RECOVERY_POINT_INVALID",
-            )
+            phase, owner = _progress(self, session, approval, candidate)
+            _check(phase != "closed", "ROUTINE_RECOVERY_POINT_INVALID")
+            return phase, owner
 
     def guard(self, candidate):
         self._boundary()
@@ -205,7 +245,8 @@ class WindowsRollout(WindowsServices):
         with self.leases._write() as session:
             approval, _, _ = self._bound(session, candidate, fresh=True)
             _check(_result(self.auth, session, approval, candidate) is None)
-            self.window.enter(session, candidate, approval.policy.task_id)
+            _check(self.owned, "ROUTINE_SUPERVISOR_CHANGED")
+            self.window.enter(session, candidate, approval.policy.task_id, owner=self.owned)
         self.window_initialized = True
         self.leases.repository.refresh_event_cursor()
 
@@ -215,7 +256,9 @@ class WindowsRollout(WindowsServices):
     def record(self, candidate, phase, data):
         with self.leases._write() as session:
             require_idle(session)
-            approval, _, _ = self._bound(session, candidate)
+            approval, _, _ = self._bound(
+                session, candidate, fresh=phase in ("stop_issued", "start_issued")
+            )
             _check(self.window.active(session) == candidate)
             self.auth.emit(
                 session,
@@ -230,13 +273,33 @@ class WindowsRollout(WindowsServices):
                     "at": datetime.now(UTC).isoformat(),
                 },
             )
+            _progress(self, session, approval, candidate)
         self.leases.repository.refresh_event_cursor()
 
     def finish(self, candidate, status):
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases._write() as session:
             approval, _, _ = self._bound(session, candidate, fresh=status == "deployed")
-            self.window.finish(session, candidate, approval.policy.task_id, status)
+            phase, owner = _progress(self, session, approval, candidate)
+            valid = {
+                "deferred": ("closed", "backup_verified", "stop_requested"),
+                "deployed": ("started",),
+                "rolled_back": ("rollback_started",),
+            }
+            _check(
+                phase in valid[status] and self.owned == owner,
+                "ROUTINE_SUPERVISOR_CHANGED",
+            )
+            revision = candidate.revision if status == "deployed" else candidate.code.base_sha
+            # The write fence excludes other admission. Re-sample local ownership
+            # after all slow guards and probes, immediately before the open event.
+            self.window.finish(
+                session,
+                candidate,
+                approval.policy.task_id,
+                status,
+                before_open=lambda: self.confirm(revision, probe=False),
+            )
         self.leases.repository.refresh_event_cursor()
 
     def advance(self):

@@ -8,11 +8,14 @@ from secrets import token_hex
 from sqlalchemy import select
 
 from app.db.models import (
+    AgentRuntimeAttemptRow,
     AgentRuntimeRunRow,
     AuditEventRow,
     IdentityAgentRow,
     ModelExecutionRow,
     ResultReviewRow,
+    TaskAttemptRow,
+    TaskLeaseRow,
     TaskRow,
 )
 from app.models.agent_runtime import AgentRunSnapshot
@@ -159,6 +162,51 @@ def _lineage(session, task_id, scope, app):
     return digest(proof)
 
 
+def original_owner(session, task_id, *, live=None):
+    """Bind the sole native and leased attempts, even after a paused handoff."""
+    task = session.get(TaskRow, task_id)
+    runs = session.scalars(
+        select(AgentRuntimeRunRow).where(AgentRuntimeRunRow.task_id == task_id).limit(2)
+    ).all()
+    attempts = session.scalars(
+        select(TaskAttemptRow).where(TaskAttemptRow.task_id == task_id).limit(2)
+    ).all()
+    if task is None or task.retry_count or len(runs) != 1 or len(attempts) != 1:
+        deny("STANDING_OWNER_REQUIRED")
+    run, attempt = runs[0], attempts[0]
+    native = session.scalars(
+        select(AgentRuntimeAttemptRow).where(AgentRuntimeAttemptRow.run_id == run.run_id).limit(2)
+    ).all()
+    if (
+        attempt.attempt_number != 1
+        or run.attempt_count != 1
+        or len(native) != 1
+        or native[0].attempt_number != 1
+    ):
+        deny("STANDING_OWNER_REQUIRED")
+    if live is not None:
+        lease = session.get(TaskLeaseRow, task_id)
+        if (
+            live.run_id != run.run_id
+            or live.active_attempt_id != native[0].attempt_id
+            or live.state != "running"
+            or attempt.ended_at is not None
+            or attempt.outcome is not None
+            or lease is None
+            or lease.attempt_number != 1
+            or lease.worker_id != attempt.worker_id
+            or lease.lease_token != attempt.lease_token
+        ):
+            deny("STANDING_OWNER_REQUIRED")
+    return digest(
+        [run.run_id, native[0].attempt_id, attempt.id, attempt.worker_id, attempt.lease_token]
+    )
+
+
+def _evidence(session, task_id, scope, app):
+    return digest([_lineage(session, task_id, scope, app), original_owner(session, task_id)])
+
+
 def _fields(scope):
     return scope.model_dump(
         exclude={
@@ -184,7 +232,7 @@ def require_scope(session, approval, trust, app):
         or policy.expires_at > approval.approved_at + timedelta(hours=1)
         or policy.model_dump(include=set(_fields(scope)))
         != {k: v for k, v in _fields(scope).items() if v is not None}
-        or policy.standing_evidence_sha256 != _lineage(session, policy.task_id, scope, app)
+        or policy.standing_evidence_sha256 != _evidence(session, policy.task_id, scope, app)
     ):
         deny("STANDING_AUTHORITY_CHANGED")
 
@@ -213,6 +261,7 @@ def issue(authorization, actor, request):
         ):
             deny("STANDING_OWNER_REQUIRED")
         workspace._reservation_owner(request, plan, run, session, now)
+        original_owner(session, plan.task_id, live=run)
         workspace.authorize(actor, plan.task_id, session, write=True)
         sponsor = app.state.agent_runtime_service.authorizer.authenticate(scope.sponsor_id)
         authorization.operator(sponsor, session)
@@ -227,6 +276,7 @@ def issue(authorization, actor, request):
             or spec.run_id != run.run_id
             or spec.task_id != plan.task_id
             or spec.agent_id != actor.actor_id
+            or spec.maximum_permitted_attempts != 1
             or spec.autonomous_execution is not None
             or spec.deadline is None
             or spec.deadline <= now
@@ -256,7 +306,7 @@ def issue(authorization, actor, request):
         else:
             policy = OperatingPolicy(
                 **_fields(scope),
-                standing_evidence_sha256=_lineage(session, plan.task_id, scope, app),
+                standing_evidence_sha256=_evidence(session, plan.task_id, scope, app),
                 task_id=plan.task_id,
                 run_spec_sha256=digest(current),
                 artifacts=trust.approved_artifacts,

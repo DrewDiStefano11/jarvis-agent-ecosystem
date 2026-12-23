@@ -196,6 +196,7 @@ def test_revocation_after_readback_prevents_stop_and_checkout(service, monkeypat
     server, candidate, payload, _ = service
     monkeypatch.setattr(cli, "load_recorded_status", lambda cfg: payload)
     checks = []
+    server.health(candidate.code.base_sha)
 
     def revoked():
         checks.append("revoked")
@@ -205,6 +206,7 @@ def test_revocation_after_readback_prevents_stop_and_checkout(service, monkeypat
         server.stop(candidate, before_effect=revoked)
     assert not server.config.stop_request_path.exists()
     payload.update(ownership="not_running", supervisorState="stopped")
+    server.reconcile(candidate, payload["instanceId"])
     with pytest.raises(DomainError, match="revoked"):
         server.switch(candidate, candidate.revision, before_effect=revoked)
     assert checks == ["revoked", "revoked"]
@@ -239,3 +241,31 @@ def test_registered_start_needs_live_permission_after_task_readback(tmp_path, al
         with pytest.raises(DomainError, match="revoked"):
             rw._start_after_readback(command, {}, guard)
     assert started.exists() is allowed
+
+
+def test_restart_cannot_adopt_matching_replacement_or_stop_without_owner(service, monkeypatch):
+    server, candidate, payload, _ = service
+    monkeypatch.setattr(cli, "load_recorded_status", lambda cfg: payload)
+    with pytest.raises(DomainError):
+        server.reconcile(candidate, "different")
+    with pytest.raises(DomainError):
+        server.stop(candidate, before_effect=lambda: None)
+    assert not server.config.stop_request_path.exists()
+    assert server.reconcile(candidate, payload["instanceId"]) == (candidate.code.base_sha, True)
+    payload["instanceId"] = "replacement"
+    with pytest.raises(DomainError):
+        server.confirm(candidate.code.base_sha, probe=False)
+
+
+def test_service_replacement_during_final_probe_is_rejected_by_last_read(service, monkeypatch):
+    server, candidate, payload, _ = service
+    server.health(candidate.code.base_sha)
+
+    def replace(*args, **kw):
+        payload["instanceId"] = "replacement"
+        return HealthResult(True, "healthy")
+
+    monkeypatch.setattr(rw, "probe_http", replace)
+    server.confirm(candidate.code.base_sha)
+    with pytest.raises(DomainError):
+        server.confirm(candidate.code.base_sha, probe=False)

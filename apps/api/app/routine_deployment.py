@@ -210,7 +210,7 @@ class DeploymentWindow:
         _check(body["sha256"] == digest(release.model_dump(mode="json")))
         return release
 
-    def _write(self, session, kind, release, task_id, status):
+    def _write(self, session, kind, release, task_id, status, owner=None):
         value = release.model_dump(mode="json")
         self.auth.emit(
             session,
@@ -219,6 +219,7 @@ class DeploymentWindow:
             ISSUER,
             {
                 "release": value,
+                **({"owner": owner} if owner else {}),
                 "sha256": digest(value),
                 "status": status,
                 "policy_id": release.policy_id,
@@ -226,16 +227,18 @@ class DeploymentWindow:
             },
         )
 
-    def enter(self, session, release, task_id):
+    def enter(self, session, release, task_id, *, owner=None):
         require_idle(session)
         _check(self.active(session) is None)
-        self._write(session, CLOSED, release, task_id, "pending")
+        self._write(session, CLOSED, release, task_id, "pending", owner)
 
-    def finish(self, session, release, task_id, status):
+    def finish(self, session, release, task_id, status, *, before_open=None):
         require_idle(session)
         _check(
             status in {"deployed", "rolled_back", "deferred"} and self.active(session) == release
         )
+        if before_open is not None:
+            before_open()
         self._write(session, OPENED, release, task_id, status)
 
 
@@ -261,21 +264,72 @@ def _validate(host, candidate):
     _check(measured == candidate.code.changes, "ROUTINE_VALIDATION_CHANGED")
 
 
+def _start(host, candidate, *, rollback):
+    revision = candidate.code.base_sha if rollback else candidate.revision
+    guard = host.recovery_guard if rollback else host.guard
+    prefix = "rollback_" if rollback else ""
+
+    def issue():
+        guard(candidate)
+        # If the scheduler accepted a request but we never durably observed
+        # the instance, a later caller must neither repeat nor adopt it.
+        host.record(candidate, prefix + "start_issued", {})
+
+    host.start(revision, before_effect=issue)
+    host.health(
+        revision,
+        observed=lambda owner: host.record(candidate, prefix + "started", {"owner": owner}),
+    )
+
+
+def _accept(host, candidate, verdict):
+    revision = candidate.revision if verdict == "deployed" else candidate.code.base_sha
+    host.confirm(revision)
+    host.finish(candidate, verdict)
+    return verdict
+
+
 def _recover(host, candidate):
-    # Never restore a database or touch a different installation. stop() and
-    # switch() must check the observed release and process identity themselves.
     previous = candidate.code.base_sha
-    host.record(candidate, "rollback_requested", {})
+    phase, owner = host.recovery_guard(candidate)
+    # A request with no observation cannot identify a new running owner.
+    _check(phase not in ("start_issued", "rollback_start_issued"), "ROUTINE_START_UNCERTAIN")
+    revision, running = host.reconcile(candidate, owner)
+    if phase in ("backup_verified", "stop_requested"):
+        _check(running and revision == previous, "ROUTINE_SUPERVISOR_CHANGED")
+        # No stop was issued. Preserve the original process and defer.
+        return _accept(host, candidate, "deferred")
+    if phase == "rollback_started":
+        _check(running and revision == previous, "ROUTINE_SUPERVISOR_CHANGED")
+        return _accept(host, candidate, "rolled_back")
+    if phase == "started":
+        _check(running and revision == candidate.revision, "ROUTINE_SUPERVISOR_CHANGED")
+
+        def issue_stop():
+            host.recovery_guard(candidate)
+            host.record(candidate, "rollback_stop_issued", {})
+
+        host.stop(candidate, before_effect=issue_stop)
+        phase = "rollback_stop_issued"
+    else:
+        _check(not running, "ROUTINE_STOP_UNCONFIRMED")
+    allowed = {
+        "stop_issued": (previous,),
+        "switch_requested": (previous, candidate.revision),
+        "start_requested": (candidate.revision,),
+        "rollback_stop_issued": (candidate.revision,),
+        "rollback_switch_requested": (previous, candidate.revision),
+    }
+    _check(revision in allowed.get(phase, ()), "ROUTINE_RELEASE_CONFLICT")
+    if revision != previous:
+        if phase != "rollback_switch_requested":
+            host.record(candidate, "rollback_switch_requested", {})
+        host.recovery_guard(candidate)
+        host.switch(candidate, previous, before_effect=lambda: host.recovery_guard(candidate))
     host.recovery_guard(candidate)
-    host.stop(candidate, before_effect=lambda: host.recovery_guard(candidate))
+    _start(host, candidate, rollback=True)
     host.recovery_guard(candidate)
-    host.switch(candidate, previous, before_effect=lambda: host.recovery_guard(candidate))
-    host.recovery_guard(candidate)
-    host.start(previous, before_effect=lambda: host.recovery_guard(candidate))
-    host.health(previous)
-    host.recovery_guard(candidate)
-    host.finish(candidate, "rolled_back")
-    return "rolled_back"
+    return _accept(host, candidate, "rolled_back")
 
 
 def deploy(host, candidate):
@@ -297,20 +351,24 @@ def deploy(host, candidate):
             host.record(candidate, "backup_verified", {"sha256": backup_sha})
             host.record(candidate, "stop_requested", {})
         except Exception:
-            host.finish(candidate, "deferred")
+            _accept(host, candidate, "deferred")
             raise
         try:
             host.guard(candidate)
-            host.stop(candidate, before_effect=lambda: host.guard(candidate))
+
+            def issue_stop():
+                host.guard(candidate)
+                host.record(candidate, "stop_issued", {})
+
+            host.stop(candidate, before_effect=issue_stop)
             host.record(candidate, "switch_requested", {})
             host.guard(candidate)
             host.switch(candidate, candidate.revision, before_effect=lambda: host.guard(candidate))
             host.record(candidate, "start_requested", {})
             host.guard(candidate)
-            host.start(candidate.revision, before_effect=lambda: host.guard(candidate))
-            host.health(candidate.revision)
+            _start(host, candidate, rollback=False)
             host.guard(candidate)
-            host.finish(candidate, "deployed")
+            return _accept(host, candidate, "deployed")
         except Exception:
             # If the commit acknowledgement was lost, recover the durable verdict.
             active, terminal = host.inspect(candidate)
@@ -319,4 +377,3 @@ def deploy(host, candidate):
                 return terminal
             _check(active == candidate)
             return _recover(host, candidate)
-        return "deployed"
