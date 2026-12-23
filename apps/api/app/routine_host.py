@@ -23,7 +23,7 @@ from app.routine_integration import require
 from app.self_build.policy import digest
 
 
-def _installed(app, scope, guard):
+def _installed(app, scope, guard, merge_adapters=None):
     # A publisher's broker must never accompany a protected integration pass.
     require_guard(guard, "ROUTINE_INSTALLATION_CHANGED")
     service = getattr(app.state, "github_publication_service", None)
@@ -46,7 +46,9 @@ def _installed(app, scope, guard):
         require_guard(service.configuration_guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
         require(service.broker is None and app.state.github_publication_service is service)
 
-    return ProtectedIntegration(service, scope, installation_guard=current)
+    return ProtectedIntegration(
+        service, scope, installation_guard=current, merge_adapters=merge_adapters
+    )
 
 
 def _related(kind, policy, *, actor=None):
@@ -97,9 +99,9 @@ def _drafts(session, event_session):
     ).all()
 
 
-def integrate_once(app, scope, *, installation_guard):
+def integrate_once(app, scope, *, installation_guard, merge_adapters=None):
     """Run under the integrator identity. Advance at most one due draft."""
-    host = _installed(app, scope, installation_guard)
+    host = _installed(app, scope, installation_guard, merge_adapters)
     with host.leases.session_factory() as session:
         current = host.auth.system(session)
         require(DeploymentWindow.active(session) is None, "ROUTINE_MAINTENANCE_ACTIVE")

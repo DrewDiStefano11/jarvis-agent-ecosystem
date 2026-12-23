@@ -4,6 +4,7 @@ The independent controller owns this composition and its credential. No web
 route, repository hook, model prompt or worker settings can configure it.
 """
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -23,15 +24,19 @@ from app.operating_draft_publication import DRAFT_DECISION, require_retained_pro
 from app.operating_standing import require_scope
 from app.operational_authorization import POLICY_REVOKED
 from app.routine_changes import routine_path
+from app.routine_deployment import admission_closed
 from app.routine_integration import (
+    ACTIONS,
     Result,
     RoutineIntegrator,
     _changes,
-    _strict,
     confirmed_reviews,
+    governance_subject,
+    prepare_routine_check,
     readiness_identity,
     require,
 )
+from app.routine_merge_authority import MergeAdapters, installation_credential
 from app.self_build.commit_journal import NativeCommitJournal
 from app.self_build.policy import digest
 from app.self_improvement.draft_capacity import settled_review_draft
@@ -62,6 +67,10 @@ class StableCredential:
 
 def integration_fingerprint(scope, target):
     value = asdict(scope)
+    if scope.automatic is None:
+        value.pop("automatic")
+    else:
+        value["automatic"] = scope.automatic.model_dump(mode="json")
     value["target"] = asdict(target)
     if target.reviewer_app is not None:
         value["target"]["reviewer_app"]["proof_path"] = str(target.reviewer_app.proof_path)
@@ -87,6 +96,18 @@ def require_enrollment(standing, scope, target):
         and set(scope.allowed_paths).issubset(standing.source_validation.allowed_paths),
         "ROUTINE_INTEGRATION_DISABLED",
     )
+    if scope.automatic is not None:
+        pins = scope.automatic
+        reviewers = [target.reviewer_app, scope.second_reviewer]
+        require(
+            pins.bot_id == scope.integrator_id
+            and len({pins.app_id, pins.governance_app_id, ACTIONS}) == 3
+            and pins.app_id not in {item.app_id for item in reviewers if item is not None}
+            and pins.installation_id
+            not in {item.installation_id for item in reviewers if item is not None}
+            and pins.app_id not in pins.destination_bypass_app_ids,
+            "ROUTINE_INTEGRATION_DISABLED",
+        )
 
 
 @dataclass(frozen=True)
@@ -99,13 +120,14 @@ class DraftReference:
 class ProtectedIntegration:
     """One reconciliation pass under an independently installed, revocable guard."""
 
-    def __init__(self, publication, scope, *, installation_guard):
+    def __init__(self, publication, scope, *, installation_guard, merge_adapters=None):
         self.service = publication
         self.app = publication.native.app
         self.auth = self.app.state.operating_authorization
         self.leases = self.auth.leases
         self.scope = scope
         self.guard = installation_guard
+        self.merge_adapters = merge_adapters
         self.journal = PublicationJournal(publication)
 
     def authorized(self, session, ref):
@@ -314,7 +336,14 @@ class ProtectedIntegration:
             prior = self.auth.linked_event(session, approved, kind)
             if before_send:
                 require(
-                    kind == READY_CLAIM
+                    (
+                        kind == READY_CLAIM
+                        or (
+                            kind == MERGE_CLAIM
+                            and self.scope.automatic is not None
+                            and "automatic" in evidence
+                        )
+                    )
                     and prior is not None
                     and prior.event_session_id == self.auth.system(session).event_session_id,
                     "ROUTINE_RELEASE_RECORD_INVALID",
@@ -322,6 +351,7 @@ class ProtectedIntegration:
             else:
                 require(prior is None, "ROUTINE_RELEASE_CLAIMED")
             if kind in {READY_CLAIM, READY_CONFIRMED, MERGE_CLAIM}:
+                require(not admission_closed(session), "ROUTINE_MAINTENANCE_ACTIVE")
                 require(snapshot is not None, "ROUTINE_HANDOFF_REQUIRED")
                 actor = self.app.state.agent_runtime_service.authenticate_actor(
                     approved.policy.runtime_actor_id
@@ -400,6 +430,14 @@ class ProtectedIntegration:
         require(datetime.now(UTC) >= datetime.fromisoformat(value["retry_at"]), "ROUTINE_DEFERRED")
         return value["attempt"]
 
+    def governance_check(self, ref, independent_reader):
+        """Run under the separate check producer's identity after native validation."""
+        snapshot, validation = self._publication(ref, independent_reader)
+        subject = governance_subject(independent_reader, snapshot.pr_number)
+        return prepare_routine_check(
+            independent_reader, self.scope, subject, validation.intent.plan.code_state
+        )
+
     def _defer(self, ref, error, attempts):
         delay = max(min(60 * 2 ** min(attempts, 6), 3600), getattr(error, "retry_after_seconds", 0))
         with self.leases._write() as session:
@@ -433,12 +471,49 @@ class ProtectedIntegration:
             if claim:
                 self._require_ready(session, ref, approval, pending, merge=claim)
 
-        reader = GitHubReader(
-            self.service.target,
-            StableCredential(WindowsCredentialBroker("Jarvis/GitHub/routine-integration")),
-        )
+        stack = ExitStack()
         try:
-            engine = RoutineIntegrator(reader, self.scope)
+            target, pins = self.service.target, self.scope.automatic
+            if pins is None:
+                credential = StableCredential(
+                    WindowsCredentialBroker("Jarvis/GitHub/routine-integration")
+                )
+                engine_kwargs = {}
+            else:
+                adapters = self.merge_adapters
+                require(
+                    type(adapters) is MergeAdapters
+                    and callable(adapters.signing_key)
+                    and callable(adapters.ruleset_readback),
+                    "ROUTINE_APP_INSTALLATION_REQUIRED",
+                )
+                credential = stack.enter_context(
+                    installation_credential(target, pins, adapters.signing_key)
+                )
+
+                def merge_transport(number, head, before_send):
+                    # The merge credential cannot change the PR's destination or
+                    # create approval/check evidence. Mint after the durable claim.
+                    with installation_credential(
+                        target, pins, adapters.signing_key, merge=True
+                    ) as merge_credential:
+                        transport = GitHubReader(target, merge_credential)
+                        try:
+                            return transport._request(
+                                "PUT",
+                                f"/repos/{target.owner}/{target.name}/pulls/{number}/merge",
+                                before_send=before_send,
+                                body={"sha": head, "merge_method": "merge"},
+                            )
+                        finally:
+                            transport.close()
+
+                engine_kwargs = dict(
+                    readback=adapters.ruleset_readback, merge_transport=merge_transport
+                )
+            reader = GitHubReader(target, credential)
+            stack.callback(reader.close)
+            engine = RoutineIntegrator(reader, self.scope, **engine_kwargs)
             snapshot, validation = self._publication(ref, reader)
             code = validation.intent.plan.code_state
 
@@ -470,7 +545,12 @@ class ProtectedIntegration:
                     and pending["head"] == code.head_sha
                     and pending["base"] == code.base_sha
                 )
-                _strict(reader)
+                protection = engine.strict()
+                if "automatic" in pending:
+                    require(
+                        protection == pending["automatic"]["rules_sha256"],
+                        "ROUTINE_PROTECTION_CHANGED",
+                    )
                 result = engine.reconcile(pending, snapshot.plan.branch)
             else:
                 result = engine.advance(
@@ -497,4 +577,4 @@ class ProtectedIntegration:
             self._defer(ref, error, attempts)
             raise
         finally:
-            reader.close()
+            stack.close()

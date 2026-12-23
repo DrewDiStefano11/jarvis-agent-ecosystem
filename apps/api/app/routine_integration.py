@@ -3,6 +3,7 @@
 import base64
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from hashlib import sha1, sha256
 
 from app.core.errors import DomainError
@@ -11,6 +12,14 @@ from app.github_publication.readiness import assess
 from app.github_publication.reviewer_app import ReviewerApp
 from app.models.development_validation import FileChange
 from app.routine_changes import Change, Risk, classify, routine_path
+from app.routine_merge_authority import (
+    GOVERNANCE_CHECK,
+    GovernanceSubject,
+    MergeAppPins,
+    check_payload,
+    owner_acceptance_check,
+    verify_rules,
+)
 
 ACTIONS = 15368
 CI_JOBS = frozenset(
@@ -37,6 +46,7 @@ class IntegrationScope:
     workflow_id: int
     integrator_id: int
     second_reviewer: ReviewerApp | None = None
+    automatic: MergeAppPins | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +108,64 @@ def _blob(reader, entry):
     return raw
 
 
+def governance_subject(reader, number):
+    """Read the exact prospective tree for the independently installed check producer."""
+    reader.repository()
+    pr = reader.pull_request(number)
+    require(
+        reader.target.base_branch == "main"
+        and pr["number"] == number
+        and pr["state"] == "open"
+        and pr["draft"] is False
+        and pr["merged"] is False
+        and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == reader.target.repository_id
+        and pr["base"]["ref"] == "main"
+        and pr["base"]["sha"] == reader.base_ref(),
+        "ROUTINE_GOVERNANCE_CHECK_REQUIRED",
+    )
+    base, head = _sha(pr["base"]["sha"]), _sha(pr["head"]["sha"])
+    preview = _sha(pr["merge_commit_sha"])
+    return GovernanceSubject(
+        repository_id=reader.target.repository_id,
+        pr=number,
+        destination="refs/heads/main",
+        base=base,
+        head=head,
+        merge_commit=preview,
+        tree=_tree(reader, preview, [base, head]),
+    )
+
+
+def prepare_owner_check(reader, number, approval, owner_key, *, revoked):
+    """Protected check producer for changes outside automatic integration scope."""
+    subject = governance_subject(reader, number)
+    return owner_acceptance_check(
+        approval, owner_key, subject, now=datetime.now(UTC), revoked=revoked
+    )
+
+
+def prepare_routine_check(reader, scope, subject, code):
+    """Independently reconstruct the low-risk path, checks and review on the check host."""
+    require(scope.automatic is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
+    pr = reader.pull_request(subject.pr)
+    require(
+        subject == governance_subject(reader, subject.pr)
+        and subject.base == code.base_sha
+        and subject.head == code.head_sha
+        and code.repository_identity
+        == f"github.com/{reader.target.owner}/{reader.target.name}".lower()
+        and pr["user"]["id"] in scope.publisher_ids
+        and reader.target.branch(pr["head"]["ref"])
+        and re.fullmatch(r"codex/jarvis-[a-f0-9]{32}", pr["head"]["ref"]),
+        "ROUTINE_GOVERNANCE_CHECK_REQUIRED",
+    )
+    _, tree, risk = _changes(reader, code, scope.allowed_paths)
+    require(risk == Risk.LOW and tree == subject.tree, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
+    _ci(reader, scope, subject.pr, pr["head"]["ref"], code)
+    _reviews(reader, scope, subject.pr, code, risk)
+    return check_payload(subject, "routine-low")
+
+
 def _changes(reader, code, allowed):
     before = _inventory(reader, _tree(reader, code.base_sha))
     head_tree = _tree(reader, code.head_sha, [code.base_sha])
@@ -130,7 +198,7 @@ def _changes(reader, code, allowed):
     return changes, head_tree, risk
 
 
-def _strict(reader):
+def _strict(reader, *, automatic=None, readback=None):
     # Effective rules describe what applies to the branch, but omit who may
     # bypass them. Accept only rulesets whose explicit exemption list is empty.
     base = reader.base_details()
@@ -138,10 +206,13 @@ def _strict(reader):
         base["protected"] is True and base["classic_disabled"] is True,
         "ROUTINE_PROTECTION_UNVERIFIED",
     )
-    rules = reader.rules()
+    if automatic is not None:
+        rules, protection_digest = verify_rules(reader, automatic, readback(), datetime.now(UTC))
+    else:
+        rules, protection_digest = reader.rules(), None
     sources = {rule["ruleset_id"] for rule in rules}
     require(sources and len(sources) <= 32, "ROUTINE_PROTECTION_UNVERIFIED")
-    for source in sorted(sources):
+    for source in [] if automatic is not None else sorted(sources):
         require(type(source) is int and source > 0, "ROUTINE_PROTECTION_UNVERIFIED")
         policy = reader.ruleset(source)
         require(
@@ -151,9 +222,15 @@ def _strict(reader):
             and policy.get("bypass_actors") == [],
             "ROUTINE_PROTECTION_UNVERIFIED",
         )
+    verify_main_rules(rules, governance_app_id=automatic.governance_app_id if automatic else None)
+    return protection_digest
+
+
+def verify_main_rules(rules, *, governance_app_id):
     contexts = set()
     strict = False
     review = False
+    governance = False
     for rule in rules:
         params = rule.get("parameters") or {}
         if rule["type"] == "required_status_checks":
@@ -163,6 +240,12 @@ def _strict(reader):
                 for item in params["required_status_checks"]
                 if item.get("integration_id") == ACTIONS
             )
+            if governance_app_id is not None:
+                governance |= any(
+                    item["context"] == GOVERNANCE_CHECK
+                    and item.get("integration_id") == governance_app_id
+                    for item in params["required_status_checks"]
+                )
         if rule["type"] == "pull_request":
             review |= (
                 params.get("required_approving_review_count", 0) >= 1
@@ -170,6 +253,12 @@ def _strict(reader):
                 and params.get("required_review_thread_resolution") is True
             )
     require(strict and review and CI_JOBS <= contexts, "ROUTINE_STRICT_BASE_REQUIRED")
+    if governance_app_id is not None:
+        require(governance, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
+        require(
+            {"deletion", "non_fast_forward"} <= {rule["type"] for rule in rules},
+            "ROUTINE_STRICT_BASE_REQUIRED",
+        )
 
 
 def _ci(reader, scope, number, branch, code, *, merged=None):
@@ -263,9 +352,43 @@ def confirmed_reviews(target, scope, number, code, risk, reviews):
 class RoutineIntegrator:
     """One externally triggered step with protected validation and durable effect claims."""
 
-    def __init__(self, reader, scope):
+    def __init__(self, reader, scope, *, readback=None, merge_transport=None):
         self.reader = reader
         self.scope = scope
+        self.readback = readback
+        self.merge_transport = merge_transport
+
+    def strict(self):
+        return _strict(self.reader, automatic=self.scope.automatic, readback=self.readback)
+
+    def governance(self, number, code, tree, preview):
+        subject = GovernanceSubject(
+            repository_id=self.reader.target.repository_id,
+            pr=number,
+            destination="refs/heads/main",
+            base=code.base_sha,
+            head=code.head_sha,
+            merge_commit=preview,
+            tree=tree,
+        )
+        checks = [
+            item
+            for item in self.reader.checks(preview)
+            if item["name"] == GOVERNANCE_CHECK
+            and item["app"]["id"] == self.scope.automatic.governance_app_id
+        ]
+        require(len(checks) == 1, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
+        check = checks[0]
+        require(
+            type(check["id"]) is int
+            and check["id"] > 0
+            and check["head_sha"] == preview
+            and check["external_id"] == subject.external_id("routine-low")
+            and check["status"] == "completed"
+            and check["conclusion"] == "success",
+            "ROUTINE_GOVERNANCE_CHECK_REQUIRED",
+        )
+        return check["id"]
 
     def _current(self, number, branch, code):
         reader = self.reader
@@ -276,12 +399,17 @@ class RoutineIntegrator:
             and target.branch(branch) == branch
             and code.repository_identity == f"github.com/{target.owner}/{target.name}".lower()
             and self.scope.integrator_id not in self.scope.publisher_ids
-            and reader._request("GET", "/user")["id"] == self.scope.integrator_id
+            and (
+                self.scope.automatic is not None
+                or reader._request("GET", "/user")["id"] == self.scope.integrator_id
+            )
         )
         repo = reader.repository()
         require(
-            repo["permissions"]["admin"] is False
-            and repo["permissions"]["push"] is True
+            (
+                self.scope.automatic is not None
+                or (repo["permissions"]["admin"] is False and repo["permissions"]["push"] is True)
+            )
             and repo["delete_branch_on_merge"] is False
             and repo["allow_merge_commit"] is True
         )
@@ -337,6 +465,17 @@ class RoutineIntegrator:
                 publisher_ids=(*scope.publisher_ids, scope.integrator_id),
             )
             require(observed.head_sha == code.head_sha and observed.draft == pr["draft"])
+            if scope.automatic is not None:
+                # The governance check is issued only on the prospective merge commit.
+                observed = observed.model_copy(
+                    update={
+                        "required_checks": tuple(
+                            check
+                            for check in observed.required_checks
+                            if check.context != GOVERNANCE_CHECK
+                        )
+                    }
+                )
             blockers = set(assess(observed).blockers)
             if pr["draft"]:
                 blockers -= {
@@ -362,7 +501,7 @@ class RoutineIntegrator:
         )
         if pr["draft"]:
             require(pr["mergeable_state"] == "draft" and revalidate() == code)
-            _strict(reader)
+            self.strict()
             require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
             final = self._current(number, branch, code)
             require(final == pr and _tree(reader, final["merge_commit_sha"], parents) == tree)
@@ -394,10 +533,10 @@ class RoutineIntegrator:
             )
             claim("ready_confirmed", {**evidence, "ready_claim_id": request_id})
             return Result("ready_for_review", tree, risk)
-        _strict(reader)
+        protection = self.strict()
         evidence["review_ids"] = _reviews(reader, scope, number, code, risk)
         require(revalidate() == code)
-        _strict(reader)
+        require(self.strict() == protection, "ROUTINE_PROTECTION_CHANGED")
         require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
         reviews = reader.reviews(number)
         require(
@@ -413,13 +552,43 @@ class RoutineIntegrator:
             and final["node_id"] == evidence["node_id"]
             and final["merge_commit_sha"] == pr["merge_commit_sha"]
         )
+        if scope.automatic is not None:
+            require(callable(self.merge_transport), "ROUTINE_APP_TOKEN_REQUIRED")
+            evidence["automatic"] = {
+                "rules_sha256": protection,
+                "governance_check_id": self.governance(number, code, tree, pr["merge_commit_sha"]),
+                "app_id": scope.automatic.app_id,
+                "installation_id": scope.automatic.installation_id,
+                "canary_sha256": scope.automatic.canary_sha256,
+            }
         require(
             claim("merge", evidence, reviews=reviews) == readiness_identity(evidence),
             "ROUTINE_READINESS_REQUIRED",
         )
-        # GitHub's PR merge endpoints cannot atomically assert the destination.
-        # This claim records evidence for a later read-only reconciliation.
-        return Result("awaiting_protected_merge", tree, risk)
+        if scope.automatic is None:
+            return Result("awaiting_protected_merge", tree, risk)
+
+        def before_send():
+            require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
+            require(
+                self.governance(number, code, tree, pr["merge_commit_sha"])
+                == evidence["automatic"]["governance_check_id"],
+                "ROUTINE_GOVERNANCE_CHECK_CHANGED",
+            )
+            current_reviews = reader.reviews(number)
+            require(
+                confirmed_reviews(reader.target, scope, number, code, risk, current_reviews)
+                == evidence["review_ids"],
+                "ROUTINE_REVIEWS_CHANGED",
+            )
+            require(self.strict() == protection, "ROUTINE_PROTECTION_CHANGED")
+            claim("merge", evidence, reviews=current_reviews, before_send=True)
+
+        response = self.merge_transport(number, code.head_sha, before_send)
+        require(response["merged"] is True, "ROUTINE_MERGE_UNCONFIRMED")
+        merged = self.reconcile(evidence, branch)
+        require(merged.commit == response["sha"], "ROUTINE_POST_MERGE_MISMATCH")
+        return merged
 
     def validate_release(self, evidence, branch, code, result):
         """Read-only, after the ordinary merge. Require the exact push suite on main."""
@@ -468,6 +637,19 @@ class RoutineIntegrator:
                 risk == Risk.LOW
                 and current["merged"] is True
                 and current["merged_by"]["id"] == self.scope.integrator_id
+                and (
+                    "automatic" not in evidence
+                    or (
+                        self.scope.automatic is not None
+                        and current["merged_by"]["type"] == "Bot"
+                        and current["merged_by"]["login"] == self.scope.automatic.slug + "[bot]"
+                        and evidence["automatic"]["app_id"] == self.scope.automatic.app_id
+                        and evidence["automatic"]["installation_id"]
+                        == self.scope.automatic.installation_id
+                        and evidence["automatic"]["canary_sha256"]
+                        == self.scope.automatic.canary_sha256
+                    )
+                )
                 and current["number"] == evidence["pr"]
                 and current["node_id"] == evidence["node_id"]
                 and evidence["integrator_id"] == self.scope.integrator_id

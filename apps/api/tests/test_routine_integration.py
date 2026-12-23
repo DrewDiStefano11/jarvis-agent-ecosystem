@@ -628,6 +628,241 @@ def test_pr_retargeted_at_claim_cannot_trigger_a_remote_write_or_release(protect
     assert [e[0] for e in repo.events] == ["POST"]
 
 
+@pytest.fixture
+def unattended(protected, repo, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.routine_merge_authority import (
+        CANARY_CASES,
+        GOVERNANCE_CHECK,
+        GitHubCanary,
+        GovernanceSubject,
+        MergeAdapters,
+        MergeAppPins,
+        certify_github_canary,
+        seal_ruleset_readback,
+    )
+    from app.self_build.policy import digest
+
+    key = Ed25519PrivateKey.generate()
+    canary = GitHubCanary(
+        repository_id=2,
+        app_id=203,
+        destination_ruleset_id=43,
+        pr=2,
+        approved_head=HEAD,
+        denied_head=HEAD,
+        denied_destination="refs/heads/codex/future",
+        main_before_denial=BASE,
+        main_after_denial=BASE,
+        alternate_before_denial=BASE,
+        alternate_after_denial=BASE,
+        final_main=MERGED,
+        merge_commit=MERGED,
+        github_evidence={case: str(i) for i, case in enumerate(sorted(CANARY_CASES), 1)},
+    )
+    pins = MergeAppPins(
+        app_id=203,
+        installation_id=204,
+        bot_id=repo.scope.integrator_id,
+        owner_id=201,
+        slug="routine-integration",
+        destination_ruleset_id=43,
+        governance_app_id=210,
+        rules_verifier_key=key.public_key().public_bytes_raw().hex(),
+        canary_sha256=digest(canary.model_dump(mode="json")),
+    )
+    repo.scope = replace(repo.scope, automatic=pins)
+    protected.host.scope = repo.scope
+    original_rules = repo.rules
+
+    def rules():
+        items = original_rules()
+        items[1]["parameters"]["required_status_checks"].append(
+            {"context": GOVERNANCE_CHECK, "integration_id": pins.governance_app_id}
+        )
+        items.extend({"type": name, "ruleset_id": 42} for name in ("deletion", "non_fast_forward"))
+        return items
+
+    repo.rules = rules
+    repo.ruleset = lambda identifier: dict(
+        id=identifier,
+        target="branch",
+        enforcement="active",
+        bypass_actors=[],
+        conditions={
+            "ref_name": {
+                "include": ["~ALL" if identifier == 43 else "refs/heads/main"],
+                "exclude": ["refs/heads/main"] if identifier == 43 else [],
+            }
+        },
+        rules=(
+            [{"type": "update", "parameters": {"update_allows_fetch_and_merge": False}}]
+            if identifier == 43
+            else [
+                {key: val for key, val in rule.items() if key != "ruleset_id"} for rule in rules()
+            ]
+        ),
+    )
+    canary_pr = dict(
+        merged=True,
+        merge_commit_sha=MERGED,
+        merged_by={"id": 11, "type": "Bot", "login": "routine-integration[bot]"},
+        base={"ref": "main", "repo": {"id": 2}},
+        head={"sha": HEAD, "repo": {"id": 2}},
+    )
+    denial = dict(
+        repository_id=2,
+        actor_id=11,
+        ref=canary.denied_destination,
+        before_sha=BASE,
+        result="fail",
+        rule_evaluations=[
+            dict(
+                rule_source={"id": 43},
+                rule_type="update",
+                enforcement="active",
+                result="fail",
+            )
+        ],
+    )
+    responses = {
+        "/rulesets/rule-suites/"
+        + canary.github_evidence["retarget_denied_with_both_refs_unchanged"]: denial,
+        "/git/commits/" + MERGED: {"sha": MERGED, "parents": [{"sha": BASE}, {"sha": HEAD}]},
+        "/branches/codex%2Ffuture": {"commit": {"sha": BASE}},
+    }
+    canary_reader = SimpleNamespace(
+        target=SimpleNamespace(repository_id=2, base_branch="main"),
+        ruleset=repo.ruleset,
+        rules=repo.rules,
+        base_details=repo.base_details,
+        _get=responses.__getitem__,
+        repository=lambda: {"id": 2, "owner": {"id": 201}},
+        pull_request=lambda _: canary_pr,
+        base_ref=lambda: MERGED,
+    )
+    certified = certify_github_canary(canary_reader, repo.target, pins, canary, key)
+    subject = GovernanceSubject(
+        repository_id=1,
+        pr=12,
+        destination="refs/heads/main",
+        base=BASE,
+        head=HEAD,
+        merge_commit=TRIAL,
+        tree=T1,
+    )
+    eligibility = dict(
+        id=99,
+        name=GOVERNANCE_CHECK,
+        app={"id": 210},
+        head_sha=TRIAL,
+        status="completed",
+        conclusion="success",
+        check_suite={"id": 42},
+        external_id=subject.external_id("routine-low"),
+    )
+    original = repo._request
+    repo.mint_attempts = []
+
+    @contextmanager
+    def token(_target, _pins, _key, *, merge=False):
+        repo.mint_attempts.append(merge)
+        yield None
+
+    def request(method, path, **kwargs):
+        if method != "PUT":
+            return original(method, path, **kwargs)
+        assert path == "/repos/operator/repository/pulls/12/merge"
+        assert kwargs["body"] == {"sha": HEAD, "merge_method": "merge"}
+        kwargs["before_send"]()
+        repo.events.append(("PUT", path))
+        repo.protected_merge()
+        repo.pr["merged_by"].update(type="Bot", login="routine-integration[bot]")
+        return {"merged": True, "sha": MERGED}
+
+    monkeypatch.setattr(protected.integration, "installation_credential", token)
+    repo._request = request
+    protected.host.merge_adapters = MergeAdapters(
+        signing_key=lambda: None,
+        ruleset_readback=lambda: seal_ruleset_readback(repo, pins, certified, key),
+    )
+    repo.pr.update(draft=True, mergeable_state="draft")
+    assert protected.host.advance(protected.ref).state == "ready_for_review"
+    repo.pr.update(mergeable_state="clean")
+    repo.check_runs.append(eligibility)
+    return protected
+
+
+def test_automatic_request_requires_durable_rule_ci_review_and_app_evidence(unattended, repo):
+    p = unattended
+    assert p.host.advance(p.ref).commit == MERGED
+    claim = p.host.evidence(p.event(p.integration.MERGE_CLAIM), p.ref)
+    assert claim["automatic"]["governance_check_id"] == 99
+    assert claim["automatic"]["installation_id"] == 204 and claim["review_ids"]
+    assert p.event(p.integration.MERGED)
+    assert [event[0] for event in repo.events] == ["POST", "PUT"]
+    assert repo.mint_attempts == [False, False, True]
+
+
+@pytest.mark.parametrize(
+    "fault", ["unsigned", "no_update_fence", "exempt_app", "no_owner_gate", "high"]
+)
+def test_automatic_merge_refuses_missing_or_unsuitable_evidence(unattended, repo, fault):
+    p = unattended
+    original = repo.ruleset
+    if fault == "unsigned":
+        p.host.merge_adapters = replace(p.host.merge_adapters, ruleset_readback=lambda: None)
+    if fault == "no_update_fence":
+        repo.ruleset = lambda identifier: (
+            {**original(identifier), "rules": []} if identifier == 43 else original(identifier)
+        )
+    if fault == "exempt_app":
+        repo.ruleset = lambda identifier: (
+            {
+                **original(identifier),
+                "bypass_actors": [
+                    {"actor_type": "Integration", "actor_id": 203, "bypass_mode": "always"}
+                ],
+            }
+            if identifier == 43
+            else original(identifier)
+        )
+    if fault == "no_owner_gate":
+        repo.check_runs.pop()
+    if fault == "high":
+        repo.files("apps/api/app/operational_authorization.py")
+    with pytest.raises(DomainError):
+        p.host.advance(p.ref)
+    assert p.event(p.integration.MERGE_CLAIM) is None
+    assert True not in repo.mint_attempts
+    assert [event[0] for event in repo.events] == ["POST"]
+
+
+def test_automatic_claim_is_never_replayed_after_local_rejection(unattended, repo):
+    p = unattended
+    send = repo._request
+
+    def reject(method, path, **kwargs):
+        if method == "PUT":
+            p.cancel()
+        return send(method, path, **kwargs)
+
+    repo._request = reject
+    with pytest.raises(DomainError) as blocked:
+        p.host.advance(p.ref)
+    assert blocked.value.code == "ROUTINE_HANDOFF_REQUIRED"
+    assert p.event(p.integration.MERGE_CLAIM)
+    p.host._due = lambda *_: 1
+    with pytest.raises(DomainError):
+        p.host.advance(p.ref)
+    assert repo.mint_attempts.count(True) == 1
+    assert [event[0] for event in repo.events] == ["POST"]
+
+
 @pytest.mark.parametrize("actor", [None, "RepositoryRole", "Team", "Integration", "DeployKey"])
 def test_missing_or_exempt_ruleset_cannot_authorize_an_effect(repo, actor):
     ruleset = repo.ruleset(42)
