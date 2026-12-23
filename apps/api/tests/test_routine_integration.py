@@ -86,6 +86,7 @@ class Provider:
         )
         self.live = BASE
         self.protected = True
+        self.ruleset_only = False
         self.strict = True
         self.events = []
         self.claims = []
@@ -158,7 +159,7 @@ class Provider:
         )
 
     def base_details(self):
-        return dict(protected=self.protected, sha=self.live)
+        return dict(protected=self.protected, sha=self.live, classic_disabled=self.ruleset_only)
 
     def base_ref(self):
         return self.live
@@ -189,6 +190,8 @@ class Provider:
         ]
 
     def protection(self):
+        if self.ruleset_only:
+            raise DomainError("GITHUB_ACCESS_DENIED", "GitHub repository access denied.", 403)
         return {}
 
     def checks(self, sha):
@@ -585,7 +588,9 @@ def test_credential_resolution_after_claim_cannot_outlive_authority(
         reader.close()
 
 
-def test_exact_low_risk_pr_uses_one_review_normal_merge_and_postmerge_tree(repo):
+@pytest.mark.parametrize("ruleset_only", [False, True])
+def test_exact_low_risk_pr_uses_one_review_normal_merge_and_postmerge_tree(repo, ruleset_only):
+    repo.ruleset_only = ruleset_only
     repo.bot_reviews.pop()
     result = repo.advance()
     assert result.state == "merged" and result.commit == MERGED and result.tree == T1
@@ -593,7 +598,9 @@ def test_exact_low_risk_pr_uses_one_review_normal_merge_and_postmerge_tree(repo)
     assert len(repo.events) == 1
 
 
-def test_routine_draft_is_made_ready_separately_from_integration(repo):
+@pytest.mark.parametrize("ruleset_only", [False, True])
+def test_routine_draft_is_made_ready_separately_from_integration(repo, ruleset_only):
+    repo.ruleset_only = ruleset_only
     repo.pr.update(draft=True, mergeable_state="draft")
     repo.bot_reviews.clear()
     result = repo.advance()

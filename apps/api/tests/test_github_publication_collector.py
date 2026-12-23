@@ -39,6 +39,9 @@ PROTECTION = dict(
     required_status_checks=dict(checks=[dict(context="backend", app_id=42)], contexts=["backend"]),
     required_pull_request_reviews=dict(required_approving_review_count=1),
 )
+CLASSIC_DISABLED = dict(
+    enabled=False, required_status_checks=dict(enforcement_level="off", contexts=[], checks=[])
+)
 
 
 class Broker:
@@ -56,7 +59,7 @@ def client(
     rules=None,
     final=None,
     graph=None,
-    classic=None,
+    branch_protection=None,
     live_base=OLD,
     target=TARGET,
     reviewer_permission="write",
@@ -67,9 +70,10 @@ def client(
     def handle(request):
         nonlocal pr_calls
         assert request.url.host == "api.github.com"
+        assert request.headers["Authorization"] == "Bearer fixture-only-never-real-acceptance"
         path = request.url.path
         if path == "/repos/operator/repository":
-            payload = dict(id=1, full_name="operator/repository")
+            payload = dict(id=1, full_name="operator/repository", permissions=dict(admin=False))
         elif path.endswith("/pulls/12"):
             pr_calls += 1
             payload = final if final is not None and pr_calls > 1 else PR
@@ -81,6 +85,8 @@ def client(
             payload = protection if protection is not None else PROTECTION
         elif path == "/repos/operator/repository/branches/main":
             payload = dict(name="main", commit=dict(sha=live_base), protected=protected)
+            if branch_protection is not None:
+                payload["protection"] = branch_protection
         elif "/rules/branches/" in path:
             payload = rules or []
         elif path.endswith("/check-runs"):
@@ -93,10 +99,6 @@ def client(
             payload = dict(permission=reviewer_permission, user=dict(id=11, login="reviewer"))
         elif path == "/graphql":
             variables = json.loads(request.content)["variables"]
-            if "ref" in variables:
-                assert variables == dict(owner="operator", name="repository", ref="refs/heads/main")
-                assert classic is not None
-                return httpx.Response(200, json=classic)
             assert variables["owner"] == "operator" and variables["number"] == 12
             payload = (
                 graph
@@ -325,64 +327,66 @@ def test_distinct_publisher_approval_cannot_count_as_independent_review():
     assert assess(observed(publisher_ids=(10, 12))).ready_for_manual_merge
 
 
-def classic_absence():
-    return dict(
-        data=dict(
-            repository=dict(
-                databaseId=1,
-                viewerPermission="ADMIN",
-                ref=dict(name="main", target=dict(oid=OLD), branchProtectionRule=None),
-                branchProtectionRules=dict(totalCount=0, nodes=[]),
-            )
-        )
-    )
-
-
-def test_ruleset_only_protection_still_enforces_operator_and_repository_checks():
+@pytest.mark.parametrize("protection", ["absent", "denied"])
+def test_ruleset_only_protection_still_enforces_operator_and_repository_checks(protection):
     rules = [
         dict(
             type="required_status_checks",
             parameters=dict(required_status_checks=[dict(context="frontend", integration_id=42)]),
         )
     ]
-    result = assess(
-        observed(protection="absent", rules=rules, classic=classic_absence(), checks=[], reviews=[])
-    )
+    policy = dict(protection=protection, rules=rules, branch_protection=CLASSIC_DISABLED)
+    result = assess(observed(**policy, checks=[], reviews=[]))
     assert "protection_unknown" not in result.blockers
     assert "required_check_unconfirmed:backend" in result.blockers
     assert "required_check_unconfirmed:frontend" in result.blockers
     assert "independent_review_missing" in result.blockers
-    for protection, base in (("denied", OLD), ("absent", HEAD)):
-        assert (
-            "protection_unknown"
-            in assess(observed(protection=protection, rules=rules, live_base=base)).blockers
-        )
+    frontend = dict(CHECK, id=2, name="frontend")
+    assert assess(observed(**policy, checks=[CHECK, frontend])).ready_for_manual_merge
+    assert (
+        "required_check_unconfirmed:frontend"
+        in assess(observed(**policy, checks=[CHECK, dict(frontend, app=dict(id=43))])).blockers
+    )
+    assert "protection_unknown" in assess(observed(**policy, live_base=HEAD)).blockers
+
+
+def test_disabled_classic_protection_requires_rules_for_a_protected_base():
+    result = assess(observed(protection="absent", branch_protection=CLASSIC_DISABLED))
+    assert "protection_unknown" in result.blockers
 
 
 @pytest.mark.parametrize(
-    "path,value",
+    "branch_protection",
     [
-        ("errors", [{"message": "partial"}]),
-        ("data.repository.databaseId", True),
-        ("data.repository.databaseId", 2),
-        ("data.repository.viewerPermission", "READ"),
-        ("data.repository.ref.name", "other"),
-        ("data.repository.ref.target.oid", HEAD),
-        ("data.repository.ref.branchProtectionRule", {"id": "legacy"}),
-        ("data.repository.branchProtectionRules.totalCount", False),
-        ("data.repository.branchProtectionRules.totalCount", 1),
-        ("data.repository.branchProtectionRules.nodes", [{"id": "legacy"}]),
-        ("data.repository.ref", None),
+        None,
+        [],
+        dict(CLASSIC_DISABLED, enabled=True),
+        dict(CLASSIC_DISABLED, enabled=0),
+        dict(enabled=False),
+        dict(required_status_checks=CLASSIC_DISABLED["required_status_checks"]),
+        dict(enabled=False, required_status_checks=dict(enforcement_level="off", contexts=[])),
+        dict(
+            enabled=False,
+            required_status_checks=dict(enforcement_level="everyone", contexts=[], checks=[]),
+        ),
+        dict(
+            enabled=False,
+            required_status_checks=dict(enforcement_level="off", contexts=["legacy"], checks=[]),
+        ),
+        dict(
+            enabled=False,
+            required_status_checks=dict(
+                enforcement_level="off", contexts=[], checks=[dict(context="legacy")]
+            ),
+        ),
     ],
 )
-def test_ruleset_only_requires_complete_classic_absence(path, value):
-    payload = classic_absence()
-    obj = payload
-    *parents, leaf = path.split(".")
-    for key in parents:
-        obj = obj[key]
-    obj[leaf] = value
-    result = assess(observed(protection="absent", rules=[dict(type="deletion")], classic=payload))
+def test_ruleset_only_requires_complete_classic_absence(branch_protection):
+    result = assess(
+        observed(
+            protection="denied", rules=[dict(type="deletion")], branch_protection=branch_protection
+        )
+    )
     assert "protection_unknown" in result.blockers
     assert not result.ready_for_manual_merge
 

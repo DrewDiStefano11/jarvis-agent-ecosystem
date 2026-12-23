@@ -244,7 +244,20 @@ class GitHubReader:
             protected = payload["protected"]
             if type(protected) is not bool:
                 raise ValueError
-            return dict(sha=sha, protected=protected)
+            # The contents-readable branch endpoint distinguishes classic protection
+            # from the overall protected flag, which also includes active rulesets.
+            protection = payload.get("protection")
+            statuses = (
+                protection.get("required_status_checks") if isinstance(protection, dict) else None
+            )
+            classic_disabled = (
+                isinstance(statuses, dict)
+                and protection.get("enabled") is False
+                and statuses.get("enforcement_level") == "off"
+                and statuses.get("checks") == []
+                and statuses.get("contexts") == []
+            )
+            return dict(sha=sha, protected=protected, classic_disabled=classic_disabled)
         except (KeyError, TypeError, ValueError):
             raise DomainError(
                 "GITHUB_BASE_IDENTITY_INVALID", "GitHub base branch identity unavailable.", 502
@@ -274,45 +287,6 @@ class GitHubReader:
 
     def rules(self):
         return self._pages("/rules/branches/" + quote(self.target.base_branch, safe=""))
-
-    def confirms_no_classic_rules(self, base_sha):
-        """Positive GitHub evidence for repositories protected solely by rulesets."""
-        query = """query($owner:String!,$name:String!,$ref:String!){
-          repository(owner:$owner,name:$name){databaseId viewerPermission
-            ref(qualifiedName:$ref){name target{oid} branchProtectionRule{id}}
-            branchProtectionRules(first:1){totalCount nodes{id}}
-          }
-        }"""
-        payload = self._request(
-            "POST",
-            "/graphql",
-            body={
-                "query": query,
-                "variables": {
-                    "owner": self.target.owner,
-                    "name": self.target.name,
-                    "ref": "refs/heads/" + self.target.base_branch,
-                },
-            },
-        )
-        try:
-            repository = payload["data"]["repository"]
-            ref = repository["ref"]
-            rules = repository["branchProtectionRules"]
-            return (
-                "errors" not in payload
-                and type(repository["databaseId"]) is int
-                and repository["databaseId"] == self.target.repository_id
-                and repository["viewerPermission"] == "ADMIN"
-                and ref["name"] == self.target.base_branch
-                and ref["target"]["oid"] == base_sha
-                and ref["branchProtectionRule"] is None
-                and type(rules["totalCount"]) is int
-                and rules["totalCount"] == 0
-                and rules["nodes"] == []
-            )
-        except (KeyError, TypeError):
-            return False
 
     def review_threads(self, number):
         if type(number) is not int or number <= 0:
