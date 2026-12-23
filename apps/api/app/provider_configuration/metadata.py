@@ -13,17 +13,18 @@ import httpx
 from app.core.errors import DomainError
 from app.model_providers.contracts import validate_safe_identifier
 from app.model_providers.free_endpoints import MANUAL_ONLY_ENDPOINTS
+from app.models.ai_capacity import AIONLABS_SCREENING_MODEL, CLOUDFLARE_SCREENING_MODEL
 from app.models.provider_configuration import (
     HostedIntegration,
     OpenRouterDailyQuotaObservation,
     ProviderIntegrationView,
     ProviderMetadataView,
 )
+from app.provider_configuration.cloudflare_onboarding import probe_workers_ai
 from app.provider_configuration.owner_qualification import MODELS
 from app.provider_configuration.quota_account import (
     openrouter_free_quota,
     read_account_quota,
-    read_cloudflare_quota,
 )
 from app.provider_configuration.quota_observations import record_observations
 
@@ -62,7 +63,11 @@ _PUBLIC_CATALOGS = {
     "novita",
 }
 _AUTH_REQUIRED_CATALOGS = {"cohere", "mistral", "siliconflow", "hyperbolic"}
-_KEY_CHECK_ENDPOINTS = {"pollinations": "https://gen.pollinations.ai/account/key/usage"}
+_KEY_CHECK_ENDPOINTS = {
+    "pollinations": "https://gen.pollinations.ai/account/key/usage",
+    "novita": "https://api.novita.ai/openapi/v1/billing/balance/detail",
+    "kilo": "https://ai-gateway.kilo.ai/api/v1/profile",
+}
 _CATALOG_PAGINATION = {
     "cohere": ("next_page_token", "page_token"),
     "gemini": ("nextPageToken", "pageToken"),
@@ -97,26 +102,26 @@ def supported_integrations():
             inference_supported=identifier in {"groq", "gemini", "openrouter", "cloudflare"},
             credential_test_supported=supports_credential_test(identifier),
             manual_test_supported=identifier in {"groq", "gemini", "openrouter"}
-            or identifier in MANUAL_ONLY_ENDPOINTS,
+            or identifier in (MANUAL_ONLY_ENDPOINTS.keys() - {"aionlabs"}),
         )
         for identifier in HostedIntegration
     ]
 
 
 def supports_catalog(integration):
-    return integration in _CATALOG_ENDPOINTS or integration == "openrouter"
+    return integration in _CATALOG_ENDPOINTS or integration in {"cloudflare", "openrouter"}
 
 
 def supports_metadata(integration):
-    return integration == "cloudflare" or supports_catalog(integration)
+    return supports_catalog(integration)
 
 
 def supports_credential_test(integration):
     return (
         integration in _AUTH_REQUIRED_CATALOGS
         or integration in _KEY_CHECK_ENDPOINTS
-        or integration in {"groq", "gemini", "openrouter"}
-    )
+        or integration in {"cloudflare", "groq", "gemini", "openrouter"}
+    ) and integration != "kilo"
 
 
 def _profile(service, actor, session, name, revision, expected_digest=None):
@@ -167,6 +172,23 @@ async def _metadata_response(
             return "provider_forbidden", None
         if response.status_code in {401, 403, 498}:
             return "authentication_failed", None
+        if response.status_code == 400 and response.request.url.host == "api.cloudflare.com":
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=8192):
+                if len(body) + len(chunk) > 8192:
+                    break
+                body.extend(chunk)
+            else:
+                try:
+                    for error in json.loads(body).get("errors", [])[:12]:
+                        if any(
+                            item.get("code") == 6111
+                            for item in [error, *error.get("error_chain", [])][:12]
+                        ):
+                            return "credential_malformed", None
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    pass
+            return "unavailable", None
         if response.status_code == 400 and google_key_header:
             # Inspect only Google's structured error reason. Never return the error body.
             body = bytearray()
@@ -270,6 +292,9 @@ async def _catalog(client, credential, endpoint, integration, *, recheck=None):
                     "generate_content",
                 }.intersection(action for action in methods if isinstance(action, str)):
                     continue
+            if integration in {"kilo", "openrouter"} and model.startswith("~"):
+                if re.fullmatch(r"~[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+", model):
+                    continue
             if not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,200}", model):
                 if integration in {"aihubmix", "cohere", "mistral", "novita"}:
                     continue
@@ -281,6 +306,8 @@ async def _catalog(client, credential, endpoint, integration, *, recheck=None):
             models.add(canonical)
         token = payload.get(page[0]) if page is not None else None
         if not token:
+            if records and not models and integration in {"kilo", "openrouter"}:
+                return "invalid_catalog", [], False
             return "catalog_confirmed", sorted(models), True
         if not isinstance(token, str) or len(token) > 512 or token in seen_tokens:
             return "invalid_catalog", [], False
@@ -322,8 +349,13 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
             "credential_authenticated": False if status == "authentication_failed" else None,
         }
     account = account.get("data")
-    if not isinstance(account, dict) or type(account.get("is_free_tier")) is not bool:
-        return {"state": "invalid_catalog"}
+    if (
+        not isinstance(account, dict)
+        or not account.keys()
+        & {"is_free_tier", "usage", "limit_remaining", "effective_budget", "budgets"}
+        or ("is_free_tier" in account and type(account["is_free_tier"]) is not bool)
+    ):
+        return {"state": "invalid_catalog", "diagnostic": "invalid_account_response"}
 
     usage = account.get("usage")
     result = {"state": "unavailable", "credential_authenticated": True}
@@ -391,7 +423,14 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
 
 
 async def probe_catalog(
-    integration, credential, selected_model, recheck, *, client=None, credential_test=False
+    integration,
+    credential,
+    selected_model,
+    recheck,
+    *,
+    client=None,
+    credential_test=False,
+    cloudflare_account_id=None,
 ):
     is_openrouter = integration == "openrouter"
     public_catalog = integration in _PUBLIC_CATALOGS
@@ -405,7 +444,16 @@ async def probe_catalog(
         async with asyncio.timeout(None if is_openrouter else _METADATA_TIMEOUT_SECONDS):
             recheck()
             try:
-                if is_openrouter:
+                if integration == "cloudflare":
+                    metadata = await probe_workers_ai(
+                        _metadata_response,
+                        client,
+                        credential,
+                        cloudflare_account_id,
+                        selected_model,
+                        recheck,
+                    )
+                elif is_openrouter:
                     metadata = await _openrouter_metadata(
                         client, credential, selected_model, recheck
                     )
@@ -413,8 +461,36 @@ async def probe_catalog(
                     key_status = None
                     key_endpoint = _KEY_CHECK_ENDPOINTS.get(integration)
                     if key_endpoint and credential:
-                        key_status, _ = await _metadata_response(client, credential, key_endpoint)
-                        if key_status != "ok":
+                        if integration == "kilo":
+                            try:
+                                async with asyncio.timeout(2):
+                                    key_status, profile = await _metadata_response(
+                                        client, credential, key_endpoint
+                                    )
+                                    if key_status == "ok" and not isinstance(
+                                        profile.get("account"), dict
+                                    ):
+                                        key_status = "unavailable"
+                            except (httpx.HTTPError, TimeoutError):
+                                key_status = "unavailable"
+                        else:
+                            key_status, profile = await _metadata_response(
+                                client,
+                                credential,
+                                key_endpoint,
+                                max_bytes=32768,
+                                json_content_type=integration == "novita",
+                            )
+                            if integration == "novita" and key_status == "ok":
+                                balance = profile.get("availableBalance")
+                                if not isinstance(balance, str) or not re.fullmatch(
+                                    r"-?[0-9]{1,18}", balance
+                                ):
+                                    return {
+                                        "state": "invalid_catalog",
+                                        "diagnostic": "invalid_account_response",
+                                    }
+                        if key_status != "ok" and integration != "kilo":
                             return {
                                 "state": key_status if key_status != "not_found" else "unavailable",
                                 "credential_authenticated": False
@@ -424,7 +500,9 @@ async def probe_catalog(
                             }
                     state, models, complete = await _catalog(
                         client,
-                        None if public_catalog else credential,
+                        None
+                        if public_catalog and not (integration == "kilo" and credential_test)
+                        else credential,
                         endpoint,
                         integration,
                         recheck=recheck,
@@ -442,16 +520,35 @@ async def probe_catalog(
                         _metadata_response, client, integration, credential, selected_model
                     )
                     recheck()
+                    displayed_models = models[:256]
+                    if (
+                        available
+                        and _catalog_model_id(integration, selected_model) not in displayed_models
+                    ):
+                        displayed_models = [
+                            *displayed_models[:255],
+                            _catalog_model_id(integration, selected_model),
+                        ]
                     metadata = {
                         "quota_observations": observations,
+                        **(
+                            {"diagnostic": "profile_access_unverified"}
+                            if integration == "kilo" and key_status != "ok"
+                            else {}
+                        ),
+                        **(
+                            {"diagnostic": "invalid_catalog_envelope"}
+                            if state == "invalid_catalog"
+                            else {}
+                        ),
                         "state": state,
                         "model_count": len(models) if state == "catalog_confirmed" else None,
                         "catalog_complete": complete if state == "catalog_confirmed" else None,
-                        "models": models[:256],
+                        "models": displayed_models,
                         "exact_model_available": available,
                         "credential_authenticated": (
                             False
-                            if not public_catalog
+                            if (not public_catalog or (integration == "kilo" and credential_test))
                             and state in {"authentication_failed", "provider_forbidden"}
                             else True
                             if key_status == "ok"
@@ -503,17 +600,23 @@ async def check_profile_metadata(
             and (not public_catalog or integration in _KEY_CHECK_ENDPOINTS)
             else None
         )
-        cloudflare_account = None
-        if (
-            integration == "cloudflare"
-            and configuration.allowance
-            and service.view(row, configuration).credential_evidence_matches
-        ):
-            cloudflare_account = configuration.allowance.account_id
+        cloudflare_account = configuration.cloudflare_account_id
+        if not cloudflare_account and integration == "cloudflare" and configuration.allowance:
+            if service.view(row, configuration).credential_evidence_matches:
+                cloudflare_account = configuration.allowance.account_id
         expected_digest = row.private_digest
         selected_model = configuration.selected_model
         if catalog_only:
-            selected_model = "" if integration == "openrouter" else MODELS.get(integration, "")
+            grants = getattr(service.app.state.standing_routes, "qualification_grants", {})
+            verified = grants.get(name)
+            if verified is not None and verified.integration == integration:
+                selected_model = next(iter(verified.models))
+            elif integration == "cloudflare":
+                selected_model = selected_model or CLOUDFLARE_SCREENING_MODEL
+            elif integration == "aionlabs":
+                selected_model = selected_model or AIONLABS_SCREENING_MODEL
+            elif integration != "novita":
+                selected_model = "" if integration == "openrouter" else MODELS.get(integration, "")
         service.app.state.task_leases._add_event(
             session,
             "model.provider.metadata_requested",
@@ -529,22 +632,18 @@ async def check_profile_metadata(
                 fence(session)
             _profile(service, actor, session, name, revision, expected_digest)
 
-    if integration == "cloudflare":
-        recheck()
-        observations = await read_cloudflare_quota(client, credential, cloudflare_account)
-        metadata = {
-            "state": "unavailable",
-            "quota_observations": observations,
-        }
-    else:
-        metadata = await probe_catalog(
-            integration,
-            credential,
-            selected_model,
-            recheck,
-            client=client,
-            credential_test=catalog_only,
-        )
+    metadata_options = (
+        {"cloudflare_account_id": cloudflare_account} if integration == "cloudflare" else {}
+    )
+    metadata = await probe_catalog(
+        integration,
+        credential,
+        selected_model,
+        recheck,
+        client=client,
+        credential_test=catalog_only,
+        **metadata_options,
+    )
     result = ProviderMetadataView(
         provider_name=name,
         profile_revision=revision,
@@ -562,7 +661,7 @@ async def check_profile_metadata(
                 name,
                 integration,
                 profile.credential_fingerprint,
-                None,
+                selected_model if integration == "novita" else None,
                 result.quota_observations,
             )
         service.app.state.task_leases._add_event(
@@ -577,6 +676,7 @@ async def check_profile_metadata(
                 "status": result.state,
                 "latencyMs": result.latency_ms,
                 "modelCount": len(result.models),
+                "diagnostic": result.diagnostic,
                 **(
                     {"openRouterDailyQuota": result.openrouter_daily_quota.model_dump(mode="json")}
                     if result.openrouter_daily_quota is not None

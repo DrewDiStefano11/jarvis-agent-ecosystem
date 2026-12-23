@@ -3,6 +3,7 @@ import re
 from app.models.ai_capacity import FreeAllowance, ManualOnlyAllowance
 
 MANUAL_ONLY_ENDPOINTS = {
+    "aionlabs": "https://api.aionlabs.ai/v1/",
     "kilo": "https://ai-gateway.kilo.ai/api/v1/",
     "typhoon": "https://api.opentyphoon.ai/v1/",
     "cohere": "https://api.cohere.ai/compatibility/v1/",

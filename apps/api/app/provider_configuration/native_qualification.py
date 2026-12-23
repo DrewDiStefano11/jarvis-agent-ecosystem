@@ -14,7 +14,12 @@ from app.model_evaluation.screening import score_screening_provider
 from app.model_evaluation.screening_cases import SCREENING_CASES
 from app.model_providers.errors import ModelProviderError
 from app.model_providers.free_capacity import bucket_key, window_key
-from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT, FreeAllowance
+from app.models.ai_capacity import (
+    GROQ_ONBOARDING_ACCOUNT,
+    AionLabsManualAllowance,
+    CloudflareQualificationAllowance,
+    FreeAllowance,
+)
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL, LiveScreeningPlan
 from app.provider_configuration.groq_repository import GroqRepository
 from app.provider_configuration.metadata import mistral_api_budget_reason
@@ -149,6 +154,7 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
 
 _QUALIFICATION_BLOCKERS = {
     "sambanova": "sambanova_free_account_unverified",
+    "aionlabs": "aionlabs_free_account_unverified",
     "siliconflow": "siliconflow_region_pricing_unverified",
     "hyperbolic": "hyperbolic_free_account_unverified",
     "cloudflare": "cloudflare_neuron_budget_required",
@@ -225,8 +231,33 @@ async def qualify_saved_provider(
     ):
         return {"status": "blocked", "reason": "qualification_host_disabled"}
     model = next(iter(grant.models))
-    if not (model in catalog.models or catalog.exact_model_available is True):
+    if model not in catalog.models:
         return {"status": "blocked", "reason": "approved_model_not_in_catalog", "model": model}
+    if isinstance(grant, CloudflareQualificationAllowance):
+        observed = GroqRepository.now()
+        if (
+            profile.cloudflare_account_id != grant.account_id.lower()
+            or catalog.cloudflare_account_id != profile.cloudflare_account_id
+            or not any(
+                entry.source == "provider"
+                and entry.unit == "neurons"
+                and entry.scope == "account"
+                and entry.remaining is not None
+                and entry.remaining >= 500 * len(SCREENING_CASES)
+                and entry.observed_at is not None
+                and observed - WINDOW <= entry.observed_at <= observed
+                and entry.resets_at is not None
+                and entry.resets_at > observed + timedelta(minutes=2)
+                for entry in catalog.quota_observations
+            )
+        ):
+            return {
+                "status": "blocked",
+                "reason": "cloudflare_neuron_budget_required",
+                "model": model,
+            }
+    if isinstance(grant, AionLabsManualAllowance) and grant.remaining_free_tokens < 8192:
+        return {"status": "blocked", "reason": "qualification_quota_unavailable", "model": model}
 
     def binding(session):
         authorize(session)

@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from app.model_evaluation.screening_cases import SCREENING_CASES, normalize_json_answer
 from app.provider_configuration.quota_observations import response_observations
 
@@ -136,3 +138,59 @@ def test_account_quota_parsers_distinguish_balances_and_missing_usage():
         9879,
         datetime(2026, 12, 24, tzinfo=UTC),
     )
+
+
+@pytest.mark.parametrize("integration", ["aionlabs", "cloudflare"])
+def test_new_qualification_routes_require_explicit_free_account_evidence(integration, monkeypatch):
+    import json
+
+    from app.core.config import Settings
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.provider_configuration.standing import approved_grants, qualification_grants
+
+    account = "a" * 32
+    scope, model, endpoint = {
+        "aionlabs": (
+            {"free_account_without_top_up": True, "remaining_free_tokens": 20_000},
+            "aion-labs/aion-3.5-mini",
+            "https://api.aionlabs.ai/v1/",
+        ),
+        "cloudflare": (
+            {"workers_free_plan": True, "no_gateway_credit_fallback": True},
+            "@cf/meta/llama-3.1-8b-instruct",
+            f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1/",
+        ),
+    }[integration]
+    allowance = {
+        "provider": integration,
+        "integration": integration,
+        "account_id": account,
+        "shared_bucket": "synthetic-screening",
+        "models": [model],
+        "credential_env": "FIXTURE_KEY",
+        "credential_fingerprint": "a" * 64,
+        "evidence_reference": "fixture://account",
+        "verified_at": "2026-12-23T18:00:00Z",
+        "valid_until": "2026-12-23T18:05:00Z",
+        "window_start": "2026-12-23T00:00:00Z",
+        "resets_at": "2026-12-24T00:00:00Z",
+        "remaining_requests": 5,
+        "nonbillable": True,
+        "automatic_recharge": False,
+        "credit_consumption": False,
+        "billing_enabled": False,
+    }
+
+    def settings(evidence):
+        monkeypatch.setenv("JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON", json.dumps([evidence]))
+        return Settings()
+
+    if integration == "cloudflare":
+        assert qualification_grants(settings(allowance)) == {}
+    else:
+        with pytest.raises(ValueError, match="invalid native qualification allowance"):
+            qualification_grants(settings(allowance))
+    verified = settings(allowance | scope)
+    grant = qualification_grants(verified)[integration]
+    assert compatible_endpoint(grant) == endpoint
+    assert not approved_grants(verified)

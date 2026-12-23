@@ -978,6 +978,8 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
                 )
             if request.url.path.endswith("/key"):
                 return httpx.Response(200, json={"data": {"is_free_tier": True}})
+            if request.url.path.startswith("/api/v1/model/"):
+                return httpx.Response(200, json={"data": {"id": model}})
             return httpx.Response(200, json={"data": [{"id": model}, {"id": "fixture/paid"}]})
         body = json.loads(request.content)
         assert body["model"] == model and "tools" not in body
@@ -1844,7 +1846,7 @@ def test_all_hosted_credentials_coexist_and_remain_ineligible(profile_app):
             {"data": [{"id": "vendor/model"}]},
             200,
             "catalog_confirmed",
-            None,
+            True,
         ),
         (
             "siliconflow",
@@ -1929,7 +1931,17 @@ async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
 
     def respond(request):
         assert request.method == "GET" and request.url.host == host
+        if integration == "kilo" and request.url.path == "/api/v1/profile":
+            assert request.headers["Authorization"] == f"Bearer {key}"
+            return httpx.Response(403, json={"error": "insufficient_scope"})
         if integration == "novita":
+            if request.url.path == "/openapi/v1/billing/balance/detail":
+                assert request.headers["Authorization"] == f"Bearer {key}"
+                assert request.headers["Content-Type"] == "application/json"
+                return httpx.Response(200, json={"availableBalance": "0"})
+            if request.url.path == "/openapi/v1/user/quota/list":
+                assert request.headers["Authorization"] == f"Bearer {key}"
+                return httpx.Response(200, json={"data": []})
             assert request.url.path == "/openai/v1/models"
             assert request.headers["Content-Type"] == "application/json"
         if integration == "siliconflow":
@@ -1971,3 +1983,136 @@ async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
     assert result.exact_model_available is (True if expected_state == "catalog_confirmed" else None)
     assert key not in result.model_dump_json()
     assert not service.list(actor)[0].enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("integration", ["kilo", "openrouter", "sambanova", "novita", "cloudflare"])
+async def test_repaired_test_and_save_persists_only_verified_connection_data(
+    profile_app, monkeypatch, integration
+):
+    import httpx
+
+    from app.provider_configuration import metadata, onboarding
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    account = "a" * 32
+    other_account = "b" * 32
+    token = "private~provider-fixture-key"
+    cloud_model = "@cf/meta/llama-3.1-8b-instruct"
+    account_listing = [account, other_account]
+
+    def upstream(request):
+        path = request.url.path
+        if integration == "cloudflare":
+            assert request.url.host == "api.cloudflare.com"
+            if request.headers["Authorization"] == "Bearer invalid-fixture-token":
+                return httpx.Response(
+                    400, json={"errors": [{"code": 6003, "error_chain": [{"code": 6111}]}]}
+                )
+            assert request.headers["Authorization"] == f"Bearer {token}"
+            if path == "/client/v4/accounts":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "result": [{"id": value} for value in account_listing],
+                        "result_info": {"total_count": len(account_listing)},
+                    },
+                )
+            if path == "/client/v4/graphql":
+                assert request.method == "POST"
+                assert json.loads(request.content)["variables"]["account"] == account
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "viewer": {
+                                "accounts": [
+                                    {
+                                        "aiInferenceAdaptiveGroups": [
+                                            {"sum": {"totalNeurons": 125}}
+                                        ],
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            assert (
+                request.method == "GET"
+                and path == f"/client/v4/accounts/{account}/ai/models/search"
+            )
+            return httpx.Response(200, json={"success": True, "result": [{"name": cloud_model}]})
+        assert request.method == "GET"
+        if path.endswith("/v1/key"):
+            return httpx.Response(200, json={"data": {"usage": 0, "effective_budget": None}})
+        if path == "/api/v1/profile":
+            assert request.headers["Authorization"] == f"Bearer {token}"
+            return httpx.Response(403, json={"error": "insufficient_scope"})
+        if path == "/openapi/v1/billing/balance/detail":
+            assert request.headers["Authorization"] == f"Bearer {token}"
+            return httpx.Response(200, json={"availableBalance": "0"})
+        models = [{"id": "vendor/fixture:free"}]
+        if integration in {"kilo", "openrouter"}:
+            models.insert(0, {"id": "~vendor/alias:free"})
+        return httpx.Response(200, json={"data": models})
+
+    original = metadata.probe_catalog
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as provider:
+
+        async def probe(*args, **kwargs):
+            kwargs["client"] = provider
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(onboarding, "probe_catalog", probe)
+        monkeypatch.setattr(metadata, "probe_catalog", probe)
+        headers = {"Origin": app.state.settings.web_origin, "X-Jarvis-Actor-Id": actor.actor_id}
+        body = {"integration": integration, "api_key": " " + token + " "}
+        path = "/api/model-configuration/profiles"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as browser:
+            if integration == "cloudflare":
+                invalid = await browser.post(
+                    f"{path}/test-and-save",
+                    headers=headers,
+                    json={**body, "api_key": "invalid-fixture-token"},
+                )
+                assert invalid.json()["error"]["code"] == "MODEL_TEST_AUTHENTICATION_FAILED"
+                ambiguous = await browser.post(f"{path}/test-and-save", headers=headers, json=body)
+                assert ambiguous.json()["error"]["code"] == "MODEL_CLOUDFLARE_ACCOUNT_AMBIGUOUS"
+                assert not service.list(actor)
+                account_listing.remove(other_account)
+            response = await browser.post(f"{path}/test-and-save", headers=headers, json=body)
+            assert response.status_code == 200, response.text
+            assert token not in response.text
+            profile = response.json()["data"]
+            assert profile["credential_configured"] and not profile["enabled"]
+            assert profile["cloudflare_account_id"] == (
+                account if integration == "cloudflare" else None
+            )
+            assert service.repository.resolve_key(integration).get_secret_value() == token
+
+            overview = (await browser.get(path, headers=headers)).json()["data"]
+            state = overview["onboarding"][integration]
+            catalog = state["catalog"]
+            assert catalog["models"] == (
+                [cloud_model] if integration == "cloudflare" else ["vendor/fixture:free"]
+            )
+            assert catalog["credential_authenticated"] is (
+                True if integration in {"cloudflare", "openrouter", "novita"} else None
+            )
+            if integration == "cloudflare":
+                assert any(
+                    quota["unit"] == "neurons" and quota["remaining"] == 9875
+                    for quota in state["quota_observations"]
+                )
+                explicit = await browser.post(
+                    f"{path}/test-and-save",
+                    headers=headers,
+                    json={**body, "expected_revision": 1, "cloudflare_account_id": account},
+                )
+                assert explicit.status_code == 200, explicit.text
+            await onboarding.tick_provider_onboarding(service, client=provider)
+            assert service.list(actor)[0].enabled is False

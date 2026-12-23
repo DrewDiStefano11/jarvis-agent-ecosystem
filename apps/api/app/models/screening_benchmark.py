@@ -158,7 +158,7 @@ class LiveScreeningPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     run_id: UUID
     provider_name: str
-    integration: Literal["groq", "gemini", "openrouter"] | ManualOnlyIntegration
+    integration: Literal["groq", "gemini", "openrouter", "cloudflare"] | ManualOnlyIntegration
     model: str
     endpoint: str
     expires_at: AwareDatetime

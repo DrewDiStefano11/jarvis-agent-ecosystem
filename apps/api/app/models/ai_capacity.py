@@ -114,7 +114,7 @@ class FreeAllowance(BaseModel):
         return self
 
 
-ManualOnlyIntegration = Literal["kilo", "typhoon", "cohere", "aihubmix", "sambanova"]
+ManualOnlyIntegration = Literal["aionlabs", "kilo", "typhoon", "cohere", "aihubmix", "sambanova"]
 
 
 class ManualOnlyAllowance(FreeAllowance):
@@ -145,6 +145,27 @@ class TyphoonManualAllowance(ManualOnlyAllowance):
     models: frozenset[Literal["typhoon-v2.5-30b-a3b-instruct", "typhoon-v2.1-12b-instruct"]] = (
         Field(min_length=1, max_length=1)
     )
+
+
+CLOUDFLARE_SCREENING_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+AIONLABS_SCREENING_MODEL = "aion-labs/aion-3.5-mini"
+
+
+class CloudflareQualificationAllowance(FreeAllowance):
+    integration: Literal["cloudflare"]
+    account_id: str = Field(pattern=r"^[a-fA-F0-9]{32}$")
+    models: frozenset[Literal["@cf/meta/llama-3.1-8b-instruct"]] = Field(min_length=1, max_length=1)
+    remaining_requests: int = Field(ge=0, le=10, strict=True)
+    workers_free_plan: Literal[True]
+    no_gateway_credit_fallback: Literal[True]
+
+
+class AionLabsManualAllowance(ManualOnlyAllowance):
+    integration: Literal["aionlabs"]
+    models: frozenset[Literal["aion-labs/aion-3.5-mini"]] = Field(min_length=1, max_length=1)
+    remaining_requests: int = Field(ge=0, le=10, strict=True)
+    remaining_free_tokens: int = Field(ge=0, le=20_000, strict=True)
+    free_account_without_top_up: Literal[True]
 
 
 class SambaNovaManualAllowance(ManualOnlyAllowance):

@@ -3,15 +3,19 @@
 ## Add a provider
 
 In **Resources → Provider management**, select a provider, enter its API key,
-and select **Test & Save**. The dropdown lists integrations with a supported
-authenticated connection test. Use **Advanced settings** for public catalog
-integrations, Cloudflare's account-specific
-setup, custom profile names and exact model settings. Ollama remains a
-keyless loopback integration configured on the host.
+and select **Test & Save**. Cloudflare also accepts a Workers AI Account ID in
+the same form. Leave it blank when the token can list exactly one account.
+If the account list is unavailable or ambiguous, enter the ID shown in the
+Workers AI dashboard. Account discovery does not require broadening a scoped
+token when you supply the ID directly. Workers AI read access is needed for
+model discovery, and inference and account analytics have separate permissions.
 
-Test & Save checks the documented model catalog before storing a credential.
-For integrations whose official catalog is public, JARVIS shows the key as
-unverified unless the integration has a separate read-only key check.
+Test & Save reads the documented catalog before storing a credential.
+OpenRouter and Kilo can list moving aliases marked with `~`. The catalog
+omits these aliases and retains canonical model IDs for qualification.
+Kilo can use its optional read-only Profile scope. SambaNova's public catalog
+shows model discovery, and Novita validates the key with its read-only
+balance endpoint. Catalog or account access does not establish a free route.
 On success, it writes the protected profile, catalog observation
 and future refresh together. A failed replacement preserves the existing
 credential and profile. **Test** queues a new check for a saved revision
@@ -48,8 +52,14 @@ policy, emergency stop and quota before dispatch. The audit log records the
 plan, per-case evidence and measured results. An interrupted dispatch is never
 replayed automatically. Use `JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON` for
 current, key-bound screening allowances on Gemini, OpenRouter, Kilo, Typhoon,
-Cohere, AIHubMix or SambaNova. SambaNova screening is limited to an exact
+Cohere, AIHubMix, AionLabs, Cloudflare or SambaNova. SambaNova screening is limited to an exact
 `gpt-oss-120b` Free-plan grant with confirmed absence of a payment method.
+AionLabs screening requires a verified no-top-up Free account, an exact
+`aion-labs/aion-3.5-mini` scope, and a current free-token allocation.
+Cloudflare screening requires a verified Workers Free account for the exact
+`@cf/meta/llama-3.1-8b-instruct` route, direct Workers AI billing with no gateway
+credit fallback, and a fresh account neuron observation. These two grants are
+synthetic-only and do not activate production routing.
 
 The **Provider & Quota Inspector** retains measured results after an unsuccessful
 retest and displays provider-reported counters separately from documented limits
@@ -76,9 +86,10 @@ grant permission to run inference.
 | AIHubMix | [Live trial policy](https://aihubmix.com/call/free_quota_config), paired gateway headers and provider trial-exhaustion replies. The policy endpoint exposes limits and weights for several tiers. Only the confirmed no-top-up scope supplies a trial estimate. |
 | OpenRouter | The [current key](https://openrouter.ai/docs/api_reference/limits) exposes the account's free-model daily requests. |
 | SambaNova | Per-minute and per-day request headers on eligible calls. |
+| Novita | [Model-specific RPM and TPM limits](https://docs.novita.ai/api-reference/quota-list) for the selected exact model and key. Its cash balance is not a free allowance. |
 | Pollinations | The [balance endpoint](https://gen.pollinations.ai/docs/tag/account) exposes Quest credits with account usage permission. A key budget or paid balance does not supply a free quota. |
 | Cloudflare | With the exact account already bound to its saved key and [Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/), a metadata check reads Workers AI daily neurons and the published UTC-reset free allocation. |
-| Mistral, Hyperbolic, Novita, Chutes | Spending limits or balances are distinct from a free inference allowance. A usable free-only counter has not been established for the saved credentials. |
+| Mistral, Hyperbolic, Chutes | Spending limits or balances are distinct from a free inference allowance. A usable free-only counter has not been established for the saved credentials. |
 | SiliconFlow | The public [balance API was retired](https://docs.siliconflow.com/en/usercases/how-to-use-magpie-with-siliconflow-apis). |
 | NVIDIA NIM, OpenCode, Kilo, AionLabs | Preview caps, console usage exports, shared IP limits, or published plan defaults do not establish an exact account's remaining free allowance. |
 | SentioGate | The [FinOps MCP ledger](https://sentiogate.app/docs) exposes the community pool. The provider REST catalog does not expose its remaining balance. |

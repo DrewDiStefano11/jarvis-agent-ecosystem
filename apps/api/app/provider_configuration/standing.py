@@ -13,6 +13,8 @@ from app.model_providers.free_endpoints import compatible_endpoint
 from app.model_providers.openai_compatible import HealthCheckStrategy, OpenAICompatibleProvider
 from app.models.ai_capacity import (
     AIHubMixManualAllowance,
+    AionLabsManualAllowance,
+    CloudflareQualificationAllowance,
     CohereManualAllowance,
     FreeAllowance,
     KiloManualAllowance,
@@ -24,9 +26,19 @@ from app.provider_configuration.repository import ProviderOnboardingRow
 from app.self_build.policy import digest
 
 SUPPORTED = {"groq", "gemini", "openrouter"}
-QUALIFICATION_SUPPORTED = SUPPORTED | {"aihubmix", "cohere", "kilo", "sambanova", "typhoon"}
+QUALIFICATION_SUPPORTED = SUPPORTED | {
+    "aihubmix",
+    "aionlabs",
+    "cloudflare",
+    "cohere",
+    "kilo",
+    "sambanova",
+    "typhoon",
+}
 QualificationAllowance = (
     FreeAllowance
+    | AionLabsManualAllowance
+    | CloudflareQualificationAllowance
     | AIHubMixManualAllowance
     | CohereManualAllowance
     | KiloManualAllowance
@@ -69,6 +81,9 @@ def qualification_grants(settings):
         grant.provider: grant
         for grant in grants
         if grant.integration in QUALIFICATION_SUPPORTED - {"groq"}
+        and (
+            grant.integration != "cloudflare" or isinstance(grant, CloudflareQualificationAllowance)
+        )
         and len(grant.models) == 1
         and "chat" in grant.capabilities
         and grant.capabilities <= {"chat", "text_generation"}

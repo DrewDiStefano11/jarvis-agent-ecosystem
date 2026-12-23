@@ -100,6 +100,11 @@ function stateAccent(state: string) {
 }
 
 const connectionErrors: Record<string, string> = {
+  MODEL_CLOUDFLARE_ACCOUNT_REQUIRED: 'Enter the Cloudflare Account ID from your Workers AI dashboard.',
+  MODEL_CLOUDFLARE_ACCOUNT_AMBIGUOUS: 'This token can see multiple Cloudflare accounts. Enter the Account ID you want to use.',
+  MODEL_CLOUDFLARE_WORKERS_AI_ACCESS: 'Check the Account ID and make sure the API token has Workers AI read access for that account.',
+  MODEL_METADATA_UNSUPPORTED: 'This provider does not support this connection check.',
+  MODEL_CREDENTIAL_UNAVAILABLE: 'Enter an API key, or save a replacement if the current key is unavailable.',
   MODEL_TEST_AUTHENTICATION_FAILED: 'The provider rejected the API key. Check the key and try again.',
   MODEL_TEST_PROVIDER_FORBIDDEN: 'The provider returned HTTP 403. Verify that this account has API access.',
   MODEL_TEST_RATE_LIMITED: 'The provider rate-limited the test. Try again later.',
@@ -126,6 +131,7 @@ const liveTestReasons: Record<string, string> = {
   groq_bootstrap_already_consumed: 'The earlier Groq bootstrap needs review before another request can be sent.',
   mistral_no_api_budget: 'Mistral reports that this developer key has no API budget configured.',
   mistral_zero_cost_api_unverified: 'Mistral’s zero-cost developer API entitlement could not be verified for this key.',
+  aionlabs_free_account_unverified: 'AionLabs requires current evidence for the exact model and its no-top-up Free account.',
   sambanova_free_account_unverified: 'SambaNova requires current Free plan evidence for this key and model, with no payment method configured.',
   siliconflow_region_pricing_unverified: 'Verify a zero-priced chat model for this key on the SiliconFlow international endpoint.',
   hyperbolic_free_account_unverified: 'Hyperbolic requires verified free API access for this key and exact model.',
@@ -296,11 +302,10 @@ export function Models() {
     event.preventDefault()
     const form = event.currentTarget
     const fields = new FormData(form)
-    const apiKey = String(fields.get('api_key') ?? '')
+    const apiKey = String(fields.get('api_key') ?? '').trim()
+    const cloudflareAccountId = String(fields.get('cloudflare_account_id') ?? '').trim()
     const integration = selected?.integration ?? String(fields.get('integration'))
     const confirmedModel = fields.get('confirm_free_model') === 'on' ? qualificationScope?.[0] : undefined
-    form.reset()
-    setOnboardIntegration('')
     setBusy(true); setMessage('Testing provider connection…')
     try {
       const operator = hostedResources ? providers.hostedActorId : runtime.actorId || await providers.configureOperator()
@@ -308,16 +313,27 @@ export function Models() {
         integration,
         ...(apiKey ? { api_key: apiKey } : {}),
         ...(confirmedModel ? { confirm_free_model: confirmedModel } : {}),
+        ...(integration === 'cloudflare' && cloudflareAccountId ? { cloudflare_account_id: cloudflareAccountId } : {}),
         ...(selected ? { provider_name: selected.provider_name, expected_revision: selected.revision } : {}),
       }, operator)
+      form.reset()
+      setOnboardIntegration('')
       setSelection('')
       setMessage(integrations.find(item => item.id === integration)?.metadata_check === 'public_catalog'
         && !integrations.find(item => item.id === integration)?.credential_test_supported
-        ? 'Catalog checked and provider saved. The public catalog cannot verify the key.'
+        ? 'Catalog checked and provider saved. See the provider status for key verification.'
         : confirmedModel ? 'Provider saved. Free-model qualification queued.' : 'Connection verified and provider saved.')
     } catch (error) {
       const reason = error instanceof ApiError ? connectionErrors[error.code] : undefined
-      setMessage(reason ?? 'Could not test and save the provider. Check the key and try again.')
+      const accountNeeded = error instanceof ApiError && ['MODEL_CLOUDFLARE_ACCOUNT_REQUIRED', 'MODEL_CLOUDFLARE_ACCOUNT_AMBIGUOUS'].includes(error.code)
+      if (accountNeeded) form.querySelector<HTMLInputElement>('input[name="cloudflare_account_id"]')?.focus()
+      else {
+        const keyInput = form.querySelector<HTMLInputElement>('input[name="api_key"]')
+        if (keyInput) keyInput.value = ''
+      }
+      setMessage(reason ?? (error instanceof ApiError && error.code === 'REQUEST_VALIDATION_ERROR'
+        ? 'Check the API key format and any required account information.'
+        : 'Could not test and save the provider. Check the key and try again.'))
     } finally { setBusy(false) }
   }
 
@@ -1003,6 +1019,12 @@ export function Models() {
                     .map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
                 </select></label>
                 <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} required={!qualificationScope || !selected?.credential_configured || selected.enabled} placeholder={selected ? 'Enter replacement key' : 'Enter API key'} /></label>
+                {(selected?.integration ?? onboardIntegration) === 'cloudflare' && (
+                  <label>Cloudflare Account ID
+                    <input name="cloudflare_account_id" autoComplete="off" maxLength={32} pattern="[a-fA-F0-9]{32}"
+                      defaultValue={selected?.cloudflare_account_id ?? ''} placeholder="Automatically discover if blank" />
+                  </label>
+                )}
                 <button disabled={busy || providers.data?.credential_storage === 'unavailable'} type="submit">{busy ? 'Working…' : 'Test & Save'}</button>
                 {qualificationScope && (
                   <label className="res-provider-free-confirm"><input type="checkbox" name="confirm_free_model" />

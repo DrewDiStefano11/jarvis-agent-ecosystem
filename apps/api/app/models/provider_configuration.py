@@ -66,12 +66,21 @@ class ProviderProfileConfiguration(BaseModel):
     enabled: bool = False
     removed: bool = False
     standing_route_disabled: bool = False
+    cloudflare_account_id: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{32}$")
     allowance: FreeAllowance | None = Field(default=None, repr=False)
 
     _safe_identifiers = field_validator("provider_name", "selected_model")(validate_safe_identifier)
 
     @model_validator(mode="after")
     def verified_selection(self):
+        if self.cloudflare_account_id and (
+            self.integration != HostedIntegration.CLOUDFLARE
+            or (
+                self.allowance
+                and self.allowance.account_id.lower() != self.cloudflare_account_id.lower()
+            )
+        ):
+            raise ValueError("MODEL_CLOUDFLARE_ACCOUNT_MISMATCH")
         if self.removed and (self.enabled or self.allowance is not None or self.model_assignments):
             raise ValueError("MODEL_REMOVED_PROFILE_INVALID")
         for model in self.model_assignments.values():
@@ -92,11 +101,12 @@ class ProviderProfileConfiguration(BaseModel):
 
 
 def _bounded_credential(value):
-    if value is not None and not re.fullmatch(
-        r"[A-Za-z0-9_.=+/-]{8,4096}", value.get_secret_value()
-    ):
+    if value is None:
+        return None
+    token = value.get_secret_value().strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.=+~/-]{8,4096}", token):
         raise ValueError("MODEL_CREDENTIAL_INVALID")
-    return value
+    return SecretStr(token)
 
 
 class SaveProviderProfile(ProviderProfileConfiguration):
@@ -123,6 +133,7 @@ class OnboardProvider(BaseModel):
     expected_revision: int = Field(default=0, ge=0, le=2147483646, strict=True)
     confirm_groq_free: Literal[True] | None = None
     confirm_free_model: str | None = Field(default=None, max_length=200)
+    cloudflare_account_id: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{32}$")
 
     _validate_credential = field_validator("api_key")(_bounded_credential)
 
@@ -148,6 +159,7 @@ class ProviderProfileView(BaseModel):
     credential_configured: bool
     credential_evidence_matches: bool
     credential_fingerprint: str | None = None
+    cloudflare_account_id: str | None = None
     state: Literal[
         "credential_required",
         "credential_unavailable",
@@ -259,6 +271,20 @@ class ProviderMetadataView(BaseModel):
     provider_key_usage_usd: float | None = Field(default=None, ge=0, le=10**12)
     openrouter_daily_quota: OpenRouterDailyQuotaObservation | None = None
     quota_observations: list[ProviderQuotaObservation] = Field(default_factory=list, max_length=12)
+    cloudflare_account_id: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{32}$")
+    diagnostic: (
+        Literal[
+            "cloudflare_account_required",
+            "cloudflare_account_ambiguous",
+            "cloudflare_workers_ai_access",
+            "invalid_catalog_envelope",
+            "catalog_limit_exceeded",
+            "catalog_has_no_canonical_models",
+            "invalid_account_response",
+            "profile_access_unverified",
+        ]
+        | None
+    ) = None
 
 
 class ProviderOnboardingView(BaseModel):

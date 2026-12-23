@@ -27,6 +27,7 @@ export interface ProviderProfile {
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
   standing_route_active?: boolean
   credential_fingerprint?: string | null
+  cloudflare_account_id?: string | null
   removed?: boolean
 }
 export interface ProviderConfiguration {
@@ -245,6 +246,7 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     integration: string; api_key?: string; provider_name?: string; expected_revision?: number
     confirm_groq_free?: true
     confirm_free_model?: string
+    cloudflare_account_id?: string
   }, operator = actorId) => {
     const profile = await request<ProviderProfile>('/api/model-configuration/profiles/test-and-save', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': operator }, body: JSON.stringify(body),

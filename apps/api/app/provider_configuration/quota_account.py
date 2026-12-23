@@ -73,21 +73,62 @@ def openrouter_free_quota(daily):
     )
 
 
+def novita_model_limits(body, model, observed):
+    rows = body.get("data")
+    if not isinstance(rows, list) or len(rows) > 100:
+        return []
+    limits = {}
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.get("quotaObject") != model
+            or row.get("productType") != "Public Endpoint"
+        ):
+            continue
+        unit = {"RPM": "requests", "TPM": "tokens"}.get(str(row.get("quotaType")))
+        limit = row.get("currentQuota")
+        if unit and isinstance(limit, str) and re.fullmatch(r"[0-9]{1,12}", limit) and int(limit):
+            limits.setdefault(unit, set()).add(int(limit))
+    return [
+        ProviderQuotaObservation(
+            source="provider",
+            unit=unit,
+            window="minute",
+            scope="model",
+            label="rate_limit",
+            limit=values.pop(),
+            observed_at=observed,
+        )
+        for unit, values in limits.items()
+        if len(values) == 1
+    ]
+
+
 async def read_account_quota(fetch, client, integration, credential, model):
     if integration == "aihubmix":
         endpoint, key = AIHUBMIX_FREE_CONFIG, None
     elif integration == "pollinations" and credential:
         endpoint, key = POLLINATIONS_BALANCE, credential
+    elif integration == "novita" and credential and model:
+        endpoint = httpx.URL(
+            "https://api.novita.ai/openapi/v1/user/quota/list",
+            params={"modal": "llm", "productType": "Public Endpoint", "quotaObject": model},
+        )
+        key = credential
     else:
         return []
     try:
         async with asyncio.timeout(2.5):
-            status, body = await fetch(client, key, endpoint, max_bytes=8192)
+            status, body = await fetch(
+                client, key, endpoint, max_bytes=8192, json_content_type=integration == "novita"
+            )
     except (httpx.HTTPError, TimeoutError, OSError):
         return []
     if status != "ok":
         return []
     observed = datetime.now(UTC)
+    if integration == "novita":
+        return novita_model_limits(body, model, observed)
     observation = (
         aihubmix_trial_policy(body, model, observed)
         if integration == "aihubmix"

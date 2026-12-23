@@ -51,6 +51,7 @@ def resolve_change(body, name, existing):
             provider_name=name,
             integration=body.integration,
             selected_model="",
+            cloudflare_account_id=body.cloudflare_account_id,
             api_key=body.api_key,
             expected_revision=0,
         )
@@ -78,6 +79,8 @@ def resolve_change(body, name, existing):
         _credential_required()
     if body.api_key is not None:
         fields.update(enabled=False, allowance=None, removed=False)
+    if body.cloudflare_account_id and body.integration == "cloudflare":
+        fields["cloudflare_account_id"] = body.cloudflare_account_id
         if configuration.removed:
             fields["standing_route_disabled"] = False
     return SaveProviderProfile(
@@ -115,6 +118,10 @@ async def test_and_save_provider(service, actor, body):
     if body.api_key is None and not (confirmed_model and body.expected_revision):
         _credential_required()
     name = body.provider_name or body.integration.value
+    if body.cloudflare_account_id and body.integration != "cloudflare":
+        raise DomainError(
+            "MODEL_CLOUDFLARE_ACCOUNT_UNEXPECTED", "Account ID is only used for Cloudflare.", 422
+        )
     if not supports_catalog(body.integration):
         raise DomainError(
             "MODEL_METADATA_UNSUPPORTED", "This integration requires advanced setup.", 409
@@ -139,7 +146,17 @@ async def test_and_save_provider(service, actor, body):
                     409,
                 )
             key = service.open_credential(row, profile)
-    result = await probe_catalog(body.integration, key, "", recheck, credential_test=True)
+    if body.integration == "cloudflare":
+        result = await probe_catalog(
+            body.integration,
+            key,
+            "",
+            recheck,
+            credential_test=True,
+            cloudflare_account_id=body.cloudflare_account_id,
+        )
+    else:
+        result = await probe_catalog(body.integration, key, "", recheck, credential_test=True)
     if result["state"] != "catalog_confirmed" or (
         supports_credential_test(body.integration)
         and result.get("credential_authenticated") is not True
@@ -151,10 +168,26 @@ async def test_and_save_provider(service, actor, body):
                 "model.provider.connection_rejected",
                 "Provider connection test failed",
                 actor_identity_id=actor.actor_id,
-                payload={"integration": body.integration.value, "status": result["state"]},
+                payload={
+                    "integration": body.integration.value,
+                    "status": result["state"],
+                    "diagnostic": result.get("diagnostic"),
+                },
             )
         service.app.state.repository.refresh_event_cursor()
         code, message = {
+            "cloudflare_account_required": (
+                "MODEL_CLOUDFLARE_ACCOUNT_REQUIRED",
+                "Enter the Workers AI Account ID.",
+            ),
+            "cloudflare_account_ambiguous": (
+                "MODEL_CLOUDFLARE_ACCOUNT_AMBIGUOUS",
+                "Select the account by entering its Workers AI Account ID.",
+            ),
+            "cloudflare_workers_ai_access": (
+                "MODEL_CLOUDFLARE_WORKERS_AI_ACCESS",
+                "Check this Account ID and grant the API token Workers AI read access for it.",
+            ),
             "authentication_failed": (
                 "MODEL_TEST_AUTHENTICATION_FAILED",
                 "The provider rejected the API key.",
@@ -172,13 +205,17 @@ async def test_and_save_provider(service, actor, body):
                 "The provider returned an invalid model catalog.",
             ),
         }.get(
-            result["state"],
+            result.get("diagnostic")
+            if (result.get("diagnostic") or "").startswith("cloudflare_")
+            else result["state"],
             ("MODEL_TEST_UNAVAILABLE", "The provider could not be reached or verified."),
         )
         raise DomainError(code, message, 409)
     catalog = ProviderMetadataView(
         provider_name=name, profile_revision=body.expected_revision + 1, **result
     )
+    if catalog.cloudflare_account_id:
+        body = body.model_copy(update={"cloudflare_account_id": catalog.cloudflare_account_id})
     return service.save(actor, body, catalog=catalog, confirmed_model=confirmed_model)
 
 
