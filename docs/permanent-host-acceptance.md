@@ -52,9 +52,10 @@ Statuses are `PASS`, `FAIL`, `BLOCKED`, and `NOT TESTED`. Exit 1 means an execut
 `--reliability-runtime-home` is the one explicit exception for Criterion A: it reads only the
 supervisor-owned `reliability.json` ledger from the given verified runtime home and adds a
 `reliability-window` check. The default window is seven UTC days (`--reliability-window-days`, 1–60).
-The check is `PASS` only when the supervisor recorded every UTC day in the window with no recorded
-supervisor failure or unconfirmed process termination. It is `BLOCKED` when the window is incomplete
-or no supervisor run is recorded, and `FAIL` when a failure or termination failure is recorded; the
+The check is `PASS` only when the supervisor recorded a heartbeat on each distinct UTC day
+in the window and a supervisor start, with no supervisor failure or unconfirmed process
+termination. It is `BLOCKED` when any required heartbeat or start is missing and `FAIL` when a
+failure or termination failure is recorded. The
 same result is copied to Criterion A and `FAIL` produces exit 1. A `PASS` here attests only to the
 ledger's bounded runtime-recovery history and does not establish production readiness or replace the
 remaining Criterion A evidence below (real logon/reboot, workload, restore rehearsal, and power
