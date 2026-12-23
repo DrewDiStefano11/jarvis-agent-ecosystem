@@ -600,9 +600,11 @@ async def test_connection_test_saves_only_after_authenticated_catalog(profile_ap
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remove_during_run", [False, True])
+@pytest.mark.parametrize(
+    ("remove_during_run", "inline_confirmation"), [(False, False), (True, False), (False, True)]
+)
 async def test_saved_groq_qualifies_before_production_activation(
-    profile_app, monkeypatch, remove_during_run
+    profile_app, monkeypatch, remove_during_run, inline_confirmation
 ):
     from datetime import UTC, datetime, timedelta
     from hashlib import sha256
@@ -691,6 +693,12 @@ async def test_saved_groq_qualifies_before_production_activation(
         monkeypatch.setattr(
             OpenAICompatibleProvider, "_client_or_new", lambda self: (client, False)
         )
+        acceptance = app.state.groq_acceptance_service
+        execute = acceptance.execute
+
+        async def execute_fixture(*args, **kwargs):
+            return await execute(*args, **kwargs, client=client)
+
         saved = await connect(service, actor, OnboardProvider(integration="groq", api_key=SECRET))
         assert onboarding_status(service, actor, [saved])["groq"].live_test.status == "queued"
         await tick_provider_onboarding(service, client=client)
@@ -698,34 +706,43 @@ async def test_saved_groq_qualifies_before_production_activation(
         assert blocked.reason == "groq_free_account_evidence_required"
         assert inference_calls == []
 
-        now = datetime.now(UTC)
-        acceptance = app.state.groq_acceptance_service
-        view = acceptance.prepare(
-            actor,
-            PrepareGroqAcceptance(
-                provider_name="groq",
-                expected_revision=saved.revision,
-                account_evidence={
-                    "account_id": "fixture-free-org",
-                    "model": MODEL,
-                    "credential_fingerprint": sha256(SECRET.encode()).hexdigest(),
-                    "plan": "Free",
-                    "nonbillable": True,
-                    "billing_enabled": False,
-                    "credit_consumption": False,
-                    "automatic_recharge": False,
-                    "limits": {"rpm": 30, "rpd": 1000, "tpm": 8000, "tpd": 200000},
-                    "verified_at": now,
-                    "valid_until": now + timedelta(minutes=10),
-                    "evidence_references": ["fixture://synthetic-console"],
-                    "evidence_digest": sha256(b"synthetic test only").hexdigest(),
-                    "account_key_association_confirmed": True,
-                },
-            ),
-        )
-        acceptance.approve(actor, view.id, view.plan_hash)
-        receipt = await acceptance.execute(actor, view.id, view.plan_hash, client=client)
-        assert receipt.initialized_capacity
+        if inline_confirmation:
+            monkeypatch.setattr(acceptance, "execute", execute_fixture)
+            saved = await connect(
+                service,
+                actor,
+                OnboardProvider(
+                    integration="groq", expected_revision=saved.revision, confirm_groq_free=True
+                ),
+            )
+        else:
+            now = datetime.now(UTC)
+            view = acceptance.prepare(
+                actor,
+                PrepareGroqAcceptance(
+                    provider_name="groq",
+                    expected_revision=saved.revision,
+                    account_evidence={
+                        "account_id": "fixture-free-org",
+                        "model": MODEL,
+                        "credential_fingerprint": sha256(SECRET.encode()).hexdigest(),
+                        "plan": "Free",
+                        "nonbillable": True,
+                        "billing_enabled": False,
+                        "credit_consumption": False,
+                        "automatic_recharge": False,
+                        "limits": {"rpm": 30, "rpd": 1000, "tpm": 8000, "tpd": 200000},
+                        "verified_at": now,
+                        "valid_until": now + timedelta(minutes=10),
+                        "evidence_references": ["fixture://synthetic-console"],
+                        "evidence_digest": sha256(b"synthetic test only").hexdigest(),
+                        "account_key_association_confirmed": True,
+                    },
+                ),
+            )
+            acceptance.approve(actor, view.id, view.plan_hash)
+            receipt = await acceptance.execute(actor, view.id, view.plan_hash, client=client)
+            assert receipt.initialized_capacity
         await tick_provider_onboarding(service, client=client)
         await tick_provider_onboarding(service, client=client)
 
@@ -740,6 +757,7 @@ async def test_saved_groq_qualifies_before_production_activation(
     assert result.status == "passed", result.model_dump_json()
     assert len(inference_calls) == 6
     assert result.quality_percent == 100 and result.planning_passed
+    assert result.screened_role == "bounded_text_planning"
     assert (
         result.latency_ms is not None and result.input_tokens == 120 and result.output_tokens == 23
     )

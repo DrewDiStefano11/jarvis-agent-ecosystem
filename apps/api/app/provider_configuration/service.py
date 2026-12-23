@@ -210,6 +210,7 @@ class ProviderConfigurationService:
         *,
         name=None,
         catalog=None,
+        confirm_groq_free=False,
     ):
         from app.provider_configuration.onboarding import queue_discovery, resolve_change
 
@@ -386,8 +387,9 @@ class ProviderConfigurationService:
                     qualify=(
                         self.credential_vault is None
                         and configuration.integration == "groq"
-                        and body.api_key is not None
+                        and (body.api_key is not None or confirm_groq_free)
                     ),
+                    confirm_groq_free=confirm_groq_free,
                 )
             else:
                 pending = session.get(

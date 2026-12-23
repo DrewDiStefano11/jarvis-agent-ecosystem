@@ -430,12 +430,14 @@ class Settings(BaseSettings):
     def parsed_free_allowances(self):
         from pydantic import TypeAdapter
 
-        from app.models.ai_capacity import FreeAllowance
+        from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT, FreeAllowance
 
         try:
             grants = TypeAdapter(list[FreeAllowance]).validate_json(self.model_free_allowances_json)
         except ValueError:
             raise ValueError("invalid nonbillable allowance configuration") from None
+        if any(grant.account_id == GROQ_ONBOARDING_ACCOUNT for grant in grants):
+            raise ValueError("operator onboarding confirmation is limited to qualification")
         if len(grants) > 20 or len({g.provider for g in grants}) != len(grants):
             raise ValueError("allowances require at most 20 unique provider names")
         accounts = {}

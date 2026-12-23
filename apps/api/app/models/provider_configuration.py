@@ -112,6 +112,7 @@ class OnboardProvider(BaseModel):
     api_key: SecretStr | None = Field(default=None, repr=False)
     provider_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,120}$")
     expected_revision: int = Field(default=0, ge=0, le=2147483646, strict=True)
+    confirm_groq_free: Literal[True] | None = None
 
     _validate_credential = field_validator("api_key")(_bounded_credential)
 
@@ -244,3 +245,4 @@ class ProviderLiveTestView(BaseModel):
     planning_passed: bool | None = None
     quality_percent: float | None = Field(default=None, ge=0, le=100)
     qualification_checks: dict[str, str] | None = None
+    screened_role: Literal["bounded_text_planning"] | None = None

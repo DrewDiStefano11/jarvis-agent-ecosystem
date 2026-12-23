@@ -15,6 +15,7 @@ from app.autonomous_worker.provisioning import _find_permission
 from app.core.errors import DomainError
 from app.db.models import AgentPermissionAssignmentRow, IdentityAgentRow, SystemStateRow
 from app.model_providers.groq_rate_limits import bootstrap_state, complete, parse_headers, rejected
+from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT
 from app.models.groq_acceptance import (
     GroqAcceptancePlan,
     GroqAcceptanceView,
@@ -161,10 +162,26 @@ class GroqAcceptanceService:
                 )
         return key
 
-    def prepare(self, actor, body):
+    def _onboarding_fence(self, session, evidence, authorize):
+        if evidence.account_id != GROQ_ONBOARDING_ACCOUNT:
+            return
+        if (
+            authorize is None
+            or self.configuration.credential_vault is not None
+            or evidence.model != GROQ_REASONING_DIAGNOSTIC_MODEL
+            or authorize(session).get("confirmGroqFree") is not True
+        ):
+            raise DomainError(
+                "GROQ_ACCEPTANCE_APPROVAL_REQUIRED",
+                "The saved qualification confirmation is required.",
+                403,
+            )
+
+    def prepare(self, actor, body, *, onboarding_authorize=None):
         now = self.repository.now()
         with self.app.state.task_leases._write() as session:
             self.configuration.authorize(actor, session)
+            self._onboarding_fence(session, body.account_evidence, onboarding_authorize)
             if self.loaded_policy_digest != policy_digest():
                 raise DomainError(
                     "GROQ_ACCEPTANCE_BINDING_CHANGED",
@@ -249,9 +266,10 @@ class GroqAcceptanceService:
                 )
             return runs
 
-    def approve(self, actor, identifier, expected_hash):
+    def approve(self, actor, identifier, expected_hash, *, onboarding_authorize=None):
         with self.repository.sessions() as session:
             _, view = self.repository.acceptance(session, identifier)
+            self._onboarding_fence(session, view.plan.evidence, onboarding_authorize)
             self._fence(session, actor, view.plan)
             if expected_hash != view.plan_hash:
                 raise DomainError(
@@ -299,6 +317,7 @@ class GroqAcceptanceService:
                 raise
         with self.app.state.task_leases._write() as session:
             row, current = self.repository.acceptance(session, identifier)
+            self._onboarding_fence(session, current.plan.evidence, onboarding_authorize)
             self._fence(session, actor, current.plan, approved=True)
             if current.plan_hash != expected_hash or current.status != "prepared":
                 raise DomainError(
@@ -346,10 +365,13 @@ class GroqAcceptanceService:
             )
         return key
 
-    async def execute(self, actor, identifier, expected_hash, *, client=None):
+    async def execute(
+        self, actor, identifier, expected_hash, *, client=None, onboarding_authorize=None
+    ):
         with self.app.state.task_leases._write() as session:
             self.configuration.authorize(actor, session)
             row, view = self.repository.acceptance(session, identifier)
+            self._onboarding_fence(session, view.plan.evidence, onboarding_authorize)
             if view.plan_hash != expected_hash:
                 raise DomainError(
                     "GROQ_ACCEPTANCE_HASH_MISMATCH", "Exact request hash differs.", 409
@@ -385,6 +407,7 @@ class GroqAcceptanceService:
         try:
             async with asyncio.timeout(30):
                 with self.repository.sessions() as session:
+                    self._onboarding_fence(session, view.plan.evidence, onboarding_authorize)
                     self._approved_fence(session, actor, started)
                 request_started = perf_counter()
                 async with client.stream(

@@ -649,6 +649,8 @@
   background: #12111d;
 }
 .res-provider-onboard label { display: grid; gap: 5px; color: var(--muted); font-size: 0.75rem; }
+.res-provider-onboard .res-provider-free-confirm { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; }
+.res-provider-onboard .res-provider-free-confirm input { width: auto; height: auto; }
 .res-provider-onboard input,
 .res-provider-onboard select {
   width: 100%;

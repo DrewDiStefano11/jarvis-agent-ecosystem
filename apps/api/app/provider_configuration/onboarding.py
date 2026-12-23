@@ -1,4 +1,4 @@
-"""Durable, read-only catalog work using the saved provider revision and operator."""
+"""Durable catalog and qualification work for the saved provider revision and operator."""
 
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -25,7 +25,7 @@ from app.provider_configuration.native_qualification import WINDOW, qualify_save
 from app.provider_configuration.native_test import test_active_planning_route
 from app.provider_configuration.repository import ProviderOnboardingRow
 
-_CLAIM_TTL = timedelta(minutes=1)
+_CLAIM_TTL = timedelta(seconds=90)
 _REFRESH_INTERVAL = timedelta(days=1)
 _RATE_LIMIT_INTERVAL = timedelta(hours=1)
 _QUEUED = "model.provider.discovery_queued"
@@ -87,7 +87,14 @@ def _credential_required():
 
 
 async def test_and_save_provider(service, actor, body):
-    if body.api_key is None:
+    confirm_free = body.confirm_groq_free is True
+    if confirm_free and (body.integration != "groq" or service.credential_vault is not None):
+        raise DomainError(
+            "MODEL_QUALIFICATION_CONFIRMATION_UNSUPPORTED",
+            "Free-account confirmation is supported for native Groq only.",
+            422,
+        )
+    if body.api_key is None and not (confirm_free and body.expected_revision):
         _credential_required()
     name = body.provider_name or body.integration.value
     if not supports_catalog(body.integration):
@@ -101,7 +108,18 @@ async def test_and_save_provider(service, actor, body):
             existing = service._current_revision(session, name, body.expected_revision)
             resolve_change(body, name, existing)
 
-    result = await probe_catalog(body.integration, body.api_key, "", recheck, credential_test=True)
+    key = body.api_key
+    if key is None:
+        with service.repository.sessions() as session:
+            service.authorize(actor, session)
+            row, profile = service._current_revision(session, name, body.expected_revision)
+            resolve_change(body, name, (row, profile))
+            if profile.enabled:
+                raise DomainError(
+                    "MODEL_QUALIFICATION_PROFILE_ACTIVE", "Select an inactive Groq profile.", 409
+                )
+            key = service.open_credential(row, profile)
+    result = await probe_catalog(body.integration, key, "", recheck, credential_test=True)
     if result["state"] != "catalog_confirmed" or (
         supports_credential_test(body.integration)
         and result.get("credential_authenticated") is not True
@@ -137,11 +155,20 @@ async def test_and_save_provider(service, actor, body):
     catalog = ProviderMetadataView(
         provider_name=name, profile_revision=body.expected_revision + 1, **result
     )
-    return service.save(actor, body, catalog=catalog)
+    return service.save(actor, body, catalog=catalog, confirm_groq_free=confirm_free)
 
 
 def queue_discovery(
-    service, session, profile, actor_id, now, *, catalog=None, retest=False, qualify=False
+    service,
+    session,
+    profile,
+    actor_id,
+    now,
+    *,
+    catalog=None,
+    retest=False,
+    qualify=False,
+    confirm_groq_free=False,
 ):
     request_inference = retest or qualify
     row = session.get(ProviderOnboardingRow, profile.provider_name, with_for_update=True)
@@ -196,6 +223,7 @@ def queue_discovery(
             "providerName": profile.provider_name,
             "profileRevision": profile.revision,
             **({"liveTestId": row.live_test["test_id"]} if request_inference else {}),
+            **({"confirmGroqFree": True} if confirm_groq_free else {}),
         },
     )
 
@@ -310,6 +338,7 @@ async def tick_provider_onboarding(service, *, client=None):
             raise DomainError(
                 "MODEL_CONFIGURATION_PERMISSION_DENIED", "Provider discovery is unauthorized.", 403
             )
+        return proof.payload["payload"]
 
     catalog = blocker = None
     try:
@@ -382,7 +411,7 @@ async def tick_provider_onboarding(service, *, client=None):
         if intent and intent["status"] == "queued" and live_result is None:
 
             def authorize_live(session):
-                authorize_request(session, live_test_id=intent["test_id"])
+                return authorize_request(session, live_test_id=intent["test_id"])
 
             args = (service, actor, name, revision, catalog, intent, authorize_live)
             live_result = await qualify_saved_groq(*args)
@@ -418,6 +447,11 @@ async def tick_provider_onboarding(service, *, client=None):
                         "liveTestId": row.live_test["test_id"],
                         "status": live_result["status"],
                         "reason": live_result.get("reason"),
+                        **(
+                            {"screenedRole": live_result["screened_role"]}
+                            if live_result.get("screened_role")
+                            else {}
+                        ),
                     },
                 )
             row.next_check_at = None

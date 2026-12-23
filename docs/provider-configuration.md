@@ -29,12 +29,14 @@ retained. Restore it from **Removed providers** with a new key.
 
 Catalog discovery uses fixed read-only endpoints. The native Groq
 **Test & Save** and **Test** actions authorize a qualification run for the
-saved profile revision and exact `openai/gpt-oss-120b` model. Before inference,
-JARVIS requires an authenticated catalog match and a current Free organization
-receipt for the saved key, with successful one-request bootstrap and initialized
-quota tracking. Complete that first-time bootstrap under **Advanced settings**
-if the receipt is missing. When the same operator completes bootstrap, JARVIS
-automatically resumes a saved test that was waiting for the receipt.
+saved profile revision and exact `openai/gpt-oss-120b` model. Confirm in **Test &
+Save** that the key belongs to your Groq Free organization. For an existing
+inactive Groq profile, the same form can reuse the protected key. With that
+confirmation and an authenticated catalog match, JARVIS automatically runs the
+one-request bootstrap and records the validated reply and provider quota.
+The receipt identifies the owner's confirmation separately from provider
+measurements. The local qualification quota is shared across such confirmations
+and a confirmation cannot replenish it or authorize production inference.
 
 Qualification can run while production routing is disabled. An authorization
 expires after five minutes or when its account evidence expires, whichever comes

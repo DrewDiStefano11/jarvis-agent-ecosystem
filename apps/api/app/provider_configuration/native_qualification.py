@@ -14,7 +14,8 @@ from app.model_evaluation.screening_cases import SCREENING_CASES
 from app.model_providers.contracts import ModelCapability
 from app.model_providers.free_endpoints import compatible_endpoint
 from app.model_providers.openai_compatible import OpenAICompatibleProvider
-from app.models.ai_capacity import FreeAllowance
+from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT, FreeAllowance
+from app.models.groq_acceptance import PrepareGroqAcceptance
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL, LiveScreeningPlan
 from app.provider_configuration.groq_repository import GroqRepository
 from app.self_build.policy import digest
@@ -22,6 +23,48 @@ from app.self_build.policy import digest
 MODEL = GROQ_REASONING_DIAGNOSTIC_MODEL
 WINDOW = timedelta(minutes=5)
 _TIMEOUT = 8
+_FREE_LIMITS = {"rpm": 10, "rpd": 100, "tpm": 8000, "tpd": 200000}
+_FREE_LIMITS_REFERENCE = "https://console.groq.com/docs/rate-limits"
+
+
+async def _bootstrap_confirmed_key(service, actor, name, revision, fingerprint, intent, authorize):
+    acceptance = service.app.state.groq_acceptance_service
+    now = acceptance.repository.now()
+    reference = f"jarvis:operator-groq-free/{intent['test_id']}"
+    evidence = {
+        "account_id": GROQ_ONBOARDING_ACCOUNT,
+        "model": MODEL,
+        "credential_fingerprint": fingerprint,
+        "plan": "Free",
+        "nonbillable": True,
+        "billing_enabled": False,
+        "credit_consumption": False,
+        "automatic_recharge": False,
+        "limits": _FREE_LIMITS,
+        "verified_at": now,
+        "valid_until": now + timedelta(minutes=15),
+        "evidence_references": [reference, _FREE_LIMITS_REFERENCE],
+        "account_key_association_confirmed": True,
+    }
+    evidence["evidence_digest"] = digest(
+        {
+            **evidence,
+            "verified_at": now.isoformat(),
+            "valid_until": evidence["valid_until"].isoformat(),
+        }
+    )
+    plan = acceptance.prepare(
+        actor,
+        PrepareGroqAcceptance(
+            provider_name=name, expected_revision=revision, account_evidence=evidence
+        ),
+        onboarding_authorize=authorize,
+    )
+    # A consumed or uncertain bootstrap stays consumed, including across aliases and key rotations.
+    if plan.plan.evidence.evidence_references[0] != reference:
+        return None
+    acceptance.approve(actor, plan.id, plan.plan_hash, onboarding_authorize=authorize)
+    return await acceptance.execute(actor, plan.id, plan.plan_hash, onboarding_authorize=authorize)
 
 
 async def qualify_saved_groq(service, actor, name, revision, catalog, intent, authorize):
@@ -32,7 +75,7 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
     repository = GroqRepository(service.app)
 
     def binding(session):
-        authorize(session)
+        authorization = authorize(session)
         service.authorize(actor, session)
         current = service.repository.read(session, name)
         if current is None or current[0].revision != revision:
@@ -51,11 +94,23 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         fingerprint = sha256(key.get_secret_value().encode()).hexdigest()
         receipt = repository.qualification_receipt(session, name, MODEL, fingerprint)
         if receipt is None:
+            if authorization.get("confirmGroqFree") is True:
+                return {"bootstrap_fingerprint": fingerprint}
             return {"reason": "groq_free_account_evidence_required"}
         evidence = receipt.plan.evidence
-        if not evidence.verified_at <= repository.now() < evidence.valid_until:
+        verified_at = evidence.verified_at
+        valid_until = evidence.valid_until
+        if (
+            evidence.account_id == GROQ_ONBOARDING_ACCOUNT
+            and authorization.get("confirmGroqFree") is True
+        ):
+            # A fresh confirmation renews the qualification window for the same
+            # key without creating another receipt or replenishing its ledger.
+            verified_at = datetime.fromisoformat(intent["requested_at"])
+            valid_until = verified_at + timedelta(minutes=15)
+        if not verified_at <= repository.now() < valid_until:
             return {"reason": "groq_free_account_evidence_expired"}
-        return row.private_digest, receipt, key
+        return row.private_digest, receipt, key, verified_at, valid_until
 
     with service.repository.sessions() as session:
         current = binding(session)
@@ -68,12 +123,25 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         return {**blocked, "reason": "credential_unavailable"}
     if MODEL not in catalog.models:
         return {**blocked, "reason": "approved_model_not_in_catalog"}
+    if isinstance(current, dict) and "bootstrap_fingerprint" in current:
+        receipt = await _bootstrap_confirmed_key(
+            service, actor, name, revision, current["bootstrap_fingerprint"], intent, authorize
+        )
+        if receipt is None or not receipt.initialized_capacity:
+            return {
+                **blocked,
+                "reason": receipt.result_code if receipt else "groq_bootstrap_already_consumed",
+            }
+        with service.repository.sessions() as session:
+            current = binding(session)
     if isinstance(current, dict):
         return {**blocked, **current}
+    if current is None:
+        return {**blocked, "reason": "qualification_authority_changed"}
 
-    profile_digest, receipt, key = current
+    profile_digest, receipt, key, verified_at, valid_until = current
     evidence = receipt.plan.evidence
-    expires_at = min(datetime.fromisoformat(intent["requested_at"]) + WINDOW, evidence.valid_until)
+    expires_at = min(datetime.fromisoformat(intent["requested_at"]) + WINDOW, valid_until)
     grant = FreeAllowance(
         provider=name,
         integration="groq",
@@ -83,8 +151,8 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         credential_env="GROQ_API_KEY",
         credential_fingerprint=evidence.credential_fingerprint,
         evidence_reference=evidence.evidence_references[0],
-        verified_at=evidence.verified_at,
-        valid_until=evidence.valid_until,
+        verified_at=verified_at,
+        valid_until=valid_until,
         nonbillable=True,
         automatic_recharge=False,
         credit_consumption=False,
@@ -92,7 +160,7 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
     )
 
     def check(session):
-        return repository.now() < expires_at and binding(session) == (profile_digest, receipt, key)
+        return repository.now() < expires_at and binding(session) == current
 
     def guard():
         try:
@@ -143,6 +211,7 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
             payload={
                 "testId": intent["test_id"],
                 "profileRevision": revision,
+                "profileDigest": profile_digest,
                 "receiptId": receipt.id,
                 "planHash": plan_hash,
                 "plan": plan.model_dump(mode="json"),
@@ -206,6 +275,11 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
     if not guard():
         return {**result, **blocked, "reason": "qualification_authority_changed"}
     if len(results) == len(cases) and all(outcome == "ok" for outcome in results.values()):
-        return {**result, "status": "passed", "last_successful_at": repository.now().isoformat()}
+        return {
+            **result,
+            "status": "passed",
+            "screened_role": "bounded_text_planning",
+            "last_successful_at": repository.now().isoformat(),
+        }
     reason = next(iter(provider.failures.values()), "qualification_checks_failed")
     return {**result, "status": "failed", "reason": reason}

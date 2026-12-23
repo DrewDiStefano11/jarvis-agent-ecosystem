@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+GROQ_ONBOARDING_ACCOUNT = "jarvis-local-groq-free-qualification"
+
 _QUOTA_WINDOW_SCHEMA = {
     "anyOf": [
         {

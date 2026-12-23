@@ -112,7 +112,8 @@ const connectionStates: Record<string, string> = {
 
 const liveTestReasons: Record<string, string> = {
   verified_route_required: 'Requires an enabled, verified zero-cost route for this exact model.',
-  groq_free_account_evidence_required: 'Groq requires current Free organization evidence for this key and model, and a successful quota bootstrap under Advanced configuration.',
+  groq_free_account_evidence_required: 'Confirm the saved key belongs to your Groq Free organization in Provider settings.',
+  groq_bootstrap_already_consumed: 'The earlier Groq bootstrap needs review before another request can be sent.',
   groq_free_account_evidence_expired: 'The verified Groq Free organization evidence expired.',
   groq_quota_unavailable: 'The verified Groq quota is unavailable.',
   qualification_authority_changed: 'Qualification authorization changed during the test.',
@@ -127,6 +128,7 @@ export function Models() {
   const { setActive } = providers
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const [view, setView] = useState<'routing' | 'config'>(() => (!isShowcase || hostedResources ? 'config' : 'routing'))
+  const [onboardIntegration, setOnboardIntegration] = useState('')
   const [selection, setSelection] = useState('')
   const [expanded, setExpanded] = useState('')
   const [activeTier, setActiveTier] = useState<RoutingTierId | null>(null)
@@ -206,20 +208,24 @@ export function Models() {
     const fields = new FormData(form)
     const apiKey = String(fields.get('api_key') ?? '')
     const integration = selected?.integration ?? String(fields.get('integration'))
+    const confirmedGroq = !hostedResources && integration === 'groq'
+      && fields.get('confirm_groq_free') === 'on'
     form.reset()
+    setOnboardIntegration('')
     setBusy(true); setMessage('Testing provider connection…')
     try {
       const operator = hostedResources ? providers.hostedActorId : runtime.actorId || await providers.configureOperator()
       await providers.onboardProvider({
         integration,
         ...(apiKey ? { api_key: apiKey } : {}),
+        ...(confirmedGroq ? { confirm_groq_free: true } : {}),
         ...(selected ? { provider_name: selected.provider_name, expected_revision: selected.revision } : {}),
       }, operator)
       setSelection('')
       setMessage(integrations.find(item => item.id === integration)?.metadata_check === 'public_catalog'
         && !integrations.find(item => item.id === integration)?.credential_test_supported
         ? 'Catalog checked and provider saved. The public catalog cannot verify the key.'
-        : 'Connection verified and provider saved.')
+        : confirmedGroq ? 'Connection verified. Free-model qualification queued.' : 'Connection verified and provider saved.')
     } catch (error) {
       const reason = error instanceof ApiError ? connectionErrors[error.code] : undefined
       setMessage(reason ?? 'Could not test and save the provider. Check the key and try again.')
@@ -319,6 +325,10 @@ export function Models() {
     const check = providers.data?.onboarding?.[profile.provider_name]
     return check?.catalog?.credential_authenticated && check.catalog.state === 'catalog_confirmed'
   }).length
+  const qualified = savedProfiles.filter(profile => {
+    const test = providers.data?.onboarding?.[profile.provider_name]?.live_test
+    return test?.status === 'passed' && test.qualification_checks != null
+  }).length
 
   const catalogEntries = useMemo<ProviderCatalogEntry[]>(() => {
     if (!useShowcaseCatalog) {
@@ -355,9 +365,12 @@ export function Models() {
         return {
           provider_name: profile.provider_name,
           integration: profile.integration,
-          selected_model: profile.selected_model,
-          role: profile.enabled ? 'Enabled in configuration' : 'Disabled in configuration',
-          state: profile.state,
+          selected_model: profile.selected_model || liveTest?.model || '',
+          role: profile.enabled ? 'Enabled in configuration'
+            : liveTest?.screened_role || (liveTest?.status === 'passed' && liveTest.qualification_checks) ? 'Bounded text planning screened'
+            : 'Disabled in configuration',
+          state: !profile.enabled && liveTest?.status === 'passed' && liveTest.qualification_checks
+            ? 'qualified · routing inactive' : profile.state,
           connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated ? 'Authenticated' : 'Public catalog available'
             : catalog ? connectionStates[catalog.state] : undefined,
           quotaLabel: obs
@@ -819,7 +832,7 @@ export function Models() {
         <main className="res-config-scroll res-provider-management" aria-label="Provider management">
           <header className="res-provider-heading">
             {hostedResources && !providers.hostedActorId ? <h2>Resources sign-in</h2> : (
-              <div><h2>Providers</h2><p>{connected} connected <span aria-hidden="true">·</span> 0 automatically qualified</p></div>
+              <div><h2>Providers</h2><p>{connected} connected <span aria-hidden="true">·</span> {qualified} automatically qualified</p></div>
             )}
           </header>
           {hostedResources && !providers.hostedActorId && (
@@ -831,13 +844,18 @@ export function Models() {
           {(!hostedResources || providers.hostedActorId) && (
             <section aria-label="Provider settings">
               <form className="res-provider-onboard" key={selection} onSubmit={event => void onboard(event)}>
-                <label>Provider<select name="integration" defaultValue={selected?.integration ?? ''} disabled={Boolean(selected)} required>
+                <label>Provider<select name="integration" value={selected?.integration ?? onboardIntegration} onChange={event => setOnboardIntegration(event.target.value)} disabled={Boolean(selected)} required>
                   {!selected && <option value="">Select a provider</option>}
                   {integrations.filter(item => item.metadata_check !== 'unavailable')
                     .map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
                 </select></label>
-                <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} required placeholder={selected ? 'Enter replacement key' : 'Enter API key'} /></label>
+                <label>API key<input name="api_key" type="password" autoComplete="new-password" maxLength={4096} required={hostedResources || selected?.integration !== 'groq' || !selected.credential_configured || selected.enabled} placeholder={selected ? 'Enter replacement key' : 'Enter API key'} /></label>
                 <button disabled={busy || providers.data?.credential_storage === 'unavailable'} type="submit">{busy ? 'Working…' : 'Test & Save'}</button>
+                {!hostedResources && (selected?.integration ?? onboardIntegration) === 'groq' && (
+                  <label className="res-provider-free-confirm"><input type="checkbox" name="confirm_groq_free" />
+                    This key belongs to my Groq Free organization. Run a one-time smoke test and up to five synthetic requests on GPT-OSS 120B at a $0 spending limit.
+                  </label>
+                )}
               </form>
               {selected && <button className="res-provider-link" type="button" onClick={() => { setSelection(''); setMessage('') }}>Cancel editing {selected.provider_name}</button>}
             </section>
@@ -875,7 +893,7 @@ export function Models() {
                       <ChevronDown size={14} />
                     </button>
                     <span role="status" className={'res-provider-state' + (status === 'Connected' ? ' is-connected' : metadata && !testing ? ' is-result' : '')}>{status}</span>
-                    <span className="res-provider-model-count">{metadata?.model_count ?? metadata?.models.length ?? '—'} discovered <span aria-hidden="true">·</span> 0 qualified</span>
+                    <span className="res-provider-model-count">{metadata?.model_count ?? metadata?.models.length ?? '—'} discovered <span aria-hidden="true">·</span> {job?.live_test?.status === 'passed' && job.live_test.qualification_checks ? 1 : 0} qualified</span>
                     {lastTest ? <time className="res-provider-tested" dateTime={lastTest}>{new Date(lastTest).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time> : <span className="res-provider-tested">Never tested</span>}
                     <button type="button" className="res-provider-secondary" aria-label={`Test ${label}`} disabled={busy || testing || !profile.credential_configured || !integration || integration.metadata_check === 'unavailable'} onClick={() => void testSaved(profile)}>Test</button>
                     <details className="res-provider-options">

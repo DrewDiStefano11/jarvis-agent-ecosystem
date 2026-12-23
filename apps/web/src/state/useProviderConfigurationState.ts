@@ -60,6 +60,7 @@ export interface ProviderLiveTest {
   planning_passed?: boolean | null
   quality_percent?: number | null
   qualification_checks?: Record<string, string> | null
+  screened_role?: 'bounded_text_planning' | null
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
@@ -215,6 +216,7 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   }, [actorId, refreshProviders])
   const onboardProvider = useCallback(async (body: {
     integration: string; api_key?: string; provider_name?: string; expected_revision?: number
+    confirm_groq_free?: true
   }, operator = actorId) => {
     const profile = await request<ProviderProfile>('/api/model-configuration/profiles/test-and-save', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': operator }, body: JSON.stringify(body),
