@@ -50,6 +50,21 @@ def test_incomplete_window_blocks_reliability_assessment(tmp_path: Path) -> None
     assert empty["status"] == "blocked"
 
 
+def test_events_and_restarts_cannot_make_up_for_missing_heartbeat_days(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    start = now - timedelta(days=6)
+    record_event(tmp_path, "supervisor.started", at=start)
+    record_event(tmp_path, "backup.success", at=start)
+    for offset in range(1, 7):
+        record_event(tmp_path, "supervisor.activeDay", at=start + timedelta(days=offset))
+    record_event(tmp_path, "supervisor.activeDay", at=now)
+
+    summary = summarize(tmp_path, window_days=7, now=now)
+    assert summary["windowComplete"] is True
+    assert summary["activeDays"] == 6
+    assert summary["status"] == "blocked"
+
+
 def test_supervisor_and_termination_failures_fail_reliability(tmp_path: Path) -> None:
     now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
     for offset in range(7):
