@@ -410,7 +410,8 @@ class DevelopmentExecutor:
                 await verify_coding_dispatch(
                     self.app.state.settings, self.router, limits, provider_name, model
                 )
-                self.check(actor, workspace_id, authority, record.reservation.dispatch_id)
+            # Authority can change during either the resource or qualification check.
+            self.check(actor, workspace_id, authority, record.reservation.dispatch_id)
 
         # Keep the exact stored request; this outer deadline can only shorten execution.
         provider = asyncio.create_task(

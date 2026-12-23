@@ -543,15 +543,24 @@ def test_cloud_model_identifiers_never_enable_development(model):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["disabled", "endpoint", "model"])
-async def test_revocation_during_provider_health_prevents_inference_post(change):
+@pytest.mark.parametrize("change", ["disabled", "endpoint", "model", "worker_authority"])
+async def test_revocation_during_provider_health_prevents_inference_post(
+    change, creation, monkeypatch
+):
     import httpx
 
     from tests.test_development_provider import request
 
     settings = local_configuration(timeout_seconds=3)
+    app, actor, _, _, workspace_id, authority, _ = creation
     calls = []
     selected = None
+    authority_revoked = False
+
+    def resources_available(_):
+        nonlocal authority_revoked
+        authority_revoked = True
+        return True
 
     def transport(wire):
         calls.append((wire.method, str(wire.url)))
@@ -560,7 +569,7 @@ async def test_revocation_during_provider_health_prevents_inference_post(change)
                 settings.enabled = False
             elif change == "endpoint":
                 selected.base_url = "http://127.0.0.1:11435"
-            else:
+            elif change == "model":
                 settings.model = "another-model"
         if wire.method == "GET":
             return httpx.Response(200, json={"models": [{"name": "coding-model"}]})
@@ -584,29 +593,43 @@ async def test_revocation_during_provider_health_prevents_inference_post(change)
         root = SimpleNamespace(
             plan=SimpleNamespace(
                 limits=SimpleNamespace(
-                    provider="ollama", model="coding-model", local_endpoint="http://127.0.0.1:11434"
-                )
+                    provider="ollama",
+                    model="coding-model",
+                    local_endpoint="http://127.0.0.1:11434",
+                    coding_profile_sha256=None,
+                ),
+                improvement_evidence=None,
             )
         )
         record = SimpleNamespace(
             reservation=SimpleNamespace(request=request(), dispatch_id="fixture-dispatch")
         )
-        service = object.__new__(DevelopmentExecutor)
-        service.settings, service.router = settings, router
-        service.dispatches = SimpleNamespace(remaining_seconds=lambda _: 5)
-        service.monitor_interval_seconds = 1
+        service = DevelopmentExecutor(app, settings, router)
+        monkeypatch.setattr(service.dispatches, "remaining_seconds", lambda _: 5)
+        monkeypatch.setattr(
+            "app.development_agent.execution.resources_available", resources_available
+        )
 
         def check(*args, **kwargs):
+            if authority_revoked:
+                raise DomainError("DEVELOPMENT_AUTHORITY_LOST", "Revoked", status_code=403)
             service.route(root)
             return root, None
 
-        service.check = check
-        with pytest.raises(DomainError) as error:
-            await service.call(None, "workspace", None, record, root)
-        assert error.value.code in {
-            "DEVELOPMENT_EXECUTION_DISABLED",
-            "DEVELOPMENT_PROVIDER_CHANGED",
-        }
+        monkeypatch.setattr(service, "check", check)
+        token = service._worker_dispatch.set(change == "worker_authority")
+        try:
+            with pytest.raises(DomainError) as error:
+                await service.call(actor, workspace_id, authority, record, root)
+        finally:
+            service._worker_dispatch.reset(token)
+        if change == "worker_authority":
+            assert error.value.code == "DEVELOPMENT_AUTHORITY_LOST"
+        else:
+            assert error.value.code in {
+                "DEVELOPMENT_EXECUTION_DISABLED",
+                "DEVELOPMENT_PROVIDER_CHANGED",
+            }
         assert calls and all(method == "GET" for method, _ in calls)
 
 
