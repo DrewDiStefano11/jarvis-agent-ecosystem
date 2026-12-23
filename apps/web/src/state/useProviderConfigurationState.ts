@@ -26,6 +26,7 @@ export interface ProviderProfile {
   selected_model: string; priority: number; model_assignments: Partial<Record<typeof textCapabilities[number], string>>
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
   standing_route_active?: boolean
+  standing_capabilities?: typeof textCapabilities[number][]
   credential_fingerprint?: string | null
   cloudflare_account_id?: string | null
   removed?: boolean
@@ -81,6 +82,7 @@ export interface ProviderLiveTest {
   rescored_from_archive?: boolean
   original_quality_percent?: number | null
   qualification_checks?: Record<string, string> | null
+  screened_roles?: string[]
   screened_role?: 'bounded_text_planning' | null
   qualification_authority?: 'owner_attested' | 'provider_documented' | 'verified_allowance' | null
   measured_responses?: number | null

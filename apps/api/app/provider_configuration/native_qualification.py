@@ -5,6 +5,8 @@ from hashlib import sha256
 from statistics import mean
 from uuid import UUID
 
+import httpx
+
 from app.agent_runtime.errors import AgentRuntimeError
 from app.core.errors import DomainError
 from app.db.models import SystemStateRow
@@ -21,8 +23,9 @@ from app.models.ai_capacity import (
     FreeAllowance,
 )
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL, LiveScreeningPlan
+from app.provider_configuration.cloudflare_onboarding import free_workers_allowance
 from app.provider_configuration.groq_repository import GroqRepository
-from app.provider_configuration.metadata import mistral_api_budget_reason
+from app.provider_configuration.metadata import _metadata_response, mistral_api_budget_reason
 from app.provider_configuration.owner_qualification import (
     MODELS,
     billing_blocked,
@@ -158,6 +161,7 @@ _QUALIFICATION_BLOCKERS = {
     "siliconflow": "siliconflow_region_pricing_unverified",
     "hyperbolic": "hyperbolic_free_account_unverified",
     "cloudflare": "cloudflare_neuron_budget_required",
+    "opencode": "opencode_free_models_require_opencode",
 }
 
 
@@ -203,6 +207,37 @@ async def qualify_saved_provider(
     owner_scope = grant is None
     controls = state.provider_runtime_controls
     proof = None
+    workers_free_verified = False
+    if owner_scope and profile.integration == "cloudflare":
+        if not controls.native_qualification_enabled:
+            return {"status": "blocked", "reason": "qualification_host_disabled"}
+        if catalog.credential_authenticated is not True or not saved_row.encrypted_credential:
+            return {"status": "blocked", "reason": "provider_key_not_verified"}
+        with service.repository.sessions() as session:
+            authorize(session)
+            service.authorize(actor, session)
+            current = service.repository.read(session, name)
+            control = session.get(SystemStateRow, 1)
+            if (
+                current is None
+                or current[0].revision != revision
+                or control is None
+                or control.emergency_stop
+            ):
+                return {"status": "blocked", "reason": "qualification_authority_changed"}
+            if billing_blocked(session, current[0]):
+                return {"status": "blocked", "reason": "payment_required"}
+            key = service.open_credential(*current)
+        if client is not None:
+            grant = await free_workers_allowance(_metadata_response, client, profile, key)
+        else:
+            async with httpx.AsyncClient(
+                trust_env=False, follow_redirects=False, timeout=5
+            ) as live:
+                grant = await free_workers_allowance(_metadata_response, live, profile, key)
+        if grant is None:
+            return {"status": "blocked", "reason": "cloudflare_free_account_unverified"}
+        workers_free_verified = True
     if owner_scope and profile.integration in MODELS and saved_row.encrypted_credential:
         with service.repository.sessions() as session:
             authorize(session)
@@ -235,20 +270,25 @@ async def qualify_saved_provider(
         return {"status": "blocked", "reason": "approved_model_not_in_catalog", "model": model}
     if isinstance(grant, CloudflareQualificationAllowance):
         observed = GroqRepository.now()
+        neuron_observations = [
+            entry
+            for entry in catalog.quota_observations
+            if entry.source == "provider" and entry.unit == "neurons" and entry.scope == "account"
+        ]
         if (
             profile.cloudflare_account_id != grant.account_id.lower()
             or catalog.cloudflare_account_id != profile.cloudflare_account_id
-            or not any(
-                entry.source == "provider"
-                and entry.unit == "neurons"
-                and entry.scope == "account"
-                and entry.remaining is not None
-                and entry.remaining >= 500 * len(SCREENING_CASES)
-                and entry.observed_at is not None
-                and observed - WINDOW <= entry.observed_at <= observed
-                and entry.resets_at is not None
-                and entry.resets_at > observed + timedelta(minutes=2)
-                for entry in catalog.quota_observations
+            or (
+                (not workers_free_verified or neuron_observations)
+                and not any(
+                    entry.remaining is not None
+                    and entry.remaining >= 500 * len(SCREENING_CASES)
+                    and entry.observed_at is not None
+                    and observed - WINDOW <= entry.observed_at <= observed
+                    and entry.resets_at is not None
+                    and entry.resets_at > observed + timedelta(minutes=2)
+                    for entry in neuron_observations
+                )
             )
         ):
             return {
@@ -278,7 +318,11 @@ async def qualify_saved_provider(
             or not row.encrypted_credential
             or configuration.integration != grant.integration
             or configuration.selected_model not in {"", model}
-            or (owner_scope and confirmation(session, row, configuration) != proof)
+            or (
+                owner_scope
+                and not workers_free_verified
+                and confirmation(session, row, configuration) != proof
+            )
             or billing_blocked(session, row)
         ):
             return None
@@ -404,6 +448,12 @@ async def _run(
                 "profileDigest": profile_digest,
                 "receiptId": receipt_id,
                 "qualificationAuthority": qualification_authority,
+                **(
+                    {"accountEvidenceReference": grant.evidence_reference}
+                    if qualification_authority == "provider_documented"
+                    and isinstance(grant, CloudflareQualificationAllowance)
+                    else {}
+                ),
                 "planHash": plan_hash,
                 "plan": plan.model_dump(mode="json"),
                 "localQuota": local_quota,
@@ -475,6 +525,14 @@ async def _run(
         for attempt in task.attempts
         if attempt.response is not None
     ]
+    bare_json_checks = {
+        cases[task.task_id].task.category: cases[task.task_id]
+        .case.expectations[0]
+        .check(task.attempts[0].response, None)
+        .passed
+        for task in scored.tasks
+        if task.attempts and task.attempts[0].response is not None
+    }
     latencies = [attempt.latency_ms for attempt in responses if attempt.latency_ms is not None]
     usage = {
         field: [getattr(attempt, field) for attempt in responses]
@@ -483,12 +541,8 @@ async def _run(
     result.update(
         measured_responses=len(responses),
         expected_responses=len(cases),
-        structured_responses=sum(
-            cases[task.task_id].case.expectations[0].check(attempt.response, None).passed
-            for task in scored.tasks
-            for attempt in task.attempts
-            if attempt.response is not None
-        ),
+        structured_responses=sum(bare_json_checks.values()),
+        instruction_response_bare_json=bare_json_checks.get("instruction_following"),
         mean_latency_ms=round(mean(latencies)) if latencies else None,
         **{
             f"reported_{field}": sum(values)
@@ -528,4 +582,13 @@ async def _run(
         ),
         "timeout" if "timeout" in results.values() else "qualification_checks_failed",
     )
-    return {**result, "status": "failed", "reason": reason}
+    return {
+        **result,
+        "status": "failed",
+        "reason": reason,
+        **(
+            {"route_authority": fingerprint(production_grant), "profile_digest": profile_digest}
+            if production_grant is not None and reason == "qualification_checks_failed"
+            else {}
+        ),
+    }

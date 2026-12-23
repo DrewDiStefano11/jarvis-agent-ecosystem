@@ -3,7 +3,33 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from app.model_evaluation.screening_cases import SCREENING_CASES, normalize_json_answer
+from app.provider_configuration.cloudflare_onboarding import has_no_workers_subscriptions
 from app.provider_configuration.quota_observations import response_observations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "rows", "next_page", "eligible"),
+    [
+        ("ok", [], False, True),
+        ("ok", [], True, False),
+        ("ok", [], None, False),
+        ("ok", [{"status": "Paid"}], False, False),
+        ("authentication_failed", [], False, False),
+    ],
+)
+async def test_workers_free_requires_complete_authenticated_empty_subscriptions(
+    status, rows, next_page, eligible
+):
+    async def fetch(client, token, url, *, max_bytes):
+        assert url.endswith(f"/accounts/{'a' * 32}/subscriptions?page=1&per_page=25")
+        return status, {
+            "success": True,
+            "result": rows,
+            "result_info": {"page": 1, "next_page": next_page},
+        }
+
+    assert await has_no_workers_subscriptions(fetch, None, "a" * 32, None) is eligible
 
 
 def test_provider_quota_counters_keep_sources_and_windows():

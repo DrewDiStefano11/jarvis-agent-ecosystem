@@ -42,7 +42,8 @@ organization and model.
 Qualification can run while production routing is inactive. For independently
 verified allowances, the host must request `free_only` execution and set
 `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. The host can separately enable
-synthetic-only screening for the official Typhoon research endpoint with
+synthetic-only screening for the official Typhoon research endpoint and for
+eligible Workers Free accounts with
 `JARVIS_NATIVE_QUALIFICATION_ENABLED=true`.
 
 Each qualification authorization expires after five minutes or when the
@@ -56,10 +57,25 @@ Cohere, AIHubMix, AionLabs, Cloudflare or SambaNova. SambaNova screening is limi
 `gpt-oss-120b` Free-plan grant with confirmed absence of a payment method.
 AionLabs screening requires a verified no-top-up Free account, an exact
 `aion-labs/aion-3.5-mini` scope, and a current free-token allocation.
-Cloudflare screening requires a verified Workers Free account for the exact
-`@cf/meta/llama-3.1-8b-instruct` route, direct Workers AI billing with no gateway
-credit fallback, and a fresh account neuron observation. These two grants are
-synthetic-only and do not activate production routing.
+For automatic Cloudflare screening, the saved token must read a complete, empty
+account subscription list. The exact model is `@cf/openai/gpt-oss-20b` on direct
+Workers AI, with a persisted budget of five qualification requests per UTC day.
+Workers Free enforces the account's neuron ceiling when usage telemetry is
+unavailable. A reported low remaining balance blocks screening. Explicit
+Cloudflare qualification grants still require fresh neuron telemetry.
+
+The Inspector derives screened roles from passed synthetic checks. An incomplete
+screen can provide individual role evidence, while standing routing still
+requires a passing suite, the exact saved credential and model, current quota,
+and a host allowance. The routing canvas reports the capabilities that satisfy
+both the host grant and the screen. Routine catalog or transport failures leave
+prior qualification intact. A failed capability screen or a payment-required
+response blocks subsequent standing execution under the affected grant.
+
+Cloudflare standing routing additionally requires an explicit host allowance
+for the qualified model, with no more than five bounded requests per window.
+Before dispatch, JARVIS checks the account's subscription list again and uses
+direct Workers AI with no AI Gateway credit fallback.
 
 The **Provider & Quota Inspector** retains measured results after an unsuccessful
 retest and displays provider-reported counters separately from documented limits

@@ -13,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    computed_field,
     field_validator,
     model_validator,
 )
@@ -23,6 +24,16 @@ from app.models.ai_capacity import FreeAllowance
 TextCapability = Literal[
     "chat", "text_generation", "code_generation", "code_editing", "reasoning", "structured_output"
 ]
+ScreenedRole = Literal[
+    "planning", "coding", "reasoning", "reviewing", "classification", "structured_output"
+]
+_SCREENED_ROLES: tuple[tuple[ScreenedRole, str], ...] = (
+    ("planning", "planning"),
+    ("coding", "coding"),
+    ("reasoning", "reasoning"),
+    ("reviewing", "debugging"),
+    ("classification", "debugging"),
+)
 
 
 class HostedIntegration(StrEnum):
@@ -153,6 +164,7 @@ class ProviderProfileView(BaseModel):
     model_assignments: dict[TextCapability, str]
     enabled: bool
     standing_route_active: bool = False
+    standing_capabilities: list[TextCapability] = Field(default_factory=list)
     standing_route_disabled: bool = False
     removed: bool = False
     revision: int
@@ -339,9 +351,27 @@ class ProviderLiveTestView(BaseModel):
     ) = None
     measured_responses: int | None = Field(default=None, ge=0)
     structured_responses: int | None = Field(default=None, ge=0)
+    instruction_response_bare_json: bool | None = None
     rescored_from_archive: bool = False
     original_quality_percent: float | None = Field(default=None, ge=0, le=100)
     expected_responses: int | None = Field(default=None, ge=1)
     mean_latency_ms: int | None = Field(default=None, ge=0)
     reported_input_tokens: int | None = Field(default=None, ge=0)
     reported_output_tokens: int | None = Field(default=None, ge=0)
+
+    @computed_field
+    @property
+    def screened_roles(self) -> list[ScreenedRole]:
+        if self.status not in {"passed", "failed"} or not self.qualification_checks:
+            return []
+        checks = self.qualification_checks
+        roles = [role for role, check in _SCREENED_ROLES if checks.get(check) == "ok"]
+        if checks.get("instruction_following") == "ok" and (
+            self.instruction_response_bare_json
+            or (
+                self.expected_responses is not None
+                and self.expected_responses == self.structured_responses
+            )
+        ):
+            roles.append("structured_output")
+        return roles

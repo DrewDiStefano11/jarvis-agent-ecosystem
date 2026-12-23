@@ -148,13 +148,16 @@ class TyphoonManualAllowance(ManualOnlyAllowance):
 
 
 CLOUDFLARE_SCREENING_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+CLOUDFLARE_NATIVE_SCREENING_MODEL = "@cf/openai/gpt-oss-20b"
 AIONLABS_SCREENING_MODEL = "aion-labs/aion-3.5-mini"
 
 
 class CloudflareQualificationAllowance(FreeAllowance):
     integration: Literal["cloudflare"]
     account_id: str = Field(pattern=r"^[a-fA-F0-9]{32}$")
-    models: frozenset[Literal["@cf/meta/llama-3.1-8b-instruct"]] = Field(min_length=1, max_length=1)
+    models: frozenset[Literal["@cf/meta/llama-3.1-8b-instruct", "@cf/openai/gpt-oss-20b"]] = Field(
+        min_length=1, max_length=1
+    )
     remaining_requests: int = Field(ge=0, le=10, strict=True)
     workers_free_plan: Literal[True]
     no_gateway_credit_fallback: Literal[True]

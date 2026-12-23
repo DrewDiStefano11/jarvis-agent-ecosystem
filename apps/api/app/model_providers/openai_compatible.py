@@ -77,6 +77,7 @@ class OpenAICompatibleProvider(ProviderBase):
         free_allowance: FreeAllowance | None = None,
         free_capacity: FreeCapacityRepository | None = None,
         configuration_guard=None,
+        account_preflight=None,
         groq_capacity=None,
         strict_screening: bool = False,
         groq_low_reasoning: bool = False,
@@ -142,6 +143,7 @@ class OpenAICompatibleProvider(ProviderBase):
         self.free_allowance = free_allowance
         self.free_capacity = free_capacity
         self.configuration_guard = configuration_guard
+        self.account_preflight = account_preflight
         self.groq_capacity = groq_capacity
         self.strict_screening = strict_screening
         if strict_screening and (
@@ -293,6 +295,12 @@ class OpenAICompatibleProvider(ProviderBase):
             payload["max_completion_tokens"] = request.max_output_tokens
             if self.groq_low_reasoning:
                 payload["reasoning_effort"] = "low"
+        if (
+            self.strict_screening
+            and self.free_allowance.integration == "cloudflare"
+            and model == "@cf/openai/gpt-oss-20b"
+        ):
+            payload["reasoning_effort"] = "low"
         if request.tools:
             payload["tools"] = [tool.wire_definition() for tool in request.tools]
         if (
@@ -347,6 +355,18 @@ class OpenAICompatibleProvider(ProviderBase):
             is_local=self.is_local,
             verified_nonbillable=verified,
         )
+        if self.account_preflight is not None:
+            if (
+                request.max_output_tokens is None
+                or request.max_output_tokens > 256
+                or sum(len(message.content.encode("utf-8")) for message in request.messages) > 4096
+                or not await self.account_preflight()
+            ):
+                raise ProviderExecutionDisabledError(
+                    "Workers Free preflight or bounded request requirements failed",
+                    provider=self.name,
+                )
+            self._require_current_configuration()
         if verified and groq_context is None:
             assert self.free_capacity is not None and self.free_allowance is not None
             self.free_capacity.reserve(

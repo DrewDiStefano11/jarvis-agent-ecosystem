@@ -910,6 +910,7 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
     from app.models.ai_capacity import FreeAllowance
     from app.models.provider_configuration import ManageProvider, OnboardProvider
     from app.provider_configuration import onboarding
+    from app.provider_configuration.repository import ProviderOnboardingRow
 
     initial, actor = profile_app
     now = datetime.now(UTC)
@@ -920,6 +921,7 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
         account_id="fixture-account",
         shared_bucket="fixture-account-allowance",
         models={model},
+        capabilities={"chat", "text_generation", "code_generation", "code_editing", "reasoning"},
         credential_env="FIXTURE_API_KEY",
         credential_fingerprint=sha256(SECRET.encode()).hexdigest(),
         evidence_reference="fixture://independent-zero-cost-evidence",
@@ -1029,6 +1031,7 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
             await onboarding.tick_provider_onboarding(service, client=client)
             status = onboarding.onboarding_status(service, actor, [profile])[provider]
             result = status.live_test
+            assert result.status == "passed", result.model_dump_json()
             estimated = next(
                 entry for entry in status.quota_observations if entry.source == "estimated"
             )
@@ -1045,12 +1048,27 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
                 assert estimated in persisted.quota_observations
             finally:
                 reopened.state.engine.dispose()
-            assert result.status == "passed", result.model_dump_json()
             assert result.screened_role == "bounded_text_planning"
+            assert result.screened_roles == [
+                "planning",
+                "coding",
+                "reasoning",
+                "reviewing",
+                "classification",
+                "structured_output",
+            ]
             assert result.reported_input_tokens == 105 and result.reported_output_tokens == 40
             assert len(sent) == 5
             route = registry.get(provider)
             assert route.default_model == model
+            assert service.list(actor)[0].standing_capabilities == sorted(grant.capabilities)
+            with app.state.task_leases._write() as session:
+                job = session.get(ProviderOnboardingRow, provider)
+                job.live_test = {
+                    **job.live_test,
+                    "status": "blocked",
+                    "reason": "catalog_unavailable",
+                }
             assert service.list(actor)[0].standing_route_active
             route.free_capacity.reserve(grant, model)
             assert not route.free_eligible(model)

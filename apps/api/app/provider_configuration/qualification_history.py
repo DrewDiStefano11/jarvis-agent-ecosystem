@@ -64,6 +64,7 @@ def _legacy_result(session, payload, test_id, started, completed):
         "model": plan["model"],
         "screened_role": "bounded_text_planning",
         "planning_passed": True,
+        "instruction_response_bare_json": True,
         "qualification_checks": {_CASES[task.task_id]: task.attempts[0].result for task in tasks},
         "quality_percent": round(mean(task.quality_percent for task in tasks), 2),
         "prompt": "\n\n".join(message["content"] for message in messages),
@@ -194,12 +195,16 @@ def rescore_archived_screening(session, row, profile, latest):
     outcomes = {}
     scores = []
     structured = 0
+    instruction_bare_json = None
     for task in tasks:
         if len(task.attempts) != 1 or task.attempts[0].response is None:
             return None
         response = task.attempts[0].response
         expectations = _EXPECTATIONS[task.task_id]
-        structured += expectations[0].check(response, None).passed
+        bare_json = expectations[0].check(response, None).passed
+        structured += bare_json
+        if _CASES[task.task_id] == "instruction_following":
+            instruction_bare_json = bare_json
         results, code = score_expectations(expectations, normalize_json_answer(response))
         outcomes[_CASES[task.task_id]] = (
             "response_format_invalid" if not results[0].passed else code.value
@@ -219,6 +224,7 @@ def rescore_archived_screening(session, row, profile, latest):
             "quality_percent": round(mean(scores) * 100, 2),
             "qualification_checks": outcomes,
             "structured_responses": structured,
+            "instruction_response_bare_json": instruction_bare_json,
             "rescored_from_archive": True,
             "original_quality_percent": latest.get("quality_percent"),
         }

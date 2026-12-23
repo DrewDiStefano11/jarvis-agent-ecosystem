@@ -33,6 +33,7 @@ type ProviderCatalogEntry = Omit<ShowcaseProviderCatalogEntry,
   liveTest?: ProviderLiveTest | null
   lastQualification?: ProviderLiveTest | null
   measurement?: ProviderLiveTest | null
+  screenedRoles?: string[]
   quotas?: ProviderQuotaObservation[]
   screening?: LiveScreeningSummary
 }
@@ -144,6 +145,8 @@ const liveTestReasons: Record<string, string> = {
   groq_quota_unavailable: 'The verified Groq quota is unavailable.',
   qualification_authority_changed: 'Qualification authorization changed during the test.',
   qualification_checks_failed: 'One or more synthetic qualification checks failed.',
+  cloudflare_free_account_unverified: 'The saved token could not verify a Workers Free account without billing subscriptions.',
+  opencode_free_models_require_opencode: 'OpenCode restricts its free models to the OpenCode client.',
   approved_model_not_in_catalog: 'The approved model was absent from the current catalog.',
   previous_dispatch_uncertain: 'The previous dispatch was interrupted and was not replayed.',
   catalog_unavailable: 'Catalog discovery failed before inference could run.',
@@ -475,8 +478,8 @@ export function Models() {
           provider_name: profile.provider_name,
           integration: profile.integration,
           selected_model: profile.selected_model || measurement?.model || '',
-          role: profile.standing_route_active ? 'Bounded text planning active' : profile.enabled ? 'Enabled in configuration'
-            : lastQualification ? 'Bounded text planning screened'
+          role: profile.standing_route_active ? 'Qualified route active' : profile.enabled ? 'Enabled in configuration'
+            : lastQualification ? 'Capability screening passed'
             : 'Disabled in configuration',
           state: routingStatus(profile, onboarding, Boolean(lastQualification), liveResponded || Boolean(measurement?.measured_responses)),
           connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated || lastQualification ? 'Authenticated' : 'Public catalog available'
@@ -498,7 +501,9 @@ export function Models() {
           liveTest,
           lastQualification,
           screening: latestScreening,
-          capabilities: profile.standing_route_active ? ['chat'] : Object.keys(profile.model_assignments),
+          screenedRoles: (measurement?.screened_roles?.length ? measurement : lastQualification)?.screened_roles,
+          capabilities: profile.standing_route_active ? (profile.standing_capabilities ?? ['chat'])
+            : profile.enabled ? Object.keys(profile.model_assignments) : [],
         }
       })
     }
@@ -942,6 +947,7 @@ export function Models() {
 
                 <div className="res-kv-block">
                   <div className="res-kv-row"><span>Role</span><strong>{inspectedProvider.role}</strong></div>
+                  {!!inspectedProvider.screenedRoles?.length && <div className="res-kv-row"><span>Screened roles</span><strong>{inspectedProvider.screenedRoles.map(role => role.replaceAll('_', ' ')).join(', ')}</strong></div>}
                   {!useShowcaseCatalog && <div className="res-kv-row"><span>Connection</span><strong>{inspectedProvider.connection ?? 'Untested'}</strong></div>}
                   <div className="res-kv-row"><span>{useShowcaseCatalog ? 'Token volume' : 'Reported test tokens'}</span><strong>{useShowcaseCatalog && !inspectedProvider.tokensRecorded ? 'Unmeasured' : inspectedProvider.tokensRecorded?.toLocaleString() ?? 'Unmeasured'}</strong></div>
                   {useShowcaseCatalog ? <div className="res-kv-row"><span>Cost cap</span><strong>{inspectedProvider.costCeiling}</strong></div>

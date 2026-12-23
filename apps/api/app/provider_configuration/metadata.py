@@ -13,7 +13,7 @@ import httpx
 from app.core.errors import DomainError
 from app.model_providers.contracts import validate_safe_identifier
 from app.model_providers.free_endpoints import MANUAL_ONLY_ENDPOINTS
-from app.models.ai_capacity import AIONLABS_SCREENING_MODEL, CLOUDFLARE_SCREENING_MODEL
+from app.models.ai_capacity import AIONLABS_SCREENING_MODEL, CLOUDFLARE_NATIVE_SCREENING_MODEL
 from app.models.provider_configuration import (
     HostedIntegration,
     OpenRouterDailyQuotaObservation,
@@ -67,6 +67,7 @@ _KEY_CHECK_ENDPOINTS = {
     "pollinations": "https://gen.pollinations.ai/account/key/usage",
     "novita": "https://api.novita.ai/openapi/v1/billing/balance/detail",
     "kilo": "https://ai-gateway.kilo.ai/api/v1/profile",
+    "opencode": "https://opencode.ai/console/api/v1/models",
 }
 _CATALOG_PAGINATION = {
     "cohere": ("next_page_token", "page_token"),
@@ -461,16 +462,21 @@ async def probe_catalog(
                     key_status = None
                     key_endpoint = _KEY_CHECK_ENDPOINTS.get(integration)
                     if key_endpoint and credential:
-                        if integration == "kilo":
+                        if integration in {"kilo", "opencode"}:
                             try:
                                 async with asyncio.timeout(2):
                                     key_status, profile = await _metadata_response(
                                         client, credential, key_endpoint
                                     )
-                                    if key_status == "ok" and not isinstance(
-                                        profile.get("account"), dict
-                                    ):
-                                        key_status = "unavailable"
+                                    if key_status == "ok":
+                                        account = profile.get(
+                                            "account" if integration == "kilo" else "opencode"
+                                        )
+                                        if not isinstance(account, dict) or (
+                                            integration == "opencode"
+                                            and not isinstance(account.get("models"), dict)
+                                        ):
+                                            key_status = "unavailable"
                             except (httpx.HTTPError, TimeoutError):
                                 key_status = "unavailable"
                         else:
@@ -490,7 +496,7 @@ async def probe_catalog(
                                         "state": "invalid_catalog",
                                         "diagnostic": "invalid_account_response",
                                     }
-                        if key_status != "ok" and integration != "kilo":
+                        if key_status != "ok" and integration not in {"kilo", "opencode"}:
                             return {
                                 "state": key_status if key_status != "not_found" else "unavailable",
                                 "credential_authenticated": False
@@ -552,7 +558,10 @@ async def probe_catalog(
                             and state in {"authentication_failed", "provider_forbidden"}
                             else True
                             if key_status == "ok"
-                            or (
+                            else None
+                            if integration == "opencode"
+                            else True
+                            if (
                                 state == "catalog_confirmed"
                                 and (
                                     integration in _AUTH_REQUIRED_CATALOGS
@@ -612,7 +621,7 @@ async def check_profile_metadata(
             if verified is not None and verified.integration == integration:
                 selected_model = next(iter(verified.models))
             elif integration == "cloudflare":
-                selected_model = selected_model or CLOUDFLARE_SCREENING_MODEL
+                selected_model = selected_model or CLOUDFLARE_NATIVE_SCREENING_MODEL
             elif integration == "aionlabs":
                 selected_model = selected_model or AIONLABS_SCREENING_MODEL
             elif integration != "novita":
