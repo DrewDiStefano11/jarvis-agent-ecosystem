@@ -67,6 +67,25 @@ it('does not fetch off-page or expose another identity’s saved provider projec
   await act(async () => { pending[1]!(data) })
 })
 
+it('refreshes the first saved provider under the operator selected during setup', async () => {
+  const saved = { provider_name: 'groq', revision: 1 }
+  let finish!: (profile: typeof saved) => void
+  vi.mocked(request).mockImplementation(path => path.endsWith('/test-and-save')
+    ? new Promise(resolve => { finish = resolve })
+    : Promise.resolve({ profiles: [saved] }))
+  const hook = renderHook(({ actor }) => useProviderConfigurationState(actor, vi.fn()), {
+    initialProps: { actor: '' },
+  })
+  let save!: Promise<unknown>
+  act(() => {
+    save = hook.result.current.onboardProvider({ integration: 'groq', api_key: 'fixture-only' }, 'operator-a')
+  })
+  hook.rerender({ actor: 'operator-a' })
+  await act(async () => { finish(saved); await save })
+  expect(hook.result.current.data?.profiles).toEqual([saved])
+  expect(vi.mocked(request).mock.calls[1]?.[1]?.headers).toEqual({ 'X-Jarvis-Actor-Id': 'operator-a' })
+})
+
 
 it('prepares a live plan without inference and spends its signed approval once', async () => {
   const profile = { provider_name: 'groq', selected_model: 'sample', revision: 3, enabled: false, credential_configured: true }

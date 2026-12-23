@@ -35,8 +35,11 @@ from app.remote_control.gateway import RequestBudget
 _PREFIX = "/api/resources/model-configuration"
 _ROUTES = {
     ("GET", "/profiles"),
+    ("GET", "/integrations"),
     ("POST", "/profiles"),
     ("POST", "/profiles/onboard"),
+    ("POST", "/profiles/test-and-save"),
+    ("POST", "/profiles/retest"),
     ("POST", "/profiles/{provider_name}/manage"),
     ("POST", "/profiles/{provider_name}/metadata"),
     ("GET", "/benchmarks/groq-smoke"),

@@ -533,6 +533,72 @@ async def test_onboarding_rotation_and_revocation_fence_inflight_work(profile_ap
     assert onboarding_status(service, actor, [restored])["openrouter"].status == "queued"
 
 
+async def test_connection_test_saves_only_after_authenticated_catalog(profile_app, monkeypatch):
+    import httpx
+
+    from app.provider_configuration import onboarding
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    path = "/api/model-configuration"
+    headers = {"Origin": app.state.settings.web_origin, "X-Jarvis-Actor-Id": actor.actor_id}
+    calls = []
+
+    def respond(request):
+        calls.append(request.method)
+        assert request.url.host == "api.groq.com"
+        assert request.url.path == "/openai/v1/models"
+        current = service.list(actor)
+        if request.headers["Authorization"] != f"Bearer {SECRET}":
+            return httpx.Response(401, text="synthetic unauthorized response")
+        assert not current or current[0].credential_configured
+        return httpx.Response(200, json={"data": [{"id": "vendor/fixture"}]})
+
+    probe = onboarding.probe_catalog
+
+    async def intercepted(*args, **kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as provider:
+            return await probe(*args, **kwargs, client=provider)
+
+    monkeypatch.setattr(onboarding, "probe_catalog", intercepted)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as browser:
+        endpoint = f"{path}/profiles/test-and-save"
+        body = {"integration": "groq", "api_key": "fixture-invalid-key"}
+        denied = await browser.post(endpoint, json=body, headers={"Origin": headers["Origin"]})
+        assert denied.status_code == 403 and not calls
+        rejected = await browser.post(endpoint, json=body, headers=headers)
+        assert rejected.json()["error"]["code"] == "MODEL_TEST_AUTHENTICATION_FAILED"
+        assert not service.list(actor)
+        accepted = await browser.post(endpoint, json={**body, "api_key": SECRET}, headers=headers)
+        assert accepted.status_code == 200 and SECRET not in accepted.text
+        rotated = await browser.post(
+            endpoint, json={**body, "expected_revision": 1}, headers=headers
+        )
+        assert rotated.status_code == 409
+        assert service.repository.resolve_key("groq").get_secret_value() == SECRET
+        data = (await browser.get(f"{path}/profiles", headers=headers)).json()["data"]
+        check = data["onboarding"]["groq"]
+        assert check["catalog"]["models"] == ["vendor/fixture"]
+        assert check["last_checked_at"] and check["recent_tests"][0]["state"] == "catalog_confirmed"
+        assert not data["profiles"][0]["enabled"]
+        retest = await browser.post(
+            f"{path}/profiles/retest",
+            json={"integration": "groq", "expected_revision": 1},
+            headers=headers,
+        )
+        assert retest.status_code == 200 and retest.json()["data"]["revision"] == 1
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as provider:
+            await onboarding.tick_provider_onboarding(service, client=provider)
+        updated = (await browser.get(f"{path}/profiles", headers=headers)).json()["data"][
+            "onboarding"
+        ]["groq"]
+        assert updated["last_checked_at"] > check["last_checked_at"]
+        assert len(updated["recent_tests"]) == 2
+    assert calls == ["GET", "GET", "GET", "GET"]
+
+
 def test_model_operator_setup_is_narrow_idempotent_and_never_reactivates(profile_app):
     from app.provider_configuration.provisioning import configure_model_operator
 

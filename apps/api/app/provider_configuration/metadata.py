@@ -5,6 +5,7 @@ import json
 import re
 from datetime import UTC, datetime
 from math import isfinite
+from time import monotonic
 from uuid import uuid4
 
 import httpx
@@ -77,6 +78,7 @@ def supported_integrations():
                 else "unavailable"
             ),
             inference_supported=identifier in {"groq", "gemini", "openrouter", "cloudflare"},
+            credential_test_supported=supports_credential_test(identifier),
             manual_test_supported=identifier in {"groq", "gemini", "openrouter"}
             or identifier in MANUAL_ONLY_ENDPOINTS,
         )
@@ -86,6 +88,10 @@ def supported_integrations():
 
 def supports_catalog(integration):
     return integration in _CATALOG_ENDPOINTS or integration == "openrouter"
+
+
+def supports_credential_test(integration):
+    return integration in _AUTH_REQUIRED_CATALOGS or integration in {"groq", "gemini", "openrouter"}
 
 
 def _profile(service, actor, session, name, revision, expected_digest=None):
@@ -285,6 +291,65 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
     }
 
 
+async def probe_catalog(
+    integration, credential, selected_model, recheck, *, client=None, credential_test=False
+):
+    is_openrouter = integration == "openrouter"
+    public_catalog = integration in _PUBLIC_CATALOGS
+    endpoint = _CATALOG_ENDPOINTS.get(integration)
+    started = monotonic()
+    recheck()
+    owned = client is None
+    if owned:
+        client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5)
+    try:
+        async with asyncio.timeout(None if is_openrouter else _METADATA_TIMEOUT_SECONDS):
+            recheck()
+            try:
+                if is_openrouter:
+                    metadata = await _openrouter_metadata(
+                        client, credential, selected_model, recheck
+                    )
+                else:
+                    state, models, complete = await _catalog(
+                        client, credential, endpoint, integration
+                    )
+                    available = (
+                        (
+                            _catalog_model_id(integration, selected_model) in models
+                            or (False if complete else None)
+                        )
+                        if selected_model and state == "catalog_confirmed"
+                        else None
+                    )
+                    metadata = {
+                        "state": state,
+                        "models": models[:256],
+                        "exact_model_available": available,
+                        "credential_authenticated": (
+                            False
+                            if not public_catalog and state == "authentication_failed"
+                            else True
+                            if state == "catalog_confirmed"
+                            and (
+                                integration in _AUTH_REQUIRED_CATALOGS
+                                or (credential_test and supports_credential_test(integration))
+                            )
+                            else None
+                        ),
+                    }
+            except httpx.HTTPError:
+                metadata = {"state": "unavailable"}
+            except (ValueError, RecursionError):
+                metadata = {"state": "invalid_catalog"}
+    except (TimeoutError, OSError):
+        metadata = {"state": "unavailable"}
+    finally:
+        if owned:
+            await client.aclose()
+    return {**metadata, "latency_ms": round((monotonic() - started) * 1000)}
+
+
 async def check_profile_metadata(
     service, actor, name, revision, *, client=None, catalog_only=False, fence=None
 ):
@@ -325,52 +390,14 @@ async def check_profile_metadata(
                 fence(session)
             _profile(service, actor, session, name, revision, expected_digest)
 
-    recheck()
-    owned = client is None
-    if owned:
-        client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5)
-    try:
-        async with asyncio.timeout(None if is_openrouter else _METADATA_TIMEOUT_SECONDS):
-            recheck()
-            try:
-                if is_openrouter:
-                    metadata = await _openrouter_metadata(
-                        client, credential, selected_model, recheck
-                    )
-                else:
-                    state, models, complete = await _catalog(
-                        client, credential, endpoint, integration
-                    )
-                    available = (
-                        (
-                            _catalog_model_id(integration, selected_model) in models
-                            or (False if complete else None)
-                        )
-                        if selected_model and state == "catalog_confirmed"
-                        else None
-                    )
-                    metadata = {
-                        "state": state,
-                        "models": models[:256],
-                        "exact_model_available": available,
-                        "credential_authenticated": (
-                            False
-                            if not public_catalog and state == "authentication_failed"
-                            else True
-                            if state == "catalog_confirmed"
-                            and integration in _AUTH_REQUIRED_CATALOGS
-                            else None
-                        ),
-                    }
-            except httpx.HTTPError:
-                metadata = {"state": "unavailable"}
-            except (ValueError, RecursionError):
-                metadata = {"state": "invalid_catalog"}
-    except (TimeoutError, OSError):
-        metadata = {"state": "unavailable"}
-    finally:
-        if owned:
-            await client.aclose()
+    metadata = await probe_catalog(
+        integration,
+        credential,
+        selected_model,
+        recheck,
+        client=client,
+        credential_test=catalog_only,
+    )
     result = ProviderMetadataView(
         provider_name=name,
         profile_revision=revision,
@@ -390,6 +417,7 @@ async def check_profile_metadata(
                 "providerName": name,
                 "profileRevision": revision,
                 "status": result.state,
+                "latencyMs": result.latency_ms,
                 "modelCount": len(result.models),
                 **(
                     {"openRouterDailyQuota": result.openrouter_daily_quota.model_dump(mode="json")}

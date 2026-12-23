@@ -23,6 +23,7 @@ from app.models.provider_configuration import (
     ModelOperatorSetupRequest,
     ModelOperatorSetupView,
     OnboardProvider,
+    ProviderIntegrationView,
     ProviderMetadataRequest,
     ProviderMetadataView,
     ProviderProfileView,
@@ -289,6 +290,17 @@ def list_profiles(request: Request, actor: ConfigurationActor):
     )
 
 
+@configuration_routes.get(
+    "/integrations", response_model=TypedApiResponse[list[ProviderIntegrationView]]
+)
+def list_integrations(request: Request):
+    from app.provider_configuration.metadata import supported_integrations
+
+    if request.app.state.provider_configuration_service.credential_vault is None:
+        require_local_operator_origin(request)
+    return TypedApiResponse(data=supported_integrations())
+
+
 @configuration_routes.post("/profiles", response_model=TypedApiResponse[ProviderProfileView])
 def save_profile(body: SaveProviderProfile, request: Request, actor: ConfigurationActor):
     return TypedApiResponse(data=request.app.state.provider_configuration_service.save(actor, body))
@@ -298,7 +310,31 @@ def save_profile(body: SaveProviderProfile, request: Request, actor: Configurati
     "/profiles/onboard", response_model=TypedApiResponse[ProviderProfileView]
 )
 def onboard_provider(body: OnboardProvider, request: Request, actor: ConfigurationActor):
-    return TypedApiResponse(data=request.app.state.provider_configuration_service.onboard(actor, body))
+    return TypedApiResponse(
+        data=request.app.state.provider_configuration_service.onboard(actor, body)
+    )
+
+
+@configuration_routes.post(
+    "/profiles/test-and-save", response_model=TypedApiResponse[ProviderProfileView]
+)
+async def test_and_save(body: OnboardProvider, request: Request, actor: ConfigurationActor):
+    from app.provider_configuration.onboarding import test_and_save_provider
+
+    return TypedApiResponse(
+        data=await test_and_save_provider(
+            request.app.state.provider_configuration_service, actor, body
+        )
+    )
+
+
+@configuration_routes.post("/profiles/retest", response_model=TypedApiResponse[ProviderProfileView])
+def retest_profile(body: OnboardProvider, request: Request, actor: ConfigurationActor):
+    if body.api_key is not None or not body.expected_revision:
+        raise DomainError("MODEL_RETEST_REQUIRES_SAVED_PROFILE", "Select a saved provider.", 422)
+    return TypedApiResponse(
+        data=request.app.state.provider_configuration_service.onboard(actor, body, retest=True)
+    )
 
 
 @configuration_routes.post(

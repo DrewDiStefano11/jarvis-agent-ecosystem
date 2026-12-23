@@ -45,6 +45,7 @@ class ProviderIntegrationView(BaseModel):
     metadata_check: Literal["unavailable", "public_catalog", "credentialed"]
     inference_supported: bool
     manual_test_supported: bool = False
+    credential_test_supported: bool = False
 
 
 class ProviderProfileConfiguration(BaseModel):
@@ -193,6 +194,7 @@ class ProviderMetadataView(BaseModel):
         "invalid_catalog",
     ]
     exact_model_available: bool | None = None
+    latency_ms: int | None = Field(default=None, ge=0)
     models: list[str] = Field(default_factory=list, max_length=256)
     credential_authenticated: bool | None = None
     provider_key_usage_usd: float | None = Field(default=None, ge=0, le=10**12)
@@ -203,8 +205,21 @@ class ProviderOnboardingView(BaseModel):
     profile_revision: int
     status: Literal["queued", "discovering", "checked", "blocked"]
     catalog: ProviderMetadataView | None = None
+    recent_tests: list[ProviderConnectionObservation] = Field(default_factory=list, max_length=5)
     last_checked_at: datetime | None = None
     next_check_at: datetime | None = None
     blocker: (
         Literal["verified_evidence_required", "credential_unavailable", "permission_revoked"] | None
     ) = None
+
+
+class ProviderConnectionObservation(BaseModel):
+    tested_at: datetime
+    state: Literal[
+        "catalog_confirmed",
+        "authentication_failed",
+        "rate_limited",
+        "unavailable",
+        "invalid_catalog",
+    ]
+    latency_ms: int | None = Field(default=None, ge=0)

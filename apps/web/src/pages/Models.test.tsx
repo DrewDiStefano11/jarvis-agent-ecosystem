@@ -31,6 +31,7 @@ describe('AI provider configuration', () => {
     vi.mocked(useAppStore).mockReturnValue({providers:{...providers,data:{...providers.data,profiles:[profile]},acceptance,
       approveAndExecuteGroqAcceptance:approve,refreshGroqAcceptance:vi.fn()},runtime:{actorId:'model-operator'}} as unknown as ReturnType<typeof useAppStore>)
     render(<Models/>)
+    fireEvent.click(screen.getByText('Advanced settings'))
     expect(approve).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button',{name:'Approve and send exactly one Groq request'}))
     await waitFor(()=>expect(approve).toHaveBeenCalledWith('acceptance-1','a'.repeat(64)))
@@ -65,9 +66,9 @@ describe('AI provider configuration', () => {
     fireEvent.submit(key.form!)
     await waitFor(() => expect(providers.onboardProvider).toHaveBeenCalledExactlyOnceWith({
       integration: 'sentio_gate', api_key: 'synthetic-form-input',
-    }))
+    }, 'model-operator'))
     expect(key.value).toBe('')
-    expect(screen.getByText('Provider saved. Model discovery is queued.')).toBeInTheDocument()
+    expect(screen.getByText('Connection verified and provider saved.')).toBeInTheDocument()
     expect(providers.saveProvider).not.toHaveBeenCalled()
   })
 
@@ -75,7 +76,7 @@ describe('AI provider configuration', () => {
     providers.onboardProvider.mockRejectedValueOnce(new Error('gsk_error_must_remain_private'))
     render(<Models/>)
     fireEvent.submit(screen.getByLabelText('API key').closest('form')!)
-    await screen.findByText(/Provider was not saved/)
+    await screen.findByText(/Could not test and save/)
     expect(document.body.textContent).not.toContain('gsk_error_must_remain_private')
   })
 

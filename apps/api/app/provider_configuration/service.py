@@ -178,7 +178,7 @@ class ProviderConfigurationService:
             )
         return existing
 
-    def onboard(self, actor, body: OnboardProvider):
+    def onboard(self, actor, body: OnboardProvider, *, retest=False):
         from app.provider_configuration.onboarding import queue_discovery, resolve_change
 
         if body.api_key is not None or body.expected_revision == 0:
@@ -193,6 +193,7 @@ class ProviderConfigurationService:
             if (
                 job is None
                 or job.revision != row.revision
+                or (retest and job.status not in {"queued", "discovering"})
                 or (job.status == "blocked" and job.blocker == "permission_revoked")
             ):
                 queue_discovery(self, session, row, actor.actor_id, datetime.now(UTC))
@@ -201,7 +202,12 @@ class ProviderConfigurationService:
         return result
 
     def save(
-        self, actor, body: SaveProviderProfile | OnboardProvider | ManageProvider, *, name=None
+        self,
+        actor,
+        body: SaveProviderProfile | OnboardProvider | ManageProvider,
+        *,
+        name=None,
+        catalog=None,
     ):
         from app.provider_configuration.onboarding import queue_discovery, resolve_change
 
@@ -368,7 +374,7 @@ class ProviderConfigurationService:
             row.updated_at = datetime.now(UTC)
             session.flush()
             if onboarding:
-                queue_discovery(self, session, row, actor.actor_id, row.updated_at)
+                queue_discovery(self, session, row, actor.actor_id, row.updated_at, catalog=catalog)
             else:
                 pending = session.get(
                     ProviderOnboardingRow, body.provider_name, with_for_update=True

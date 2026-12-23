@@ -11,16 +11,23 @@ from app.core.errors import DomainError
 from app.db.models import AuditEventRow
 from app.models.provider_configuration import (
     ManageProvider,
+    ProviderMetadataView,
     ProviderOnboardingView,
     SaveProviderProfile,
 )
-from app.provider_configuration.metadata import check_profile_metadata, supports_catalog
+from app.provider_configuration.metadata import (
+    check_profile_metadata,
+    probe_catalog,
+    supports_catalog,
+    supports_credential_test,
+)
 from app.provider_configuration.repository import ProviderOnboardingRow
 
 _CLAIM_TTL = timedelta(minutes=1)
 _REFRESH_INTERVAL = timedelta(days=1)
 _RATE_LIMIT_INTERVAL = timedelta(hours=1)
 _QUEUED = "model.provider.discovery_queued"
+_VERIFIED = "model.provider.connection_verified"
 
 
 def resolve_change(body, name, existing):
@@ -76,19 +83,90 @@ def _credential_required():
     )
 
 
-def queue_discovery(service, session, profile, actor_id, now):
+async def test_and_save_provider(service, actor, body):
+    if body.api_key is None:
+        _credential_required()
+    name = body.provider_name or body.integration.value
+    if not supports_credential_test(body.integration):
+        raise DomainError(
+            "MODEL_METADATA_UNSUPPORTED", "This integration requires advanced setup.", 409
+        )
+
+    def recheck():
+        with service.repository.sessions() as session:
+            service.authorize(actor, session)
+            existing = service._current_revision(session, name, body.expected_revision)
+            resolve_change(body, name, existing)
+
+    result = await probe_catalog(body.integration, body.api_key, "", recheck, credential_test=True)
+    if result["state"] != "catalog_confirmed" or result.get("credential_authenticated") is not True:
+        with service.app.state.task_leases._write() as session:
+            service.authorize(actor, session)
+            service.app.state.task_leases._add_event(
+                session,
+                "model.provider.connection_rejected",
+                "Provider connection test failed",
+                actor_identity_id=actor.actor_id,
+                payload={"integration": body.integration.value, "status": result["state"]},
+            )
+        service.app.state.repository.refresh_event_cursor()
+        code, message = {
+            "authentication_failed": (
+                "MODEL_TEST_AUTHENTICATION_FAILED",
+                "The provider rejected the API key.",
+            ),
+            "rate_limited": (
+                "MODEL_TEST_RATE_LIMITED",
+                "The provider rate-limited the test. Try again later.",
+            ),
+            "invalid_catalog": (
+                "MODEL_TEST_INVALID_RESPONSE",
+                "The provider returned an invalid model catalog.",
+            ),
+        }.get(
+            result["state"],
+            ("MODEL_TEST_UNAVAILABLE", "The provider could not be reached or verified."),
+        )
+        raise DomainError(code, message, 409)
+    catalog = ProviderMetadataView(
+        provider_name=name, profile_revision=body.expected_revision + 1, **result
+    )
+    return service.save(actor, body, catalog=catalog)
+
+
+def queue_discovery(service, session, profile, actor_id, now, *, catalog=None):
     row = session.get(ProviderOnboardingRow, profile.provider_name, with_for_update=True)
     if row is None:
         row = ProviderOnboardingRow(provider_name=profile.provider_name)
         session.add(row)
+    same_revision = row.revision == profile.revision
     row.actor_id = actor_id
     row.revision = profile.revision
     row.status = "queued"
     row.claim_token = None
     row.next_check_at = now
-    row.last_checked_at = None
-    row.catalog = None
-    row.blocker = None
+    if not same_revision:
+        row.last_checked_at = None
+        row.catalog = None
+        row.blocker = None
+    if catalog is not None:
+        row.last_checked_at = now
+        row.catalog = catalog.model_dump(mode="json")
+        row.status = "checked"
+        row.next_check_at = now + _REFRESH_INTERVAL
+        row.blocker = "verified_evidence_required"
+        service.app.state.task_leases._add_event(
+            session,
+            _VERIFIED,
+            "Provider connection tested before save",
+            actor_identity_id=actor_id,
+            payload={
+                "providerName": profile.provider_name,
+                "profileRevision": profile.revision,
+                "status": catalog.state,
+                "latencyMs": catalog.latency_ms,
+            },
+        )
     service.app.state.task_leases._add_event(
         session,
         _QUEUED,
@@ -108,6 +186,28 @@ def onboarding_status(service, actor, profiles):
         return {}
     with service.repository.sessions() as session:
         service.authorize(actor, session)
+        payload = AuditEventRow.payload["payload"]
+        recent = session.scalars(
+            select(AuditEventRow)
+            .where(
+                AuditEventRow.event_type.in_((_VERIFIED, "model.provider.metadata_completed")),
+                payload["providerName"].as_string().in_(revisions),
+            )
+            .order_by(AuditEventRow.timestamp.desc(), AuditEventRow.id.desc())
+            .limit(100)
+        )
+        history = {name: [] for name in revisions}
+        for event in recent:
+            result = event.payload["payload"]
+            entries = history[result["providerName"]]
+            if len(entries) < 5:
+                entries.append(
+                    {
+                        "tested_at": _utc(event.timestamp),
+                        "state": result["status"],
+                        "latency_ms": result.get("latencyMs"),
+                    }
+                )
         rows = session.scalars(
             select(ProviderOnboardingRow).where(ProviderOnboardingRow.provider_name.in_(revisions))
         )
@@ -119,6 +219,7 @@ def onboarding_status(service, actor, profiles):
                 last_checked_at=_utc(row.last_checked_at),
                 next_check_at=None if row.claim_token else _utc(row.next_check_at),
                 blocker=row.blocker,
+                recent_tests=history[row.provider_name],
             )
             for row in rows
             if revisions[row.provider_name] == row.revision
