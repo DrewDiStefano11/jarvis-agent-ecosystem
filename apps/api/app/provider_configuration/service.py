@@ -376,7 +376,19 @@ class ProviderConfigurationService:
             row.updated_at = datetime.now(UTC)
             session.flush()
             if onboarding:
-                queue_discovery(self, session, row, actor.actor_id, row.updated_at, catalog=catalog)
+                queue_discovery(
+                    self,
+                    session,
+                    row,
+                    actor.actor_id,
+                    row.updated_at,
+                    catalog=catalog,
+                    qualify=(
+                        self.credential_vault is None
+                        and configuration.integration == "groq"
+                        and body.api_key is not None
+                    ),
+                )
             else:
                 pending = session.get(
                     ProviderOnboardingRow, body.provider_name, with_for_update=True

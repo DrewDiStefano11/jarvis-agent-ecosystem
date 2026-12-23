@@ -21,6 +21,7 @@ from app.provider_configuration.metadata import (
     supports_catalog,
     supports_credential_test,
 )
+from app.provider_configuration.native_qualification import WINDOW, qualify_saved_groq
 from app.provider_configuration.native_test import test_active_planning_route
 from app.provider_configuration.repository import ProviderOnboardingRow
 
@@ -30,7 +31,6 @@ _RATE_LIMIT_INTERVAL = timedelta(hours=1)
 _QUEUED = "model.provider.discovery_queued"
 _VERIFIED = "model.provider.connection_verified"
 _LIVE_STARTED = "model.provider.live_test_started"
-_TEST_WINDOW = timedelta(minutes=5)
 
 
 def resolve_change(body, name, existing):
@@ -140,7 +140,10 @@ async def test_and_save_provider(service, actor, body):
     return service.save(actor, body, catalog=catalog)
 
 
-def queue_discovery(service, session, profile, actor_id, now, *, catalog=None, retest=False):
+def queue_discovery(
+    service, session, profile, actor_id, now, *, catalog=None, retest=False, qualify=False
+):
+    request_inference = retest or qualify
     row = session.get(ProviderOnboardingRow, profile.provider_name, with_for_update=True)
     if row is None:
         row = ProviderOnboardingRow(provider_name=profile.provider_name)
@@ -156,20 +159,21 @@ def queue_discovery(service, session, profile, actor_id, now, *, catalog=None, r
         row.catalog = None
         row.blocker = None
         row.live_test = None
-    if retest or catalog is not None:
+    if request_inference or catalog is not None:
         previous_success = row.live_test.get("last_successful_at") if row.live_test else None
         row.live_test = {
             "test_id": uuid4().hex,
             "requested_at": now.isoformat(),
-            "status": "queued" if retest else "blocked",
+            "status": "queued" if request_inference else "blocked",
             "last_successful_at": previous_success,
-            **({} if retest else {"reason": "verified_route_required"}),
+            **({} if request_inference else {"reason": "verified_route_required"}),
         }
     if catalog is not None:
         row.last_checked_at = now
         row.catalog = catalog.model_dump(mode="json")
-        row.status = "checked"
-        row.next_check_at = now + _REFRESH_INTERVAL
+        if not request_inference:
+            row.status = "checked"
+            row.next_check_at = now + _REFRESH_INTERVAL
         row.blocker = "verified_evidence_required"
         service.app.state.task_leases._add_event(
             session,
@@ -191,7 +195,7 @@ def queue_discovery(service, session, profile, actor_id, now, *, catalog=None, r
         payload={
             "providerName": profile.provider_name,
             "profileRevision": profile.revision,
-            **({"liveTestId": row.live_test["test_id"]} if retest else {}),
+            **({"liveTestId": row.live_test["test_id"]} if request_inference else {}),
         },
     )
 
@@ -284,9 +288,9 @@ async def tick_provider_onboarding(service, *, client=None):
         return row
 
     def authorize_request(session, *, live_test_id=None):
-        fence(session)
+        row = fence(session)
         payload = AuditEventRow.payload["payload"]
-        query = select(AuditEventRow.id).where(
+        query = select(AuditEventRow).where(
             AuditEventRow.event_type == _QUEUED,
             AuditEventRow.actor == actor_id,
             payload["providerName"].as_string() == name,
@@ -295,7 +299,14 @@ async def tick_provider_onboarding(service, *, client=None):
         if live_test_id is not None:
             query = query.where(payload["liveTestId"].as_string() == live_test_id)
         proof = session.scalar(query.limit(1))
-        if proof is None:
+        if proof is None or (
+            live_test_id is not None
+            and (
+                row.live_test is None
+                or row.live_test["test_id"] != live_test_id
+                or _utc(proof.timestamp) + WINDOW <= datetime.now(UTC)
+            )
+        ):
             raise DomainError(
                 "MODEL_CONFIGURATION_PERMISSION_DENIED", "Provider discovery is unauthorized.", 403
             )
@@ -335,9 +346,7 @@ async def tick_provider_onboarding(service, *, client=None):
             if intent and intent["status"] == "running":
                 live_result = {"status": "interrupted", "reason": "previous_dispatch_uncertain"}
             elif intent and intent["status"] == "queued":
-                if datetime.fromisoformat(intent["requested_at"]) + _TEST_WINDOW <= datetime.now(
-                    UTC
-                ):
+                if datetime.fromisoformat(intent["requested_at"]) + WINDOW <= datetime.now(UTC):
                     live_result = {"status": "blocked", "reason": "test_request_expired"}
                 elif catalog is None:
                     live_result = {"status": "blocked", "reason": blocker or "catalog_unavailable"}
@@ -361,7 +370,7 @@ async def tick_provider_onboarding(service, *, client=None):
                         service.app.state.task_leases._add_event(
                             session,
                             _LIVE_STARTED,
-                            "Scoped provider planning test admission claimed",
+                            "Scoped provider inference test admission claimed",
                             actor_identity_id=actor_id,
                             payload={
                                 "providerName": name,
@@ -371,15 +380,14 @@ async def tick_provider_onboarding(service, *, client=None):
                         )
                         row.live_test = {**intent, "status": "running"}
         if intent and intent["status"] == "queued" and live_result is None:
-            live_result = await test_active_planning_route(
-                service,
-                actor,
-                name,
-                revision,
-                catalog,
-                intent,
-                lambda session: authorize_request(session, live_test_id=intent["test_id"]),
-            )
+
+            def authorize_live(session):
+                authorize_request(session, live_test_id=intent["test_id"])
+
+            args = (service, actor, name, revision, catalog, intent, authorize_live)
+            live_result = await qualify_saved_groq(*args)
+            if live_result is None:
+                live_result = await test_active_planning_route(*args)
     except DomainError as error:
         if error.code == "MODEL_DISCOVERY_CLAIM_LOST":
             return
@@ -402,11 +410,12 @@ async def tick_provider_onboarding(service, *, client=None):
                 service.app.state.task_leases._add_event(
                     session,
                     "model.provider.live_test_completed",
-                    "Verified provider test ended",
+                    "Provider inference test ended",
                     actor_identity_id=actor_id,
                     payload={
                         "providerName": name,
                         "profileRevision": revision,
+                        "liveTestId": row.live_test["test_id"],
                         "status": live_result["status"],
                         "reason": live_result.get("reason"),
                     },
@@ -414,7 +423,11 @@ async def tick_provider_onboarding(service, *, client=None):
             row.next_check_at = None
             if catalog and catalog.state == "catalog_confirmed":
                 row.next_check_at = now + _REFRESH_INTERVAL
-                row.blocker = "verified_evidence_required"
+                row.blocker = (
+                    None
+                    if row.live_test and row.live_test["status"] == "passed"
+                    else "verified_evidence_required"
+                )
             elif catalog and catalog.state in {"rate_limited", "unavailable", "invalid_catalog"}:
                 interval = (
                     _RATE_LIMIT_INTERVAL if catalog.state == "rate_limited" else _REFRESH_INTERVAL

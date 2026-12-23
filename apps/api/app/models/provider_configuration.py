@@ -242,3 +242,5 @@ class ProviderLiveTestView(BaseModel):
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     planning_passed: bool | None = None
+    quality_percent: float | None = Field(default=None, ge=0, le=100)
+    qualification_checks: dict[str, str] | None = None

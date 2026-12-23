@@ -112,6 +112,11 @@ const connectionStates: Record<string, string> = {
 
 const liveTestReasons: Record<string, string> = {
   verified_route_required: 'Requires an enabled, verified zero-cost route for this exact model.',
+  groq_free_account_evidence_required: 'Groq requires current Free organization evidence for this key and model, and a successful quota bootstrap under Advanced configuration.',
+  groq_free_account_evidence_expired: 'The verified Groq Free organization evidence expired.',
+  groq_quota_unavailable: 'The verified Groq quota is unavailable.',
+  qualification_authority_changed: 'Qualification authorization changed during the test.',
+  qualification_checks_failed: 'One or more synthetic qualification checks failed.',
   approved_model_not_in_catalog: 'The approved model was absent from the current catalog.',
   previous_dispatch_uncertain: 'The previous dispatch was interrupted and was not replayed.',
   catalog_unavailable: 'Catalog discovery failed before inference could run.',
@@ -321,7 +326,7 @@ export function Models() {
         const matchesAcceptance = profile.integration === 'groq'
           && acceptance?.plan.provider_name === profile.provider_name
           && acceptance.plan.profile_revision === profile.revision
-          && acceptance.plan.evidence.model === profile.selected_model ? acceptance : null
+          && (!profile.selected_model || acceptance.plan.evidence.model === profile.selected_model) ? acceptance : null
         const obs = matchesAcceptance?.quota_observation
         const onboarding = providers.data?.onboarding?.[profile.provider_name]
         const catalog = onboarding?.catalog
@@ -783,7 +788,12 @@ export function Models() {
                   {inspectedProvider.liveTest && <details>
                     <summary>Latest live test · {inspectedProvider.liveTest.status}</summary>
                     {inspectedProvider.liveTest.reason && <p>{liveTestReasons[inspectedProvider.liveTest.reason] ?? inspectedProvider.liveTest.reason.replaceAll('_', ' ')}</p>}
-                    {inspectedProvider.liveTest.planning_passed != null && <p>Planning check {inspectedProvider.liveTest.planning_passed ? 'passed' : 'failed'}</p>}
+                    {inspectedProvider.liveTest.quality_percent != null && <p>Qualification score {inspectedProvider.liveTest.quality_percent}%</p>}
+                    {inspectedProvider.liveTest.qualification_checks
+                      ? <ul>{Object.entries(inspectedProvider.liveTest.qualification_checks).map(([check, result]) => (
+                          <li key={check}>{check.replaceAll('_', ' ')} · {result === 'ok' ? 'passed' : result.replaceAll('_', ' ')}</li>
+                        ))}</ul>
+                      : inspectedProvider.liveTest.planning_passed != null && <p>Planning check {inspectedProvider.liveTest.planning_passed ? 'passed' : 'failed'}</p>}
                     {inspectedProvider.liveTest.prompt && <><strong>Prompt</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.liveTest.prompt}</pre></>}
                     {inspectedProvider.liveTest.response && <><strong>Response</strong><pre style={{ whiteSpace: 'pre-wrap' }}>{inspectedProvider.liveTest.response}</pre></>}
                   </details>}

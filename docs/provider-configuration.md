@@ -27,21 +27,29 @@ refresh. **Remove provider** also revokes the stored credential and removes
 the profile from the active list. Its audit trail and benchmark history are
 retained. Restore it from **Removed providers** with a new key.
 
-Catalog discovery uses fixed read-only endpoints. Provider listings, free
-labels and quotas are informational. Hosted smoke tests, qualification and
-activation still require independently verified account and exact-model
-evidence under the existing policy. Validate live qualification separately
-using the provider's authorized nonbillable path.
+Catalog discovery uses fixed read-only endpoints. The native Groq
+**Test & Save** and **Test** actions authorize a qualification run for the
+saved profile revision and exact `openai/gpt-oss-120b` model. Before inference,
+JARVIS requires an authenticated catalog match and a current Free organization
+receipt for the saved key, with successful one-request bootstrap and initialized
+quota tracking. Complete that first-time bootstrap under **Advanced settings**
+if the receipt is missing. When the same operator completes bootstrap, JARVIS
+automatically resumes a saved test that was waiting for the receipt.
 
-The saved-provider **Test** action can run one synthetic planning case on
-an existing native route when verified cloud inference is enabled, the
-active profile and exact catalog model match the independently verified
-allowance, and the native quota and emergency-stop guards permit it. The
-worker commits the dispatch claim before egress and records an interrupted
-attempt without resending it. The **Provider & Quota Inspector** shows
-the bounded prompt, redacted response, measured usage and planning verdict.
-The check does not assign roles or activate an unverified route. Hosted
-Resources continues to use its separately approved exact screening plans.
+Qualification can run while production routing is disabled. An authorization
+expires after five minutes or when its account evidence expires, whichever comes
+first. Each of the five synthetic checks has an eight-second timeout and a
+256-token output limit. The worker rechecks the saved revision, account receipt,
+operator permission, emergency stop and Groq quota before sending. It records the
+exact request plan and per-case evidence in the audit log. An interrupted
+dispatch is never replayed automatically. The **Provider & Quota Inspector**
+shows the screen results and the planning request's redacted answer, latency and
+usage. Production activation remains a separate owner decision with verified
+account evidence, host settings and eligible routing policy.
+
+On an already active verified native route, **Test** can also run the existing
+single synthetic planning check. Hosted Resources uses its existing approved
+exact screening plans.
 
 Gemini uses the [native model listing](https://ai.google.dev/api/models)
 with the API key in the request header. Gemini and [Cohere](https://docs.cohere.com/v2/reference/list-models)

@@ -58,6 +58,8 @@ export interface ProviderLiveTest {
   input_tokens?: number | null
   output_tokens?: number | null
   planning_passed?: boolean | null
+  quality_percent?: number | null
+  qualification_checks?: Record<string, string> | null
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]

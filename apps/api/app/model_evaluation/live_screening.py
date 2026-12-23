@@ -80,7 +80,7 @@ def _constrain_diagnostic_answer(request, case_id, dataset_version):
     return request.model_copy(update={"output_schema": schema})
 
 
-class _ScreeningProvider:
+class ScreeningProvider:
     inference_mode = "approved_provider"
     is_local = False
 
@@ -438,7 +438,7 @@ class LiveScreeningService:
                 require_allowance(grant, prepared.plan.model)
                 self.free.configure([grant])
 
-            provider = _ScreeningProvider(adapter, self.capacity, prepared.plan)
+            provider = ScreeningProvider(adapter, self.capacity, prepared.plan)
             cases = _screening_cases(prepared.plan.dataset_version)
             tasks = [
                 item.task.model_copy(update={"timeout_seconds": timeout_seconds}) for item in cases

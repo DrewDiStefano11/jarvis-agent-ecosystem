@@ -22,6 +22,7 @@ from app.models.groq_acceptance import (
 )
 from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
 from app.models.model_benchmark import GroqSmokeResult
+from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL
 from app.provider_configuration.groq_repository import (
     GroqAcceptanceRow,
     GroqRateStateRow,
@@ -102,7 +103,13 @@ class GroqAcceptanceService:
         row, configuration = existing
         if (
             configuration.integration != "groq"
-            or configuration.selected_model != evidence.model
+            or (
+                configuration.selected_model != evidence.model
+                and not (
+                    not configuration.selected_model
+                    and evidence.model == GROQ_REASONING_DIAGNOSTIC_MODEL
+                )
+            )
             or not row.encrypted_credential
         ):
             raise DomainError(
@@ -485,5 +492,36 @@ class GroqAcceptanceService:
             rate, _ = self.repository.rate(session, row.scope_key)
             self.repository.write(session, rate, state, "rate", actor.actor_id)
             self.repository.write(session, row, result, "acceptance", actor.actor_id)
+            if initialized and self.configuration.credential_vault is None:
+                self._resume_saved_qualification(session, actor, view.plan)
         self.app.state.repository.refresh_event_cursor()
         return result
+
+    def _resume_saved_qualification(self, session, actor, plan):
+        from app.provider_configuration.onboarding import queue_discovery
+        from app.provider_configuration.repository import ProviderOnboardingRow
+
+        if plan.evidence.model != GROQ_REASONING_DIAGNOSTIC_MODEL:
+            return
+        current = self.configuration.repository.read(session, plan.provider_name)
+        job = session.get(ProviderOnboardingRow, plan.provider_name, with_for_update=True)
+        if (
+            current is None
+            or current[0].revision != plan.profile_revision
+            or current[0].private_digest != plan.profile_digest
+            or job is None
+            or job.revision != plan.profile_revision
+            or job.actor_id != actor.actor_id
+            or job.claim_token is not None
+            or not job.live_test
+            or job.live_test.get("reason") != "groq_free_account_evidence_required"
+        ):
+            return
+        queue_discovery(
+            self.configuration,
+            session,
+            current[0],
+            actor.actor_id,
+            self.repository.now(),
+            qualify=True,
+        )

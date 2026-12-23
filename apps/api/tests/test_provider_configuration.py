@@ -599,6 +599,164 @@ async def test_connection_test_saves_only_after_authenticated_catalog(profile_ap
     assert calls == ["GET", "GET", "GET", "GET"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove_during_run", [False, True])
+async def test_saved_groq_qualifies_before_production_activation(
+    profile_app, monkeypatch, remove_during_run
+):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    import httpx
+
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.groq_acceptance import PrepareGroqAcceptance
+    from app.models.provider_configuration import ManageProvider, OnboardProvider
+    from app.provider_configuration import onboarding
+    from app.provider_configuration.native_qualification import MODEL
+    from app.provider_configuration.onboarding import (
+        onboarding_status,
+        tick_provider_onboarding,
+    )
+    from app.provider_configuration.onboarding import (
+        test_and_save_provider as connect,
+    )
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    benchmark_answers = iter(
+        [
+            {"expression": "max(lower,min(value,upper))"},
+            {"expression": "start <= index < end", "cause": "inclusive_end"},
+            {"jobs": 4, "limiting_budget": "tokens"},
+            {
+                "steps": ["backup", "migrate", "deploy", "verify"],
+                "on_failed_verification": "stop_and_restore",
+            },
+            {"status": "pending", "may_deploy": False},
+        ]
+    )
+    inference_calls = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": MODEL}]})
+        assert request.url.host == "api.groq.com"
+        assert request.url.path == "/openai/v1/chat/completions"
+        assert request.headers["Authorization"] == f"Bearer {SECRET}"
+        body = json.loads(request.content)
+        assert body["model"] == MODEL and "tools" not in body
+        inference_calls.append(body)
+        bootstrap = len(inference_calls) == 1
+        assert body["max_completion_tokens"] == (512 if bootstrap else 256)
+        if remove_during_run and len(inference_calls) == 2:
+            service.save(actor, ManageProvider(action="remove", expected_revision=1), name="groq")
+        return httpx.Response(
+            200,
+            headers={
+                "x-ratelimit-limit-requests": "1000",
+                "x-ratelimit-remaining-requests": str(1000 - len(inference_calls)),
+                "x-ratelimit-reset-requests": "1m26s",
+                "x-ratelimit-limit-tokens": "8000",
+                "x-ratelimit-remaining-tokens": str(8000 - 143 * len(inference_calls)),
+                "x-ratelimit-reset-tokens": "1s",
+            },
+            json={
+                "model": MODEL,
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"ok": True} if bootstrap else next(benchmark_answers)
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 23, "total_tokens": 143},
+            },
+        )
+
+    original_probe = onboarding.probe_catalog
+    async with httpx.AsyncClient(
+        base_url="https://api.groq.com/openai/v1/",
+        transport=httpx.MockTransport(respond),
+        headers={"Authorization": f"Bearer {SECRET}"},
+    ) as client:
+
+        async def probe(*args, **kwargs):
+            return await original_probe(*args, **kwargs, client=client)
+
+        monkeypatch.setattr(onboarding, "probe_catalog", probe)
+        monkeypatch.setattr(
+            OpenAICompatibleProvider, "_client_or_new", lambda self: (client, False)
+        )
+        saved = await connect(service, actor, OnboardProvider(integration="groq", api_key=SECRET))
+        assert onboarding_status(service, actor, [saved])["groq"].live_test.status == "queued"
+        await tick_provider_onboarding(service, client=client)
+        blocked = onboarding_status(service, actor, [saved])["groq"].live_test
+        assert blocked.reason == "groq_free_account_evidence_required"
+        assert inference_calls == []
+
+        now = datetime.now(UTC)
+        acceptance = app.state.groq_acceptance_service
+        view = acceptance.prepare(
+            actor,
+            PrepareGroqAcceptance(
+                provider_name="groq",
+                expected_revision=saved.revision,
+                account_evidence={
+                    "account_id": "fixture-free-org",
+                    "model": MODEL,
+                    "credential_fingerprint": sha256(SECRET.encode()).hexdigest(),
+                    "plan": "Free",
+                    "nonbillable": True,
+                    "billing_enabled": False,
+                    "credit_consumption": False,
+                    "automatic_recharge": False,
+                    "limits": {"rpm": 30, "rpd": 1000, "tpm": 8000, "tpd": 200000},
+                    "verified_at": now,
+                    "valid_until": now + timedelta(minutes=10),
+                    "evidence_references": ["fixture://synthetic-console"],
+                    "evidence_digest": sha256(b"synthetic test only").hexdigest(),
+                    "account_key_association_confirmed": True,
+                },
+            ),
+        )
+        acceptance.approve(actor, view.id, view.plan_hash)
+        receipt = await acceptance.execute(actor, view.id, view.plan_hash, client=client)
+        assert receipt.initialized_capacity
+        await tick_provider_onboarding(service, client=client)
+        await tick_provider_onboarding(service, client=client)
+
+    assert not app.state.settings.verified_cloud_execution_allowed
+    assert not app.state.provider_configuration.live("groq")
+    if remove_during_run:
+        assert len(inference_calls) == 2
+        return
+
+    assert not service.list(actor)[0].enabled
+    result = onboarding_status(service, actor, [saved])["groq"].live_test
+    assert result.status == "passed", result.model_dump_json()
+    assert len(inference_calls) == 6
+    assert result.quality_percent == 100 and result.planning_passed
+    assert (
+        result.latency_ms is not None and result.input_tokens == 120 and result.output_tokens == 23
+    )
+    assert "stop_and_restore" in result.response
+    with service.repository.sessions() as session:
+        events = list(
+            session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type == "model.provider.qualification_case_completed"
+                )
+            )
+        )
+        assert len(events) == 5
+        assert all(event.payload["payload"]["testId"] == result.test_id for event in events)
+        assert SECRET not in json.dumps([event.payload for event in events])
+
+
 def test_saved_retest_sends_one_planning_case_on_an_activated_route(profile_app, monkeypatch):
     import asyncio
     from hashlib import sha256
