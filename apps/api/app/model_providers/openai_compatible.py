@@ -368,6 +368,9 @@ class OpenAICompatibleProvider(ProviderBase):
         client, owned = self._client_or_new()
         started = perf_counter()
         translated_error: ModelProviderError | None = None
+        dispatched_at = None
+        response = None
+        body = None
         try:
             self._require_current_configuration()
             if groq_context is not None:
@@ -387,6 +390,7 @@ class OpenAICompatibleProvider(ProviderBase):
                     ) from None
                 groq_context["reserved"] = True
             self._require_current_configuration()
+            dispatched_at = datetime.now(UTC)
             response = await post_model_response(
                 client,
                 "chat/completions",
@@ -398,8 +402,6 @@ class OpenAICompatibleProvider(ProviderBase):
                 headers=self._headers() if self._client is not None else None,
                 timeout=request.timeout_seconds or self.timeout_seconds,
             )
-            if self.quota_observer is not None and self.free_allowance is not None:
-                self.quota_observer(self.free_allowance, model, response.headers)
             if groq_context is not None:
                 groq_context["received_at"] = datetime.now(UTC)
                 if response.status_code == 429:
@@ -426,6 +428,12 @@ class OpenAICompatibleProvider(ProviderBase):
                 correlation_id=request.correlation_id,
             )
         finally:
+            if (
+                dispatched_at is not None
+                and self.quota_observer is not None
+                and self.free_allowance is not None
+            ):
+                self.quota_observer(self.free_allowance, model, dispatched_at, response, body)
             if owned:
                 await client.aclose()
         if translated_error is not None:

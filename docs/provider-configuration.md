@@ -58,6 +58,40 @@ last observation. Gemini and Cohere screening grades bare JSON separately from
 answer correctness and can rescore archived replies with a single complete
 Markdown fence without making another request.
 
+### Quota sources
+
+The inspector distinguishes provider counters, documented limits, estimated
+upper bounds based on JARVIS usage, and local qualification budgets. It shows
+a percentage only when both a total and a remaining value are available.
+Requests, reported tokens, and quota observations are associated with the
+saved credential. Estimates can miss usage from other applications and never
+grant permission to run inference.
+
+| Provider | Quota coverage |
+| --- | --- |
+| Groq | Persisted daily request and minute token headers, plus documented limits from the exact account receipt. |
+| Gemini | Exact free-project quota violations when the API reports them, plus recorded requests and input/output tokens. Standard keys do not expose the active project limits shown in [AI Studio](https://ai.google.dev/gemini-api/docs/rate-limits). |
+| Cohere | Confirmed trial key scopes get the published monthly ceiling and a per-model minute estimate based on local traffic. Use a dashboard snapshot for monthly remaining, since the [trial limits](https://docs.cohere.com/docs/rate-limits) do not establish the key's current period or usage elsewhere. |
+| Typhoon | Documented rolling request rates for the [exact supported text models](https://docs.opentyphoon.ai/en/rate-limits/), estimated headroom and observed token consumption. The local daily test budget is separate. |
+| AIHubMix | [Live trial policy](https://aihubmix.com/call/free_quota_config), paired gateway headers and provider trial-exhaustion replies. The policy endpoint exposes limits and weights for several tiers. Only the confirmed no-top-up scope supplies a trial estimate. |
+| OpenRouter | The [current key](https://openrouter.ai/docs/api_reference/limits) exposes the account's free-model daily requests. |
+| SambaNova | Per-minute and per-day request headers on eligible calls. |
+| Pollinations | The [balance endpoint](https://gen.pollinations.ai/docs/tag/account) exposes Quest credits with account usage permission. A key budget or paid balance does not supply a free quota. |
+| Cloudflare | With the exact account already bound to its saved key and [Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/), a metadata check reads Workers AI daily neurons and the published UTC-reset free allocation. |
+| Mistral, Hyperbolic, Novita, Chutes | Spending limits or balances are distinct from a free inference allowance. A usable free-only counter has not been established for the saved credentials. |
+| SiliconFlow | The public [balance API was retired](https://docs.siliconflow.com/en/usercases/how-to-use-magpie-with-siliconflow-apis). |
+| NVIDIA NIM, OpenCode, Kilo, AionLabs | Preview caps, console usage exports, shared IP limits, or published plan defaults do not establish an exact account's remaining free allowance. |
+| SentioGate | The [FinOps MCP ledger](https://sentiogate.app/docs) exposes the community pool. The provider REST catalog does not expose its remaining balance. |
+
+When an account dashboard has the only actual free allowance, the host can
+supply `JARVIS_MODEL_QUOTA_BASELINES_JSON` with the provider name, integration,
+credential fingerprint, optional exact model, unit, window, limit, remaining
+balance, observation time, and next reset. These snapshots expire at their
+recorded reset time and are used only for display. For request and token
+limits, JARVIS subtracts its own recorded consumption after the snapshot.
+Credit and neuron snapshots retain their original measurement. Do not paste
+API keys into this setting.
+
 For ordinary bounded text planning, the owner can list profile names in
 `JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS` and supply current, independently verified
 exact-model allowances in the existing `JARVIS_MODEL_FREE_ALLOWANCES_JSON`.

@@ -485,9 +485,10 @@ def create_app(
     app.state.groq_capacity = GroqCapacityStore(app)
     from functools import partial
 
-    from app.provider_configuration.quota_observations import capture
+    from app.provider_configuration.quota_observations import capture, read_baselines
 
     app.state.provider_quota_observer = partial(capture, app)
+    app.state.provider_quota_baselines = read_baselines(settings.model_quota_baselines_json)
     app.state.provider_runtime_controls = controls
     app.state.model_router = build_model_router(
         settings,

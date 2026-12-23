@@ -158,12 +158,30 @@ function qualificationFor(job?: NonNullable<ProviderConfiguration['onboarding']>
     ?? (job?.live_test?.status === 'passed' && job.live_test.qualification_checks ? job.live_test : null)
 }
 
-const quotaSources = { provider: 'Provider-reported', documented: 'Documented', local: 'Local qualification budget' }
+const quotaSources = {
+  provider: 'Provider-reported',
+  estimated: 'Estimated upper bound',
+  documented: 'Documented limit',
+  observed: 'JARVIS usage',
+  local: 'Local qualification budget',
+}
+const quotaUnits = {
+  requests: 'Requests', tokens: 'Tokens', input_tokens: 'Input tokens', credits: 'Credits', neurons: 'Neurons',
+}
 
 function quotaName(quota: ProviderQuotaObservation) {
-  const unit = quota.unit.charAt(0).toUpperCase() + quota.unit.slice(1)
-  if (quota.window === 'lifetime') return `Lifetime ${quota.unit}`
+  const unit = quota.label === 'quest' ? 'Quest credits (USD)' : quotaUnits[quota.unit]
+  if (quota.window === 'lifetime') return `Lifetime ${unit.toLowerCase()}`
+  if (quota.window === 'last_30_days') return `${unit} in last 30 days`
   return quota.window === 'unspecified' ? unit : `${unit} per ${quota.window}`
+}
+
+function currentPercent(quota: ProviderQuotaObservation, now: number) {
+  if (!quota.limit || quota.remaining == null || (quota.resets_at && Date.parse(quota.resets_at) <= now)) return null
+  if (quota.source === 'provider' && !quota.resets_at && quota.observed_at
+    && ['second', 'minute', 'hour'].includes(quota.window)
+    && now - Date.parse(quota.observed_at) >= (quota.window === 'second' ? 1000 : quota.window === 'minute' ? 60_000 : 3_600_000)) return null
+  return Math.min(100, Math.max(0, Math.round(100 * quota.remaining / quota.limit)))
 }
 
 function routingStatus(profile: ProviderProfile, job: NonNullable<ProviderConfiguration['onboarding']>[string] | undefined, qualified: boolean, measured: boolean) {
@@ -194,6 +212,11 @@ export function Models() {
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const [view, setView] = useState<'routing' | 'config'>(() => (!isShowcase || hostedResources ? 'config' : 'routing'))
   const [providerScroll, setProviderScroll] = useState(0)
+  const [quotaClock, setQuotaClock] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setQuotaClock(Date.now()), 5_000)
+    return () => window.clearInterval(timer)
+  }, [])
   const [onboardIntegration, setOnboardIntegration] = useState('')
   const [selection, setSelection] = useState('')
   const [expanded, setExpanded] = useState('')
@@ -400,23 +423,19 @@ export function Models() {
       return (providers.data?.profiles ?? []).map(profile => {
         const onboarding = providers.data?.onboarding?.[profile.provider_name]
         const catalog = onboarding?.catalog
-        const daily = catalog?.openrouter_daily_quota
         const liveTest = onboarding?.live_test
         const lastQualification = qualificationFor(onboarding)
         const measurement = lastQualification ?? onboarding?.last_inference ?? liveTest
         const latestScreening = providers.liveScreeningRuns?.find(run => run.provider_name === profile.provider_name && run.integration === profile.integration && run.model === profile.selected_model)
-        const quotas = [...(onboarding?.quota_observations ?? [])]
-        if (daily && daily.limit > 0) quotas.push({
-          source: 'provider', unit: 'requests', window: 'day', limit: daily.limit,
-          remaining: daily.remaining, used: daily.limit - daily.remaining, observed_at: daily.observed_at,
-        })
-        const primaryQuota = quotas.find(quota => quota.source === 'provider' && quota.unit === 'requests'
-          && ['day', 'month', 'lifetime'].includes(quota.window) && quota.remaining != null)
-          ?? quotas.find(quota => quota.source === 'provider' && quota.remaining != null)
-          ?? quotas.find(quota => quota.source === 'local' && quota.remaining != null)
-        const quotaRemainingPct = primaryQuota?.limit && primaryQuota.remaining != null
-          ? Math.min(100, Math.max(0, Math.round(100 * primaryQuota.remaining / primaryQuota.limit)))
-          : null
+        const quotas = onboarding?.quota_observations ?? []
+        const now = quotaClock
+        const gaugeQuotas = quotas.filter(quota => currentPercent(quota, now) != null)
+        const allowance = (source: ProviderQuotaObservation['source'], label?: ProviderQuotaObservation['label']) =>
+          gaugeQuotas.find(quota => quota.source === source && (!label || quota.label === label))
+        const primaryQuota = allowance('provider', 'free') ?? allowance('estimated', 'free')
+          ?? allowance('provider') ?? allowance('estimated') ?? allowance('documented') ?? allowance('local')
+        const quotaRemainingPct = primaryQuota ? currentPercent(primaryQuota, now) : null
+        const reportedBalance = quotas.find(quota => quota.source === 'provider' && quota.label === 'quest' && quota.remaining != null)
         const tests = (manualTestRuns ?? []).filter(run => run.provider_name === profile.provider_name
           && run.integration === profile.integration && run.model === profile.selected_model)
         const completed = tests.filter(run => run.status === 'completed')
@@ -447,7 +466,9 @@ export function Models() {
           connection: catalog?.state === 'catalog_confirmed' ? catalog.credential_authenticated || lastQualification ? 'Authenticated' : 'Public catalog available'
             : catalog ? connectionStates[catalog.state] : undefined,
           quotaLabel: primaryQuota && quotaRemainingPct != null
-            ? `${quotaRemainingPct}% remaining · ${quotaName(primaryQuota)}` : 'Remaining allowance unavailable',
+            ? `${quotaRemainingPct}% remaining · ${quotaName(primaryQuota)} · ${quotaSources[primaryQuota.source]}` : reportedBalance
+              ? [reportedBalance.remaining?.toLocaleString(), quotaName(reportedBalance), quotaSources.provider].join(' · ')
+              : 'Remaining allowance unavailable',
           quotaRemainingPct,
           resetWindow: primaryQuota?.resets_at ? `Reset ${new Date(primaryQuota.resets_at).toLocaleString()}` : '',
           quotas,
@@ -466,7 +487,7 @@ export function Models() {
       })
     }
     return showcaseProvidersCatalog
-  }, [useShowcaseCatalog, providers.data, providers.liveScreeningRuns, manualTestRuns])
+  }, [useShowcaseCatalog, providers.data, providers.liveScreeningRuns, manualTestRuns, quotaClock])
 
   const inspectedProvider = useMemo(
     () => catalogEntries.find(item => item.provider_name === selectedProviderId) ?? catalogEntries[0],
@@ -861,10 +882,10 @@ export function Models() {
                   <div className="res-quota-big">{inspectedProvider.quotaLabel}</div>
                   {inspectedProvider.quotas?.map((quota, index) => (
                     <div className="res-quota-meta-row res-quota-observation" key={`${quota.source}-${quota.unit}-${quota.window}-${index}`}>
-                      <span>{quotaName(quota)} · {quotaSources[quota.source]}</span>
+                      <span>{quotaName(quota)} · {quotaSources[quota.source]}{quota.scope && quota.scope !== 'model' ? ' · ' + quota.scope : ''}</span>
                       <span>{[
                         quota.limit != null && `${quota.limit.toLocaleString()} total`,
-                        quota.used != null && `${quota.used.toLocaleString()} consumed`,
+                        quota.used != null && `${quota.used.toLocaleString()} ${quota.source === 'estimated' || quota.source === 'observed' ? 'tracked by JARVIS' : 'consumed'}`,
                         quota.remaining != null && `${quota.remaining.toLocaleString()} remaining`,
                         quota.resets_at && `reset ${new Date(quota.resets_at).toLocaleString()}`,
                         quota.observed_at && `observed ${new Date(quota.observed_at).toLocaleString()}`,
@@ -1045,6 +1066,7 @@ export function Models() {
                       <h4>Available models</h4>
                       {metadata?.models.length ? <ul>{metadata.models.map(model => <li key={model}><code>{model}</code></li>)}</ul> : <p>No catalog recorded.</p>}
                       {integration?.metadata_check === 'public_catalog' && <button className="res-provider-secondary" type="button" disabled={busy} onClick={() => void checkMetadata(profile.provider_name, profile.revision)}>Browse public catalog</button>}
+                      {profile.integration === 'cloudflare' && profile.credential_configured && <button className="res-provider-secondary" type="button" disabled={busy} onClick={() => void checkMetadata(profile.provider_name, profile.revision)}>Check Workers AI quota</button>}
                     </div>
                     <div>
                       <h4>Qualification</h4>

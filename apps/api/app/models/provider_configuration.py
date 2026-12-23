@@ -7,7 +7,15 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 
 from app.model_providers.contracts import validate_safe_identifier
 from app.models.ai_capacity import FreeAllowance
@@ -185,7 +193,50 @@ class ProviderMetadataRequest(BaseModel):
 class OpenRouterDailyQuotaObservation(BaseModel):
     limit: int = Field(gt=0, le=1_000_000, strict=True)
     remaining: int = Field(ge=0, le=1_000_000, strict=True)
+    used: int | None = Field(default=None, ge=0, le=1_000_000, strict=True)
     observed_at: datetime
+
+
+class ProviderQuotaObservation(BaseModel):
+    source: Literal["provider", "estimated", "documented", "observed", "local"]
+    unit: Literal["requests", "tokens", "input_tokens", "credits", "neurons"]
+    window: Literal[
+        "second", "minute", "hour", "day", "month", "lifetime", "last_30_days", "unspecified"
+    ]
+    scope: Literal["model", "account", "gateway", "key", "project"] = "model"
+    limit: float | None = Field(default=None, gt=0, le=10**15)
+    remaining: float | None = Field(default=None, ge=0, le=10**15)
+    used: float | None = Field(default=None, ge=0, le=10**15)
+    resets_at: datetime | None = None
+    observed_at: datetime | None = None
+    label: Literal["free", "rate_limit", "quest", "spending_cap", "telemetry"] = "free"
+    request_weight: int = Field(default=1, ge=1, le=1000)
+
+
+class ProviderQuotaBaseline(BaseModel):
+    """A read-only dashboard snapshot for the exact saved credential."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    provider_name: str = Field(min_length=1, max_length=120)
+    integration: HostedIntegration
+    credential_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    model: str | None = Field(default=None, max_length=160)
+    unit: Literal["requests", "input_tokens", "tokens", "credits", "neurons"]
+    window: Literal["minute", "hour", "day", "month", "lifetime", "unspecified"]
+    limit: float = Field(gt=0, le=10**15)
+    remaining: float = Field(ge=0, le=10**15)
+    observed_at: AwareDatetime
+    resets_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def validate_snapshot(self):
+        if (
+            self.remaining > self.limit
+            or (self.resets_at and self.resets_at <= self.observed_at)
+            or (self.resets_at is None and self.window != "lifetime")
+        ):
+            raise ValueError("inconsistent quota snapshot")
+        return self
 
 
 class ProviderMetadataView(BaseModel):
@@ -207,17 +258,7 @@ class ProviderMetadataView(BaseModel):
     credential_authenticated: bool | None = None
     provider_key_usage_usd: float | None = Field(default=None, ge=0, le=10**12)
     openrouter_daily_quota: OpenRouterDailyQuotaObservation | None = None
-
-
-class ProviderQuotaObservation(BaseModel):
-    source: Literal["provider", "documented", "local"]
-    unit: Literal["requests", "tokens", "credits", "neurons"]
-    window: Literal["minute", "day", "month", "lifetime", "unspecified"]
-    limit: float | None = Field(default=None, gt=0)
-    remaining: float | None = Field(default=None, ge=0)
-    used: float | None = Field(default=None, ge=0)
-    resets_at: datetime | None = None
-    observed_at: datetime | None = None
+    quota_observations: list[ProviderQuotaObservation] = Field(default_factory=list, max_length=12)
 
 
 class ProviderOnboardingView(BaseModel):

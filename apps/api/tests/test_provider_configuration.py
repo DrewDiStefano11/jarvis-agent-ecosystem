@@ -938,6 +938,25 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
     monkeypatch.setenv("JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS", provider)
     monkeypatch.setenv("JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED", "true")
     monkeypatch.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", f"[{grant.model_dump_json()}]")
+    monkeypatch.setenv(
+        "JARVIS_MODEL_QUOTA_BASELINES_JSON",
+        json.dumps(
+            [
+                {
+                    "provider_name": provider,
+                    "integration": provider,
+                    "credential_fingerprint": sha256(SECRET.encode()).hexdigest(),
+                    "model": model,
+                    "unit": "requests",
+                    "window": "day",
+                    "limit": 100,
+                    "remaining": 80,
+                    "observed_at": now.isoformat(),
+                    "resets_at": (now + timedelta(minutes=10)).isoformat(),
+                }
+            ]
+        ),
+    )
     app = create_app(database_url=initial.state.settings.database_url)
     service = app.state.provider_configuration_service
     sent = []
@@ -1006,7 +1025,24 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
             with pytest.raises(UnknownProviderError):
                 registry.get(provider)
             await onboarding.tick_provider_onboarding(service, client=client)
-            result = onboarding.onboarding_status(service, actor, [profile])[provider].live_test
+            status = onboarding.onboarding_status(service, actor, [profile])[provider]
+            result = status.live_test
+            estimated = next(
+                entry for entry in status.quota_observations if entry.source == "estimated"
+            )
+            assert (estimated.limit, estimated.remaining, estimated.used) == (100, 75, 5)
+            assert any(
+                entry.source == "observed" and entry.unit == "tokens" and entry.used == 145
+                for entry in status.quota_observations
+            )
+            reopened = create_app(database_url=initial.state.settings.database_url)
+            try:
+                persisted = onboarding.onboarding_status(
+                    reopened.state.provider_configuration_service, actor, [profile]
+                )[provider]
+                assert estimated in persisted.quota_observations
+            finally:
+                reopened.state.engine.dispose()
             assert result.status == "passed", result.model_dump_json()
             assert result.screened_role == "bounded_text_planning"
             assert result.reported_input_tokens == 105 and result.reported_output_tokens == 40
@@ -1902,6 +1938,15 @@ async def test_catalog_checks_use_fixed_hosts_and_do_not_enable_inference(
         if integration == "hyperbolic":
             assert request.url.path == "/inference/v1/models"
         if integration == "aihubmix":
+            if request.url.path == "/call/free_quota_config":
+                assert request.headers.get("Authorization") is None
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {"trial_unpaid_request_limit": 10, "weight_map": {}},
+                    },
+                )
             assert request.url.path == "/api/v1/models"
         if integration in {"nvidia_nim", "typhoon"}:
             assert request.url.path == "/v1/models"

@@ -31,7 +31,7 @@ from app.provider_configuration.qualification_history import (
     latest_qualification,
     rescore_archived_screening,
 )
-from app.provider_configuration.quota_observations import latest_observations
+from app.provider_configuration.quota_observations import latest_observations, record_observations
 from app.provider_configuration.repository import ProviderOnboardingRow
 
 _CLAIM_TTL = timedelta(seconds=90)
@@ -238,6 +238,19 @@ def queue_discovery(
     if catalog is not None:
         row.last_checked_at = now
         row.catalog = catalog.model_dump(mode="json")
+        if catalog.quota_observations:
+            configured = service.repository.read(session, profile.provider_name)
+            if configured:
+                view = service.view(*configured)
+                record_observations(
+                    service.app,
+                    session,
+                    view.provider_name,
+                    view.integration,
+                    view.credential_fingerprint,
+                    None,
+                    catalog.quota_observations,
+                )
         if not request_inference:
             row.status = "checked"
             row.next_check_at = now + _REFRESH_INTERVAL
@@ -350,7 +363,8 @@ def onboarding_status(service, actor, profiles):
             replay = rescore_archived_screening(session, *current, archived) if current else None
             if qualification is None and replay is not None and replay.status == "passed":
                 qualification = replay
-            if row is None and qualification is None:
+            quotas = latest_observations(service, session, profile, row, qualification, current)
+            if row is None and qualification is None and not quotas:
                 continue
             result[name] = ProviderOnboardingView(
                 profile_revision=profile.revision,
@@ -360,14 +374,7 @@ def onboarding_status(service, actor, profiles):
                 last_inference=replay if replay is not None else archived,
                 last_qualification=qualification,
                 groq_daily_quota=groq_quota(name, qualification),
-                quota_observations=latest_observations(
-                    service,
-                    session,
-                    profile,
-                    row,
-                    qualification,
-                    current[0].private_digest if current else None,
-                ),
+                quota_observations=quotas,
                 last_checked_at=_utc(row.last_checked_at) if row else None,
                 next_check_at=_utc(row.next_check_at) if row and not row.claim_token else None,
                 blocker=row.blocker if row else None,

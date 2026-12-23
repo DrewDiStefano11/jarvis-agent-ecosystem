@@ -20,6 +20,12 @@ from app.models.provider_configuration import (
     ProviderMetadataView,
 )
 from app.provider_configuration.owner_qualification import MODELS
+from app.provider_configuration.quota_account import (
+    openrouter_free_quota,
+    read_account_quota,
+    read_cloudflare_quota,
+)
+from app.provider_configuration.quota_observations import record_observations
 
 _METADATA_TIMEOUT_SECONDS = 8
 
@@ -85,7 +91,7 @@ def supported_integrations():
                 "public_catalog"
                 if identifier in _PUBLIC_CATALOGS
                 else "credentialed"
-                if supports_catalog(identifier)
+                if supports_metadata(identifier)
                 else "unavailable"
             ),
             inference_supported=identifier in {"groq", "gemini", "openrouter", "cloudflare"},
@@ -99,6 +105,10 @@ def supported_integrations():
 
 def supports_catalog(integration):
     return integration in _CATALOG_ENDPOINTS or integration == "openrouter"
+
+
+def supports_metadata(integration):
+    return integration == "cloudflare" or supports_catalog(integration)
 
 
 def supports_credential_test(integration):
@@ -294,7 +304,7 @@ def _openrouter_daily_quota(account, started_at, observed_at):
     ):
         return None
     return OpenRouterDailyQuotaObservation(
-        limit=limit, remaining=remaining, observed_at=observed_at
+        limit=limit, remaining=remaining, used=used, observed_at=observed_at
     )
 
 
@@ -323,6 +333,7 @@ async def _openrouter_metadata(client, credential, selected_model, recheck):
     quota = _openrouter_daily_quota(account, started_at, observed_at)
     if quota is not None:
         result["openrouter_daily_quota"] = quota
+        result["quota_observations"] = [openrouter_free_quota(quota)]
 
     if not selected_model:
         recheck()
@@ -426,7 +437,13 @@ async def probe_catalog(
                         if selected_model and state == "catalog_confirmed"
                         else None
                     )
+                    recheck()
+                    observations = await read_account_quota(
+                        _metadata_response, client, integration, credential, selected_model
+                    )
+                    recheck()
                     metadata = {
+                        "quota_observations": observations,
                         "state": state,
                         "model_count": len(models) if state == "catalog_confirmed" else None,
                         "catalog_complete": complete if state == "catalog_confirmed" else None,
@@ -468,11 +485,9 @@ async def check_profile_metadata(
         if fence is not None:
             fence(session)
         row, configuration = _profile(service, actor, session, name, revision)
-        is_openrouter = configuration.integration == "openrouter"
         integration = configuration.integration
         public_catalog = integration in _PUBLIC_CATALOGS
-        endpoint = _CATALOG_ENDPOINTS.get(integration)
-        if endpoint is None and not is_openrouter:
+        if not supports_metadata(integration):
             raise DomainError(
                 "MODEL_METADATA_UNSUPPORTED",
                 "Model catalog checking is unavailable for this integration.",
@@ -488,6 +503,13 @@ async def check_profile_metadata(
             and (not public_catalog or integration in _KEY_CHECK_ENDPOINTS)
             else None
         )
+        cloudflare_account = None
+        if (
+            integration == "cloudflare"
+            and configuration.allowance
+            and service.view(row, configuration).credential_evidence_matches
+        ):
+            cloudflare_account = configuration.allowance.account_id
         expected_digest = row.private_digest
         selected_model = configuration.selected_model
         if catalog_only:
@@ -507,14 +529,22 @@ async def check_profile_metadata(
                 fence(session)
             _profile(service, actor, session, name, revision, expected_digest)
 
-    metadata = await probe_catalog(
-        integration,
-        credential,
-        selected_model,
-        recheck,
-        client=client,
-        credential_test=catalog_only,
-    )
+    if integration == "cloudflare":
+        recheck()
+        observations = await read_cloudflare_quota(client, credential, cloudflare_account)
+        metadata = {
+            "state": "unavailable",
+            "quota_observations": observations,
+        }
+    else:
+        metadata = await probe_catalog(
+            integration,
+            credential,
+            selected_model,
+            recheck,
+            client=client,
+            credential_test=catalog_only,
+        )
     result = ProviderMetadataView(
         provider_name=name,
         profile_revision=revision,
@@ -523,7 +553,18 @@ async def check_profile_metadata(
     with service.app.state.task_leases._write() as session:
         if fence is not None:
             fence(session)
-        _profile(service, actor, session, name, revision, expected_digest)
+        current = _profile(service, actor, session, name, revision, expected_digest)
+        if result.quota_observations:
+            profile = service.view(*current)
+            record_observations(
+                service.app,
+                session,
+                name,
+                integration,
+                profile.credential_fingerprint,
+                None,
+                result.quota_observations,
+            )
         service.app.state.task_leases._add_event(
             session,
             "model.provider.metadata_completed",

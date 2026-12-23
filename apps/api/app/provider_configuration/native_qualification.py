@@ -376,6 +376,7 @@ async def _run(
                 "planHash": plan_hash,
                 "plan": plan.model_dump(mode="json"),
                 "localQuota": local_quota,
+                "quotaTelemetry": adapter.quota_observer is not None,
             },
         )
     state.repository.refresh_event_cursor()

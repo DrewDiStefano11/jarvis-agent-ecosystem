@@ -51,9 +51,11 @@ export interface ProviderConfiguration {
   }>
 }
 export interface ProviderQuotaObservation {
-  source: 'provider' | 'documented' | 'local'
-  unit: 'requests' | 'tokens' | 'credits' | 'neurons'
-  window: 'minute' | 'day' | 'month' | 'lifetime' | 'unspecified'
+  source: 'provider' | 'estimated' | 'documented' | 'observed' | 'local'
+  unit: 'requests' | 'tokens' | 'input_tokens' | 'credits' | 'neurons'
+  window: 'second' | 'minute' | 'hour' | 'day' | 'month' | 'lifetime' | 'last_30_days' | 'unspecified'
+  scope?: 'model' | 'account' | 'gateway' | 'key' | 'project'
+  label?: 'free' | 'rate_limit' | 'quest' | 'spending_cap' | 'telemetry'
   limit?: number | null
   remaining?: number | null
   used?: number | null
@@ -93,6 +95,7 @@ export interface ProviderMetadata {
   model_count?: number | null
   catalog_complete?: boolean | null
   openrouter_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
+  quota_observations?: ProviderQuotaObservation[]
 }
 export interface GroqSmokeResult {
   id: string; provider: 'groq'; model: string; dataset_version: string; task_id: string
@@ -179,10 +182,10 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     job => job.status === 'queued' || job.status === 'discovering',
   )
   useEffect(() => {
-    if (!active || !actorId || !hasPendingDiscovery) return
+    if (!active || !actorId) return
     const timer = window.setInterval(() => {
       if (currentActor.current === actorId && !document.hidden) void refreshProviders()
-    }, 5000)
+    }, hasPendingDiscovery ? 5000 : 60_000)
     return () => window.clearInterval(timer)
   }, [active, actorId, hasPendingDiscovery, refreshProviders])
   const signInHosted = useCallback(async (token: string) => {
@@ -270,8 +273,11 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     const result = await request<ProviderMetadata>(`/api/model-configuration/profiles/${encodeURIComponent(provider)}/metadata`, {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({ expected_revision: revision }),
     })
-    if (ticket === generation.current && currentActor.current === actorId) setCatalog({ actorId, result })
-  }, [actorId])
+    if (ticket === generation.current && currentActor.current === actorId) {
+      setCatalog({ actorId, result })
+      if (result.quota_observations?.length) await refreshProviders()
+    }
+  }, [actorId, refreshProviders])
   const prepareGroqAcceptance = useCallback(async (body: unknown) => {
     const result = await request<GroqAcceptance>('/api/model-configuration/groq/acceptance/prepare', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),

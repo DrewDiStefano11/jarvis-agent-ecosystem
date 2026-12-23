@@ -241,6 +241,9 @@ class Settings(BaseSettings):
     model_qualification_allowances_json: str = Field(
         "[]", alias="JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON", repr=False
     )
+    model_quota_baselines_json: str = Field(
+        "[]", alias="JARVIS_MODEL_QUOTA_BASELINES_JSON", repr=False
+    )
     model_qualified_openrouter_byok_disabled: bool = Field(
         False, alias="JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED"
     )
