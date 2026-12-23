@@ -10,6 +10,7 @@ from app.core.errors import DomainError
 from app.db.models import AuditEventRow, SystemStateRow, TaskLeaseRow
 from app.models.development_validation import CodeState, FileChange
 from app.models.self_build import Commit, Contract, Identifier
+from app.repositories.process_slots import CapacityUnavailable, DurableProcessSlots
 from app.routine_changes import Risk, classify
 from app.self_build.policy import digest
 
@@ -33,23 +34,143 @@ class ApplicationRelease(Contract):
 
 
 def _latest(session):
-    state = session.get(SystemStateRow, 1)
-    _check(state is not None)
-    return session.scalar(
+    # Simulator event sequence numbers are session-local. A release window
+    # stays closed until a matching OPENED follows it in the same session.
+    opened = (
+        select(
+            AuditEventRow.event_session_id,
+            AuditEventRow.sequence_number,
+            AuditEventRow.payload["payload"]["sha256"].as_string().label("release_hash"),
+        )
+        .where(AuditEventRow.actor == ISSUER, AuditEventRow.event_type == OPENED)
+        .subquery()
+    )
+    closed = session.scalars(
         select(AuditEventRow)
         .where(
-            AuditEventRow.event_session_id == state.event_session_id,
-            AuditEventRow.event_type.in_((CLOSED, OPENED)),
+            AuditEventRow.event_type == CLOSED,
             AuditEventRow.actor == ISSUER,
+            ~select(opened.c.sequence_number)
+            .where(
+                opened.c.event_session_id == AuditEventRow.event_session_id,
+                opened.c.sequence_number > AuditEventRow.sequence_number,
+                opened.c.release_hash == AuditEventRow.payload["payload"]["sha256"].as_string(),
+            )
+            .exists(),
         )
-        .order_by(AuditEventRow.sequence_number.desc())
-        .limit(1)
-    )
+        .limit(2)
+    ).all()
+    _check(len(closed) <= 1, "ROUTINE_RELEASE_CONFLICT")
+    return closed[0] if closed else None
 
 
 def admission_closed(session):
-    latest = _latest(session)
-    return latest is not None and latest.event_type == CLOSED
+    return _latest(session) is not None
+
+
+def _require_settled(session):
+    """Lease loss or a session reset cannot settle a native host operation."""
+    from app.development_validation.planner import digest as journal_digest
+    from app.models.native_delivery import NativeDeliveryEntry
+    from app.models.validation_cleanup import ContainmentEntry
+    from app.validation_journal.guest_boot import GuestBootClaim
+    from app.validation_journal.native_delivery import NativeDeliveryJournal
+    from app.validation_journal.reducer import ZERO_DIGEST
+
+    boot = "development_validation.guest_boot_claim"
+    delivery = "development_validation.native_delivery"
+    containment = "development_validation.containment_entry"
+    transitions = {
+        "intent": {"claimed"},
+        "claimed": {"observed", "reconciled", "uncertain"},
+        "uncertain": {"reconciled"},
+        "observed": set(),
+        "reconciled": set(),
+    }
+    rows = session.scalars(
+        select(AuditEventRow)
+        .where(AuditEventRow.event_type.in_((boot, delivery, containment)))
+        .order_by(AuditEventRow.event_session_id, AuditEventRow.sequence_number)
+    )
+    reason = "ROUTINE_NATIVE_SETTLEMENT_REQUIRED"
+    latest, boots, mounted = {}, {}, {}
+    try:
+        for row in rows:
+            body = row.payload["payload"]
+            if row.event_type == boot:
+                claim = GuestBootClaim.model_validate(body["claim"])
+                key = row.event_session_id, claim.stop_approval_id
+                _check(key not in boots, reason)
+                boots[key] = claim
+                continue
+            media = row.event_type == delivery
+            contract = NativeDeliveryEntry if media else ContainmentEntry
+            entry = contract.model_validate(body["entry"])
+            key = row.event_session_id, row.task_id, row.actor, row.event_type, entry.effect_id
+            previous = latest.get(key)
+            _check(
+                entry.effect_id == body["effectId"]
+                and entry.timestamp <= datetime.now(UTC)
+                and entry.entry_digest
+                == journal_digest(entry.model_dump(mode="json", exclude={"entry_digest"}))
+                and entry.sequence == (previous.sequence + 1 if previous else 1)
+                and entry.previous_digest == (previous.entry_digest if previous else ZERO_DIGEST)
+                and (
+                    entry.kind in transitions[previous.kind] if previous else entry.kind == "intent"
+                ),
+                reason,
+            )
+            latest[key] = entry
+            if media:
+                if entry.intent:
+                    intent = entry.intent
+                    _check(
+                        intent.effect_id == entry.effect_id
+                        and intent.effect_id
+                        == "delivery-"
+                        + journal_digest(intent.model_dump(mode="json", exclude={"effect_id"}))[:40]
+                        and intent.registration.owner.task_id == row.task_id,
+                        reason,
+                    )
+                    if intent.operation == "attach_media":
+                        detach = NativeDeliveryJournal.detach_intent(intent)
+                        mounted[key[:-1] + (detach.effect_id,)] = key, detach
+                    else:
+                        attached_key, expected = mounted.pop(key)
+                        _check(
+                            expected == intent
+                            and latest[attached_key].kind in {"observed", "reconciled"},
+                            reason,
+                        )
+                continue
+            _check(
+                entry.effect_id
+                == "containment-" + journal_digest(["owned-vm-stop-v1", entry.plan_hash])[:40],
+                reason,
+            )
+            if previous:
+                _check(
+                    (entry.approval_id, entry.plan_hash)
+                    == (previous.approval_id, previous.plan_hash),
+                    reason,
+                )
+            if entry.observation:
+                _check(entry.observation.state == "off", reason)
+                claim = boots.pop((row.event_session_id, entry.approval_id), None)
+                if claim:
+                    _check(
+                        entry.observation.binding.vm_id == claim.vm_id
+                        and entry.observation.binding.capsule_digest == claim.capsule_digest,
+                        reason,
+                    )
+    except (ValueError, TypeError, KeyError):
+        _check(False, reason)
+    _check(
+        not boots
+        and not mounted
+        and all(entry.kind in {"observed", "reconciled"} for entry in latest.values()),
+        reason,
+    )
 
 
 def require_idle(session):
@@ -57,6 +178,20 @@ def require_idle(session):
     _check(state is not None and not state.emergency_stop, "ROUTINE_STOPPED")
     # An expired lease also requires reconciliation before a rollout.
     _check(session.scalar(select(TaskLeaseRow.task_id).limit(1)) is None, "ROUTINE_TASKS_ACTIVE")
+    _require_settled(session)
+    # Reuse the PID + process creation-time check, including expired claims.
+    now = datetime.now(UTC)
+    for command, prefix in (
+        ("github.publication.capacity", "github-publication-slot-"),
+        ("github.observation.capacity", "github-observation-slot-"),
+        ("model.inference.capacity", "model-inference-slot-"),
+        ("self_build.git.creation.capacity", "git-creation-slot-"),
+    ):
+        slots = DurableProcessSlots(None, command=command, prefix=prefix, maximum=1024)
+        try:
+            _check(not slots.occupied_in_session(session, now), "ROUTINE_PROCESS_ACTIVE")
+        except CapacityUnavailable:
+            _check(False, "ROUTINE_CAPACITY_UNKNOWN")
 
 
 class DeploymentWindow:
@@ -68,7 +203,7 @@ class DeploymentWindow:
     @staticmethod
     def active(session):
         event = _latest(session)
-        if event is None or event.event_type == OPENED:
+        if event is None:
             return None
         body = event.payload["payload"]
         release = ApplicationRelease.model_validate(body["release"])
@@ -108,6 +243,7 @@ def _validate(host, candidate):
     changes = host.changes(candidate)
     risk = classify(changes, host.allowed_paths)
     _check(risk != Risk.HIGH and risk == candidate.risk, "ROUTINE_REVISION_DENIED")
+    _check(risk == Risk.LOW, "ROUTINE_DOMAIN_VALIDATION_REQUIRED")
     _check(
         candidate.code.base_sha != candidate.revision
         and candidate.code.head_sha != candidate.revision
@@ -130,10 +266,14 @@ def _recover(host, candidate):
     # switch() must check the observed release and process identity themselves.
     previous = candidate.code.base_sha
     host.record(candidate, "rollback_requested", {})
-    host.stop(candidate)
-    host.switch(candidate, previous)
-    host.start(previous)
+    host.recovery_guard(candidate)
+    host.stop(candidate, before_effect=lambda: host.recovery_guard(candidate))
+    host.recovery_guard(candidate)
+    host.switch(candidate, previous, before_effect=lambda: host.recovery_guard(candidate))
+    host.recovery_guard(candidate)
+    host.start(previous, before_effect=lambda: host.recovery_guard(candidate))
     host.health(previous)
+    host.recovery_guard(candidate)
     host.finish(candidate, "rolled_back")
     return "rolled_back"
 
@@ -155,18 +295,19 @@ def deploy(host, candidate):
         try:
             backup_sha = host.backup(candidate)
             host.record(candidate, "backup_verified", {"sha256": backup_sha})
-            host.guard(candidate)
             host.record(candidate, "stop_requested", {})
         except Exception:
             host.finish(candidate, "deferred")
             raise
         try:
-            host.stop(candidate)
             host.guard(candidate)
+            host.stop(candidate, before_effect=lambda: host.guard(candidate))
             host.record(candidate, "switch_requested", {})
-            host.switch(candidate, candidate.revision)
+            host.guard(candidate)
+            host.switch(candidate, candidate.revision, before_effect=lambda: host.guard(candidate))
             host.record(candidate, "start_requested", {})
-            host.start(candidate.revision)
+            host.guard(candidate)
+            host.start(candidate.revision, before_effect=lambda: host.guard(candidate))
             host.health(candidate.revision)
             host.guard(candidate)
             host.finish(candidate, "deployed")

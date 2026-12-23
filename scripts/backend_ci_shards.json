@@ -111,6 +111,7 @@
   "system": [
     "tests/test_release_checkout.py",
     "tests/test_routine_deployment.py",
+    "tests/test_routine_host.py",
     "tests/test_windows_release.py",
     "tests/test_git_process.py",
     "tests/test_git_change_verifier.py",

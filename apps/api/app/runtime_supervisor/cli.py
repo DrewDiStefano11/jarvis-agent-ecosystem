@@ -225,7 +225,10 @@ def start(config: SupervisorConfig) -> dict[str, Any]:
 
 
 def stop(
-    config: SupervisorConfig | SupervisorCoordination, *, expected_instance: str | None = None
+    config: SupervisorConfig | SupervisorCoordination,
+    *,
+    expected_instance: str | None = None,
+    before_effect=None,
 ) -> dict[str, Any]:
     current = load_recorded_status(config)
     if current.get("ownership") != "running":
@@ -238,6 +241,7 @@ def stop(
     atomic_write_json(
         config.stop_request_path,
         {"kind": "jarvis-supervisor-stop", "instanceId": instance_id, "requestedAt": utc_now()},
+        before_replace=before_effect,
     )
     configured_wait = current.get("shutdownWaitSeconds")
     if isinstance(configured_wait, (int, float)) and 1 <= configured_wait <= 3600:

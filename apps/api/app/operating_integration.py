@@ -6,12 +6,15 @@ route, repository hook, model prompt or worker settings can configure it.
 
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from hmac import compare_digest
 from types import SimpleNamespace
 
 from sqlalchemy import select
 
 from app.core.errors import DomainError
-from app.db.models import AuditEventRow
+from app.db.models import AuditEventRow, TaskRow
+from app.development_agent.native_queue import checkpoint, original_state, review_record
 from app.github_publication.journal import PublicationJournal
 from app.github_publication.transport import GitHubReader
 from app.github_publication.validation_consumer import require_guard
@@ -20,8 +23,10 @@ from app.operating_draft_publication import DRAFT_DECISION, require_retained_pro
 from app.operating_standing import require_scope
 from app.operational_authorization import POLICY_REVOKED
 from app.routine_changes import routine_path
-from app.routine_integration import Result, RoutineIntegrator, require
+from app.routine_integration import Result, RoutineIntegrator, _changes, require
+from app.self_build.commit_journal import NativeCommitJournal
 from app.self_build.policy import digest
+from app.self_improvement.draft_capacity import settled_review_draft
 
 ISSUER = "protected-routine-integrator"
 MERGE_CLAIM = "routine_release.merge_claimed"
@@ -30,8 +35,27 @@ MERGED = "routine_release.merged"
 WAITING = "routine_release.waiting"
 
 
-def integration_fingerprint(scope):
+class StableCredential:
+    """Re-read the broker at every call but never switch principals mid-pass."""
+
+    def __init__(self, broker):
+        self.broker = broker
+        self._pin = None
+
+    def resolve(self):
+        token = self.broker.resolve()
+        observed = sha256(token.get_secret_value().encode("ascii")).digest()
+        if self._pin is None:
+            self._pin = observed
+        require(compare_digest(observed, self._pin), "ROUTINE_CREDENTIAL_CHANGED")
+        return token
+
+
+def integration_fingerprint(scope, target):
     value = asdict(scope)
+    value["target"] = asdict(target)
+    if target.reviewer_app is not None:
+        value["target"]["reviewer_app"]["proof_path"] = str(target.reviewer_app.proof_path)
     if scope.second_reviewer is not None:
         value["second_reviewer"]["proof_path"] = str(scope.second_reviewer.proof_path)
     return digest(value)
@@ -41,7 +65,7 @@ def require_enrollment(standing, scope, target):
     require(
         standing is not None
         and standing.draft_publication is not None
-        and standing.integration_scope_sha256 == integration_fingerprint(scope)
+        and standing.integration_scope_sha256 == integration_fingerprint(scope, target)
         and target.repository_id == standing.draft_publication.repository_id
         and target.reviewer_app is not None
         and type(scope.workflow_id) is int
@@ -85,6 +109,7 @@ class ProtectedIntegration:
             approved.policy.verifier_trust_sha256 == digest(trust.model_dump(mode="json"))
             and approved.policy.artifacts == trust.approved_artifacts
             and approved.policy.standing_evidence_sha256 is not None
+            and standing.draft_publication.publisher_policy_sha256 == self.service.policy_digest
             and self.auth.linked_event(session, approved, POLICY_REVOKED) is None
             and self.service.publisher_ids == self.scope.publisher_ids,
             "ROUTINE_AUTHORITY_CHANGED",
@@ -92,7 +117,7 @@ class ProtectedIntegration:
         # The old short-lived worker grant never extends to integration. The
         # protected controller needs current scope, current validation and a
         # historical, checkpointed draft. No fresh worker lease is issued.
-        require_scope(session, approved, trust)
+        require_scope(session, approved, trust, self.app)
         sponsor = self.app.state.agent_runtime_service.authorizer.authenticate(approved.approved_by)
         self.auth.operator(sponsor, session)
         self.app.state.self_build_workspace_service.authorize(
@@ -100,7 +125,24 @@ class ProtectedIntegration:
         )
         return approved
 
-    def _publication(self, ref):
+    def _handoff(self, session, actor, row, snapshot):
+        task = session.get(TaskRow, row.task_id)
+        require(
+            task is not None and settled_review_draft(session, task), "ROUTINE_HANDOFF_REQUIRED"
+        )
+        executor = self.app.state.development_executor
+        run = self.app.state.agent_runtime_service.read_run_authorized(row.runtime_run_id, actor)
+        require(run.state == "paused" and run.pause_reason is not None, "ROUTINE_HANDOFF_REQUIRED")
+        queue, retained, _ = review_record(executor, actor, row, run, session)
+        require(
+            retained == snapshot
+            and queue.attempt_id == snapshot.plan.attempt_id
+            and checkpoint(executor, actor, queue)[0] is not None,
+            "ROUTINE_HANDOFF_CHANGED",
+        )
+        return queue
+
+    def _publication(self, ref, reader):
         with self.leases.session_factory() as session:
             approved = self.authorized(session, ref)
             actor = self.app.state.agent_runtime_service.authenticate_actor(
@@ -123,7 +165,18 @@ class ProtectedIntegration:
                 and plan.publisher_ids == self.scope.publisher_ids,
                 "ROUTINE_DRAFT_REQUIRED",
             )
+            queue = self._handoff(session, actor, row, snapshot)
             data = draft.payload["payload"]["decision"]
+            require(
+                queue.queued_by == draft.actor
+                and queue.refs.get("approval_id") == draft.id
+                and queue.refs.get("command_id") == data["command_id"]
+                and queue.refs.get("expected_plan_hash") == plan.plan_hash
+                and queue.refs.get("worker_id") == row.worker_id
+                and queue.validation_journal_id == plan.validation_journal_id
+                and queue.validation_execution_plan_hash == plan.validation_execution_plan_hash,
+                "ROUTINE_HANDOFF_CHANGED",
+            )
             recorded = SimpleNamespace(
                 approval_id=draft.id,
                 expected_plan_hash=plan.plan_hash,
@@ -134,7 +187,46 @@ class ProtectedIntegration:
             require(
                 self.journal.acknowledged_draft(session, actor, row, recorded, plan) == snapshot
             )
-        checked = self.service.validation.require(actor, plan)
+        # The worker released its lease at handoff. Derive the exact source
+        # from acknowledged native history and independently verify each remote
+        # byte. Never reopen the workspace or resurrect an execution lease.
+        native = (
+            NativeCommitJournal(self.service.native)
+            .history(actor, plan.workspace_id, plan.native_command_id)
+            .current
+        )
+        proposal = native.plan.preparation.plan.proposal
+        require(
+            native.state == "checkpointed"
+            and native.command_id == plan.native_command_id
+            and native.workspace_id == plan.workspace_id
+            and native.plan.plan_hash == plan.native_plan_hash
+            and native.plan.snapshot_digest == plan.source_snapshot_digest
+            and proposal.prospective_commit_sha == plan.commit_sha
+            and proposal.parent_sha == plan.parent_sha,
+            "ROUTINE_COMMIT_CHANGED",
+        )
+        code = original_state(native.plan).model_copy(update={"head_sha": plan.commit_sha})
+        require(
+            code.repository_identity == plan.repository_identity
+            and code.base_sha == plan.validation_base_sha
+        )
+        _changes(reader, code, self.scope.allowed_paths)
+
+        def retained_state(workspace, session):
+            self.authorized(session, ref)
+            require(
+                (workspace.id, workspace.runtime_run_id, workspace.task_id, workspace.actor_id)
+                == (plan.workspace_id, plan.runtime_run_id, plan.task_id, plan.actor_id)
+                and self._handoff(session, actor, workspace, snapshot) == queue,
+                "ROUTINE_HANDOFF_CHANGED",
+            )
+            return code
+
+        checked = self.service.validation.require(
+            actor, plan, protected_state_reader=retained_state
+        )
+        require(checked.intent.plan.code_state == code, "ROUTINE_VALIDATED_BYTES_CHANGED")
         return snapshot, checked.intent.plan.code_state
 
     def _event(self, ref, kind, evidence):
@@ -213,18 +305,20 @@ class ProtectedIntegration:
             pending = self.evidence(claim, ref) if claim else None
 
         reader = GitHubReader(
-            self.service.target, WindowsCredentialBroker("Jarvis/GitHub/routine-integration")
+            self.service.target,
+            StableCredential(WindowsCredentialBroker("Jarvis/GitHub/routine-integration")),
         )
         try:
             engine = RoutineIntegrator(reader, self.scope)
-            snapshot, code = self._publication(ref)
+            snapshot, code = self._publication(ref, reader)
 
             def revalidate():
-                checked, state = self._publication(ref)
+                checked, state = self._publication(ref, reader)
                 require(checked == snapshot, "ROUTINE_DRAFT_CHANGED")
                 return state
 
             def acquire(phase, evidence):
+                require_guard(self.service.hosted_ci_guard, "GITHUB_HOSTED_CI_COST_UNVERIFIED")
                 self._event(ref, READY_CLAIM if phase == "ready" else MERGE_CLAIM, evidence)
 
             if pending:

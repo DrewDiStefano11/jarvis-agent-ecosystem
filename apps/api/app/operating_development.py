@@ -2,11 +2,14 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from time import monotonic, sleep
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.agent_runtime.authorization import RuntimeActorContext
 from app.db.models import AuditEventRow, TaskLeaseRow
+from app.db.session import sqlite_writer_busy
 from app.models.git_inspection import InspectRepositoryRequest
 from app.models.operational_authorization import RuntimeGrantIntent, RuntimeGrantRequest
 from app.models.workspace_creation import CreateWorkspaceRequest
@@ -33,7 +36,53 @@ class GrantMonitor:
     def remaining(self):
         return (self.grant.record.expires_at - datetime.now(UTC)).total_seconds()
 
+    @property
+    def worker_id(self):
+        return self.current.worker_id
+
+    @property
+    def lease_token(self):
+        return self.current.lease_token
+
+    def renewal_delay(self):
+        record = self.grant.record
+        # Runtime issuance is clipped to the task lease and run deadlines.
+        # Using the configured maximum here can spend every renewal immediately.
+        return self.remaining() - (record.expires_at - record.issued_at).total_seconds() / 3
+
     def renew(self):
+        record = self.grant.record
+        if record.renewal_number >= record.plan.maximum_renewals:
+            deny("OPERATING_RUNTIME_RENEWALS_EXHAUSTED")
+
+        entered = False
+
+        def live(session):
+            nonlocal entered
+            entered = True
+            self.service.require(
+                session, self.actor, self.current, self.current.grant_id, "workspace.develop"
+            )
+
+        # A protected validation read can hold SQLite's writer while inspecting
+        # native Git state. Only retry failure to BEGIN, never an uncertain write.
+        deadline = monotonic() + min(90, self.remaining())
+        for attempt in range(20):
+            try:
+                self.service.leases.renew_lease(
+                    record.plan.task_id, self.worker_id, self.lease_token, commit_guard=live
+                )
+                break
+            except OperationalError as error:
+                if (
+                    entered
+                    or error.statement != "BEGIN IMMEDIATE"
+                    or not sqlite_writer_busy(error)
+                    or attempt == 19
+                    or min(deadline - monotonic(), self.remaining()) <= 0.25
+                ):
+                    raise
+                sleep(0.25)
         self.grant = self.service.issue(
             self.actor,
             RuntimeGrantRequest(
@@ -48,7 +97,7 @@ class GrantMonitor:
         work = asyncio.create_task(asyncio.to_thread(operation, *args))
         try:
             while not work.done():
-                delay = self.remaining() - self.grant.record.plan.lifetime_seconds / 3
+                delay = self.renewal_delay()
                 if delay > 0:
                     await asyncio.wait({work}, timeout=delay)
                 elif self.grant.record.renewal_number < self.grant.record.plan.maximum_renewals:
@@ -194,17 +243,19 @@ def admission_sponsor(app, session, actor, row, authority, plan, *, use=None):
         deny("STANDING_CREATION_REQUIRED")
     sponsor = decision_sponsor(app, session, actor, row, event)
     data = event.payload["payload"]["standing"]
-    approved, trust = app.state.operating_authorization.current(
+    _, trust = app.state.operating_authorization.current(
         session, data["policy_id"], datetime.now(UTC)
     )
     if use is not None:
         grant, _, _, _ = _bound(app, session, actor, row, use)
         if _binding(row, grant) != data:
             deny("STANDING_CREATION_REQUIRED")
-    if (
-        plan.improvement_evidence is None
-        or digest(plan.improvement_evidence.model_dump(mode="json"))
-        != approved.policy.standing_evidence_sha256
+    # current() already authenticates the combined reviewer, planner and evidence
+    # digest. Match the proposed evidence against that same transaction's record.
+    from app.self_improvement.backlog_repository import ImprovementBacklogRepository
+
+    if plan.improvement_evidence is None or plan.improvement_evidence != (
+        ImprovementBacklogRepository.development_evidence_in_session(session, row.task_id)
     ):
         deny("STANDING_REVIEW_REQUIRED")
     _limits(trust.standing, plan.selection, plan.limits)

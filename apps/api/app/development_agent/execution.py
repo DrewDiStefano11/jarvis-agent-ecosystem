@@ -86,6 +86,10 @@ class DevelopmentExecutor:
         from app.development_agent.native_queue import confirm_review_handoffs
 
         await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor)
+        from app.development_agent.standing_worker import admit_owned, continue_owned
+        from app.operational_authorization import DECISION_ISSUER
+
+        await admit_owned(self, actor, worker_id)
         renewals = []
         deferrals = []
         with self.dispatches.repository.sessions() as session:
@@ -140,11 +144,16 @@ class DevelopmentExecutor:
                     lease_token=lease.lease_token,
                 )
                 try:
+                    if root.approved_by == DECISION_ISSUER:
+                        self.dispatches.acknowledge(actor, authority, workspace.id, root, root=True)
                     root = self.dispatches.admission(
                         actor, workspace.id, authority, advancing=False
                     )
                 except DomainError as error:
-                    if error.code != "SELF_BUILD_APPROVAL_REQUIRED":
+                    if error.code != "SELF_BUILD_APPROVAL_REQUIRED" and not (
+                        root.approved_by == DECISION_ISSUER
+                        and error.code.startswith(("STANDING_", "OPERATING_"))
+                    ):
                         raise
                     # Candidate-local approval expiry must not starve later
                     # native work. Never dispatch or renew this candidate.
@@ -159,6 +168,10 @@ class DevelopmentExecutor:
                         continue
                     if previous.editing_binding is not None:
                         try:
+                            if root.approved_by == DECISION_ISSUER:
+                                await continue_owned(
+                                    self, actor, workspace.id, authority, root, dispatch_id
+                                )
                             advanced = await self.native_call(
                                 actor, workspace.id, authority, dispatch_id
                             )
@@ -298,10 +311,15 @@ class DevelopmentExecutor:
         return root, record
 
     async def monitor(self, actor, workspace_id, authority, dispatch_id, *, native=False):
+        from app.development_agent.standing_worker import active_monitor
+
+        monitor = active_monitor(self, actor, workspace_id, authority)
         while True:
             await asyncio.sleep(
                 max(0.1, self.monitor_interval_seconds) if native else self.monitor_interval_seconds
             )
+            if monitor is not None and monitor.renewal_delay() <= 0:
+                await asyncio.to_thread(monitor.renew)
             if native:
                 from app.development_agent.native_queue import renew_queued, review_paused
 
@@ -546,15 +564,26 @@ class DevelopmentExecutor:
             if error.code != "DEVELOPMENT_DISPATCH_REQUIRED":
                 raise
             record = None
+        from app.development_agent.standing_worker import active_monitor
+        from app.operational_authorization import DECISION_ISSUER
+
+        async def measured(operation, *args):
+            if root.approved_by != DECISION_ISSUER:
+                return operation(*args)
+            monitor = active_monitor(self, actor, workspace_id, authority)
+            if monitor is None:
+                refuse("STANDING_AUTHORITY_DISABLED")
+            return await monitor.run(operation, *args)
+
         if record is not None and record.response is not None:
-            return self.plan(actor, workspace_id, authority, record)
-        record, fresh = self.dispatches.reserve(
-            actor, workspace_id, authority, selection, command_id
+            return await measured(self.plan, actor, workspace_id, authority, record)
+        record, fresh = await measured(
+            self.dispatches.reserve, actor, workspace_id, authority, selection, command_id
         )
         if not fresh:
             if record.failure is not None or record.response is None:
                 refuse("DEVELOPMENT_DISPATCH_OUTCOME_UNKNOWN")
-            return self.plan(actor, workspace_id, authority, record)
+            return await measured(self.plan, actor, workspace_id, authority, record)
         failure_code = None
         failure_category = None
         try:
@@ -587,7 +616,7 @@ class DevelopmentExecutor:
             )
             # Raise outside handlers so provider bodies/credentials/SQL are not chained.
             refuse(failure_code)
-        return self.plan(actor, workspace_id, authority, record)
+        return await measured(self.plan, actor, workspace_id, authority, record)
 
     def apply_approved(self, actor, workspace_id, authority, dispatch_id, request):
         self.enabled()

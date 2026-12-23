@@ -186,7 +186,7 @@ class OperatingAuthorization:
         if policy.standing_evidence_sha256 is not None:
             from app.operating_standing import require_scope
 
-            require_scope(session, approval, trust)
+            require_scope(session, approval, trust, self.app)
         return approval, trust
 
     def issue_standing(self, actor, request):

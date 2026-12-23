@@ -95,7 +95,7 @@ class LocalCheckout:
         self.allowed_paths = pins.allowed_paths
         self.path = pins.repository
 
-    def _run(self, *args, fetch=False):
+    def _run(self, *args, fetch=False, before_effect=None):
         git = self.pins.git
         cfg = self.path / ".git" / "config"
         command = [
@@ -138,6 +138,8 @@ class LocalCheckout:
                     )
                     stack.enter_context(pinned_image(helper, self.pins.helper_sha256))
                     command.extend(["-c", 'credential.helper="' + helper.as_posix() + '"'])
+                if before_effect is not None:
+                    before_effect()
                 result = subprocess.run(
                     [*command, *args],
                     **launch,
@@ -276,13 +278,18 @@ class LocalCheckout:
             measured.append(Change(path, *blobs, "100644", "100644"))
         return measured
 
-    def switch(self, candidate, revision):
+    def switch(self, candidate, revision, *, before_effect=None):
         _check(revision in {candidate.revision, candidate.code.base_sha})
         _validate(self, candidate)
         current = self.require_position(candidate.code.base_sha, candidate.revision)
         if current != revision:
             self._run(
-                "switch", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", revision
+                "switch",
+                "--detach",
+                "--no-overwrite-ignore",
+                "--no-recurse-submodules",
+                revision,
+                before_effect=before_effect,
             )
         self.require_position(revision)
         _validate(self, candidate)

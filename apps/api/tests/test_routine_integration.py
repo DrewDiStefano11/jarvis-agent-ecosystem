@@ -171,7 +171,8 @@ class Provider:
             {
                 "type": "pull_request",
                 "parameters": {
-                    "required_approving_review_count": 0,
+                    "required_approving_review_count": 1,
+                    "dismiss_stale_reviews_on_push": True,
                     "required_review_thread_resolution": True,
                 },
             },
@@ -179,7 +180,9 @@ class Provider:
                 "type": "required_status_checks",
                 "parameters": {
                     "strict_required_status_checks_policy": self.strict,
-                    "required_status_checks": [{"context": "backend", "integration_id": 15368}],
+                    "required_status_checks": [
+                        {"context": name, "integration_id": 15368} for name in sorted(CI_JOBS)
+                    ],
                 },
             },
         ]
@@ -274,7 +277,42 @@ def test_routine_draft_is_made_ready_separately_from_integration(repo):
     assert [entry[0] for entry in repo.events] == ["POST"]
 
 
-def test_moderate_needs_second_distinct_review_and_affected_code_validation(repo):
+def test_draft_requires_strict_repository_protection_before_ready(repo):
+    repo.pr.update(draft=True, mergeable_state="draft")
+    repo.bot_reviews.clear()
+    repo.strict = False
+    with pytest.raises(DomainError):
+        repo.advance()
+    assert not repo.events and not repo.claims
+
+
+@pytest.mark.parametrize("defect", ["parents", "tree", "changed_before_ready"])
+def test_draft_requires_exact_prospective_merge_before_ready(repo, defect):
+    repo.pr.update(draft=True, mergeable_state="draft")
+    repo.bot_reviews.clear()
+    original = repo._get
+    seen = []
+
+    def get(path, **kwargs):
+        result = original(path, **kwargs)
+        if path == "/git/commits/" + TRIAL:
+            seen.append(path)
+            if defect == "parents":
+                result["parents"].reverse()
+            if defect == "tree" or (defect == "changed_before_ready" and len(seen) > 1):
+                result["tree"]["sha"] = T0
+        return result
+
+    repo._get = get
+    with pytest.raises(DomainError):
+        repo.advance()
+    assert seen and not repo.events and not repo.claims
+
+
+@pytest.mark.parametrize("draft", [True, False])
+def test_moderate_needs_affected_domain_results_even_with_second_review(repo, draft):
+    if draft:
+        repo.pr.update(draft=True, mergeable_state="draft")
     repo.files(
         CODE, b"def distance(x):\n    return x + 1\n", b"def distance(x):\n    return x + 2\n"
     )
@@ -283,7 +321,10 @@ def test_moderate_needs_second_distinct_review_and_affected_code_validation(repo
         repo.advance()
     assert not repo.events
     repo.bot_reviews.append(second)
-    assert repo.advance().state == "merged"
+    with pytest.raises(DomainError) as held:
+        repo.advance()
+    assert held.value.code == "ROUTINE_DOMAIN_VALIDATION_REQUIRED"
+    assert not repo.events
 
 
 @pytest.mark.parametrize(
@@ -419,11 +460,15 @@ def test_release_profile_needs_separate_protected_opt_in_and_binds_reviewer(repo
     from app.operating_integration import integration_fingerprint, require_enrollment
 
     enabled = SimpleNamespace(
-        integration_scope_sha256=integration_fingerprint(repo.scope),
+        integration_scope_sha256=integration_fingerprint(repo.scope, repo.target),
         source_validation=SimpleNamespace(allowed_paths=(DOC, CODE)),
         draft_publication=SimpleNamespace(repository_id=1),
     )
     require_enrollment(enabled, repo.scope, repo.target)
+    with pytest.raises(DomainError):
+        require_enrollment(
+            enabled, repo.scope, replace(repo.target, reviewer_app=repo.scope.second_reviewer)
+        )
     for change in (
         {"workflow_id": 301},
         {"integrator_id": 2},
@@ -490,3 +535,72 @@ def test_deployment_checks_merged_tree_and_exact_main_ci_without_policy_approval
     else:
         assert engine.validate_release(claim, BRANCH, repo.code, result) == (19, 1)
     assert len(repo.events) == 1
+
+
+@pytest.mark.parametrize("defect", ["approval", "rerun", "requirement", "thread", "stale"])
+def test_current_check_and_review_evidence_is_required_just_before_claim(repo, defect):
+    calls = []
+
+    def revalidate():
+        calls.append(1)
+        if len(calls) == 2:
+            if defect == "approval":
+                repo.bot_reviews[0]["state"] = "DISMISSED"
+            elif defect == "rerun":
+                repo.run["run_attempt"] += 1
+            else:
+                rules = repo.rules()
+                if defect == "requirement":
+                    rules[1]["parameters"]["required_status_checks"].pop()
+                else:
+                    rules[0]["parameters"][
+                        "required_review_thread_resolution"
+                        if defect == "thread"
+                        else "dismiss_stale_reviews_on_push"
+                    ] = False
+                repo.rules = lambda: rules
+        return repo.code
+
+    with pytest.raises(DomainError):
+        RoutineIntegrator(repo, repo.scope).advance(
+            12,
+            BRANCH,
+            repo.code,
+            revalidate=revalidate,
+            claim=lambda *args: repo.claims.append(args),
+        )
+    assert not repo.claims and not repo.events
+
+
+@pytest.mark.parametrize("method", ["PUT", "POST"])
+def test_rotated_integrator_credential_is_never_sent(repo, method):
+    import httpx
+    from pydantic import SecretStr
+
+    from app.github_publication.transport import GitHubReader
+    from app.operating_integration import StableCredential
+
+    class Store:
+        current = SecretStr("first")
+
+        def resolve(self):
+            return self.current
+
+    requests = []
+
+    def transport(request):
+        requests.append(request.method)
+        return httpx.Response(200, json={"id": 11})
+
+    store = Store()
+    reader = GitHubReader(
+        repo.target, StableCredential(store), transport=httpx.MockTransport(transport)
+    )
+    try:
+        assert reader._request("GET", "/user")["id"] == 11
+        store.current = SecretStr("second")
+        with pytest.raises(DomainError):
+            reader._request(method, "/graphql")
+        assert requests == ["GET"]
+    finally:
+        reader.close()

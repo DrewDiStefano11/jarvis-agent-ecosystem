@@ -4,6 +4,7 @@ Only the installed copy on the approved base may authorize a change. The
 configuration can narrow this inventory but cannot add paths or operations.
 """
 
+import ast
 import json
 import re
 import unicodedata
@@ -78,6 +79,42 @@ def _text(raw: bytes) -> str:
     return value
 
 
+def _unique_keys(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError
+    return result
+
+
+def _python_shape(source):
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            if not -1000000 <= node.value <= 1000000:
+                raise ValueError
+            node.value = 0
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+        ):
+            node.op = ast.Add()
+    return ast.dump(tree)
+
+
+def _same_domain(path, old, new):
+    # Evaluate both preimage and proposed bytes at every fence, including
+    # before publication triggers CI. Never import or execute the proposal.
+    if path.endswith(".py"):
+        return _python_shape(old) == _python_shape(new)
+    if path.endswith(".ts"):
+        number = r"(?<![\w.$])\d{1,6}(?:\.\d{1,6})?(?![\w.$])"
+        return re.split(number, old) == re.split(number, new)
+    if path in _TEXT:
+        return not re.search(
+            r"(?i)<\s*(?:script|iframe|object|embed|svg)|javascript:|data:text", new
+        )
+    return path == _CATALOG and _labels_only(old, new)
+
+
 def _labels_only(before: str, after: str) -> bool:
     original = OfficeCatalog.model_validate_json(before, strict=True)
     edited = OfficeCatalog.model_validate_json(after, strict=True)
@@ -87,7 +124,9 @@ def _labels_only(before: str, after: str) -> bool:
         if not re.fullmatch(r"[A-Za-z0-9][ A-Za-z0-9-]{0,63}", new.label):
             return False
         new.label = old.label
-    return original == edited and json.loads(before) != json.loads(after)
+    return original == edited and json.loads(before, object_pairs_hook=_unique_keys) != json.loads(
+        after, object_pairs_hook=_unique_keys
+    )
 
 
 def _measure(item: Change) -> int:
@@ -100,7 +139,7 @@ def _measure(item: Change) -> int:
     ):
         raise ValueError
     old, new = _text(item.before), _text(item.after)
-    if item.path == _CATALOG and not _labels_only(old, new):
+    if not _same_domain(item.path, old, new):
         raise ValueError
     left, right = old.splitlines(keepends=True), new.splitlines(keepends=True)
     count = 0
@@ -125,7 +164,7 @@ def classify(changes, allowed_paths: tuple[str, ...]) -> Risk:
         seen.add(item.path)
         try:
             total += _measure(item)
-        except (TypeError, ValueError, RecursionError):
+        except (TypeError, ValueError, SyntaxError, RecursionError, OverflowError):
             return Risk.HIGH
         if total > 400:
             return Risk.HIGH

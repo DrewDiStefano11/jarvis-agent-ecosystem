@@ -133,6 +133,19 @@ def approve(service, actor, workspace_id, request):
             ):
                 deny("OPERATING_NATIVE_COMMIT_PLAN_CHANGED")
             _scope(approved, plan)
+            if approved.policy.standing_evidence_sha256 is not None:
+                from app.routine_changes import Risk, classify_proposal
+
+                proposal = service.preparation.source_record(
+                    actor, workspace_id, plan.preparation.plan.source_edit_record_id
+                )
+                if (
+                    classify_proposal(
+                        proposal.plan, approved.policy.source_validation.allowed_paths
+                    )
+                    == Risk.HIGH
+                ):
+                    deny("STANDING_SOURCE_REVIEW_REQUIRED")
             expires = min(
                 approved.policy.expires_at,
                 now + timedelta(seconds=approved.policy.native_commit_lifetime_seconds),

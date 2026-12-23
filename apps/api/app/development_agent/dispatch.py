@@ -75,6 +75,8 @@ POLICY_SOURCE_PATHS = (
     "development_agent/proposals.py",
     "development_agent/execution.py",
     "development_agent/native_queue.py",
+    "development_agent/standing_worker.py",
+    "development_agent/standing_start.py",
     "repositories/task_leases.py",
     "development_agent/native_validation.py",
     "models/development_native.py",

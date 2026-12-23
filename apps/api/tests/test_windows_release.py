@@ -13,6 +13,24 @@ from app.runtime_supervisor.ownership import SingletonLock
 from tests.test_release_checkout import installed as installed
 
 
+def test_release_reader_refuses_write_permissions_or_incomplete_evidence():
+    from types import SimpleNamespace
+
+    from app.operating_rollout import require_read_only
+
+    permissions = dict(admin=False, maintain=False, push=False, pull=True, triage=False)
+    reader = SimpleNamespace(repository=lambda: {"permissions": permissions})
+    require_read_only(reader)
+    for key in tuple(permissions):
+        original = permissions.pop(key)
+        with pytest.raises(DomainError):
+            require_read_only(reader)
+        permissions[key] = not original
+        with pytest.raises(DomainError):
+            require_read_only(reader)
+        permissions[key] = original
+
+
 def status(config, sha):
     return dict(
         ownership="running",
@@ -54,7 +72,11 @@ def service(installed, monkeypatch, tmp_path):
     monkeypatch.setattr(rw, "load_recorded_status", lambda _: dict(payload))
     monkeypatch.setattr(rw, "probe_http", lambda *a, **k: HealthResult(True, "healthy"))
     log = []
-    monkeypatch.setattr(rw.WindowsServices, "task", lambda self, *, start=False: log.append(start))
+    monkeypatch.setattr(
+        rw.WindowsServices,
+        "task",
+        lambda self, *, start=False, before_effect=None: log.append(start),
+    )
     monkeypatch.setattr(rw, "sleep", lambda _: None)
     return rw.WindowsServices(config, pins), candidate, payload, log
 
@@ -64,22 +86,23 @@ def test_registered_wrapper_and_fresh_ownership_checked_for_each_switch(service,
     base = candidate.code.base_sha
     server.health(base)
 
-    def stop(config, *, expected_instance):
+    def stop(config, *, expected_instance, before_effect):
+        before_effect()
         assert expected_instance == payload["instanceId"]
         payload.update(ownership="not_running", supervisorState="stopped")
         return {"result": "stopped"}
 
     monkeypatch.setattr(cli, "stop", stop)
-    server.stop(candidate)
-    server.switch(candidate, candidate.revision)
-    server.start(candidate.revision)
+    server.stop(candidate, before_effect=lambda: None)
+    server.switch(candidate, candidate.revision, before_effect=lambda: None)
+    server.start(candidate.revision, before_effect=lambda: None)
     assert log.count(True) == 1
     payload.update(status(server.config, candidate.revision))
     payload["instanceId"] = "owned-2"
     server.health(candidate.revision)
-    server.stop(candidate)
-    server.switch(candidate, base)
-    server.start(base)
+    server.stop(candidate, before_effect=lambda: None)
+    server.switch(candidate, base, before_effect=lambda: None)
+    server.start(base, before_effect=lambda: None)
     assert log.count(True) == 2
 
 
@@ -141,13 +164,13 @@ def test_bad_health_or_installation_rejects_release_without_restart(service, fau
 def test_switch_needs_stopped_supervisor_and_exclusive_ownership(service):
     server, candidate, payload, log = service
     with pytest.raises(DomainError):
-        server.switch(candidate, candidate.revision)
+        server.switch(candidate, candidate.revision, before_effect=lambda: None)
     payload.update(ownership="not_running", supervisorState="stopped")
     lock = SingletonLock(server.config.lock_path)
     assert lock.acquire()
     try:
         with pytest.raises(DomainError):
-            server.switch(candidate, candidate.revision)
+            server.switch(candidate, candidate.revision, before_effect=lambda: None)
     finally:
         lock.release()
 
@@ -158,7 +181,7 @@ def test_stop_never_targets_a_replacement_instance(service, monkeypatch):
     payload["instanceId"] = "other"
     monkeypatch.setattr(cli, "load_recorded_status", lambda cfg: payload)
     with pytest.raises(DomainError):
-        server.stop(candidate)
+        server.stop(candidate, before_effect=lambda: None)
     assert not server.config.stop_request_path.exists()
 
 
@@ -167,3 +190,52 @@ def test_stop_command_rejects_ownership_handoff(service, monkeypatch):
     monkeypatch.setattr(cli, "load_recorded_status", lambda cfg: payload)
     assert cli.stop(server.config, expected_instance="other")["result"] == "refused"
     assert not server.config.stop_request_path.exists()
+
+
+def test_revocation_after_readback_prevents_stop_and_checkout(service, monkeypatch):
+    server, candidate, payload, _ = service
+    monkeypatch.setattr(cli, "load_recorded_status", lambda cfg: payload)
+    checks = []
+
+    def revoked():
+        checks.append("revoked")
+        raise DomainError("REVOKED", "revoked", 409)
+
+    with pytest.raises(DomainError, match="revoked"):
+        server.stop(candidate, before_effect=revoked)
+    assert not server.config.stop_request_path.exists()
+    payload.update(ownership="not_running", supervisorState="stopped")
+    with pytest.raises(DomainError, match="revoked"):
+        server.switch(candidate, candidate.revision, before_effect=revoked)
+    assert checks == ["revoked", "revoked"]
+    assert server.checkout.require_position(candidate.code.base_sha) == candidate.code.base_sha
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_registered_start_needs_live_permission_after_task_readback(tmp_path, allowed):
+    import sys
+
+    ready = tmp_path / "checked"
+    started = tmp_path / "started"
+    command = [
+        sys.executable,
+        "-I",
+        "-c",
+        "import sys\nfrom pathlib import Path\n"
+        "Path(sys.argv[1]).touch()\nprint('READY', flush=True)\n"
+        "if sys.stdin.readline().strip() == 'START': Path(sys.argv[2]).touch()",
+        str(ready),
+        str(started),
+    ]
+
+    def guard():
+        assert ready.is_file() and not started.exists()
+        if not allowed:
+            raise DomainError("REVOKED", "revoked", 409)
+
+    if allowed:
+        rw._start_after_readback(command, {}, guard)
+    else:
+        with pytest.raises(DomainError, match="revoked"):
+            rw._start_after_readback(command, {}, guard)
+    assert started.exists() is allowed

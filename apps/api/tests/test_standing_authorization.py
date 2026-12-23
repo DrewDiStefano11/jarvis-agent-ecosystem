@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import func, select
@@ -76,9 +77,23 @@ def start(c):
     return StandingIntent(**c.reservation.model_dump(exclude={"approval_id"}))
 
 
-def configure(c, **updates):
+def attest_review(c, task_id=None):
+    from app.operating_standing import accept_review, review_message
+
+    task_id = task_id or c.policy.task_id
+    with c.app.state.repository.session_factory() as session:
+        message = review_message(c.authorization, session, task_id, c.trust)
+    signature = c.review_key.sign(message).hex()
+    receipt = accept_review(c.authorization, task_id, signature)
+    assert accept_review(c.authorization, task_id, signature) == receipt
+    return receipt
+
+
+def configure(c, *, attest=True, **updates):
+    c.review_key = Ed25519PrivateKey.generate()
     scope = StandingDevelopment(
         sponsor_id=c.operator.actor_id,
+        reviewer_public_key=c.review_key.public_key().public_bytes_raw().hex(),
         runtime_actor_id=c.worker.actor_id,
         base_sha=c.policy.base_sha,
         repository_id=c.policy.repository_id,
@@ -103,6 +118,8 @@ def configure(c, **updates):
     scope = StandingDevelopment.model_validate(scope.model_dump() | updates)
     c.trust = VerifierTrust.model_validate(c.trust.model_dump() | {"standing": scope})
     c.app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    if attest:
+        attest_review(c)
     return scope
 
 
@@ -183,7 +200,7 @@ def test_standing_child_derives_finite_authority_and_reuses_grant_and_outbox(can
 def test_standing_cannot_adopt_an_unreviewed_arbitrary_task(candidate):
     c = candidate
     intent = start(c)
-    configure(c)
+    configure(c, attest=False)
     with pytest.raises(DomainError, match=".*") as error:
         c.authorization.issue_standing(c.worker, intent)
     assert error.value.code == "STANDING_REVIEW_REQUIRED"
@@ -258,3 +275,306 @@ def test_grant_monitor_renews_only_live_exact_authority(candidate):
     )
     with pytest.raises(DomainError):
         monitor.renew()
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_renewal_only_retries_busy_begin_before_the_live_authority_fence(candidate, monkeypatch):
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.models.operational_authorization import UseRuntimeGrant
+    from app.operating_development import GrantMonitor
+
+    c = candidate
+    intent = start(c)
+    configure(c)
+    approved = c.authorization.issue_standing(c.worker, intent)
+    work, grant, _ = reserve(c, intent, approved)
+    original = UseRuntimeGrant(
+        **work.model_dump(exclude={"runtime_grant_id"}), grant_id=grant.grant_id
+    )
+    monitor = GrantMonitor(c.app, c.worker, original)
+    leases = monitor.service.leases
+    renew = leases.renew_lease
+    attempts = []
+    monkeypatch.setattr("app.operating_development.sleep", lambda delay: None)
+
+    def busy(*args, commit_guard):
+        attempts.append(digest(args))
+        if mode == "transient" and len(attempts) == 2:
+            return renew(*args, commit_guard=commit_guard)
+        if mode == "after_fence":
+            with leases.session_factory() as session:
+                commit_guard(session)
+        failure = sqlite3.OperationalError("simulated")
+        failure.sqlite_errorcode = sqlite3.SQLITE_IOERR if mode == "io" else sqlite3.SQLITE_BUSY
+        statement = "COMMIT" if mode == "commit" else "BEGIN IMMEDIATE"
+        raise OperationalError(statement, (), failure)
+
+    monkeypatch.setattr(leases, "renew_lease", busy)
+    for mode in ("io", "commit", "after_fence", "persistent", "expiring"):
+        attempts.clear()
+        with monkeypatch.context() as context:
+            if mode == "expiring":
+                context.setattr(monitor, "remaining", lambda: 0.1)
+            with pytest.raises(OperationalError):
+                monitor.renew()
+        assert len(attempts) == (20 if mode == "persistent" else 1)
+        assert monitor.current == original
+    mode = "transient"
+    attempts.clear()
+    monitor.renew()
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert monitor.grant.record.renewal_number == grant.record.renewal_number + 1
+
+    def revoke(delay):
+        c.authorization.revoke(
+            c.operator,
+            approved.policy_id,
+            RevokeOperatingPolicy(expected_policy_sha256=approved.policy_sha256),
+        )
+
+    monkeypatch.setattr("app.operating_development.sleep", revoke)
+    attempts.clear()
+    with pytest.raises(DomainError):
+        monitor.renew()
+    assert len(attempts) == 2
+    assert monitor.grant.record.renewal_number == grant.record.renewal_number + 1
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_standing_rechecks_independent_planner_review_at_issue_and_use(candidate):
+    from app.db.models import IdentityAgentRow, ModelExecutionRow, ResultReviewRow
+
+    c = candidate
+    intent = start(c)
+    configure(c)
+    approval = c.authorization.issue_standing(c.worker, intent)
+    with c.app.state.task_leases._write() as session:
+        review = session.scalar(select(ResultReviewRow))
+        execution = session.get(ModelExecutionRow, review.execution_id)
+        reviewer = session.get(IdentityAgentRow, review.actor_id)
+        reviewer.is_enabled = False
+        with pytest.raises(DomainError):
+            c.authorization.current(session, approval.policy_id, datetime.now(UTC))
+        reviewer.is_enabled = True
+        execution.target_agent_id = review.actor_id
+    with pytest.raises(DomainError):
+        c.authorization.issue_standing(c.worker, intent)
+
+
+def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt(
+    candidate, tmp_path, monkeypatch
+):
+    import asyncio
+
+    from app.autonomous_worker.provisioning import _find_permission, configure_task_actor
+    from app.db.models import AgentRuntimeRunRow, TaskLeaseRow
+    from app.development_agent.standing_start import start_reviewed_child
+    from app.models.identity import AssignPermissionRequest
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+    from tests.test_automatic_installation import machine
+    from tests.test_development_execution import local_worker
+    from tests.test_improvement_schedule import accepted_scheduled_development
+
+    c = candidate
+    state = c.app.state
+    receipt = asyncio.run(
+        accepted_scheduled_development(c.app, tmp_path, "Document the value accessor.")
+    )
+    task_id = receipt.developmentTaskId
+    assert configure_task_actor(c.app, task_id, c.worker.stable_key) == c.worker.actor_id
+    worker = local_worker(c.app, None)
+    state.development_executor = worker
+    owner = state.task_leases.register_worker("standing", "standing", 60)
+    machine(c, attest=False)
+    settings = state.settings
+    settings.autonomous_worker_actor_id = c.worker.actor_id
+    settings.autonomous_worker_enabled = True
+    settings.model_execution_mode = "local_only"
+    settings.improvement_schedule_json = ImprovementSchedulePolicy(
+        enabled=True,
+        actor_id=c.worker.actor_id,
+        repo_sha=c.policy.base_sha,
+        configuration_fingerprint="a" * 64,
+        safety_fingerprint="b" * 64,
+        auto_admit=True,
+        queue_planning=True,
+    ).model_dump_json()
+
+    def run():
+        selected = start_reviewed_child(worker, c.worker, owner.id, c.trust)
+        with state.repository.session_factory() as session:
+            rows = session.scalars(
+                select(AgentRuntimeRunRow).where(AgentRuntimeRunRow.task_id == task_id)
+            ).all()
+            lease = session.get(TaskLeaseRow, task_id)
+            if not rows:
+                assert lease is None
+                return None
+            assert len(rows) == 1 and rows[0].state == "running" and rows[0].attempt_count == 1
+            assert selected == rows[0].run_id
+            assert lease is not None and lease.worker_id == owner.id and lease.attempt_number == 1
+            return rows[0].run_id, rows[0].active_attempt_id, lease.attempt_number
+
+    assert run() is None
+    identity = state.identity_service
+    for actor, key, target in (
+        (c.worker, "results.read", receipt.taskId),
+        (c.worker, "self_build.workspace", task_id),
+        (c.operator, "runtime.read", task_id),
+        (c.operator, "runtime.execute", task_id),
+        (c.operator, "self_build.workspace", task_id),
+    ):
+        permission = _find_permission(identity, key)
+        identity.assign_permission(
+            actor.actor_id,
+            AssignPermissionRequest(
+                permission_id=permission.id,
+                effect="allow",
+                resource_type="task",
+                resource_id=target,
+            ),
+        )
+    assert run() is None
+    attest_review(c, task_id)
+    with state.task_leases._write() as session:
+        session.get(SystemStateRow, 1).emergency_stop = True
+    assert run() is None
+    with state.task_leases._write() as session:
+        session.get(SystemStateRow, 1).emergency_stop = False
+    original = state.task_leases.acquire_task
+
+    def revoke_before_claim(*args, **kwargs):
+        settings.operating_verifier_trust_json = None
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as setup:
+        setup.setattr(state.task_leases, "acquire_task", revoke_before_claim)
+        assert start_reviewed_child(worker, c.worker, owner.id, c.trust) is None
+    with state.repository.session_factory() as session:
+        pending = session.scalar(
+            select(AgentRuntimeRunRow).where(AgentRuntimeRunRow.task_id == task_id)
+        )
+        assert pending.state == "queued" and session.get(TaskLeaseRow, task_id) is None
+        run_id = pending.run_id
+    settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    first = run()
+    assert first is not None and first[0] == run_id
+    assert run() == first
+    with state.task_leases._write() as session:
+        session.get(TaskLeaseRow, task_id).expires_at = datetime.now(UTC) + timedelta(seconds=8)
+    from app.development_agent.standing_worker import admit_owned
+
+    asyncio.run(admit_owned(worker, c.worker, owner.id))
+    with state.repository.session_factory() as session:
+        assert session.get(TaskLeaseRow, task_id).expires_at.replace(tzinfo=UTC) > datetime.now(
+            UTC
+        ) + timedelta(seconds=25)
+        assert session.scalar(
+            select(AuditEventRow.id).where(
+                AuditEventRow.task_id == task_id, AuditEventRow.event_type == POLICY_APPROVED
+            )
+        )
+    with state.task_leases._write() as session:
+        session.get(TaskLeaseRow, task_id).expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    assert start_reviewed_child(worker, c.worker, owner.id, c.trust) is None
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_spoofed_review_row_or_local_actor_header_cannot_approve_standing(candidate):
+    from app.db.models import ResultReviewRow, TaskRow
+    from app.operating_standing import REVIEW_ACCEPTED, accept_review, review_message
+
+    c = candidate
+    intent = start(c)
+    configure(c, attest=False)
+    auth, task_id = c.authorization, c.policy.task_id
+    with c.app.state.repository.session_factory() as session:
+        message = review_message(auth, session, task_id, c.trust)
+        reviewer = session.scalar(select(ResultReviewRow.actor_id))
+    with TestClient(c.app) as client:
+        for actor_id in (reviewer, c.worker.actor_id):
+            response = client.post(
+                "/api/operating-runtime/standing",
+                headers={"X-Jarvis-Actor-Id": actor_id},
+                json=intent.model_dump(mode="json"),
+            )
+            assert response.status_code == 403
+    with pytest.raises(ValidationError):
+        VerifierTrust.model_validate(
+            c.trust.model_dump() | {"public_key": c.trust.standing.reviewer_public_key}
+        )
+    with pytest.raises(DomainError) as missing:
+        auth.issue_standing(c.worker, intent)
+    assert missing.value.code == "STANDING_REVIEW_SIGNATURE_REQUIRED"
+    for signature in ("", "0" * 128, c.key.sign(message).hex()):
+        with pytest.raises(DomainError):
+            accept_review(auth, task_id, signature)
+    with c.app.state.repository.session_factory() as session:
+        assert (
+            session.scalar(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type.in_((REVIEW_ACCEPTED, POLICY_APPROVED))
+                )
+            )
+            is None
+        )
+    with pytest.raises(DomainError):
+        accept_review(auth, task_id, c.review_key.sign(message + b"changed").hex())
+    receipt = attest_review(c)
+    approval = auth.issue_standing(c.worker, intent)
+    with c.app.state.task_leases._write() as session:
+        assert session.get(AuditEventRow, receipt).actor == DECISION_ISSUER
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(OutboxEventRow)
+                .where(OutboxEventRow.event_type == REVIEW_ACCEPTED)
+            )
+            == 1
+        )
+        task = session.get(TaskRow, task_id)
+        original = task.description
+        task.description += " altered"
+        with pytest.raises(DomainError) as changed:
+            auth.current(session, approval.policy_id, datetime.now(UTC))
+        assert changed.value.code == "STANDING_REVIEW_SIGNATURE_REQUIRED"
+        task.description = original
+        review = session.scalar(select(ResultReviewRow))
+        review.reason += " altered"
+        with pytest.raises(DomainError):
+            auth.current(session, approval.policy_id, datetime.now(UTC))
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("revoke", [False, True])
+def test_standing_policy_never_reissued_after_event_rotation(candidate, revoke):
+    c = candidate
+    intent = start(c)
+    configure(c)
+    auth = c.authorization
+    approval = auth.issue_standing(c.worker, intent)
+    if revoke:
+        auth.revoke(
+            c.operator,
+            approval.policy_id,
+            RevokeOperatingPolicy(expected_policy_sha256=approval.policy_sha256),
+        )
+    with c.app.state.task_leases._write() as session:
+        state = session.get(SystemStateRow, 1)
+        state.event_session_id = "rotated-test-session"
+        state.current_sequence_number = 0
+    with pytest.raises(DomainError) as conflict:
+        auth.issue_standing(c.worker, intent)
+    assert conflict.value.code == "STANDING_POLICY_CONFLICT"
+    with c.app.state.repository.session_factory() as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AuditEventRow)
+                .where(AuditEventRow.event_type == POLICY_APPROVED)
+            )
+            == 1
+        )

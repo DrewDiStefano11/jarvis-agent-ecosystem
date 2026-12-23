@@ -24,11 +24,12 @@ from tests.test_operational_authorization import (
     reservation_request,
     signed_readback,
 )
-from tests.test_standing_authorization import candidate as candidate
 from tests.test_standing_authorization import (
+    attest_review,
     configure,
     start,
 )
+from tests.test_standing_authorization import candidate as candidate
 from tests.test_standing_authorization import live_deadline as live_deadline
 from tests.test_standing_authorization import workspace as workspace
 
@@ -36,8 +37,8 @@ GUID = "aafec733-e0b5-4c78-a148-baf538148c11"
 pytestmark = pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 
 
-def machine(c):
-    scope = configure(c)
+def machine(c, *, attest=True):
+    scope = configure(c, attest=False)
     pins = c.trust.approved_artifacts.model_copy(
         update={"host_id": sha256(GUID.encode()).hexdigest()}
     )
@@ -51,6 +52,8 @@ def machine(c):
         standing=scope,
     )
     c.app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    if attest:
+        attest_review(c)
     report = dict(
         sid="S-1-5-18",
         machine_guid=GUID.upper(),
@@ -195,6 +198,10 @@ def test_installation_authority_cannot_be_used_to_activate_a_vm(candidate):
     c = candidate
     sensor = machine(c)
     trust = sensor.trust.model_dump(mode="json")
+    with pytest.raises(ValidationError):
+        MachineInstallationTrust.model_validate(
+            trust | {"public_key": trust["standing"]["reviewer_public_key"]}
+        )
     trust["standing"]["hyper_v"] = {
         "vm_id": GUID,
         "provisioning_sha256": "f" * 64,
@@ -280,12 +287,13 @@ def test_merged_deployment_request_receives_automatic_fresh_proof_once(candidate
     from tests.test_routine_deployment import release
 
     c = candidate
-    sensor = machine(c)
+    sensor = machine(c, attest=False)
     scope = sensor.trust.standing.model_copy(
         update={"integration_scope_sha256": "b" * 64, "deployment_scope_sha256": "f" * 64}
     )
     sensor.trust = c.trust = sensor.trust.model_copy(update={"standing": scope})
     c.app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    attest_review(c)
     approval = c.authorization.issue_standing(c.worker, start(c))
     ref = DraftReference(approval.policy_id, "jarvis-" + "1" * 32, "op-001")
     assert attest_pending(sensor) == 1

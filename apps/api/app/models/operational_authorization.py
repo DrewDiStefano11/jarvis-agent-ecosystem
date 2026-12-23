@@ -45,7 +45,8 @@ class VerifierTrust(Contract):
     @model_validator(mode="after")
     def require_separate_verifier(self):
         if self.standing is not None and (
-            self.standing.runtime_actor_id in {self.verifier_id, self.staging_principal_id}
+            self.standing.reviewer_public_key == self.public_key
+            or self.standing.runtime_actor_id in {self.verifier_id, self.staging_principal_id}
             or self.standing.sponsor_id == self.verifier_id
         ):
             raise ValueError("standing actors must be independent of artifact custodians")
@@ -147,6 +148,7 @@ class StandingDevelopment(Contract):
     """Protected startup authority. A worker cannot submit or expand this scope."""
 
     sponsor_id: Identifier
+    reviewer_public_key: PublicKey
     runtime_actor_id: Identifier
     repository_id: Identifier
     repository_policy_digest: Digest
@@ -211,6 +213,8 @@ class MachineInstallationTrust(Contract):
 
     @model_validator(mode="after")
     def scoped_installation(self):
+        if self.standing.reviewer_public_key == self.public_key:
+            raise ValueError("review and installation require distinct signing keys")
         if self.mode in {self.standing.runtime_actor_id, self.standing.sponsor_id}:
             raise ValueError("reserved installation identity")
         if (self.standing.hyper_v is None) != (self.activation_digest is None):

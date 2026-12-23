@@ -2,19 +2,35 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from secrets import token_hex
 
 from sqlalchemy import select
 
-from app.db.models import AuditEventRow
+from app.db.models import (
+    AgentRuntimeRunRow,
+    AuditEventRow,
+    IdentityAgentRow,
+    ModelExecutionRow,
+    ResultReviewRow,
+    TaskRow,
+)
 from app.models.agent_runtime import AgentRunSnapshot
 from app.models.operational_authorization import ApprovedOperatingPolicy, OperatingPolicy
 from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny
 from app.self_build.policy import digest
 from app.self_improvement.backlog_repository import ImprovementBacklogRepository
 
+REVIEW_ACCEPTED = "operating_policy.scheduled_review"
 
-def _lineage(session, task_id, scope):
+
+def review_message(authorization, session, task_id, trust):
+    """Canonical independent reviewer input. No authority derives from a local actor header."""
+    app = authorization.app
+    state = authorization.system(session)
+    scope = trust.standing
+    if scope is None or trust != authorization.trust():
+        deny("STANDING_AUTHORITY_CHANGED")
     evidence = ImprovementBacklogRepository.development_evidence_in_session(session, task_id)
     if (
         evidence is None
@@ -29,13 +45,125 @@ def _lineage(session, task_id, scope):
     analysis, _ = ImprovementBacklogRepository.validate_lineage(session, evidence.entry)
     if analysis.baseline.repo_sha != scope.base_sha:
         deny("STANDING_BASE_CHANGED")
-    return digest(evidence.model_dump(mode="json"))
+    # Reuse the result reviewer's existing provisioned identity and RBAC.
+    # A dual-role worker must never convert its own review into authority.
+    review = session.get(ResultReviewRow, evidence.reviewed_plan.review_id)
+    execution = session.get(ModelExecutionRow, review.execution_id) if review else None
+    planner = session.get(AgentRuntimeRunRow, execution.runtime_run_id) if execution else None
+    reviewer = session.get(IdentityAgentRow, review.actor_id) if review else None
+    if (
+        planner is None
+        or reviewer is None
+        or reviewer.stable_key != "local-result-reviewer"
+        or reviewer.agent_type != "reviewer"
+        or not reviewer.is_enabled
+        or reviewer.lifecycle_state != "active"
+        or reviewer.id
+        in {scope.runtime_actor_id, scope.sponsor_id, execution.target_agent_id, planner.agent_id}
+    ):
+        deny("STANDING_REVIEW_REQUIRED")
+    app.state.result_review_service.authorize(
+        reviewer.id, execution.task_id, review=True, session=session
+    )
+    task = session.get(TaskRow, task_id)
+    binding = {
+        "event_session": state.event_session_id,
+        "trust_sha256": digest(trust.model_dump(mode="json")),
+        "task": {
+            "id": task_id,
+            "parent": task.parent_task_id,
+            "title": task.title,
+            "description": task.description,
+            "request": task.original_request,
+            "project": task.project_id,
+            "priority": task.priority,
+        },
+        "review": review.payload,
+        "reason": review.reason,
+        "reviewer": reviewer.id,
+        "planner": planner.agent_id,
+        "planner_run": planner.run_id,
+        "target": execution.target_agent_id,
+        "evidence": evidence.model_dump(mode="json"),
+    }
+    return (
+        b"jarvis-standing-review-accept-v1\0"
+        + json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+    )
+
+
+def _proof(authorization, session, task_id, trust, signature):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    message = review_message(authorization, session, task_id, trust)
+    try:
+        if not isinstance(signature, str) or len(signature) != 128:
+            deny("STANDING_REVIEW_SIGNATURE_REQUIRED")
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(trust.standing.reviewer_public_key))
+        key.verify(bytes.fromhex(signature), message)
+    except (InvalidSignature, ValueError):
+        deny("STANDING_REVIEW_SIGNATURE_REQUIRED")
+    if authorization.trust() != trust:
+        deny("STANDING_AUTHORITY_CHANGED")
+    return {"binding_sha256": sha256(message).hexdigest(), "signature": signature}
+
+
+def _receipt(session, task_id):
+    rows = session.scalars(
+        select(AuditEventRow)
+        .where(AuditEventRow.event_type == REVIEW_ACCEPTED, AuditEventRow.task_id == task_id)
+        .limit(2)
+    ).all()
+    if len(rows) > 1 or (rows and rows[0].actor != DECISION_ISSUER):
+        deny("STANDING_REVIEW_INVALID")
+    return rows[0] if rows else None
+
+
+def accept_review(authorization, task_id, signature):
+    """Host-only delivery of a detached signature from a separately protected reviewer."""
+    with authorization.leases._write() as session:
+        trust = authorization.trust()
+        proof = _proof(authorization, session, task_id, trust, signature)
+        prior = _receipt(session, task_id)
+        if prior is not None:
+            if (
+                prior.payload.get("payload") != proof
+                or prior.event_session_id != authorization.system(session).event_session_id
+            ):
+                deny("STANDING_REVIEW_INVALID")
+            return prior.id
+        identifier = authorization.emit(session, REVIEW_ACCEPTED, task_id, DECISION_ISSUER, proof)
+    authorization.leases.repository.refresh_event_cursor()
+    return identifier
+
+
+def _lineage(session, task_id, scope, app):
+    authorization = app.state.operating_authorization
+    trust = authorization.trust()
+    if scope != trust.standing:
+        deny("STANDING_AUTHORITY_CHANGED")
+    receipt = _receipt(session, task_id)
+    try:
+        payload = receipt.payload["payload"] if receipt else {}
+        signature = payload.get("signature")
+    except (AttributeError, KeyError, TypeError):
+        deny("STANDING_REVIEW_INVALID")
+    proof = _proof(authorization, session, task_id, trust, signature)
+    if (
+        receipt is None
+        or receipt.event_session_id != authorization.system(session).event_session_id
+        or payload != proof
+    ):
+        deny("STANDING_REVIEW_INVALID")
+    return digest(proof)
 
 
 def _fields(scope):
     return scope.model_dump(
         exclude={
             "sponsor_id",
+            "reviewer_public_key",
             "coding_profiles",
             "integration_scope_sha256",
             "deployment_scope_sha256",
@@ -43,19 +171,20 @@ def _fields(scope):
     )
 
 
-def require_scope(session, approval, trust):
+def require_scope(session, approval, trust, app):
     """Reconstruct every delegated field even for an already issued policy."""
     scope = trust.standing
     policy = approval.policy
     if (
         scope is None
+        or trust != app.state.operating_authorization.trust()
         or approval.approved_by != scope.sponsor_id
         or policy.additional_targets
         or policy.starts_at != approval.approved_at
         or policy.expires_at > approval.approved_at + timedelta(hours=1)
         or policy.model_dump(include=set(_fields(scope)))
         != {k: v for k, v in _fields(scope).items() if v is not None}
-        or policy.standing_evidence_sha256 != _lineage(session, policy.task_id, scope)
+        or policy.standing_evidence_sha256 != _lineage(session, policy.task_id, scope, app)
     ):
         deny("STANDING_AUTHORITY_CHANGED")
 
@@ -88,7 +217,6 @@ def issue(authorization, actor, request):
         sponsor = app.state.agent_runtime_service.authorizer.authenticate(scope.sponsor_id)
         authorization.operator(sponsor, session)
         workspace.authorize(sponsor, plan.task_id, session, write=True)
-        lineage = _lineage(session, plan.task_id, scope)
         try:
             spec = AgentRunSnapshot.model_validate_json(run.snapshot_json).specification
             current = json.loads(run.specification_json)
@@ -112,13 +240,15 @@ def issue(authorization, actor, request):
             .where(
                 AuditEventRow.event_type == POLICY_APPROVED,
                 AuditEventRow.task_id == plan.task_id,
-                AuditEventRow.actor == DECISION_ISSUER,
-                AuditEventRow.event_session_id == state.event_session_id,
             )
             .limit(2)
         ).all()
         if previous:
-            if len(previous) != 1:
+            if (
+                len(previous) != 1
+                or previous[0].actor != DECISION_ISSUER
+                or previous[0].event_session_id != state.event_session_id
+            ):
                 deny("STANDING_POLICY_CONFLICT")
             approval, _ = authorization.current(session, previous[0].id, now)
             if approval.policy.run_spec_sha256 != digest(current):
@@ -126,7 +256,7 @@ def issue(authorization, actor, request):
         else:
             policy = OperatingPolicy(
                 **_fields(scope),
-                standing_evidence_sha256=lineage,
+                standing_evidence_sha256=_lineage(session, plan.task_id, scope, app),
                 task_id=plan.task_id,
                 run_spec_sha256=digest(current),
                 artifacts=trust.approved_artifacts,
@@ -146,6 +276,6 @@ def issue(authorization, actor, request):
                 session, POLICY_APPROVED, plan.task_id, DECISION_ISSUER, payload
             )
             approval = ApprovedOperatingPolicy(policy_id=identifier, **payload)
-            require_scope(session, approval, trust)
+            require_scope(session, approval, trust, app)
     authorization.leases.repository.refresh_event_cursor()
     return approval

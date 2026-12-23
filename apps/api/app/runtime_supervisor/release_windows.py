@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -26,6 +27,7 @@ from app.tool_execution.filesystem import check_stat
 
 class ServicePins(Contract):
     checkout: ReleasePins
+    allow_application_recovery: bool = Field(default=False, strict=True)
     owner_sid: str = Field(pattern=r"^S-1-5-21-(?:[0-9]+-){3}[0-9]+$")
     task_sha256: Digest
     powershell_sha256: Digest
@@ -77,6 +79,32 @@ def exclusive(path):
         lock.release()
 
 
+def _start_after_readback(command, options, before_effect):
+    """Keep the verified task in the same PowerShell process until authorized."""
+    _check(callable(before_effect), "ROUTINE_AUTHORITY_REQUIRED")
+    with (
+        subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            **options,
+        ) as child,
+        ThreadPoolExecutor(max_workers=1) as reader,
+    ):
+        try:
+            ready = reader.submit(child.stdout.readline, 32).result(timeout=30)
+            _check(ready in (b"READY\r\n", b"READY\n"), "ROUTINE_REGISTERED_TASK_CHANGED")
+            before_effect()
+            child.stdin.write(b"START\n")
+            child.stdin.flush()
+            _check(child.wait(timeout=30) == 0, "ROUTINE_REGISTERED_TASK_CHANGED")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+
 class WindowsServices:
     def __init__(self, config, pins):
         self.config = config
@@ -92,7 +120,7 @@ class WindowsServices:
             "ROUTINE_HOST_CHANGED",
         )
 
-    def task(self, *, start=False):
+    def task(self, *, start=False, before_effect=None):
         """Check the exact existing task, principal and wrapper in the owner's Windows session."""
         _check(
             os.name == "nt" and re.fullmatch("JarvisSupervisor-[0-9a-f]{12}", self.config.task_name)
@@ -111,20 +139,28 @@ $hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeH
 if ($hash -ne '{self.pins.task_sha256}' -or $task.State -eq 'Disabled' -or $task.Principal.RunLevel -ne 'Limited') {{exit 11}}
 """
         if start:
-            script += (
-                "if ($task.State -ne 'Ready') {exit 12}\nStart-ScheduledTask -InputObject $task\n"
-            )
+            script += """
+if ($task.State -ne 'Ready') {exit 12}
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+if ([Console]::In.ReadLine() -cne 'START') {exit 13}
+Start-ScheduledTask -InputObject $task
+"""
         with (
             pinned_image(self.pins.wrapper, self.pins.wrapper_sha256),
             pinned_image(powershell, self.pins.powershell_sha256) as launch,
         ):
-            result = subprocess.run(
-                [str(powershell), "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", script],
+            command = [
+                str(powershell),
+                "-NoProfile",
+                "-NoLogo",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ]
+            options = dict(
                 **launch,
                 cwd=root,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=30,
                 env={
                     "SystemRoot": str(root),
                     "WINDIR": str(root),
@@ -132,6 +168,11 @@ if ($hash -ne '{self.pins.task_sha256}' -or $task.State -eq 'Disabled' -or $task
                     "PSModulePath": str(powershell.parent / "Modules"),
                 },
                 creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if start:
+                return _start_after_readback(command, options, before_effect)
+            result = subprocess.run(
+                command, **options, stdin=subprocess.DEVNULL, capture_output=True, timeout=30
             )
         _check(result.returncode == 0, "ROUTINE_REGISTERED_TASK_CHANGED")
 
@@ -203,7 +244,8 @@ if ($hash -ne '{self.pins.task_sha256}' -or $task.State -eq 'Disabled' -or $task
             )
             sleep(min(self.config.health_interval_seconds, 5))
 
-    def stop(self, candidate):
+    def stop(self, candidate, *, before_effect):
+        _check(callable(before_effect), "ROUTINE_AUTHORITY_REQUIRED")
         self.task()
         record = load_recorded_status(self.config)
         if record.get("ownership") == "not_running" and self.owned is None:
@@ -213,7 +255,9 @@ if ($hash -ne '{self.pins.task_sha256}' -or $task.State -eq 'Disabled' -or $task
             self._live(record, revision) and self.owned in (None, record["instanceId"]),
             "ROUTINE_SUPERVISOR_CHANGED",
         )
-        result = cli.stop(self.config, expected_instance=record["instanceId"])
+        result = cli.stop(
+            self.config, expected_instance=record["instanceId"], before_effect=before_effect
+        )
         _check(
             result["result"] == "stopped"
             and load_recorded_status(self.config)["ownership"] == "not_running",
@@ -222,16 +266,18 @@ if ($hash -ne '{self.pins.task_sha256}' -or $task.State -eq 'Disabled' -or $task
         self.owned = None
         self.starting = None
 
-    def switch(self, candidate, revision):
+    def switch(self, candidate, revision, *, before_effect):
+        _check(callable(before_effect), "ROUTINE_AUTHORITY_REQUIRED")
         with exclusive(self.config.lock_path):
             _check(load_recorded_status(self.config)["ownership"] == "not_running")
-            self.checkout.switch(candidate, revision)
+            self.checkout.switch(candidate, revision, before_effect=before_effect)
 
-    def start(self, revision):
+    def start(self, revision, *, before_effect):
+        _check(callable(before_effect), "ROUTINE_AUTHORITY_REQUIRED")
         self.files()
         self.checkout.require_position(revision)
         _check(
             load_recorded_status(self.config)["ownership"] == "not_running" and self.owned is None
         )
-        self.task(start=True)
+        self.task(start=True, before_effect=before_effect)
         self.starting = revision

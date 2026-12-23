@@ -1,12 +1,18 @@
 """External owner-side release runner. No model, HTTP or arbitrary command entry point."""
 
+import re
 from datetime import UTC, datetime
 
+from sqlalchemy import select
+
+from app.db.models import AuditEventRow
 from app.github_publication.transport import GitHubReader
 from app.github_publication.validation_consumer import require_guard
 from app.github_publication.windows_credential_reader import WindowsCredentialBroker
+from app.operating_integration import StableCredential
 from app.operating_release import _latest, merged_release, release_proof, request_measurement
 from app.routine_deployment import (
+    CLOSED,
     ISSUER,
     OPENED,
     DeploymentWindow,
@@ -21,6 +27,19 @@ from app.runtime_supervisor.release_windows import WindowsServices, exclusive
 from app.self_build.policy import digest
 
 STEP = "routine_release.deploy_step"
+
+
+def require_read_only(reader):
+    permissions = reader.repository().get("permissions")
+    _check(
+        isinstance(permissions, dict)
+        and permissions.get("admin") is False
+        and permissions.get("push") is False
+        and permissions.get("pull") is True
+        and permissions.get("maintain") is False
+        and permissions.get("triage") is False,
+        "ROUTINE_READ_ONLY_CREDENTIAL_REQUIRED",
+    )
 
 
 def enrolled_release(integration, session, ref, pins_digest):
@@ -49,8 +68,12 @@ def _result(auth, session, approval, candidate):
 
 
 class WindowsRollout(WindowsServices):
-    def __init__(self, integration, config, pins, ref):
+    def __init__(self, integration, config, pins, ref, *, settlement_guard):
         super().__init__(config, pins)
+        self.settlement_guard = settlement_guard
+        self.reader_credential = StableCredential(
+            WindowsCredentialBroker("Jarvis/GitHub/routine-release-reader")
+        )
         self.integration = integration
         self.auth = integration.auth
         self.window = DeploymentWindow(integration.app)
@@ -75,6 +98,10 @@ class WindowsRollout(WindowsServices):
         return self.checkout.changes(candidate)
 
     def _bound(self, session, release, *, fresh=False):
+        _check(
+            digest(self.pins.model_dump(mode="json")) == self.fingerprint,
+            "ROUTINE_INSTALLER_CHANGED",
+        )
         approval, current, evidence, result = enrolled_release(
             self.integration, session, self.ref, self.fingerprint
         )
@@ -104,17 +131,51 @@ class WindowsRollout(WindowsServices):
         self.files()
         self.task()
 
+    def recovery_guard(self, candidate):
+        # Recovery is an independent protected service pin, never inferred from
+        # merge authority, check success or a failed deployment. It cannot waive
+        # emergency stop, revoked enrollment or a conflicting maintenance window.
+        _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
+        self._boundary()
+        require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
+        with self.leases.session_factory() as session:
+            require_idle(session)
+            approval, _, _ = self._bound(session, candidate)
+            _check(self.window.active(session) == candidate)
+            # Admission closes before backup. A crash in that interval must
+            # never trigger a service interruption on the next reconciliation.
+            closed = _latest(self.auth, session, approval, CLOSED)
+            _check(closed and closed.actor == ISSUER)
+            data = AuditEventRow.payload["payload"]
+            proofs = session.scalars(
+                select(AuditEventRow)
+                .where(
+                    AuditEventRow.event_session_id == closed.event_session_id,
+                    AuditEventRow.sequence_number > closed.sequence_number,
+                    AuditEventRow.task_id == approval.policy.task_id,
+                    AuditEventRow.actor == ISSUER,
+                    AuditEventRow.event_type == STEP,
+                    data["policy_id"].as_string() == candidate.policy_id,
+                    data["revision"].as_string() == candidate.revision,
+                    data["phase"].as_string() == "backup_verified",
+                )
+                .limit(2)
+            ).all()
+            _check(
+                len(proofs) == 1
+                and re.fullmatch("[0-9a-f]{64}", proofs[0].payload["payload"]["data"]["sha256"]),
+                "ROUTINE_RECOVERY_POINT_INVALID",
+            )
+
     def guard(self, candidate):
         self._boundary()
         with self.leases.session_factory() as session:
             require_idle(session)
             _, evidence, result = self._bound(session, candidate, fresh=True)
             _check(self.window.active(session) in (None, candidate))
-        reader = GitHubReader(
-            self.integration.service.target,
-            WindowsCredentialBroker("Jarvis/GitHub/routine-integration"),
-        )
+        reader = GitHubReader(self.integration.service.target, self.reader_credential)
         try:
+            require_read_only(reader)
             if self.window_initialized:
                 state = reader.base_details()
                 _check(
@@ -130,9 +191,17 @@ class WindowsRollout(WindowsServices):
                 self.checkout.fetch(candidate)
         finally:
             reader.close()
+        # The remote checks can take time. Re-read local authority after I/O.
+        require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
+        with self.leases.session_factory() as session:
+            require_idle(session)
+            self._bound(session, candidate, fresh=True)
+            expected = candidate if self.window_initialized else None
+            _check(self.window.active(session) == expected)
 
     def enter(self, candidate):
         self._boundary()
+        require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases._write() as session:
             approval, _, _ = self._bound(session, candidate, fresh=True)
             _check(_result(self.auth, session, approval, candidate) is None)
@@ -164,6 +233,7 @@ class WindowsRollout(WindowsServices):
         self.leases.repository.refresh_event_cursor()
 
     def finish(self, candidate, status):
+        require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases._write() as session:
             approval, _, _ = self._bound(session, candidate, fresh=status == "deployed")
             self.window.finish(session, candidate, approval.policy.task_id, status)
@@ -182,11 +252,10 @@ class WindowsRollout(WindowsServices):
         if active is not None or terminal is not None:
             return deploy(self, candidate)
         # Do not schedule a heavy installation measurement for a pending CI run.
-        reader = GitHubReader(
-            self.integration.service.target,
-            WindowsCredentialBroker("Jarvis/GitHub/routine-integration"),
-        )
+        require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
+        reader = GitHubReader(self.integration.service.target, self.reader_credential)
         try:
+            require_read_only(reader)
             engine = RoutineIntegrator(reader, self.integration.scope)
             self.ci = engine.validate_release(
                 evidence, "codex/" + self.ref.workspace_id, candidate.code, result

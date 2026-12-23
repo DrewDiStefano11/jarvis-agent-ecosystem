@@ -1,6 +1,5 @@
 """Protected integrator. Never mount these effects on a runtime or publisher route."""
 
-import ast
 import base64
 import re
 from dataclasses import dataclass
@@ -117,59 +116,47 @@ def _changes(reader, code, allowed):
         changes.append(Change(path, old, new, before[path][0], after[path][0]))
     risk = classify(changes, allowed)
     require(risk != Risk.HIGH, "ROUTINE_OPERATOR_REVIEW_REQUIRED")
+    # A second review and generic CI do not attest affected-domain checks.
+    # Keep moderate changes held until a protected domain verifier is installed.
+    require(risk == Risk.LOW, "ROUTINE_DOMAIN_VALIDATION_REQUIRED")
     return changes, head_tree, risk
 
 
-def _affected_domain(changes):
-    """Constrain executable deltas beyond ordinary CI without importing candidate code."""
-    for change in changes:
-        old, new = change.before.decode(), change.after.decode()
-        if change.path.endswith(".py"):
-
-            def shape(source):
-                tree = ast.parse(source)
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-                        require(-1000000 <= node.value <= 1000000)
-                        node.value = 0
-                    if isinstance(node, ast.BinOp) and isinstance(
-                        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
-                    ):
-                        node.op = ast.Add()
-                return ast.dump(tree)
-
-            require(shape(old) == shape(new), "ROUTINE_OPERATOR_REVIEW_REQUIRED")
-        elif change.path.endswith(".ts"):
-            # Only bounded numeric literals in pre-approved pure modules.
-            pattern = r"(?<![\w.$])\d{1,6}(?:\.\d{1,6})?(?![\w.$])"
-            require(
-                re.sub(pattern, "#", old) == re.sub(pattern, "#", new),
-                "ROUTINE_OPERATOR_REVIEW_REQUIRED",
-            )
-        elif change.path.endswith(".md"):
-            require(not re.search(r"(?i)<(?:script|iframe|object)|javascript:|data:text", new))
-
-
 def _strict(reader):
-    # The merge API compares only the head. An enforced up-to-date-base
-    # check on GitHub closes the race between our final base read and PUT.
-    rules = reader.rules()
-    strict = any(
-        rule["type"] == "required_status_checks"
-        and rule["parameters"].get("strict_required_status_checks_policy") is True
-        and any(
-            check.get("context") in CI_JOBS and check.get("integration_id") == ACTIONS
-            for check in rule["parameters"]["required_status_checks"]
+    # The ordinary merge API pins only the head. Require GitHub to enforce
+    # the current base, unskippable check identities and review discipline.
+    contexts = set()
+    strict = False
+    review = False
+    for rule in reader.rules():
+        params = rule.get("parameters") or {}
+        if rule["type"] == "required_status_checks":
+            strict |= params.get("strict_required_status_checks_policy") is True
+            contexts.update(
+                item["context"]
+                for item in params["required_status_checks"]
+                if item.get("integration_id") == ACTIONS
+            )
+        if rule["type"] == "pull_request":
+            review |= (
+                params.get("required_approving_review_count", 0) >= 1
+                and params.get("dismiss_stale_reviews_on_push") is True
+                and params.get("required_review_thread_resolution") is True
+            )
+    if not (strict and review and CI_JOBS <= contexts):
+        classic = reader.protection()
+        current = classic.get("required_status_checks") or {}
+        strict |= current.get("strict") is True
+        contexts.update(
+            item["context"] for item in current.get("checks", []) if item.get("app_id") == ACTIONS
         )
-        for rule in rules
-    )
-    if not strict:
-        current = reader.protection().get("required_status_checks") or {}
-        strict = current.get("strict") is True and any(
-            check.get("context") in CI_JOBS and check.get("app_id") == ACTIONS
-            for check in current.get("checks", [])
+        approvals = classic.get("required_pull_request_reviews") or {}
+        review |= (
+            approvals.get("required_approving_review_count", 0) >= 1
+            and approvals.get("dismiss_stale_reviews") is True
+            and (classic.get("required_conversation_resolution") or {}).get("enabled") is True
         )
-    require(strict, "ROUTINE_STRICT_BASE_REQUIRED")
+    require(strict and review and CI_JOBS <= contexts, "ROUTINE_STRICT_BASE_REQUIRED")
 
 
 def _ci(reader, scope, number, branch, code, *, merged=None):
@@ -319,18 +306,29 @@ class RoutineIntegrator:
         reader, scope = self.reader, self.scope
         require(revalidate() == code)
         pr = self._current(number, branch, code)
-        changes, tree, risk = _changes(reader, code, scope.allowed_paths)
-        if risk == Risk.MODERATE:
-            _affected_domain(changes)
-        observed = collect(
-            reader, number, code.base_sha, publisher_ids=(*scope.publisher_ids, scope.integrator_id)
-        )
-        require(observed.head_sha == code.head_sha and observed.draft == pr["draft"])
-        blockers = set(assess(observed).blockers)
-        if pr["draft"]:
-            blockers -= {"pr_is_draft", "independent_review_missing", "merge_policy_unconfirmed"}
-        require(not blockers, "ROUTINE_PR_NOT_READY")
-        run, attempt = _ci(reader, scope, number, branch, code)
+        _, tree, risk = _changes(reader, code, scope.allowed_paths)
+        parents = [code.base_sha, code.head_sha]
+        require(_tree(reader, pr["merge_commit_sha"], parents) == tree)
+
+        def gates():
+            observed = collect(
+                reader,
+                number,
+                code.base_sha,
+                publisher_ids=(*scope.publisher_ids, scope.integrator_id),
+            )
+            require(observed.head_sha == code.head_sha and observed.draft == pr["draft"])
+            blockers = set(assess(observed).blockers)
+            if pr["draft"]:
+                blockers -= {
+                    "pr_is_draft",
+                    "independent_review_missing",
+                    "merge_policy_unconfirmed",
+                }
+            require(not blockers, "ROUTINE_PR_NOT_READY")
+            return _ci(reader, scope, number, branch, code)
+
+        run, attempt = gates()
         evidence = dict(
             pr=number,
             base=code.base_sha,
@@ -342,7 +340,10 @@ class RoutineIntegrator:
         )
         if pr["draft"]:
             require(pr["mergeable_state"] == "draft" and revalidate() == code)
-            require(self._current(number, branch, code) == pr)
+            _strict(reader)
+            require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
+            final = self._current(number, branch, code)
+            require(final == pr and _tree(reader, final["merge_commit_sha"], parents) == tree)
             claim("ready", evidence)
             response = reader._request(
                 "POST",
@@ -364,10 +365,14 @@ class RoutineIntegrator:
             )
             return Result("ready_for_review", tree, risk)
         _strict(reader)
-        parents = [code.base_sha, code.head_sha]
-        require(_tree(reader, pr["merge_commit_sha"], parents) == tree)
         evidence["review_ids"] = _reviews(reader, scope, number, code, risk)
         require(revalidate() == code)
+        _strict(reader)
+        require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
+        require(
+            _reviews(reader, scope, number, code, risk) == evidence["review_ids"],
+            "ROUTINE_REVIEWS_CHANGED",
+        )
         final = self._current(number, branch, code)
         require(
             final["mergeable_state"] == "clean"
@@ -411,10 +416,8 @@ class RoutineIntegrator:
                 and self.reconcile(evidence, branch) == result,
                 "ROUTINE_POST_MERGE_MISMATCH",
             )
-            changes, tree, risk = _changes(self.reader, code, self.scope.allowed_paths)
+            _, tree, risk = _changes(self.reader, code, self.scope.allowed_paths)
             require(tree == result.tree and risk == result.risk)
-            if risk == Risk.MODERATE:
-                _affected_domain(changes)
             require(
                 _reviews(self.reader, self.scope, evidence["pr"], code, risk)
                 == evidence["review_ids"]
@@ -442,7 +445,7 @@ class RoutineIntegrator:
             commit = _sha(current["merge_commit_sha"])
             risk = Risk(evidence["risk"])
             require(
-                risk != Risk.HIGH
+                risk == Risk.LOW
                 and current["merged"] is True
                 and current["merged_by"]["id"] == self.scope.integrator_id
                 and current["number"] == evidence["pr"]

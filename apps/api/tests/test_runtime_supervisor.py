@@ -7,6 +7,7 @@ import logging
 import os
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
-from app.runtime_supervisor import api_child, autostart, cli
+from app.runtime_supervisor import api_child, autostart, cli, ownership
 from app.runtime_supervisor.autostart import (
     AutostartStatus,
     task_arguments,
@@ -909,6 +910,82 @@ def test_stopped_state_remains_owned_until_supervisor_process_exits(
     stopped = load_recorded_status(config)
     assert stopped["supervisorState"] == "stopped"
     assert stopped["ownership"] == "not_running"
+
+
+def _performance_snapshot(*rows: tuple[int, int, int]) -> bytes:
+    # The same image name can occur more than once. Counter offsets need
+    # to come from definitions, not from an assumed process name or order.
+    blob = bytearray(88 + 64 + 3 * 40 + len(rows) * 56)
+    struct.pack_into("<8s6I", blob, 0, "PERF".encode("utf-16le"), 1, 1, 1, len(blob), 88, 1)
+    struct.pack_into(
+        "<4I16xI4xi4xqq", blob, 88, len(blob) - 88, 184, 64, 230, 3, len(rows), 10**18, 10**7
+    )
+    pos = 88 + 64
+    for definition in ((784, 65536, 4, 4), (680, 65536, 4, 16), (684, 0x30240500, 8, 8)):
+        struct.pack_into("<II20xIII", blob, pos, 40, *definition)
+        pos += 40
+    for pid, threads, created in rows:
+        struct.pack_into("<I12xII8s", blob, pos, 32, 24, 8, "app".encode("utf-16le"))
+        struct.pack_into("<IIqI", blob, pos + 32, 24, pid, created, threads)
+        pos += 56
+    return bytes(blob)
+
+
+def test_windows_snapshot_requires_live_unique_identity_and_exact_caller_time():
+    caller = (1, 3, 111)
+    service = (2, 4, 123456789012345677)
+
+    def start(data):
+        return ownership._snapshot_start(data, 2, 1, "windows-filetime:111")
+
+    blob = _performance_snapshot(caller, service)
+    assert start(blob) == f"windows-filetime:{service[2]}"
+    for rows in [
+        (caller,),
+        (service,),
+        (caller, service, service),
+        (caller, caller, service),
+        ((1, 3, 112), service),
+        (caller, (2, 0, 222)),
+        (caller, (2, 4, 0)),
+        (caller, (2, 4, 10**18 + 1)),
+    ]:
+        assert start(_performance_snapshot(*rows)) is None
+    assert start(blob[:-1]) is None
+    for offset in (0, 20, 88 + 56, 152 + 4, 152 + 36, 272, 272 + 32):
+        malformed = bytearray(blob)
+        struct.pack_into("<I", malformed, offset, 0)
+        assert start(bytes(malformed)) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process performance counters")
+def test_windows_snapshot_only_for_denied_handle_and_rejects_exit(monkeypatch):
+    import ctypes
+
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+        direct = process_identity(child.pid)
+        assert direct is not None
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        original = kernel.OpenProcess
+        original.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        original.restype = ctypes.c_void_p
+        last_error = 5
+
+        def denied(access, inherit, pid):
+            if pid != child.pid:
+                return original(access, inherit, pid)
+            ctypes.set_last_error(last_error)
+            return None
+
+        with monkeypatch.context() as patch:
+            patch.setattr(kernel, "OpenProcess", denied)
+            patch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel)
+            assert process_identity(child.pid) == direct
+            last_error = 87  # ERROR_INVALID_PARAMETER is not an access denial.
+            assert process_identity(child.pid) is None
+            child.communicate(b"\n", timeout=10)
+            last_error = 5
+            assert process_identity(child.pid) is None
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process identity behavior")

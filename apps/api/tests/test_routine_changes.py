@@ -36,8 +36,21 @@ def test_existing_text_limits_count_removals_and_additions_and_use_highest_risk(
     assert classify([replace(one, after=one.after + b"extra\n")], (DOC,)) == Risk.MODERATE
     logic = change(CODE, "return x + y\n", "return x - y\n")
     assert classify([logic, one], (DOC, CODE)) == Risk.MODERATE
-    assert classify([change(TEST, lines(200, "old"), lines(200, "new"))], (TEST,)) == Risk.MODERATE
-    assert classify([change(TEST, lines(200, "old"), lines(201, "new"))], (TEST,)) == Risk.HIGH
+    old = lines(200, "x = 1 +")
+    assert classify([change(TEST, old, lines(200, "x = 2 +"))], (TEST,)) == Risk.MODERATE
+    assert classify([change(TEST, old, lines(201, "x = 2 +"))], (TEST,)) == Risk.HIGH
+
+
+def test_content_limits_precede_mutation_publication_and_deployment():
+    for target, before, after in [
+        (CODE, "x = 1", "x = arbitrary(1)"),
+        (TEST, "x = 1", "x = ("),
+        ("apps/web/src/state/officeMotion.ts", "x = 2", "x = other(2)"),
+        ("apps/web/src/state/officeMotion.ts", "x = 2", "x = #"),
+        (DOC, "plain", "<script>alert(1)</script>"),
+        (DOC, "plain", "[click](javascript:other())"),
+    ]:
+        assert classify([change(target, before, after)], (target,)) == Risk.HIGH
 
 
 def test_classification_checks_full_diff_and_never_expands_host_scope():

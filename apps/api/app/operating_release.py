@@ -110,7 +110,7 @@ def merged_release(auth, session, ref):
         and auth.linked_event(session, approval, POLICY_REVOKED) is None,
         "ROUTINE_DEPLOYMENT_DISABLED",
     )
-    require_scope(session, approval, trust)
+    require_scope(session, approval, trust, auth.app)
     proof = auth.linked_event(session, approval, READBACK_ACCEPTED)
     claim = auth.linked_event(session, approval, MERGE_CLAIM)
     merged = auth.linked_event(session, approval, MERGED)

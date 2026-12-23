@@ -295,6 +295,8 @@ class TaskLeaseRepository:
         worker_id: str,
         lease_seconds: int | None = None,
         task_id: str | None = None,
+        *,
+        commit_guard=None,
     ) -> tuple[Task, TaskLease] | None:
         self.recover_expired_leases()
         now = datetime.now(UTC)
@@ -376,6 +378,8 @@ class TaskLeaseRepository:
             task = session.scalar(task_query.limit(1))
             if task is None:
                 return None
+            if commit_guard is not None:
+                commit_guard(session)
             previous = task.status
             attempt_number = (
                 int(

@@ -101,7 +101,7 @@ def native(candidate, scheduled_repo, tmp_path):
     from app.development_validation.planner import POLICY_DIGEST, PUBLICATION
     from app.models.operational_authorization import RuntimeGrantLimits
 
-    scope = configure(c, coding_profiles=(c.profile,))
+    scope = configure(c, attest=False, coding_profiles=(c.profile,))
     configure(
         c,
         coding_profiles=(c.profile,),
@@ -183,7 +183,11 @@ def test_scheduled_worker_edits_and_prepares_exact_commit_without_operator(nativ
     from tests.test_development_execution import local_worker
 
     c = native
-    created = c.development.materialize(c.worker, c.workspace_id, c.use)
+    from app.development_agent.standing_worker import active_monitor
+    from app.operating_development import GrantMonitor
+
+    monitor = GrantMonitor(c.app, c.worker, c.use)
+    created = asyncio.run(monitor.run(c.development.materialize, c.worker, c.workspace_id, monitor))
     selection = ContextSelection(paths=(DOC,))
     endpoint = "http://127.0.0.1:11434"
     limits = DevelopmentLimits(
@@ -233,8 +237,10 @@ def test_scheduled_worker_edits_and_prepares_exact_commit_without_operator(nativ
         ) as provider:
             worker = local_worker(c.app, provider)
             c.app.state.development_executor = worker
-            context = worker.dispatches.reader.inspect(c.worker, c.workspace_id, created, selection)
-            args = (c.worker, c.workspace_id, c.use, created, selection)
+            context = await monitor.run(
+                worker.dispatches.reader.inspect, c.worker, c.workspace_id, created, selection
+            )
+            args = (c.worker, c.workspace_id, monitor, created, selection)
             for changed in (
                 {"allow_delete": True},
                 {"coding_profile_sha256": "3" * 64},
@@ -247,13 +253,17 @@ def test_scheduled_worker_edits_and_prepares_exact_commit_without_operator(nativ
                 c.development.admit(
                     *args[:-1], ContextSelection(paths=("apps/api/app/routine_changes.py",)), limits
                 )
-            admitted = c.development.admit(*args, limits)
+            admitted = await monitor.run(c.development.admit, *args, limits)
             assert admitted.approved_by == DECISION_ISSUER
             iteration = await worker.run_once(c.use.worker_id, c.worker)
             assert iteration.state == "awaiting_source_approval"
             assert (c.target / DOC).read_bytes() == b"Original description\n"
             prepared = await c.development.prepare(
-                c.worker, c.workspace_id, c.use, created, iteration.dispatch_id
+                c.worker,
+                c.workspace_id,
+                active_monitor(worker, c.worker, c.workspace_id, created).current,
+                created,
+                iteration.dispatch_id,
             )
             assert prepared.selection == (DOC,)
             assert prepared.metadata.author.name == "JARVIS"
@@ -272,5 +282,106 @@ def test_scheduled_worker_edits_and_prepares_exact_commit_without_operator(nativ
                 assert {record.event_type for record in records} == expected
                 assert all(record.actor == DECISION_ISSUER for record in records)
                 assert all(c.use.lease_token not in str(record.payload) for record in records)
+
+    asyncio.run(run())
+
+
+@pytest.mark.timeout(1350)
+def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(native, monkeypatch):
+    import httpx
+
+    from app.development_agent.native_queue import QUEUED
+    from app.development_agent.native_validation import configure_commit_validation
+    from app.development_validation.evidence import ReceiptVerifier
+    from app.operating_source_validation import SOURCE_DECISION
+    from tests.test_development_agent import proposal
+    from tests.test_development_execution import local_worker
+
+    c = native
+    permission(c, "self_build.git.commit.create", "commit_create")
+    calls = []
+    import re
+    from types import SimpleNamespace
+
+    def transport(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200, json={"models": [{"name": "coding-model", "digest": "c" * 64}]}
+            )
+        assert request.url.path == "/api/chat"
+        calls.append(request.url.path)
+        assert c.use.lease_token not in request.content.decode()
+        result = proposal(
+            SimpleNamespace(
+                context_hash=re.search(
+                    r"The exact context_hash is ([0-9a-f]{64})", request.content.decode()
+                )[1]
+            ),
+            files=(
+                dict(
+                    operation="modify",
+                    path=DOC,
+                    before_digest=sha256(b"Original description\n").hexdigest(),
+                    text="Revised description\n",
+                ),
+            ),
+        )
+        return httpx.Response(
+            200,
+            json={
+                "model": "coding-model",
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 100,
+                "eval_count": 200,
+                "message": {"role": "assistant", "content": result.model_dump_json()},
+            },
+        )
+
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434",
+            transport=httpx.MockTransport(transport),
+            trust_env=False,
+        ) as provider:
+            worker = local_worker(c.app, provider)
+            c.app.state.development_executor = worker
+            monkeypatch.setattr(
+                "app.development_agent.execution.resources_available", lambda path: True
+            )
+            journal = configure_commit_validation(c.app, receipt_verifier=ReceiptVerifier({}))
+            assert await worker.run_once("another-worker", c.worker) is None
+            assert not c.target.exists()
+            iteration = await worker.run_once(c.use.worker_id, c.worker)
+            assert iteration is not None
+            assert iteration.state == "awaiting_source_approval"
+            assert (c.target / DOC).read_bytes() == b"Original description\n"
+            assert await worker.run_once(c.use.worker_id, c.worker) is None
+            assert (c.target / DOC).read_bytes() == b"Revised description\n"
+            with c.app.state.repository.session_factory() as session:
+                rows = session.scalars(
+                    select(AuditEventRow).where(
+                        AuditEventRow.event_type.in_((QUEUED, SOURCE_DECISION))
+                    )
+                ).all()
+                assert {row.event_type for row in rows} == {QUEUED, SOURCE_DECISION}
+                assert all(row.actor == DECISION_ISSUER for row in rows)
+                assert all(c.use.lease_token not in str(row.payload) for row in rows)
+                selection = next(
+                    row.payload["payload"]["selection"] for row in rows if row.event_type == QUEUED
+                )
+            snapshot = journal.read(c.worker, c.workspace_id, selection["validation_journal_id"])
+            assert snapshot.state == "prepared"
+            assert (
+                snapshot.intent.plan.execution_plan_hash
+                == selection["validation_execution_plan_hash"]
+            )
+            c.authorization.revoke(
+                c.operator,
+                c.approval.policy_id,
+                RevokeOperatingPolicy(expected_policy_sha256=c.approval.policy_sha256),
+            )
+            assert await worker.run_once(c.use.worker_id, c.worker) is None
+            assert calls == ["/api/chat"]
 
     asyncio.run(run())
