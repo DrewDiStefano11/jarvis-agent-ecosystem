@@ -14,6 +14,7 @@ from app.models.development_validation import FileChange
 from app.routine_changes import Change, Risk, classify, routine_path
 from app.routine_merge_authority import (
     GOVERNANCE_CHECK,
+    REVIEW_CHECK,
     GovernanceSubject,
     MergeAppPins,
     check_payload,
@@ -162,7 +163,9 @@ def prepare_routine_check(reader, scope, subject, code):
     _, tree, risk = _changes(reader, code, scope.allowed_paths)
     require(risk == Risk.LOW and tree == subject.tree, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
     _ci(reader, scope, subject.pr, pr["head"]["ref"], code)
-    _reviews(reader, scope, subject.pr, code, risk)
+    review_ids = _reviews(reader, scope, subject.pr, code, risk)
+    if scope.automatic.review_app_id is not None:
+        _review_check(reader, scope, subject, review_ids[0])
     return check_payload(subject, "routine-low")
 
 
@@ -222,15 +225,25 @@ def _strict(reader, *, automatic=None, readback=None):
             and policy.get("bypass_actors") == [],
             "ROUTINE_PROTECTION_UNVERIFIED",
         )
-    verify_main_rules(rules, governance_app_id=automatic.governance_app_id if automatic else None)
+    verify_main_rules(
+        rules,
+        governance_app_id=automatic.governance_app_id if automatic else None,
+        review_app_id=automatic.review_app_id if automatic else None,
+    )
     return protection_digest
 
 
-def verify_main_rules(rules, *, governance_app_id):
+def verify_main_rules(rules, *, governance_app_id, review_app_id=None):
     contexts = set()
     strict = False
     review = False
     governance = False
+    app_review = False
+    if review_app_id is not None:
+        require(
+            governance_app_id is not None and review_app_id not in {ACTIONS, governance_app_id},
+            "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+        )
     for rule in rules:
         params = rule.get("parameters") or {}
         if rule["type"] == "required_status_checks":
@@ -246,13 +259,20 @@ def verify_main_rules(rules, *, governance_app_id):
                     and item.get("integration_id") == governance_app_id
                     for item in params["required_status_checks"]
                 )
+            if review_app_id is not None:
+                app_review |= any(
+                    item["context"] == REVIEW_CHECK and item.get("integration_id") == review_app_id
+                    for item in params["required_status_checks"]
+                )
         if rule["type"] == "pull_request":
             review |= (
-                params.get("required_approving_review_count", 0) >= 1
+                (review_app_id is not None or params.get("required_approving_review_count", 0) >= 1)
                 and params.get("dismiss_stale_reviews_on_push") is True
                 and params.get("required_review_thread_resolution") is True
             )
     require(strict and review and CI_JOBS <= contexts, "ROUTINE_STRICT_BASE_REQUIRED")
+    if review_app_id is not None:
+        require(app_review, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
     if governance_app_id is not None:
         require(governance, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
         require(
@@ -314,6 +334,59 @@ def _reviews(reader, scope, number, code, risk):
     return confirmed_reviews(reader.target, scope, number, code, risk, reader.reviews(number))
 
 
+def _confirmed_review(app, target, number, base, head, reviews):
+    matches = [
+        item
+        for item in reviews
+        if item["user"]["id"] == app.bot_id and item["state"] not in {"PENDING", "COMMENTED"}
+    ]
+    require(matches, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
+    latest = max(matches, key=lambda item: item["id"])
+    require(app.confirms(target, number, base, head, latest), "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
+    return latest["id"]
+
+
+def prepare_independent_review_check(reader, scope, number):
+    """Produce the independent App check only from an exact, signed review."""
+    subject = governance_subject(reader, number)
+    app = reader.target.reviewer_app
+    pr = reader.pull_request(number)
+    require(
+        scope.automatic is not None
+        and app is not None
+        and app.app_id == scope.automatic.review_app_id
+        and app.app_id not in {ACTIONS, scope.automatic.governance_app_id, scope.automatic.app_id}
+        and app.bot_id not in (*scope.publisher_ids, scope.integrator_id, pr["user"]["id"]),
+        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+    )
+    review_id = _confirmed_review(
+        app, reader.target, number, subject.base, subject.head, reader.reviews(number)
+    )
+    require(subject == governance_subject(reader, number), "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
+    return check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
+
+
+def _review_check(reader, scope, subject, review_id):
+    app = reader.target.reviewer_app
+    require(
+        app is not None and app.app_id == scope.automatic.review_app_id,
+        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+    )
+    expected = check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
+    checks = [
+        item
+        for item in reader.checks(subject.merge_commit)
+        if item["name"] == REVIEW_CHECK and item["app"]["id"] == app.app_id
+    ]
+    require(
+        len(checks) == 1
+        and type(checks[0]["id"]) is int
+        and checks[0]["id"] > 0
+        and all(checks[0].get(key) == value for key, value in expected.items()),
+        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+    )
+
+
 def confirmed_reviews(target, scope, number, code, risk, reviews):
     """Offline check of the exact approvals selected from one remote response."""
     first = target.reviewer_app
@@ -334,18 +407,9 @@ def confirmed_reviews(target, scope, number, code, risk, reviews):
     confirmed = []
     for app in apps:
         require(app.bot_id not in (*scope.publisher_ids, scope.integrator_id))
-        matches = [
-            item
-            for item in reviews
-            if item["user"]["id"] == app.bot_id and item["state"] not in {"PENDING", "COMMENTED"}
-        ]
-        require(matches, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
-        latest = max(matches, key=lambda item: item["id"])
-        require(
-            app.confirms(target, number, code.base_sha, code.head_sha, latest),
-            "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+        confirmed.append(
+            _confirmed_review(app, target, number, code.base_sha, code.head_sha, reviews)
         )
-        confirmed.append(latest["id"])
     return confirmed
 
 
@@ -361,7 +425,7 @@ class RoutineIntegrator:
     def strict(self):
         return _strict(self.reader, automatic=self.scope.automatic, readback=self.readback)
 
-    def governance(self, number, code, tree, preview):
+    def governance(self, number, code, tree, preview, review_id):
         subject = GovernanceSubject(
             repository_id=self.reader.target.repository_id,
             pr=number,
@@ -371,6 +435,8 @@ class RoutineIntegrator:
             merge_commit=preview,
             tree=tree,
         )
+        if self.scope.automatic.review_app_id is not None:
+            _review_check(self.reader, self.scope, subject, review_id)
         checks = [
             item
             for item in self.reader.checks(preview)
@@ -466,13 +532,17 @@ class RoutineIntegrator:
             )
             require(observed.head_sha == code.head_sha and observed.draft == pr["draft"])
             if scope.automatic is not None:
-                # The governance check is issued only on the prospective merge commit.
+                # Protected App checks apply to the prospective merge commit.
                 observed = observed.model_copy(
                     update={
                         "required_checks": tuple(
                             check
                             for check in observed.required_checks
                             if check.context != GOVERNANCE_CHECK
+                            and (
+                                scope.automatic.review_app_id is None
+                                or check.context != REVIEW_CHECK
+                            )
                         )
                     }
                 )
@@ -556,7 +626,9 @@ class RoutineIntegrator:
             require(callable(self.merge_transport), "ROUTINE_APP_TOKEN_REQUIRED")
             evidence["automatic"] = {
                 "rules_sha256": protection,
-                "governance_check_id": self.governance(number, code, tree, pr["merge_commit_sha"]),
+                "governance_check_id": self.governance(
+                    number, code, tree, pr["merge_commit_sha"], evidence["review_ids"][0]
+                ),
                 "app_id": scope.automatic.app_id,
                 "installation_id": scope.automatic.installation_id,
                 "canary_sha256": scope.automatic.canary_sha256,
@@ -571,7 +643,9 @@ class RoutineIntegrator:
         def before_send():
             require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
             require(
-                self.governance(number, code, tree, pr["merge_commit_sha"])
+                self.governance(
+                    number, code, tree, pr["merge_commit_sha"], evidence["review_ids"][0]
+                )
                 == evidence["automatic"]["governance_check_id"],
                 "ROUTINE_GOVERNANCE_CHECK_CHANGED",
             )

@@ -296,12 +296,20 @@ class GitHubReader:
         return self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
 
     def publish_integration_check(self, prepare, expected_app_id):
-        """Independent check host only. Rebuild the check after resolving credentials."""
         from app.routine_merge_authority import GOVERNANCE_CHECK
 
+        return self._publish_protected_check(prepare, expected_app_id, GOVERNANCE_CHECK)
+
+    def publish_independent_review_check(self, prepare, expected_app_id):
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        return self._publish_protected_check(prepare, expected_app_id, REVIEW_CHECK)
+
+    def _publish_protected_check(self, prepare, expected_app_id, check_name):
+        """Independent check host only. Rebuild the check after resolving credentials."""
         payload = prepare()
         if (
-            payload["name"] != GOVERNANCE_CHECK
+            payload["name"] != check_name
             or payload["status"] != "completed"
             or payload["conclusion"] != "success"
         ):
@@ -334,14 +342,19 @@ class GitHubReader:
     def invalidate_integration_check(self, identifier, expected_app_id, before_send):
         from app.routine_merge_authority import GOVERNANCE_CHECK
 
+        self._invalidate_protected_check(identifier, expected_app_id, before_send, GOVERNANCE_CHECK)
+
+    def invalidate_independent_review_check(self, identifier, expected_app_id, before_send):
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        self._invalidate_protected_check(identifier, expected_app_id, before_send, REVIEW_CHECK)
+
+    def _invalidate_protected_check(self, identifier, expected_app_id, before_send, check_name):
         if type(identifier) is not int or identifier <= 0:
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check ID.", 409)
         path = f"/check-runs/{identifier}"
         check = self._get(path)
-        if (
-            check.get("name") != GOVERNANCE_CHECK
-            or check.get("app", {}).get("id") != expected_app_id
-        ):
+        if check.get("name") != check_name or check.get("app", {}).get("id") != expected_app_id:
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
         self._request(
             "PATCH",

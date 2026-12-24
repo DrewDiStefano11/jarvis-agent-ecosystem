@@ -108,6 +108,16 @@ def require_enrollment(standing, scope, target):
             and pins.app_id not in pins.destination_bypass_app_ids,
             "ROUTINE_INTEGRATION_DISABLED",
         )
+        if pins.review_app_id is not None:
+            reviewer = target.reviewer_app
+            require(
+                reviewer.app_id == pins.review_app_id
+                and reviewer.app_id not in {ACTIONS, pins.app_id, pins.governance_app_id}
+                and reviewer.app_id not in pins.destination_bypass_app_ids
+                and reviewer.bot_id
+                not in (*scope.publisher_ids, scope.integrator_id, pins.owner_id),
+                "ROUTINE_INTEGRATION_DISABLED",
+            )
 
 
 @dataclass(frozen=True)

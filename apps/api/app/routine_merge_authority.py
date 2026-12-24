@@ -11,7 +11,7 @@ import httpx
 import jwt
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_serializer
 
 from app.core.errors import DomainError
 from app.models.self_build import Commit, Contract, Digest
@@ -22,6 +22,7 @@ PublicKey = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Signature = Annotated[str, Field(pattern=r"^[0-9a-f]{128}$")]
 HOST = "https://api.github.com"
 GOVERNANCE_CHECK = "jarvis/integration-authority"
+REVIEW_CHECK = "jarvis/independent-review"
 CANARY_CASES = frozenset(
     {
         "protected_main_merge",
@@ -43,8 +44,16 @@ class MergeAppPins(Contract):
     destination_ruleset_id: PositiveID
     destination_bypass_app_ids: tuple[PositiveID, ...] = Field(default=(), max_length=16)
     governance_app_id: PositiveID
+    review_app_id: PositiveID | None = None
     rules_verifier_key: PublicKey
     canary_sha256: Digest
+
+    @model_serializer(mode="wrap")
+    def preserve_counted_review_scope(self, handler):
+        value = handler(self)
+        if self.review_app_id is None:
+            value.pop("review_app_id", None)
+        return value
 
 
 class RulesetReadback(Contract):
@@ -174,7 +183,9 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             and record.destination_ruleset_id not in sources
             and all(reader.ruleset(identifier)["bypass_actors"] == [] for identifier in sources)
         )
-        verify_main_rules(main_rules, governance_app_id=pins.governance_app_id)
+        verify_main_rules(
+            main_rules, governance_app_id=pins.governance_app_id, review_app_id=pins.review_app_id
+        )
         pr = reader.pull_request(record.pr)
         merge = reader._get(f"/git/commits/{record.merge_commit}")
         alternate = reader._get(
@@ -212,6 +223,24 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                 for item in denial["rule_evaluations"]
             )
         )
+        if pins.review_app_id is not None:
+            review_denial_id = int(record.github_evidence["required_review_denied"])
+            _require(review_denial_id > 0)
+            review_denial = reader._get(f"/rulesets/rule-suites/{review_denial_id}")
+            _require(
+                review_denial["repository_id"] == record.repository_id
+                and review_denial["actor_id"] == pins.bot_id
+                and review_denial["ref"] == "refs/heads/main"
+                and review_denial["result"] == "fail"
+                and any(
+                    item["rule_source"].get("id") in sources
+                    and item["rule_type"] == "required_status_checks"
+                    and item["enforcement"] == "active"
+                    and item["result"] == "fail"
+                    and f'"{REVIEW_CHECK}"' in item.get("details", "")
+                    for item in review_denial["rule_evaluations"]
+                )
+            )
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DomainError(
             "ROUTINE_DESTINATION_UNVERIFIED", "Incomplete GitHub canary evidence.", 409
@@ -341,9 +370,9 @@ class OwnerAcceptance(Contract):
     signature: Signature
 
 
-def check_payload(subject, decision):
+def check_payload(subject, decision, *, name=GOVERNANCE_CHECK):
     return {
-        "name": GOVERNANCE_CHECK,
+        "name": name,
         "head_sha": subject.merge_commit,
         "external_id": subject.external_id(decision),
         "status": "completed",

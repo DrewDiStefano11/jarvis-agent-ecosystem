@@ -5,6 +5,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha1, sha256
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives import hashes
@@ -18,13 +19,73 @@ from app.routine_integration import (
     CI_JOBS,
     IntegrationScope,
     RoutineIntegrator,
+    _review_check,
+    governance_subject,
+    prepare_independent_review_check,
     readiness_identity,
+    verify_main_rules,
 )
 from tests.test_routine_changes import CODE, DOC
 
 BASE, HEAD, TRIAL, MERGED = (token * 40 for token in "abcd")
 T0, T1 = "1" * 40, "2" * 40
 BRANCH = "codex/jarvis-" + "0" * 32
+
+
+@pytest.mark.parametrize("check_app", [None, 210, 211])
+def test_automatic_review_rule_requires_the_independent_app_source(repo, check_app):
+    rules = repo.rules()
+    rules[0]["parameters"]["required_approving_review_count"] = 0
+    checks = rules[1]["parameters"]["required_status_checks"]
+    checks.append({"context": "jarvis/integration-authority", "integration_id": 210})
+    if check_app is not None:
+        checks.append({"context": "jarvis/independent-review", "integration_id": check_app})
+    rules.extend({"type": name} for name in ("deletion", "non_fast_forward"))
+    if check_app == 211:
+        verify_main_rules(rules, governance_app_id=210, review_app_id=211)
+    else:
+        with pytest.raises(DomainError) as refused:
+            verify_main_rules(rules, governance_app_id=210, review_app_id=211)
+        assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+
+
+@pytest.mark.parametrize("fault", [None, "source", "neutral", "head", "review", "duplicate"])
+def test_independent_review_check_requires_exact_success_from_the_enrolled_app(repo, fault):
+    reviewer = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=reviewer.app_id, governance_app_id=210, app_id=203),
+    )
+    subject = governance_subject(repo, 12)
+    expected = prepare_independent_review_check(repo, scope, 12)
+    check = dict(expected, id=630, app={"id": reviewer.app_id})
+    if fault == "source":
+        check["app"] = {"id": 210}
+    elif fault == "neutral":
+        check["conclusion"] = "neutral"
+    elif fault == "head":
+        check["head_sha"] = BASE
+    elif fault == "review":
+        check["external_id"] = subject.external_id("independent-review-2")
+    repo.check_runs = [check, check] if fault == "duplicate" else [check]
+    if fault is None:
+        _review_check(repo, scope, subject, 1)
+    else:
+        with pytest.raises(DomainError) as refused:
+            _review_check(repo, scope, subject, 1)
+        assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+
+
+def test_independent_reviewer_app_cannot_publish_its_own_pr_review(repo):
+    reviewer = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=reviewer.app_id, governance_app_id=210, app_id=203),
+    )
+    repo.pr["user"] = {"id": reviewer.bot_id}
+    with pytest.raises(DomainError) as refused:
+        prepare_independent_review_check(repo, scope, 12)
+    assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
 
 
 def reviewer(tmp_path, number, index):

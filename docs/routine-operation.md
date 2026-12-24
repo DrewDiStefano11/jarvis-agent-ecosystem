@@ -19,6 +19,37 @@ GitHub's branch read must show classic protection disabled. Every applicable `ma
 4. **Run the disposable-repository acceptance below using the actual integration App.** The owner reviews the raw GitHub evidence, records the `GitHubCanary` and pins its canonical digest. The independent verifier runs `certify_github_canary` with its authenticated disposable-repository reader. It re-reads the successful App merge, exact parents, both final refs, and the destination denial from GitHub rule-suite insights. The result is the signed canary passed to `seal_ruleset_readback`. Keep GitHub request and rule-evaluation IDs and observed refs with the record. The retarget denial reference must be the numeric rule-suite ID. Keep repository-scoped test tokens out of the audit record.
 5. **Repeat the verified settings on the production repository.** Use literal `main` and source-bound checks on the production rulesets, including all eleven contexts from `CI_JOBS`. Enroll `MergeAppPins` in `IntegrationScope.automatic` and include the new scope in the existing protected installation fingerprint. Set the integrator ID to its App bot ID. Supply `MergeAdapters` to `integrate_once` only from the protected launcher. The signing callback returns the protected App PEM as a secret and the readback callback fetches the independent, freshly signed ruleset observation. The launcher must be able to stop minting on revocation. JARVIS mints a repository-scoped readiness token per pass and a narrower Contents-write token only for the claimed merge, revoking both on scope exit. The observer and rollout retain their own read-only credentials.
 
+### Independent App review check
+
+The counted approval path remains the default. For a separately accepted App-based
+review installation, pin `MergeAppPins.review_app_id` to the already enrolled
+primary `ReviewerApp`. Give the reviewer installation Pull requests write, Checks
+write and the read access needed for exact PR review. Keep its credentials distinct
+from the publisher, integrator and governance App. Give it no Contents write or
+ruleset bypass. The reviewer still submits a signed App approval for the exact PR
+and head, with the approval evidence checked against the current base.
+
+The independent reviewer service publishes `jarvis/independent-review` using
+`prepare_independent_review_check(reader, scope, number)` and
+`GitHubReader.publish_independent_review_check`. The check identifies the exact
+repository, PR, destination, base, head, prospective merge, tree and signed review
+record. Use `invalidate_independent_review_check` on withdrawal. The governance App
+independently verifies the successful check and review before issuing
+`jarvis/integration-authority` for routine work. High-risk and other non-routine
+work still needs signed exact owner acceptance for its governance check. The
+integrator only consumes low-risk governance outcomes.
+
+Require both App-sourced checks and all eleven Actions checks on the literal
+`main` ruleset. Keep stale-review dismissal, resolved conversations, strict base
+freshness, deletion and force-push restrictions and the empty `main` exemption
+list. Prove the App-check configuration in the existing disposable repository
+before setting the counted approval minimum to zero in production. For the App
+review mode, the recorded `required_review_denied` value is the numeric GitHub
+rule-suite ID showing the integration App denied by the independent review check
+on `main`. Prove that a changed candidate or wrong-source review check remains
+ineligible and that the destination fence still applies to the integration App.
+The independent verifier must certify the new review mode.
+
 ### Disposable repository acceptance
 
 Create a synthetic low-risk PR into `main` and an alternate branch, including a slash in its name, at the same base commit. The following one-time checks use ordinary GitHub PR merges and real GitHub reads. Do not run them against production.
