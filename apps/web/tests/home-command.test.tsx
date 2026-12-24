@@ -230,6 +230,33 @@ describe('Home Command Interface', () => {
     expect(store.goals.submit).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['What failed?', /^Failed tasks/],
+    ['Show me projects', /^Projects ·/],
+    ['What deliverables are ready?', /^Accepted deliverables ·/],
+    ['Show me completed tasks', /^Completed tasks/],
+  ])('answers %s from workspace state within a saved chat', (question, heading) => {
+    const store = makeStore()
+    store.chat.selected = {
+      id: 'chat-fixture', title: 'First chat', updatedAt: '2026-12-24T00:00:00Z',
+      completedTurns: 1, historyTruncated: false,
+      turns: [{ id: 'turn', text: 'Hello', reply: 'Hi there.',
+        model: 'fixture:local', observedAt: '2026-12-24T00:00:00Z' }],
+    }
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: question } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+
+    expect(screen.getByRole('heading', { name: question })).toBeInTheDocument()
+    expect(screen.getByText(heading)).toBeInTheDocument()
+    expect(screen.getByRole('article', { name: 'Jarvis reply' })).toHaveTextContent('Hi there.')
+    expect(store.chat.send).not.toHaveBeenCalled()
+    expect(store.chat.clear).not.toHaveBeenCalled()
+    expect(store.goals.submit).not.toHaveBeenCalled()
+  })
+
   it('keeps an explicit Automatic draft on the draft intake path', async () => {
     const store = makeStore()
     store.goals.planning.policy = {

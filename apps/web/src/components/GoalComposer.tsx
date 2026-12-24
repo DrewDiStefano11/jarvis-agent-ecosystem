@@ -140,7 +140,7 @@ export function GoalComposer({
   const steeringCmd = !close && !chat?.selected && !goals.pending && !attachment && mode === 'auto' && selectedTask && onSteerTask
     ? (/\b(task|work|goal|job)\b/i.test(text) ? parseSteeringCommand(text) : null)
     : null
-  const lookup = !chat?.selected && !steeringCmd && !goals.pending && !attachment && mode === 'auto' && workspaceQuestion(text)
+  const lookup = !steeringCmd && !goals.pending && !attachment && mode === 'auto' && workspaceQuestion(text)
   const missingScope = Boolean(lookup && parentId && !scope)
   const question = !missingScope && lookup
   const draftOnly = mode === 'draft' || (mode === 'auto' && isExplicitDraft(text))
@@ -340,7 +340,7 @@ export function GoalComposer({
           </div>
         </div>
       )}
-      {answered && !chat?.selected && (
+      {answered && (
         <div className="quick-answer">
           <div className="conversation-heading">
             <div className="conversation-heading-who">

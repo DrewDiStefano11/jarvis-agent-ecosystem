@@ -1,6 +1,6 @@
 # Home conversations
 
-Home's Automatic mode sends ordinary messages down a local conversation path. The previous composer classified greetings and unrecognized questions as needing a mode before submitting any API request. Recognized workspace lookups still use the existing read-only answer cards. Clear goal submissions still use native goal intake and its planning consent. An explicit request to save a draft stays draft-only. In a chat thread, choose **Goal**, **Draft only**, **Research**, or **Monitor** to start separate work. Linked task steering remains an explicit action on a selected task.
+Home's Automatic mode sends ordinary messages down a local conversation path. The previous composer classified greetings and unrecognized questions as needing a mode before submitting any API request. Recognized workspace lookups use read-only answer cards even when a saved chat is open. The cards display alongside the chat without adding model turns. Clear goal submissions still use native goal intake and its planning consent. An explicit request to save a draft stays draft-only. In a chat thread, choose **Goal**, **Draft only**, **Research**, or **Monitor** to start separate work. Linked task steering remains an explicit action on a selected task.
 
 ## Runtime and authority
 
