@@ -337,9 +337,13 @@ async def test_invalid_success_cannot_initialize_capacity(acceptance, content, c
 @pytest.fixture
 def acceptance(profile_app):
     from app.models.groq_acceptance import GroqAccountEvidence, PrepareGroqAcceptance
+    from app.provider_configuration.bootstrap import ProviderRuntimeControls
     from app.provider_configuration.groq_acceptance import GroqAcceptanceService
 
     app, actor = profile_app
+    app.state.provider_runtime_controls = ProviderRuntimeControls(
+        JARVIS_MODEL_EXECUTION_MODE="free_only", JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True
+    )
     app.state.provider_configuration_service.save(actor, draft())
     now = datetime.now(UTC)
     evidence = GroqAccountEvidence(
@@ -441,3 +445,21 @@ async def test_profile_change_revokes_approved_request_before_network(acceptance
     with pytest.raises(DomainError) as rejected:
         await service.execute(actor, view.id, view.plan_hash)
     assert rejected.value.code == "GROQ_ACCEPTANCE_BINDING_CHANGED"
+
+
+@pytest.mark.parametrize("gate", ["execution_mode", "cloud_enabled"])
+async def test_approved_groq_acceptance_requires_host_activation_before_dispatch(acceptance, gate):
+    app, actor, service, view = acceptance
+    service.approve(actor, view.id, view.plan_hash)
+    setattr(
+        app.state.provider_runtime_controls, gate, "disabled" if gate == "execution_mode" else False
+    )
+
+    def forbidden(_):
+        pytest.fail("Host-disabled Groq acceptance reached the network")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        with pytest.raises(DomainError) as error:
+            await service.execute(actor, view.id, view.plan_hash, client=client)
+    assert error.value.code == "GROQ_ACCEPTANCE_DISABLED"
+    assert service.get(actor, view.id).status == "approved"

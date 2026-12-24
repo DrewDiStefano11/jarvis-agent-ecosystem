@@ -6,7 +6,7 @@ import type { ManualModelTestSummary } from '../state/screeningBenchmark'
 
 vi.mock('../state/AppStore', () => ({ useAppStore: vi.fn() }))
 const providers = {
-  setActive: vi.fn(), configureOperator: vi.fn(), saveProvider: vi.fn(), refreshProviders: vi.fn(),
+  setActive: vi.fn(), configureOperator: vi.fn(), saveProvider: vi.fn(), onboardProvider: vi.fn(), refreshProviders: vi.fn(),
   loading: false, error: null,
   data: { integrations: [
     { id: 'groq', label: 'Groq', metadata_check: 'credentialed', inference_supported: true },
@@ -17,6 +17,7 @@ const providers = {
 beforeEach(() => {
   vi.clearAllMocks()
   providers.saveProvider.mockResolvedValue(undefined)
+  providers.onboardProvider.mockResolvedValue({ provider_name: 'sentio_gate' })
   vi.mocked(useAppStore).mockReturnValue({ providers, runtime: { actorId: 'model-operator' } } as unknown as ReturnType<typeof useAppStore>)
 })
 
@@ -30,6 +31,7 @@ describe('AI provider configuration', () => {
     vi.mocked(useAppStore).mockReturnValue({providers:{...providers,data:{...providers.data,profiles:[profile]},acceptance,
       approveAndExecuteGroqAcceptance:approve,refreshGroqAcceptance:vi.fn()},runtime:{actorId:'model-operator'}} as unknown as ReturnType<typeof useAppStore>)
     render(<Models/>)
+    fireEvent.click(screen.getByText('Advanced settings'))
     expect(approve).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button',{name:'Approve and send exactly one Groq request'}))
     await waitFor(()=>expect(approve).toHaveBeenCalledWith('acceptance-1','a'.repeat(64)))
@@ -40,7 +42,7 @@ describe('AI provider configuration', () => {
     render(<Models/>)
     expect(providers.setActive).toHaveBeenCalledWith(true)
     expect(screen.getByText(/Hosted execution: inactive/)).toBeInTheDocument()
-    const input = screen.getByLabelText('API key') as HTMLInputElement
+    const input = screen.getByLabelText('Advanced API key') as HTMLInputElement
     fireEvent.change(input, { target: { value: 'gsk_synthetic_secret_for_form' } })
     fireEvent.change(screen.getByLabelText('Exact model'), { target: { value: 'vendor/model' } })
     fireEvent.change(screen.getByLabelText('code generation'), { target: { value: 'vendor/code' } })
@@ -58,21 +60,23 @@ describe('AI provider configuration', () => {
 
   it('uses the server catalog and saves a credential without guessing a model', async () => {
     render(<Models />)
-    fireEvent.change(screen.getByLabelText('Integration'), { target: { value: 'sentio_gate' } })
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'sentio_gate' } })
     const key = screen.getByLabelText('API key') as HTMLInputElement
     fireEvent.change(key, { target: { value: 'synthetic-form-input' } })
     fireEvent.submit(key.form!)
-    await waitFor(() => expect(providers.saveProvider).toHaveBeenCalledWith(expect.objectContaining({
-      provider_name: 'sentio_gate', integration: 'sentio_gate', selected_model: '', enabled: false,
-    })))
+    await waitFor(() => expect(providers.onboardProvider).toHaveBeenCalledExactlyOnceWith({
+      integration: 'sentio_gate', api_key: 'synthetic-form-input',
+    }, 'model-operator'))
     expect(key.value).toBe('')
+    expect(screen.getByText('Connection verified and provider saved.')).toBeInTheDocument()
+    expect(providers.saveProvider).not.toHaveBeenCalled()
   })
 
   it('does not echo secret-bearing request errors', async () => {
-    providers.saveProvider.mockRejectedValueOnce(new Error('gsk_error_must_remain_private'))
+    providers.onboardProvider.mockRejectedValueOnce(new Error('gsk_error_must_remain_private'))
     render(<Models/>)
     fireEvent.submit(screen.getByLabelText('API key').closest('form')!)
-    await screen.findByText(/Provider was not saved/)
+    await screen.findByText(/Could not test and save/)
     expect(document.body.textContent).not.toContain('gsk_error_must_remain_private')
   })
 
@@ -80,6 +84,34 @@ describe('AI provider configuration', () => {
     render(<Models />)
     fireEvent.click(screen.getByRole('button', { name: 'Routing & Capacity' }))
     expect(screen.getByText('No live provider profiles configured yet')).toBeInTheDocument()
+  })
+
+  it('shows a persisted live planning observation in the existing inspector', () => {
+    const profile = {
+      provider_name: 'groq', integration: 'groq', selected_model: 'fixture-model',
+      priority: 50, model_assignments: {}, enabled: true, revision: 1,
+      credential_configured: true, state: 'configured',
+    }
+    const live_test = {
+      status: 'passed', planning_passed: true, prompt: 'Synthetic planning prompt',
+      response: 'Sanitized planning response', latency_ms: 240,
+      input_tokens: 120, output_tokens: 23, last_successful_at: '2026-12-23T15:00:00Z',
+    }
+    vi.mocked(useAppStore).mockReturnValue({
+      providers: { ...providers, data: {
+        ...providers.data,
+        profiles: [profile],
+        onboarding: { groq: { status: 'checked', live_test } },
+      } },
+      runtime: { actorId: 'model-operator' },
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<Models />)
+    fireEvent.click(screen.getByRole('button', { name: 'Routing & Capacity' }))
+    const inspector = within(screen.getByRole('complementary', { name: 'Provider and quota inspector' }))
+    expect(inspector.getByText('240 ms')).toBeInTheDocument()
+    expect(inspector.getByText('143')).toBeInTheDocument()
+    fireEvent.click(inspector.getByText('Latest live test · passed'))
+    expect(inspector.getByText('Sanitized planning response')).toBeInTheDocument()
   })
 
   it('attributes recent manual observations only to the exact provider and model', () => {

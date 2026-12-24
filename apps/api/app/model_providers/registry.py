@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from app.model_providers.contracts import (
     HealthStatus,
@@ -21,6 +21,7 @@ class ProviderRegistry:
     def __init__(self, providers: Iterable[ModelProvider] = ()) -> None:
         self._providers: dict[str, ModelProvider] = {}
         self._lock = asyncio.Lock()
+        self.qualified_routes: Callable[[], list[ModelProvider]] | None = None
         for provider in providers:
             self._register(provider)
 
@@ -43,13 +44,20 @@ class ProviderRegistry:
             return provider
 
     def get(self, name: str) -> ModelProvider:
-        try:
-            return self._providers[name]
-        except KeyError as exc:
-            raise UnknownProviderError(f"unknown provider: {name}", provider=name) from exc
+        provider = self._providers.get(name)
+        if provider is None and self.qualified_routes is not None:
+            provider = next((item for item in self.qualified_routes() if item.name == name), None)
+        if provider is None:
+            raise UnknownProviderError(f"unknown provider: {name}", provider=name)
+        return provider
 
     def list(self) -> list[ModelProvider]:
-        return list(self._providers.values())
+        providers = list(self._providers.values())
+        if self.qualified_routes is not None:
+            providers.extend(
+                item for item in self.qualified_routes() if item.name not in self._providers
+            )
+        return providers
 
     def summaries(self) -> list[ProviderSummary]:
         return [provider.safe_summary() for provider in self.list()]

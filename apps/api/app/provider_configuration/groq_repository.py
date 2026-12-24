@@ -99,6 +99,26 @@ class GroqRepository:
             )
         )
 
+    def qualification_receipt(self, session, provider_name, model, fingerprint, *, account_id=None):
+        plan = GroqAcceptanceRow.payload["plan"]
+        query = select(GroqAcceptanceRow.id).where(
+            plan["provider_name"].as_string() == provider_name,
+            plan["evidence"]["model"].as_string() == model,
+            plan["evidence"]["credential_fingerprint"].as_string() == fingerprint,
+            GroqAcceptanceRow.payload["status"].as_string() == "succeeded",
+            GroqAcceptanceRow.payload["initialized_capacity"].as_boolean().is_(True),
+        )
+        if account_id is not None:
+            query = query.where(plan["evidence"]["account_id"].as_string() == account_id)
+        ids = list(session.scalars(query.limit(2)))
+        if len(ids) != 1:
+            return None
+        row, receipt = self.acceptance(session, ids[0])
+        rate, _ = self.rate(session, row.scope_key)
+        if rate.acceptance_id != receipt.id or receipt.smoke_measurement is None:
+            return None
+        return receipt
+
     def rate(self, session, scope):
         row = self._read(session, session.get(GroqRateStateRow, scope), "rate")
         if row is None:

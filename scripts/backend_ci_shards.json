@@ -138,6 +138,7 @@
     "tests/test_public_model_catalog.py",
     "tests/test_inference_capacity.py",
     "tests/test_provider_configuration.py",
+    "tests/test_provider_qualification_observations.py",
     "tests/test_render_resources.py",
     "tests/test_groq_rate_limits.py",
     "tests/test_groq_acceptance.py",

@@ -3,6 +3,7 @@
 import ast
 import json
 import operator
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -76,6 +77,19 @@ def _strict_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError("Duplicate JSON field")
         result[key] = value
     return result
+
+
+_JSON_FENCE = re.compile(
+    r"\A(?P<marker>```|~~~)(?:json)?[ \t]*\r?\n(?P<answer>.*?)\r?\n(?P=marker)[ \t]*\Z",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def normalize_json_answer(content: str) -> str:
+    """Accept one complete JSON code block without extracting JSON from prose."""
+    stripped = content.strip()
+    fence = _JSON_FENCE.fullmatch(stripped)
+    return fence["answer"] if fence else stripped
 
 
 @dataclass(frozen=True)

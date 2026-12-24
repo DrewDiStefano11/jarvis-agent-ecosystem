@@ -262,6 +262,15 @@ async def test_credential_lifecycle_and_approved_smoke_with_intercepted_provider
                 return await original(actor, identifier, expected_hash, client=fake)
 
         monkeypatch.setattr(acceptance, "execute", intercepted)
+        disabled = await client.post(target + "/execute", headers=AUTH, json=request_hash)
+        assert disabled.json()["error"]["code"] == "GROQ_ACCEPTANCE_DISABLED"
+        assert calls == []
+
+        from app.provider_configuration.bootstrap import ProviderRuntimeControls
+
+        acceptance.activation = ProviderRuntimeControls(
+            JARVIS_MODEL_EXECUTION_MODE="free_only", JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True
+        )
         result = await client.post(target + "/execute", headers=AUTH, json=request_hash)
         assert result.status_code == 200, result.text
         assert result.json()["data"]["status"] == "succeeded"
