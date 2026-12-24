@@ -31,6 +31,11 @@ export function parseSteeringCommand(input: string): SteeringAction | null {
   return null
 }
 
+export function isActionableGoal(input: string) {
+  const text = input.trim()
+  return !text.endsWith('?') && /^(?:prepare|draft|plan|write|create|build|implement|fix|update|investigate|verify|design|document|review|add|test|summarize|organize|audit|repair|reconcile|record|generate|set up|run|analyze|research|compare|check|benchmark|capture|produce)\b\s+\S/i.test(text)
+}
+
 export function needsClarification(input: string) {
   const text = input.trim()
   return text.endsWith('?') || /^(what|who|where|when|which|why|how|is|are|did|does|do I|can I|hello|hi|hey)\b/i.test(text)

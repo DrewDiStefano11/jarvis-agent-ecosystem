@@ -35,6 +35,7 @@ export function Home() {
   const navigate = useNavigate()
   const {
     goals,
+    chat,
     tasks = [],
     agents = [],
     results,
@@ -75,13 +76,20 @@ export function Home() {
   const enteredFullscreenRef = useRef(false)
 
   const { refresh } = goals
+  const refreshChats = chat?.refresh
+  const chatThread = chat?.selected
+  const hasThread = Boolean(goals.selected || chatThread)
+  const chatTail = useRef<HTMLDivElement>(null)
+  const finalTurn = chatThread?.turns.at(-1)?.id
+  useEffect(() => { chatTail.current?.scrollIntoView?.({ block: 'end' }) }, [finalTurn])
   const { inspect } = goals.planning
   const { refresh: refreshResults, loadTask } = results
 
   useEffect(() => {
     void refresh()
+    if (!import.meta.env?.VITE_SHOWCASE) void refreshChats?.()
     void refreshResults()
-  }, [refresh, refreshResults])
+  }, [refresh, refreshChats, refreshResults])
 
   useEffect(() => {
     document.documentElement.dataset.homeImmersive = immersiveMode ? 'true' : 'false'
@@ -180,7 +188,10 @@ export function Home() {
     const content = goal.messages.map(message => message.content).join(' ')
     return { goal, content, topic: subjectFor(content), projectId: projectByTask.get(goal.taskId) }
   })
-  const topics = [...new Set(conversations.map(item => item.topic))].sort()
+  const chatItems = chat?.items ?? []
+  const visibleChats = chatItems.filter(item =>
+    (!subject || subject === 'Conversation') && item.title.toLowerCase().includes(filter.trim().toLowerCase()))
+  const topics = [...new Set([...conversations.map(item => item.topic), ...(chatItems.length ? ['Conversation'] : [])])].sort()
   const topicOptions = [
     { value: '', label: 'All topics', icon: 'activity' },
     ...topics.map(topic => ({ value: topic, label: topic, icon: 'folder' })),
@@ -239,11 +250,11 @@ export function Home() {
         ? 'warning'
         : isBlocked
           ? 'blocked'
-          : composerBusy || steerBusy || goals.busy
+          : composerBusy || chat?.busy || steerBusy || goals.busy
             ? 'thinking'
             : composerTyping
               ? 'listening'
-              : composerAnswered || Boolean(execution?.result && goals.selected)
+              : composerAnswered || Boolean(chatThread) || Boolean(execution?.result && goals.selected)
                 ? 'responding'
                 : (activeTasks.length > 0 && (!isShowcase || Boolean(demoPulse)))
                   ? 'working'
@@ -312,7 +323,9 @@ export function Home() {
               type="button"
               className="secondary chat-rail-new"
               aria-label="Start new conversation"
+              disabled={goals.busy || chat?.busy}
               onClick={() => {
+                chat?.clear()
                 goals.newConversation()
                 setContinuingId(null)
                 setArtifactPaneOpen(false)
@@ -334,7 +347,7 @@ export function Home() {
             </button>
           </div>
 
-          {goals.items.length > 0 && (
+          {(goals.items.length > 0 || chatItems.length > 0) && (
             <div className="chat-rail-controls">
               <input
                 type="search"
@@ -358,27 +371,50 @@ export function Home() {
               type="button"
               className="link-button"
               disabled={goals.loading}
-              onClick={() => void goals.refresh()}
+              onClick={() => { void goals.refresh(); if (!import.meta.env?.VITE_SHOWCASE) void refreshChats?.() }}
             >
               {goals.loading ? 'Loading…' : 'Refresh'}
             </button>
           </div>
 
           {goals.historyError && <p role="alert">{goals.historyError}</p>}
-          {!goals.loading && !goals.items.length && !goals.historyError && (
+          {chat?.historyError && <p role="alert">{chat.historyError}</p>}
+          {!goals.loading && !goals.items.length && !chatItems.length && !goals.historyError && (
             <div className="conversation-empty">
               <NavIcon name="activity" />
               <p>Your saved requests will appear here.</p>
             </div>
           )}
-          {(filter || subject) && !visible.length && <p className="muted" style={{ fontSize: '0.8rem' }}>No matches in loaded conversations.</p>}
+          {(filter || subject) && !visible.length && !visibleChats.length && <p className="muted" style={{ fontSize: '0.8rem' }}>No matches in loaded conversations.</p>}
 
           <ul className="chat-rail-list">
+            {visibleChats.map(thread => (
+              <li key={thread.id}>
+                <button
+                  aria-current={thread.id === chatThread?.id ? 'true' : undefined}
+                  disabled={chat.busy || goals.busy || Boolean(goals.pending)}
+                  onClick={() => {
+                    goals.newConversation()
+                    setContinuingId(null)
+                    setExternalQuery(null)
+                    void chat.open(thread.id)
+                  }}
+                >
+                  <span className="chat-rail-item-body">
+                    <strong>{thread.title}</strong>
+                    <span className="chat-rail-item-meta">Conversation</span>
+                  </span>
+                  <time dateTime={thread.updatedAt}>{new Date(thread.updatedAt).toLocaleDateString()}</time>
+                </button>
+              </li>
+            ))}
             {visible.map(({ goal, topic, projectId }) => (
               <li key={goal.id}>
                 <button
                   aria-current={goal.id === goals.selected?.id ? 'true' : undefined}
+                  disabled={chat?.busy}
                   onClick={() => {
+                    chat?.clear()
                     setContinuingId(null)
                     setExternalQuery(null)
                     setSteerFeedback('')
@@ -422,9 +458,15 @@ export function Home() {
         </aside>
       )}
 
-      <div className={`chat-stage ${goals.selected ? 'chat-stage--active' : 'chat-stage--welcome'}`}>
+      <div className={`chat-stage ${hasThread ? 'chat-stage--active' : 'chat-stage--welcome'}`}>
+        {import.meta.env.VITE_HOME_ACCEPTANCE === 'true' && (
+          <p className="draft-policy" role="note">
+            <strong>Isolated development preview.</strong> Live local Ollama inference and runtime measurements.
+            Workspace examples may be simulated. Production data is unavailable here.
+          </p>
+        )}
         <HomeAtmosphereCanvas
-          mode={goals.selected ? 'conversation' : immersiveMode ? 'immersive' : 'chamber'}
+          mode={hasThread ? 'conversation' : immersiveMode ? 'immersive' : 'chamber'}
           coreState={canonicalOrbState}
           motionLevel={motionLevel}
           activeTaskCount={activeTasks.length}
@@ -434,13 +476,13 @@ export function Home() {
         />
 
         {/* Floating Stage HUD / Controls */}
-        {!goals.selected && (
+        {!hasThread && (
           <header className={`home-stage-hud${immersiveMode ? ' is-companion' : ''}`}>
             <div className="home-stage-hud-left">
               {railCollapsed && !immersiveMode && (
                 <button type="button" className="home-hud-pill" onClick={() => setRailCollapsed(false)}>
                   <NavIcon name="activity" />
-                  <span>Threads ({conversations.length})</span>
+                  <span>Threads ({conversations.length + chatItems.length})</span>
                 </button>
               )}
               <span className={`home-core-readout state-${canonicalOrbState}`}>
@@ -481,7 +523,55 @@ export function Home() {
           </header>
         )}
 
-        {!goals.selected ? (
+        {chatThread ? (
+          <>
+            <div className="chat-thread-bar">
+              <div className="chat-thread-core-badge">
+                <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="xs" motionLevel={motionLevel} />
+                <h2 id="conversation-heading">{chatThread.title}</h2>
+              </div>
+              {railCollapsed && (
+                <button type="button" className="secondary" onClick={() => setRailCollapsed(false)}>
+                  Show conversations
+                </button>
+              )}
+            </div>
+            <div className="chat-scroll-region">
+              <section className="chat-stream" aria-labelledby="conversation-heading" aria-live="polite">
+                {chatThread.historyTruncated && <p className="muted">Showing the 40 most recent turns.</p>}
+                {chatThread.turns.map(turn => (
+                  <div key={turn.id}>
+                    <div className="chat-turn chat-turn-user">
+                      <article className="chat-bubble-user">
+                        <div className="chat-turn-meta"><span>You</span></div>
+                        <p>{turn.text}</p>
+                      </article>
+                    </div>
+                    <article className="chat-assistant-card" aria-label="Jarvis reply">
+                      <div className="chat-assistant-who">
+                        <span className="chat-assistant-avatar" aria-hidden="true"><NavIcon name="sparkles" /></span>
+                        <div><strong>Jarvis</strong><p className="muted">{turn.model}</p></div>
+                      </div>
+                      <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{turn.reply}</p>
+                      <small className="muted">Received <time dateTime={turn.observedAt}>{new Date(turn.observedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></small>
+                    </article>
+                  </div>
+                ))}
+                <div ref={chatTail} aria-hidden="true" />
+              </section>
+            </div>
+            <div className="chat-composer-dock">
+              <GoalComposer
+                key={chatThread.id}
+                coreStateOverride={canonicalOrbState}
+                motionLevel={motionLevel}
+                showStarters={false}
+                showProactiveSignal={false}
+                onTypingStateChange={setComposerTyping}
+              />
+            </div>
+          </>
+        ) : !goals.selected ? (
           <div className={`chat-welcome-inner${immersiveMode ? ' is-immersive' : ''}`}>
             <GoalComposer
               key="new"
@@ -520,7 +610,7 @@ export function Home() {
                       style={{ fontSize: '0.74rem', padding: 0 }}
                       onClick={() => setRailCollapsed(false)}
                     >
-                      Threads ({conversations.length})
+                      Threads ({conversations.length + chatItems.length})
                     </button>
                   )}
                   <span className="draft-badge">{status}</span>
