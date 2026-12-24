@@ -1,19 +1,22 @@
 """Exercise ordinary PR integration with independent signed reviews and Git object evidence."""
 
 import base64
+import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha1, sha256
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from pydantic import SecretStr
 
 from app.core.errors import DomainError
 from app.github_publication.reviewer_app import ReviewerApp
-from app.github_publication.transport import RepositoryTarget
+from app.github_publication.transport import GitHubReader, RepositoryTarget
 from app.models.development_validation import CodeState, FileChange
 from app.routine_integration import (
     CI_JOBS,
@@ -23,6 +26,7 @@ from app.routine_integration import (
     governance_subject,
     prepare_independent_review_check,
     readiness_identity,
+    reconcile_independent_review_check,
     verify_main_rules,
 )
 from tests.test_routine_changes import CODE, DOC
@@ -32,21 +36,25 @@ T0, T1 = "1" * 40, "2" * 40
 BRANCH = "codex/jarvis-" + "0" * 32
 
 
-@pytest.mark.parametrize("check_app", [None, 210, 211])
-def test_automatic_review_rule_requires_the_independent_app_source(repo, check_app):
+@pytest.mark.parametrize("check_app, approval_count", [(None, 1), (210, 1), (211, 1), (211, 0)])
+def test_automatic_review_rule_requires_the_independent_app_source(repo, check_app, approval_count):
     rules = repo.rules()
-    rules[0]["parameters"]["required_approving_review_count"] = 0
+    rules[0]["parameters"]["required_approving_review_count"] = approval_count
     checks = rules[1]["parameters"]["required_status_checks"]
     checks.append({"context": "jarvis/integration-authority", "integration_id": 210})
     if check_app is not None:
         checks.append({"context": "jarvis/independent-review", "integration_id": check_app})
     rules.extend({"type": name} for name in ("deletion", "non_fast_forward"))
-    if check_app == 211:
+    if check_app == 211 and approval_count:
         verify_main_rules(rules, governance_app_id=210, review_app_id=211)
     else:
         with pytest.raises(DomainError) as refused:
             verify_main_rules(rules, governance_app_id=210, review_app_id=211)
-        assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+        assert refused.value.code == (
+            "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+            if approval_count
+            else "ROUTINE_STRICT_BASE_REQUIRED"
+        )
 
 
 @pytest.mark.parametrize("fault", [None, "source", "neutral", "head", "review", "duplicate"])
@@ -86,6 +94,129 @@ def test_independent_reviewer_app_cannot_publish_its_own_pr_review(repo):
     with pytest.raises(DomainError) as refused:
         prepare_independent_review_check(repo, scope, 12)
     assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+
+
+def test_independent_review_withdraws_bound_duplicates_and_cannot_republish(repo, monkeypatch):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    subject = governance_subject(repo, 12)
+    payload = prepare_independent_review_check(repo, scope, 12)
+    check = dict(payload, id=630, app={"id": app.app_id})
+    duplicate = dict(check, id=632)
+    unrelated = dict(check, id=633, external_id="another-review")
+    repo.check_runs = [check, duplicate, unrelated]
+    attempts = []
+
+    def invalidate(identifier, app_id, before_send, *, expected):
+        before_send()
+        assert app_id == app.app_id
+        assert expected == payload
+        attempts.append(identifier)
+        for item in repo.check_runs:
+            if item["id"] == identifier:
+                item["conclusion"] = "failure"
+
+    repo.invalidate_independent_review_check = invalidate
+    options = {"installation_guard": lambda: None}
+    assert not reconcile_independent_review_check(repo, scope, subject, 1, 630, **options)
+    with monkeypatch.context() as probe:
+        probe.setattr(ReviewerApp, "confirms", lambda *_args: False)
+        assert not reconcile_independent_review_check(repo, scope, subject, 1, 630, **options)
+    repo.bot_reviews[0]["state"] = "DISMISSED"
+    with pytest.raises(DomainError):
+        reconcile_independent_review_check(repo, scope, subject, 1, 631, **options)
+    assert reconcile_independent_review_check(repo, scope, subject, 1, 630, **options)
+    assert not reconcile_independent_review_check(repo, scope, subject, 1, 630, **options)
+    assert attempts == [630, 632]
+    assert unrelated["conclusion"] == "success"
+    repo.bot_reviews[0]["state"] = "APPROVED"
+    with pytest.raises(DomainError) as refused:
+        prepare_independent_review_check(repo, scope, 12)
+    assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED"
+
+
+@pytest.mark.parametrize(
+    "change", ["closed", "draft", "retarget", "merge-preview", "newer-dismissed"]
+)
+def test_independent_review_withdraws_when_the_original_pr_subject_becomes_ineligible(repo, change):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    subject = governance_subject(repo, 12)
+    payload = prepare_independent_review_check(repo, scope, 12)
+    repo.check_runs = [dict(payload, id=630, app={"id": app.app_id})]
+    attempts = []
+
+    def invalidate(identifier, app_id, before_send, *, expected):
+        before_send()
+        assert expected == payload
+        attempts.append((identifier, app_id))
+
+    repo.invalidate_independent_review_check = invalidate
+    if change == "closed":
+        repo.pr["state"] = "closed"
+    elif change == "draft":
+        repo.pr["draft"] = True
+    elif change == "retarget":
+        repo.pr["base"]["ref"] = "canary/alternate"
+    elif change == "merge-preview":
+        repo.pr["merge_commit_sha"] = MERGED
+    else:
+        repo.bot_reviews.append(dict(repo.bot_reviews[0], id=2, state="DISMISSED"))
+    assert reconcile_independent_review_check(
+        repo, scope, subject, 1, 630, installation_guard=lambda: None
+    )
+    assert attempts == [(630, app.app_id)]
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_commit", "unchanged_after_patch"])
+def test_independent_review_transport_reads_exact_history_and_verifies_withdrawal(repo, fault):
+    reviewer = repo.target.reviewer_app
+    subject = governance_subject(repo, 12)
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=reviewer.app_id, governance_app_id=210, app_id=203),
+    )
+    payload = prepare_independent_review_check(repo, scope, 12)
+    check = dict(payload, id=630, app={"id": reviewer.app_id})
+    if fault == "wrong_commit":
+        check["head_sha"] = subject.head
+    calls = []
+
+    def transport(request):
+        calls.append(request.method)
+        if request.url.path.endswith("/commits/" + subject.merge_commit + "/check-runs"):
+            assert request.url.params["filter"] == "all"
+            return httpx.Response(200, json={"total_count": 1, "check_runs": [check]})
+        assert request.url.path.endswith("/check-runs/630")
+        if request.method == "PATCH":
+            update = json.loads(request.content)
+            assert update == {"status": "completed", "conclusion": "failure"}
+            if fault != "unchanged_after_patch":
+                check.update(update)
+        return httpx.Response(200, json=check)
+
+    reader = GitHubReader(
+        repo.target,
+        SimpleNamespace(resolve=lambda: SecretStr("fixture-token")),
+        transport=httpx.MockTransport(transport),
+    )
+    assert reader.checks(subject.merge_commit, include_history=True) == [check]
+    if fault is None:
+        reader.invalidate_independent_review_check(
+            630, reviewer.app_id, lambda: None, expected=payload
+        )
+    else:
+        with pytest.raises(DomainError):
+            reader.invalidate_independent_review_check(
+                630, reviewer.app_id, lambda: None, expected=payload
+            )
+    assert calls == (["GET", "GET"] if fault == "wrong_commit" else ["GET", "GET", "PATCH", "GET"])
 
 
 def reviewer(tmp_path, number, index):
@@ -261,7 +392,7 @@ class Provider:
             raise DomainError("GITHUB_ACCESS_DENIED", "GitHub repository access denied.", 403)
         return {}
 
-    def checks(self, sha):
+    def checks(self, sha, *, include_history=False):
         return self.check_runs
 
     def statuses(self, sha):
@@ -845,6 +976,9 @@ def unattended(protected, repo, monkeypatch):
         repo.pr["merged_by"].update(type="Bot", login="routine-integration[bot]")
         return {"merged": True, "sha": MERGED}
 
+    repo.legacy_canary = certified
+    repo.canary_reader = canary_reader
+    repo.rules_key = key
     monkeypatch.setattr(protected.integration, "installation_credential", token)
     repo._request = request
     protected.host.merge_adapters = MergeAdapters(
@@ -856,6 +990,107 @@ def unattended(protected, repo, monkeypatch):
     repo.pr.update(mergeable_state="clean")
     repo.check_runs.append(eligibility)
     return protected
+
+
+def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, repo):
+    from app.routine_merge_authority import seal_ruleset_readback, verify_rules
+
+    pins = repo.scope.automatic
+    legacy = repo.legacy_canary
+    receipt = seal_ruleset_readback(repo, pins, legacy, repo.rules_key)
+    assert "review_app_id" not in legacy.observed.model_dump(mode="json")
+    assert "review_app_id" not in receipt.evidence.model_dump(mode="json")
+    app_pins = pins.model_copy(update={"review_app_id": repo.target.reviewer_app.app_id})
+    with pytest.raises(DomainError) as legacy_canary:
+        seal_ruleset_readback(repo, app_pins, legacy, repo.rules_key)
+    assert legacy_canary.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+    with pytest.raises(DomainError) as legacy_readback:
+        verify_rules(repo, app_pins, receipt, datetime.now(UTC))
+    assert legacy_readback.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_base", "wrong_head", "wrong_tree"])
+def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattended, repo, fault):
+    from app.routine_merge_authority import (
+        REVIEW_CHECK,
+        certify_github_canary,
+        seal_ruleset_readback,
+    )
+    from app.self_build.policy import digest
+
+    reviewer_id = repo.target.reviewer_app.app_id
+    canary = repo.legacy_canary.observed.model_copy(update={"review_app_id": reviewer_id})
+    pins = repo.scope.automatic.model_copy(
+        update={
+            "review_app_id": reviewer_id,
+            "canary_sha256": digest(canary.model_dump(mode="json")),
+        }
+    )
+    original_rules = repo.rules
+
+    def app_rules():
+        rules = original_rules()
+        rules[1]["parameters"]["required_status_checks"].append(
+            {"context": REVIEW_CHECK, "integration_id": reviewer_id}
+        )
+        return rules
+
+    original_ruleset = repo.ruleset
+
+    def app_ruleset(identifier):
+        ruleset = original_ruleset(identifier)
+        if identifier == 42:
+            ruleset["rules"] = [
+                {key: value for key, value in row.items() if key != "ruleset_id"}
+                for row in app_rules()
+            ]
+        return ruleset
+
+    repo.rules = app_rules
+    repo.ruleset = repo.canary_reader.ruleset = app_ruleset
+    repo.canary_reader.rules = app_rules
+    denial_path = "/rulesets/rule-suites/" + canary.github_evidence["required_review_denied"]
+    original_get = repo.canary_reader._get
+
+    def get(path):
+        if path == denial_path:
+            return {
+                "repository_id": canary.repository_id,
+                "actor_id": pins.bot_id,
+                "ref": "refs/heads/main",
+                "before_sha": HEAD if fault == "wrong_base" else BASE,
+                "after_sha": TRIAL,
+                "result": "fail",
+                "rule_evaluations": [
+                    {
+                        "rule_source": {"id": 42},
+                        "rule_type": "required_status_checks",
+                        "enforcement": "active",
+                        "result": "fail",
+                        "details": json.dumps({"context": REVIEW_CHECK}),
+                    }
+                ],
+            }
+        if path == f"/git/commits/{TRIAL}":
+            return {
+                "sha": TRIAL,
+                "parents": [{"sha": BASE}, {"sha": TRIAL if fault == "wrong_head" else HEAD}],
+                "tree": {"sha": T0 if fault == "wrong_tree" else T1},
+            }
+        result = original_get(path)
+        if path == f"/git/commits/{MERGED}":
+            return {**result, "tree": {"sha": T1}}
+        return result
+
+    repo.canary_reader._get = get
+    if fault:
+        with pytest.raises(DomainError) as refused:
+            certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
+        assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+        return
+    certified = certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
+    readback = seal_ruleset_readback(repo, pins, certified, repo.rules_key)
+    assert certified.observed.review_app_id == readback.evidence.review_app_id == reviewer_id
 
 
 def test_automatic_request_requires_durable_rule_ci_review_and_app_evidence(unattended, repo):

@@ -11,6 +11,22 @@ A return value of `None` means no eligible work was selected. Keep the existing 
 
 GitHub's branch read must show classic protection disabled. Every applicable `main` ruleset must have an explicitly empty exemption list. The unattended mode obtains the full list from its individually enrolled independent verifier, checks it against the live public rules and fails closed when the evidence is missing. The ordinary protected PR workflow remains available under repository governance.
 
+## Independent review withdrawal
+
+The protected reviewer host records the exact prospective-merge subject, signed
+review identifier and Check Run identifier when publishing a success. Reconcile
+that record with `reconcile_independent_review_check` under the reviewer
+installation guard when the review or pull request changes. Recheck current
+evidence at the write boundary and withdraw only checks bound to the recorded
+App review and prospective merge, including exact duplicates returned in the
+check history. A recorded Check Run prevents sequential publication for the
+same signed review.
+
+GitHub evaluates an ordinary merge independently of reviewer reconciliation.
+Keep at least one GitHub-counted approval on the protected branch. The verifier
+rejects a zero-approval ruleset even when the independent App check is required.
+The protected integrator also rechecks the live signed review at its merge boundary.
+
 ## One-time GitHub App setup
 
 1. **Register and install identities.** In GitHub Developer settings, the owner registers a private integration App and installs it on selected repositories. Begin with a fresh, disposable repository for synthetic fixtures. Add the production repository only after the live tests below. Grant repository Contents write, Pull requests write, Actions read, Checks read and the implicit Metadata read. Give the integration App no Administration, Rulesets write, Checks write, Workflows write or bypass privileges. Use a separately controlled governance App with Checks write and the read access needed to verify evidence. The independent reviewer App remains separate from the integrator. Keep every signing key in its respective protected process and outside source workspaces, GitHub comments, and the runtime API.
@@ -33,7 +49,7 @@ The independent reviewer service publishes `jarvis/independent-review` using
 `prepare_independent_review_check(reader, scope, number)` and
 `GitHubReader.publish_independent_review_check`. The check identifies the exact
 repository, PR, destination, base, head, prospective merge, tree and signed review
-record. Use `invalidate_independent_review_check` on withdrawal. The governance App
+record. Use `reconcile_independent_review_check` on withdrawal. The governance App
 independently verifies the successful check and review before issuing
 `jarvis/integration-authority` for routine work. High-risk and other non-routine
 work still needs signed exact owner acceptance for its governance check. The
@@ -42,13 +58,19 @@ integrator only consumes low-risk governance outcomes.
 Require both App-sourced checks and all eleven Actions checks on the literal
 `main` ruleset. Keep stale-review dismissal, resolved conversations, strict base
 freshness, deletion and force-push restrictions and the empty `main` exemption
-list. Prove the App-check configuration in the existing disposable repository
-before setting the counted approval minimum to zero in production. For the App
-review mode, the recorded `required_review_denied` value is the numeric GitHub
-rule-suite ID showing the integration App denied by the independent review check
-on `main`. Prove that a changed candidate or wrong-source review check remains
-ineligible and that the destination fence still applies to the integration App.
-The independent verifier must certify the new review mode.
+list. Keep the counted approval minimum at one or more. Before enabling the
+additional check, prove that the installed reviewer handles dismissal and
+revocation durably, refuses republication of a withdrawn review, and confirms
+the exact check fails on GitHub. Exercise withdrawal on the same candidate
+through both GitHub and the protected integrator.
+
+For App review mode, the canary certificate and signed ruleset readback bind
+the reviewer App ID. The recorded `required_review_denied` value is the numeric
+GitHub rule-suite ID showing the integration App denied by the independent
+review check on the canary's exact base, head and tree. Prove that a changed
+candidate or wrong-source review check remains ineligible and that the
+destination fence still applies to the integration App. The independent
+verifier must certify the new review mode.
 
 ### Disposable repository acceptance
 

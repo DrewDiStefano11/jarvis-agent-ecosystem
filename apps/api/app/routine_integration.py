@@ -266,7 +266,7 @@ def verify_main_rules(rules, *, governance_app_id, review_app_id=None):
                 )
         if rule["type"] == "pull_request":
             review |= (
-                (review_app_id is not None or params.get("required_approving_review_count", 0) >= 1)
+                params.get("required_approving_review_count", 0) >= 1
                 and params.get("dismiss_stale_reviews_on_push") is True
                 and params.get("required_review_thread_resolution") is True
             )
@@ -334,20 +334,35 @@ def _reviews(reader, scope, number, code, risk):
     return confirmed_reviews(reader.target, scope, number, code, risk, reader.reviews(number))
 
 
-def _confirmed_review(app, target, number, base, head, reviews):
+def _latest_decisive_review(app, reviews):
     matches = [
         item
         for item in reviews
         if item["user"]["id"] == app.bot_id and item["state"] not in {"PENDING", "COMMENTED"}
     ]
-    require(matches, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
-    latest = max(matches, key=lambda item: item["id"])
-    require(app.confirms(target, number, base, head, latest), "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
+    return max(matches, key=lambda item: item["id"], default=None)
+
+
+def _confirmed_review(app, target, number, base, head, reviews):
+    latest = _latest_decisive_review(app, reviews)
+    require(
+        latest is not None and app.confirms(target, number, base, head, latest),
+        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+    )
     return latest["id"]
 
 
 def prepare_independent_review_check(reader, scope, number):
     """Produce the independent App check only from an exact, signed review."""
+    payload = _current_review_payload(reader, scope, number)
+    require(
+        not _bound_review_checks(reader, scope.automatic.review_app_id, payload),
+        "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
+    )
+    return payload
+
+
+def _current_review_payload(reader, scope, number):
     subject = governance_subject(reader, number)
     app = reader.target.reviewer_app
     pr = reader.pull_request(number)
@@ -364,6 +379,79 @@ def prepare_independent_review_check(reader, scope, number):
     )
     require(subject == governance_subject(reader, number), "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
     return check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
+
+
+def _bound_review_checks(reader, app_id, payload):
+    return [
+        check
+        for check in reader.checks(payload["head_sha"], include_history=True)
+        if check["name"] == REVIEW_CHECK
+        and check["app"]["id"] == app_id
+        and check.get("external_id") == payload["external_id"]
+        and check.get("head_sha") == payload["head_sha"]
+    ]
+
+
+def reconcile_independent_review_check(
+    reader, scope, subject, review_id, check_id, *, installation_guard
+):
+    """Withdraw a recorded exact check from the protected reviewer host."""
+    require(callable(installation_guard) and installation_guard() is None)
+    app = reader.target.reviewer_app
+    require(
+        scope.automatic is not None
+        and app is not None
+        and app.app_id == scope.automatic.review_app_id
+        and subject.repository_id == reader.target.repository_id
+        and type(review_id) is int
+        and review_id > 0
+        and type(check_id) is int
+        and check_id > 0,
+        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+    )
+    expected = check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
+    checks = _bound_review_checks(reader, app.app_id, expected)
+    require(
+        any(check.get("id") == check_id for check in checks), "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+    )
+
+    def withdrawn():
+        require(installation_guard() is None)
+        pull = reader.pull_request(subject.pr)
+        base, head = pull["base"], pull["head"]
+        require(pull["number"] == subject.pr and base["repo"]["id"] == subject.repository_id)
+        if (
+            pull["state"] == "closed"
+            or pull["draft"] is True
+            or base["ref"] != "main"
+            or base["sha"] != subject.base
+            or pull["merge_commit_sha"] != subject.merge_commit
+            or head["sha"] != subject.head
+            or (head.get("repo") or {}).get("id") != subject.repository_id
+        ):
+            return True
+        reviews = reader.reviews(subject.pr)
+        original = [
+            row for row in reviews if row["id"] == review_id and row["user"]["id"] == app.bot_id
+        ]
+        require(len(original) == 1 and original[0]["commit_id"] == subject.head)
+        latest = _latest_decisive_review(app, reviews)
+        return original[0]["state"] == "DISMISSED" or (
+            latest is not None and latest["id"] > review_id
+        )
+
+    eligible = [check for check in checks if check.get("conclusion") != "failure"]
+    if not eligible or not withdrawn():
+        return False
+
+    def assert_withdrawn():
+        require(withdrawn(), "ROUTINE_AUTOMATED_REVIEW_STILL_CURRENT")
+
+    for check in eligible:
+        reader.invalidate_independent_review_check(
+            check["id"], app.app_id, assert_withdrawn, expected=expected
+        )
+    return True
 
 
 def _review_check(reader, scope, subject, review_id):

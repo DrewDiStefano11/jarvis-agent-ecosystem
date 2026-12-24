@@ -1,6 +1,7 @@
 """Installed-only authorities for a protected, destination-restricted GitHub merge."""
 
 import json
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -65,6 +66,14 @@ class RulesetReadback(Contract):
     canary_cases: tuple[str, ...] = Field(max_length=len(CANARY_CASES))
     observed_at: datetime
     rulesets: tuple[dict, ...] = Field(min_length=2, max_length=32)
+    review_app_id: PositiveID | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_counted_review_evidence(self, handler):
+        value = handler(self)
+        if self.review_app_id is None:
+            value.pop("review_app_id", None)
+        return value
 
 
 class GitHubCanary(Contract):
@@ -85,12 +94,21 @@ class GitHubCanary(Contract):
     merge_commit: Commit
     # GitHub request or rule-evaluation identifiers kept in the owner audit record.
     github_evidence: dict[str, str] = Field(max_length=len(CANARY_CASES))
+    review_app_id: PositiveID | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_counted_review_evidence(self, handler):
+        value = handler(self)
+        if self.review_app_id is None:
+            value.pop("review_app_id", None)
+        return value
 
     def validate_for(self, target, pins):
         _require(
             self.repository_id != target.repository_id
             and self.denied_destination != "refs/heads/main"
             and self.app_id == pins.app_id
+            and self.review_app_id == pins.review_app_id
             and digest(self.model_dump(mode="json")) == pins.canary_sha256
             and self.approved_head == self.denied_head
             and self.main_before_denial == self.main_after_denial
@@ -231,6 +249,7 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                 review_denial["repository_id"] == record.repository_id
                 and review_denial["actor_id"] == pins.bot_id
                 and review_denial["ref"] == "refs/heads/main"
+                and review_denial["before_sha"] == record.main_before_denial
                 and review_denial["result"] == "fail"
                 and any(
                     item["rule_source"].get("id") in sources
@@ -240,6 +259,15 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                     and f'"{REVIEW_CHECK}"' in item.get("details", "")
                     for item in review_denial["rule_evaluations"]
                 )
+            )
+            denied_sha = review_denial["after_sha"]
+            _require(isinstance(denied_sha, str) and re.fullmatch(r"[a-f0-9]{40}", denied_sha))
+            denied = reader._get(f"/git/commits/{quote(denied_sha, safe='')}")
+            _require(
+                denied["sha"] == denied_sha
+                and [parent["sha"] for parent in denied["parents"]]
+                == [record.main_before_denial, record.approved_head]
+                and denied["tree"]["sha"] == merge["tree"]["sha"]
             )
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DomainError(
@@ -270,6 +298,7 @@ def verify_rules(reader, pins, signed, now):
             and evidence.installation_id == pins.installation_id
             and evidence.canary_repository_id != evidence.repository_id
             and evidence.canary_sha256 == pins.canary_sha256
+            and evidence.review_app_id == pins.review_app_id
             and frozenset(evidence.canary_cases) == CANARY_CASES
             and timedelta(0) <= now - evidence.observed_at <= timedelta(seconds=60)
         )
@@ -305,6 +334,14 @@ def verify_rules(reader, pins, signed, now):
                 for identifier in sources
             )
         )
+        if pins.review_app_id is not None:
+            from app.routine_integration import verify_main_rules
+
+            verify_main_rules(
+                effective,
+                governance_app_id=pins.governance_app_id,
+                review_app_id=pins.review_app_id,
+            )
         return effective, digest([rulesets[key] for key in sorted(rulesets)])
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DomainError(
@@ -340,6 +377,7 @@ def seal_ruleset_readback(reader, pins, certified_canary, signing_key):
         canary_cases=tuple(sorted(canary.github_evidence)),
         observed_at=now,
         rulesets=tuple(reader.ruleset(identifier) for identifier in sorted(rule_ids)),
+        review_app_id=pins.review_app_id,
     )
     _require(all("bypass_actors" in item for item in record.rulesets))
     receipt = SignedRulesetReadback(
