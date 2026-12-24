@@ -3,7 +3,7 @@ import { Mic } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { projectGroups, suggestProject } from '../state/projects'
 import type { HomeMotionLevel } from '../state/homePreferences'
-import { isActionableGoal, needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
+import { isActionableGoal, isExplicitDraft, needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
 import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
@@ -143,12 +143,13 @@ export function GoalComposer({
   const lookup = !chat?.selected && !steeringCmd && !goals.pending && !attachment && mode === 'auto' && workspaceQuestion(text)
   const missingScope = Boolean(lookup && parentId && !scope)
   const question = !missingScope && lookup
+  const draftOnly = mode === 'draft' || (mode === 'auto' && isExplicitDraft(text))
   const conversation = Boolean(chat && !close && !parentId && !attachment && !import.meta.env?.VITE_SHOWCASE
-    && mode === 'auto' && !goals.pending && !steeringCmd && !question
+    && mode === 'auto' && !draftOnly && !goals.pending && !steeringCmd && !question
     && (chat.selected || !isActionableGoal(text)))
   const clarify = missingScope || (!conversation && !steeringCmd && !question && !goals.pending && !attachment && mode === 'auto' && needsClarification(text))
   const answered = workspaceQuestion(answer)
-  const plan = goals.pending ? Boolean(goals.pending.planningConsent) : !steeringCmd && mode !== 'draft' && mode !== 'monitor' && !conversation && !clarify && !question && canPlan && !outsideScope
+  const plan = goals.pending ? Boolean(goals.pending.planningConsent) : !steeringCmd && !draftOnly && mode !== 'monitor' && !conversation && !clarify && !question && canPlan && !outsideScope
   const action = chat?.busy ? 'Waiting for Jarvis…' : goals.busy ? 'Saving…' : goals.pending ? 'Retry same request' : steeringCmd ? `Confirm ${steeringCmd} task` : clarify ? 'Choose a mode' : question ? 'Show answer' : conversation ? 'Send message' : plan ? 'Send for bounded planning' : 'Save goal'
   const suggestion = !project && !parentId && !goals.pending && suggestProject(text, projects)
 

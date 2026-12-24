@@ -230,4 +230,18 @@ describe('Home Command Interface', () => {
     expect(store.goals.submit).not.toHaveBeenCalled()
   })
 
+  it('keeps an explicit Automatic draft on the draft intake path', async () => {
+    const store = makeStore()
+    store.goals.planning.policy = {
+      enabled: true, expiresAt: '2099-01-01T00:00:00Z', admittedGoals: 0, maximumGoals: 2,
+    } as NonNullable<typeof store.goals.planning.policy>
+    const text = 'Preserve this draft without planning or execution.'
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save goal' }))
+    await waitFor(() => expect(store.goals.submit).toHaveBeenCalledWith(text, false, undefined, undefined))
+    expect(store.chat.send).not.toHaveBeenCalled()
+  })
+
 })
