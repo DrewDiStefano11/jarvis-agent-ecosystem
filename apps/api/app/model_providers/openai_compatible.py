@@ -77,7 +77,6 @@ class OpenAICompatibleProvider(ProviderBase):
         free_allowance: FreeAllowance | None = None,
         free_capacity: FreeCapacityRepository | None = None,
         configuration_guard=None,
-        account_preflight=None,
         groq_capacity=None,
         strict_screening: bool = False,
         groq_low_reasoning: bool = False,
@@ -143,7 +142,6 @@ class OpenAICompatibleProvider(ProviderBase):
         self.free_allowance = free_allowance
         self.free_capacity = free_capacity
         self.configuration_guard = configuration_guard
-        self.account_preflight = account_preflight
         self.groq_capacity = groq_capacity
         self.strict_screening = strict_screening
         if strict_screening and (
@@ -316,7 +314,7 @@ class OpenAICompatibleProvider(ProviderBase):
             }
         if self.screening_json_object and not request.tools and "response_format" not in payload:
             payload["response_format"] = {"type": "json_object"}
-        if self.strict_screening and self.free_allowance.integration == "openrouter":
+        if self.free_allowance is not None and self.free_allowance.integration == "openrouter":
             payload["provider"] = {
                 "allow_fallbacks": False,
                 "require_parameters": True,
@@ -355,12 +353,16 @@ class OpenAICompatibleProvider(ProviderBase):
             is_local=self.is_local,
             verified_nonbillable=verified,
         )
-        if self.account_preflight is not None:
+        if self.free_allowance is not None and self.free_allowance.integration == "cloudflare":
+            from app.provider_configuration.cloudflare_onboarding import verify_workers_capacity
+
             if (
                 request.max_output_tokens is None
                 or request.max_output_tokens > 256
                 or sum(len(message.content.encode("utf-8")) for message in request.messages) > 4096
-                or not await self.account_preflight()
+                or not await verify_workers_capacity(
+                    self.free_allowance.account_id, self.api_key, required_free_requests
+                )
             ):
                 raise ProviderExecutionDisabledError(
                     "Workers Free preflight or bounded request requirements failed",

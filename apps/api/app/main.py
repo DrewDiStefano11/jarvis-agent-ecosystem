@@ -494,7 +494,9 @@ def create_app(
         settings,
         session_factory,
         credential_resolver=provider_configuration.resolve,
-        configuration_guard=provider_configuration.live,
+        configuration_guard=lambda name: (
+            controls.verified_cloud_requested and provider_configuration.live(name)
+        ),
         model_assignments=provider_configuration.assignments(),
         groq_capacity=app.state.groq_capacity,
         quota_observer=app.state.provider_quota_observer,

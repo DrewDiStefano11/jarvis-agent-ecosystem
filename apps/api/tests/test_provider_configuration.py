@@ -1142,7 +1142,7 @@ async def test_owner_scope_does_not_create_nonbillable_account_evidence(profile_
             return httpx.Response(200, json={"models": [{"name": f"models/{exact_model}"}]})
         sent.append(json.loads(request.content))
         assert sent[-1]["model"] == exact_model
-        return httpx.Response(402, json={"error": {"code": "payment_required"}})
+        return httpx.Response(200, json={"billing": "enabled", "choices": []})
 
     async with httpx.AsyncClient(
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -2134,3 +2134,364 @@ async def test_repaired_test_and_save_persists_only_verified_connection_data(
                 assert explicit.status_code == 200, explicit.text
             await onboarding.tick_provider_onboarding(service, client=provider)
             assert service.list(actor)[0].enabled is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "change"),
+    [
+        (provider, state)
+        for provider in ("gemini", "openrouter", "typhoon", "cloudflare")
+        for state in ("disabled", "local_only", "cloud_off", "cloud_off_after_first")
+    ]
+    + [
+        ("gemini", "expired"),
+        ("gemini", "missing_model"),
+        ("gemini", "credential_mismatch"),
+        ("gemini", "permission_revoked_after_first"),
+        ("gemini", "emergency_stop"),
+        ("typhoon", "native_off"),
+        ("cloudflare", "native_off"),
+        ("cloudflare", "account_mismatch"),
+    ],
+)
+async def test_saved_qualification_checks_host_activation_before_each_dispatch(
+    profile_app, monkeypatch, provider, change
+):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+    from uuid import uuid4
+
+    import httpx
+
+    from app.db.models import SystemStateRow
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.ai_capacity import (
+        CLOUDFLARE_NATIVE_SCREENING_MODEL,
+        CloudflareQualificationAllowance,
+        FreeAllowance,
+        TyphoonManualAllowance,
+    )
+    from app.models.provider_configuration import OnboardProvider, ProviderMetadataView
+    from app.provider_configuration import cloudflare_onboarding
+    from app.provider_configuration.native_qualification import qualify_saved_provider
+    from app.provider_configuration.owner_qualification import MODELS
+
+    app, actor = profile_app
+    state = app.state
+    service = state.provider_configuration_service
+    controls = state.provider_runtime_controls
+    account = "a" * 32
+    model = CLOUDFLARE_NATIVE_SCREENING_MODEL if provider == "cloudflare" else MODELS[provider]
+    now = datetime.now(UTC)
+    fields = dict(
+        provider=provider,
+        integration=provider,
+        account_id=account,
+        shared_bucket="qualification",
+        models={model},
+        credential_env="FIXTURE_KEY",
+        credential_fingerprint=sha256(SECRET.encode()).hexdigest(),
+        evidence_reference="fixture://independent-evidence",
+        verified_at=now - timedelta(minutes=3),
+        valid_until=now + timedelta(minutes=-1 if change == "expired" else 10),
+        window_start=now - timedelta(minutes=5),
+        resets_at=now + timedelta(minutes=10),
+        remaining_requests=5,
+        nonbillable=True,
+        automatic_recharge=False,
+        credit_consumption=False,
+        billing_enabled=False,
+    )
+    if provider == "cloudflare":
+        grant = CloudflareQualificationAllowance(
+            **fields, workers_free_plan=True, no_gateway_credit_fallback=True
+        )
+    elif provider == "typhoon":
+        grant = TyphoonManualAllowance(**fields)
+    else:
+        grant = FreeAllowance(**fields)
+    state.standing_routes.qualification_grants[provider] = grant
+    monkeypatch.setattr(controls, "native_qualification_enabled", change != "native_off")
+    monkeypatch.setattr(
+        controls, "execution_mode", change if change in {"disabled", "local_only"} else "free_only"
+    )
+    monkeypatch.setattr(controls, "cloud_enabled", change != "cloud_off")
+    cloudflare_account = account if provider == "cloudflare" else None
+    if change == "account_mismatch":
+        cloudflare_account = "b" * 32
+    if change == "emergency_stop":
+        with app.state.task_leases._write() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+    profile = service.save(
+        actor,
+        OnboardProvider(
+            integration=provider,
+            api_key="rotated-fixture" if change == "credential_mismatch" else SECRET,
+            cloudflare_account_id=cloudflare_account,
+        ),
+    )
+    catalog = ProviderMetadataView(
+        provider_name=provider,
+        profile_revision=profile.revision,
+        state="catalog_confirmed",
+        models=["other-model"] if change == "missing_model" else [model],
+        credential_authenticated=None if provider == "typhoon" else True,
+        cloudflare_account_id=cloudflare_account,
+    )
+    sent = []
+    preflights = []
+
+    async def cloudflare_capacity(account_id, key, required_requests):
+        assert account_id == account and key.get_secret_value() == SECRET
+        preflights.append(required_requests)
+        return True
+
+    def respond(request):
+        assert request.url.path.endswith("/chat/completions")
+        sent.append(request)
+        if change == "cloud_off_after_first":
+            controls.cloud_enabled = False
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"status":"pending","may_deploy":false}'},
+                    }
+                ],
+            },
+        )
+
+    def authorize(_):
+        if change == "permission_revoked_after_first" and sent:
+            raise DomainError("MODEL_CONFIGURATION_PERMISSION_DENIED", "Grant revoked.", 403)
+
+    monkeypatch.setattr(cloudflare_onboarding, "verify_workers_capacity", cloudflare_capacity)
+    async with httpx.AsyncClient(
+        base_url=compatible_endpoint(grant), transport=httpx.MockTransport(respond)
+    ) as client:
+        monkeypatch.setattr(OpenAICompatibleProvider, "_client_or_new", lambda _: (client, False))
+        result = await qualify_saved_provider(
+            service,
+            actor,
+            provider,
+            profile.revision,
+            catalog,
+            {"test_id": uuid4().hex, "requested_at": now.isoformat()},
+            authorize,
+        )
+    assert result["status"] == "blocked"
+    assert len(sent) == int(change in {"cloud_off_after_first", "permission_revoked_after_first"})
+    assert preflights == ([5] if provider == "cloudflare" and sent else [])
+
+
+@pytest.mark.parametrize("provider", ["gemini", "groq", "openrouter", "cloudflare"])
+def test_readding_removed_provider_reopens_evaluation_without_activating_route(
+    profile_app, provider
+):
+    from app.models.provider_configuration import ManageProvider, OnboardProvider
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    account = "a" * 32 if provider == "cloudflare" else None
+    original = service.onboard(
+        actor, OnboardProvider(integration=provider, api_key=SECRET, cloudflare_account_id=account)
+    )
+    removed = service.save(
+        actor, ManageProvider(action="remove", expected_revision=original.revision), name=provider
+    )
+    with pytest.raises(DomainError) as error:
+        service.onboard(
+            actor, OnboardProvider(integration=provider, expected_revision=removed.revision)
+        )
+    assert error.value.code == "MODEL_CREDENTIAL_UNAVAILABLE"
+    restored = service.onboard(
+        actor,
+        OnboardProvider(
+            integration=provider,
+            expected_revision=removed.revision,
+            api_key="replacement-fixture-key",
+            cloudflare_account_id=account,
+        ),
+    )
+    assert not restored.removed and not restored.standing_route_disabled
+    assert not restored.enabled and not restored.standing_route_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_status", [200, 401])
+async def test_existing_key_test_and_save_requeues_completed_discovery(profile_app, first_status):
+    import httpx
+
+    from app.models.provider_configuration import OnboardProvider
+    from app.provider_configuration.onboarding import (
+        _claim,
+        onboarding_status,
+        test_and_save_provider,
+        tick_provider_onboarding,
+    )
+    from app.provider_configuration.repository import ProviderOnboardingRow
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    profile = service.onboard(actor, OnboardProvider(integration="gemini", api_key=SECRET))
+    sent = []
+
+    def respond(request):
+        assert request.method == "GET"
+        sent.append(request)
+        return httpx.Response(
+            first_status if len(sent) == 1 else 200,
+            json={"models": [{"name": "models/fixture"}]},
+        )
+
+    body = OnboardProvider(integration="gemini", expected_revision=profile.revision)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        await tick_provider_onboarding(service, client=client)
+        assert onboarding_status(service, actor, [profile])["gemini"].catalog.state == (
+            "catalog_confirmed" if first_status == 200 else "authentication_failed"
+        )
+        assert (await test_and_save_provider(service, actor, body)).revision == profile.revision
+        assert onboarding_status(service, actor, [profile])["gemini"].status == "queued"
+        await test_and_save_provider(service, actor, body)
+        _, _, _, claim = _claim(service)
+        await test_and_save_provider(service, actor, body)
+        with service.repository.sessions() as session:
+            assert session.get(ProviderOnboardingRow, "gemini").claim_token == claim
+        assert _claim(service) is None
+        with app.state.task_leases._write() as session:
+            from datetime import UTC, datetime
+
+            session.get(ProviderOnboardingRow, "gemini").next_check_at = datetime.now(UTC)
+        await tick_provider_onboarding(service, client=client)
+        assert onboarding_status(service, actor, [profile])[
+            "gemini"
+        ].catalog.credential_authenticated
+    assert len(sent) == 2
+
+
+def test_cloudflare_quota_projection_is_bound_to_the_exact_account(profile_app):
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.provider_configuration import OnboardProvider, ProviderQuotaObservation
+    from app.provider_configuration.onboarding import onboarding_status
+    from app.provider_configuration.quota_observations import record_observations
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    account_a = "a" * 32
+    account_b = "b" * 32
+    first = service.onboard(
+        actor,
+        OnboardProvider(integration="cloudflare", api_key=SECRET, cloudflare_account_id=account_a),
+    )
+    now = datetime.now(UTC)
+    observation = ProviderQuotaObservation(
+        source="provider",
+        unit="neurons",
+        scope="account",
+        window="day",
+        limit=10000,
+        remaining=9000,
+        observed_at=now,
+        valid_until=now + timedelta(minutes=5),
+        resets_at=now + timedelta(hours=1),
+    )
+
+    with app.state.task_leases._write() as session:
+        record_observations(
+            app,
+            session,
+            "cloudflare",
+            "cloudflare",
+            first.credential_fingerprint,
+            None,
+            [observation],
+            account_id=account_a,
+        )
+    assert onboarding_status(service, actor, [first])["cloudflare"].quota_observations == [
+        observation
+    ]
+    replaced = service.onboard(
+        actor,
+        OnboardProvider(
+            integration="cloudflare",
+            api_key=SECRET,
+            cloudflare_account_id=account_b,
+            expected_revision=first.revision,
+        ),
+    )
+    assert replaced.credential_fingerprint == first.credential_fingerprint
+    assert not onboarding_status(service, actor, [replaced])["cloudflare"].quota_observations
+
+    with app.state.task_leases._write() as session:
+        latest = observation.model_copy(update={"remaining": 4000})
+        record_observations(
+            app,
+            session,
+            "cloudflare",
+            "cloudflare",
+            replaced.credential_fingerprint,
+            None,
+            [latest],
+            account_id=account_b,
+        )
+    assert onboarding_status(service, actor, [replaced])["cloudflare"].quota_observations == [
+        latest
+    ]
+
+
+@pytest.mark.parametrize("superseded", ["reset", "fallback_ttl", "success"])
+def test_gemini_old_daily_exhaustion_is_unknown(profile_app, superseded):
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.provider_configuration import OnboardProvider, ProviderQuotaObservation
+    from app.provider_configuration.onboarding import onboarding_status
+    from app.provider_configuration.owner_qualification import MODELS
+    from app.provider_configuration.quota_observations import record_observations
+
+    app, actor = profile_app
+    service = app.state.provider_configuration_service
+    profile = service.onboard(actor, OnboardProvider(integration="gemini", api_key=SECRET))
+    now = datetime.now(UTC)
+    observed = now - timedelta(minutes=2) if superseded == "success" else now - timedelta(days=2)
+    expiry = observed + timedelta(hours=1) if superseded != "fallback_ttl" else None
+    observation = ProviderQuotaObservation(
+        source="provider",
+        unit="requests",
+        scope="project",
+        window="day",
+        limit=250,
+        remaining=0,
+        observed_at=observed,
+        resets_at=expiry,
+    )
+    model = MODELS["gemini"]
+    with app.state.task_leases._write() as session:
+        record_observations(
+            app, session, "gemini", "gemini", profile.credential_fingerprint, model, [observation]
+        )
+    if superseded == "success":
+        assert (
+            onboarding_status(service, actor, [profile])["gemini"].quota_observations[0].remaining
+            == 0
+        )
+        with app.state.task_leases._write() as session:
+            record_observations(
+                app,
+                session,
+                "gemini",
+                "gemini",
+                profile.credential_fingerprint,
+                model,
+                [],
+                {"at": now.isoformat(), "requests": 1, "attempted": 1, "units": 1},
+            )
+    assert not any(
+        entry.source == "provider" and entry.scope == "project"
+        for entry in onboarding_status(service, actor, [profile])["gemini"].quota_observations
+    )

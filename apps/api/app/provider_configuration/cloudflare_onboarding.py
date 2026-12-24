@@ -2,58 +2,14 @@
 
 import re
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 
 import httpx
 
-from app.models.ai_capacity import (
-    CLOUDFLARE_NATIVE_SCREENING_MODEL,
-    CloudflareQualificationAllowance,
-)
 from app.provider_configuration.quota_account import read_cloudflare_quota
 
 _BASE = "https://api.cloudflare.com/client/v4"
 _ACCOUNT = re.compile(r"[a-fA-F0-9]{32}")
 _NAME = re.compile(r"@(?:cf|hf)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+")
-
-
-async def free_workers_allowance(fetch, client, profile, token):
-    """Admit direct Workers AI only when the account has no billing subscriptions."""
-    account = profile.cloudflare_account_id
-    if (
-        not account
-        or not _ACCOUNT.fullmatch(account)
-        or profile.selected_model not in {"", CLOUDFLARE_NATIVE_SCREENING_MODEL}
-    ):
-        return None
-    if not await has_no_workers_subscriptions(fetch, client, account, token):
-        return None
-    observed = datetime.now(UTC)
-    start = observed.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1)
-    if end - observed <= timedelta(minutes=2):
-        return None
-    return CloudflareQualificationAllowance(
-        provider=profile.provider_name,
-        integration="cloudflare",
-        account_id=account,
-        shared_bucket="workers-ai-qualification",
-        models={CLOUDFLARE_NATIVE_SCREENING_MODEL},
-        credential_env="JARVIS_PROTECTED_PROVIDER_KEY",
-        credential_fingerprint=sha256(token.get_secret_value().encode()).hexdigest(),
-        evidence_reference="cloudflare:account-subscriptions:empty-complete",
-        verified_at=observed,
-        valid_until=min(observed + timedelta(minutes=5), end),
-        window_start=start,
-        resets_at=end,
-        remaining_requests=5,
-        nonbillable=True,
-        automatic_recharge=False,
-        credit_consumption=False,
-        billing_enabled=False,
-        workers_free_plan=True,
-        no_gateway_credit_fallback=True,
-    )
 
 
 async def has_no_workers_subscriptions(fetch, client, account, token):
@@ -69,8 +25,32 @@ async def has_no_workers_subscriptions(fetch, client, account, token):
         isinstance(paging, dict)
         and type(paging.get("page")) is int
         and paging["page"] == 1
-        and paging.get("next_page") is False
+        and type(paging.get("count")) is int
+        and paging["count"] == 0
+        and type(paging.get("total_count")) is int
+        and paging["total_count"] == 0
+        and paging.get("next_page", False) is False
     )
+
+
+async def verify_workers_capacity(account, token, required_requests):
+    """Require a fresh balance and the provider-side Workers Free spending fence."""
+    from app.provider_configuration.metadata import _metadata_response
+
+    if not _ACCOUNT.fullmatch(account):
+        return False
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=3) as client:
+        observations = await read_cloudflare_quota(client, token, account)
+        now = datetime.now(UTC)
+        if not any(
+            entry.remaining is not None
+            and entry.remaining >= 500 * required_requests
+            and entry.resets_at is not None
+            and entry.resets_at > now + timedelta(minutes=2)
+            for entry in observations
+        ):
+            return False
+        return await has_no_workers_subscriptions(_metadata_response, client, account, token)
 
 
 def _failure(state, diagnostic=None):

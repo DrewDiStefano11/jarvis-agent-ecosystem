@@ -17,7 +17,11 @@ Kilo can use its optional read-only Profile scope. SambaNova's public catalog
 shows model discovery, and Novita validates the key with its read-only
 balance endpoint. Catalog or account access does not establish a free route.
 On success, it writes the protected profile, catalog observation
-and future refresh together. A failed replacement preserves the existing
+and future refresh together. For an existing profile, leave the replacement
+key and account fields unchanged to queue catalog discovery with the stored
+key. Requests for the same queued or in-flight revision reuse that job.
+Re-enter the token to verify a different Workers AI account.
+A failed replacement preserves the existing
 credential and profile. **Test** queues a new check for a saved revision
 without changing its routing configuration. The API scheduler claims work
 for the saved revision and resumes interrupted reads after the claim expires.
@@ -39,12 +43,11 @@ worker dispatches. Earlier owner-attested Groq runs remain available in the
 inspector. A new Groq run requires a current native receipt for the verified
 organization and model.
 
-Qualification can run while production routing is inactive. For independently
-verified allowances, the host must request `free_only` execution and set
-`JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. The host can separately enable
-synthetic-only screening for the official Typhoon research endpoint and for
-eligible Workers Free accounts with
-`JARVIS_NATIVE_QUALIFICATION_ENABLED=true`.
+Qualification can run while production routing is inactive. Every native
+qualification requires the host to request `free_only` execution and set
+`JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. Typhoon and Cloudflare qualification
+also require `JARVIS_NATIVE_QUALIFICATION_ENABLED=true` and a current,
+independently verified allowance for the exact account, key and model.
 
 Each qualification authorization expires after five minutes or when the
 account evidence expires. The five synthetic checks use bounded requests and
@@ -57,12 +60,13 @@ Cohere, AIHubMix, AionLabs, Cloudflare or SambaNova. SambaNova screening is limi
 `gpt-oss-120b` Free-plan grant with confirmed absence of a payment method.
 AionLabs screening requires a verified no-top-up Free account, an exact
 `aion-labs/aion-3.5-mini` scope, and a current free-token allocation.
-For automatic Cloudflare screening, the saved token must read a complete, empty
-account subscription list. The exact model is `@cf/openai/gpt-oss-20b` on direct
-Workers AI, with a persisted budget of five qualification requests per UTC day.
-Workers Free enforces the account's neuron ceiling when usage telemetry is
-unavailable. A reported low remaining balance blocks screening. Explicit
-Cloudflare qualification grants still require fresh neuron telemetry.
+For Cloudflare, supply a host-approved model allowance and bind the exact
+Workers AI Account ID to the saved token. Each inference request checks for
+sufficient fresh account neuron telemetry and a complete, authenticated,
+empty subscription list. The direct Workers AI endpoint has no AI Gateway
+fallback. A missing, stale or contradictory observation blocks Cloudflare
+dispatch. Quota observations from a different account or without an account
+binding are excluded even when the same token can read both accounts.
 
 The Inspector derives screened roles from passed synthetic checks. An incomplete
 screen can provide individual role evidence, while standing routing still
@@ -74,13 +78,16 @@ response blocks subsequent standing execution under the affected grant.
 
 Cloudflare standing routing additionally requires an explicit host allowance
 for the qualified model, with no more than five bounded requests per window.
-Before dispatch, JARVIS checks the account's subscription list again and uses
-direct Workers AI with no AI Gateway credit fallback.
+The standing route also requires a passing screen under that exact allowance.
+Earlier provider-documented screens remain available as history.
 
 The **Provider & Quota Inspector** retains measured results after an unsuccessful
 retest and displays provider-reported counters separately from documented limits
 and local qualification budgets. Gauges show the remaining percentage at the
-last observation. Gemini and Cohere screening grades bare JSON separately from
+last observation. Gemini's daily request exhaustion expires at the documented
+Pacific midnight reset, or after one hour if a reset cannot be established.
+A subsequent successful request supersedes earlier request exhaustion without
+establishing the remaining balance. Gemini and Cohere screening grades bare JSON separately from
 answer correctness and can rescore archived replies with a single complete
 Markdown fence without making another request.
 

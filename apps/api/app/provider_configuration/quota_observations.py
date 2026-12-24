@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import TypeAdapter
 from sqlalchemy import func, select
@@ -114,6 +115,17 @@ def response_observations(integration, headers, observed):
     return result
 
 
+def gemini_daily_reset(observed):
+    # Gemini documents daily requests resetting at midnight Pacific Time.
+    try:
+        pacific = observed.astimezone(ZoneInfo("America/Los_Angeles"))
+    except ZoneInfoNotFoundError:
+        return None
+    return (
+        pacific.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    ).astimezone(UTC)
+
+
 def gemini_quota_failure(body, model, observed):
     error = body.get("error")
     if not isinstance(error, dict) or error.get("status") != "RESOURCE_EXHAUSTED":
@@ -149,12 +161,16 @@ def gemini_quota_failure(body, model, observed):
                 unit, window = dimension
                 if limit is None and unit != "requests":
                     continue
+                reset = gemini_daily_reset(observed) if dimension == ("requests", "day") else None
+                validity = timedelta(minutes=1 if window == "minute" else 60)
                 result.append(
                     ProviderQuotaObservation(
                         source="provider",
                         unit=unit,
                         window=window,
                         scope="project",
+                        resets_at=reset,
+                        valid_until=reset or observed + validity,
                         limit=limit or None,
                         remaining=0 if unit == "requests" or limit == 0 else None,
                         observed_at=observed,
@@ -164,10 +180,23 @@ def gemini_quota_failure(body, model, observed):
 
 
 def record_observations(
-    app, session, provider, integration, fingerprint, model, observations, usage=None
+    app,
+    session,
+    provider,
+    integration,
+    fingerprint,
+    model,
+    observations,
+    usage=None,
+    *,
+    account_id=None,
 ):
     if not fingerprint or not (observations or usage):
         return
+    if integration == "cloudflare":
+        if not account_id:
+            return
+        account_id = account_id.lower()
     app.state.task_leases._add_event(
         session,
         _EVENT,
@@ -176,6 +205,7 @@ def record_observations(
             "providerName": provider,
             "integration": integration,
             "credentialFingerprint": fingerprint,
+            **({"accountId": account_id} if account_id else {}),
             "model": model,
             "observations": [entry.model_dump(mode="json") for entry in observations],
             "usage": usage,
@@ -254,6 +284,7 @@ def capture(app, grant, model, dispatched_at, response, body):
                 model,
                 observations,
                 usage,
+                account_id=grant.account_id,
             )
         app.state.repository.refresh_event_cursor()
     except (DomainError, SQLAlchemyError):
@@ -270,6 +301,10 @@ def _consumption(session, profile, profile_digest, model, since=None):
         payload["credentialFingerprint"].as_string() == profile.credential_fingerprint,
         usage["at"].as_string().is_not(None),
     )
+    if profile.integration == "cloudflare":
+        query = query.where(
+            payload["accountId"].as_string() == (profile.cloudflare_account_id or "").lower()
+        )
     if model:
         query = query.where(payload["model"].as_string() == model)
     if since:
@@ -561,6 +596,24 @@ def latest_observations(service, session, profile, job, qualification, current):
         payload["providerName"].as_string() == profile.provider_name,
         payload["credentialFingerprint"].as_string() == profile.credential_fingerprint,
     )
+    if profile.integration == "cloudflare":
+        account = profile.cloudflare_account_id
+        if not account and current and profile.credential_evidence_matches and current[1].allowance:
+            account = current[1].allowance.account_id
+        if not account:
+            return []
+        query = query.where(payload["accountId"].as_string() == account.lower())
+    gemini_success = None
+    if model and profile.integration == "gemini":
+        gemini_success = session.scalar(
+            query.with_only_columns(func.max(payload["usage"]["at"].as_string())).where(
+                payload["model"].as_string() == model,
+                payload["usage"]["requests"].as_integer() > 0,
+            )
+        )
+    if gemini_success:
+        gemini_success = datetime.fromisoformat(gemini_success)
+    now = datetime.now(UTC)
     if model:
         query = query.where(
             (payload["model"].as_string() == model) | payload["model"].as_string().is_(None)
@@ -582,7 +635,35 @@ def latest_observations(service, session, profile, job, qualification, current):
             counters.setdefault(
                 (entry.source, entry.unit, entry.window, entry.scope, entry.label), entry
             )
-    result = list(counters.values())
+    result = []
+    for entry in counters.values():
+        expiry = entry.valid_until or entry.resets_at
+        if (
+            profile.integration == "gemini"
+            and entry.source == "provider"
+            and entry.scope == "project"
+            and entry.observed_at is not None
+        ):
+            # Bound legacy audit entries too. A successful later request
+            # supersedes request exhaustion without establishing a balance.
+            expiry = (
+                expiry
+                or (
+                    gemini_daily_reset(entry.observed_at)
+                    if entry.unit == "requests" and entry.window == "day"
+                    else None
+                )
+                or entry.observed_at + timedelta(minutes=1 if entry.window == "minute" else 60)
+            )
+            if (
+                entry.unit == "requests"
+                and entry.remaining == 0
+                and gemini_success is not None
+                and gemini_success >= entry.observed_at
+            ):
+                continue
+        if expiry is None or now < expiry:
+            result.append(entry)
     if (
         job
         and job.catalog

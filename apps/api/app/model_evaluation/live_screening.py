@@ -39,6 +39,7 @@ from app.models.screening_benchmark import (
 )
 from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_repository import rate_scope
+from app.provider_configuration.owner_qualification import billing_blocked
 from app.repositories.sqlalchemy import IdempotencyResult
 from app.self_build.policy import digest
 
@@ -208,6 +209,10 @@ class LiveScreeningService:
                 409,
             )
         row, profile = existing
+        if profile.removed or billing_blocked(session, row):
+            raise DomainError(
+                "LIVE_SCREENING_BINDING_CHANGED", "The provider is unavailable for screening.", 409
+            )
         if (
             not grant.verified_at <= now < min(expires_at, grant.valid_until)
             or expires_at > now + timedelta(minutes=5)
@@ -300,7 +305,7 @@ class LiveScreeningService:
             default_model=model,
             timeout_seconds=timeout_seconds,
             capabilities=frozenset(capabilities),
-            execution_mode="free_only",
+            execution_mode=self.activation.execution_mode,
             free_allowance=grant,
             free_capacity=self.free,
             groq_capacity=self.groq,

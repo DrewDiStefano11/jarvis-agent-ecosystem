@@ -672,6 +672,7 @@ async def check_profile_metadata(
                 profile.credential_fingerprint,
                 selected_model if integration == "novita" else None,
                 result.quota_observations,
+                account_id=result.cloudflare_account_id,
             )
         service.app.state.task_leases._add_event(
             session,

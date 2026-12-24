@@ -5,8 +5,6 @@ from hashlib import sha256
 from statistics import mean
 from uuid import UUID
 
-import httpx
-
 from app.agent_runtime.errors import AgentRuntimeError
 from app.core.errors import DomainError
 from app.db.models import SystemStateRow
@@ -19,18 +17,15 @@ from app.model_providers.free_capacity import bucket_key, window_key
 from app.models.ai_capacity import (
     GROQ_ONBOARDING_ACCOUNT,
     AionLabsManualAllowance,
-    CloudflareQualificationAllowance,
     FreeAllowance,
 )
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL, LiveScreeningPlan
-from app.provider_configuration.cloudflare_onboarding import free_workers_allowance
 from app.provider_configuration.groq_repository import GroqRepository
-from app.provider_configuration.metadata import _metadata_response, mistral_api_budget_reason
+from app.provider_configuration.metadata import mistral_api_budget_reason
 from app.provider_configuration.owner_qualification import (
     MODELS,
     billing_blocked,
     confirmation,
-    qualification_allowance,
 )
 from app.provider_configuration.standing import QUALIFICATION_SUPPORTED, fingerprint, make_adapter
 from app.self_build.policy import digest
@@ -40,12 +35,18 @@ WINDOW = timedelta(minutes=5)
 _TIMEOUT = 8
 
 
+def qualification_host_enabled(state, integration):
+    controls = state.provider_runtime_controls
+    return controls.verified_cloud_requested and (
+        integration not in {"typhoon", "cloudflare"} or controls.native_qualification_enabled
+    )
+
+
 async def qualify_saved_groq(service, actor, name, revision, catalog, intent, authorize):
     """Return None for profiles outside this qualification path."""
     state = service.app.state
     if service.credential_vault is not None:
         return None
-    controls = state.provider_runtime_controls
     repository = GroqRepository(service.app)
     standing = state.standing_routes.grants.get(name)
 
@@ -56,8 +57,10 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         if current is None or current[0].revision != revision:
             raise DomainError("MODEL_CONFIGURATION_CHANGED", "Provider revision changed.", 409)
         row, profile = current
-        if profile.integration != "groq" or profile.enabled:
+        if profile.integration != "groq" or profile.enabled or profile.removed:
             return None
+        if profile.standing_route_disabled:
+            return {"reason": "qualification_authority_changed"}
         control = session.get(SystemStateRow, 1)
         if control is None or control.emergency_stop:
             return {"reason": "emergency_stop"}
@@ -84,8 +87,15 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         valid_until = evidence.valid_until
         if evidence.account_id == GROQ_ONBOARDING_ACCOUNT:
             return {"reason": "current_nonbillable_evidence_required"}
-        if not controls.verified_cloud_requested:
+        if not qualification_host_enabled(state, profile.integration):
             return {"reason": "qualification_host_disabled"}
+        account_binding = profile.allowance or state.standing_routes.grants.get(name)
+        if account_binding is not None and (
+            account_binding.account_id != evidence.account_id
+            or account_binding.credential_fingerprint != key_hash
+            or MODEL not in account_binding.models
+        ):
+            return {"reason": "current_nonbillable_evidence_required"}
         if not verified_at <= repository.now() < valid_until:
             return {"reason": "groq_free_account_evidence_expired"}
         return row.private_digest, receipt, key, verified_at, valid_until
@@ -147,11 +157,6 @@ async def qualify_saved_groq(service, actor, name, revision, catalog, intent, au
         lambda session: binding(session) == current,
         receipt_id=receipt.id,
         production_grant=production_grant,
-        qualification_authority=(
-            "owner_attested"
-            if evidence.account_id == GROQ_ONBOARDING_ACCOUNT
-            else "verified_allowance"
-        ),
     )
 
 
@@ -204,98 +209,34 @@ async def qualify_saved_provider(
         reason = await mistral_api_budget_reason(key, client=client)
         return {"status": "blocked", "reason": reason}
     grant = state.standing_routes.qualification_grants.get(name)
-    owner_scope = grant is None
-    controls = state.provider_runtime_controls
-    proof = None
-    workers_free_verified = False
-    if owner_scope and profile.integration == "cloudflare":
-        if not controls.native_qualification_enabled:
-            return {"status": "blocked", "reason": "qualification_host_disabled"}
-        if catalog.credential_authenticated is not True or not saved_row.encrypted_credential:
-            return {"status": "blocked", "reason": "provider_key_not_verified"}
-        with service.repository.sessions() as session:
-            authorize(session)
-            service.authorize(actor, session)
-            current = service.repository.read(session, name)
-            control = session.get(SystemStateRow, 1)
-            if (
-                current is None
-                or current[0].revision != revision
-                or control is None
-                or control.emergency_stop
-            ):
-                return {"status": "blocked", "reason": "qualification_authority_changed"}
-            if billing_blocked(session, current[0]):
-                return {"status": "blocked", "reason": "payment_required"}
-            key = service.open_credential(*current)
-        if client is not None:
-            grant = await free_workers_allowance(_metadata_response, client, profile, key)
-        else:
-            async with httpx.AsyncClient(
-                trust_env=False, follow_redirects=False, timeout=5
-            ) as live:
-                grant = await free_workers_allowance(_metadata_response, live, profile, key)
-        if grant is None:
-            return {"status": "blocked", "reason": "cloudflare_free_account_unverified"}
-        workers_free_verified = True
-    if owner_scope and profile.integration in MODELS and saved_row.encrypted_credential:
-        with service.repository.sessions() as session:
-            authorize(session)
-            service.authorize(actor, session)
-            current = service.repository.read(session, name)
-            if current is None or current[0].revision != revision:
-                return {"status": "blocked", "reason": "qualification_authority_changed"}
-            if billing_blocked(session, current[0]):
-                return {"status": "blocked", "reason": "payment_required"}
-            proof = confirmation(session, *current)
-            if proof is None and profile.integration != "typhoon":
-                return {"status": "blocked", "reason": "confirm_free_model_in_provider_settings"}
-            if profile.integration != "typhoon":
-                return {"status": "blocked", "reason": "current_nonbillable_evidence_required"}
-            key = service.open_credential(*current)
-            grant = qualification_allowance(profile, key, proof, intent["requested_at"])
-    if grant is None or grant.integration not in QUALIFICATION_SUPPORTED:
-        return {
-            "status": "blocked",
-            "reason": _QUALIFICATION_BLOCKERS.get(
-                profile.integration, "verified_free_route_required"
-            ),
-        }
-    if not (
-        controls.native_qualification_enabled if owner_scope else controls.verified_cloud_requested
-    ):
+    if grant is None:
+        reason = _QUALIFICATION_BLOCKERS.get(profile.integration, "verified_free_route_required")
+        if profile.integration in MODELS:
+            with service.repository.sessions() as session:
+                authorize(session)
+                service.authorize(actor, session)
+                reason = (
+                    "current_nonbillable_evidence_required"
+                    if profile.integration == "typhoon" or confirmation(session, saved_row, profile)
+                    else "confirm_free_model_in_provider_settings"
+                )
+        if profile.integration == "cloudflare":
+            reason = "current_nonbillable_evidence_required"
+        return {"status": "blocked", "reason": reason}
+    if grant.integration not in QUALIFICATION_SUPPORTED:
+        return {"status": "blocked", "reason": "verified_free_route_required"}
+    if not qualification_host_enabled(state, grant.integration):
         return {"status": "blocked", "reason": "qualification_host_disabled"}
+    if grant.integration == "cloudflare" and catalog.credential_authenticated is not True:
+        return {"status": "blocked", "reason": "provider_key_not_verified"}
     model = next(iter(grant.models))
     if model not in catalog.models:
         return {"status": "blocked", "reason": "approved_model_not_in_catalog", "model": model}
-    if isinstance(grant, CloudflareQualificationAllowance):
-        observed = GroqRepository.now()
-        neuron_observations = [
-            entry
-            for entry in catalog.quota_observations
-            if entry.source == "provider" and entry.unit == "neurons" and entry.scope == "account"
-        ]
-        if (
-            profile.cloudflare_account_id != grant.account_id.lower()
-            or catalog.cloudflare_account_id != profile.cloudflare_account_id
-            or (
-                (not workers_free_verified or neuron_observations)
-                and not any(
-                    entry.remaining is not None
-                    and entry.remaining >= 500 * len(SCREENING_CASES)
-                    and entry.observed_at is not None
-                    and observed - WINDOW <= entry.observed_at <= observed
-                    and entry.resets_at is not None
-                    and entry.resets_at > observed + timedelta(minutes=2)
-                    for entry in neuron_observations
-                )
-            )
-        ):
-            return {
-                "status": "blocked",
-                "reason": "cloudflare_neuron_budget_required",
-                "model": model,
-            }
+    if (
+        grant.integration == "cloudflare"
+        and catalog.cloudflare_account_id != grant.account_id.lower()
+    ):
+        return {"status": "blocked", "reason": "qualification_authority_changed", "model": model}
     if isinstance(grant, AionLabsManualAllowance) and grant.remaining_free_tokens < 8192:
         return {"status": "blocked", "reason": "qualification_quota_unavailable", "model": model}
 
@@ -306,22 +247,31 @@ async def qualify_saved_provider(
         control = session.get(SystemStateRow, 1)
         if saved is None or control is None or control.emergency_stop:
             return None
-        if not (
-            controls.native_qualification_enabled
-            if owner_scope
-            else controls.verified_cloud_requested
+        if (
+            not qualification_host_enabled(state, grant.integration)
+            or state.standing_routes.qualification_grants.get(name) != grant
         ):
             return None
         row, configuration = saved
         if (
             row.revision != revision
+            or configuration.removed
+            or configuration.standing_route_disabled
             or not row.encrypted_credential
             or configuration.integration != grant.integration
             or configuration.selected_model not in {"", model}
             or (
-                owner_scope
-                and not workers_free_verified
-                and confirmation(session, row, configuration) != proof
+                configuration.allowance is not None
+                and (
+                    configuration.allowance.account_id != grant.account_id
+                    or configuration.allowance.credential_fingerprint
+                    != grant.credential_fingerprint
+                    or model not in configuration.allowance.models
+                )
+            )
+            or (
+                grant.integration == "cloudflare"
+                and (configuration.cloudflare_account_id or "").lower() != grant.account_id.lower()
             )
             or billing_blocked(session, row)
         ):
@@ -354,16 +304,7 @@ async def qualify_saved_provider(
         current[0],
         expires,
         lambda session: binding(session) == current,
-        production_grant=grant
-        if not owner_scope and state.standing_routes.grants.get(name) == grant
-        else None,
-        qualification_authority=(
-            "verified_allowance"
-            if not owner_scope
-            else "owner_attested"
-            if proof
-            else "provider_documented"
-        ),
+        production_grant=grant if state.standing_routes.grants.get(name) == grant else None,
     )
 
 
@@ -380,7 +321,6 @@ async def _run(
     *,
     receipt_id=None,
     production_grant=None,
-    qualification_authority,
 ):
     state = service.app.state
     model = next(iter(grant.models))
@@ -389,7 +329,11 @@ async def _run(
     now = GroqRepository.now
 
     def check(session):
-        return now() < expires_at and authorized(session)
+        return (
+            now() < expires_at
+            and qualification_host_enabled(state, grant.integration)
+            and authorized(session)
+        )
 
     def guard():
         try:
@@ -427,11 +371,7 @@ async def _run(
             "bucket": bucket_key(grant),
             "window": window_key(grant),
             "limit": grant.remaining_requests,
-            "period": (
-                {"cohere": "month", "aihubmix": "lifetime"}.get(grant.integration, "day")
-                if qualification_authority != "verified_allowance"
-                else "unspecified"
-            ),
+            "period": "unspecified",
         }
 
     with state.task_leases._write() as session:
@@ -447,13 +387,8 @@ async def _run(
                 "profileRevision": revision,
                 "profileDigest": profile_digest,
                 "receiptId": receipt_id,
-                "qualificationAuthority": qualification_authority,
-                **(
-                    {"accountEvidenceReference": grant.evidence_reference}
-                    if qualification_authority == "provider_documented"
-                    and isinstance(grant, CloudflareQualificationAllowance)
-                    else {}
-                ),
+                "qualificationAuthority": "verified_allowance",
+                "accountEvidenceReference": grant.evidence_reference,
                 "planHash": plan_hash,
                 "plan": plan.model_dump(mode="json"),
                 "localQuota": local_quota,
@@ -514,7 +449,7 @@ async def _run(
     )
     result = {
         "model": model,
-        "qualification_authority": qualification_authority,
+        "qualification_authority": "verified_allowance",
         "qualification_checks": results,
         "quality_percent": scored.quality_percent,
         "planning_passed": results.get("planning") == "ok",

@@ -30,6 +30,7 @@ from app.provider_configuration.groq_repository import (
     GroqRepository,
     rate_scope,
 )
+from app.provider_configuration.owner_qualification import billing_blocked
 from app.self_build.policy import digest
 
 
@@ -70,8 +71,9 @@ def request_body(model):
 
 
 class GroqAcceptanceService:
-    def __init__(self, app):
+    def __init__(self, app, *, activation=None):
         self.app = app
+        self.activation = activation
         self.repository = GroqRepository(app)
         self.configuration = app.state.provider_configuration_service
         self.loaded_policy_digest = policy_digest()
@@ -80,6 +82,12 @@ class GroqAcceptanceService:
         self.configuration.authorize(actor, session)
         now = self.repository.now()
         evidence = plan.evidence
+        if evidence.account_id == GROQ_ONBOARDING_ACCOUNT:
+            raise DomainError(
+                "GROQ_ACCEPTANCE_APPROVAL_REQUIRED",
+                "Independently verified Groq account evidence is required.",
+                403,
+            )
         if (
             self.app.state.settings.verified_cloud_execution_allowed
             or session.get(SystemStateRow, 1).emergency_stop
@@ -104,6 +112,9 @@ class GroqAcceptanceService:
         row, configuration = existing
         if (
             configuration.integration != "groq"
+            or configuration.removed
+            or configuration.standing_route_disabled
+            or billing_blocked(session, row)
             or (
                 configuration.selected_model != evidence.model
                 and not (
@@ -162,26 +173,10 @@ class GroqAcceptanceService:
                 )
         return key
 
-    def _onboarding_fence(self, session, evidence, authorize):
-        if evidence.account_id != GROQ_ONBOARDING_ACCOUNT:
-            return
-        if (
-            authorize is None
-            or self.configuration.credential_vault is not None
-            or evidence.model != GROQ_REASONING_DIAGNOSTIC_MODEL
-            or authorize(session).get("confirmGroqFree") is not True
-        ):
-            raise DomainError(
-                "GROQ_ACCEPTANCE_APPROVAL_REQUIRED",
-                "The saved qualification confirmation is required.",
-                403,
-            )
-
-    def prepare(self, actor, body, *, onboarding_authorize=None):
+    def prepare(self, actor, body):
         now = self.repository.now()
         with self.app.state.task_leases._write() as session:
             self.configuration.authorize(actor, session)
-            self._onboarding_fence(session, body.account_evidence, onboarding_authorize)
             if self.loaded_policy_digest != policy_digest():
                 raise DomainError(
                     "GROQ_ACCEPTANCE_BINDING_CHANGED",
@@ -266,10 +261,9 @@ class GroqAcceptanceService:
                 )
             return runs
 
-    def approve(self, actor, identifier, expected_hash, *, onboarding_authorize=None):
+    def approve(self, actor, identifier, expected_hash):
         with self.repository.sessions() as session:
             _, view = self.repository.acceptance(session, identifier)
-            self._onboarding_fence(session, view.plan.evidence, onboarding_authorize)
             self._fence(session, actor, view.plan)
             if expected_hash != view.plan_hash:
                 raise DomainError(
@@ -317,7 +311,6 @@ class GroqAcceptanceService:
                 raise
         with self.app.state.task_leases._write() as session:
             row, current = self.repository.acceptance(session, identifier)
-            self._onboarding_fence(session, current.plan.evidence, onboarding_authorize)
             self._fence(session, actor, current.plan, approved=True)
             if current.plan_hash != expected_hash or current.status != "prepared":
                 raise DomainError(
@@ -348,6 +341,17 @@ class GroqAcceptanceService:
         return approved
 
     def _approved_fence(self, session, actor, view):
+        activation = (
+            self.app.state.provider_runtime_controls
+            if self.configuration.credential_vault is None
+            else self.activation
+        )
+        if activation is None or not activation.verified_cloud_requested:
+            raise DomainError(
+                "GROQ_ACCEPTANCE_DISABLED",
+                "Host activation is required for the Groq acceptance request.",
+                409,
+            )
         if (
             view.approved_actor_id != actor.actor_id
             or session.get(IdentityAgentRow, actor.actor_id).version != view.approved_actor_version
@@ -365,13 +369,10 @@ class GroqAcceptanceService:
             )
         return key
 
-    async def execute(
-        self, actor, identifier, expected_hash, *, client=None, onboarding_authorize=None
-    ):
+    async def execute(self, actor, identifier, expected_hash, *, client=None):
         with self.app.state.task_leases._write() as session:
             self.configuration.authorize(actor, session)
             row, view = self.repository.acceptance(session, identifier)
-            self._onboarding_fence(session, view.plan.evidence, onboarding_authorize)
             if view.plan_hash != expected_hash:
                 raise DomainError(
                     "GROQ_ACCEPTANCE_HASH_MISMATCH", "Exact request hash differs.", 409
@@ -407,7 +408,6 @@ class GroqAcceptanceService:
         try:
             async with asyncio.timeout(30):
                 with self.repository.sessions() as session:
-                    self._onboarding_fence(session, view.plan.evidence, onboarding_authorize)
                     self._approved_fence(session, actor, started)
                 request_started = perf_counter()
                 async with client.stream(

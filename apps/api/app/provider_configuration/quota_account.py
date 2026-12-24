@@ -172,6 +172,7 @@ def cloudflare_daily_neurons(body, observed):
         remaining=max(0, 10_000 - used),
         observed_at=observed,
         resets_at=reset,
+        valid_until=reset,
     )
 
 

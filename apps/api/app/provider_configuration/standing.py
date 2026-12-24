@@ -2,9 +2,8 @@
 
 from hashlib import sha256
 
-import httpx
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import and_, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.errors import DomainError
@@ -93,11 +92,7 @@ def qualification_grants(settings):
         raise ValueError("invalid native qualification allowance configuration") from None
     if len(grants) > 20 or len({item.provider for item in grants}) != len(grants):
         raise ValueError("qualification allowances require at most 20 unique provider names")
-    return {
-        name: grant
-        for name, grant in approved_grants(settings).items()
-        if grant.integration != "cloudflare"
-    } | {
+    return approved_grants(settings) | {
         grant.provider: grant
         for grant in grants
         if grant.integration in QUALIFICATION_SUPPORTED - {"groq"}
@@ -122,15 +117,6 @@ def fingerprint(grant):
 
 
 def make_adapter(state, grant, key, guard, *, screening=False, timeout=8, capabilities=None):
-    async def verify_workers_account():
-        from app.provider_configuration.cloudflare_onboarding import has_no_workers_subscriptions
-        from app.provider_configuration.metadata import _metadata_response
-
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=3) as client:
-            return await has_no_workers_subscriptions(
-                _metadata_response, client, grant.account_id, key
-            )
-
     return OpenAICompatibleProvider(
         name=grant.provider,
         base_url=compatible_endpoint(grant),
@@ -141,15 +127,16 @@ def make_adapter(state, grant, key, guard, *, screening=False, timeout=8, capabi
             ModelCapability(item)
             for item in (grant.capabilities if capabilities is None else capabilities)
         ),
-        execution_mode="free_only",
+        execution_mode=(
+            state.provider_runtime_controls.execution_mode
+            if screening
+            else state.settings.model_execution_mode
+        ),
         health_strategy=HealthCheckStrategy.CONFIGURATION,
         free_allowance=grant,
         free_capacity=FreeCapacityRepository(state.repository.session_factory),
         groq_capacity=state.groq_capacity,
         configuration_guard=guard,
-        account_preflight=verify_workers_account
-        if grant.integration == "cloudflare" and not screening
-        else None,
         strict_screening=screening or grant.integration == "openrouter",
         groq_low_reasoning=screening and grant.integration == "groq",
         screening_json_object=screening and grant.integration in {"gemini", "cohere"},
@@ -166,7 +153,11 @@ class StandingRoutes:
         self.qualification_grants = qualification_grants(snapshot.base_settings)
 
     def _bound(self, session, grant):
-        if not self.state.settings.verified_cloud_execution_allowed:
+        if (
+            not self.state.settings.verified_cloud_execution_allowed
+            or not self.state.provider_runtime_controls.verified_cloud_requested
+            or self.grants.get(grant.provider) != grant
+        ):
             return None
         current = self.service.repository.read(session, grant.provider)
         control = session.get(SystemStateRow, 1)
@@ -183,23 +174,12 @@ class StandingRoutes:
             or billing_blocked(session, row)
             or (
                 grant.integration == "cloudflare"
-                and profile.cloudflare_account_id != grant.account_id
+                and (profile.cloudflare_account_id or "").lower() != grant.account_id.lower()
             )
         ):
             return None
         payload = AuditEventRow.payload["payload"]
         authority = payload["routeAuthority"].as_string() == fingerprint(grant)
-        if grant.integration == "cloudflare":
-            authority = or_(
-                authority,
-                payload["qualificationResult"]["qualification_authority"].as_string()
-                == "provider_documented",
-                and_(
-                    payload["reason"].as_string() == "qualification_checks_failed",
-                    payload["inferenceResult"]["qualification_authority"].as_string()
-                    == "provider_documented",
-                ),
-            )
         event = session.scalar(
             select(AuditEventRow)
             .where(

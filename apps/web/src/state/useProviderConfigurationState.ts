@@ -62,6 +62,7 @@ export interface ProviderQuotaObservation {
   remaining?: number | null
   used?: number | null
   resets_at?: string | null
+  valid_until?: string | null
   observed_at?: string | null
 }
 export interface ProviderLiveTest {

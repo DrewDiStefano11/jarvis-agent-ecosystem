@@ -194,8 +194,14 @@ class ProviderConfigurationService:
         with self.app.state.task_leases._write() as session:
             self.authorize(actor, session)
             existing = self._current_revision(session, name, body.expected_revision)
-            resolve_change(body, name, existing)
+            change = resolve_change(body, name, existing)
             row, configuration = existing
+            if change.cloudflare_account_id != configuration.cloudflare_account_id:
+                raise DomainError(
+                    "MODEL_CLOUDFLARE_ACCOUNT_KEY_REQUIRED",
+                    "Enter the API token to verify a different Cloudflare account.",
+                    422,
+                )
             job = session.get(ProviderOnboardingRow, name, with_for_update=True)
             if (
                 job is None

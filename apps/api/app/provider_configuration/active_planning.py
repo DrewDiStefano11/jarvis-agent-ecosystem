@@ -21,6 +21,11 @@ async def test_active_planning_route(service, actor, name, revision, catalog, in
         return {"status": "blocked", "reason": "catalog_unavailable"}
 
     def verified_profile():
+        if not (
+            state.settings.verified_cloud_execution_allowed
+            and state.provider_runtime_controls.verified_cloud_requested
+        ):
+            return None
         with service.repository.sessions() as session:
             authorize(session)
             service.authorize(actor, session)
@@ -56,13 +61,14 @@ async def test_active_planning_route(service, actor, name, revision, catalog, in
         except DomainError:
             return False
 
+    output_cap = 256 if profile.allowance.integration == "cloudflare" else 512
     adapter = OpenAICompatibleProvider(
         name=registered.name,
         base_url=registered.base_url,
         api_key=registered.api_key,
         default_model=model,
         capabilities=registered.capabilities,
-        execution_mode="free_only",
+        execution_mode=registered.execution_mode,
         free_allowance=registered.free_allowance,
         free_capacity=registered.free_capacity,
         groq_capacity=registered.groq_capacity,
@@ -76,7 +82,7 @@ async def test_active_planning_route(service, actor, name, revision, catalog, in
     request = build_request(case, repetition=1, repair=False).model_copy(
         update={
             "model": model,
-            "max_output_tokens": 512,
+            "max_output_tokens": output_cap,
             "timeout_seconds": _TIMEOUT,
             "correlation_id": intent["test_id"],
         }
@@ -95,7 +101,7 @@ async def test_active_planning_route(service, actor, name, revision, catalog, in
     if (
         result.model != model
         or result.tool_requests
-        or (result.output_tokens is not None and result.output_tokens > 512)
+        or (result.output_tokens is not None and result.output_tokens > output_cap)
         or len(result.content) > 2048
     ):
         return {**details, "status": "failed", "reason": "malformed_provider_response"}

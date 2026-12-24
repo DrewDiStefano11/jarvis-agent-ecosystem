@@ -1,12 +1,8 @@
 """Owner consent for fixed, synthetic-only free-model scopes."""
 
-from datetime import UTC, datetime, timedelta
-from hashlib import sha256
-
 from sqlalchemy import select
 
 from app.db.models import AuditEventRow
-from app.models.ai_capacity import TyphoonManualAllowance
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL
 
 MODELS = {
@@ -66,39 +62,4 @@ def billing_blocked(session, row):
             .limit(1)
         )
         is not None
-    )
-
-
-def qualification_allowance(profile, key, proof, requested_at):
-    """Supply a conservative local cap; the provider still enforces its own allowance."""
-    if profile.integration != "typhoon":
-        return None
-    model = MODELS["typhoon"]
-    if profile.selected_model not in {"", model}:
-        return None
-    now = datetime.fromisoformat(requested_at).astimezone(UTC)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1)
-    return TyphoonManualAllowance(
-        provider=profile.provider_name,
-        integration="typhoon",
-        account_id="jarvis-local-qualification-typhoon",
-        shared_bucket="synthetic-screening",
-        models={model},
-        credential_env="JARVIS_PROTECTED_PROVIDER_KEY",
-        credential_fingerprint=sha256(key.get_secret_value().encode()).hexdigest(),
-        evidence_reference=(
-            f"jarvis:owner-qualification/{proof}"
-            if proof
-            else "https://docs.opentyphoon.ai/en/faq/"
-        ),
-        verified_at=now,
-        valid_until=end,
-        window_start=start,
-        resets_at=end,
-        remaining_requests=10,
-        nonbillable=True,
-        automatic_recharge=False,
-        credit_consumption=False,
-        billing_enabled=False,
     )

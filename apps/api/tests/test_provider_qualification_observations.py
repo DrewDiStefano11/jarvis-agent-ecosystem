@@ -26,7 +26,12 @@ async def test_workers_free_requires_complete_authenticated_empty_subscriptions(
         return status, {
             "success": True,
             "result": rows,
-            "result_info": {"page": 1, "next_page": next_page},
+            "result_info": {
+                "page": 1,
+                "count": len(rows),
+                "total_count": len(rows),
+                "next_page": next_page,
+            },
         }
 
     assert await has_no_workers_subscriptions(fetch, None, "a" * 32, None) is eligible
@@ -220,3 +225,81 @@ def test_new_qualification_routes_require_explicit_free_account_evidence(integra
     grant = qualification_grants(verified)[integration]
     assert compatible_endpoint(grant) == endpoint
     assert not approved_grants(verified)
+
+
+def test_gemini_request_quota_rolls_at_pacific_midnight_in_both_seasons():
+    from app.provider_configuration.quota_observations import gemini_daily_reset
+
+    assert gemini_daily_reset(datetime(2026, 7, 5, 6, 59, tzinfo=UTC)) == datetime(
+        2026, 7, 5, 7, tzinfo=UTC
+    )
+    assert gemini_daily_reset(datetime(2026, 12, 5, 7, 59, tzinfo=UTC)) == datetime(
+        2026, 12, 5, 8, tzinfo=UTC
+    )
+
+
+@pytest.mark.asyncio
+async def test_workers_preflight_rechecks_billing_after_successful_account_reads(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import httpx
+    from pydantic import SecretStr
+
+    from app.provider_configuration import cloudflare_onboarding, quota_account
+
+    account = "a" * 32
+    paid = False
+    calls = []
+    now = datetime(2026, 12, 23, 18, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def respond(request):
+        calls.append((request.method, request.url.path))
+        assert request.headers["Authorization"] == "Bearer workers-fixture"
+        if request.method == "POST":
+            assert request.url.path == "/client/v4/graphql"
+            assert json.loads(request.content)["variables"]["account"] == account
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "viewer": {
+                            "accounts": [
+                                {"aiInferenceAdaptiveGroups": [{"sum": {"totalNeurons": 121}}]}
+                            ]
+                        }
+                    }
+                },
+            )
+        assert request.url.path == f"/client/v4/accounts/{account}/subscriptions"
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": [{"id": "workers-paid"}] if paid else [],
+                "result_info": {"page": 1, "count": int(paid), "total_count": int(paid)},
+            },
+        )
+
+    monkeypatch.setattr(cloudflare_onboarding, "datetime", Clock)
+    monkeypatch.setattr(quota_account, "datetime", Clock)
+    monkeypatch.setattr(
+        cloudflare_onboarding,
+        "httpx",
+        SimpleNamespace(
+            AsyncClient=lambda **options: httpx.AsyncClient(
+                transport=httpx.MockTransport(respond), **options
+            ),
+            HTTPError=httpx.HTTPError,
+        ),
+    )
+    token = SecretStr("workers-fixture")
+    assert await cloudflare_onboarding.verify_workers_capacity(account, token, 5)
+    paid = True
+    assert not await cloudflare_onboarding.verify_workers_capacity(account, token, 4)
+    assert [method for method, _ in calls] == ["POST", "GET", "POST", "GET"]

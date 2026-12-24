@@ -209,7 +209,9 @@ def build_resources_deployment(
     service = ProviderConfigurationService(core, credential_vault=vault)
     # The native app is used only to construct services. Its HTTP/WS stack and
     # local actor setup are never mounted on the deployment.
-    acceptance = GroqAcceptanceService(core)
+    acceptance = GroqAcceptanceService(
+        core, activation=live_screening_controls if live_screening_enabled else None
+    )
     acceptance.configuration = service
     actor_id = configure_model_operator(core)
     token_digest = sha256(token.encode()).digest()

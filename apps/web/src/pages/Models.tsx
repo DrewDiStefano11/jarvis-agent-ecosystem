@@ -101,6 +101,7 @@ function stateAccent(state: string) {
 }
 
 const connectionErrors: Record<string, string> = {
+  MODEL_CLOUDFLARE_ACCOUNT_KEY_REQUIRED: 'Enter the API token to verify the new Cloudflare account.',
   MODEL_CLOUDFLARE_ACCOUNT_REQUIRED: 'Enter the Cloudflare Account ID from your Workers AI dashboard.',
   MODEL_CLOUDFLARE_ACCOUNT_AMBIGUOUS: 'This token can see multiple Cloudflare accounts. Enter the Account ID you want to use.',
   MODEL_CLOUDFLARE_WORKERS_AI_ACCESS: 'Check the Account ID and make sure the API token has Workers AI read access for that account.',
@@ -186,7 +187,8 @@ function quotaName(quota: ProviderQuotaObservation) {
 }
 
 function currentPercent(quota: ProviderQuotaObservation, now: number) {
-  if (!quota.limit || quota.remaining == null || (quota.resets_at && Date.parse(quota.resets_at) <= now)) return null
+  if (!quota.limit || quota.remaining == null || (quota.resets_at && Date.parse(quota.resets_at) <= now)
+    || (quota.valid_until && Date.parse(quota.valid_until) <= now)) return null
   if (quota.source === 'provider' && !quota.resets_at && quota.observed_at
     && ['second', 'minute', 'hour'].includes(quota.window)
     && now - Date.parse(quota.observed_at) >= (quota.window === 'second' ? 1000 : quota.window === 'minute' ? 60_000 : 3_600_000)) return null
@@ -322,7 +324,8 @@ export function Models() {
       form.reset()
       setOnboardIntegration('')
       setSelection('')
-      setMessage(integrations.find(item => item.id === integration)?.metadata_check === 'public_catalog'
+      setMessage(!apiKey && !confirmedModel ? 'Connection check scheduled. See the provider status for progress.'
+        : integrations.find(item => item.id === integration)?.metadata_check === 'public_catalog'
         && !integrations.find(item => item.id === integration)?.credential_test_supported
         ? 'Catalog checked and provider saved. See the provider status for key verification.'
         : confirmedModel ? 'Provider saved. Free-model qualification queued.' : 'Connection verified and provider saved.')

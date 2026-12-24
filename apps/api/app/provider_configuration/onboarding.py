@@ -75,14 +75,16 @@ def resolve_change(body, name, existing):
             "MODEL_CONFIGURATION_INTEGRATION_CHANGED", "Use the profile's saved integration.", 409
         )
     require_catalog(body.integration)
-    if body.api_key is None and not row.encrypted_credential:
+    if body.api_key is None and (configuration.removed or not row.encrypted_credential):
         _credential_required()
     if body.api_key is not None:
         fields.update(enabled=False, allowance=None, removed=False)
-    if body.cloudflare_account_id and body.integration == "cloudflare":
-        fields["cloudflare_account_id"] = body.cloudflare_account_id
         if configuration.removed:
             fields["standing_route_disabled"] = False
+    if body.cloudflare_account_id and body.integration == "cloudflare":
+        fields["cloudflare_account_id"] = body.cloudflare_account_id
+        if body.cloudflare_account_id != configuration.cloudflare_account_id:
+            fields.update(enabled=False, allowance=None)
     return SaveProviderProfile(
         **fields, api_key=body.api_key, expected_revision=body.expected_revision
     )
@@ -115,13 +117,15 @@ async def test_and_save_provider(service, actor, body):
             "Select the supported exact free model for this provider.",
             422,
         )
-    if body.api_key is None and not (confirmed_model and body.expected_revision):
-        _credential_required()
-    name = body.provider_name or body.integration.value
     if body.cloudflare_account_id and body.integration != "cloudflare":
         raise DomainError(
             "MODEL_CLOUDFLARE_ACCOUNT_UNEXPECTED", "Account ID is only used for Cloudflare.", 422
         )
+    if body.api_key is None and not body.expected_revision:
+        _credential_required()
+    if body.api_key is None and not confirmed_model:
+        return service.onboard(actor, body)
+    name = body.provider_name or body.integration.value
     if not supports_catalog(body.integration):
         raise DomainError(
             "MODEL_METADATA_UNSUPPORTED", "This integration requires advanced setup.", 409
@@ -134,6 +138,7 @@ async def test_and_save_provider(service, actor, body):
             resolve_change(body, name, existing)
 
     key = body.api_key
+    account = body.cloudflare_account_id
     if key is None:
         with service.repository.sessions() as session:
             service.authorize(actor, session)
@@ -146,6 +151,7 @@ async def test_and_save_provider(service, actor, body):
                     409,
                 )
             key = service.open_credential(row, profile)
+            account = account or profile.cloudflare_account_id
     if body.integration == "cloudflare":
         result = await probe_catalog(
             body.integration,
@@ -153,7 +159,7 @@ async def test_and_save_provider(service, actor, body):
             "",
             recheck,
             credential_test=True,
-            cloudflare_account_id=body.cloudflare_account_id,
+            cloudflare_account_id=account,
         )
     else:
         result = await probe_catalog(body.integration, key, "", recheck, credential_test=True)
@@ -287,6 +293,7 @@ def queue_discovery(
                     view.credential_fingerprint,
                     None,
                     catalog.quota_observations,
+                    account_id=catalog.cloudflare_account_id,
                 )
         if not request_inference:
             row.status = "checked"

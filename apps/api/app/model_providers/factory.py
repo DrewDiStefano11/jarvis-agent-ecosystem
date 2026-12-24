@@ -58,7 +58,11 @@ def build_provider_registry(
                 execution_mode=settings.model_execution_mode,
             )
         )
-    grants = settings.parsed_free_allowances()
+    grants = [
+        grant
+        for grant in settings.parsed_free_allowances()
+        if grant.integration != "openrouter" or settings.model_qualified_openrouter_byok_disabled
+    ]
     if grants and settings.verified_cloud_execution_allowed and sessions is not None:
         capacity = FreeCapacityRepository(sessions)
         capacity.configure([grant for grant in grants if grant.window_start is not None])
@@ -98,7 +102,7 @@ def build_provider_registry(
                         default_model=(model_assignments or {})
                         .get(grant.provider, {})
                         .get("", sorted(grant.models)[0]),
-                        execution_mode="free_only",
+                        execution_mode=settings.model_execution_mode,
                         health_strategy=HealthCheckStrategy.CONFIGURATION,
                         free_allowance=grant,
                         free_capacity=capacity,

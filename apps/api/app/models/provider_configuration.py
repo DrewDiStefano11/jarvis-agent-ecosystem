@@ -233,6 +233,7 @@ class ProviderQuotaObservation(BaseModel):
     used: float | None = Field(default=None, ge=0, le=10**15)
     resets_at: datetime | None = None
     observed_at: datetime | None = None
+    valid_until: datetime | None = None
     label: Literal["free", "rate_limit", "quest", "spending_cap", "telemetry"] = "free"
     request_weight: int = Field(default=1, ge=1, le=1000)
 
