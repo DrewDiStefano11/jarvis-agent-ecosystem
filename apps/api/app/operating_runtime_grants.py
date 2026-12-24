@@ -83,6 +83,7 @@ class OperatingRuntimeGrants:
                 "runtime.read",
                 "runtime.heartbeat",
                 "workspace.reserve",
+                *(("workspace.develop",) if approval.policy.standing_evidence_sha256 else ()),
                 *(("source.validate",) if approval.policy.source_validation is not None else ()),
                 *(
                     ("git.commit",)

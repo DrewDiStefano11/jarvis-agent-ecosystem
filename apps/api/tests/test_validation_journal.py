@@ -577,6 +577,26 @@ def native_delivery_bundle(journal):
     return app, effects, registration, capsule, snapshot.intent.plan
 
 
+def test_routine_deployment_waits_for_matching_native_detachment(native_delivery_bundle):
+    from app.routine_deployment import _require_settled
+
+    _, effects, registration, capsule, plan = native_delivery_bundle
+    for action in ("attach_media", "detach_media"):
+        intent = effects.prepare(registration, capsule, plan, action, "e" * 64, 65536)
+        effects.claim(intent)
+        with effects.service.repository.sessions() as session, pytest.raises(DomainError) as held:
+            _require_settled(session)
+        assert held.value.code == "ROUTINE_NATIVE_SETTLEMENT_REQUIRED"
+        effects.complete(intent, delivery_observation(intent))
+        with effects.service.repository.sessions() as session:
+            if action == "attach_media":
+                with pytest.raises(DomainError) as held:
+                    _require_settled(session)
+                assert held.value.code == "ROUTINE_NATIVE_SETTLEMENT_REQUIRED"
+            else:
+                _require_settled(session)
+
+
 def test_native_delivery_durable_claim_blocks_restart_replay(native_delivery_bundle):
     _, effects, registration, capsule, plan = native_delivery_bundle
     intent = effects.prepare(registration, capsule, plan, "attach_media", "e" * 64, 65536)

@@ -62,8 +62,10 @@ class DurableProcessSlots:
             self._refuse()
 
     def _state(self, session):
+        from app.routine_deployment import admission_closed
+
         state = session.get(SystemStateRow, 1)
-        if state is None or state.emergency_stop:
+        if state is None or state.emergency_stop or admission_closed(session):
             self._refuse()
 
     def _rows(self, session):
@@ -228,7 +230,10 @@ class DurableProcessSlots:
             row.response_body = {"phase": "settled", "slot": row.response_body["slot"]}
             row.response_status = 202
 
+    def occupied_in_session(self, session, now):
+        return sum(self._held(row, now) for row in self._rows(session))
+
     def occupied(self, now):
         with self.sessions() as session:
             self._state(session)
-            return sum(self._held(row, now) for row in self._rows(session))
+            return self.occupied_in_session(session, now)

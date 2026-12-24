@@ -10,7 +10,7 @@ from app.models.operational_authorization import (
     RuntimeGrantIntent,
 )
 from app.operating_source_validation import require_source_scope
-from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny
+from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny, policy_issuer
 from app.self_build.policy import digest
 
 COMMIT_DECISION = "self_build.commit_execution.policy_approved"
@@ -42,7 +42,7 @@ def history(session, event, row, plan, command_id):
             or event.actor != DECISION_ISSUER
             or event.task_id != row.task_id
             or origin.event_type != POLICY_APPROVED
-            or origin.actor != approved.approved_by
+            or origin.actor != policy_issuer(approved)
             or origin.task_id != approved.policy.task_id
             or event.event_session_id != origin.event_session_id
             or event.sequence_number <= origin.sequence_number
@@ -133,6 +133,19 @@ def approve(service, actor, workspace_id, request):
             ):
                 deny("OPERATING_NATIVE_COMMIT_PLAN_CHANGED")
             _scope(approved, plan)
+            if approved.policy.standing_evidence_sha256 is not None:
+                from app.routine_changes import Risk, classify_proposal
+
+                proposal = service.preparation.source_record(
+                    actor, workspace_id, plan.preparation.plan.source_edit_record_id
+                )
+                if (
+                    classify_proposal(
+                        proposal.plan, approved.policy.source_validation.allowed_paths
+                    )
+                    == Risk.HIGH
+                ):
+                    deny("STANDING_SOURCE_REVIEW_REQUIRED")
             expires = min(
                 approved.policy.expires_at,
                 now + timedelta(seconds=approved.policy.native_commit_lifetime_seconds),

@@ -33,9 +33,23 @@ class VerifierTrust(Contract):
     reader_script_sha256: Digest
     powershell_sha256: Digest
     approved_artifacts: ArtifactMeasurement
+    standing: "StandingDevelopment | None" = None
+
+    @model_serializer(mode="wrap")
+    def preserve_existing_trust(self, handler):
+        value = handler(self)
+        if self.standing is None:
+            value.pop("standing", None)
+        return value
 
     @model_validator(mode="after")
     def require_separate_verifier(self):
+        if self.standing is not None and (
+            self.standing.reviewer_public_key == self.public_key
+            or self.standing.runtime_actor_id in {self.verifier_id, self.staging_principal_id}
+            or self.standing.sponsor_id == self.verifier_id
+        ):
+            raise ValueError("standing actors must be independent of artifact custodians")
         if self.verifier_id == self.staging_principal_id:
             raise ValueError("the verifier and stager must be distinct")
         return self
@@ -93,6 +107,11 @@ class SourceValidationLimits(Contract):
             "apps/api/app/core/",
             "apps/api/app/db/",
             "apps/api/app/identity/",
+            "docs/operating-release-acceptance.md",
+            "docs/code-review-checklist.md",
+            "docs/routine-operation.md",
+            "apps/api/app/routine_",
+            "apps/api/app/source_mutation/",
             "apps/api/app/operating_",
             "apps/api/app/operational_",
             "apps/api/app/installed_artifact_verifier",
@@ -125,6 +144,87 @@ class SourceValidationLimits(Contract):
         return checked
 
 
+class StandingDevelopment(Contract):
+    """Protected startup authority. A worker cannot submit or expand this scope."""
+
+    sponsor_id: Identifier
+    reviewer_public_key: PublicKey
+    runtime_actor_id: Identifier
+    repository_id: Identifier
+    repository_policy_digest: Digest
+    base_sha: Commit
+    integration_scope_sha256: Digest | None = None
+    deployment_scope_sha256: Digest | None = None
+    coding_profiles: tuple[Digest, ...] = Field(min_length=1, max_length=8)
+    runtime_grants: RuntimeGrantLimits
+    source_validation: SourceValidationLimits
+    hyper_v: OperatingHyperVLimits | None = None
+    native_commit_lifetime_seconds: int | None = Field(default=None, ge=1, le=3600, strict=True)
+    draft_publication: OperatingDraftLimits | None = None
+
+    @model_validator(mode="after")
+    def narrow_scope(self):
+        from app.routine_changes import routine_path
+
+        draft = self.draft_publication
+        if (
+            self.sponsor_id == self.runtime_actor_id
+            or (self.integration_scope_sha256 is not None and draft is None)
+            or (self.deployment_scope_sha256 is not None and self.integration_scope_sha256 is None)
+            or len(set(self.coding_profiles)) != len(self.coding_profiles)
+            or not all(routine_path(path) for path in self.source_validation.allowed_paths)
+            or (
+                draft is not None
+                and (
+                    self.native_commit_lifetime_seconds is None
+                    or draft.base_branch != "main"
+                    or draft.branch_prefix != "codex/jarvis-"
+                )
+            )
+        ):
+            raise ValueError("invalid standing development scope")
+        return self
+
+
+class StandingIntent(WorkspaceIntent):
+    expected_plan_hash: Digest
+    worker_id: Identifier
+    lease_token: str = Field(min_length=1, max_length=200, repr=False)
+
+
+VerifierTrust.model_rebuild()
+
+
+class MachineInstallationTrust(Contract):
+    """Public pins from a protected installation. No user SID or interactive exchange."""
+
+    mode: Literal["installed-controller-v1"]
+    key_id: Identifier
+    public_key: PublicKey
+    reader_script_sha256: Digest
+    powershell_sha256: Digest
+    approved_artifacts: ArtifactMeasurement
+    standing: StandingDevelopment
+    activation_digest: Digest | None = None
+
+    @property
+    def verifier_id(self):
+        return self.mode
+
+    @model_validator(mode="after")
+    def scoped_installation(self):
+        if self.standing.reviewer_public_key == self.public_key:
+            raise ValueError("review and installation require distinct signing keys")
+        if self.mode in {self.standing.runtime_actor_id, self.standing.sponsor_id}:
+            raise ValueError("reserved installation identity")
+        if (self.standing.hyper_v is None) != (self.activation_digest is None):
+            raise ValueError("Hyper-V requires an independently enrolled activation profile")
+        return self
+
+
+InstallationTrust = MachineInstallationTrust | VerifierTrust
+
+
 class OperatingPolicy(Contract):
     schema_version: Literal["1.0"] = "1.0"
     operation: Literal["workspace.reserve"] = "workspace.reserve"
@@ -135,6 +235,7 @@ class OperatingPolicy(Contract):
     base_sha: Commit
     # The immutable native run specification includes any selected model.
     run_spec_sha256: Digest
+    standing_evidence_sha256: Digest | None = None
     additional_targets: tuple[WorkspaceTarget, ...] = Field(default=(), max_length=7)
     runtime_grants: RuntimeGrantLimits | None = None
     source_validation: SourceValidationLimits | None = None
@@ -166,6 +267,8 @@ class OperatingPolicy(Contract):
     @model_serializer(mode="wrap")
     def preserve_single_task_policy_identity(self, handler):
         payload = handler(self)
+        if self.standing_evidence_sha256 is None:
+            payload.pop("standing_evidence_sha256", None)
         if not self.additional_targets:
             payload.pop("additional_targets", None)
         if self.runtime_grants is None:
@@ -252,6 +355,7 @@ RuntimeGrantUse = Literal[
     "runtime.read",
     "runtime.heartbeat",
     "workspace.reserve",
+    "workspace.develop",
     "source.validate",
     "git.commit",
     "github.draft",
@@ -273,7 +377,7 @@ class RuntimeGrantPlan(Contract):
     worker_id: Identifier
     lease_attempt: int = Field(ge=1, strict=True)
     lease_sha256: Digest
-    uses: tuple[RuntimeGrantUse, ...] = Field(min_length=3, max_length=6)
+    uses: tuple[RuntimeGrantUse, ...] = Field(min_length=3, max_length=7)
     lifetime_seconds: int = Field(ge=1, le=300, strict=True)
     maximum_renewals: int = Field(ge=0, le=16, strict=True)
 

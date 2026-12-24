@@ -8,7 +8,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.agent_runtime.authorization import RuntimeActorContext, ScopedRuntimeEvidenceActor
+from app.agent_runtime.authorization import ScopedRuntimeEvidenceActor
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow
@@ -23,6 +23,7 @@ from app.models.git_commit_authorization import (
     CommitSelection,
     PreparedCommitRecord,
 )
+from app.operating_development import decision_sponsor
 from app.self_build import native_artifacts as artifact_policy
 from app.self_build.change_verifier import ChangeVerifier
 from app.self_build.commit_planner import PREPARATION_POLICY_DIGEST, propose_commit
@@ -226,9 +227,7 @@ class CommitPreparationService:
             valid = False
         if not valid:
             fail("GIT_COMMIT_INSPECTION_APPROVAL_REQUIRED", 403)
-        self.operator(
-            RuntimeActorContext(actor_id=event.actor, stable_key="persisted-operator"), row, session
-        )
+        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
 
     def approval(self, actor, row, plan, request, session):
         if request.expected_plan_hash != plan.plan_hash:
@@ -250,9 +249,7 @@ class CommitPreparationService:
             valid = False
         if not valid:
             fail("GIT_COMMIT_APPROVAL_REQUIRED", 403)
-        self.operator(
-            RuntimeActorContext(actor_id=event.actor, stable_key="persisted-operator"), row, session
-        )
+        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
 
     def measured(self, actor, workspace_id, body, callback=None, *, request=None):
         inspection_plan = self.inspection_plan(actor, workspace_id, body)

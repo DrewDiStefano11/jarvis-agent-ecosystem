@@ -252,6 +252,18 @@ class PublicationService:
                 original_state(history.original.plan), boundary="publication"
             )
             require_source_scope(policy.policy.source_validation, source)
+            if policy.policy.standing_evidence_sha256 is not None:
+                from app.routine_changes import Risk, classify_proposal
+
+                preparation = history.current.plan.preparation.plan
+                proposal = self.native.preparation.source_record(
+                    actor, plan.workspace_id, preparation.source_edit_record_id
+                )
+                if (
+                    classify_proposal(proposal.plan, policy.policy.source_validation.allowed_paths)
+                    == Risk.HIGH
+                ):
+                    fail("STANDING_SOURCE_REVIEW_REQUIRED")
             return persist(self, actor, plan, request, guard)
 
         return self._measure_approval(actor, plan, approve_measured, request=request)

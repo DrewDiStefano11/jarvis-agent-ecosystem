@@ -218,11 +218,18 @@ def _git_sha(repository: Path) -> str | None:
 def build_process_registry(config: SupervisorConfig) -> list[ProcessDefinition]:
     vite = config.web_directory / "node_modules" / "vite" / "bin" / "vite.js"
     node = str(config.node_executable) if config.node_executable else "node"
+    measured = config.environment.get("JARVIS_SUPERVISOR_IMMUTABLE_STARTUP") == "1"
+    python_options = ("-E", "-s", "-B", "-X", "utf8") if measured else ()
+    node_options = ("--no-global-search-paths",) if measured else ()
+    # The runtime supervisor already holds the OS singleton and uses a strict
+    # preview port. Keep Vite's generated config and lock out of the startup tree.
+    vite_options = ("--configLoader", "native", "--bypass-lock") if measured else ()
     return [
         ProcessDefinition(
             name="api",
             argv=(
                 str(config.python_executable),
+                *python_options,
                 "-m",
                 "app.runtime_supervisor.api_child",
                 "--host",
@@ -240,8 +247,10 @@ def build_process_registry(config: SupervisorConfig) -> list[ProcessDefinition]:
             name="web",
             argv=(
                 node,
+                *node_options,
                 str(vite),
                 "preview",
+                *vite_options,
                 "--host",
                 config.web_host,
                 "--port",
@@ -255,7 +264,7 @@ def build_process_registry(config: SupervisorConfig) -> list[ProcessDefinition]:
         ),
         ProcessDefinition(
             name="autonomous_worker",
-            argv=(str(config.python_executable), "-m", "app.autonomous_worker"),
+            argv=(str(config.python_executable), *python_options, "-m", "app.autonomous_worker"),
             cwd=config.api_directory,
             enabled=config.worker_enabled,
             required=False,

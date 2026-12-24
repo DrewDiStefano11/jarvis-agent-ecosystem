@@ -17,7 +17,7 @@ from app.core.errors import DomainError
 from app.development_agent.native_validation import configure_commit_validation
 from app.development_validation.evidence import ReceiptVerifier
 from app.models.development_validation import Contract, Digest
-from app.models.operational_authorization import VerifierTrust
+from app.models.operational_authorization import InstallationTrust
 from app.models.validation_execution import Identifier
 from app.self_build.git_image import pinned_image
 from app.self_build.policy import RepositoryPolicy
@@ -49,7 +49,7 @@ class ProtectedRuntimeProfile(Contract):
     git_sha256: Digest
     collector_id: Identifier
     receipt_key_id: Identifier
-    operating_verifier_trust: VerifierTrust | None = None
+    operating_verifier_trust: InstallationTrust | None = None
 
 
 class MaintenanceProfile(ProtectedRuntimeProfile):
@@ -76,7 +76,7 @@ def reopen_protected_maintenance(claim):
 
 
 @contextmanager
-def _configured_profile():
+def _configured_profile(*, routine=False):
     if os.name != "nt" or not sys.flags.isolated:
         refuse()
     root = Path(os.environ.get(ROOT_ENV, ""))
@@ -84,7 +84,7 @@ def _configured_profile():
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         refuse()
     _require_local_path(root)
-    name = f"controller-maintenance-{digest}.json"
+    name = f"controller-{'installation' if routine else 'maintenance'}-{digest}.json"
     with ExitStack() as stack:
         try:
             directory = open_directory(stack, root, internal=True)
@@ -94,7 +94,8 @@ def _configured_profile():
             raw = read_bytes(fd, 65536)
             if sha256(raw).hexdigest() != digest:
                 refuse()
-            profile = MaintenanceProfile.model_validate(
+            profile_type = ProtectedRuntimeProfile if routine else MaintenanceProfile
+            profile = profile_type.model_validate(
                 json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
             )
         except (OSError, ValueError, RecursionError, DomainError):
@@ -179,7 +180,7 @@ def open_protected_controller(*, claim=None):
 
 
 @contextmanager
-def _open_protected_journal(profile, *, authority_check):
+def open_protected_runtime(profile, *, authority_check):
     if (
         os.name != "nt"
         or not sys.flags.isolated
@@ -202,6 +203,18 @@ def _open_protected_journal(profile, *, authority_check):
         private_acl(database, profile.database_owner)
         app = _open_runtime(profile)
         stack.callback(app.state.engine.dispose)
+        trust = profile.operating_verifier_trust
+        if trust is not None and trust.standing is not None:
+            auth = app.state.operating_authorization
+            auth.runtime_installation = (trust, authority_check)
+            stack.callback(setattr, auth, "runtime_installation", None)
+        authority_check()
+        yield app
+
+
+@contextmanager
+def _open_protected_journal(profile, *, authority_check):
+    with open_protected_runtime(profile, authority_check=authority_check) as app:
         key = WindowsCollectorKey()()
         if type(key) is not bytes or len(key) != 32 or not any(key):
             refuse()

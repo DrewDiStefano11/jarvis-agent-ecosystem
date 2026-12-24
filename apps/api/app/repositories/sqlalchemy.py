@@ -1403,6 +1403,17 @@ class SqlAlchemyRepository:
             with UnitOfWork(self.session_factory) as uow:
                 assert uow.session is not None
                 session = uow.session
+                from app.routine_deployment import admission_closed
+
+                if session.bind and session.bind.dialect.name == "sqlite":
+                    session.execute(text("BEGIN IMMEDIATE"))
+                session.get(SystemStateRow, 1, with_for_update=True)
+                if admission_closed(session):
+                    raise DomainError(
+                        "ROUTINE_MAINTENANCE_ACTIVE",
+                        "A service maintenance window is active.",
+                        409,
+                    )
                 session.execute(delete(TaskAgentRow))
                 session.execute(delete(TaskDependencyRow))
                 session.execute(delete(TaskBlockerRow))

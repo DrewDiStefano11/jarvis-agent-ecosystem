@@ -17,6 +17,7 @@ from app.models.operational_authorization import (
     ApprovedOperatingPolicy,
     ArtifactMeasurement,
     ArtifactReadback,
+    MachineInstallationTrust,
     SignedArtifactReadback,
     VerifierTrust,
 )
@@ -50,22 +51,19 @@ def sign_windows_report(approval, trust, report, key, *, now):
     """The caller is the enrolled verifier process, not an upload endpoint."""
     report = WindowsReport.model_validate(report)
     result = InstalledResult.model_validate(report.result)
-    measurement = ArtifactMeasurement(
-        release=result.Release,
-        host_id=sha256(report.machine_guid.strip().lower().encode("ascii")).hexdigest(),
-        enrollment_sha256=result.EnrollmentSha256,
-        controller_manifest_sha256=result.ControllerManifestSha256,
-        controller_files=result.ControllerFilesVerified,
-        guest_template_sha256=result.InertGuestTemplateSha256,
-        guest_template_bytes=result.InertGuestTemplateBytes,
-        # The pinned reader returns this action only after protected ACL checks.
-        protected_acl=True,
-    )
-    if (
+    measurement = _measurement(report, result)
+    if isinstance(trust, MachineInstallationTrust):
+        if approval.policy.standing_evidence_sha256 is None:
+            raise ValueError("installation measurements are restricted to standing work")
+        require_installed_measurement(trust, report, now=now)
+    elif (
         result.Action != "IndependentInstalledArtifactReadback"
         or report.sid != trust.verifier_id
         or report.sid == trust.staging_principal_id
-        or trust.verifier_id in {approval.approved_by, approval.policy.runtime_actor_id}
+    ):
+        raise ValueError("readback does not match the independently enrolled verifier and policy")
+    if (
+        trust.verifier_id in {approval.approved_by, approval.policy.runtime_actor_id}
         or key.public_key().public_bytes_raw().hex() != trust.public_key
         or digest(trust.model_dump(mode="json")) != approval.policy.verifier_trust_sha256
         or digest(approval.policy.model_dump(mode="json")) != approval.policy_sha256
@@ -90,6 +88,32 @@ def sign_windows_report(approval, trust, report, key, *, now):
     return SignedArtifactReadback(
         readback=readback, signature=key.sign(readback_message(readback)).hex()
     )
+
+
+def _measurement(report, result):
+    return ArtifactMeasurement(
+        release=result.Release,
+        host_id=sha256(report.machine_guid.strip().lower().encode("ascii")).hexdigest(),
+        enrollment_sha256=result.EnrollmentSha256,
+        controller_manifest_sha256=result.ControllerManifestSha256,
+        controller_files=result.ControllerFilesVerified,
+        guest_template_sha256=result.InertGuestTemplateSha256,
+        guest_template_bytes=result.InertGuestTemplateBytes,
+        # The pinned reader returns this action only after protected ACL checks.
+        protected_acl=True,
+    )
+
+
+def require_installed_measurement(trust, report, *, now):
+    report = WindowsReport.model_validate(report)
+    result = InstalledResult.model_validate(report.result)
+    if (
+        not isinstance(trust, MachineInstallationTrust)
+        or result.Action != "AutomatedInstalledArtifactReadback"
+        or _measurement(report, result) != trust.approved_artifacts
+        or not now - timedelta(minutes=5) <= result.ObservedAtUtc <= now
+    ):
+        raise ValueError("protected installation validation failed")
 
 
 def _bounded(path, limit):

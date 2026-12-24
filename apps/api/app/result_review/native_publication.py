@@ -196,10 +196,12 @@ class NativePublicationReviewService:
             dict(task=row.task_id, workspace=row.id, command=queue.refs["command_id"])
         ):
             fail()
+        from app.operating_draft_publication import DRAFT_DECISION, require_retained_owner
+
         approval = session.get(AuditEventRow, queue.refs["approval_id"])
         if (
             approval is None
-            or approval.event_type != "github.publication.approved"
+            or approval.event_type not in ("github.publication.approved", DRAFT_DECISION)
             or approval.task_id != row.task_id
             or approval.actor == row.actor_id
             or approval.payload["payload"]["plan"] != current.plan.model_dump(mode="json")
@@ -207,6 +209,20 @@ class NativePublicationReviewService:
             or current.plan.attempt_id != queue.attempt_id
         ):
             fail()
+        if approval.event_type == DRAFT_DECISION:
+            if queue.queued_by != approval.actor:
+                fail()
+            # Only compare immutable provenance. The authenticated operator
+            # above retains sole authority to decide this result review.
+            require_retained_owner(
+                self,
+                session,
+                approval,
+                queue.actor_id,
+                row,
+                current.plan,
+                SimpleNamespace(**queue.refs),
+            )
         aggregate = self.runtime._load_current(row.runtime_run_id)
         snapshot = aggregate.snapshot
         if receipt is not None:

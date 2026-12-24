@@ -122,26 +122,23 @@ def collect(reader: GitHubReader, number: int, approved_base_sha: str, *, publis
     try:
         initial = reader.pull_request(number)
         head = verify(initial)
+        rules = reader.rules()
         protection_known = True
-        protected_base = None
         try:
             protection = reader.protection()
         except DomainError as error:
             if error.code not in {"GITHUB_RESOURCE_UNAVAILABLE", "GITHUB_ACCESS_DENIED"}:
                 raise
-            # A 404 alone proves nothing. A ruleset can set the protected flag
-            # even when there are no classic rules. Require positive evidence
-            # from both APIs in that case. A denial never implies absence.
             protection = {}
             protection_known = False
-            if error.code == "GITHUB_RESOURCE_UNAVAILABLE":
-                base = reader.base_details()
-                protection_known = base["protected"] is False
-                if base["protected"] is True and base["sha"] == approved_base_sha:
-                    protected_base = base["sha"]
-        rules = reader.rules()
-        if protected_base and rules:
-            protection_known = reader.confirms_no_classic_rules(protected_base)
+            # The error alone says nothing about classic protection. Use the
+            # authenticated base read and require active rules for a protected base.
+            base = reader.base_details()
+            if base["sha"] == approved_base_sha:
+                if base["protected"]:
+                    protection_known = bool(rules) and base.get("classic_disabled") is True
+                else:
+                    protection_known = not rules and error.code == "GITHUB_RESOURCE_UNAVAILABLE"
         required, approvals, policy_blockers = required_policy(protection, rules)
         approvals = max(approvals, reader.target.minimum_approvals)
         required = required + tuple(
