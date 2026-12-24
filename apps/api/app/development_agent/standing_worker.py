@@ -202,6 +202,7 @@ def _queue_commit(worker, actor, workspace_id, authority, dispatch_id, monitor, 
             command_id=command_id,
             expected_native_plan_hash=plan.plan_hash,
         ),
+        standing_plan_sha256=monitor.grant.record.plan_sha256,
     )
     execution = ExecuteNativeCommit(
         **body.model_dump(),

@@ -306,6 +306,7 @@ def test_scheduled_worker_edits_and_prepares_exact_commit_without_operator(nativ
 def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(native, monkeypatch):
     import httpx
 
+    from app.development_agent import standing_worker
     from app.development_agent.native_queue import QUEUED
     from app.development_agent.native_validation import configure_commit_validation
     from app.development_validation.evidence import ReceiptVerifier
@@ -315,6 +316,33 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
 
     c = native
     permission(c, "self_build.git.commit.create", "commit_create")
+    native_commit = c.app.state.self_build_native_commit_service
+    measured = native_commit.measured
+    queue_commit = standing_worker._queue_commit
+    renewed = []
+
+    def queue_with_renewal(
+        worker, actor, workspace_id, authority, dispatch_id, monitor, preparation
+    ):
+        def measure(actor, workspace_id, body, callback=None, *, request=None):
+            if callback is not None and request is not None:
+                original = callback
+
+                def callback(*args):
+                    if monitor.current.grant_id == request.grant_id:
+                        monitor.renew()
+                    assert monitor.current.grant_id != request.grant_id
+                    renewed.append(True)
+                    return original(*args)
+
+            return measured(actor, workspace_id, body, callback, request=request)
+
+        monkeypatch.setattr(native_commit, "measured", measure)
+        return queue_commit(
+            worker, actor, workspace_id, authority, dispatch_id, monitor, preparation
+        )
+
+    monkeypatch.setattr(standing_worker, "_queue_commit", queue_with_renewal)
     calls = []
     import re
     from types import SimpleNamespace
@@ -374,6 +402,7 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
             assert (c.target / DOC).read_bytes() == b"Original description\n"
             assert await worker.run_once(c.use.worker_id, c.worker) is None
             assert (c.target / DOC).read_bytes() == b"Revised description\n"
+            assert renewed == [True]
             with c.app.state.repository.session_factory() as session:
                 rows = session.scalars(
                     select(AuditEventRow).where(
