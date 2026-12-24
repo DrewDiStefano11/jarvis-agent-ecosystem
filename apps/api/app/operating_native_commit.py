@@ -112,7 +112,7 @@ def require_live(service, session, event, actor, row, plan, request):
     )
 
 
-def approve(service, actor, workspace_id, request):
+def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None):
     authorization = service.app.state.operating_authorization
     grants = service.app.state.operating_runtime_grants
 
@@ -122,7 +122,13 @@ def approve(service, actor, workspace_id, request):
                 actor, workspace_id, session, request=request
             )
             service.permission(actor, row, session)
-            grant, _ = grants.require(session, actor, request, request.grant_id, "git.commit")
+            if standing_plan_sha256 is None:
+                grant, _ = grants.require(session, actor, request, request.grant_id, "git.commit")
+            else:
+                # The standing worker can renew its grant during native measurement.
+                grant = grants.require_current_plan(
+                    session, actor, request, standing_plan_sha256, "git.commit"
+                )
             now = datetime.now(UTC)
             approved, _ = authorization.current(session, request.policy_id, now)
             _sponsor(service, session, row, approved.approved_by)

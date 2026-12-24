@@ -14,6 +14,11 @@ Start the exact native run under its existing bootstrap authority and bind it to
 
 The worker cannot mint generic RBAC permissions through this path. The service writes an append-only, hash-bound grant chain with a transactional outbox event in the same SQLite write. No lease token is stored in the grant ledger. A later consumer checks current policy, trust and readback, worker and attempt, explicit permission denials, lease, expiry and stop again before accepting a grant. Administrative actions and arbitrary workspace tools are outside the grant surface.
 
+If the installed standing worker renews a grant during native commit measurement,
+the approval write resolves the latest live grant for the original immutable
+grant plan. This preserves the same attempt, lease and policy binding. The
+operator-facing approval route still requires the latest exact grant ID.
+
 ## Migration and rollback
 
 This slice adds typed endpoints and audit event payloads on the existing schema. Run the existing migration and restart checks on a disposable clone of the target database first. Existing human approvals and native leases continue through their current routes. Keep current production and the previous installed-artifact readback requirement in place until separate activation approval.
