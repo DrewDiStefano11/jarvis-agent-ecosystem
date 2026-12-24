@@ -325,6 +325,25 @@ def test_separate_activation_still_requires_credential(capacity, monkeypatch):
     assert len(build_provider_registry(settings, capacity.sessions).list()) == 1
 
 
+@pytest.mark.parametrize("byok_disabled", [False, True])
+def test_openrouter_registry_requires_verified_byok_disabled(capacity, monkeypatch, byok_disabled):
+    grant = allowance(provider="openrouter", integration="openrouter", models={"vendor/model:free"})
+    monkeypatch.setenv(grant.credential_env, "test-key")
+    settings = Settings(
+        _env_file=None,
+        JARVIS_MODEL_EXECUTION_MODE="free_only",
+        JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True,
+        JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED=byok_disabled,
+        JARVIS_MODEL_FREE_ALLOWANCES_JSON=json.dumps([grant.model_dump(mode="json")]),
+    )
+    routes = build_provider_registry(settings, capacity.sessions).list()
+    assert [route.name for route in routes] == (["openrouter"] if byok_disabled else [])
+    if routes:
+        payload = routes[0].completion_payload(ModelExecutionRequest(prompt="fixture"))
+        assert payload["provider"]["max_price"] == {"prompt": 0, "completion": 0, "request": 0}
+        assert payload["provider"]["allow_fallbacks"] is False
+
+
 @pytest.mark.parametrize("leak", ["content", "header", "model"])
 async def test_hosted_completion_rejects_credential_echo_and_unverified_model(capacity, leak):
     grant = allowance()
@@ -487,7 +506,17 @@ def test_shared_evidence_must_agree(capacity):
 
 
 @pytest.mark.parametrize("integration", ["gemini", "groq", "openrouter", "cloudflare"])
-async def test_compatible_free_integrations_complete_mock_requests(capacity, integration):
+async def test_compatible_free_integrations_complete_mock_requests(
+    capacity, integration, monkeypatch
+):
+    from app.provider_configuration import cloudflare_onboarding
+
+    async def workers_capacity(account, key, required_requests):
+        assert account == "a" * 32 and key.get_secret_value() == "test-key"
+        assert required_requests == 1
+        return True
+
+    monkeypatch.setattr(cloudflare_onboarding, "verify_workers_capacity", workers_capacity)
     grant = allowance(
         integration=integration,
         account_id="a" * 32 if integration == "cloudflare" else "verified-account",
@@ -495,7 +524,7 @@ async def test_compatible_free_integrations_complete_mock_requests(capacity, int
     )
     capacity.configure([grant])
     adapter = provider(grant, capacity, completion)
-    response = await adapter.execute(ModelExecutionRequest(prompt="test"))
+    response = await adapter.execute(ModelExecutionRequest(prompt="test", max_output_tokens=256))
     assert response.content == "answer"
     assert capacity.snapshot()[0]["remaining_requests"] == 4
     await adapter._client.aclose()

@@ -8,7 +8,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import Settings
 from app.core.errors import DomainError
 from app.db.models import SystemStateRow
+from app.provider_configuration.owner_qualification import billing_blocked
 from app.provider_configuration.repository import ProviderConfigurationRepository
+from app.provider_configuration.standing import approved_grants
+from app.provider_configuration.standing import names as standing_names
 
 
 class ProviderConfigurationSnapshot:
@@ -19,6 +22,7 @@ class ProviderConfigurationSnapshot:
         self.versions = {}
         self.errors = {}
         self.available = True
+        self.standing_names = standing_names(settings)
         grants = {grant.provider: grant for grant in settings.parsed_free_allowances()}
         try:
             with sessions() as session:
@@ -39,35 +43,47 @@ class ProviderConfigurationSnapshot:
                         grants[name] = configuration.allowance
         except SQLAlchemyError:
             self.available = False
+        for name in self.standing_names:
+            grants.pop(name, None)
+        grants.update(approved_grants(settings))
         self.grants = list(grants.values())
+
+    def _current(self, name, stored):
+        if stored is None:
+            return name not in self.versions
+        row, configuration = stored
+        return configuration.enabled and self.versions.get(name) == (
+            row.revision,
+            row.private_digest,
+        )
 
     def current(self, name):
         if not self.available:
             return False
         try:
             with self.repository.sessions() as session:
-                result = self.repository.read(session, name)
-                if result is None:
-                    return name not in self.versions
-                row, configuration = result
-                return configuration.enabled and self.versions.get(name) == (
-                    row.revision,
-                    row.private_digest,
-                )
+                return self._current(name, self.repository.read(session, name))
         except (DomainError, SQLAlchemyError):
             return False
 
     def live(self, name):
-        if not self.current(name):
+        if not self.available:
             return False
         try:
             with self.repository.sessions() as session:
                 control = session.get(SystemStateRow, 1)
-                return control is not None and not control.emergency_stop
-        except SQLAlchemyError:
+                if control is None or control.emergency_stop:
+                    return False
+                stored = self.repository.read(session, name)
+                return self._current(name, stored) and (
+                    stored is None or not billing_blocked(session, stored[0])
+                )
+        except (DomainError, SQLAlchemyError):
             return False
 
     def resolve(self, grant):
+        if grant.provider in self.standing_names:
+            return None
         if grant.provider not in self.versions:
             return os.environ.get(grant.credential_env)
         if not self.current(grant.provider):

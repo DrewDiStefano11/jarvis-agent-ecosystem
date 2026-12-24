@@ -1,5 +1,155 @@
 # Hosted provider configuration
 
+## Add a provider
+
+In **Resources → Provider management**, select a provider, enter its API key,
+and select **Test & Save**. Cloudflare also accepts a Workers AI Account ID in
+the same form. Leave it blank when the token can list exactly one account.
+If the account list is unavailable or ambiguous, enter the ID shown in the
+Workers AI dashboard. Account discovery does not require broadening a scoped
+token when you supply the ID directly. Workers AI read access is needed for
+model discovery, and inference and account analytics have separate permissions.
+
+Test & Save reads the documented catalog before storing a credential.
+OpenRouter and Kilo can list moving aliases marked with `~`. The catalog
+omits these aliases and retains canonical model IDs for qualification.
+Kilo can use its optional read-only Profile scope. SambaNova's public catalog
+shows model discovery, and Novita validates the key with its read-only
+balance endpoint. Catalog or account access does not establish a free route.
+On success, it writes the protected profile, catalog observation
+and future refresh together. For an existing profile, leave the replacement
+key and account fields unchanged to queue catalog discovery with the stored
+key. Requests for the same queued or in-flight revision reuse that job.
+Re-enter the token to verify a different Workers AI account.
+A failed replacement preserves the existing
+credential and profile. **Test** queues a new check for a saved revision
+without changing its routing configuration. The API scheduler claims work
+for the saved revision and resumes interrupted reads after the claim expires.
+It refreshes catalogs daily and waits an hour after a rate limit. A rejected
+key requires operator action. The dashboard reports confirmed catalogs,
+available authentication and quota observations, and the last check time.
+
+Use a saved provider's options menu to replace its key. Key replacement disables the previous route and
+clears its current allowance. **Disable provider** stops routing and catalog
+refresh. **Remove provider** also revokes the stored credential and removes
+the profile from the active list. Its audit trail and benchmark history are
+retained. Restore it from **Removed providers** with a new key.
+
+Catalog discovery uses fixed read-only endpoints. **Test & Save** can record
+the owner's consent for an exact model and saved key. Retests reuse that
+consent while the credential and scope remain valid. Account-dependent billing
+requires current nonbillable evidence for the exact key and route before the
+worker dispatches. Earlier owner-attested Groq runs remain available in the
+inspector. A new Groq run requires a current native receipt for the verified
+organization and model.
+
+Qualification can run while production routing is inactive. Every native
+qualification requires the host to request `free_only` execution and set
+`JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. Typhoon and Cloudflare qualification
+also require `JARVIS_NATIVE_QUALIFICATION_ENABLED=true` and a current,
+independently verified allowance for the exact account, key and model.
+
+Each qualification authorization expires after five minutes or when the
+account evidence expires. The five synthetic checks use bounded requests and
+outputs. The worker rechecks the saved revision, operator permission, host
+policy, emergency stop and quota before dispatch. The audit log records the
+plan, per-case evidence and measured results. An interrupted dispatch is never
+replayed automatically. Use `JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON` for
+current, key-bound screening allowances on Gemini, OpenRouter, Kilo, Typhoon,
+Cohere, AIHubMix, AionLabs, Cloudflare or SambaNova. SambaNova screening is limited to an exact
+`gpt-oss-120b` Free-plan grant with confirmed absence of a payment method.
+AionLabs screening requires a verified no-top-up Free account, an exact
+`aion-labs/aion-3.5-mini` scope, and a current free-token allocation.
+For Cloudflare, supply a host-approved model allowance and bind the exact
+Workers AI Account ID to the saved token. Each inference request checks for
+sufficient fresh account neuron telemetry and a complete, authenticated,
+empty subscription list. The direct Workers AI endpoint has no AI Gateway
+fallback. A missing, stale or contradictory observation blocks Cloudflare
+dispatch. Quota observations from a different account or without an account
+binding are excluded even when the same token can read both accounts.
+
+The Inspector derives screened roles from passed synthetic checks. An incomplete
+screen can provide individual role evidence, while standing routing still
+requires a passing suite, the exact saved credential and model, current quota,
+and a host allowance. The routing canvas reports the capabilities that satisfy
+both the host grant and the screen. Routine catalog or transport failures leave
+prior qualification intact. A failed capability screen or a payment-required
+response blocks subsequent standing execution under the affected grant.
+
+Cloudflare standing routing additionally requires an explicit host allowance
+for the qualified model, with no more than five bounded requests per window.
+The standing route also requires a passing screen under that exact allowance.
+Earlier provider-documented screens remain available as history.
+
+The **Provider & Quota Inspector** retains measured results after an unsuccessful
+retest and displays provider-reported counters separately from documented limits
+and local qualification budgets. Gauges show the remaining percentage at the
+last observation. Gemini's daily request exhaustion expires at the documented
+Pacific midnight reset, or after one hour if a reset cannot be established.
+A subsequent successful request supersedes earlier request exhaustion without
+establishing the remaining balance. Gemini and Cohere screening grades bare JSON separately from
+answer correctness and can rescore archived replies with a single complete
+Markdown fence without making another request.
+
+### Quota sources
+
+The inspector distinguishes provider counters, documented limits, estimated
+upper bounds based on JARVIS usage, and local qualification budgets. It shows
+a percentage only when both a total and a remaining value are available.
+Requests, reported tokens, and quota observations are associated with the
+saved credential. Estimates can miss usage from other applications and never
+grant permission to run inference.
+
+| Provider | Quota coverage |
+| --- | --- |
+| Groq | Persisted daily request and minute token headers, plus documented limits from the exact account receipt. |
+| Gemini | Exact free-project quota violations when the API reports them, plus recorded requests and input/output tokens. Standard keys do not expose the active project limits shown in [AI Studio](https://ai.google.dev/gemini-api/docs/rate-limits). |
+| Cohere | Confirmed trial key scopes get the published monthly ceiling and a per-model minute estimate based on local traffic. Use a dashboard snapshot for monthly remaining, since the [trial limits](https://docs.cohere.com/docs/rate-limits) do not establish the key's current period or usage elsewhere. |
+| Typhoon | Documented rolling request rates for the [exact supported text models](https://docs.opentyphoon.ai/en/rate-limits/), estimated headroom and observed token consumption. The local daily test budget is separate. |
+| AIHubMix | [Live trial policy](https://aihubmix.com/call/free_quota_config), paired gateway headers and provider trial-exhaustion replies. The policy endpoint exposes limits and weights for several tiers. Only the confirmed no-top-up scope supplies a trial estimate. |
+| OpenRouter | The [current key](https://openrouter.ai/docs/api_reference/limits) exposes the account's free-model daily requests. |
+| SambaNova | Per-minute and per-day request headers on eligible calls. |
+| Novita | [Model-specific RPM and TPM limits](https://docs.novita.ai/api-reference/quota-list) for the selected exact model and key. Its cash balance is not a free allowance. |
+| Pollinations | The [balance endpoint](https://gen.pollinations.ai/docs/tag/account) exposes Quest credits with account usage permission. A key budget or paid balance does not supply a free quota. |
+| Cloudflare | With the exact account already bound to its saved key and [Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/), a metadata check reads Workers AI daily neurons and the published UTC-reset free allocation. |
+| Mistral, Hyperbolic, Chutes | Spending limits or balances are distinct from a free inference allowance. A usable free-only counter has not been established for the saved credentials. |
+| SiliconFlow | The public [balance API was retired](https://docs.siliconflow.com/en/usercases/how-to-use-magpie-with-siliconflow-apis). |
+| NVIDIA NIM, OpenCode, Kilo, AionLabs | Preview caps, console usage exports, shared IP limits, or published plan defaults do not establish an exact account's remaining free allowance. |
+| SentioGate | The [FinOps MCP ledger](https://sentiogate.app/docs) exposes the community pool. The provider REST catalog does not expose its remaining balance. |
+
+When an account dashboard has the only actual free allowance, the host can
+supply `JARVIS_MODEL_QUOTA_BASELINES_JSON` with the provider name, integration,
+credential fingerprint, optional exact model, unit, window, limit, remaining
+balance, observation time, and next reset. These snapshots expire at their
+recorded reset time and are used only for display. For request and token
+limits, JARVIS subtracts its own recorded consumption after the snapshot.
+Credit and neuron snapshots retain their original measurement. Do not paste
+API keys into this setting.
+
+For ordinary bounded text planning, the owner can list profile names in
+`JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS` and supply current, independently verified
+exact-model allowances in the existing `JARVIS_MODEL_FREE_ALLOWANCES_JSON`.
+Standing routing supports Groq, Google Gemini and OpenRouter. It requires
+`free_only` execution and `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true`. OpenRouter
+also requires the owner to independently verify that upstream keys are disabled
+and set `JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED=true`.
+JARVIS activates each covered model after a passing screen on the same key and
+profile revision. Credential changes, removal, emergency stop, expired evidence
+and exhausted quota make the route unavailable. Groq production still requires
+the independently verified native receipt for its canonical account.
+
+On an already active verified native route, **Test** can also run the existing
+single synthetic planning check. Hosted Resources uses its existing approved
+exact screening plans.
+
+Gemini uses the [native model listing](https://ai.google.dev/api/models)
+with the API key in the request header. Gemini and [Cohere](https://docs.cohere.com/v2/reference/list-models)
+use their documented cursors with a bounded page count. SambaNova, NVIDIA
+NIM, Kilo, Typhoon, AIHubMix, AionLabs, SentioGate, Pollinations and Chutes
+appear in the standard catalog picker. Public model listings for these
+integrations establish discovery only. Pollinations also provides a
+[read-only key-scoped usage endpoint](https://gen.pollinations.ai/docs/tag/account).
+
 ## Public candidate evidence — December 3, 2026
 
 This is public documentation research, not verified account allowance or activation

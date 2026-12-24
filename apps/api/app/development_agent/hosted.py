@@ -37,7 +37,11 @@ def eligible(settings, provider, application_settings):
     grant = provider.free_allowance
     try:
         if (
-            grant not in application_settings.parsed_free_allowances()
+            (
+                grant.integration == "openrouter"
+                and not application_settings.model_qualified_openrouter_byok_disabled
+            )
+            or grant not in application_settings.parsed_free_allowances()
             or provider.base_url != compatible_endpoint(grant)
             or not {item.value for item in REQUIRED} <= grant.capabilities
             or sha256(provider.api_key.get_secret_value().encode()).hexdigest()
@@ -72,12 +76,13 @@ def build_verified_router(settings, existing, application_settings):
         timeout_seconds=min(original.timeout_seconds, settings.timeout_seconds),
         capabilities=REQUIRED,
         health_strategy=HealthCheckStrategy.CONFIGURATION,
-        execution_mode="free_only",
+        execution_mode=original.execution_mode,
         client=original._client,
         free_allowance=original.free_allowance,
         free_capacity=original.free_capacity,
         configuration_guard=original.configuration_guard,
         groq_capacity=original.groq_capacity,
+        quota_observer=original.quota_observer,
     )
     return ModelRouter(
         ProviderRegistry([selected]),

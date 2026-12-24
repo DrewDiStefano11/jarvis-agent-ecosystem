@@ -158,7 +158,7 @@ class FreeCapacityRepository:
                     )
                 )
 
-    def available(self, grant: FreeAllowance, model: str) -> bool:
+    def available(self, grant: FreeAllowance, model: str, *, required_requests: int = 1) -> bool:
         try:
             require_allowance(grant, model)
         except ProviderExecutionDisabledError:
@@ -170,7 +170,7 @@ class FreeCapacityRepository:
                 and row.window_key == window_key(grant)
                 and row.resets_at == reset_key(grant)
                 and not row.exhausted
-                and row.remaining_requests >= request_quota_units(grant)
+                and row.remaining_requests >= required_requests * request_quota_units(grant)
             )
 
     def reserve(self, grant: FreeAllowance, model: str, *, required_requests: int = 1) -> None:

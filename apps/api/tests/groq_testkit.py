@@ -7,6 +7,7 @@ from hashlib import sha256
 import httpx
 
 from app.models.groq_acceptance import GroqAccountEvidence, PrepareGroqAcceptance
+from app.provider_configuration.bootstrap import ProviderRuntimeControls
 
 
 def save_with_intercepted_acceptance(service, actor, body):
@@ -68,5 +69,12 @@ def save_with_intercepted_acceptance(service, actor, body):
                 result = await acceptance.execute(actor, view.id, view.plan_hash, client=client)
             assert result.status == "succeeded" and result.initialized_capacity
 
-        asyncio.run(receive())
+        activation = app.state.provider_runtime_controls
+        app.state.provider_runtime_controls = ProviderRuntimeControls(
+            JARVIS_MODEL_EXECUTION_MODE="free_only", JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True
+        )
+        try:
+            asyncio.run(receive())
+        finally:
+            app.state.provider_runtime_controls = activation
     return service.save(actor, body.model_copy(update={"expected_revision": disabled.revision}))

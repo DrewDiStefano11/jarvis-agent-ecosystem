@@ -18,4 +18,4 @@ From `apps/web`, run `node e2e/home-conversation.mjs` with Playwright Chromium a
 
 The existing Campaign D cloud exception covers separately activated verified text planning. Hosted Home chat requires an explicit authorized scope and a qualified, current nonbillable route before it can be enabled. Provider acceptance remains in the separate provider workstream.
 
-This branch's Home migration descends from the current main Alembic head. If the provider migrations land first or are combined with it, reconcile the migration heads and schema health revision during integration.
+The Home and provider migrations converge at one Alembic revision. Upgrading a database that already ran either revision applies the other branch and preserves existing records.

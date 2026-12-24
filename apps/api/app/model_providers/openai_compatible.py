@@ -80,6 +80,8 @@ class OpenAICompatibleProvider(ProviderBase):
         groq_capacity=None,
         strict_screening: bool = False,
         groq_low_reasoning: bool = False,
+        screening_json_object: bool = False,
+        quota_observer=None,
     ) -> None:
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ProviderConfigurationError("provider name must contain 1 to 120 characters")
@@ -155,6 +157,8 @@ class OpenAICompatibleProvider(ProviderBase):
         ):
             raise ProviderConfigurationError("Groq low reasoning requires the exact guarded model")
         self.groq_low_reasoning = groq_low_reasoning
+        self.screening_json_object = screening_json_object and strict_screening
+        self.quota_observer = quota_observer
         if isinstance(free_allowance, ManualOnlyAllowance) and not strict_screening:
             raise ProviderConfigurationError(
                 "This provider requires isolated manual test admission"
@@ -289,6 +293,12 @@ class OpenAICompatibleProvider(ProviderBase):
             payload["max_completion_tokens"] = request.max_output_tokens
             if self.groq_low_reasoning:
                 payload["reasoning_effort"] = "low"
+        if (
+            self.strict_screening
+            and self.free_allowance.integration == "cloudflare"
+            and model == "@cf/openai/gpt-oss-20b"
+        ):
+            payload["reasoning_effort"] = "low"
         if request.tools:
             payload["tools"] = [tool.wire_definition() for tool in request.tools]
         if (
@@ -302,7 +312,9 @@ class OpenAICompatibleProvider(ProviderBase):
                     "schema": request.output_schema.json_schema,
                 },
             }
-        if self.strict_screening and self.free_allowance.integration == "openrouter":
+        if self.screening_json_object and not request.tools and "response_format" not in payload:
+            payload["response_format"] = {"type": "json_object"}
+        if self.free_allowance is not None and self.free_allowance.integration == "openrouter":
             payload["provider"] = {
                 "allow_fallbacks": False,
                 "require_parameters": True,
@@ -341,6 +353,22 @@ class OpenAICompatibleProvider(ProviderBase):
             is_local=self.is_local,
             verified_nonbillable=verified,
         )
+        if self.free_allowance is not None and self.free_allowance.integration == "cloudflare":
+            from app.provider_configuration.cloudflare_onboarding import verify_workers_capacity
+
+            if (
+                request.max_output_tokens is None
+                or request.max_output_tokens > 256
+                or sum(len(message.content.encode("utf-8")) for message in request.messages) > 4096
+                or not await verify_workers_capacity(
+                    self.free_allowance.account_id, self.api_key, required_free_requests
+                )
+            ):
+                raise ProviderExecutionDisabledError(
+                    "Workers Free preflight or bounded request requirements failed",
+                    provider=self.name,
+                )
+            self._require_current_configuration()
         if verified and groq_context is None:
             assert self.free_capacity is not None and self.free_allowance is not None
             self.free_capacity.reserve(
@@ -362,6 +390,9 @@ class OpenAICompatibleProvider(ProviderBase):
         client, owned = self._client_or_new()
         started = perf_counter()
         translated_error: ModelProviderError | None = None
+        dispatched_at = None
+        response = None
+        body = None
         try:
             self._require_current_configuration()
             if groq_context is not None:
@@ -381,6 +412,7 @@ class OpenAICompatibleProvider(ProviderBase):
                     ) from None
                 groq_context["reserved"] = True
             self._require_current_configuration()
+            dispatched_at = datetime.now(UTC)
             response = await post_model_response(
                 client,
                 "chat/completions",
@@ -418,6 +450,12 @@ class OpenAICompatibleProvider(ProviderBase):
                 correlation_id=request.correlation_id,
             )
         finally:
+            if (
+                dispatched_at is not None
+                and self.quota_observer is not None
+                and self.free_allowance is not None
+            ):
+                self.quota_observer(self.free_allowance, model, dispatched_at, response, body)
             if owned:
                 await client.aclose()
         if translated_error is not None:
@@ -433,6 +471,18 @@ class OpenAICompatibleProvider(ProviderBase):
                 assert self.free_capacity is not None
                 self.free_capacity.exhaust(self.free_allowance)
             raise translated_error
+        if isinstance(self.free_allowance, AIHubMixManualAllowance) and (
+            response.headers.get("x-aihubmix-fallback", "").casefold() == "true"
+            or response.headers.get("x-aihubmix-model", model) != model
+        ):
+            assert self.free_capacity is not None
+            self.free_capacity.exhaust(self.free_allowance)
+            raise QuotaExhaustedError(
+                "AIHubMix reported a fallback outside the authorized free route",
+                provider=self.name,
+                model=model,
+                status_code=402,
+            )
         if (request.tools or self.free_allowance is not None) and (
             _contains_credential(body, self.api_key.get_secret_value())
             or _contains_credential(

@@ -19,23 +19,87 @@ export interface ProviderIntegration {
   metadata_check: 'unavailable' | 'public_catalog' | 'credentialed'
   inference_supported: boolean
   manual_test_supported?: boolean
+  credential_test_supported?: boolean
 }
 export interface ProviderProfile {
   provider_name: string; integration: string
   selected_model: string; priority: number; model_assignments: Partial<Record<typeof textCapabilities[number], string>>
   enabled: boolean; revision: number; credential_configured: boolean; credential_evidence_matches: boolean; state: string
+  standing_route_active?: boolean
+  standing_capabilities?: typeof textCapabilities[number][]
   credential_fingerprint?: string | null
+  cloudflare_account_id?: string | null
+  removed?: boolean
 }
 export interface ProviderConfiguration {
   integrations: ProviderIntegration[]; profiles: ProviderProfile[]; execution_mode: 'disabled' | 'local_only' | 'free_only'
   cloud_execution_enabled: boolean; credential_storage: 'windows_dpapi' | 'temporary_encrypted' | 'persistent_encrypted' | 'unavailable'
   live_screening_available?: boolean
   credential_expires_at?: string | null
+  removed_profiles?: ProviderProfile[]
+  onboarding?: Record<string, {
+    profile_revision: number
+    status: 'queued' | 'discovering' | 'checked' | 'blocked'
+    catalog: ProviderMetadata | null
+    live_test?: ProviderLiveTest | null
+    last_qualification?: ProviderLiveTest | null
+    last_inference?: ProviderLiveTest | null
+    quota_observations?: ProviderQuotaObservation[]
+    groq_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
+    last_checked_at: string | null
+    next_check_at: string | null
+    blocker: 'verified_evidence_required' | 'credential_unavailable' | 'permission_revoked' | null
+    recent_tests?: { tested_at: string; state: string; latency_ms: number | null }[]
+  }>
+}
+export interface ProviderQuotaObservation {
+  source: 'provider' | 'estimated' | 'documented' | 'observed' | 'local'
+  unit: 'requests' | 'tokens' | 'input_tokens' | 'credits' | 'neurons'
+  window: 'second' | 'minute' | 'hour' | 'day' | 'month' | 'lifetime' | 'last_30_days' | 'unspecified'
+  scope?: 'model' | 'account' | 'gateway' | 'key' | 'project'
+  label?: 'free' | 'rate_limit' | 'quest' | 'spending_cap' | 'telemetry'
+  limit?: number | null
+  remaining?: number | null
+  used?: number | null
+  resets_at?: string | null
+  valid_until?: string | null
+  observed_at?: string | null
+}
+export interface ProviderLiveTest {
+  status: 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'interrupted'
+  requested_at: string
+  finished_at?: string | null
+  last_successful_at?: string | null
+  model?: string | null
+  reason?: string | null
+  prompt?: string | null
+  response?: string | null
+  latency_ms?: number | null
+  input_tokens?: number | null
+  output_tokens?: number | null
+  planning_passed?: boolean | null
+  quality_percent?: number | null
+  structured_responses?: number | null
+  rescored_from_archive?: boolean
+  original_quality_percent?: number | null
+  qualification_checks?: Record<string, string> | null
+  screened_roles?: string[]
+  screened_role?: 'bounded_text_planning' | null
+  qualification_authority?: 'owner_attested' | 'provider_documented' | 'verified_allowance' | null
+  measured_responses?: number | null
+  expected_responses?: number | null
+  mean_latency_ms?: number | null
+  reported_input_tokens?: number | null
+  reported_output_tokens?: number | null
 }
 export interface ProviderMetadata {
   provider_name: string; profile_revision: number; state: string; exact_model_available: boolean | null; models: string[]
   credential_authenticated?: boolean | null; provider_key_usage_usd?: number | null
+  latency_ms?: number | null
+  model_count?: number | null
+  catalog_complete?: boolean | null
   openrouter_daily_quota?: { limit: number; remaining: number; observed_at: string } | null
+  quota_observations?: ProviderQuotaObservation[]
 }
 export interface GroqSmokeResult {
   id: string; provider: 'groq'; model: string; dataset_version: string; task_id: string
@@ -61,6 +125,15 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const [hostedActorId, setHostedActorId] = useState('')
   const actorId = hostedResources ? hostedActorId : localActorId
   const [active, setActive] = useState(false)
+  const [localIntegrations, setLocalIntegrations] = useState<ProviderIntegration[]>([])
+  useEffect(() => {
+    if (!active || actorId || hostedResources) return
+    let cancelled = false
+    void request<ProviderIntegration[]>('/api/model-configuration/integrations')
+      .then(data => { if (!cancelled && Array.isArray(data)) setLocalIntegrations(data) })
+      .catch(() => { /* The authorized profile projection can also supply integrations. */ })
+    return () => { cancelled = true }
+  }, [active, actorId])
   const [projection, setProjection] = useState<{ actorId: string; data: ProviderConfiguration | null; error: string | null; loading: boolean }>({ actorId: '', data: null, error: null, loading: false })
   const generation = useRef(0)
   const [catalog, setCatalog] = useState<{ actorId: string; result: ProviderMetadata } | null>(null)
@@ -93,15 +166,15 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const [benchmarkHistoryStale, setBenchmarkHistoryStale] = useState(false)
   const currentActor = useRef(actorId)
   useEffect(() => { currentActor.current = actorId }, [actorId])
-  const refreshProviders = useCallback(async () => {
-    if (!actorId) return
+  const refreshProviders = useCallback(async (operator = actorId) => {
+    if (!operator) return
     const ticket = ++generation.current
-    setProjection(previous => ({ actorId, data: previous.actorId === actorId ? previous.data : null, loading: true, error: null }))
+    setProjection(previous => ({ actorId: operator, data: previous.actorId === operator ? previous.data : null, loading: true, error: null }))
     try {
-      const data = await request<ProviderConfiguration>('/api/model-configuration/profiles', { headers: { 'X-Jarvis-Actor-Id': actorId } })
-      if (ticket === generation.current) setProjection({ actorId, data, error: null, loading: false })
+      const data = await request<ProviderConfiguration>('/api/model-configuration/profiles', { headers: { 'X-Jarvis-Actor-Id': operator } })
+      if (ticket === generation.current) setProjection({ actorId: operator, data, error: null, loading: false })
     } catch {
-      if (ticket === generation.current) setProjection({ actorId, data: null, error: 'Provider settings could not be loaded. Sign in or select an authorized model operator.', loading: false })
+      if (ticket === generation.current) setProjection({ actorId: operator, data: null, error: 'Provider settings could not be loaded. Sign in or select an authorized model operator.', loading: false })
     }
   }, [actorId])
   useEffect(() => {
@@ -109,6 +182,16 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     if (active) void Promise.resolve().then(() => { if (!cancelled) void refreshProviders() })
     return () => { cancelled = true; generation.current += 1 }
   }, [active, refreshProviders])
+  const hasPendingDiscovery = Object.values(projection.data?.onboarding ?? {}).some(
+    job => job.status === 'queued' || job.status === 'discovering',
+  )
+  useEffect(() => {
+    if (!active || !actorId) return
+    const timer = window.setInterval(() => {
+      if (currentActor.current === actorId && !document.hidden) void refreshProviders()
+    }, hasPendingDiscovery ? 5000 : 60_000)
+    return () => window.clearInterval(timer)
+  }, [active, actorId, hasPendingDiscovery, refreshProviders])
   const signInHosted = useCallback(async (token: string) => {
     setResourcesToken(token.trim())
     try {
@@ -154,10 +237,39 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
       method: 'POST', body: JSON.stringify({ confirmation: 'configure_model_operator' }),
     })
     selectActor(result.actor_id)
+    return result.actor_id
   }, [selectActor])
   const saveProvider = useCallback(async (body: unknown) => {
     await request<ProviderProfile>('/api/model-configuration/profiles', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
+    })
+    if (currentActor.current === actorId) await refreshProviders()
+  }, [actorId, refreshProviders])
+  const onboardProvider = useCallback(async (body: {
+    integration: string; api_key?: string; provider_name?: string; expected_revision?: number
+    confirm_groq_free?: true
+    confirm_free_model?: string
+    cloudflare_account_id?: string
+  }, operator = actorId) => {
+    const profile = await request<ProviderProfile>('/api/model-configuration/profiles/test-and-save', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': operator }, body: JSON.stringify(body),
+    })
+    if (currentActor.current === operator) await refreshProviders(operator)
+    return profile
+  }, [actorId, refreshProviders])
+  const retestProvider = useCallback(async (profile: ProviderProfile) => {
+    await request<ProviderProfile>('/api/model-configuration/profiles/retest', {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId },
+      body: JSON.stringify({ integration: profile.integration, provider_name: profile.provider_name, expected_revision: profile.revision }),
+    })
+    if (currentActor.current === actorId) await refreshProviders()
+  }, [actorId, refreshProviders])
+  const manageProvider = useCallback(async (
+    provider: ProviderProfile, action: 'disable' | 'remove_credential' | 'remove',
+  ) => {
+    await request<ProviderProfile>(`/api/model-configuration/profiles/${encodeURIComponent(provider.provider_name)}/manage`, {
+      method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId },
+      body: JSON.stringify({ expected_revision: provider.revision, action }),
     })
     if (currentActor.current === actorId) await refreshProviders()
   }, [actorId, refreshProviders])
@@ -166,8 +278,11 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     const result = await request<ProviderMetadata>(`/api/model-configuration/profiles/${encodeURIComponent(provider)}/metadata`, {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify({ expected_revision: revision }),
     })
-    if (ticket === generation.current && currentActor.current === actorId) setCatalog({ actorId, result })
-  }, [actorId])
+    if (ticket === generation.current && currentActor.current === actorId) {
+      setCatalog({ actorId, result })
+      if (result.quota_observations?.length) await refreshProviders()
+    }
+  }, [actorId, refreshProviders])
   const prepareGroqAcceptance = useCallback(async (body: unknown) => {
     const result = await request<GroqAcceptance>('/api/model-configuration/groq/acceptance/prepare', {
       method: 'POST', headers: { 'X-Jarvis-Actor-Id': actorId }, body: JSON.stringify(body),
@@ -386,7 +501,7 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
   const metadata = catalog?.actorId === actorId && projection.actorId === actorId && projection.data?.profiles.some(
     profile => profile.provider_name === catalog.result.provider_name && profile.revision === catalog.result.profile_revision,
   ) ? catalog.result : null
-  return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, refreshProviders, checkMetadata, metadata,
+  return { active, setActive, configureOperator, signInHosted, signOutHosted, hostedActorId, saveProvider, onboardProvider, retestProvider, manageProvider, refreshProviders, checkMetadata, metadata, localIntegrations,
     prepareGroqAcceptance, refreshGroqAcceptance, approveAndExecuteGroqAcceptance, refreshBenchmarkHistory,
     runScreeningFixtures, openScreeningRun, refreshScreeningHistory,
     liveScreeningRuns: liveRuns?.actorId === actorId ? liveRuns.runs : null,

@@ -13,7 +13,7 @@ from app.core.errors import DomainError
 from app.db.models import IdentityAgentRow, SystemStateRow
 from app.model_evaluation.runner import build_request
 from app.model_evaluation.screening import score_screening_provider
-from app.model_evaluation.screening_cases import SCREENING_CASES
+from app.model_evaluation.screening_cases import SCREENING_CASES, normalize_json_answer
 from app.model_providers.contracts import ModelCapability, ModelExecutionRequest, ModelOutputSchema
 from app.model_providers.errors import (
     ErrorCategory,
@@ -39,6 +39,7 @@ from app.models.screening_benchmark import (
 )
 from app.provider_configuration.bootstrap import ProviderRuntimeControls
 from app.provider_configuration.groq_repository import rate_scope
+from app.provider_configuration.owner_qualification import billing_blocked
 from app.repositories.sqlalchemy import IdempotencyResult
 from app.self_build.policy import digest
 
@@ -80,11 +81,11 @@ def _constrain_diagnostic_answer(request, case_id, dataset_version):
     return request.model_copy(update={"output_schema": schema})
 
 
-class _ScreeningProvider:
+class ScreeningProvider:
     inference_mode = "approved_provider"
     is_local = False
 
-    def __init__(self, adapter, capacity, plan):
+    def __init__(self, adapter, capacity, plan, *, require_full_quota=True, normalize_json=False):
         self.adapter = adapter
         self.capacity = capacity
         self.timeout_seconds = plan.timeout_seconds_per_request
@@ -96,6 +97,8 @@ class _ScreeningProvider:
         self.responses = {}
         self.failures = {}
         self.halted = False
+        self.require_full_quota = require_full_quota
+        self.normalize_json = normalize_json
 
     async def generate(self, request):
         case_id = request.task_id.split(":")[0]
@@ -116,11 +119,16 @@ class _ScreeningProvider:
 
         try:
             result = await self.capacity.run(
-                lambda: self.adapter.execute(request, required_free_requests=remaining_requests),
+                lambda: self.adapter.execute(
+                    request,
+                    required_free_requests=remaining_requests if self.require_full_quota else 1,
+                ),
                 timeout_seconds=self.timeout_seconds,
             )
         except ModelProviderError as error:
-            self.failures[case_id] = error.category.value
+            self.failures[case_id] = (
+                "payment_required" if error.status_code == 402 else error.category.value
+            )
             self.halted = True
             raise
         except (Exception, asyncio.CancelledError):
@@ -138,6 +146,8 @@ class _ScreeningProvider:
         # Retain only the evaluator's bounded, redacted answer for the report.
         if len(result.content) <= 2048:
             self.responses[case_id] = redact_secrets(result.content)
+            if self.normalize_json:
+                return result.model_copy(update={"content": normalize_json_answer(result.content)})
         return result
 
     def response_for(self, case_id, repetition):
@@ -199,6 +209,10 @@ class LiveScreeningService:
                 409,
             )
         row, profile = existing
+        if profile.removed or billing_blocked(session, row):
+            raise DomainError(
+                "LIVE_SCREENING_BINDING_CHANGED", "The provider is unavailable for screening.", 409
+            )
         if (
             not grant.verified_at <= now < min(expires_at, grant.valid_until)
             or expires_at > now + timedelta(minutes=5)
@@ -291,7 +305,7 @@ class LiveScreeningService:
             default_model=model,
             timeout_seconds=timeout_seconds,
             capabilities=frozenset(capabilities),
-            execution_mode="free_only",
+            execution_mode=self.activation.execution_mode,
             free_allowance=grant,
             free_capacity=self.free,
             groq_capacity=self.groq,
@@ -438,7 +452,7 @@ class LiveScreeningService:
                 require_allowance(grant, prepared.plan.model)
                 self.free.configure([grant])
 
-            provider = _ScreeningProvider(adapter, self.capacity, prepared.plan)
+            provider = ScreeningProvider(adapter, self.capacity, prepared.plan)
             cases = _screening_cases(prepared.plan.dataset_version)
             tasks = [
                 item.task.model_copy(update={"timeout_seconds": timeout_seconds}) for item in cases

@@ -15,6 +15,7 @@ from app.autonomous_worker.provisioning import _find_permission
 from app.core.errors import DomainError
 from app.db.models import AgentPermissionAssignmentRow, IdentityAgentRow, SystemStateRow
 from app.model_providers.groq_rate_limits import bootstrap_state, complete, parse_headers, rejected
+from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT
 from app.models.groq_acceptance import (
     GroqAcceptancePlan,
     GroqAcceptanceView,
@@ -22,12 +23,14 @@ from app.models.groq_acceptance import (
 )
 from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
 from app.models.model_benchmark import GroqSmokeResult
+from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL
 from app.provider_configuration.groq_repository import (
     GroqAcceptanceRow,
     GroqRateStateRow,
     GroqRepository,
     rate_scope,
 )
+from app.provider_configuration.owner_qualification import billing_blocked
 from app.self_build.policy import digest
 
 
@@ -68,8 +71,9 @@ def request_body(model):
 
 
 class GroqAcceptanceService:
-    def __init__(self, app):
+    def __init__(self, app, *, activation=None):
         self.app = app
+        self.activation = activation
         self.repository = GroqRepository(app)
         self.configuration = app.state.provider_configuration_service
         self.loaded_policy_digest = policy_digest()
@@ -78,6 +82,12 @@ class GroqAcceptanceService:
         self.configuration.authorize(actor, session)
         now = self.repository.now()
         evidence = plan.evidence
+        if evidence.account_id == GROQ_ONBOARDING_ACCOUNT:
+            raise DomainError(
+                "GROQ_ACCEPTANCE_APPROVAL_REQUIRED",
+                "Independently verified Groq account evidence is required.",
+                403,
+            )
         if (
             self.app.state.settings.verified_cloud_execution_allowed
             or session.get(SystemStateRow, 1).emergency_stop
@@ -102,7 +112,16 @@ class GroqAcceptanceService:
         row, configuration = existing
         if (
             configuration.integration != "groq"
-            or configuration.selected_model != evidence.model
+            or configuration.removed
+            or configuration.standing_route_disabled
+            or billing_blocked(session, row)
+            or (
+                configuration.selected_model != evidence.model
+                and not (
+                    not configuration.selected_model
+                    and evidence.model == GROQ_REASONING_DIAGNOSTIC_MODEL
+                )
+            )
             or not row.encrypted_credential
         ):
             raise DomainError(
@@ -322,6 +341,17 @@ class GroqAcceptanceService:
         return approved
 
     def _approved_fence(self, session, actor, view):
+        activation = (
+            self.app.state.provider_runtime_controls
+            if self.configuration.credential_vault is None
+            else self.activation
+        )
+        if activation is None or not activation.verified_cloud_requested:
+            raise DomainError(
+                "GROQ_ACCEPTANCE_DISABLED",
+                "Host activation is required for the Groq acceptance request.",
+                409,
+            )
         if (
             view.approved_actor_id != actor.actor_id
             or session.get(IdentityAgentRow, actor.actor_id).version != view.approved_actor_version
@@ -485,5 +515,36 @@ class GroqAcceptanceService:
             rate, _ = self.repository.rate(session, row.scope_key)
             self.repository.write(session, rate, state, "rate", actor.actor_id)
             self.repository.write(session, row, result, "acceptance", actor.actor_id)
+            if initialized and self.configuration.credential_vault is None:
+                self._resume_saved_qualification(session, actor, view.plan)
         self.app.state.repository.refresh_event_cursor()
         return result
+
+    def _resume_saved_qualification(self, session, actor, plan):
+        from app.provider_configuration.onboarding import queue_discovery
+        from app.provider_configuration.repository import ProviderOnboardingRow
+
+        if plan.evidence.model != GROQ_REASONING_DIAGNOSTIC_MODEL:
+            return
+        current = self.configuration.repository.read(session, plan.provider_name)
+        job = session.get(ProviderOnboardingRow, plan.provider_name, with_for_update=True)
+        if (
+            current is None
+            or current[0].revision != plan.profile_revision
+            or current[0].private_digest != plan.profile_digest
+            or job is None
+            or job.revision != plan.profile_revision
+            or job.actor_id != actor.actor_id
+            or job.claim_token is not None
+            or not job.live_test
+            or job.live_test.get("reason") != "groq_free_account_evidence_required"
+        ):
+            return
+        queue_discovery(
+            self.configuration,
+            session,
+            current[0],
+            actor.actor_id,
+            self.repository.now(),
+            qualify=True,
+        )

@@ -14,6 +14,7 @@ from app.models.ai_capacity import (
     FreeAllowance,
     KiloManualAllowance,
     ManualOnlyIntegration,
+    SambaNovaManualAllowance,
     TyphoonManualAllowance,
 )
 
@@ -140,6 +141,7 @@ class _PrepareIsolatedTest(BaseModel):
     evidence: (
         FreeAllowance
         | KiloManualAllowance
+        | SambaNovaManualAllowance
         | TyphoonManualAllowance
         | CohereManualAllowance
         | AIHubMixManualAllowance
@@ -156,7 +158,7 @@ class LiveScreeningPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     run_id: UUID
     provider_name: str
-    integration: Literal["groq", "gemini", "openrouter"] | ManualOnlyIntegration
+    integration: Literal["groq", "gemini", "openrouter", "cloudflare"] | ManualOnlyIntegration
     model: str
     endpoint: str
     expires_at: AwareDatetime

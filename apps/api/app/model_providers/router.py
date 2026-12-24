@@ -141,7 +141,9 @@ class ModelRouter:
             requested = self.registry.get(requirements.requested_provider)
             providers = [requested]
             if requirements.allow_fallback:
-                providers.extend(item for item in self.registry.list() if item is not requested)
+                providers.extend(
+                    item for item in self.registry.list() if item.name != requested.name
+                )
 
         # Static policy always runs before any provider health or availability operation.
         candidates = [
