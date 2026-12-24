@@ -72,6 +72,7 @@ async def test_active_planning_route(service, actor, name, revision, catalog, in
         free_allowance=registered.free_allowance,
         free_capacity=registered.free_capacity,
         groq_capacity=registered.groq_capacity,
+        quota_observer=registered.quota_observer,
         configuration_guard=still_authorized,
         strict_screening=True,
         groq_low_reasoning=profile.allowance.integration == "groq"

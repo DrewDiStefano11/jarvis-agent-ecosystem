@@ -878,6 +878,118 @@ def test_saved_retest_sends_one_planning_case_on_an_activated_route(profile_app,
         reopened.state.engine.dispose()
 
 
+async def test_active_gemini_retest_records_usage_and_supersedes_exhaustion(
+    profile_app, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    import httpx
+
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.provider_configuration import OnboardProvider, ProviderQuotaObservation
+    from app.provider_configuration.onboarding import onboarding_status, tick_provider_onboarding
+    from app.provider_configuration.owner_qualification import MODELS
+    from app.provider_configuration.quota_observations import record_observations
+    from tests.test_free_ai_capacity import allowance
+
+    initial, actor = profile_app
+    model = MODELS["gemini"]
+    fingerprint = sha256(SECRET.encode()).hexdigest()
+    grant = allowance(
+        provider="gemini", integration="gemini", models={model}, credential_fingerprint=fingerprint
+    )
+    profile = initial.state.provider_configuration_service.save(
+        actor,
+        draft(
+            provider_name="gemini",
+            integration="gemini",
+            selected_model=model,
+            enabled=True,
+            allowance=grant,
+        ),
+    )
+    monkeypatch.setenv("JARVIS_MODEL_EXECUTION_MODE", "free_only")
+    monkeypatch.setenv("JARVIS_MODEL_VERIFIED_CLOUD_ENABLED", "true")
+    app = create_app(database_url=initial.state.settings.database_url)
+    service = app.state.provider_configuration_service
+    now = datetime.now(UTC)
+    with app.state.task_leases._write() as session:
+        record_observations(
+            app,
+            session,
+            "gemini",
+            "gemini",
+            fingerprint,
+            model,
+            [
+                ProviderQuotaObservation(
+                    source="provider",
+                    unit="requests",
+                    scope="project",
+                    window="day",
+                    limit=250,
+                    remaining=0,
+                    observed_at=now - timedelta(seconds=1),
+                    valid_until=now + timedelta(minutes=5),
+                ),
+            ],
+            account_id=grant.account_id,
+        )
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": [{"name": f"models/{model}"}]})
+        assert request.url.path.endswith("/chat/completions")
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "steps": ["backup", "migrate", "deploy", "verify"],
+                                    "on_failed_verification": "stop_and_restore",
+                                }
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 23, "total_tokens": 143},
+            },
+        )
+
+    try:
+        service.onboard(
+            actor,
+            OnboardProvider(integration="gemini", expected_revision=profile.revision),
+            retest=True,
+        )
+        async with httpx.AsyncClient(
+            base_url=compatible_endpoint(grant), transport=httpx.MockTransport(respond)
+        ) as client:
+            monkeypatch.setattr(
+                OpenAICompatibleProvider, "_client_or_new", lambda _: (client, False)
+            )
+            await tick_provider_onboarding(service, client=client)
+        outcome = onboarding_status(service, actor, [profile])["gemini"]
+        assert outcome.live_test.status == "passed"
+        assert not any(
+            entry.source == "provider" and entry.scope == "project"
+            for entry in outcome.quota_observations
+        )
+        assert any(
+            entry.source == "observed" and entry.unit == "tokens" and entry.used == 143
+            for entry in outcome.quota_observations
+        )
+    finally:
+        app.state.engine.dispose()
+
+
 def test_model_operator_setup_is_narrow_idempotent_and_never_reactivates(profile_app):
     from app.provider_configuration.provisioning import configure_model_operator
 
