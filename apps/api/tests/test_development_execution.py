@@ -127,13 +127,79 @@ def grant_editing(app, actor, operator, task_id="task-demo"):
         )
 
 
+def test_selected_context_fits_budget_with_large_unselected_inventory():
+    from types import SimpleNamespace
+
+    from app.development_agent.request import build_request
+    from app.models.development_agent import RepositoryContext
+    from app.models.development_dispatch import AssemblyLimits, DevelopmentLimits
+    from app.self_build.policy import digest
+    from tests.test_context_assembler import assembler, task
+    from tests.test_development_navigation import context
+
+    payload = context().model_dump(mode="json", exclude={"context_hash"})
+    payload["observation"]["entries"].extend(
+        {"path": f"unselected_fixture_{index:04d}.py", "kind": "file"} for index in range(500)
+    )
+    payload["code_state"]["changes"] = [
+        {
+            "path": "test_source.py",
+            "before_hash": "d" * 64,
+            "after_hash": "e" * 64,
+            "before_mode": "100644",
+            "after_mode": "100644",
+        }
+    ]
+    # Use the same canonical observation shape and digest as the native reader.
+    measured = RepositoryContext(**payload, context_hash="0" * 64)
+    measured = measured.model_copy(
+        update={"context_hash": digest(measured.model_dump(mode="json", exclude={"context_hash"}))}
+    )
+    context_assembler = assembler(maximum_tokens=8192)
+    admission = SimpleNamespace(
+        plan=SimpleNamespace(
+            assembly_limits=AssemblyLimits.capture(context_assembler),
+            limits=DevelopmentLimits(
+                provider="ollama",
+                model="fixture-model",
+                completion_criteria=("Preserve the value accessor.",),
+                output_tokens_per_dispatch=1024,
+            ),
+            improvement_evidence=None,
+        )
+    )
+
+    request, manifest = build_request(context_assembler, task(), measured, admission, "fixture", 3)
+
+    prompt = "\n".join(message.content for message in request.messages)
+    assert manifest["budget"]["withinBudget"]
+    assert measured.context_hash in prompt
+    assert json.dumps("from source import value\nvalue = 1\n") in prompt
+    assert "unselected_fixture_" not in prompt
+    assert "test_source.py" not in prompt
+    assert len(measured.observation.entries) == 502
+    assert len(measured.code_state.changes) == 1
+
+
 @pytest.mark.asyncio
 async def test_wire_dispatch_plan_real_mutation_restart_and_replay_do_not_recall_model(development):
     app, actor, operator, authority, _, target, _, context = development
     admit(development)
     calls = []
+    unselected = {entry.path for entry in context.observation.entries} - set(
+        context.selection.paths
+    )
+    assert unselected
 
     async def transport(request):
+        body = json.loads(request.content)
+        prompt = "\n".join(message["content"] for message in body["input"])
+        for path in context.selection.paths:
+            assert f'"path": {json.dumps(path)}' in prompt
+        for path in unselected:
+            assert f'"path": {json.dumps(path)}' not in prompt
+        assert sha256(b"value = 1\n").hexdigest() in prompt
+        assert context.context_hash in prompt
         calls.append(request)
         return httpx.Response(200, json=output(request))
 
@@ -149,6 +215,7 @@ async def test_wire_dispatch_plan_real_mutation_restart_and_replay_do_not_recall
         stored, editing = service.dispatches.editing(
             actor, context.workspace_id, authority, result.dispatch_id
         )
+        assert stored.reservation.context == context
         assert stored.response.total_tokens == 300
         assert editing.record_id == result.editing_record_id
         grant_editing(app, actor, operator)

@@ -52,6 +52,11 @@ The context digest binds task/run/attempt/workspace/creation lineage, exact
 complete inventory identity, selected contents/topology and the original CodeState.
 A digest describes observed state, never mutation or validation authority.
 It changes when an unselected source file changes, preventing mixed snapshots.
+The development dispatch reservation retains that complete context. Its model
+request includes only selected file and absent-leaf observations, plus changes
+to those paths. Selected source bytes, original digests and repository revision
+remain available to the model. The proposal still binds to the complete context
+digest, and replay uses the persisted request.
 Literal reference search returns only locations in selected source and explicitly
 reports unread files and result truncation. Existing test-name discovery returns
 heuristic paths from the measured topology; it does not certify test coverage.
