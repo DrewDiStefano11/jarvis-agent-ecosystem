@@ -30,7 +30,7 @@ from app.model_providers.contracts import (
     ModelExecutionResponse,
     UsageQuality,
 )
-from app.model_providers.errors import ModelProviderError
+from app.model_providers.errors import ModelProviderError, RequestTimeoutError
 from app.model_providers.factory import build_model_router, build_provider_registry
 from app.model_providers.router import ModelRouter, RoutingRequirements
 
@@ -165,6 +165,9 @@ class LocalRouterProvider:
                 requirements=self._handle.requirements,
                 budget=self._handle.budget,
             )
+        except RequestTimeoutError:
+            # The evaluator handles the typed timeout without keeping exception text.
+            raise
         except ModelProviderError as exc:
             # Normalize to a category-only error: raw provider exception
             # internals never reach evaluation evidence.

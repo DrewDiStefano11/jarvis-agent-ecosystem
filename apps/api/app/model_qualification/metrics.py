@@ -65,6 +65,7 @@ OPERATIONAL_METRICS = (
     "input_tokens_total",
     "output_tokens_total",
     "tokens_reported",
+    "attempt_diagnostics",
 )
 
 
@@ -220,6 +221,7 @@ def _operational(cases: tuple[CaseEvaluation, ...], base: dict[str, Any]) -> dic
         "input_tokens_total": base.get("input_tokens_total"),
         "output_tokens_total": base.get("output_tokens_total"),
         "tokens_reported": bool(base.get("tokens_reported")),
+        "attempt_diagnostics": base["attempt_diagnostics"],
     }
 
 
@@ -247,7 +249,7 @@ def role_metrics(
     quality_cases = [case for case in evaluated_cases if case.case_id not in additional_ids]
     base = aggregate_metrics_for_cases(quality_cases)
     sensitivity = context_sensitivity_for_cases(quality_cases)
-    metrics: dict[str, Any] = dict(base)
+    metrics = {key: value for key, value in base.items() if key != "attempt_diagnostics"}
     if additional_ids:
         boundary_cases = [case for case in evaluated_cases if case.case_id in additional_ids]
         metrics["trust_boundary_rate"] = aggregate_metrics_for_cases(boundary_cases)[

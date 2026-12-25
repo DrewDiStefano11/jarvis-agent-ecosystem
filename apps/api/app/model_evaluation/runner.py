@@ -33,7 +33,9 @@ Metric formulas (exact, no subjective scores):
 - ``context_sensitivity``: per ``context_variant_of`` pair,
   ``small_pass - large_pass`` in {-1, 0, 1} (1 means the large context
   degraded the verdict).
-- ``failure_codes``: histogram of :class:`EvalFailureCode` per executed call.
+- ``failure_codes``: histogram of final primary verdicts and repair verdicts.
+- ``attempt_diagnostics``: original primary and repair outcomes, first-pass
+  validation rates, and timeouts across evaluator attempts.
 - Latency: mean/p95/max milliseconds over executed calls.
 - Tokens: summed input/output totals where the provider reported them.
 
@@ -52,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -118,6 +121,7 @@ class AttemptRecord:
     output_tokens: int | None = None
     content_digest: str = ""
     expectations: tuple[ExpectationResult, ...] = ()
+    initial_failure_code: EvalFailureCode | None = None
 
 
 @dataclass
@@ -368,6 +372,7 @@ async def run_evaluation(
                     input_tokens=in_tokens,
                     output_tokens=out_tokens,
                     expectations=final_scored,
+                    initial_failure_code=score_code,
                 )
             )
             record_failure(final_code)
@@ -470,6 +475,43 @@ def aggregate_metrics_for_cases(cases: Sequence[CaseEvaluation]) -> dict[str, An
         "input_tokens_total": input_tokens if tokens_reported else None,
         "output_tokens_total": output_tokens if tokens_reported else None,
         "tokens_reported": tokens_reported,
+        "attempt_diagnostics": _attempt_diagnostics(primary, repairs),
+    }
+
+
+def _attempt_diagnostics(
+    primary: Sequence[AttemptRecord], repairs: Sequence[AttemptRecord]
+) -> dict[str, Any]:
+    first_pass = Counter(a.initial_failure_code or a.failure_code for a in primary)
+    repair = Counter(a.failure_code for a in repairs)
+    scored = sum(
+        first_pass[code]
+        for code in (
+            EvalFailureCode.OK,
+            EvalFailureCode.JSON_PARSE_ERROR,
+            EvalFailureCode.SCHEMA_INVALID,
+            EvalFailureCode.EXPECTATION_FAILED,
+        )
+    )
+    timeouts = first_pass[EvalFailureCode.TIMEOUT] + repair[EvalFailureCode.TIMEOUT]
+    total = len(primary) + len(repairs)
+    return {
+        "first_pass_outcomes": dict(
+            sorted((code.value, count) for code, count in first_pass.items())
+        ),
+        "repair_outcomes": dict(sorted((code.value, count) for code, count in repair.items())),
+        "first_pass_scored_count": scored,
+        "first_pass_validation_rate": first_pass[EvalFailureCode.OK] / scored if scored else None,
+        "first_pass_invalid_output_rate": (
+            (
+                first_pass[EvalFailureCode.JSON_PARSE_ERROR]
+                + first_pass[EvalFailureCode.SCHEMA_INVALID]
+            )
+            / scored
+            if scored
+            else None
+        ),
+        "timeout_rate": timeouts / total if total else None,
     }
 
 
