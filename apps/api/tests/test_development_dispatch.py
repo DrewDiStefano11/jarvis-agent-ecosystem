@@ -348,6 +348,7 @@ def test_request_dependency_upgrade_invalidates_persisted_admission(development,
     original_read = Path.read_text
     source_root = Path(dispatch.__file__).resolve().parents[1]
     for name in (
+        "development_agent/request.py",
         "development_agent/context.py",
         "development_agent/provider.py",
         "development_agent/execution.py",
@@ -424,6 +425,14 @@ def test_request_dependency_upgrade_invalidates_persisted_admission(development,
             with pytest.raises(DomainError) as error:
                 service.root(session, actor, row, authority)
         assert error.value.code == "DEVELOPMENT_ADMISSION_CONFLICT"
+    from app.development_agent.lineages import DevelopmentLineageService
+
+    monkeypatch.setattr(dispatch, "POLICY_DIGEST", changed_digest)
+    with service.repository.sessions() as session:
+        with pytest.raises(DomainError) as lineage_error:
+            DevelopmentLineageService(development[0]).origin(session, actor, context.task_id)
+        assert lineage_error.value.code == "DEVELOPMENT_ADMISSION_CONFLICT"
+        assert session.get(DevelopmentAdmissionRow, context.task_id) is not None
     monkeypatch.setattr(dispatch, "POLICY_DIGEST", original_digest)
     with service.repository.sessions() as session:
         row = service.repository.lookup(session, context.workspace_id)

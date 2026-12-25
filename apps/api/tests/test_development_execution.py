@@ -143,12 +143,19 @@ def test_selected_context_fits_budget_with_large_unselected_inventory():
     )
     payload["code_state"]["changes"] = [
         {
+            "path": "source.py",
+            "before_hash": "a" * 64,
+            "after_hash": sha256(b"from source import value\nvalue = 1\n").hexdigest(),
+            "before_mode": "100644",
+            "after_mode": "100644",
+        },
+        {
             "path": "test_source.py",
             "before_hash": "d" * 64,
             "after_hash": "e" * 64,
             "before_mode": "100644",
             "after_mode": "100644",
-        }
+        },
     ]
     # Use the same canonical observation shape and digest as the native reader.
     measured = RepositoryContext(**payload, context_hash="0" * 64)
@@ -178,7 +185,8 @@ def test_selected_context_fits_budget_with_large_unselected_inventory():
     assert "unselected_fixture_" not in prompt
     assert "test_source.py" not in prompt
     assert len(measured.observation.entries) == 502
-    assert len(measured.code_state.changes) == 1
+    assert f'"before_hash": {json.dumps("a" * 64)}' in prompt
+    assert len(measured.code_state.changes) == 2
 
 
 @pytest.mark.asyncio
