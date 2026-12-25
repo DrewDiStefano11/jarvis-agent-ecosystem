@@ -193,6 +193,24 @@ async def test_call_timeout_maps_to_failure_code() -> None:
     assert report.cases[0].attempts[0].failure_code == EvalFailureCode.TIMEOUT
 
 
+async def test_external_cancellation_survives_concurrent_provider_completion() -> None:
+    case = case_by_id("capability-basic")
+
+    class FinishingProvider(ScriptedFixtureProvider):
+        async def generate(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
+            if self.calls:
+                await asyncio.sleep(0)
+            else:
+                evaluation.cancel()
+            return await super().generate(request)
+
+    provider = FinishingProvider({case.case_id: [case.reference_output] * 2})
+    evaluation = asyncio.create_task(run_evaluation(provider, (case,), repetitions=2))
+    with pytest.raises(asyncio.CancelledError):
+        await evaluation
+    assert len(provider.calls) == 1
+
+
 async def test_call_level_failures_do_not_inflate_structure_rates() -> None:
     """Timeouts/oversize responses count as structure failures, never successes."""
 

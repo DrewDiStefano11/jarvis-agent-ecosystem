@@ -211,7 +211,8 @@ async def _generate(
 ) -> tuple[str, float, int | None, int | None, EvalFailureCode]:
     started = time.perf_counter()
     try:
-        response = await asyncio.wait_for(provider.generate(request), timeout=timeout_seconds)
+        async with asyncio.timeout(timeout_seconds):
+            response = await provider.generate(request)
     except (TimeoutError, RequestTimeoutError):
         elapsed = (time.perf_counter() - started) * 1000
         return "", elapsed, None, None, EvalFailureCode.TIMEOUT
