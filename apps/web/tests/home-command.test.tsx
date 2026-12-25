@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Home } from '../src/pages/Home'
@@ -8,6 +8,10 @@ vi.mock('../src/state/AppStore', () => ({ useAppStore: vi.fn() }))
 
 function makeStore(overrides: Partial<ReturnType<typeof useAppStore>> = {}) {
   return {
+    chat: {
+      items: [], selected: null, busy: false, loading: false, error: '', historyError: '',
+      refresh: vi.fn(), open: vi.fn(), clear: vi.fn(), send: vi.fn().mockResolvedValue(true),
+    },
     goals: {
       items: [],
       selected: null,
@@ -195,4 +199,76 @@ describe('Home Command Interface', () => {
     expect(screen.getByRole('heading', { name: 'What’s running?' })).toBeInTheDocument()
     expect(screen.getByText(/Audit FitCore API latency/)).toBeInTheDocument()
   })
+
+  it('sends a greeting in Automatic without creating a goal or invoking steering', async () => {
+    const store = makeStore()
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    const composer = screen.getByLabelText('Describe your goal')
+    fireEvent.change(composer, { target: { value: 'Hello, JARVIS.' } })
+    expect(screen.queryByText('Mode needed')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(store.chat.send).toHaveBeenCalledWith('Hello, JARVIS.'))
+    expect(store.goals.submit).not.toHaveBeenCalled()
+    expect(store.action).not.toHaveBeenCalled()
+  })
+
+  it('shows a saved reply and sends a contextual follow-up to that thread', async () => {
+    const store = makeStore()
+    store.chat.selected = {
+      id: 'chat-fixture', title: 'First chat', updatedAt: '2026-12-24T00:00:00Z',
+      completedTurns: 1, historyTruncated: false,
+      turns: [{id: 'turn', text: 'What is queued?', reply: 'A release review is queued.',
+        model: 'fixture:local', observedAt: '2026-12-24T00:00:00Z'}],
+    }
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByRole('article', { name: 'Jarvis reply' })).toHaveTextContent('A release review is queued.')
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What is it about?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(store.chat.send).toHaveBeenCalledWith('What is it about?'))
+    expect(store.goals.submit).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['What failed?', /^Failed tasks/],
+    ['Show me projects', /^Projects ·/],
+    ['What deliverables are ready?', /^Accepted deliverables ·/],
+    ['Show me completed tasks', /^Completed tasks/],
+  ])('answers %s from workspace state within a saved chat', (question, heading) => {
+    const store = makeStore()
+    store.chat.selected = {
+      id: 'chat-fixture', title: 'First chat', updatedAt: '2026-12-24T00:00:00Z',
+      completedTurns: 1, historyTruncated: false,
+      turns: [{ id: 'turn', text: 'Hello', reply: 'Hi there.',
+        model: 'fixture:local', observedAt: '2026-12-24T00:00:00Z' }],
+    }
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: question } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+
+    expect(screen.getByRole('heading', { name: question })).toBeInTheDocument()
+    expect(screen.getByText(heading)).toBeInTheDocument()
+    expect(screen.getByRole('article', { name: 'Jarvis reply' })).toHaveTextContent('Hi there.')
+    expect(store.chat.send).not.toHaveBeenCalled()
+    expect(store.chat.clear).not.toHaveBeenCalled()
+    expect(store.goals.submit).not.toHaveBeenCalled()
+  })
+
+  it('keeps an explicit Automatic draft on the draft intake path', async () => {
+    const store = makeStore()
+    store.goals.planning.policy = {
+      enabled: true, expiresAt: '2099-01-01T00:00:00Z', admittedGoals: 0, maximumGoals: 2,
+    } as NonNullable<typeof store.goals.planning.policy>
+    const text = 'Preserve this draft without planning or execution.'
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save goal' }))
+    await waitFor(() => expect(store.goals.submit).toHaveBeenCalledWith(text, false, undefined, undefined))
+    expect(store.chat.send).not.toHaveBeenCalled()
+  })
+
 })

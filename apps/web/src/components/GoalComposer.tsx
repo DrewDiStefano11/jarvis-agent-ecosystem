@@ -3,7 +3,7 @@ import { Mic } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { projectGroups, suggestProject } from '../state/projects'
 import type { HomeMotionLevel } from '../state/homePreferences'
-import { needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
+import { isActionableGoal, isExplicitDraft, needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
 import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
@@ -21,7 +21,7 @@ const starters = [
 ]
 
 const modeOptions: SelectOption[] = [
-  { value: 'auto', label: 'Automatic', description: 'Detects status lookups, steering, or planning', icon: 'sparkles' },
+  { value: 'auto', label: 'Automatic', description: 'Routes chat, workspace lookups, and explicit goals', icon: 'sparkles' },
   { value: 'goal', label: 'Goal', description: 'Submit objective for bounded planning', icon: 'tasks' },
   { value: 'draft', label: 'Draft only', description: 'Save request without starting a model run', icon: 'file' },
   { value: 'research', label: 'Research', description: 'Bounded planning draft (external web inactive)', icon: 'search' },
@@ -93,7 +93,7 @@ export function GoalComposer({
   onAnsweredChange,
   externalQuery = null,
 }: Props) {
-  const { goals, tasks, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
+  const { goals, chat, tasks, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
 
@@ -137,16 +137,20 @@ export function GoalComposer({
     onAnsweredChange?.(Boolean(workspaceQuestion(value)))
   }
 
-  const steeringCmd = !close && !goals.pending && !attachment && mode === 'auto' && selectedTask && onSteerTask
-    ? parseSteeringCommand(text)
+  const steeringCmd = !close && !chat?.selected && !goals.pending && !attachment && mode === 'auto' && selectedTask && onSteerTask
+    ? (/\b(task|work|goal|job)\b/i.test(text) ? parseSteeringCommand(text) : null)
     : null
   const lookup = !steeringCmd && !goals.pending && !attachment && mode === 'auto' && workspaceQuestion(text)
   const missingScope = Boolean(lookup && parentId && !scope)
   const question = !missingScope && lookup
-  const clarify = missingScope || (!steeringCmd && !question && !goals.pending && !attachment && mode === 'auto' && needsClarification(text))
+  const draftOnly = mode === 'draft' || (mode === 'auto' && isExplicitDraft(text))
+  const conversation = Boolean(chat && !close && !parentId && !attachment && !import.meta.env?.VITE_SHOWCASE
+    && mode === 'auto' && !draftOnly && !goals.pending && !steeringCmd && !question
+    && (chat.selected || !isActionableGoal(text)))
+  const clarify = missingScope || (!conversation && !steeringCmd && !question && !goals.pending && !attachment && mode === 'auto' && needsClarification(text))
   const answered = workspaceQuestion(answer)
-  const plan = goals.pending ? Boolean(goals.pending.planningConsent) : !steeringCmd && mode !== 'draft' && mode !== 'monitor' && !clarify && !question && canPlan && !outsideScope
-  const action = goals.busy ? 'Saving…' : goals.pending ? 'Retry same request' : steeringCmd ? `Confirm ${steeringCmd} task` : clarify ? 'Choose a mode' : question ? 'Show answer' : plan ? 'Send for bounded planning' : 'Save goal'
+  const plan = goals.pending ? Boolean(goals.pending.planningConsent) : !steeringCmd && !draftOnly && mode !== 'monitor' && !conversation && !clarify && !question && canPlan && !outsideScope
+  const action = chat?.busy ? 'Waiting for Jarvis…' : goals.busy ? 'Saving…' : goals.pending ? 'Retry same request' : steeringCmd ? `Confirm ${steeringCmd} task` : clarify ? 'Choose a mode' : question ? 'Show answer' : conversation ? 'Send message' : plan ? 'Send for bounded planning' : 'Save goal'
   const suggestion = !project && !parentId && !goals.pending && suggestProject(text, projects)
 
   // Real system activity state for the Intelligence Core
@@ -185,7 +189,7 @@ export function GoalComposer({
         ? 'Workspace lookup'
         : clarify
           ? 'Mode needed'
-          : mode === 'monitor'
+          : conversation ? 'Conversation' : mode === 'monitor'
             ? 'Monitoring draft (cron off)'
             : mode === 'research'
               ? 'Bounded research draft'
@@ -246,6 +250,15 @@ export function GoalComposer({
       if (!close) setProject('')
       return
     }
+    if (conversation) {
+      setReply({ text: '', projectId: '', goalId: goals.selected?.id, extId: externalQuery?.id })
+      if (await chat.send(text.trim())) {
+        setDraft('')
+        onTypingStateChange?.(false)
+        goals.newConversation()
+      }
+      return
+    }
     if (clarify) { document.getElementById('request-mode')?.focus(); return }
     if (import.meta.env?.VITE_SHOWCASE) return
     setAnswer('')
@@ -253,6 +266,7 @@ export function GoalComposer({
     try {
       const payload = goals.pending ? text : composeSubmissionText()
       const saved = await goals.submit(payload, plan, parentId ?? undefined, scope || undefined)
+      chat?.clear()
       setMode('auto')
       setProject(initialProject)
       setDraft('')
@@ -292,7 +306,7 @@ export function GoalComposer({
           Saved · {receipt} <Link to="/" onClick={close}>Open conversation</Link>
         </p>
       )}
-      {!close && !goals.selected && !answered && (
+      {!close && !goals.selected && !chat?.selected && !answered && (
         <section className={`goal-welcome${immersive ? ' is-immersive' : ''}`} aria-labelledby="goal-heading">
           <HomeHorizonBackdrop />
           <div className="goal-welcome-core">
@@ -308,7 +322,7 @@ export function GoalComposer({
           <h1 id="goal-heading">{immersive ? 'Jarvis Companion Active' : 'What can I help with?'}</h1>
         </section>
       )}
-      {!close && !goals.selected && !answered && showProactiveSignal && proactiveSignal && (
+      {!close && !goals.selected && !chat?.selected && !answered && showProactiveSignal && proactiveSignal && (
         <div className="home-proactive-row">
           <div className={`home-proactive-pill tone-${proactiveSignal.tone}`} role="status">
             <span className="home-proactive-dot" aria-hidden="true" />
@@ -339,6 +353,8 @@ export function GoalComposer({
         </div>
       )}
 
+      {!close && chat?.busy && <p role="status" className="draft-policy">Jarvis is preparing a local reply…</p>}
+      {!close && chat?.error && <p role="alert" className="draft-policy">{chat.error}</p>}
       <form id="goal-form" className="goal-composer" onSubmit={event => { event.preventDefault(); void submit() }}>
         {parentId && (
           <div className="followup-banner" role="status">
@@ -363,7 +379,7 @@ export function GoalComposer({
             value={text}
             maxLength={2000}
             rows={1}
-            readOnly={goals.busy || Boolean(goals.pending)}
+            readOnly={goals.busy || chat?.busy || Boolean(goals.pending)}
             onChange={event => {
               const next = event.target.value
               setDraft(next)
@@ -372,7 +388,7 @@ export function GoalComposer({
             onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
-                if (Array.from(text.trim()).length >= 3) event.currentTarget.form?.requestSubmit()
+                if (Array.from(text.trim()).length >= (conversation ? 1 : 3)) event.currentTarget.form?.requestSubmit()
               }
             }}
           />
@@ -443,7 +459,7 @@ export function GoalComposer({
 
             {autoIntentLabel && <span className="compose-intent-pill">{autoIntentLabel}</span>}
 
-            {(text || project) && !parentId && !import.meta.env?.VITE_SHOWCASE && (
+            {!conversation && (text || project) && !parentId && !import.meta.env?.VITE_SHOWCASE && (
               <label className="goal-project">
                 <span>Project</span>
                 <input
@@ -471,7 +487,7 @@ export function GoalComposer({
             </Link>
             <button
               className="primary compose-send-btn"
-              disabled={(import.meta.env?.VITE_SHOWCASE && !question) || goals.busy || Array.from(text.trim()).length < 3}
+              disabled={(import.meta.env?.VITE_SHOWCASE && !question) || goals.busy || chat?.busy || chat?.loading || Array.from(text.trim()).length < (conversation ? 1 : 3)}
               type="submit"
               aria-label={action}
               title={action}
@@ -493,7 +509,7 @@ export function GoalComposer({
                 ? 'I can check task status and approvals here. Try “Status of” plus a task title, or choose Goal to submit work.'
                 : question
                   ? 'Read-only workspace answer · No task or model request'
-                  : import.meta.env?.VITE_SHOWCASE
+                  : conversation ? 'Local conversation · Text responses only' : import.meta.env?.VITE_SHOWCASE
                     ? 'Sample preview · Try a quick question below'
                     : mode === 'monitor'
                       ? 'Monitoring specification saved as draft · Recurring schedules are disabled'

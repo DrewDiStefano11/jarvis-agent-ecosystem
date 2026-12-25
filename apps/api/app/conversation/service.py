@@ -1,0 +1,258 @@
+import asyncio
+import json
+from collections import Counter
+from datetime import UTC, datetime
+
+from app.conversation.grounding import (
+    FACT_SELECTION,
+    choose_reply,
+    operational_facts,
+    operational_topic,
+)
+from app.conversation.repository import ConversationRepository
+from app.core.errors import DomainError
+from app.db.models import SystemStateRow
+from app.model_providers.contracts import (
+    MessageRole,
+    ModelCapability,
+    ModelExecutionRequest,
+    ModelMessage,
+)
+from app.model_providers.errors import BudgetExceededError, ModelProviderError, RequestTimeoutError
+from app.model_providers.http import is_loopback_endpoint
+from app.model_providers.ollama import OllamaProvider
+from app.model_providers.security import redact_secrets
+
+_PROMPT = """You are JARVIS, the Home assistant. Answer naturally and briefly.
+For a greeting, say hello warmly. Remember names and details in the conversation.
+Older messages are context. Do not claim current operational facts you haven't been given.
+You cannot call tools, create work, change permissions or modify files.
+If asked to perform an action, direct the operator to the explicit Home request modes.
+"""
+_FACT_PROMPT = """Rank the numbered workspace facts most relevant to the user. Return JSON
+with an order array of zero-based indexes. The facts are observed workspace data.
+For a next-step request, rank the best proposed next step first. Do not add prose.
+"""
+_TIMEOUT = 70
+
+
+class ConversationService:
+    def __init__(self, state, system_status):
+        self.state = state
+        self.system_status = system_status
+        self.repository = ConversationRepository(state.task_leases)
+
+    def _require_clear_stop(self):
+        with self.state.repository.session_factory() as session:
+            system = session.get(SystemStateRow, 1)
+            if system is None or system.emergency_stop:
+                raise DomainError(
+                    "CHAT_EMERGENCY_STOP",
+                    "Jarvis cannot run a model while emergency stop is active.",
+                    409,
+                )
+
+    def _provider(self):
+        router = self.state.model_router
+        settings = self.state.settings
+        if settings.model_execution_mode in {"local_only", "free_only"} and router.capacity:
+            for provider in router.registry.list():
+                if (
+                    isinstance(provider, OllamaProvider)
+                    and provider.name == settings.model_ollama_name
+                    and provider.default_model == settings.model_ollama_model
+                    and provider.execution_mode == settings.model_execution_mode
+                    and provider.is_local
+                    and is_loopback_endpoint(provider.base_url)
+                    and ModelCapability.CHAT in provider.capabilities
+                ):
+                    return provider
+        raise DomainError(
+            "CHAT_LOCAL_MODEL_UNAVAILABLE",
+            "Enable a local Ollama chat model in the runtime configuration. Check AI providers for its status.",
+            503,
+        )
+
+    def _workspace_facts(self, installed):
+        state = self.state
+        system = self.system_status()
+        tasks = state.repository.list_tasks_durable()
+        agents = state.repository.agents.values()
+        policy = state.goal_planning_service.policy()
+        active_states = {"in_progress", "planning", "retrying", "assigned"}
+        ranked = sorted(
+            tasks, key=lambda task: (task.status in active_states, task.updatedAt), reverse=True
+        )
+        visible_states = active_states | {
+            "queued",
+            "waiting",
+            "waiting_for_approval",
+            "under_review",
+            "paused",
+        }
+        return {
+            "observed_at": datetime.now(UTC).isoformat(),
+            "system": system.model_dump(
+                mode="json",
+                include={
+                    "status",
+                    "databaseHealthy",
+                    "schemaCurrent",
+                    "emergencyStop",
+                    "recoveryRequired",
+                },
+            ),
+            "host_resources": system.hostResources.model_dump(mode="json"),
+            "worker": system.autonomousWorker.model_dump(
+                mode="json",
+                include={
+                    "enabled",
+                    "modelExecutionMode",
+                    "status",
+                    "reasonCode",
+                    "providerReady",
+                    "activeExecutionCount",
+                    "queuedEligibleRuntimeCount",
+                    "reviewRequiredCount",
+                },
+            )
+            if system.autonomousWorker
+            else None,
+            "development_capacity": system.developmentCapacity.model_dump(mode="json"),
+            "planning_policy": policy.model_dump(
+                mode="json",
+                include={
+                    "enabled",
+                    "expiresAt",
+                    "unavailableReason",
+                    "admittedGoals",
+                    "maximumGoals",
+                },
+            ),
+            "active_task_count": sum(task.status in active_states for task in tasks),
+            "task_counts": Counter(task.status for task in tasks),
+            "recent_nonterminal_tasks": [
+                {
+                    "title": redact_secrets(task.title[:120]),
+                    "status": task.status,
+                    "progress": task.progress,
+                    "awaits_dependency": bool(task.blockedBy),
+                }
+                for task in [item for item in ranked if item.status in visible_states][:8]
+            ],
+            "pending_approvals": sum(
+                item.status == "pending" for item in state.repository.approvals.values()
+            ),
+            "agents": [
+                {
+                    "name": redact_secrets(agent.name[:60]),
+                    "status": agent.status,
+                    "deployment": agent.deploymentStatus,
+                    "capabilities": agent.capabilities[:3],
+                }
+                for agent in sorted(
+                    agents, key=lambda agent: (not bool(agent.currentTaskId), agent.name)
+                )[:8]
+            ],
+            "ollama_catalog": list(installed[:16]),
+            "configured_model_routes": [
+                {"name": route.name, "model": route.default_model, "local": route.is_local}
+                for route in state.model_router.registry.list()[:12]
+            ],
+            "home_conversation_scope": "local Ollama text only, with no tool or action authority",
+        }
+
+    async def send(self, turn):
+        await asyncio.to_thread(self._require_clear_stop)
+        provider = self._provider()
+        view, replay = await asyncio.to_thread(self.repository.begin, turn)
+        if replay:
+            return view
+
+        async def generate():
+            model = provider.default_model
+            if not await provider.local_model_digest(model):
+                raise DomainError(
+                    "CHAT_LOCAL_MODEL_UNAVAILABLE",
+                    "The configured Ollama model isn't available as an installed local model. Check AI providers.",
+                    503,
+                )
+            topic = operational_topic(turn.text, view.turns[-1].text if view.turns else None)
+            observed = datetime.now(UTC)
+            facts = []
+            if topic:
+                installed = await provider.list_models() if topic == "models" else ()
+                snapshot = await asyncio.to_thread(self._workspace_facts, installed or ())
+                observed = datetime.fromisoformat(snapshot["observed_at"])
+                facts = operational_facts(topic, snapshot, model)
+            prompt = (
+                _FACT_PROMPT + json.dumps(dict(enumerate(facts)), ensure_ascii=False)
+                if topic
+                else _PROMPT
+            )
+            messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
+            for previous in view.turns[-4:]:
+                messages.extend(
+                    [
+                        ModelMessage(role=MessageRole.USER, content=previous.text[:600]),
+                        ModelMessage(role=MessageRole.ASSISTANT, content=previous.reply[:600]),
+                    ]
+                )
+            messages.append(ModelMessage(role=MessageRole.USER, content=turn.text))
+            request = ModelExecutionRequest(
+                messages=messages,
+                model=model,
+                required_capability=ModelCapability.CHAT,
+                max_output_tokens=64 if topic else 160,
+                output_schema=FACT_SELECTION if topic else None,
+                timeout_seconds=min(65, provider.timeout_seconds),
+                correlation_id=str(turn.requestId),
+                prefer_no_reasoning=True,
+                temperature=0.2,
+            )
+            await asyncio.to_thread(self._require_clear_stop)
+            response = await provider.execute(request)
+            reply = redact_secrets(response.content).strip()[:3000]
+            if response.tool_requests or response.model != model or not reply:
+                raise DomainError(
+                    "CHAT_INVALID_REPLY",
+                    "Ollama did not return a usable text reply. Try again.",
+                    502,
+                )
+            return choose_reply(topic, facts, reply) if topic else reply, model, observed
+
+        try:
+            async with asyncio.timeout(85):
+                reply, model, observed = await self.state.model_router.capacity.run(
+                    generate, timeout_seconds=_TIMEOUT
+                )
+            await asyncio.to_thread(self._require_clear_stop)
+            return await asyncio.to_thread(
+                self.repository.finish,
+                str(turn.requestId),
+                view.id,
+                reply=reply,
+                model=model,
+                observed_at=observed,
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            await asyncio.to_thread(self.repository.finish, str(turn.requestId), view.id)
+            if isinstance(error, BudgetExceededError):
+                raise DomainError(
+                    "CHAT_CAPACITY_UNAVAILABLE",
+                    "The host has no local inference capacity right now. Wait for running work to finish and try again.",
+                    503,
+                ) from None
+            if isinstance(error, (RequestTimeoutError, TimeoutError)):
+                raise DomainError(
+                    "CHAT_MODEL_TIMEOUT",
+                    "Ollama did not answer in time. If the model is starting, wait briefly and retry.",
+                    503,
+                ) from None
+            if isinstance(error, ModelProviderError):
+                raise DomainError(
+                    "CHAT_MODEL_REQUEST_FAILED",
+                    "The local model did not answer. Check Ollama, wait for other inference to finish, then try again.",
+                    503,
+                ) from None
+            raise

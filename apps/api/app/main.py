@@ -120,7 +120,7 @@ from app.team_selection.router import router as team_selection_router
 from app.tool_execution.router import router as tool_execution_router
 from app.tool_execution.service import ToolExecutionService
 
-DATABASE_REVISION = "20261223_provider_live_test"
+DATABASE_REVISION = "20261224_home_provider_join"
 IdempotencyKeyHeader = Annotated[
     str | None,
     Header(
@@ -1071,6 +1071,12 @@ def create_app(
             autonomousWorker=snapshot["autonomous_status"],
             **snapshot["lease_counts"],
         )
+
+    from app.conversation.router import router as conversation_router
+    from app.conversation.service import ConversationService
+
+    app.state.conversation_service = ConversationService(app.state, system_status)
+    app.include_router(conversation_router)
 
     @app.get("/api/system/status", response_model=TypedApiResponse[SystemStatus])
     async def get_system_status() -> ApiResponse:

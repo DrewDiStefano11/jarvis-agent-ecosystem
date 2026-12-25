@@ -287,7 +287,7 @@ class OllamaProvider(ProviderBase):
 
     async def local_model_digest(self, model: str) -> str | None:
         """Verify an exact installed model manifest without asking Ollama to run it."""
-        if not self.is_local or self.execution_mode != "local_only":
+        if not self.is_local or self.execution_mode not in {"local_only", "free_only"}:
             return None
         try:
             body = await self._model_catalog()

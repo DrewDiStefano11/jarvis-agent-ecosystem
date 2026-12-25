@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react'
 import { post, request, WS_URL } from '../api/client'
+import { useConversationState } from './useConversationState'
 import { useGoalsState } from './useGoalsState'
 import { useResultsState } from './useResultsState'
 import { useRuntimeState } from './useRuntimeState'
@@ -50,6 +51,7 @@ interface AppState {
 
 interface Store extends AppState {
   goals: ReturnType<typeof useGoalsState>
+  chat: ReturnType<typeof useConversationState>
   results: ReturnType<typeof useResultsState>
   coordination: ReturnType<typeof useCoordinationState>
   decomposition: ReturnType<typeof useDecompositionState>
@@ -130,6 +132,7 @@ function parseSnapshot(payload: Record<string, unknown>): {
 export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState(initial)
   const goals = useGoalsState()
+  const chat = useConversationState()
   const results = useResultsState()
   const runtime = useRuntimeState(state.lastSync)
   const catalog = useCatalogState(runtime.refreshRuntime)
@@ -410,6 +413,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       ...state,
       runtime,
       goals,
+      chat,
       results,
       catalog,
       decomposition,
@@ -426,7 +430,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       demoPulse,
       toggleDemoPulse,
     }),
-    [state, runtime, goals, results, catalog, decomposition, coordination, office, tools, providers, refresh, action, selectedAgentId, selectedTaskId, demoPulse, toggleDemoPulse],
+    [state, runtime, goals, chat, results, catalog, decomposition, coordination, office, tools, providers, refresh, action, selectedAgentId, selectedTaskId, demoPulse, toggleDemoPulse],
   )
   return <Context.Provider value={value}>{children}</Context.Provider>
 }
