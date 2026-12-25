@@ -85,7 +85,10 @@ planning when evidence is absent and continues advisory analysis.
 An operator can instead supply up to four distinct approved profile digests in
 `planner_profile_pool`. The scheduler ranks qualified profiles using the existing
 role scores after checking each model's installed manifest through its local
-Ollama adapter. Measured pass rate and p95 latency break equal-score ties. It selects the highest-ranked model that fits the frozen context.
+Ollama adapter. Pins for the same provider and model share one manifest lookup
+per ranking pass. The highest-ranked pin whose manifest matches represents that
+model. Measured pass rate and p95 latency break equal-score ties. The scheduler
+selects the highest-ranked model that fits the frozen context.
 The native run records the selected profile digest, provider, and model. If that
 model later changes or the profile becomes stale, dispatch refuses the request.
 The scheduler considers alternatives before queueing. It makes no fallback

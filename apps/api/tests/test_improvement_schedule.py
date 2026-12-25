@@ -1603,6 +1603,7 @@ async def test_exhausted_reviewed_successor_requires_new_material_evidence(
         ("context", False),
         ("latency", False),
         ("reliability", False),
+        ("duplicate_profiles", False),
     ],
 )
 async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_model(
@@ -1649,6 +1650,20 @@ async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_mod
         original.with_name(f"{pin}.json").write_bytes(contents)
         pins[model] = pin
 
+    if unavailable == "duplicate_profiles":
+        del pins["strongest"], pins["conditional"]
+        for name, manifest, score in (
+            ("stale_eligible", "f" * 64, 1.0),
+            ("lower_scoring_eligible", available_digest, 0.8),
+        ):
+            profile = json.loads(original.with_name(f"{pins['eligible']}.json").read_bytes())
+            profile["run"]["local_model_digest"] = manifest
+            profile["roles"]["planner"]["score"] = score
+            contents = json.dumps(profile).encode()
+            pin = sha256(contents).hexdigest()
+            original.with_name(f"{pin}.json").write_bytes(contents)
+            pins[name] = pin
+
     scheduler.policy = scheduler.policy.model_copy(
         update={"planner_profile_sha256": None, "planner_profile_pool": tuple(pins.values())}
     )
@@ -1670,11 +1685,13 @@ async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_mod
     runtime = app.state.agent_runtime_service
     run_id = RUN_PREFIX + scheduled.task_id
     catalog = []
+    catalog_requests = []
     calls = []
     inference = planner_fixture_transport(calls)
 
     def transport(request):
         if request.method == "GET":
+            catalog_requests.append(request.url.path)
             return httpx.Response(200, json={"models": catalog})
         assert json.loads(request.content)["model"] == "eligible"
         response = inference(request)
@@ -1696,12 +1713,17 @@ async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_mod
                 {"name": "alternate", "digest": "d" * 64},
             ]
         )
+        catalog_requests.clear()
         await queue_scheduled_planning(app, scheduler)
         queued = runtime.repository.load_run(run_id)
         assert queued.state == "queued"
         request = queued.specification.autonomous_execution
         assert request.model_name == "eligible"
         assert request.planner_profile_sha256 == pins["eligible"]
+        if unavailable == "duplicate_profiles":
+            # Two installed identities and four qualified pins. The stale,
+            # higher-scoring pin cannot win selection.
+            assert catalog_requests == ["/api/tags"] * 2
 
         if drift:
             # The best original candidate now works, but the selected one has
