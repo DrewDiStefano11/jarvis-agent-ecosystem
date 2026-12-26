@@ -63,7 +63,8 @@ This checklist is strictly for reviewers and repository owners. Reviewers must c
 - [ ] For unattended integration verify the current owner delegation, all exact hosted jobs, protected validation, reviewer independence and findings. Moderate risk requires the second independent review and additional validation. Recheck branch protections, revocation and emergency stop. Otherwise hold for explicit review.
 - [ ] Re-verify the exact head SHA immediately before merge to ensure no late pushes occurred.
 - [ ] Verify independent review under the rules in force on the base branch. The [single-owner review conditions](../CONTRIBUTING.md#independent-review-in-a-single-owner-repository) allow automated review without an additional human reviewer. Record evidence and resolve findings. An empty thread list proves neither.
-- [ ] For automated review, verify independence, read-only access, complete coverage and passing hosted CI for this revision. Check the additional security review, authority analysis and Drew's explicit acceptance when required.
+- [ ] For automated review, verify independence, read-only access, complete candidate coverage and passing hosted CI for this revision.
+- [ ] Verify that the review record covers applicable security risks in proportion to the change. One independent Codex review may cover both functional and security requirements. Check applicable security regression tests, authority analysis, Drew's explicit acceptance and any additional independent review required by the merge policy.
 - [ ] Ensure that documentation matches the final repository state.
   - *Warning:* Documentation claims must match repository state.
 

@@ -119,12 +119,20 @@ review against the updated base.
   implementation, approve its own work, resolve threads or merge. Require
   successful hosted CI on the exact candidate for this option. A reaction,
   an unexplained clean result or an incomplete diff is insufficient.
-- Security-sensitive changes listed above also require a separate independent
-  security review, relevant security regression tests and Drew's recorded
-  acceptance of the exact head, tree, findings and residual risks. For changes
-  to authorization, trust or security policy, both reviews must trace who
-  can grant and exercise authority and examine evidence for denied operations,
-  self-authorization, revocation and recovery wherever applicable.
+- A single independent Codex review can satisfy functional and security review
+  requirements when it covers the complete candidate and documents the relevant
+  security risks and evidence in proportion to the change. A clean general
+  review alone does not establish security coverage. An adequate review needs
+  no separate security-review receipt or GitHub badge solely for administrative
+  completeness.
+- Security-sensitive changes listed above still require relevant security
+  regression tests and Drew's recorded acceptance of the exact head, tree,
+  findings and residual risks. For changes to authorization, trust or security
+  policy, the review must trace who can grant and exercise authority and examine
+  evidence for denied operations, self-authorization, revocation and recovery
+  wherever applicable. Require additional independent review when warranted by
+  a concrete unresolved risk, inadequate review coverage or an existing
+  risk-based integration requirement.
 - Repeat automated reviews and CI if the head or candidate tree changes.
   Missing evidence, unverified independence or incomplete coverage blocks
   merging until corrected and independently reviewed. A fresh automated
