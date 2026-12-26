@@ -15,14 +15,14 @@ repair attempts):
 - provider calls per invocation (``max_total_calls``)
 - output size (``max_output_chars``) and prompt size (``max_context_chars``)
 - per-call timeout (``per_call_timeout_seconds``) and overall deadline
-  (``deadline_seconds``, checked between models)
+  (``deadline_seconds``, enforced across installed-local models)
 
 Nothing here changes production routing: the runner only observes and reports.
 """
 
 from __future__ import annotations
 
-import time
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
@@ -99,7 +99,7 @@ class QualificationBounds(BaseModel):
         default=900.0,
         ge=1.0,
         le=3600.0,
-        description="Wall-clock deadline for one invocation, checked between models.",
+        description="Wall-clock deadline for an installed-local evaluation invocation.",
     )
 
     def evaluation_bounds(self) -> EvaluationBounds:
@@ -233,6 +233,7 @@ async def run_qualification(
             "stopped_early": report.stopped_early,
             "failure_codes": dict(report.failure_codes),
             "total_calls": int(report.metrics.get("total_calls", 0)),
+            "attempt_diagnostics": report.metrics["attempt_diagnostics"],
         },
         warnings=tuple(warnings),
     )
@@ -398,7 +399,8 @@ async def qualify_installed_models(
     active_bounds = bounds or DEFAULT_BOUNDS
     requested = parse_roles(list(roles) if roles is not None else None)
     stamp = evaluated_at or _now()
-    started = time.monotonic()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + active_bounds.deadline_seconds
     profiles: list[ModelProfile] = []
     warnings: list[str] = []
     remaining_calls = active_bounds.max_total_calls
@@ -408,8 +410,27 @@ async def qualify_installed_models(
             f"{len(models)} models truncated to {active_bounds.max_models} by max_models"
         )
     for model in limited:
-        elapsed = time.monotonic() - started
-        if elapsed > active_bounds.deadline_seconds:
+        profile = None
+        if loop.time() < deadline:
+            timer = asyncio.timeout_at(deadline)
+            try:
+                async with timer:
+                    profile = await run_installed_local_qualification(
+                        settings,
+                        model=model,
+                        provider_name=provider_name,
+                        roles=requested,
+                        bounds=active_bounds,
+                        repetitions=repetitions,
+                        allow_repair=allow_repair,
+                        repo_sha=repo_sha,
+                        evaluated_at=stamp,
+                        _global_call_budget=remaining_calls,
+                    )
+            except TimeoutError:
+                if not timer.expired():
+                    raise
+        if profile is None or loop.time() >= deadline:
             profiles.append(
                 unavailable_profile(
                     provider=provider_name or "unresolved",
@@ -418,29 +439,13 @@ async def qualify_installed_models(
                     evaluated_at=stamp,
                     evaluation_suite_digest=evaluation_suite_digest(),
                     repo_sha=repo_sha,
-                    reason=(
-                        f"deadline_seconds exceeded after {elapsed:.1f}s "
-                        f"(limit {active_bounds.deadline_seconds:.1f}s)"
-                    ),
+                    reason=f"deadline_seconds exhausted (limit {active_bounds.deadline_seconds:.1f}s)",
                 )
             )
-            warnings.append(f"deadline exceeded before model {model!r}")
+            warnings.append(f"deadline exceeded before qualification completed for model {model!r}")
             continue
-        profiles.append(
-            await run_installed_local_qualification(
-                settings,
-                model=model,
-                provider_name=provider_name,
-                roles=requested,
-                bounds=active_bounds,
-                repetitions=repetitions,
-                allow_repair=allow_repair,
-                repo_sha=repo_sha,
-                evaluated_at=stamp,
-                _global_call_budget=remaining_calls,
-            )
-        )
-        consumed = int(profiles[-1].run.get("total_calls", 0))
+        profiles.append(profile)
+        consumed = int(profile.run.get("total_calls", 0))
         remaining_calls = max(0, remaining_calls - consumed)
         if remaining_calls == 0:
             warnings.append("max_total_calls exhausted; remaining models not executed")

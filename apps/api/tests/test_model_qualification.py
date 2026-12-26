@@ -7,6 +7,7 @@ so no Ollama service, download, or network access is ever required.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -78,6 +79,7 @@ from app.model_qualification.runner import (
     DEFAULT_BOUNDS,
     QualificationBounds,
     build_run,
+    qualify_installed_models,
     run_fixture_qualification,
     run_installed_local_qualification,
     run_qualification,
@@ -90,6 +92,35 @@ from app.model_qualification.scoring import (
 )
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+async def test_installed_qualification_deadline_cancels_active_model(monkeypatch) -> None:
+    started = []
+    cancelled = []
+
+    async def qualify(_settings, *, model, **_kwargs):
+        started.append(model)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(model)
+
+    monkeypatch.setattr("app.model_qualification.runner.run_installed_local_qualification", qualify)
+    profiles, warnings = await qualify_installed_models(
+        Settings(),
+        models=("slow-model", "next-model"),
+        roles=["planner"],
+        bounds=QualificationBounds(deadline_seconds=1),
+    )
+
+    assert started == cancelled == ["slow-model"]
+    assert [profile.model for profile in profiles] == ["slow-model", "next-model"]
+    for profile in profiles:
+        assert profile.status == "unavailable"
+        assert profile.roles["planner"].qualification == "not_evaluated"
+        assert "deadline_seconds exhausted" in profile.run["unavailable_reason"]
+        assert "local_model_digest" not in profile.run
+    assert len(warnings) == 2
 
 
 # --------------------------------------------------------------------------
@@ -452,6 +483,10 @@ async def test_repair_retry_qualification() -> None:
     assert record.qualification == QualificationLevel.CONDITIONAL.value
     operational = record.evidence["operational"]
     assert operational["repair_count"] == 1
+    assert operational["attempt_diagnostics"]["first_pass_outcomes"] == {
+        "json_parse_error": 1,
+    }
+    assert operational["attempt_diagnostics"]["repair_outcomes"] == {"ok": 1}
     assert record.evidence["metrics"]["repair_success_rate"] == 1.0
     assert record.evidence["metrics"]["repair_frequency"] > 0.34
 
@@ -1087,6 +1122,8 @@ async def test_unavailable_case_is_retained_in_role_operational_evidence() -> No
     assert metrics.metrics["case_pass_rate"] == 1.0
     assert metrics.operational["request_count"] == len(cases)
     assert metrics.failure_codes["timeout"] == 1
+    assert metrics.operational["attempt_diagnostics"]["timeout_rate"] == 1 / len(cases)
+    assert metrics.operational["attempt_diagnostics"]["first_pass_validation_rate"] == 1.0
     assert assess_role(role, metrics).qualification == QualificationLevel.NOT_EVALUATED
 
 

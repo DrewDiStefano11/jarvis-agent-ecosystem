@@ -8,6 +8,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -26,6 +27,8 @@ from app.model_evaluation.comparison import (
 from app.model_evaluation.providers import (
     EvalProvider,
     EvaluationUnavailableError,
+    LocalEvaluationHandle,
+    LocalRouterProvider,
     ScriptedFixtureProvider,
     build_local_provider,
 )
@@ -37,6 +40,7 @@ from app.model_evaluation.runner import (
     score_expectations,
 )
 from app.model_providers.contracts import ModelExecutionRequest, ModelExecutionResponse
+from app.model_providers.errors import ProviderUnavailableError, RequestTimeoutError
 
 
 async def test_fixture_positive_control_passes_every_case() -> None:
@@ -103,6 +107,46 @@ async def test_repair_path_recovers_and_is_measured() -> None:
     assert report.metrics["repair_frequency"] == 0.5
     assert report.metrics["repair_success_rate"] == 1.0
     assert report.cases[0].attempts[-1].failure_code == EvalFailureCode.OK
+    assert report.failure_codes == {"ok": 2}
+    assert report.metrics["attempt_diagnostics"] == {
+        "first_pass_outcomes": {"json_parse_error": 1},
+        "repair_outcomes": {"ok": 1},
+        "first_pass_scored_count": 1,
+        "first_pass_validation_rate": 0.0,
+        "first_pass_invalid_output_rate": 1.0,
+        "timeout_rate": 0.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "timeout_rate"),
+    [
+        (RequestTimeoutError("adapter timed out"), EvalFailureCode.TIMEOUT, 1.0),
+        (ProviderUnavailableError("provider unavailable"), EvalFailureCode.PROVIDER_ERROR, 0.0),
+    ],
+)
+async def test_installed_local_router_failure_diagnostics(error, code, timeout_rate) -> None:
+    router = AsyncMock()
+    router.execute.side_effect = error
+    provider = LocalRouterProvider(
+        LocalEvaluationHandle(
+            router=router,
+            requirements=object(),
+            budget=object(),
+            provider_name="local",
+            model_name="test-model",
+        )
+    )
+    report = await run_evaluation(provider, (case_by_id("capability-basic"),), allow_repair=True)
+    router.execute.assert_awaited_once()
+    assert report.failure_codes == {code.value: 1}
+    diagnostics = report.metrics["attempt_diagnostics"]
+    assert diagnostics["first_pass_outcomes"] == {code.value: 1}
+    assert diagnostics["repair_outcomes"] == {}
+    assert diagnostics["first_pass_scored_count"] == 0
+    assert diagnostics["first_pass_invalid_output_rate"] is None
+    assert diagnostics["first_pass_validation_rate"] is None
+    assert diagnostics["timeout_rate"] == timeout_rate
 
 
 async def test_repair_disabled_keeps_malformed_failure() -> None:
@@ -147,6 +191,24 @@ async def test_call_timeout_maps_to_failure_code() -> None:
         provider, (case,), bounds=EvaluationBounds(per_call_timeout_seconds=0.05)
     )
     assert report.cases[0].attempts[0].failure_code == EvalFailureCode.TIMEOUT
+
+
+async def test_external_cancellation_survives_concurrent_provider_completion() -> None:
+    case = case_by_id("capability-basic")
+
+    class FinishingProvider(ScriptedFixtureProvider):
+        async def generate(self, request: ModelExecutionRequest) -> ModelExecutionResponse:
+            if self.calls:
+                await asyncio.sleep(0)
+            else:
+                evaluation.cancel()
+            return await super().generate(request)
+
+    provider = FinishingProvider({case.case_id: [case.reference_output] * 2})
+    evaluation = asyncio.create_task(run_evaluation(provider, (case,), repetitions=2))
+    with pytest.raises(asyncio.CancelledError):
+        await evaluation
+    assert len(provider.calls) == 1
 
 
 async def test_call_level_failures_do_not_inflate_structure_rates() -> None:

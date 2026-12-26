@@ -83,8 +83,29 @@ installed local models
   -> qualified / conditional / unqualified / not_evaluated
   -> deterministic role ranking      (app.model_qualification.ranking)
   -> machine-readable role profile   (app.model_qualification.profile)
-  -> future production-routing input (NOT applied by this milestone)
 ```
+
+### First-pass and repair evidence
+
+New evaluation JSON reports include `metrics.attempt_diagnostics`. Qualification
+profiles include the same diagnostics under `run.attempt_diagnostics` and under
+each assessed role's `evidence.operational.attempt_diagnostics`. The first-pass
+histogram records the original result even when a repair changes the final
+verdict. A separate histogram records repair outcomes. Both use fixed evaluator
+codes and omit response text.
+
+First-pass validation and invalid-output rates use primary responses that the
+evaluator could score. Invalid output here means a JSON parse or schema failure.
+Other expectation failures remain visible in the histogram. Timeout rate uses
+all recorded primary and repair attempts, including unavailable cases. A typed
+timeout from the installed-local router and an evaluator deadline both count
+as timeouts. A rate with no observations is `null`. These counts describe calls
+at the evaluator boundary. A provider can make multiple transport attempts
+within one such call.
+
+The qualification verdict still uses the existing final-response metrics and
+gates. Existing artifacts remain readable and can omit `attempt_diagnostics`.
+Fixture measurements describe scripted responses only.
 
 ## Role taxonomy
 
@@ -451,14 +472,20 @@ reported as a failed model.
 | `max_output_chars` | 20000 | accepted response size |
 | `max_context_chars` | 20000 | prompt size per case (larger cases are skipped with a warning) |
 | `per_call_timeout_seconds` | 120 | per-call timeout |
-| `deadline_seconds` | 900 | wall-clock deadline, checked between models |
+| `deadline_seconds` | 900 | shared wall-clock deadline for the installed-local evaluation batch |
 
 The effective call ceiling for a single model is the smaller of its per-model
 limit and the remaining invocation budget. Fixture and installed-local batches
 charge every attempted call, including repairs, against a shared budget across
 models. Once it is exhausted, subsequent models are reported as unavailable
 without a quality verdict. Exceeding a bound truncates deterministically and
-records a warning. If the last available call
+records a warning. The batch deadline covers model preflight, evaluation and
+manifest verification. On expiry the caller cancels the active qualification
+and reports its model and any later models as unavailable. Completed profiles
+are retained. The deadline bounds the client and provides no measurement of
+work an inference server may continue after client cancellation.
+
+If the last available call
 produces an invalid response, the evaluator records that attempt and its failure
 before stopping at the repair boundary. Role-level operational evidence counts
 attempts and failures for unavailable cases, including timeouts. Quality rates
