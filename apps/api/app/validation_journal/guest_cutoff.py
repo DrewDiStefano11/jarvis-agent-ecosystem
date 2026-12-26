@@ -81,16 +81,23 @@ def watch_boot(pipe, fence, intent, capsule, claim, *, ready=None):
                 ready.set()
             while True:
                 _check(end, claim)
-                if pipe.poll(min(0.5, max(0, end - monotonic()))):
+                try:
+                    readable = pipe.poll(min(0.5, max(0, end - monotonic())))
+                except (EOFError, BrokenPipeError):
+                    return
+                if readable:
                     try:
                         challenge = pipe.recv_bytes(48)
-                    except EOFError:
+                    except (EOFError, BrokenPipeError):
                         return
                     if len(challenge) != 48 or challenge[:32] != identity:
                         refuse()
                     fence.require_current(intent, capsule, claim)
                     _check(end, claim)
-                    pipe.send_bytes(os.getpid().to_bytes(8, "big") + challenge)
+                    try:
+                        pipe.send_bytes(os.getpid().to_bytes(8, "big") + challenge)
+                    except BrokenPipeError:
+                        return
                 else:
                     try:
                         fence.require_current(intent, capsule, claim)

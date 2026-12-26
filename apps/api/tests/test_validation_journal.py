@@ -5026,7 +5026,7 @@ def _watch_test_boot(pipe, raw, stopped, revoke, ready):
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Private Windows message pipe")
-@pytest.mark.parametrize("case", ["disconnect", "revoked", "wrong", "dead"])
+@pytest.mark.parametrize("case", ["disconnect", "preclosed", "revoked", "wrong", "dead"])
 def test_independent_boot_cutoff(case):
     import multiprocessing
     from datetime import timedelta
@@ -5051,6 +5051,20 @@ def test_independent_boot_cutoff(case):
     )
     ctx = multiprocessing.get_context("spawn")
     sender, receiver = ctx.Pipe()
+    if case == "preclosed":
+        from types import SimpleNamespace as NS
+
+        from app.validation_journal.guest_boot import GuestBootFence
+        from app.validation_journal.guest_cutoff import watch_boot
+
+        stopped_bindings = []
+        fence = object.__new__(GuestBootFence)
+        fence.require_current = lambda *_: None
+        fence.stop_owned = stopped_bindings.append
+        sender.close()
+        watch_boot(receiver, fence, NS(registration=NS(binding=claim.vm_id)), None, claim)
+        assert stopped_bindings == [claim.vm_id]
+        return
     stopped, revoke, ready = ctx.Event(), ctx.Event(), ctx.Event()
     process = ctx.Process(
         target=_watch_test_boot, args=(receiver, claim.model_dump_json(), stopped, revoke, ready)
