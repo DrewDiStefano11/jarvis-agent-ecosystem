@@ -31,7 +31,6 @@ def build_request(assembler, task, context, admission, dispatch_id, timeout, *, 
         ):
             refuse("DEVELOPMENT_CONTEXT_REVIEW_REQUIRED")
     context_hash = context.context_hash
-    payload = context.model_dump(mode="json")
     if baseline is not None:
         from app.development_agent.corrections import correction_context_hash
 
@@ -56,6 +55,17 @@ def build_request(assembler, task, context, admission, dispatch_id, timeout, *, 
             historical_baseline=reference(baseline.context),
             baseline_snapshot_hash=baseline.snapshot_hash,
         )
+    else:
+        # The reservation retains the full native observation and its digest.
+        # The model only needs the selected leaves and their existing changes.
+        payload = context.model_dump(mode="json")
+        selected = set(context.selection.paths)
+        payload["observation"]["entries"] = [
+            item for item in payload["observation"]["entries"] if item["path"] in selected
+        ]
+        payload["code_state"]["changes"] = [
+            item for item in payload["code_state"]["changes"] if item["path"] in selected
+        ]
     source = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     improvement = admission.plan.improvement_evidence
     evidence_source = (
