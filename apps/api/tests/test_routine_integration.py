@@ -36,28 +36,43 @@ T0, T1 = "1" * 40, "2" * 40
 BRANCH = "codex/jarvis-" + "0" * 32
 
 
-@pytest.mark.parametrize("check_app, approval_count", [(None, 1), (210, 1), (211, 1), (211, 0)])
-def test_automatic_review_rule_requires_the_independent_app_source(repo, check_app, approval_count):
+@pytest.mark.parametrize(
+    "review_app_id, review_source, governance_source, approval_count, error",
+    [
+        (None, None, 210, 1, None),
+        (None, None, 210, 0, "ROUTINE_STRICT_BASE_REQUIRED"),
+        (211, None, 210, 1, "ROUTINE_AUTOMATED_REVIEW_REQUIRED"),
+        (211, 210, 210, 1, "ROUTINE_AUTOMATED_REVIEW_REQUIRED"),
+        (211, 211, None, 1, "ROUTINE_GOVERNANCE_CHECK_REQUIRED"),
+        (211, 211, 211, 1, "ROUTINE_GOVERNANCE_CHECK_REQUIRED"),
+        (211, 211, 210, 1, None),
+        (211, 211, 210, 0, "ROUTINE_STRICT_BASE_REQUIRED"),
+    ],
+)
+def test_automatic_review_rules_require_independent_sources_and_counted_approval(
+    repo, review_app_id, review_source, governance_source, approval_count, error
+):
     rules = repo.rules()
     rules[0]["parameters"]["required_approving_review_count"] = approval_count
     checks = rules[1]["parameters"]["required_status_checks"]
-    checks.append({"context": "jarvis/integration-authority", "integration_id": 210})
-    if check_app is not None:
-        checks.append({"context": "jarvis/independent-review", "integration_id": check_app})
+    if governance_source is not None:
+        checks.append(
+            {"context": "jarvis/integration-authority", "integration_id": governance_source}
+        )
+    if review_source is not None:
+        checks.append({"context": "jarvis/independent-review", "integration_id": review_source})
     rules.extend({"type": name} for name in ("deletion", "non_fast_forward"))
-    if check_app == 211 and approval_count:
-        verify_main_rules(rules, governance_app_id=210, review_app_id=211)
+    if error is None:
+        verify_main_rules(rules, governance_app_id=210, review_app_id=review_app_id)
     else:
         with pytest.raises(DomainError) as refused:
-            verify_main_rules(rules, governance_app_id=210, review_app_id=211)
-        assert refused.value.code == (
-            "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
-            if approval_count
-            else "ROUTINE_STRICT_BASE_REQUIRED"
-        )
+            verify_main_rules(rules, governance_app_id=210, review_app_id=review_app_id)
+        assert refused.value.code == error
 
 
-@pytest.mark.parametrize("fault", [None, "source", "neutral", "head", "review", "duplicate"])
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "source", "neutral", "head", "review", "duplicate"]
+)
 def test_independent_review_check_requires_exact_success_from_the_enrolled_app(repo, fault):
     reviewer = repo.target.reviewer_app
     scope = replace(
@@ -76,6 +91,8 @@ def test_independent_review_check_requires_exact_success_from_the_enrolled_app(r
     elif fault == "review":
         check["external_id"] = subject.external_id("independent-review-2")
     repo.check_runs = [check, check] if fault == "duplicate" else [check]
+    if fault == "missing":
+        repo.check_runs.clear()
     if fault is None:
         _review_check(repo, scope, subject, 1)
     else:
@@ -84,13 +101,19 @@ def test_independent_review_check_requires_exact_success_from_the_enrolled_app(r
         assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
 
 
-def test_independent_reviewer_app_cannot_publish_its_own_pr_review(repo):
+@pytest.mark.parametrize("role", ["author", "publisher", "integrator"])
+def test_independent_reviewer_app_cannot_share_a_candidate_role(repo, role):
     reviewer = repo.target.reviewer_app
     scope = replace(
         repo.scope,
         automatic=SimpleNamespace(review_app_id=reviewer.app_id, governance_app_id=210, app_id=203),
     )
-    repo.pr["user"] = {"id": reviewer.bot_id}
+    if role == "author":
+        repo.pr["user"] = {"id": reviewer.bot_id}
+    elif role == "publisher":
+        scope = replace(scope, publisher_ids=(*scope.publisher_ids, reviewer.bot_id))
+    elif role == "integrator":
+        scope = replace(scope, integrator_id=reviewer.bot_id)
     with pytest.raises(DomainError) as refused:
         prepare_independent_review_check(repo, scope, 12)
     assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
@@ -1105,7 +1128,8 @@ def test_automatic_request_requires_durable_rule_ci_review_and_app_evidence(unat
 
 
 @pytest.mark.parametrize(
-    "fault", ["unsigned", "no_update_fence", "exempt_app", "no_owner_gate", "high"]
+    "fault",
+    ["unsigned", "no_update_fence", "unknown_update_policy", "exempt_app", "no_owner_gate", "high"],
 )
 def test_automatic_merge_refuses_missing_or_unsuitable_evidence(unattended, repo, fault):
     p = unattended
@@ -1115,6 +1139,12 @@ def test_automatic_merge_refuses_missing_or_unsuitable_evidence(unattended, repo
     if fault == "no_update_fence":
         repo.ruleset = lambda identifier: (
             {**original(identifier), "rules": []} if identifier == 43 else original(identifier)
+        )
+    if fault == "unknown_update_policy":
+        repo.ruleset = lambda identifier: (
+            {**original(identifier), "rules": [{"type": "update"}]}
+            if identifier == 43
+            else original(identifier)
         )
     if fault == "exempt_app":
         repo.ruleset = lambda identifier: (
