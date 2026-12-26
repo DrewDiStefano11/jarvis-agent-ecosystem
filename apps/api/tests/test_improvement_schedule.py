@@ -1603,6 +1603,7 @@ async def test_exhausted_reviewed_successor_requires_new_material_evidence(
         ("context", False),
         ("latency", False),
         ("reliability", False),
+        ("duplicate_profiles", False),
     ],
 )
 async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_model(
@@ -1649,6 +1650,20 @@ async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_mod
         original.with_name(f"{pin}.json").write_bytes(contents)
         pins[model] = pin
 
+    if unavailable == "duplicate_profiles":
+        del pins["strongest"], pins["conditional"]
+        for name, manifest, score in (
+            ("stale_eligible", "f" * 64, 1.0),
+            ("lower_scoring_eligible", available_digest, 0.8),
+        ):
+            profile = json.loads(original.with_name(f"{pins['eligible']}.json").read_bytes())
+            profile["run"]["local_model_digest"] = manifest
+            profile["roles"]["planner"]["score"] = score
+            contents = json.dumps(profile).encode()
+            pin = sha256(contents).hexdigest()
+            original.with_name(f"{pin}.json").write_bytes(contents)
+            pins[name] = pin
+
     scheduler.policy = scheduler.policy.model_copy(
         update={"planner_profile_sha256": None, "planner_profile_pool": tuple(pins.values())}
     )
@@ -1670,11 +1685,13 @@ async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_mod
     runtime = app.state.agent_runtime_service
     run_id = RUN_PREFIX + scheduled.task_id
     catalog = []
+    catalog_requests = []
     calls = []
     inference = planner_fixture_transport(calls)
 
     def transport(request):
         if request.method == "GET":
+            catalog_requests.append(request.url.path)
             return httpx.Response(200, json={"models": catalog})
         assert json.loads(request.content)["model"] == "eligible"
         response = inference(request)
@@ -1696,12 +1713,17 @@ async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_mod
                 {"name": "alternate", "digest": "d" * 64},
             ]
         )
+        catalog_requests.clear()
         await queue_scheduled_planning(app, scheduler)
         queued = runtime.repository.load_run(run_id)
         assert queued.state == "queued"
         request = queued.specification.autonomous_execution
         assert request.model_name == "eligible"
         assert request.planner_profile_sha256 == pins["eligible"]
+        if unavailable == "duplicate_profiles":
+            # Two installed identities and four qualified pins. The stale,
+            # higher-scoring pin cannot win selection.
+            assert catalog_requests == ["/api/tags"] * 2
 
         if drift:
             # The best original candidate now works, but the selected one has
@@ -1738,3 +1760,157 @@ def test_planner_profile_pool_is_explicit_and_bounded(invalid):
     }
     with pytest.raises(ValidationError):
         ImprovementSchedulePolicy(**updates[invalid])
+
+
+@pytest.mark.asyncio
+async def test_scheduled_routing_rollover_preserves_review_binding_and_fences_live_run(
+    schedule_app, tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    import httpx
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.core.errors import DomainError
+    from app.db.models import TaskRow
+    from app.development_agent import dispatch
+    from app.models.domain import Task
+    from app.self_improvement import schedule
+    from app.self_improvement.scheduled_planning import (
+        RUN_PREFIX,
+        has_scheduled_review_binding,
+        queue_scheduled_planning,
+        require_scheduled_planning,
+    )
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    provider, profile_file, data = await prepare_planner_fixture(
+        app, scheduler, policy, actor, tmp_path
+    )
+    profile_file.write_bytes(data)
+    scheduled = await scheduler.tick()
+    assert configure_task_actor(app, scheduled.task_id, actor.stable_key) == actor.actor_id
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                json={"models": [{"name": "qwen2.5:14b-instruct", "digest": "a" * 64}]},
+            )
+        ),
+    ) as client:
+        provider._client = client
+        await queue_scheduled_planning(app, scheduler)
+
+    run = app.state.agent_runtime_service.repository.load_run(RUN_PREFIX + scheduled.task_id)
+    assert run is not None and run.state == "queued"
+    initial_schedule_digest = schedule.policy_digest(scheduler.policy)
+    initial_development_digest = dispatch.policy_digest()
+
+    original_read = Path.read_text
+    routing_file = (
+        Path(dispatch.__file__).resolve().parents[1] / "model_qualification/scheduled_routing.py"
+    )
+
+    def upgraded(path, *args, **kwargs):
+        text = original_read(path, *args, **kwargs)
+        return text + "\n# simulated routing revision\n" if path == routing_file else text
+
+    monkeypatch.setattr(Path, "read_text", upgraded)
+    assert schedule.policy_digest(scheduler.policy) != initial_schedule_digest
+    assert dispatch.policy_digest() != initial_development_digest
+
+    with scheduler.sessions() as session:
+        task_row = session.get(TaskRow, scheduled.task_id)
+        assert has_scheduled_review_binding(
+            session, run.specification, Task.model_validate(task_row.payload)
+        )
+        with pytest.raises(DomainError) as error:
+            require_scheduled_planning(
+                session, app.state.settings, app.state.identity_service, run.specification
+            )
+        assert error.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_coding_profile_pool_shares_manifest_lookup_across_duplicate_pins(
+    schedule_app, tmp_path
+):
+    import json
+    from hashlib import sha256
+
+    import httpx
+
+    from app.model_qualification.policy import policy_for
+    from app.model_qualification.roles import QualificationRole
+    from app.model_qualification.scheduled_routing import ranked_installed_profiles
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    provider, original, data = await prepare_planner_fixture(
+        app, scheduler, policy, actor, tmp_path
+    )
+    base_profile = json.loads(data)
+    coding_role = json.loads(json.dumps(base_profile["roles"]["planner"]))
+    coding_role["role"] = "coding"
+    coding_role["gates"] = [
+        {
+            "key": gate.key,
+            "metric": gate.metric,
+            "direction": gate.direction,
+            "threshold": gate.threshold,
+            "observed": gate.threshold,
+            "passed": True,
+            "mandatory": gate.mandatory,
+            "status": "passed",
+            "description": gate.description,
+        }
+        for gate in policy_for(QualificationRole.CODING).gates
+    ]
+    base_profile["roles"]["coding"] = coding_role
+
+    pins = {}
+    for name, model, manifest, score in (
+        ("stale_best", "coder-a", "f" * 64, 1.0),
+        ("current_best", "coder-a", "a" * 64, 0.9),
+        ("current_lower", "coder-a", "a" * 64, 0.8),
+        ("backup", "coder-b", "b" * 64, 0.85),
+    ):
+        candidate = json.loads(json.dumps(base_profile))
+        candidate["model"] = model
+        candidate["run"]["local_model_digest"] = manifest
+        candidate["roles"]["coding"].update(score=score, qualification="qualified")
+        contents = json.dumps(candidate).encode()
+        pin = sha256(contents).hexdigest()
+        original.with_name(f"{pin}.json").write_bytes(contents)
+        pins[name] = pin
+
+    catalog_requests = []
+
+    def transport(request):
+        catalog_requests.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {"name": "coder-a", "digest": "a" * 64},
+                    {"name": "coder-b", "digest": "b" * 64},
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9", transport=httpx.MockTransport(transport)
+    ) as client:
+        provider._client = client
+        ranked = await ranked_installed_profiles(
+            app.state.settings,
+            tuple(pins.values()),
+            QualificationRole.CODING,
+            (provider,),
+        )
+
+    assert catalog_requests == ["/api/tags"] * 2
+    assert [(pin, profile.model) for pin, profile in ranked] == [
+        (pins["current_best"], "coder-a"),
+        (pins["backup"], "coder-b"),
+    ]
