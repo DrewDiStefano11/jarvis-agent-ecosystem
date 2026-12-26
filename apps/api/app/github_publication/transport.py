@@ -296,12 +296,20 @@ class GitHubReader:
         return self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
 
     def publish_integration_check(self, prepare, expected_app_id):
-        """Independent check host only. Rebuild the check after resolving credentials."""
         from app.routine_merge_authority import GOVERNANCE_CHECK
 
+        return self._publish_protected_check(prepare, expected_app_id, GOVERNANCE_CHECK)
+
+    def publish_independent_review_check(self, prepare, expected_app_id):
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        return self._publish_protected_check(prepare, expected_app_id, REVIEW_CHECK)
+
+    def _publish_protected_check(self, prepare, expected_app_id, check_name):
+        """Independent check host only. Rebuild the check after resolving credentials."""
         payload = prepare()
         if (
-            payload["name"] != GOVERNANCE_CHECK
+            payload["name"] != check_name
             or payload["status"] != "completed"
             or payload["conclusion"] != "success"
         ):
@@ -334,13 +342,43 @@ class GitHubReader:
     def invalidate_integration_check(self, identifier, expected_app_id, before_send):
         from app.routine_merge_authority import GOVERNANCE_CHECK
 
+        self._invalidate_protected_check(identifier, expected_app_id, before_send, GOVERNANCE_CHECK)
+
+    def invalidate_independent_review_check(
+        self, identifier, expected_app_id, before_send, *, expected
+    ):
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        binding = {key: expected[key] for key in ("head_sha", "external_id")}
+        self._invalidate_protected_check(
+            identifier, expected_app_id, before_send, REVIEW_CHECK, binding=binding
+        )
+        updated = self._get(f"/check-runs/{identifier}")
+        if (
+            updated.get("id") != identifier
+            or updated.get("name") != REVIEW_CHECK
+            or updated.get("app", {}).get("id") != expected_app_id
+            or updated.get("status") != "completed"
+            or updated.get("conclusion") != "failure"
+            or any(updated.get(key) != value for key, value in binding.items())
+        ):
+            raise DomainError(
+                "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+                "The independent check withdrawal could not be verified.",
+                409,
+            )
+
+    def _invalidate_protected_check(
+        self, identifier, expected_app_id, before_send, check_name, *, binding=None
+    ):
         if type(identifier) is not int or identifier <= 0:
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check ID.", 409)
         path = f"/check-runs/{identifier}"
         check = self._get(path)
         if (
-            check.get("name") != GOVERNANCE_CHECK
+            check.get("name") != check_name
             or check.get("app", {}).get("id") != expected_app_id
+            or any(check.get(key) != value for key, value in (binding or {}).items())
         ):
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
         self._request(
@@ -417,10 +455,11 @@ class GitHubReader:
                 ) from None
         raise DomainError("GITHUB_EVIDENCE_LIMIT", "GitHub pagination exceeded its bound.", 502)
 
-    def checks(self, sha):
+    def checks(self, sha, *, include_history=False):
         if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
             raise DomainError("GITHUB_HEAD_INVALID", "Invalid commit SHA.")
-        return self._pages(f"/commits/{sha}/check-runs", "check_runs", {"filter": "latest"})
+        check_filter = "all" if include_history else "latest"
+        return self._pages(f"/commits/{sha}/check-runs", "check_runs", {"filter": check_filter})
 
     def statuses(self, sha):
         if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
