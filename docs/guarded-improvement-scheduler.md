@@ -92,7 +92,13 @@ selects the highest-ranked model that fits the frozen context.
 The native run records the selected profile digest, provider, and model. If that
 model later changes or the profile becomes stale, dispatch refuses the request.
 The scheduler considers alternatives before queueing. It makes no fallback
-inference call for an already queued run.
+inference call for an already queued run. Updating `scheduled_routing.py`
+changes both the scheduled improvement policy digest and the development
+admission policy digest: saved scheduled planning results remain reviewable,
+while queued planning bindings and prior-digest development roots or same-task
+correction lineages fail closed. Drain or retire queued bindings and active
+development roots under the existing revision before updating, and admit
+post-cutover follow-ups as new tasks.
 
 An operator can accept a scheduled planning result in Inbox and explicitly
 create a development draft. The review transaction creates the same-project
