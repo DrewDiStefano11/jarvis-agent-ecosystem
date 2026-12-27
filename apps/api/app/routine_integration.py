@@ -201,7 +201,15 @@ def _changes(reader, code, allowed):
     return changes, head_tree, risk
 
 
-def _strict(reader, *, automatic=None, readback=None):
+def _strict(
+    reader,
+    *,
+    automatic=None,
+    readback=None,
+    production_destination_proof=None,
+    owner_key=None,
+    owner_acceptance_revoked=None,
+):
     # Effective rules describe what applies to the branch, but omit who may
     # bypass them. Accept only rulesets whose explicit exemption list is empty.
     base = reader.base_details()
@@ -210,7 +218,20 @@ def _strict(reader, *, automatic=None, readback=None):
         "ROUTINE_PROTECTION_UNVERIFIED",
     )
     if automatic is not None:
-        rules, protection_digest = verify_rules(reader, automatic, readback(), datetime.now(UTC))
+        proof = (
+            production_destination_proof()
+            if callable(production_destination_proof)
+            else production_destination_proof
+        )
+        rules, protection_digest = verify_rules(
+            reader,
+            automatic,
+            readback(),
+            datetime.now(UTC),
+            production_destination_proof=proof,
+            owner_key=owner_key,
+            owner_acceptance_revoked=owner_acceptance_revoked,
+        )
     else:
         rules, protection_digest = reader.rules(), None
     sources = {rule["ruleset_id"] for rule in rules}
@@ -504,14 +525,34 @@ def confirmed_reviews(target, scope, number, code, risk, reviews):
 class RoutineIntegrator:
     """One externally triggered step with protected validation and durable effect claims."""
 
-    def __init__(self, reader, scope, *, readback=None, merge_transport=None):
+    def __init__(
+        self,
+        reader,
+        scope,
+        *,
+        readback=None,
+        merge_transport=None,
+        production_destination_proof=None,
+        owner_key=None,
+        owner_acceptance_revoked=None,
+    ):
         self.reader = reader
         self.scope = scope
         self.readback = readback
         self.merge_transport = merge_transport
+        self.production_destination_proof = production_destination_proof
+        self.owner_key = owner_key
+        self.owner_acceptance_revoked = owner_acceptance_revoked
 
     def strict(self):
-        return _strict(self.reader, automatic=self.scope.automatic, readback=self.readback)
+        return _strict(
+            self.reader,
+            automatic=self.scope.automatic,
+            readback=self.readback,
+            production_destination_proof=self.production_destination_proof,
+            owner_key=self.owner_key,
+            owner_acceptance_revoked=self.owner_acceptance_revoked,
+        )
 
     def governance(self, number, code, tree, preview, review_id):
         subject = GovernanceSubject(

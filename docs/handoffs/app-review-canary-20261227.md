@@ -117,14 +117,51 @@ deliberately denied integrator update or merge on the exact production
 destination, with unchanged refs, bound to the exact candidate
 `after_sha` parents/head/tree, recorded as a numeric rule-suite ID. The
 independent verifier re-reads that denial with
-`certify_production_destination`. The proof expires after 60 seconds and
-requires an owner-acceptance digest. `verify_rules` accepts omitted
-production REST parameters only when that fresh signed proof is supplied.
-Without it, enrollment stays fail-closed. `IntegrationScope.automatic`
-stays unset until the owner accepts this exact head, the live canary
-evidence, and a separately authorized production proof window.
+`certify_production_destination`. Freshness is taken from GitHub's
+rule-suite `pushed_at`, re-read on every verification, and expires after
+60 seconds. Future-dated or out-of-window suites fail closed. Owner
+acceptance must be an Ed25519 signature over the exact repository,
+destination, candidate and suite, using the same owner-authority pattern
+as `owner_acceptance_check`. A digest-shaped string is not acceptance.
+The installed `MergeAdapters` must re-supply that signed proof, owner
+key and revocation check on every `RoutineIntegrator.strict()` and
+pre-send recheck. Sealing alone is not enough. `verify_rules` accepts
+omitted production REST parameters only when that fresh signed proof is
+supplied. Without it, enrollment stays fail-closed.
+`IntegrationScope.automatic` stays unset until the owner accepts this
+exact head, the live canary evidence, and a separately authorized
+production proof window.
 
 This session does not run the production or canary probes.
+
+## First canary bootstrap
+
+`integrate_once` under automatic pins needs a certified canary on a
+different repository before it can mark a production PR ready or merge
+it. That distinct-repository guard stays in force. The first canary
+cannot be produced by standing production integration.
+
+The supported bootstrap is a separately owner-authorized disposable
+window on `DrewDiStefano11/jarvis-merge-canary-253` only:
+
+1. The owner authorizes the canary window. This session does not mint,
+   retrieve or handle App keys or tokens.
+2. The host confirms installed scopes for Apps `6366293`, `6366235` and
+   `6200342` without exporting credentials.
+3. Create a fresh native canary publication under isolated canary pins.
+   Do not reuse historical canary PR `#7`. The candidate must be a
+   counted-review publication on a `codex/jarvis-` branch, limited to a
+   routine path, with a distinct counted reviewer.
+4. Run the ordinary denial and merge probes in the live sequence below
+   with the disposable integrator App. Those probes are GitHub reads and
+   owner-authorized canary writes. They are not production
+   `integrate_once` and they do not enroll `IntegrationScope.automatic`.
+5. After owner acceptance of the live canary evidence,
+   `certify_github_canary` may sign the disposable record. Production
+   enrollment still requires either an explicit production REST `false`
+   or a separately authorized production destination proof.
+
+No production probe or settings change is authorized by this handoff.
 
 ## Bootstrap for a live candidate
 

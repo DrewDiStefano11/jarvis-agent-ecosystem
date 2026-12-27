@@ -129,6 +129,23 @@ class CertifiedCanary(Contract):
     signature: Signature
 
 
+class ProductionDestinationAcceptance(Contract):
+    """Owner-signed authorization for one production destination proof window."""
+
+    repository_id: PositiveID
+    destination_ruleset_id: PositiveID
+    denied_destination: str = Field(pattern=r"^refs/heads/[A-Za-z0-9._/-]+$", max_length=220)
+    denial_suite_id: PositiveID
+    before_sha: Commit
+    after_sha: Commit
+    candidate_head: Commit
+    candidate_tree: Commit
+    canary_sha256: Digest
+    issued_at: datetime
+    expires_at: datetime
+    signature: Signature
+
+
 class ProductionDestinationProof(Contract):
     """Owner-accepted production destination denial. Canary evidence cannot satisfy this."""
 
@@ -141,7 +158,7 @@ class ProductionDestinationProof(Contract):
     candidate_head: Commit
     candidate_tree: Commit
     canary_sha256: Digest
-    owner_acceptance: Digest
+    owner_acceptance: ProductionDestinationAcceptance
     observed_at: datetime
 
     def validate_for(self, target, pins):
@@ -183,6 +200,44 @@ def _ruleset_shape(item):
 def _commit_sha(value):
     _require(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value))
     return value
+
+
+def _github_denial_time(denial, now, *, window=timedelta(seconds=60)):
+    """Bind freshness to GitHub's rule-suite timestamp, never a caller clock."""
+    pushed = datetime.fromisoformat(str(denial["pushed_at"]).replace("Z", "+00:00"))
+    _require(pushed.tzinfo is not None and timedelta(0) <= now - pushed <= window)
+    return pushed
+
+
+def _verify_production_acceptance(acceptance, owner_key, proof, *, now, revoked):
+    code = "ROUTINE_DESTINATION_UNVERIFIED"
+    try:
+        approval = ProductionDestinationAcceptance.model_validate(acceptance)
+        _require(
+            isinstance(owner_key, str)
+            and callable(revoked)
+            and approval.repository_id == proof.repository_id
+            and approval.destination_ruleset_id == proof.destination_ruleset_id
+            and approval.denied_destination == proof.denied_destination
+            and approval.denial_suite_id == proof.denial_suite_id
+            and approval.before_sha == proof.before_sha
+            and approval.after_sha == proof.after_sha
+            and approval.candidate_head == proof.candidate_head
+            and approval.candidate_tree == proof.candidate_tree
+            and approval.canary_sha256 == proof.canary_sha256
+            and approval.issued_at <= now < approval.expires_at
+            and approval.expires_at - approval.issued_at <= timedelta(hours=1),
+            code,
+        )
+        payload = approval.model_dump(mode="json", exclude={"signature"})
+        message = b"jarvis-owner-production-destination-v1\0" + digest(payload).encode("ascii")
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(owner_key)).verify(
+            bytes.fromhex(approval.signature), message
+        )
+        _require(revoked(digest(payload)) is False, code)
+        return approval
+    except (InvalidSignature, TypeError, ValueError, AttributeError):
+        raise DomainError(code, "Exact owner acceptance is required.", 409) from None
 
 
 def _denied_candidate(reader, denial, *, before_sha, head, tree):
@@ -380,18 +435,25 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
     )
 
 
-def certify_production_destination(reader, pins, record, signing_key):
+def certify_production_destination(
+    reader, pins, record, signing_key, *, owner_key, revoked, now=None
+):
     """Re-read a production destination denial. A canary certificate cannot replace this."""
     try:
         record = ProductionDestinationProof.model_validate(record)
         record.validate_for(reader.target, pins)
+        now = datetime.now(UTC) if now is None else now
         _require(
             reader.target.base_branch == "main"
             and signing_key.public_key().public_bytes_raw().hex() == pins.rules_verifier_key
         )
+        _verify_production_acceptance(
+            record.owner_acceptance, owner_key, record, now=now, revoked=revoked
+        )
         destination = reader.ruleset(record.destination_ruleset_id)
         _destination(destination, pins, allow_unobserved_update_flag=True)
         denial = reader._get(f"/rulesets/rule-suites/{record.denial_suite_id}")
+        _github_denial_time(denial, now)
         _require(
             denial["repository_id"] == record.repository_id
             and denial["actor_id"] == pins.bot_id
@@ -434,7 +496,7 @@ def certify_production_destination(reader, pins, record, signing_key):
     )
 
 
-def _production_destination_proof(reader, pins, signed, now):
+def _production_destination_proof(reader, pins, signed, now, *, owner_key, revoked):
     signed = SignedProductionDestinationProof.model_validate(signed)
     evidence = signed.evidence
     _verify_signature(
@@ -445,10 +507,13 @@ def _production_destination_proof(reader, pins, signed, now):
         "ROUTINE_DESTINATION_UNVERIFIED",
     )
     evidence.validate_for(reader.target, pins)
-    _require(timedelta(0) <= now - evidence.observed_at <= timedelta(seconds=60))
+    _verify_production_acceptance(
+        evidence.owner_acceptance, owner_key, evidence, now=now, revoked=revoked
+    )
     destination = reader.ruleset(pins.destination_ruleset_id)
     _destination(destination, pins, allow_unobserved_update_flag=True)
     denial = reader._get(f"/rulesets/rule-suites/{evidence.denial_suite_id}")
+    _github_denial_time(denial, now)
     _require(
         denial["repository_id"] == evidence.repository_id
         and denial["actor_id"] == pins.bot_id
@@ -475,7 +540,16 @@ def _production_destination_proof(reader, pins, signed, now):
     )
 
 
-def verify_rules(reader, pins, signed, now, production_destination_proof=None):
+def verify_rules(
+    reader,
+    pins,
+    signed,
+    now,
+    production_destination_proof=None,
+    *,
+    owner_key=None,
+    owner_acceptance_revoked=None,
+):
     """Match the independent bypass readback to live GitHub rules and destination."""
     try:
         signed = SignedRulesetReadback.model_validate(signed)
@@ -508,7 +582,14 @@ def verify_rules(reader, pins, signed, now, production_destination_proof=None):
             # Default-off: omitted REST parameters stay unverified unless a fresh
             # production destination proof is supplied. Canary denial is not reused.
             _require(production_destination_proof is not None)
-            _production_destination_proof(reader, pins, production_destination_proof, now)
+            _production_destination_proof(
+                reader,
+                pins,
+                production_destination_proof,
+                now,
+                owner_key=owner_key,
+                revoked=owner_acceptance_revoked,
+            )
             _destination(destination, pins, allow_unobserved_update_flag=True)
         else:
             _destination(destination, pins)
@@ -557,7 +638,14 @@ def verify_rules(reader, pins, signed, now, production_destination_proof=None):
 
 
 def seal_ruleset_readback(
-    reader, pins, certified_canary, signing_key, production_destination_proof=None
+    reader,
+    pins,
+    certified_canary,
+    signing_key,
+    production_destination_proof=None,
+    *,
+    owner_key=None,
+    owner_acceptance_revoked=None,
 ):
     """Run in the separate rules verifier with authoritative settings visibility."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -599,6 +687,8 @@ def seal_ruleset_readback(
         receipt,
         datetime.now(UTC),
         production_destination_proof=production_destination_proof,
+        owner_key=owner_key,
+        owner_acceptance_revoked=owner_acceptance_revoked,
     )
     return receipt
 
@@ -661,6 +751,9 @@ class MergeAdapters:
 
     signing_key: object
     ruleset_readback: object
+    production_destination_proof: object = None
+    owner_key: object = None
+    owner_acceptance_revoked: object = None
 
 
 class InstallationCredential:

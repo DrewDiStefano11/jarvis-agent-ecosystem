@@ -519,7 +519,11 @@ class ProtectedIntegration:
                             transport.close()
 
                 engine_kwargs = dict(
-                    readback=adapters.ruleset_readback, merge_transport=merge_transport
+                    readback=adapters.ruleset_readback,
+                    merge_transport=merge_transport,
+                    production_destination_proof=adapters.production_destination_proof,
+                    owner_key=adapters.owner_key,
+                    owner_acceptance_revoked=adapters.owner_acceptance_revoked,
                 )
             reader = GitHubReader(target, credential)
             stack.callback(reader.close)

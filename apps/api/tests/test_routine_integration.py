@@ -1296,7 +1296,20 @@ def test_canary_certificate_cannot_prove_production_destination(unattended, repo
         candidate_head=HEAD,
         candidate_tree=T1,
         canary_sha256=pins.canary_sha256,
-        owner_acceptance="a" * 64,
+        owner_acceptance={
+            "repository_id": repo.target.repository_id,
+            "destination_ruleset_id": pins.destination_ruleset_id,
+            "denied_destination": "refs/heads/codex/future",
+            "denial_suite_id": 9,
+            "before_sha": BASE,
+            "after_sha": TRIAL,
+            "candidate_head": HEAD,
+            "candidate_tree": T1,
+            "canary_sha256": pins.canary_sha256,
+            "issued_at": datetime.now(UTC),
+            "expires_at": datetime.now(UTC) + timedelta(minutes=5),
+            "signature": "0" * 128,
+        },
         observed_at=datetime.now(UTC),
     )
     original_get = repo._get
@@ -1308,7 +1321,14 @@ def test_canary_certificate_cannot_prove_production_destination(unattended, repo
 
     repo._get = missing_suite
     with pytest.raises(DomainError) as missing_live:
-        certify_production_destination(repo, pins, proof, repo.rules_key)
+        certify_production_destination(
+            repo,
+            pins,
+            proof,
+            repo.rules_key,
+            owner_key="b" * 64,
+            revoked=lambda _: False,
+        )
     assert missing_live.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
     repo._get = original_get
     repo.ruleset = original
@@ -1323,6 +1343,255 @@ def test_canary_certificate_cannot_prove_production_destination(unattended, repo
             production_destination_proof=repo.legacy_canary,
         )
     assert canary_reuse.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
+def _owner_acceptance(owner_key, pins, repo, **overrides):
+    from app.routine_merge_authority import ProductionDestinationAcceptance
+    from app.self_build.policy import digest
+
+    now = datetime.now(UTC)
+    fields = dict(
+        repository_id=repo.target.repository_id,
+        destination_ruleset_id=pins.destination_ruleset_id,
+        denied_destination="refs/heads/codex/future",
+        denial_suite_id=9,
+        before_sha=BASE,
+        after_sha=TRIAL,
+        candidate_head=HEAD,
+        candidate_tree=T1,
+        canary_sha256=pins.canary_sha256,
+        issued_at=now,
+        expires_at=now + timedelta(minutes=5),
+        signature="0" * 128,
+    )
+    fields.update(overrides)
+    record = ProductionDestinationAcceptance(**fields)
+    payload = record.model_dump(mode="json", exclude={"signature"})
+    return record.model_copy(
+        update={
+            "signature": owner_key.sign(
+                b"jarvis-owner-production-destination-v1\0" + digest(payload).encode()
+            ).hex()
+        }
+    )
+
+
+def _production_proof(owner_key, pins, repo, **overrides):
+    from app.routine_merge_authority import ProductionDestinationProof
+
+    fields = dict(
+        repository_id=repo.target.repository_id,
+        destination_ruleset_id=pins.destination_ruleset_id,
+        denied_destination="refs/heads/codex/future",
+        denial_suite_id=9,
+        before_sha=BASE,
+        after_sha=TRIAL,
+        candidate_head=HEAD,
+        candidate_tree=T1,
+        canary_sha256=pins.canary_sha256,
+        owner_acceptance=_owner_acceptance(owner_key, pins, repo),
+        observed_at=datetime.now(UTC),
+    )
+    fields.update(overrides)
+    return ProductionDestinationProof(**fields)
+
+
+def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/heads/codex/future"):
+    original = repo._get
+    denial = dict(
+        repository_id=repo.target.repository_id,
+        actor_id=actor_id,
+        ref=ref,
+        before_sha=BASE,
+        after_sha=TRIAL,
+        pushed_at=(pushed_at or datetime.now(UTC)).isoformat().replace("+00:00", "Z"),
+        result="fail",
+        rule_evaluations=[
+            dict(
+                rule_source={"id": 43},
+                rule_type="update",
+                enforcement="active",
+                result="fail",
+            )
+        ],
+    )
+
+    def get(path):
+        if path == "/rulesets/rule-suites/9":
+            return denial
+        if path == "/branches/codex%2Ffuture":
+            return {"commit": {"sha": BASE}}
+        return original(path)
+
+    repo._get = get
+    return denial
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "zero_digest",
+        "unknown_acceptance",
+        "mismatched_acceptance",
+        "stale",
+        "future",
+        "old_denial",
+    ],
+)
+def test_production_proof_requires_owner_signature_and_github_time(unattended, repo, fault):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.routine_merge_authority import certify_production_destination
+
+    pins = repo.scope.automatic
+    owner = Ed25519PrivateKey.generate()
+    original = repo.ruleset
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    pushed = datetime.now(UTC)
+    if fault == "stale":
+        pushed = pushed - timedelta(seconds=61)
+    if fault == "future":
+        pushed = pushed + timedelta(seconds=30)
+    if fault == "old_denial":
+        pushed = pushed - timedelta(days=365)
+    _install_production_denial(repo, pushed_at=pushed)
+    proof = _production_proof(owner, pins, repo)
+    if fault == "zero_digest":
+        proof = proof.model_copy(update={"owner_acceptance": "0" * 64})
+    if fault == "unknown_acceptance":
+        proof = proof.model_copy(
+            update={"owner_acceptance": _owner_acceptance(Ed25519PrivateKey.generate(), pins, repo)}
+        )
+    if fault == "mismatched_acceptance":
+        proof = proof.model_copy(
+            update={"owner_acceptance": _owner_acceptance(owner, pins, repo, candidate_head=MERGED)}
+        )
+    if fault == "old_denial":
+        proof = proof.model_copy(update={"observed_at": datetime.now(UTC)})
+    kwargs = dict(
+        owner_key=owner.public_key().public_bytes_raw().hex(),
+        revoked=lambda _: False,
+    )
+    if fault:
+        with pytest.raises(DomainError) as refused:
+            certify_production_destination(repo, pins, proof, repo.rules_key, **kwargs)
+        assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+        return
+    signed = certify_production_destination(repo, pins, proof, repo.rules_key, **kwargs)
+    assert signed.evidence.denial_suite_id == 9
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [None, "absent", "stale", "wrong_actor", "wrong_ref", "drifted", "canary_only"],
+)
+def test_omitted_production_parameters_reach_strict_only_with_live_proof(unattended, repo, fault):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.routine_integration import RoutineIntegrator
+    from app.routine_merge_authority import (
+        MergeAdapters,
+        certify_production_destination,
+        seal_ruleset_readback,
+    )
+
+    p = unattended
+    pins = repo.scope.automatic
+    owner = Ed25519PrivateKey.generate()
+    original = repo.ruleset
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    pushed = datetime.now(UTC) - (timedelta(seconds=61) if fault == "stale" else timedelta(0))
+    denial = _install_production_denial(
+        repo,
+        pushed_at=pushed,
+        actor_id=201 if fault == "wrong_actor" else 11,
+        ref="refs/heads/other" if fault == "wrong_ref" else "refs/heads/codex/future",
+    )
+    owner_hex = owner.public_key().public_bytes_raw().hex()
+
+    def revoked(_):
+        return False
+
+    proof = None
+    if fault != "absent":
+        if fault == "canary_only":
+            proof = repo.legacy_canary
+        else:
+            record = _production_proof(owner, pins, repo)
+            if fault != "stale" and fault not in {"wrong_actor", "wrong_ref"}:
+                proof = certify_production_destination(
+                    repo,
+                    pins,
+                    record,
+                    repo.rules_key,
+                    owner_key=owner_hex,
+                    revoked=revoked,
+                )
+            else:
+                proof = record
+    if fault == "drifted":
+        denial["after_sha"] = MERGED
+    adapters = MergeAdapters(
+        signing_key=lambda: None,
+        ruleset_readback=lambda: (
+            seal_ruleset_readback(
+                repo,
+                pins,
+                repo.legacy_canary,
+                repo.rules_key,
+                production_destination_proof=proof,
+                owner_key=owner_hex,
+                owner_acceptance_revoked=revoked,
+            )
+            if fault is None
+            else p.host.merge_adapters.ruleset_readback
+        ),
+        production_destination_proof=None if fault == "absent" else (lambda: proof),
+        owner_key=owner_hex,
+        owner_acceptance_revoked=revoked,
+    )
+    if fault is None:
+        p.host.merge_adapters = adapters
+        receipt = adapters.ruleset_readback()
+        engine = RoutineIntegrator(
+            repo,
+            repo.scope,
+            readback=adapters.ruleset_readback,
+            production_destination_proof=adapters.production_destination_proof,
+            owner_key=adapters.owner_key,
+            owner_acceptance_revoked=adapters.owner_acceptance_revoked,
+        )
+        first = engine.strict()
+        assert engine.strict() == first
+        assert receipt.evidence.repository_id == repo.target.repository_id
+        return
+    if fault != "absent":
+        with pytest.raises(DomainError):
+            seal_ruleset_readback(
+                repo,
+                pins,
+                repo.legacy_canary,
+                repo.rules_key,
+                production_destination_proof=proof,
+                owner_key=owner_hex,
+                owner_acceptance_revoked=revoked,
+            )
+    engine = RoutineIntegrator(
+        repo,
+        repo.scope,
+        readback=lambda: seal_ruleset_readback(repo, pins, repo.legacy_canary, repo.rules_key),
+        production_destination_proof=None if fault == "absent" else (lambda: proof),
+        owner_key=owner_hex,
+        owner_acceptance_revoked=revoked,
+    )
+    with pytest.raises(DomainError) as refused:
+        engine.strict()
+    assert refused.value.code in {
+        "ROUTINE_DESTINATION_UNVERIFIED",
+        "ROUTINE_PROTECTION_UNVERIFIED",
+        "ROUTINE_INTEGRATION_UNAVAILABLE",
+    }
 
 
 def test_production_readback_refuses_omitted_destination_parameters(unattended, repo):
