@@ -1,6 +1,7 @@
 # Independent GitHub App review canary
 
 The current host sequence is [the 27 December successor handoff](app-review-canary-20261227.md).
+Do not repeat the destination-parameter REST or GraphQL readback experiments.
 Keep `IntegrationScope.automatic` unset while the canary is incomplete. [PR #258](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/258) at `6d704a03603408970db75043420f596979e17a1e` still requires a counted approval in both modes. The protected deployment session owns all shared canary writes.
 
 ## Live observations

@@ -1116,6 +1116,99 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattend
     assert certified.observed.review_app_id == readback.evidence.review_app_id == reviewer_id
 
 
+def _omit_destination_parameters(ruleset):
+    if ruleset["id"] != 43:
+        return ruleset
+    return {**ruleset, "rules": [{"type": "update"}]}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [None, "missing_denial", "wrong_actor", "wrong_rule", "explicit_true", "empty_parameters"],
+)
+def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
+    unattended, repo, fault
+):
+    from app.routine_merge_authority import certify_github_canary, seal_ruleset_readback
+
+    original_ruleset = repo.ruleset
+    original_get = repo.canary_reader._get
+    denial_path = (
+        "/rulesets/rule-suites/"
+        + repo.legacy_canary.observed.github_evidence["retarget_denied_with_both_refs_unchanged"]
+    )
+
+    def ruleset(identifier):
+        current = original_ruleset(identifier)
+        if identifier != 43:
+            return current
+        if fault == "explicit_true":
+            return {
+                **current,
+                "rules": [
+                    {"type": "update", "parameters": {"update_allows_fetch_and_merge": True}}
+                ],
+            }
+        if fault == "empty_parameters":
+            return {**current, "rules": [{"type": "update", "parameters": {}}]}
+        return _omit_destination_parameters(current)
+
+    def get(path):
+        result = original_get(path)
+        if path != denial_path:
+            return result
+        if fault == "missing_denial":
+            raise KeyError(path)
+        if fault == "wrong_actor":
+            return {**result, "actor_id": 201}
+        if fault == "wrong_rule":
+            return {
+                **result,
+                "rule_evaluations": [
+                    {
+                        "rule_source": {"id": 43},
+                        "rule_type": "deletion",
+                        "enforcement": "active",
+                        "result": "fail",
+                    }
+                ],
+            }
+        return result
+
+    repo.ruleset = repo.canary_reader.ruleset = ruleset
+    repo.canary_reader._get = get
+    pins = repo.scope.automatic
+    canary = repo.legacy_canary.observed
+    if fault:
+        with pytest.raises(DomainError) as refused:
+            certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
+        assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+        return
+    certified = certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
+    assert certified.observed.destination_ruleset_id == 43
+    with pytest.raises(DomainError) as production:
+        seal_ruleset_readback(repo, pins, certified, repo.rules_key)
+    assert production.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
+def test_production_readback_refuses_omitted_destination_parameters(unattended, repo):
+    from app.routine_merge_authority import seal_ruleset_readback, verify_rules
+
+    original = repo.ruleset
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    pins = repo.scope.automatic
+    certified = repo.legacy_canary
+    with pytest.raises(DomainError) as omitted:
+        seal_ruleset_readback(repo, pins, certified, repo.rules_key)
+    assert omitted.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+    repo.ruleset = original
+    receipt = seal_ruleset_readback(repo, pins, certified, repo.rules_key)
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    with pytest.raises(DomainError) as live:
+        verify_rules(repo, pins, receipt, datetime.now(UTC))
+    assert live.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
 def test_automatic_request_requires_durable_rule_ci_review_and_app_evidence(unattended, repo):
     p = unattended
     assert p.host.advance(p.ref).commit == MERGED

@@ -151,7 +151,8 @@ def _ruleset_shape(item):
     return {key: item[key] for key in ("id", "target", "enforcement", "conditions", "rules")}
 
 
-def _destination(destination, pins):
+def _destination(destination, pins, *, allow_unobserved_update_flag=False):
+    """Verify destination shape. REST omission is never treated as an explicit false."""
     _require(
         destination["enforcement"] == "active"
         and destination["target"] == "branch"
@@ -171,8 +172,14 @@ def _destination(destination, pins):
         )
     )
     matches = [rule for rule in destination["rules"] if rule["type"] == "update"]
+    _require(len(matches) == 1)
+    parameters = matches[0].get("parameters")
+    if parameters is None:
+        # GitHub REST currently omits this object. Omission is unobserved, not false.
+        _require(allow_unobserved_update_flag)
+        return
     _require(
-        len(matches) == 1 and matches[0]["parameters"]["update_allows_fetch_and_merge"] is False
+        isinstance(parameters, dict) and parameters.get("update_allows_fetch_and_merge") is False
     )
 
 
@@ -189,7 +196,11 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             and signing_key.public_key().public_bytes_raw().hex() == pins.rules_verifier_key
         )
         _require(reader.repository()["owner"]["id"] == pins.owner_id)
-        _destination(reader.ruleset(record.destination_ruleset_id), pins)
+        destination = reader.ruleset(record.destination_ruleset_id)
+        # Canary certification may accept an omitted REST flag only together with
+        # the later GitHub rule-suite denial. Production readback still requires
+        # an explicit REST false and never infers enforcement from omission.
+        _destination(destination, pins, allow_unobserved_update_flag=True)
         base = reader.base_details()
         main_rules = reader.rules()
         sources = {rule["ruleset_id"] for rule in main_rules}
@@ -241,6 +252,18 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                 for item in denial["rule_evaluations"]
             )
         )
+        update_rule = next(rule for rule in destination["rules"] if rule["type"] == "update")
+        if update_rule.get("parameters") is None:
+            _require(
+                denial["result"] == "fail"
+                and any(
+                    item["rule_source"].get("id") == record.destination_ruleset_id
+                    and item["rule_type"] == "update"
+                    and item["enforcement"] == "active"
+                    and item["result"] == "fail"
+                    for item in denial["rule_evaluations"]
+                )
+            )
         if pins.review_app_id is not None:
             review_denial_id = int(record.github_evidence["required_review_denied"])
             _require(review_denial_id > 0)
