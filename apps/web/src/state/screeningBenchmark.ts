@@ -99,7 +99,7 @@ export interface LiveScreeningApprovalProposal {
   plan_hash: string
 }
 
-export const liveScreeningDataset = 'jarvis-screening/1'
+export const liveScreeningDataset = 'jarvis-screening/2'
 export const geminiJsonDiagnosticDataset = 'jarvis-gemini-json-diagnostic/1'
 export const geminiJsonDiagnosticModel = 'gemini-3.5-flash-lite'
 export const groqReasoningDiagnosticDataset = 'jarvis-groq-low-reasoning/1'

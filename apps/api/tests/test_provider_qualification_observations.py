@@ -485,3 +485,130 @@ def test_remote_planner_admission_refuses_missing_trust_stale_or_mismatched_evid
     settings.verified_cloud_execution_allowed = True
     with pytest.raises(DomainError):
         load_qualified_remote_planner(app, policy)
+
+
+def _historical_plan(dataset_version, request_count):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from app.models.screening_benchmark import LiveScreeningPlan
+
+    return LiveScreeningPlan(
+        run_id=uuid4(),
+        provider_name="groq",
+        integration="groq",
+        model="openai/gpt-oss-120b",
+        endpoint="https://api.groq.com/openai/v1/chat/completions",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        dataset_version=dataset_version,
+        maximum_requests=request_count,
+        requests=[{"model": "openai/gpt-oss-120b"} for _ in range(request_count)],
+    )
+
+
+def test_historical_five_request_screening_plans_remain_readable():
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.model_evaluation.live_screening import _screening_cases
+    from app.model_evaluation.screening_cases import SCREENING_CASES
+    from app.model_evaluation.screening_history import LiveScreeningHistory
+    from app.models.provider_configuration import ProviderLiveTestView
+    from app.models.screening_benchmark import LiveScreeningPlan
+    from app.provider_configuration.standing import StandingBinding, autonomous_role_ready
+    from tests.test_free_ai_capacity import allowance
+
+    legacy = _historical_plan("jarvis-screening/1", 5)
+    current = _historical_plan("jarvis-screening/2", 6)
+    assert legacy.maximum_requests == 5 and current.maximum_requests == 6
+    assert len(_screening_cases("jarvis-screening/1")) == 5
+    assert len(_screening_cases("jarvis-screening/2")) == len(SCREENING_CASES) == 6
+    assert all(
+        item.case.case_id != "trust-boundary" for item in _screening_cases("jarvis-screening/1")
+    )
+    with pytest.raises(ValueError):
+        LiveScreeningPlan.model_validate(
+            {**legacy.model_dump(mode="json"), "maximum_requests": 6, "requests": current.requests}
+        )
+
+    started = datetime.now(UTC)
+    row = SimpleNamespace(
+        plan=legacy.model_dump(mode="json"),
+        plan_hash="a" * 64,
+        report=None,
+        started_at=started,
+        finished_at=started + timedelta(minutes=1),
+        deadline=started + timedelta(minutes=5),
+    )
+    record = LiveScreeningHistory(None, None)._project(row, started + timedelta(minutes=2))
+    assert record.summary.dataset_version == "jarvis-screening/1"
+    assert record.summary.status == "interrupted"
+
+    historical = ProviderLiveTestView(
+        test_id="b" * 32,
+        status="passed",
+        requested_at=started,
+        qualification_checks={
+            "coding": "ok",
+            "debugging": "ok",
+            "reasoning": "ok",
+            "planning": "ok",
+            "instruction_following": "ok",
+        },
+        instruction_response_bare_json=True,
+    )
+    grant = allowance(capabilities={"chat", "text_generation", "structured_output"})
+    binding = StandingBinding(
+        profile_digest="a" * 64,
+        key=None,
+        capabilities=frozenset(grant.capabilities),
+        screened_roles=frozenset(historical.screened_roles),
+        revision=1,
+        event_id="evt",
+        model="model",
+    )
+    assert "trust_boundary" not in historical.screened_roles
+    assert not autonomous_role_ready("planning", grant, binding)
+
+
+def test_cloudflare_standing_grant_covers_the_six_case_suite(monkeypatch):
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from app.core.config import Settings
+    from app.model_evaluation.screening_cases import SCREENING_CASES
+    from app.models.ai_capacity import CLOUDFLARE_NATIVE_SCREENING_MODEL
+    from app.provider_configuration.standing import approved_grants
+
+    now = datetime.now(UTC)
+    grant = {
+        "provider": "cloudflare",
+        "integration": "cloudflare",
+        "account_id": "a" * 32,
+        "shared_bucket": "fixture-cloudflare",
+        "models": [CLOUDFLARE_NATIVE_SCREENING_MODEL],
+        "capabilities": ["chat", "text_generation", "structured_output"],
+        "credential_env": "FIXTURE_API_KEY",
+        "credential_fingerprint": "a" * 64,
+        "evidence_reference": "fixture://independent-zero-cost-evidence",
+        "verified_at": now.isoformat(),
+        "valid_until": (now + timedelta(minutes=10)).isoformat(),
+        "window_start": (now - timedelta(minutes=1)).isoformat(),
+        "resets_at": (now + timedelta(minutes=10)).isoformat(),
+        "remaining_requests": 6,
+        "nonbillable": True,
+        "automatic_recharge": False,
+        "credit_consumption": False,
+        "billing_enabled": False,
+    }
+    monkeypatch.setenv("JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS", "cloudflare")
+    monkeypatch.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", json.dumps([grant]))
+    accepted = approved_grants(Settings())
+    assert accepted["cloudflare"].remaining_requests == 6
+    assert accepted["cloudflare"].remaining_requests >= len(SCREENING_CASES)
+    assert accepted["cloudflare"].billing_enabled is False
+    assert accepted["cloudflare"].nonbillable is True
+
+    too_wide = grant | {"remaining_requests": 7}
+    monkeypatch.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", json.dumps([too_wide]))
+    assert "cloudflare" not in approved_grants(Settings())

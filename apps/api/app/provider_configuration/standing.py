@@ -91,7 +91,7 @@ def approved_grants(settings):
             grant.integration != "cloudflare"
             or grant.models == {CLOUDFLARE_NATIVE_SCREENING_MODEL}
             and grant.remaining_requests is not None
-            and grant.remaining_requests <= 5
+            and grant.remaining_requests <= 6
         )
     }
 

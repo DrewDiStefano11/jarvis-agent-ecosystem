@@ -128,7 +128,7 @@ export function ScreeningBenchmarks({ result, run, runs, historyUnavailable, ope
         </fieldset>
         <div className="res-btn-row">
           <label>Repetitions<input name="repetitions" type="number" min={1} max={3} defaultValue={1} required /></label>
-          <label>Maximum fixture attempts<input name="maximum_attempts" type="number" min={2} max={30} defaultValue={10} required /></label>
+          <label>Maximum fixture attempts<input name="maximum_attempts" type="number" min={2} max={36} defaultValue={12} required /></label>
         </div>
         <button type="submit" disabled={busy}>{busy ? 'Scoring fixtures…' : 'Run fixture comparison'}</button>
       </form>
