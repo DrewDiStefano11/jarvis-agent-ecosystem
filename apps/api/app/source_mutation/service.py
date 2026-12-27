@@ -83,10 +83,9 @@ class SourceMutationService:
             refuse("SOURCE_MUTATION_PERMISSION_DENIED")
 
     def operator(self, actor, row, session):
-        self.creation.git.operator(actor, row, session)
+        operator_id = self.creation.git.operator(actor, row, session)
         self.permission(actor, row, session)
-        access = getattr(self.app.state, "remote_control_service", None)
-        if access is None or access.access.actor_id != actor.actor_id:
+        if operator_id != actor.actor_id:
             refuse("SOURCE_MUTATION_OPERATOR_REQUIRED")
 
     def plan_in_session(self, actor, record_id, session):

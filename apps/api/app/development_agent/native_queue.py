@@ -27,6 +27,7 @@ from app.models.git_execution import ExecuteNativeCommit, NativeCommitPlan
 from app.models.publication_lifecycle import PublicationPlan, PublicationRequest
 from app.operating_draft_publication import DRAFT_DECISION, require_retained_provenance
 from app.operating_native_commit import COMMIT_DECISION
+from app.operating_sponsor import workspace_sponsor
 from app.operational_authorization import DECISION_ISSUER
 from app.self_build.commit_journal import NativeCommitJournal
 from app.self_build.policy import digest
@@ -229,9 +230,13 @@ def require_queue_authority(
                 require_retained_provenance(configured, session, event, actor, row, plan, request)
                 return
         configured.live(actor, request, plan, session)
-    sponsor = native.preparation.runtime.authorizer.authenticate(
-        event.payload["payload"]["decision"]["approved_by"]
-    )
+    decision = event.payload["payload"]["decision"]
+    if value.kind == "commit":
+        sponsor = workspace_sponsor(
+            service.app, session, row.id, decision["policy_id"], decision["approved_by"]
+        )
+    else:
+        sponsor = native.preparation.runtime.authorizer.authenticate(decision["approved_by"])
     service.dispatches.creation.operator(sponsor, row, session)
 
 

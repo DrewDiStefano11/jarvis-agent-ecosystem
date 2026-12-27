@@ -265,7 +265,7 @@ def issue(authorization, actor, request):
         original_owner(session, plan.task_id, live=run)
         workspace.authorize(actor, plan.task_id, session, write=True)
         sponsor = app.state.agent_runtime_service.authorizer.authenticate(scope.sponsor_id)
-        authorization.operator(sponsor, session)
+        authorization.standing_sponsor(sponsor, session)
         workspace.authorize(sponsor, plan.task_id, session, write=True)
         try:
             spec = AgentRunSnapshot.model_validate_json(run.snapshot_json).specification

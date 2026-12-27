@@ -1,0 +1,73 @@
+"""Verify one bounded challenge inside an already enrolled controller."""
+
+import json
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+
+from app.development_validation.evidence import WORKER_VERIFICATION_SOURCES, ReceiptVerifier
+from app.github_publication.validation_consumer import require_guard
+from app.installed_artifact_verifier import require_installed_measurement
+from app.models.development_validation import Contract, Digest
+from app.models.validation_execution import SignedReceipt
+from app.operational_authorization import deny
+from app.self_build.policy import digest
+from app.validation_runner.guest_channel import _constant, _object
+
+MAX_REQUEST = 16_384
+UNAVAILABLE = "STANDING_WORKER_INSTALLATION_REQUIRED"
+
+
+class Request(Contract):
+    binding: Digest
+    nonce: Digest
+    receipt: SignedReceipt | None
+
+
+def worker_database(app):
+    url = app.state.engine.url
+    if (
+        url.get_backend_name() != "sqlite"
+        or not url.database
+        or url.database == ":memory:"
+        or url.query
+    ):
+        deny(UNAVAILABLE)
+    return Path(url.database).resolve(strict=True)
+
+
+def binding(trust, database):
+    root = Path(__file__).resolve().parents[1]
+    modules = {
+        name: sha256((root / name).read_text(encoding="utf-8").encode()).hexdigest()
+        for name in (*WORKER_VERIFICATION_SOURCES, "development_validation/evidence.py")
+    }
+    return digest(
+        ["jarvis-enrolled-worker-v1", trust.model_dump(mode="json"), str(database), modules]
+    )
+
+
+def confirmation(raw):
+    # Correlation only. Authentication is provided by the local OS pipe, not this digest.
+    return sha256(b"jarvis-verified-worker-v1\0" + raw).digest()
+
+
+def answer(controller, profile, verifier, report, raw):
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_REQUEST:
+        deny(UNAVAILABLE)
+    message = Request.model_validate(
+        json.loads(raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_constant)
+    )
+    if (
+        message.model_dump_json().encode() != raw
+        or message.binding != binding(controller.trust, profile.database)
+        or controller.trust != profile.operating_verifier_trust
+        or type(verifier) is not ReceiptVerifier
+    ):
+        deny(UNAVAILABLE)
+    require_guard(controller.guard, UNAVAILABLE)
+    if message.receipt is not None:
+        verifier.verify(message.receipt)
+    require_installed_measurement(controller.trust, report, now=datetime.now(UTC))
+    require_guard(controller.guard, UNAVAILABLE)
+    return confirmation(raw)

@@ -25,7 +25,6 @@ from tests.test_standing_authorization import live_deadline as live_deadline
 
 pytestmark = [
     pytest.mark.skipif(os.name != "nt", reason="native materialization requires Windows"),
-    pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True),
 ]
 
 
@@ -84,7 +83,9 @@ def permission(c, key, action):
 
 
 @pytest.fixture
-def native(candidate, scheduled_repo, tmp_path):
+def native(candidate, scheduled_repo, tmp_path, request, monkeypatch):
+    if getattr(request, "param", None) == "installed":
+        return installed_run(candidate, scheduled_repo, tmp_path, monkeypatch)
     c = candidate
     head = scheduled_repo("rev-parse", "HEAD")
     c.policy = c.policy.model_copy(update={"base_sha": head})
@@ -124,6 +125,7 @@ def native(candidate, scheduled_repo, tmp_path):
     return c
 
 
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 def test_standing_native_checkout_resumes_original_decisions_without_operator_or_duplicate(native):
     c = native
     actor = c.worker
@@ -156,6 +158,7 @@ def test_standing_native_checkout_resumes_original_decisions_without_operator_or
 
 
 @pytest.mark.parametrize("revoke", ["stop", "installation"])
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 def test_revocation_between_inspection_and_creation_prevents_materialization(
     native, monkeypatch, revoke
 ):
@@ -190,6 +193,7 @@ def test_revocation_between_inspection_and_creation_prevents_materialization(
 
 # The native Windows preparation runs several fully fenced Git inspections.
 @pytest.mark.timeout(1350)
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 def test_scheduled_worker_edits_and_prepares_exact_commit_without_operator(native):
     import httpx
 
@@ -302,7 +306,129 @@ def test_scheduled_worker_edits_and_prepares_exact_commit_without_operator(nativ
     asyncio.run(run())
 
 
+def installed_run(c, git, tmp_path, monkeypatch):
+    """Start the reviewed child via the worker, without importing a manual run or approval."""
+    from app import operating_worker
+    from app.autonomous_worker import __main__ as launcher
+    from app.autonomous_worker.provisioning import _find_permission, configure_task_actor
+    from app.db.models import TaskLeaseRow
+    from app.development_agent.standing_start import start_reviewed_child
+    from app.development_validation.planner import POLICY_DIGEST, PUBLICATION
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+    from app.models.operational_authorization import RuntimeGrantLimits, StandingIntent
+    from app.models.self_build import WorkspaceIntent
+    from app.operating_installation import attest_pending
+    from app.validation_journal.worker_verification import confirmation
+    from tests.test_automatic_installation import machine
+    from tests.test_development_execution import local_worker
+    from tests.test_standing_authorization import attest_review
+
+    state, actor = c.app.state, c.worker
+    review = asyncio.run(
+        test_improvement_schedule.accepted_scheduled_development(
+            c.app, tmp_path, "Add a reusable value accessor that returns the configured value."
+        )
+    )
+    task_id = review.developmentTaskId
+    head = git("rev-parse", "HEAD")
+    c.policy = c.policy.model_copy(update={"base_sha": head, "task_id": task_id})
+    assert configure_task_actor(c.app, task_id, actor.stable_key) == actor.actor_id
+    identity = state.identity_service
+    for agent, key, target in (
+        (actor, "results.read", review.taskId),
+        (actor, "self_build.workspace", task_id),
+        (c.operator, "runtime.read", task_id),
+        (c.operator, "runtime.execute", task_id),
+        (c.operator, "self_build.workspace", task_id),
+    ):
+        identity.assign_permission(
+            agent.actor_id,
+            AssignPermissionRequest(
+                permission_id=_find_permission(identity, key).id,
+                effect="allow",
+                resource_type="task",
+                resource_id=target,
+            ),
+        )
+    permission(c, "self_build.git.inspect", "git_inspect")
+    permission(c, "self_build.workspace.materialize", "materialize")
+    permission(c, "self_build.workspace.source_edit", "source_edit")
+    permission(c, "self_build.git.commit.prepare", "commit_prepare")
+    c.profile = asyncio.run(
+        fixture_coding_profile(c.app, tmp_path / "worktrees" / "profile", "c" * 64)
+    )
+    sensor = machine(c, attest=False)
+    scope = c.trust.standing
+    scope = scope.model_copy(
+        update={
+            "coding_profiles": (c.profile,),
+            "draft_publication": None,
+            "runtime_grants": RuntimeGrantLimits(lifetime_seconds=300, maximum_renewals=16),
+            "source_validation": scope.source_validation.model_copy(
+                update={
+                    "validation_policy_sha256": POLICY_DIGEST,
+                    "allowed_gates": PUBLICATION,
+                    "lifetime_seconds": 1800,
+                }
+            ),
+        }
+    )
+    sensor.trust = c.trust = c.trust.model_copy(update={"standing": scope})
+    settings = state.settings
+    settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    settings.autonomous_worker_actor_id = actor.actor_id
+    settings.autonomous_worker_max_concurrency = 1
+    settings.autonomous_worker_enabled = True
+    settings.model_execution_mode = "local_only"
+    settings.improvement_schedule_json = ImprovementSchedulePolicy(
+        enabled=True,
+        actor_id=actor.actor_id,
+        repo_sha=head,
+        configuration_fingerprint="a" * 64,
+        safety_fingerprint="b" * 64,
+        auto_admit=True,
+        queue_planning=True,
+    ).model_dump_json()
+    settings.remote_control_enabled = False
+    settings.remote_operator_token = None
+    state.remote_control_service = None
+    c.authorization.runtime_installation = None
+    monkeypatch.setattr(operating_worker, "exchange", confirmation)
+    launcher._install_worker(c.app, operating_worker.installation(c.app))
+    executor = local_worker(c.app, None)
+    state.development_executor = executor
+    owner = state.task_leases.register_worker("installed", "installed", 3600)
+    assert start_reviewed_child(executor, actor, owner.id, c.trust) is None
+    attest_review(c)
+    run_id = start_reviewed_child(executor, actor, owner.id, c.trust)
+    assert run_id
+    with state.task_leases.session_factory() as session:
+        token = session.get(TaskLeaseRow, task_id).lease_token
+    workspace = WorkspaceIntent(
+        repository_id=scope.repository_id, runtime_run_id=run_id, base_sha=head
+    )
+    plan = c.service.preview(actor, workspace)
+    intent = StandingIntent(
+        **workspace.model_dump(),
+        expected_plan_hash=plan.plan_hash,
+        worker_id=owner.id,
+        lease_token=token,
+    )
+    c.target = tmp_path / "worktrees" / plan.worktree_key
+    c.approval = c.authorization.issue_standing(actor, intent)
+    assert attest_pending(sensor) == 1
+    c.development = OperatingDevelopment(c.app)
+    reserved, c.use = c.development.reserve(actor, intent)
+    c.workspace_id = reserved.workspace_id
+    return c
+
+
 @pytest.mark.timeout(1350)
+@pytest.mark.parametrize(
+    "workspace,native",
+    [("scheduled_development", "legacy"), ("delegated_runtime", "installed")],
+    indirect=True,
+)
 def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(native, monkeypatch):
     import httpx
 
@@ -393,7 +519,12 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
             monkeypatch.setattr(
                 "app.development_agent.execution.resources_available", lambda path: True
             )
-            journal = configure_commit_validation(c.app, receipt_verifier=ReceiptVerifier({}))
+            installed = c.app.state.remote_control_service is None
+            journal = (
+                c.app.state.development_validation_journal_service
+                if installed
+                else configure_commit_validation(c.app, receipt_verifier=ReceiptVerifier({}))
+            )
             assert await worker.run_once("another-worker", c.worker) is None
             assert not c.target.exists()
             iteration = await worker.run_once(c.use.worker_id, c.worker)
@@ -421,11 +552,16 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
                 snapshot.intent.plan.execution_plan_hash
                 == selection["validation_execution_plan_hash"]
             )
-            c.authorization.revoke(
-                c.operator,
-                c.approval.policy_id,
-                RevokeOperatingPolicy(expected_policy_sha256=c.approval.policy_sha256),
-            )
+            if installed:
+                assert c.app.state.remote_control_service is None
+                assert c.app.state.settings.remote_operator_token is None
+                c.authorization.runtime_installation = None
+            else:
+                c.authorization.revoke(
+                    c.operator,
+                    c.approval.policy_id,
+                    RevokeOperatingPolicy(expected_policy_sha256=c.approval.policy_sha256),
+                )
             assert await worker.run_once(c.use.worker_id, c.worker) is None
             assert calls == ["/api/chat"]
 

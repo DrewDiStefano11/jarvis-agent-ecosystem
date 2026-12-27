@@ -11,6 +11,7 @@ from app.models.operational_authorization import (
     SourceValidationBinding,
 )
 from app.models.validation_journal import JournalApproval
+from app.operating_sponsor import workspace_sponsor
 from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny, policy_issuer
 from app.self_build.policy import digest
 
@@ -42,8 +43,8 @@ class OperatingSourceValidation:
         self.runtime_grants = self.app.state.operating_runtime_grants
 
     def _operator(self, approval, workspace_id, session):
-        operator = self.app.state.agent_runtime_service.authorizer.authenticate(
-            approval.approved_by
+        operator = workspace_sponsor(
+            self.app, session, workspace_id, approval.policy_id, approval.approved_by
         )
         self.journal._operator(operator, workspace_id, session)
 
