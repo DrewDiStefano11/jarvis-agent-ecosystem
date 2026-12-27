@@ -58,6 +58,38 @@ fail-closed and still requires explicit REST
 `update_allows_fetch_and_merge: false`. Any alternate proof needs a separate
 reviewed and owner-accepted design.
 
+## Bootstrap for a live candidate
+
+The repository retains no canary-native publication, workspace journal or
+acknowledged draft for `DrewDiStefano11/jarvis-merge-canary-253`. Treat
+[canary PR #7](https://github.com/DrewDiStefano11/jarvis-merge-canary-253/pull/7)
+as historical. Its current head is owner-authored, has no App checks on the
+prospective merge, and has no matching native publication on the permanent
+host. A GitHub-only synthetic PR cannot produce a genuine
+`ProtectedIntegration.governance_check` success.
+
+The existing host entry points are:
+
+- Native publication and handoff: standing draft publication, then
+  `ProtectedIntegration._publication`. Governance success requires that
+  acknowledged native history.
+- Reviewer check: `prepare_independent_review_check` and
+  `GitHubReader.publish_independent_review_check` under isolated canary
+  `IntegrationScope.automatic` pins. Production automatic scope stays unset.
+- Governance check: `ProtectedIntegration.governance_check(ref, independent_reader)`
+  after the native handoff. `prepare_routine_check` also requires those App
+  pins, an enrolled publisher author, and branch `codex/jarvis-` plus 32 hex
+  characters.
+- Integrator pass: `app.routine_host.integrate_once`.
+- Certification: `certify_github_canary` and `seal_ruleset_readback`.
+
+A fresh eligible canary candidate must be a native publication under
+isolated, owner-accepted canary pins, authored by an enrolled publisher,
+on a `codex/jarvis-` branch, limited to a routine path such as
+`docs/premium-ui-shell.md`, with a distinct counted reviewer. Do not
+synthesize a publication, signed review, settings readback, canary digest
+or check success to start the sequence.
+
 ## Outstanding live evidence
 
 Record non-secret request IDs, numeric rule-suite IDs, actor, ref, and
@@ -67,8 +99,9 @@ certification blocker.
 1. Pause conflicting canary credential issuance. Record ruleset versions,
    installation IDs, effective bypass lists and both branch SHAs. Confirm
    installed App permission scopes without exporting keys or tokens.
-2. Refresh a synthetic PR or canary PR `#7` onto a recorded base, head, test
-   merge and tree. Refresh the eleven hosted checks and resolve threads.
+2. Create a fresh native canary publication under the isolated canary pins
+   above. Record its base, head, prospective merge and tree. Refresh the
+   eleven hosted checks and resolve threads. Do not reuse canary PR `#7`.
 3. Withhold reviewer success. Using the real integrator App, capture GitHub
    denial, unchanged `main`, and the numeric rule-suite ID. Isolate the
    reviewer gate: publish both legitimate App successes, then withdraw
