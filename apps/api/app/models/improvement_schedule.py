@@ -29,6 +29,10 @@ class ImprovementSchedulePolicy(Contract):
     queue_planning: bool = False
     planner_profile_sha256: Digest | None = None
     planner_profile_pool: tuple[Digest, ...] = Field(default=(), max_length=4)
+    remote_planner_provider: Identifier | None = None
+    remote_planner_model: str | None = Field(default=None, max_length=200)
+    remote_planner_binding_sha256: Digest | None = None
+    remote_context_authorized: bool = False
     maximum_admissions_per_cycle: int = Field(default=32, ge=1, le=32, strict=True)
     maximum_active_tasks: int = Field(default=1, ge=1, le=4, strict=True)
     maximum_review_pending_drafts: int = Field(default=0, ge=0, le=8, strict=True)
@@ -38,10 +42,29 @@ class ImprovementSchedulePolicy(Contract):
         data = handler(self)
         if self.maximum_review_pending_drafts == 0:
             data.pop("maximum_review_pending_drafts", None)
+        if self.remote_planner_provider is None:
+            data.pop("remote_planner_provider", None)
+        if self.remote_planner_model is None:
+            data.pop("remote_planner_model", None)
+        if self.remote_planner_binding_sha256 is None:
+            data.pop("remote_planner_binding_sha256", None)
+        if self.remote_context_authorized is False:
+            data.pop("remote_context_authorized", None)
         return data
 
     @model_validator(mode="after")
     def activation(self):
+        remote = (
+            self.remote_planner_provider,
+            self.remote_planner_model,
+            self.remote_planner_binding_sha256,
+        )
+        if any(remote) and not all(remote):
+            raise ValueError("Remote planning requires provider, model and binding together")
+        if self.remote_context_authorized and not all(remote):
+            raise ValueError("Remote context authorization requires an explicit remote planner")
+        if all(remote) and (self.planner_profile_sha256 is not None or self.planner_profile_pool):
+            raise ValueError("Choose one local planner pin or one remote planner binding")
         if self.planner_profile_pool and self.planner_profile_sha256 is not None:
             raise ValueError("Choose one pinned planner profile or a planner profile pool")
         if len(set(self.planner_profile_pool)) != len(self.planner_profile_pool):

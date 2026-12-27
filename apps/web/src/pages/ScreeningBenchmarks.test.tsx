@@ -17,7 +17,7 @@ it('submits an explicit fixture comparison and shows task scores side by side', 
 
   expect(run).toHaveBeenCalledOnce()
   const config = run.mock.calls[0]![0]
-  expect(config).toMatchObject({ models: ['reference-fixture', 'format-fixture'], repetitions: 1, maximum_attempts: 10, paid_ceiling_usd: 0 })
+  expect(config).toMatchObject({ models: ['reference-fixture', 'format-fixture'], repetitions: 1, maximum_attempts: 12, paid_ceiling_usd: 0 })
 
   const result: ScreeningComparison = {
     run_id: '8a499f27-d758-4ac4-b166-b371f932de9d',

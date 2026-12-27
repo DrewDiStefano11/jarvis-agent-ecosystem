@@ -384,3 +384,83 @@ async def test_hosted_proposal_uses_native_admission_and_replays_without_inferen
     assert capacity.snapshot()[0]["remaining_requests"] == 4
     assert (target / "source.py").read_bytes() == b"value = 1\n"
     assert not (target / "new.py").exists()
+
+
+def test_screened_standing_route_cannot_be_replaced_by_static_provider(capacity):
+    from app.development_agent.config import development_router_enabled
+
+    grant = allowance(capabilities=CAPABILITIES)
+    existing = planning_router(capacity, grant)
+    settings = configuration()
+    application = application_settings(grant)
+
+    class Standing:
+        grants = {"groq": grant}
+
+        def role_route(self, name, role):
+            return None
+
+    assert (
+        build_development_router(settings, existing, application, standing_routes=Standing())
+        is None
+    )
+    live = existing.registry.get("groq")
+    live.configuration_guard = lambda: True
+
+    class Ready(Standing):
+        def role_route(self, name, role):
+            return live
+
+    router = build_development_router(settings, existing, application, standing_routes=Ready())
+    assert router is not None
+    copied = router.registry.get("groq")
+    assert copied is not live
+    assert copied.configuration_guard is live.configuration_guard
+    live.configuration_guard = lambda: False
+    copied.configuration_guard = live.configuration_guard
+    assert not development_router_enabled(settings, router, application)
+
+
+def test_copied_hosted_adapter_keeps_live_eligibility_guard(capacity):
+    from app.development_agent.config import development_router_enabled
+
+    grant = allowance(capabilities=CAPABILITIES)
+    existing = planning_router(capacity, grant)
+    original = existing.registry.get("groq")
+    original.configuration_guard = lambda: True
+    settings = configuration()
+    application = application_settings(grant)
+    router = build_development_router(settings, existing, application)
+    copied = router.registry.get("groq")
+    assert copied.configuration_guard is original.configuration_guard
+    original.configuration_guard = lambda: False
+    copied.configuration_guard = original.configuration_guard
+    assert not development_router_enabled(settings, router, application)
+    original.configuration_guard = lambda: True
+    copied.configuration_guard = original.configuration_guard
+    application.model_verified_cloud_enabled = False
+    assert not development_router_enabled(settings, router, application)
+
+
+def test_hosted_router_denies_unqualified_or_mismatched_coding_capability(capacity):
+    grant = allowance(capabilities={"chat", "text_generation", "structured_output"})
+    existing = planning_router(
+        capacity,
+        grant,
+        capabilities=frozenset({ModelCapability.CHAT, ModelCapability.STRUCTURED_OUTPUT}),
+    )
+    assert build_development_router(configuration(), existing, application_settings(grant)) is None
+    grant = allowance(capabilities=CAPABILITIES)
+    existing = planning_router(capacity, grant)
+    assert (
+        build_development_router(
+            configuration(model="other-model"), existing, application_settings(grant)
+        )
+        is None
+    )
+    assert (
+        build_development_router(
+            configuration(), existing, application_settings(grant, activated=False)
+        )
+        is None
+    )

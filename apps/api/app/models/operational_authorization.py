@@ -155,12 +155,20 @@ class StandingDevelopment(Contract):
     base_sha: Commit
     integration_scope_sha256: Digest | None = None
     deployment_scope_sha256: Digest | None = None
-    coding_profiles: tuple[Digest, ...] = Field(min_length=1, max_length=8)
+    coding_profiles: tuple[Digest, ...] = Field(default=(), max_length=8)
+    remote_coding_bindings: tuple[Digest, ...] = Field(default=(), max_length=4)
     runtime_grants: RuntimeGrantLimits
     source_validation: SourceValidationLimits
     hyper_v: OperatingHyperVLimits | None = None
     native_commit_lifetime_seconds: int | None = Field(default=None, ge=1, le=3600, strict=True)
     draft_publication: OperatingDraftLimits | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_existing_standing_scope(self, handler):
+        value = handler(self)
+        if not self.remote_coding_bindings:
+            value.pop("remote_coding_bindings", None)
+        return value
 
     @model_validator(mode="after")
     def narrow_scope(self):
@@ -171,7 +179,9 @@ class StandingDevelopment(Contract):
             self.sponsor_id == self.runtime_actor_id
             or (self.integration_scope_sha256 is not None and draft is None)
             or (self.deployment_scope_sha256 is not None and self.integration_scope_sha256 is None)
+            or (not self.coding_profiles and not self.remote_coding_bindings)
             or len(set(self.coding_profiles)) != len(self.coding_profiles)
+            or len(set(self.remote_coding_bindings)) != len(self.remote_coding_bindings)
             or not all(routine_path(path) for path in self.source_validation.allowed_paths)
             or (
                 draft is not None

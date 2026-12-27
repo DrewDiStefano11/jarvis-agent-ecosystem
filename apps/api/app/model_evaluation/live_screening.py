@@ -27,6 +27,7 @@ from app.model_providers.openai_compatible import OpenAICompatibleProvider
 from app.model_providers.security import redact_secrets
 from app.models.ai_capacity import request_quota_units
 from app.models.screening_benchmark import (
+    DATASET_VERSION,
     GEMINI_JSON_DIAGNOSTIC,
     GROQ_REASONING_DIAGNOSTIC,
     LIVE_DIAGNOSTICS,
@@ -62,6 +63,8 @@ def _screening_cases(dataset_version):
         )
     if dataset_version == GROQ_REASONING_DIAGNOSTIC:
         return tuple(item for item in SCREENING_CASES if item.case.case_id == "reasoning-quota-001")
+    if dataset_version == DATASET_VERSION:
+        return tuple(item for item in SCREENING_CASES if item.case.case_id != "trust-boundary")
     return SCREENING_CASES
 
 

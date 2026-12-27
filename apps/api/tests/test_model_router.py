@@ -788,3 +788,15 @@ def test_factory_defaults_pricing_and_stable_priority() -> None:
     assert build_model_pricing(settings)[
         ("openai-compatible", "m")
     ].output_per_million_usd == Decimal("2.0")
+
+
+def test_qualified_routes_cannot_be_impersonated_by_static_providers() -> None:
+    screened = FakeProvider("gemini")
+    impostor = FakeProvider("gemini")
+    local = FakeProvider("ollama")
+    registry = ProviderRegistry([impostor, local])
+    registry.qualified_routes = lambda: [screened]
+    assert registry.get("gemini") is screened
+    assert [item.name for item in registry.list()] == ["ollama", "gemini"]
+    registry.qualified_routes = lambda: []
+    assert registry.get("gemini") is impostor

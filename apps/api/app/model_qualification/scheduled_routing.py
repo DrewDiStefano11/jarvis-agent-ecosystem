@@ -37,6 +37,77 @@ def planner_unavailable():
     )
 
 
+def remote_planner_unavailable():
+    return DomainError(
+        "SCHEDULED_PLANNING_UNAVAILABLE",
+        "Scheduled planning requires a current explicitly bound remote planner qualification.",
+        409,
+    )
+
+
+def remote_planner_selected(policy):
+    return (
+        policy.remote_planner_provider is not None
+        and policy.remote_planner_model is not None
+        and policy.remote_planner_binding_sha256 is not None
+    )
+
+
+_REMOTE_CONTEXT_TYPES = {
+    "system_policy",
+    "operator_instruction",
+    "task_request",
+}
+
+
+def require_remote_planning_context(assembly, policy):
+    """Refuse locally authorized or unredacted material on a remote planner."""
+    if not policy.remote_context_authorized:
+        raise remote_planner_unavailable()
+    if assembly is None or assembly.status != "completed":
+        raise remote_planner_unavailable()
+    if assembly.reviewedArtifactReferences or assembly.researchReferences:
+        raise remote_planner_unavailable()
+    included = getattr(getattr(assembly, "manifest", None), "includedSources", ())
+    for source in included:
+        source_type = getattr(source, "sourceType", None)
+        value = source_type.value if hasattr(source_type, "value") else source_type
+        if value not in _REMOTE_CONTEXT_TYPES:
+            raise remote_planner_unavailable()
+    report = getattr(assembly, "report", None)
+    if report is None or getattr(report, "redactionCount", None) is None:
+        raise remote_planner_unavailable()
+    return assembly
+
+
+def load_qualified_remote_planner(app, policy):
+    if not remote_planner_selected(policy) or not policy.remote_context_authorized:
+        raise remote_planner_unavailable()
+    if not installed_execution_allowed(app.state.settings) or not (
+        app.state.settings.verified_cloud_execution_allowed
+    ):
+        raise remote_planner_unavailable()
+    standing = getattr(app.state, "standing_routes", None)
+    if standing is None:
+        raise remote_planner_unavailable()
+    selected = standing.role_binding(policy.remote_planner_provider, "planning")
+    if selected is None:
+        raise remote_planner_unavailable()
+    grant, binding, digest = selected
+    model = next(iter(grant.models))
+    if (
+        digest != policy.remote_planner_binding_sha256
+        or grant.provider != policy.remote_planner_provider
+        or model != policy.remote_planner_model
+        or binding.model != policy.remote_planner_model
+    ):
+        raise remote_planner_unavailable()
+    route = standing.role_route(policy.remote_planner_provider, "planning")
+    if route is None or route.default_model != policy.remote_planner_model:
+        raise remote_planner_unavailable()
+    return grant, binding, route
+
+
 def _profile_bytes(settings, profile_hash, unavailable, *, directory=""):
     if (
         profile_hash is None
@@ -226,7 +297,26 @@ def _planner_dispatch_pin(settings, profile_hash):
     raise planner_unavailable()
 
 
-async def verify_planner_dispatch(settings, router, provider_name, model, profile_hash=None):
+async def verify_planner_dispatch(
+    settings, router, provider_name, model, profile_hash=None, *, app=None
+):
+    policy = settings.improvement_schedule_policy
+    if remote_planner_selected(policy):
+        if app is None:
+            raise remote_planner_unavailable()
+        grant, binding, route = load_qualified_remote_planner(app, policy)
+        current = router.registry.get(provider_name)
+        if (
+            provider_name != grant.provider
+            or model != binding.model
+            or current.default_model != model
+            or current.is_local
+            or route.configuration_guard is None
+            or not route.configuration_guard()
+        ):
+            raise remote_planner_unavailable()
+        load_qualified_remote_planner(app, policy)
+        return
     pin = _planner_dispatch_pin(settings, profile_hash)
     profile = _load_profile(settings, pin, QualificationRole.PLANNER, planner_unavailable)
     if not await _matches_installed_model(profile, router, provider_name, model):
@@ -237,7 +327,75 @@ async def verify_planner_dispatch(settings, router, provider_name, model, profil
     _load_profile(settings, pin, QualificationRole.PLANNER, planner_unavailable)
 
 
-async def verify_coding_dispatch(settings, router, limits, provider_name, model):
+def remote_coding_unavailable():
+    return DomainError(
+        "DEVELOPMENT_CODING_QUALIFICATION_REQUIRED",
+        "Scheduled development requires a current approved remote coding qualification.",
+        409,
+    )
+
+
+def load_qualified_remote_coder(app, limits, binding_sha256):
+    settings = app.state.settings
+    configuration = getattr(app.state, "development_provider_settings", None)
+    standing = getattr(app.state, "standing_routes", None)
+    if (
+        configuration is None
+        or standing is None
+        or configuration.provider != "verified"
+        or not settings.verified_cloud_execution_allowed
+        or limits.hosted_route_digest is None
+        or limits.local_endpoint is not None
+        or limits.coding_profile_sha256 is not None
+        or binding_sha256 is None
+    ):
+        raise remote_coding_unavailable()
+    selected = standing.role_binding(limits.provider, "coding")
+    if selected is None:
+        raise remote_coding_unavailable()
+    grant, binding, digest = selected
+    if (
+        digest != binding_sha256
+        or grant.provider != limits.provider
+        or binding.model != limits.model
+        or configuration.hosted_provider != limits.provider
+        or configuration.model != limits.model
+    ):
+        raise remote_coding_unavailable()
+    route = standing.role_route(limits.provider, "coding")
+    if route is None or route.configuration_guard is None or not route.configuration_guard():
+        raise remote_coding_unavailable()
+    from app.development_agent.config import refresh_development_router
+    from app.development_agent.hosted import route_digest
+
+    current = refresh_development_router(app)
+    if current is None:
+        raise remote_coding_unavailable()
+    try:
+        provider = current.registry.get(limits.provider)
+    except Exception:
+        raise remote_coding_unavailable() from None
+    if (
+        provider.default_model != limits.model
+        or limits.hosted_route_digest != route_digest(provider)
+        or provider.configuration_guard is None
+        or not provider.configuration_guard()
+    ):
+        raise remote_coding_unavailable()
+    return grant, binding, provider
+
+
+async def verify_coding_dispatch(settings, router, limits, provider_name, model, *, app=None):
+    if limits.hosted_route_digest is not None:
+        if app is None:
+            raise remote_coding_unavailable()
+        binding = getattr(limits, "coding_qualification_sha256", None)
+        load_qualified_remote_coder(app, limits, binding)
+        current = router.registry.get(provider_name)
+        if provider_name != limits.provider or model != limits.model or current.is_local:
+            raise remote_coding_unavailable()
+        load_qualified_remote_coder(app, limits, binding)
+        return
     profile = load_qualified_coder(settings, limits)
     if not await _matches_installed_model(profile, router, provider_name, model):
         raise coding_unavailable()

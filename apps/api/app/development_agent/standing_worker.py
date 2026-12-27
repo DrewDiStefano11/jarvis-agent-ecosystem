@@ -39,7 +39,10 @@ from app.self_build.commit_journal import NativeCommitJournal
 async def admit_owned(worker, actor, worker_id):
     """Only independent acceptance can introduce a reviewed child for development."""
     app = worker.app
-    if not app.state.settings.operating_verifier_trust_json or worker.settings.provider != "local":
+    if not app.state.settings.operating_verifier_trust_json or worker.settings.provider not in {
+        "local",
+        "verified",
+    }:
         return
     try:
         trust = app.state.operating_authorization.trust()
@@ -93,6 +96,39 @@ async def admit_owned(worker, actor, worker_id):
                 _hold_pending(app, actor, intent, plan)
             raise
         monitor = GrantMonitor(app, actor, use)
+        selection = ContextSelection(paths=scope.source_validation.allowed_paths)
+        args = actor, reservation.workspace_id, monitor
+        if worker.settings.provider == "verified":
+            from app.development_agent.config import hosted_route_digest, refresh_development_router
+            from app.model_qualification.scheduled_routing import load_qualified_remote_coder
+
+            refresh_development_router(app)
+            router = app.state.development_model_router
+            if router is None:
+                return
+            provider = router.registry.get(worker.settings.hosted_provider)
+            selected = app.state.standing_routes.role_binding(provider.name, "coding")
+            if selected is None:
+                return
+            _, _, binding = selected
+            if binding not in scope.remote_coding_bindings:
+                return
+            limits = DevelopmentLimits(
+                provider=provider.name,
+                model=provider.default_model,
+                hosted_route_digest=hosted_route_digest(provider),
+                coding_qualification_sha256=binding,
+                queued_for_worker=True,
+                maximum_dispatches=1,
+                maximum_reserved_output_tokens=4096,
+                completion_criteria=(
+                    "Implement the independently reviewed task within its selected files.",
+                ),
+            )
+            load_qualified_remote_coder(app, limits, binding)
+            authority = await monitor.run(service.materialize, *args)
+            await monitor.run(service.admit, *args, authority, selection, limits)
+            return
         pool = worker.settings.coding_profile_pool
         pins = tuple(pin for pin in scope.coding_profiles if not pool or pin in pool)
         ranked = await ranked_installed_profiles(
@@ -115,8 +151,6 @@ async def admit_owned(worker, actor, worker_id):
                     "Implement the independently reviewed task within its selected files.",
                 ),
             )
-            selection = ContextSelection(paths=scope.source_validation.allowed_paths)
-            args = actor, reservation.workspace_id, monitor
             authority = await monitor.run(service.materialize, *args)
             await monitor.run(service.admit, *args, authority, selection, limits)
             return

@@ -88,6 +88,24 @@ def _at(state, now):
     return state.model_copy(update=changes)
 
 
+def apply_limits(state, limits: GroqLimits):
+    """Adopt renewed operator ceilings without clearing usage or pending reservations."""
+    changes = {"limits": limits}
+    if state.remote_rpd_limit is not None:
+        changes["remote_rpd_limit"] = min(limits.rpd, state.remote_rpd_limit)
+    if state.remote_tpm_limit is not None:
+        changes["remote_tpm_limit"] = min(limits.tpm, state.remote_tpm_limit)
+    if state.remote_rpd_remaining is not None:
+        changes["remote_rpd_remaining"] = min(
+            state.remote_rpd_remaining, changes.get("remote_rpd_limit", limits.rpd)
+        )
+    if state.remote_tpm_remaining is not None:
+        changes["remote_tpm_remaining"] = min(
+            state.remote_tpm_remaining, changes.get("remote_tpm_limit", limits.tpm)
+        )
+    return state.model_copy(update=changes)
+
+
 def bootstrap_state(limits: GroqLimits, request_id: str, now: datetime, token_bound: int):
     if now.tzinfo is None or not request_id or not 1 <= token_bound <= min(limits.tpm, limits.tpd):
         raise ValueError("invalid bounded bootstrap reservation")
@@ -235,11 +253,14 @@ def complete(
     return state.model_copy(update=changes)
 
 
-def rejected(state, request_id, now, headers):
+def rejected(state, request_id, now, headers, *, observed_at=None):
     state = _at(state, now)
     reservation = state.reservations[request_id]
     if reservation.status != "reserved":
         return state
+    observed = now if observed_at is None else observed_at
+    if observed.tzinfo is None or observed > now:
+        raise ValueError("invalid provider observation time")
     reservations = dict(state.reservations)
     reservations[request_id] = reservation.model_copy(update={"status": "rejected"})
     normalized = {key.lower(): value for key, value in headers.items()}
@@ -250,13 +271,13 @@ def rejected(state, request_id, now, headers):
             seconds = float(value)
             if seconds > 604800:
                 raise ValueError
-            retry_at = now + timedelta(seconds=seconds)
+            retry_at = observed + timedelta(seconds=seconds)
         elif value:
             retry_at = parsedate_to_datetime(value)
             if retry_at.tzinfo is None:
                 raise ValueError
             retry_at = retry_at.astimezone(UTC)
-            if not now <= retry_at <= now + timedelta(days=7):
+            if not observed <= retry_at <= observed + timedelta(days=7):
                 raise ValueError
     except (TypeError, ValueError, OverflowError):
         retry_at = None
@@ -268,7 +289,7 @@ def rejected(state, request_id, now, headers):
             )
             if state.blocked_until is not None or retry_at is not None
             else None,
-            "last_response_at": max(state.last_response_at or now, now),
+            "last_response_at": max(state.last_response_at or observed, observed),
             "unknown_provider_capacity": state.unknown_provider_capacity or retry_at is None,
         }
     )

@@ -213,6 +213,7 @@ def _fields(scope):
             "sponsor_id",
             "reviewer_public_key",
             "coding_profiles",
+            "remote_coding_bindings",
             "integration_scope_sha256",
             "deployment_scope_sha256",
         }

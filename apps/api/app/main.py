@@ -617,8 +617,16 @@ def create_app(
             timeout_seconds=120,
         )
     )
+    app.state.provider_configuration_service = ProviderConfigurationService(app)
+    from app.provider_configuration.standing import StandingRoutes
+
+    app.state.standing_routes = StandingRoutes(app.state.provider_configuration_service)
+    app.state.model_router.registry.qualified_routes = app.state.standing_routes.routes
     app.state.development_model_router = build_development_router(
-        app.state.development_provider_settings, app.state.model_router, settings
+        app.state.development_provider_settings,
+        app.state.model_router,
+        settings,
+        standing_routes=app.state.standing_routes,
     )
     app.state.development_executor = DevelopmentExecutor(
         app, app.state.development_provider_settings, app.state.development_model_router
@@ -638,11 +646,6 @@ def create_app(
 
     app.include_router(model_configuration_router)
     app.include_router(local_model_qualification_router)
-    app.state.provider_configuration_service = ProviderConfigurationService(app)
-    from app.provider_configuration.standing import StandingRoutes
-
-    app.state.standing_routes = StandingRoutes(app.state.provider_configuration_service)
-    app.state.model_router.registry.qualified_routes = app.state.standing_routes.routes
     from app.provider_configuration.groq_acceptance import GroqAcceptanceService
 
     app.state.groq_acceptance_service = GroqAcceptanceService(app)

@@ -221,11 +221,21 @@ def decision_sponsor(app, session, actor, row, event):
 
 
 def _limits(scope, selection, limits):
+    local = (
+        limits.provider == "ollama"
+        and limits.local_endpoint
+        and limits.hosted_route_digest is None
+        and limits.coding_qualification_sha256 is None
+        and limits.coding_profile_sha256 in scope.coding_profiles
+    )
+    remote = (
+        limits.hosted_route_digest is not None
+        and limits.local_endpoint is None
+        and limits.coding_profile_sha256 is None
+        and limits.coding_qualification_sha256 in scope.remote_coding_bindings
+    )
     if (
-        limits.provider != "ollama"
-        or not limits.local_endpoint
-        or limits.hosted_route_digest is not None
-        or limits.coding_profile_sha256 not in scope.coding_profiles
+        not (local or remote)
         or limits.allow_delete
         or not limits.queued_for_worker
         or limits.maximum_dispatches > 2

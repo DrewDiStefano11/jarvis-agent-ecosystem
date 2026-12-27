@@ -742,3 +742,61 @@ def test_shared_database_and_trust_cannot_delegate_runtime_installation(candidat
         assert denied.value.code == "STANDING_INSTALLATION_REQUIRED"
     finally:
         other.state.engine.dispose()
+
+
+def test_standing_scope_preserves_legacy_digest_and_accepts_remote_coding_binding():
+    from app.models.development_agent import ContextSelection
+    from app.models.development_dispatch import DevelopmentLimits
+    from app.models.operational_authorization import StandingDevelopment
+    from app.operating_development import _limits
+
+    scope = StandingDevelopment(
+        sponsor_id="sponsor",
+        reviewer_public_key="a" * 64,
+        runtime_actor_id="worker",
+        repository_id="repo",
+        repository_policy_digest="b" * 64,
+        base_sha="c" * 40,
+        coding_profiles=("8" * 64,),
+        runtime_grants=RuntimeGrantLimits(lifetime_seconds=120, maximum_renewals=10),
+        source_validation=SourceValidationLimits(
+            allowed_paths=(DOC,),
+            allowed_gates=("repository_integrity",),
+            validation_policy_sha256="c" * 64,
+            lifetime_seconds=600,
+        ),
+    )
+    dumped = scope.model_dump(mode="json")
+    assert "remote_coding_bindings" not in dumped
+    remote = StandingDevelopment.model_validate(
+        dumped | {"remote_coding_bindings": ["d" * 64], "coding_profiles": []}
+    )
+    local_limits = DevelopmentLimits(
+        provider="ollama",
+        model="coder",
+        local_endpoint="http://127.0.0.1:11434",
+        coding_profile_sha256="8" * 64,
+        queued_for_worker=True,
+        maximum_dispatches=1,
+        completion_criteria=("Implement the reviewed change.",),
+    )
+    remote_limits = DevelopmentLimits(
+        provider="gemini",
+        model="gemini-fixture",
+        hosted_route_digest="e" * 64,
+        coding_qualification_sha256="d" * 64,
+        queued_for_worker=True,
+        maximum_dispatches=1,
+        completion_criteria=("Implement the reviewed change.",),
+    )
+    selection = ContextSelection(paths=(DOC,))
+    _limits(scope, selection, local_limits)
+    with pytest.raises(DomainError) as denied:
+        _limits(scope, selection, remote_limits)
+    assert denied.value.code == "STANDING_DEVELOPMENT_LIMITS"
+    _limits(remote, selection, remote_limits)
+    with pytest.raises(DomainError):
+        _limits(remote, selection, local_limits)
+    mixed = StandingDevelopment.model_validate(dumped | {"remote_coding_bindings": ["d" * 64]})
+    _limits(mixed, selection, local_limits)
+    _limits(mixed, selection, remote_limits)

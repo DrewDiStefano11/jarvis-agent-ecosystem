@@ -352,6 +352,7 @@ async def _run(
         endpoint=adapter.base_url + "chat/completions",
         expires_at=expires_at,
         timeout_seconds_per_request=timeout,
+        dataset_version="jarvis-screening/2",
         requests=[
             adapter.completion_payload(build_request(item.case, repetition=1, repair=False))
             for item in SCREENING_CASES

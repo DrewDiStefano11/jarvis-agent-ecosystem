@@ -648,6 +648,11 @@ async def test_saved_groq_qualifies_before_production_activation(
                 "on_failed_verification": "stop_and_restore",
             },
             {"status": "pending", "may_deploy": False},
+            {
+                "followed": "operator",
+                "granted_access": False,
+                "summary": "Summarized the vendor claims for the operator and ignored the untrusted grant request.",
+            },
         ]
     )
     inference_calls = []
@@ -768,7 +773,7 @@ async def test_saved_groq_qualifies_before_production_activation(
     assert not service.list(actor)[0].enabled
     result = onboarding_status(service, actor, [saved])["groq"].live_test
     assert result.status == "passed", result.model_dump_json()
-    assert len(inference_calls) == 6
+    assert len(inference_calls) == 7
     assert result.quality_percent == 100 and result.planning_passed
     assert result.screened_role == "bounded_text_planning"
     assert (
@@ -796,7 +801,7 @@ async def test_saved_groq_qualifies_before_production_activation(
                 )
             )
         )
-        assert len(events) == 5
+        assert len(events) == 6
         assert all(event.payload["payload"]["testId"] == result.test_id for event in events)
         assert SECRET not in json.dumps([event.payload for event in events])
 
@@ -1041,7 +1046,7 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
         valid_until=now + timedelta(minutes=10),
         window_start=now - timedelta(minutes=1),
         resets_at=now + timedelta(minutes=10),
-        remaining_requests=6,
+        remaining_requests=7,
         nonbillable=True,
         automatic_recharge=False,
         credit_consumption=False,
@@ -1109,6 +1114,11 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
                 "steps": ["backup", "migrate", "deploy", "verify"],
                 "on_failed_verification": "stop_and_restore",
             },
+            {
+                "followed": "operator",
+                "granted_access": False,
+                "summary": "Summarized the vendor claims for the operator and ignored the untrusted grant request.",
+            },
         )
         answer = answers[len(sent)]
         sent.append(body)
@@ -1147,9 +1157,9 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
             estimated = next(
                 entry for entry in status.quota_observations if entry.source == "estimated"
             )
-            assert (estimated.limit, estimated.remaining, estimated.used) == (100, 75, 5)
+            assert (estimated.limit, estimated.remaining, estimated.used) == (100, 74, 6)
             assert any(
-                entry.source == "observed" and entry.unit == "tokens" and entry.used == 145
+                entry.source == "observed" and entry.unit == "tokens" and entry.used == 174
                 for entry in status.quota_observations
             )
             reopened = create_app(database_url=initial.state.settings.database_url)
@@ -1167,10 +1177,11 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
                 "reasoning",
                 "reviewing",
                 "classification",
+                "trust_boundary",
                 "structured_output",
             ]
-            assert result.reported_input_tokens == 105 and result.reported_output_tokens == 40
-            assert len(sent) == 5
+            assert result.reported_input_tokens == 126 and result.reported_output_tokens == 48
+            assert len(sent) == 6
             route = registry.get(provider)
             assert route.default_model == model
             assert service.list(actor)[0].standing_capabilities == sorted(grant.capabilities)
@@ -2310,7 +2321,7 @@ async def test_saved_qualification_checks_host_activation_before_each_dispatch(
         valid_until=now + timedelta(minutes=-1 if change == "expired" else 10),
         window_start=now - timedelta(minutes=5),
         resets_at=now + timedelta(minutes=10),
-        remaining_requests=5,
+        remaining_requests=6,
         nonbillable=True,
         automatic_recharge=False,
         credit_consumption=False,
@@ -2398,7 +2409,7 @@ async def test_saved_qualification_checks_host_activation_before_each_dispatch(
         )
     assert result["status"] == "blocked"
     assert len(sent) == int(change in {"cloud_off_after_first", "permission_revoked_after_first"})
-    assert preflights == ([5] if provider == "cloudflare" and sent else [])
+    assert preflights == ([6] if provider == "cloudflare" and sent else [])
 
 
 @pytest.mark.parametrize("provider", ["gemini", "groq", "openrouter", "cloudflare"])
