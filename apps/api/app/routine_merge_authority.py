@@ -129,6 +129,35 @@ class CertifiedCanary(Contract):
     signature: Signature
 
 
+class ProductionDestinationProof(Contract):
+    """Owner-accepted production destination denial. Canary evidence cannot satisfy this."""
+
+    repository_id: PositiveID
+    destination_ruleset_id: PositiveID
+    denied_destination: str = Field(pattern=r"^refs/heads/[A-Za-z0-9._/-]+$", max_length=220)
+    denial_suite_id: PositiveID
+    before_sha: Commit
+    after_sha: Commit
+    candidate_head: Commit
+    candidate_tree: Commit
+    canary_sha256: Digest
+    owner_acceptance: Digest
+    observed_at: datetime
+
+    def validate_for(self, target, pins):
+        _require(
+            self.repository_id == target.repository_id
+            and self.destination_ruleset_id == pins.destination_ruleset_id
+            and self.denied_destination != "refs/heads/main"
+            and self.canary_sha256 == pins.canary_sha256
+        )
+
+
+class SignedProductionDestinationProof(Contract):
+    evidence: ProductionDestinationProof
+    signature: Signature
+
+
 def signature_message(domain, record):
     return domain + b"\0" + digest(record.model_dump(mode="json")).encode("ascii")
 
@@ -149,6 +178,23 @@ def _require(condition, code="ROUTINE_DESTINATION_UNVERIFIED"):
 
 def _ruleset_shape(item):
     return {key: item[key] for key in ("id", "target", "enforcement", "conditions", "rules")}
+
+
+def _commit_sha(value):
+    _require(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value))
+    return value
+
+
+def _denied_candidate(reader, denial, *, before_sha, head, tree):
+    """Bind a GitHub rule-suite denial to the exact attempted merge candidate."""
+    denied_sha = _commit_sha(denial.get("after_sha"))
+    denied = reader._get(f"/git/commits/{quote(denied_sha, safe='')}")
+    _require(
+        denied["sha"] == denied_sha
+        and [parent["sha"] for parent in denied["parents"]] == [before_sha, head]
+        and denied["tree"]["sha"] == tree
+    )
+    return denied_sha
 
 
 def _destination(destination, pins, *, allow_unobserved_update_flag=False):
@@ -235,6 +281,7 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             == [record.main_before_denial, record.approved_head]
             and alternate["commit"]["sha"] == record.alternate_after_denial
         )
+        merge_tree = _commit_sha(merge["tree"]["sha"])
         number = int(record.github_evidence["retarget_denied_with_both_refs_unchanged"])
         _require(number > 0)
         denial = reader._get(f"/rulesets/rule-suites/{number}")
@@ -252,29 +299,52 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                 for item in denial["rule_evaluations"]
             )
         )
-        update_rule = next(rule for rule in destination["rules"] if rule["type"] == "update")
-        if update_rule.get("parameters") is None:
-            _require(
-                denial["result"] == "fail"
-                and any(
-                    item["rule_source"].get("id") == record.destination_ruleset_id
-                    and item["rule_type"] == "update"
-                    and item["enforcement"] == "active"
-                    and item["result"] == "fail"
-                    for item in denial["rule_evaluations"]
-                )
+        # Actor/ref/before_sha alone can match an unrelated failed update.
+        # Require GitHub's denied candidate SHA and its parents/head/tree.
+        _denied_candidate(
+            reader,
+            denial,
+            before_sha=record.alternate_before_denial,
+            head=record.approved_head,
+            tree=merge_tree,
+        )
+        check_denial_id = int(record.github_evidence["required_check_denied"])
+        _require(check_denial_id > 0)
+        check_denial = reader._get(f"/rulesets/rule-suites/{check_denial_id}")
+        _require(
+            check_denial["repository_id"] == record.repository_id
+            and check_denial["actor_id"] == pins.bot_id
+            and check_denial["ref"] == "refs/heads/main"
+            and check_denial["before_sha"] == record.main_before_denial
+            and check_denial["result"] == "fail"
+            and any(
+                item["rule_source"].get("id") in sources
+                and item["rule_type"] == "required_status_checks"
+                and item["enforcement"] == "active"
+                and item["result"] == "fail"
+                for item in check_denial["rule_evaluations"]
             )
+        )
+        _denied_candidate(
+            reader,
+            check_denial,
+            before_sha=record.main_before_denial,
+            head=record.approved_head,
+            tree=merge_tree,
+        )
+        review_denial_id = int(record.github_evidence["required_review_denied"])
+        _require(review_denial_id > 0)
+        review_denial = reader._get(f"/rulesets/rule-suites/{review_denial_id}")
+        _require(
+            review_denial["repository_id"] == record.repository_id
+            and review_denial["actor_id"] == pins.bot_id
+            and review_denial["ref"] == "refs/heads/main"
+            and review_denial["before_sha"] == record.main_before_denial
+            and review_denial["result"] == "fail"
+        )
         if pins.review_app_id is not None:
-            review_denial_id = int(record.github_evidence["required_review_denied"])
-            _require(review_denial_id > 0)
-            review_denial = reader._get(f"/rulesets/rule-suites/{review_denial_id}")
             _require(
-                review_denial["repository_id"] == record.repository_id
-                and review_denial["actor_id"] == pins.bot_id
-                and review_denial["ref"] == "refs/heads/main"
-                and review_denial["before_sha"] == record.main_before_denial
-                and review_denial["result"] == "fail"
-                and any(
+                any(
                     item["rule_source"].get("id") in sources
                     and item["rule_type"] == "required_status_checks"
                     and item["enforcement"] == "active"
@@ -283,15 +353,23 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                     for item in review_denial["rule_evaluations"]
                 )
             )
-            denied_sha = review_denial["after_sha"]
-            _require(isinstance(denied_sha, str) and re.fullmatch(r"[a-f0-9]{40}", denied_sha))
-            denied = reader._get(f"/git/commits/{quote(denied_sha, safe='')}")
+        else:
             _require(
-                denied["sha"] == denied_sha
-                and [parent["sha"] for parent in denied["parents"]]
-                == [record.main_before_denial, record.approved_head]
-                and denied["tree"]["sha"] == merge["tree"]["sha"]
+                any(
+                    item["rule_source"].get("id") in sources
+                    and item["rule_type"] == "pull_request"
+                    and item["enforcement"] == "active"
+                    and item["result"] == "fail"
+                    for item in review_denial["rule_evaluations"]
+                )
             )
+        _denied_candidate(
+            reader,
+            review_denial,
+            before_sha=record.main_before_denial,
+            head=record.approved_head,
+            tree=merge_tree,
+        )
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DomainError(
             "ROUTINE_DESTINATION_UNVERIFIED", "Incomplete GitHub canary evidence.", 409
@@ -302,7 +380,102 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
     )
 
 
-def verify_rules(reader, pins, signed, now):
+def certify_production_destination(reader, pins, record, signing_key):
+    """Re-read a production destination denial. A canary certificate cannot replace this."""
+    try:
+        record = ProductionDestinationProof.model_validate(record)
+        record.validate_for(reader.target, pins)
+        _require(
+            reader.target.base_branch == "main"
+            and signing_key.public_key().public_bytes_raw().hex() == pins.rules_verifier_key
+        )
+        destination = reader.ruleset(record.destination_ruleset_id)
+        _destination(destination, pins, allow_unobserved_update_flag=True)
+        denial = reader._get(f"/rulesets/rule-suites/{record.denial_suite_id}")
+        _require(
+            denial["repository_id"] == record.repository_id
+            and denial["actor_id"] == pins.bot_id
+            and denial["ref"] == record.denied_destination
+            and denial["before_sha"] == record.before_sha
+            and denial["result"] == "fail"
+            and any(
+                item["rule_source"].get("id") == record.destination_ruleset_id
+                and item["rule_type"] == "update"
+                and item["enforcement"] == "active"
+                and item["result"] == "fail"
+                for item in denial["rule_evaluations"]
+            )
+        )
+        _require(
+            _denied_candidate(
+                reader,
+                denial,
+                before_sha=record.before_sha,
+                head=record.candidate_head,
+                tree=record.candidate_tree,
+            )
+            == record.after_sha
+        )
+        alternate = reader._get(
+            "/branches/" + quote(record.denied_destination.removeprefix("refs/heads/"), safe="")
+        )
+        _require(alternate["commit"]["sha"] == record.before_sha)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise DomainError(
+            "ROUTINE_DESTINATION_UNVERIFIED",
+            "Incomplete production destination evidence.",
+            409,
+        ) from None
+    return SignedProductionDestinationProof(
+        evidence=record,
+        signature=signing_key.sign(
+            signature_message(b"jarvis-production-destination-v1", record)
+        ).hex(),
+    )
+
+
+def _production_destination_proof(reader, pins, signed, now):
+    signed = SignedProductionDestinationProof.model_validate(signed)
+    evidence = signed.evidence
+    _verify_signature(
+        pins.rules_verifier_key,
+        signed.signature,
+        b"jarvis-production-destination-v1",
+        evidence,
+        "ROUTINE_DESTINATION_UNVERIFIED",
+    )
+    evidence.validate_for(reader.target, pins)
+    _require(timedelta(0) <= now - evidence.observed_at <= timedelta(seconds=60))
+    destination = reader.ruleset(pins.destination_ruleset_id)
+    _destination(destination, pins, allow_unobserved_update_flag=True)
+    denial = reader._get(f"/rulesets/rule-suites/{evidence.denial_suite_id}")
+    _require(
+        denial["repository_id"] == evidence.repository_id
+        and denial["actor_id"] == pins.bot_id
+        and denial["ref"] == evidence.denied_destination
+        and denial["before_sha"] == evidence.before_sha
+        and denial["result"] == "fail"
+        and any(
+            item["rule_source"].get("id") == evidence.destination_ruleset_id
+            and item["rule_type"] == "update"
+            and item["enforcement"] == "active"
+            and item["result"] == "fail"
+            for item in denial["rule_evaluations"]
+        )
+    )
+    _require(
+        _denied_candidate(
+            reader,
+            denial,
+            before_sha=evidence.before_sha,
+            head=evidence.candidate_head,
+            tree=evidence.candidate_tree,
+        )
+        == evidence.after_sha
+    )
+
+
+def verify_rules(reader, pins, signed, now, production_destination_proof=None):
     """Match the independent bypass readback to live GitHub rules and destination."""
     try:
         signed = SignedRulesetReadback.model_validate(signed)
@@ -327,7 +500,18 @@ def verify_rules(reader, pins, signed, now):
         )
         rulesets = {item["id"]: item for item in evidence.rulesets}
         _require(len(rulesets) == len(evidence.rulesets))
-        _destination(rulesets[pins.destination_ruleset_id], pins)
+        destination = rulesets[pins.destination_ruleset_id]
+        matches = [rule for rule in destination["rules"] if rule["type"] == "update"]
+        _require(len(matches) == 1)
+        update_rule = matches[0]
+        if update_rule.get("parameters") is None:
+            # Default-off: omitted REST parameters stay unverified unless a fresh
+            # production destination proof is supplied. Canary denial is not reused.
+            _require(production_destination_proof is not None)
+            _production_destination_proof(reader, pins, production_destination_proof, now)
+            _destination(destination, pins, allow_unobserved_update_flag=True)
+        else:
+            _destination(destination, pins)
         effective = reader.rules()
         sources = {rule["ruleset_id"] for rule in effective}
         _require(
@@ -372,7 +556,9 @@ def verify_rules(reader, pins, signed, now):
         ) from None
 
 
-def seal_ruleset_readback(reader, pins, certified_canary, signing_key):
+def seal_ruleset_readback(
+    reader, pins, certified_canary, signing_key, production_destination_proof=None
+):
     """Run in the separate rules verifier with authoritative settings visibility."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -407,7 +593,13 @@ def seal_ruleset_readback(reader, pins, certified_canary, signing_key):
         evidence=record,
         signature=signing_key.sign(signature_message(b"jarvis-ruleset-readback-v1", record)).hex(),
     )
-    verify_rules(reader, pins, receipt, datetime.now(UTC))
+    verify_rules(
+        reader,
+        pins,
+        receipt,
+        datetime.now(UTC),
+        production_destination_proof=production_destination_proof,
+    )
     return receipt
 
 

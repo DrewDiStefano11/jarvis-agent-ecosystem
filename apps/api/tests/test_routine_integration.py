@@ -934,6 +934,7 @@ def unattended(protected, repo, monkeypatch):
         actor_id=11,
         ref=canary.denied_destination,
         before_sha=BASE,
+        after_sha=TRIAL,
         result="fail",
         rule_evaluations=[
             dict(
@@ -944,10 +945,53 @@ def unattended(protected, repo, monkeypatch):
             )
         ],
     )
+    check_denial = dict(
+        repository_id=2,
+        actor_id=11,
+        ref="refs/heads/main",
+        before_sha=BASE,
+        after_sha=TRIAL,
+        result="fail",
+        rule_evaluations=[
+            dict(
+                rule_source={"id": 42},
+                rule_type="required_status_checks",
+                enforcement="active",
+                result="fail",
+            )
+        ],
+    )
+    review_denial = dict(
+        repository_id=2,
+        actor_id=11,
+        ref="refs/heads/main",
+        before_sha=BASE,
+        after_sha=TRIAL,
+        result="fail",
+        rule_evaluations=[
+            dict(
+                rule_source={"id": 42},
+                rule_type="pull_request",
+                enforcement="active",
+                result="fail",
+            )
+        ],
+    )
     responses = {
         "/rulesets/rule-suites/"
         + canary.github_evidence["retarget_denied_with_both_refs_unchanged"]: denial,
-        "/git/commits/" + MERGED: {"sha": MERGED, "parents": [{"sha": BASE}, {"sha": HEAD}]},
+        "/rulesets/rule-suites/" + canary.github_evidence["required_check_denied"]: check_denial,
+        "/rulesets/rule-suites/" + canary.github_evidence["required_review_denied"]: review_denial,
+        "/git/commits/" + MERGED: {
+            "sha": MERGED,
+            "parents": [{"sha": BASE}, {"sha": HEAD}],
+            "tree": {"sha": T1},
+        },
+        "/git/commits/" + TRIAL: {
+            "sha": TRIAL,
+            "parents": [{"sha": BASE}, {"sha": HEAD}],
+            "tree": {"sha": T1},
+        },
         "/branches/codex%2Ffuture": {"commit": {"sha": BASE}},
     }
     canary_reader = SimpleNamespace(
@@ -1100,10 +1144,7 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattend
                 "parents": [{"sha": BASE}, {"sha": TRIAL if fault == "wrong_head" else HEAD}],
                 "tree": {"sha": T0 if fault == "wrong_tree" else T1},
             }
-        result = original_get(path)
-        if path == f"/git/commits/{MERGED}":
-            return {**result, "tree": {"sha": T1}}
-        return result
+        return original_get(path)
 
     repo.canary_reader._get = get
     if fault:
@@ -1124,7 +1165,19 @@ def _omit_destination_parameters(ruleset):
 
 @pytest.mark.parametrize(
     "fault",
-    [None, "missing_denial", "wrong_actor", "wrong_rule", "explicit_true", "empty_parameters"],
+    [
+        None,
+        "missing_denial",
+        "wrong_actor",
+        "wrong_rule",
+        "explicit_true",
+        "empty_parameters",
+        "missing_after_sha",
+        "mismatched_after_sha",
+        "wrong_parents",
+        "wrong_tree",
+        "unrelated_denial",
+    ],
 )
 def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
     unattended, repo, fault
@@ -1173,10 +1226,38 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
                     }
                 ],
             }
+        if fault == "missing_after_sha":
+            omitted = dict(result)
+            omitted.pop("after_sha", None)
+            return omitted
+        if fault == "mismatched_after_sha":
+            return {**result, "after_sha": "e" * 40}
+        if fault == "unrelated_denial":
+            return {**result, "after_sha": "f" * 40}
+        return result
+
+    def get_candidate(path):
+        result = get(path)
+        if path == f"/git/commits/{TRIAL}" and fault == "wrong_parents":
+            return {**result, "parents": [{"sha": HEAD}, {"sha": BASE}]}
+        if path == f"/git/commits/{TRIAL}" and fault == "wrong_tree":
+            return {**result, "tree": {"sha": T0}}
+        if path == "/git/commits/" + "e" * 40:
+            return {
+                "sha": "e" * 40,
+                "parents": [{"sha": BASE}, {"sha": MERGED}],
+                "tree": {"sha": T1},
+            }
+        if path == "/git/commits/" + "f" * 40:
+            return {
+                "sha": "f" * 40,
+                "parents": [{"sha": BASE}, {"sha": "f" * 40}],
+                "tree": {"sha": T0},
+            }
         return result
 
     repo.ruleset = repo.canary_reader.ruleset = ruleset
-    repo.canary_reader._get = get
+    repo.canary_reader._get = get_candidate
     pins = repo.scope.automatic
     canary = repo.legacy_canary.observed
     if fault:
@@ -1189,6 +1270,59 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
     with pytest.raises(DomainError) as production:
         seal_ruleset_readback(repo, pins, certified, repo.rules_key)
     assert production.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
+def test_canary_certificate_cannot_prove_production_destination(unattended, repo):
+    from app.routine_merge_authority import (
+        ProductionDestinationProof,
+        certify_production_destination,
+        seal_ruleset_readback,
+        verify_rules,
+    )
+
+    pins = repo.scope.automatic
+    original = repo.ruleset
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    with pytest.raises(DomainError) as omitted:
+        seal_ruleset_readback(repo, pins, repo.legacy_canary, repo.rules_key)
+    assert omitted.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+    proof = ProductionDestinationProof(
+        repository_id=repo.target.repository_id,
+        destination_ruleset_id=pins.destination_ruleset_id,
+        denied_destination="refs/heads/codex/future",
+        denial_suite_id=9,
+        before_sha=BASE,
+        after_sha=TRIAL,
+        candidate_head=HEAD,
+        candidate_tree=T1,
+        canary_sha256=pins.canary_sha256,
+        owner_acceptance="a" * 64,
+        observed_at=datetime.now(UTC),
+    )
+    original_get = repo._get
+
+    def missing_suite(path):
+        if path == "/rulesets/rule-suites/9":
+            raise KeyError(path)
+        return original_get(path)
+
+    repo._get = missing_suite
+    with pytest.raises(DomainError) as missing_live:
+        certify_production_destination(repo, pins, proof, repo.rules_key)
+    assert missing_live.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+    repo._get = original_get
+    repo.ruleset = original
+    receipt = seal_ruleset_readback(repo, pins, repo.legacy_canary, repo.rules_key)
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    with pytest.raises(DomainError) as canary_reuse:
+        verify_rules(
+            repo,
+            pins,
+            receipt,
+            datetime.now(UTC),
+            production_destination_proof=repo.legacy_canary,
+        )
+    assert canary_reuse.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
 
 
 def test_production_readback_refuses_omitted_destination_parameters(unattended, repo):

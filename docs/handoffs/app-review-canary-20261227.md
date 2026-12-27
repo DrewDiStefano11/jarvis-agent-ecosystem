@@ -80,17 +80,51 @@ Canary certification (`certify_github_canary`) requires:
 - if REST returns `parameters`, `update_allows_fetch_and_merge` must be
   explicit `false`; explicit `true`, empty parameters, or a missing update
   rule fail closed
-- if REST omits `parameters`, certification succeeds only with a numeric
-  GitHub rule-suite denial of the integrator App update on the exact
-  alternate destination, with unchanged refs
+- every destination, required-check and required-review denial must carry
+  GitHub's `after_sha`, and that SHA's parents, head and tree must match
+  the recorded retarget or merge attempt for the reviewed PR
+- if REST omits `parameters`, certification still requires that bound
+  destination denial; actor, ref and `before_sha` alone are not enough
 - independent reviewer App identity, exact base/head/tree binding, review
   withdrawal, stale-candidate rejection, required CI, governance check,
   counted approval, and credential separation remain required
 
-Production `seal_ruleset_readback` and `verify_rules` still require an
-explicit REST `update_allows_fetch_and_merge: false`. Omitted production
-parameters fail closed. Canary behavioral evidence is not reused as
-production configuration proof.
+Production `seal_ruleset_readback` still requires an explicit REST
+`update_allows_fetch_and_merge: false` unless a separately signed,
+fresh production destination proof is supplied. Omitted production
+parameters fail closed by default. Canary behavioral evidence is not
+reused as production configuration proof.
+
+## Production enrollment path
+
+GitHub's official ruleset docs describe the `update` rule as restricting
+who may update matching refs. The REST schema lists
+`update_allows_fetch_and_merge` as a required parameter described as
+upstream fetch-and-merge. Official docs do not say that an omitted
+parameter means `false`. GraphQL `false` remains indistinguishable.
+Unofficial client notes that treat omission as a default are not
+certification evidence.
+
+Rejected paths:
+
+- treating REST omission or GraphQL `false` as configured `false`
+- reusing a certified canary denial as production proof
+- inferring production enforcement from matching ruleset shape alone
+
+Chosen default-off path: a production-destination behavioral proof on the
+production repository itself. Codex on the host must capture a
+deliberately denied integrator update or merge on the exact production
+destination, with unchanged refs, bound to the exact candidate
+`after_sha` parents/head/tree, recorded as a numeric rule-suite ID. The
+independent verifier re-reads that denial with
+`certify_production_destination`. The proof expires after 60 seconds and
+requires an owner-acceptance digest. `verify_rules` accepts omitted
+production REST parameters only when that fresh signed proof is supplied.
+Without it, enrollment stays fail-closed. `IntegrationScope.automatic`
+stays unset until the owner accepts this exact head, the live canary
+evidence, and a separately authorized production proof window.
+
+This session does not run the production or canary probes.
 
 ## Bootstrap for a live candidate
 
@@ -170,23 +204,28 @@ before/after SHAs. Missing evidence is a certification blocker.
    branch at the exact same base if needed; leave the historical
    `canary/alternate` ref intact. Retarget the PR, attempt the integrator
    merge, and record the update-rule denial with both refs unchanged.
-   Restore `main`, refresh evidence, and complete one owner-authorized App
-   merge. Read back actor, parents, tree and final refs. Put the
-   destination rule-suite ID, merge SHA, parents, tree and actor in the
-   PR #269 comment under heading `5. Destination denial and merge`.
+   Capture the denial `after_sha` and confirm its parents are the
+   alternate base plus the reviewed head, and that its tree matches the
+   successful merge tree. Restore `main`, refresh evidence, and complete
+   one owner-authorized App merge. Read back actor, parents, tree and
+   final refs. Put the destination rule-suite ID, `after_sha`, merge SHA,
+   parents, tree and actor in the PR #269 comment under heading
+   `5. Destination denial and merge`.
 6. **Seal only after owner acceptance.** After architecture proof,
    independent review of the exact #269 head, and owner acceptance, seal
-   `GitHubCanary` with `certify_github_canary`. `required_review_denied`
-   must be the numeric rule-suite ID for the failed reviewer check on the
-   exact base, head and tree used for the successful merge.
-   `retarget_denied_with_both_refs_unchanged` must be the numeric
-   destination update denial. Issue `seal_ruleset_readback` only if the
-   production destination REST read returns explicit
-   `update_allows_fetch_and_merge: false`. If that field is still omitted,
-   stop. Do not treat omission or GraphQL `false` as production
-   certification. Restore the pre-test ruleset if certification does not
-   complete. Put the signed non-secret receipt digests, not keys, in the
-   PR #269 comment under heading `6. Certification`.
+   `GitHubCanary` with `certify_github_canary`. `required_review_denied`,
+   `required_check_denied` and
+   `retarget_denied_with_both_refs_unchanged` must be numeric rule-suite
+   IDs whose `after_sha` binds the exact candidate. Issue
+   `seal_ruleset_readback` only if the production destination REST read
+   returns explicit `update_allows_fetch_and_merge: false`, or after a
+   separately owner-accepted production destination proof is captured and
+   certified. If that field is still omitted and no fresh production
+   proof exists, stop. Do not treat omission, GraphQL `false`, or the
+   canary denial as production certification. Restore the pre-test
+   ruleset if certification does not complete. Put the signed non-secret
+   receipt digests, not keys, in the PR #269 comment under heading
+   `6. Certification`.
 
 Leave `IntegrationScope.automatic` unset until step 6 succeeds and the
 owner accepts production enrollment.
@@ -196,6 +235,9 @@ owner accepts production enrollment.
 - Keep production protections unchanged until a separately accepted
   installation.
 - Authorize only the disposable canary window above.
+- If production REST still omits the update flag, separately authorize a
+  production destination proof window. That window is not implied by
+  canary success.
 - Accept or reject this verifier change against the exact head, tree
   and live evidence.
 - Leave App private keys and tokens in their installed services.
