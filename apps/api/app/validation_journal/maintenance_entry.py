@@ -40,10 +40,29 @@ ROOT_ENV = "JARVIS_PROTECTED_ENROLLMENT_ROOT"
 PROFILE_ENV = "JARVIS_PROTECTED_MAINTENANCE_SHA256"
 
 
+class WorkerStartup(Contract):
+    """Public measured inputs supplied only by the protected installer."""
+
+    repository: Path
+    runtime_home: Path
+    coordination_home: Path
+    python_home: Path
+    python_executable: Path
+    node_executable: Path
+    wrapper: Path
+    wrapper_sha256: Digest
+    task_sha256: Digest
+    startup_sha256: Digest
+    environment: dict[str, str] = Field(max_length=16)
+    api_port: int = Field(ge=1, le=65535, strict=True)
+    web_port: int = Field(ge=1, le=65535, strict=True)
+
+
 class WorkerVerificationPins(Contract):
     """Optional, independent enrollment. No worker-supplied launch parameters."""
 
     launch_sha256: Digest
+    startup: WorkerStartup
     start_script_sha256: Digest | None = None
 
 

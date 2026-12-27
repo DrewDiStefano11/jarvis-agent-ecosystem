@@ -159,6 +159,8 @@ class OperatingRuntimeGrants:
             if plan_sha != request.expected_grant_plan_sha256:
                 deny("OPERATING_RUNTIME_GRANT_PLAN_CHANGED")
             latest = self._latest(session, plan)
+            # Installation verification can block. Never renew from a pre-guard clock.
+            now = max(now, datetime.now(UTC))
             if latest is not None:
                 self._require_live(latest, now, deadline)
                 if latest.record.previous_grant_id == request.previous_grant_id:
@@ -203,7 +205,7 @@ class OperatingRuntimeGrants:
         grant = self._latest(session, plan)
         if grant is None or grant.grant_id != grant_id or use not in plan.uses:
             deny("OPERATING_RUNTIME_GRANT_REQUIRED")
-        self._require_live(grant, now, deadline)
+        self._require_live(grant, max(now, datetime.now(UTC)), deadline)
         return grant, run
 
     def require_current_plan(self, session, actor, request, plan_sha256, use):
@@ -213,7 +215,7 @@ class OperatingRuntimeGrants:
         grant = self._latest(session, plan)
         if grant is None or grant.record.plan_sha256 != plan_sha256 or use not in plan.uses:
             deny("OPERATING_RUNTIME_GRANT_REQUIRED")
-        self._require_live(grant, now, deadline)
+        self._require_live(grant, max(now, datetime.now(UTC)), deadline)
         return grant
 
     def read_run(self, actor, request):

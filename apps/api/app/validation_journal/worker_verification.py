@@ -25,15 +25,29 @@ class Request(Contract):
 
 
 def worker_database(app):
-    url = app.state.engine.url
+    return local_database(app.state.engine.url)
+
+
+def local_database(url):
+    from app.runtime_supervisor.config import _is_remote_windows_path
+
     if (
-        url.get_backend_name() != "sqlite"
+        url.drivername != "sqlite"
+        or url.host
+        or url.username
+        or url.password
         or not url.database
         or url.database == ":memory:"
         or url.query
     ):
         deny(UNAVAILABLE)
-    return Path(url.database).resolve(strict=True)
+    raw = Path(url.database)
+    if not raw.is_absolute() or _is_remote_windows_path(raw) or ".." in raw.parts:
+        deny(UNAVAILABLE)
+    path = raw.resolve(strict=True)
+    if _is_remote_windows_path(path) or path != raw or not path.is_file():
+        deny(UNAVAILABLE)
+    return path
 
 
 def binding(trust, database):

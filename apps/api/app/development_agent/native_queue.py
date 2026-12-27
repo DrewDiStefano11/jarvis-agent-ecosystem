@@ -233,7 +233,12 @@ def require_queue_authority(
     decision = event.payload["payload"]["decision"]
     if value.kind == "commit":
         sponsor = workspace_sponsor(
-            service.app, session, row.id, decision["policy_id"], decision["approved_by"]
+            service.app,
+            session,
+            row.id,
+            decision["policy_id"],
+            decision["approved_by"],
+            expires_at=datetime.fromisoformat(decision["expires_at"]),
         )
     else:
         sponsor = native.preparation.runtime.authorizer.authenticate(decision["approved_by"])
@@ -683,6 +688,7 @@ def review_record(service, actor, row, snapshot, session):
 
 def confirm_review_handoffs(service, worker_id, actor):
     """Only confirm an already durable review pause; never mint effect authority."""
+    from app.development_agent import local_review
     from app.github_publication.lifecycle import fold
 
     runtime = service.dispatches.runtime
@@ -709,6 +715,9 @@ def confirm_review_handoffs(service, worker_id, actor):
     for workspace_id, run_id in rows:
         try:
             snapshot = runtime.read_run_authorized(run_id, actor)
+            if snapshot.pause_reason and snapshot.pause_reason.code == local_review.REASON:
+                local_review.confirm(service, actor, worker_id, workspace_id, snapshot)
+                continue
             if (
                 snapshot.pause_reason is None
                 or snapshot.pause_reason.code != "development_pull_request_review_required"

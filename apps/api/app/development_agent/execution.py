@@ -169,9 +169,11 @@ class DevelopmentExecutor:
                     if previous.editing_binding is not None:
                         try:
                             if root.approved_by == DECISION_ISSUER:
-                                await continue_owned(
+                                handoff = await continue_owned(
                                     self, actor, workspace.id, authority, root, dispatch_id
                                 )
+                                if handoff is not None:
+                                    return handoff
                             advanced = await self.native_call(
                                 actor, workspace.id, authority, dispatch_id
                             )

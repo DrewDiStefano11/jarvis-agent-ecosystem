@@ -3,6 +3,7 @@
 import ctypes
 import os
 import re
+import struct
 from contextlib import contextmanager
 from ctypes import wintypes
 from time import monotonic, sleep
@@ -38,38 +39,69 @@ def _descriptor(sid):
     return f"O:{_SYSTEM}D:P(A;;FA;;;{_SYSTEM})(A;;0x{_ACCESS:x};;;{sid})"
 
 
+def _security_parts(data):
+    """Compare binary SIDs and every DACL byte, independent of SDDL aliases and offsets."""
+    # Both Win32 APIs produce self-relative descriptors. The owner and ACL can
+    # appear in either order. Only OWNER_SECURITY_INFORMATION and DACL are requested.
+    _require(len(data) >= 20)
+    revision, reserved, flags, owner, group, sacl, acl = struct.unpack_from("<BBHIIII", data)
+    _require(
+        (revision, reserved, group, sacl) == (1, 0, 0, 0)
+        and flags == 0x9004  # SELF_RELATIVE, DACL_PROTECTED, DACL_PRESENT
+        and 20 <= owner <= len(data) - 8
+        and 20 <= acl <= len(data) - 8
+    )
+    sid_size = 8 + 4 * data[owner + 1]
+    acl_size = struct.unpack_from("<H", data, acl + 2)[0]
+    _require(
+        8 < sid_size <= 68
+        and 8 < acl_size <= len(data) - acl
+        and owner + sid_size <= len(data)
+        and (owner + sid_size <= acl or acl + acl_size <= owner)
+    )
+    return data[owner : owner + sid_size], data[acl : acl + acl_size]
+
+
+@contextmanager
+def _native_descriptor(sddl):
+    convert = _api(
+        "advapi32",
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    sd, size = ctypes.c_void_p(), wintypes.DWORD()
+    _require(convert(sddl, 1, ctypes.byref(sd), ctypes.byref(size)))
+    try:
+        _require(sd.value and 0 < size.value <= 4096)
+        yield sd, _security_parts(ctypes.string_at(sd, size.value))
+    finally:
+        _free(sd)
+
+
 def _security(handle):
     # Inspect the connected object, never the pipe name before opening it.
-    ptr = ctypes.c_void_p
     get = _api(
         "advapi32",
         "GetKernelObjectSecurity",
         wintypes.BOOL,
         wintypes.HANDLE,
         wintypes.DWORD,
-        ptr,
+        ctypes.c_void_p,
         wintypes.DWORD,
-        ptr,
-    )
-    convert = _api(
-        "advapi32",
-        "ConvertSecurityDescriptorToStringSecurityDescriptorW",
-        wintypes.BOOL,
-        ptr,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ptr,
-        ptr,
+        ctypes.c_void_p,
     )
     data = ctypes.create_string_buffer(4096)
-    length = wintypes.DWORD()
-    result = ptr()
-    _require(get(handle, 5, data, len(data), ctypes.byref(length)))  # owner and DACL
-    _require(convert(data, 1, 5, ctypes.byref(result), None))
-    try:
-        return ctypes.wstring_at(result.value)
-    finally:
-        _free(result)
+    needed = wintypes.DWORD()
+    _require(get(handle, 5, data, len(data), ctypes.byref(needed)))
+    # Some successful Windows reads leave the capacity output at zero.
+    length = _api("advapi32", "GetSecurityDescriptorLength", wintypes.DWORD, ctypes.c_void_p)
+    size = length(data)
+    _require(0 < size <= len(data))
+    return _security_parts(data.raw[:size])
 
 
 def limited_worker_sid(pid=None):
@@ -87,6 +119,15 @@ def limited_worker_sid(pid=None):
         wintypes.DWORD,
         ctypes.POINTER(wintypes.HANDLE),
     )
+    session_id = _api(
+        "kernel32",
+        "ProcessIdToSessionId",
+        wintypes.BOOL,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    session = wintypes.DWORD()
+    _require(session_id(pid, ctypes.byref(session)) and session.value == 0)
     process = win.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     token = wintypes.HANDLE()
     try:
@@ -132,7 +173,8 @@ def _limited_sid(process_token):
 
 
 def _authenticate(handle):
-    _require(_security(handle) == _descriptor(limited_worker_sid()))
+    with _native_descriptor(_descriptor(limited_worker_sid())) as (_, expected):
+        _require(_security(handle) == expected)
 
 
 class _Attributes(ctypes.Structure):
@@ -147,18 +189,7 @@ class _Attributes(ctypes.Structure):
 def listen(sid):
     import _winapi as win
 
-    convert = _api(
-        "advapi32",
-        "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-        wintypes.BOOL,
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    )
-    sd = ctypes.c_void_p()
-    _require(convert(_descriptor(sid), 1, ctypes.byref(sd), None))
-    try:
+    with _native_descriptor(_descriptor(sid)) as (sd, expected):
         attributes = _Attributes(ctypes.sizeof(_Attributes), sd, False)
         handle = win.CreateNamedPipe(
             _PIPE,
@@ -170,10 +201,8 @@ def listen(sid):
             _TIMEOUT_MS,
             ctypes.addressof(attributes),
         )
-    finally:
-        _free(sd)
     try:
-        _require(_security(handle) == _descriptor(sid))
+        _require(_security(handle) == expected)
         yield handle
     finally:
         win.CloseHandle(handle)

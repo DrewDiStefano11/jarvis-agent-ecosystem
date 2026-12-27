@@ -335,14 +335,28 @@ def create_app(
     *,
     recover_interrupted_workflow: bool = True,
     protected_settings: Settings | None = None,
+    installed_worker_database: Path | None = None,
     provider_runtime_controls: ProviderRuntimeControls | None = None,
 ) -> FastAPI:
     from app.provider_configuration.runtime import ProviderConfigurationSnapshot
 
+    if installed_worker_database is not None:
+        if (
+            recover_interrupted_workflow
+            or protected_settings is not None
+            or provider_runtime_controls is not None
+            or database_url is not None
+            or not installed_worker_database.is_absolute()
+        ):
+            raise ValueError("An installed worker requires its existing isolated runtime.")
+        database_url = f"sqlite:///{installed_worker_database.as_uri()}?mode=rw&uri=true"
     if protected_settings is None:
         controls = provider_runtime_controls or ProviderRuntimeControls()
         settings = bootstrap_settings(database_url)
-        settings.ensure_runtime_directory()
+        if installed_worker_database is None:
+            settings.ensure_runtime_directory()
+        elif settings.auto_migrate:
+            raise ValueError("An installed worker cannot migrate the database.")
     else:
         if (
             database_url is not None
@@ -372,7 +386,7 @@ def create_app(
         session_factory,
         settings.idempotency_lease_seconds,
         settings.outbox_max_attempts,
-        require_initialized=protected_settings is not None,
+        require_initialized=protected_settings is not None or installed_worker_database is not None,
     )
     task_leases = TaskLeaseRepository(
         repository, session_factory, settings.task_lease_seconds, goal_settings=settings
@@ -423,7 +437,9 @@ def create_app(
     app.state.simulator = simulator
     app.state.context_assembler = context_assembler
     app.state.settings = settings
-    app.state.protected_maintenance_only = protected_settings is not None
+    app.state.protected_maintenance_only = (
+        protected_settings is not None or installed_worker_database is not None
+    )
     from app.services.host_resources import HostResourceProbe
 
     app.state.host_resources = HostResourceProbe(settings.data_directory)

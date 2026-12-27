@@ -44,7 +44,12 @@ class OperatingSourceValidation:
 
     def _operator(self, approval, workspace_id, session):
         operator = workspace_sponsor(
-            self.app, session, workspace_id, approval.policy_id, approval.approved_by
+            self.app,
+            session,
+            workspace_id,
+            approval.policy_id,
+            approval.approved_by,
+            expires_at=approval.policy.expires_at,
         )
         self.journal._operator(operator, workspace_id, session)
 
@@ -110,6 +115,9 @@ class OperatingSourceValidation:
             if len(records) > 1:
                 deny("OPERATING_SOURCE_VALIDATION_PROVENANCE_INVALID")
             prior = records[0] if records else None
+            self.runtime_grants.require_current_plan(
+                session, actor, request, binding.runtime_grant_plan_sha256, "source.validate"
+            )
             if prior is not None:
                 recorded, expires = self.history(session, prior, row, plan)
                 if recorded != binding or datetime.now(UTC) >= expires:
@@ -119,9 +127,6 @@ class OperatingSourceValidation:
                 # Source authority is finite. A renewed runtime grant can sustain
                 # the same decision, but cannot extend its own source deadline.
                 issued = datetime.now(UTC)
-                self.runtime_grants.require_current_plan(
-                    session, actor, request, binding.runtime_grant_plan_sha256, "source.validate"
-                )
                 expires = min(
                     approval.policy.expires_at, issued + timedelta(seconds=scope.lifetime_seconds)
                 )
@@ -243,4 +248,10 @@ class OperatingSourceValidation:
             binding.runtime_grant_plan_sha256,
             "source.validate",
         )
+        if (
+            not datetime.fromisoformat(event.payload["payload"]["issuedAt"])
+            <= datetime.now(UTC)
+            < expiry
+        ):
+            deny("OPERATING_SOURCE_VALIDATION_PLAN_CHANGED")
         return plan, grant

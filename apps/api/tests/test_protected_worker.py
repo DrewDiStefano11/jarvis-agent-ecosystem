@@ -1,6 +1,7 @@
 """The real supervisor must reach an independently measured, keyless worker."""
 
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -164,13 +165,18 @@ def test_pipe_rejects_untrusted_or_excessive_access_before_sending(monkeypatch):
     monkeypatch.setattr(pipe, "limited_worker_sid", lambda: sid)
     good = pipe._descriptor(sid)
     assert not pipe._ACCESS & 4  # FILE_CREATE_PIPE_INSTANCE
+    if os.name != "nt":
+        from contextlib import nullcontext
+
+        monkeypatch.setattr(pipe, "_native_descriptor", lambda value: nullcontext((None, value)))
     for acl in (
         good.replace("O:SY", "O:BA"),
         good.replace(sid, "S-1-5-21-11-22-33-1002"),
         good.replace("0x120183", "0x120187"),
         good + "(A;;FA;;;WD)",
     ):
-        monkeypatch.setattr(pipe, "_security", lambda handle, acl=acl: acl)
+        with pipe._native_descriptor(acl) as (_, parts):
+            monkeypatch.setattr(pipe, "_security", lambda handle, parts=parts: parts)
         with pytest.raises(OSError):
             pipe._authenticate(1)
     for invalid in ("SY", "S-1-5-18", "S-1-5-32-544", sid + ")(A;;FA;;;WD"):
@@ -271,7 +277,9 @@ def test_supervised_main_denies_missing_service_before_registration_and_stops_on
 
     monkeypatch.setattr(operating_worker, "_require_context", lambda: None)
     monkeypatch.setattr(operating_worker, "exchange", exchange)
-    monkeypatch.setattr(worker, "_create_worker_app", lambda: app)
+    monkeypatch.setattr(
+        operating_worker, "_open_verified_worker", lambda: (app, operating_worker.installation(app))
+    )
     monkeypatch.setattr(worker, "_install_stop_handlers", lambda *args: None)
     monkeypatch.setattr(app.state.autonomous_worker_service, "validate_enabled", lambda: None)
     monkeypatch.setattr(app.state.autonomous_worker_service, "run_once", poll)
@@ -316,7 +324,21 @@ def test_signed_receipt_round_trip_over_windows_message_pipe(enrolled, monkeypat
     monkeypatch.setattr(pipe, "_PIPE", r"\\.\pipe\JarvisTest-" + uuid4().hex)
     monkeypatch.setattr(pipe, "_SYSTEM", sid)
     monkeypatch.setattr(pipe, "limited_worker_sid", lambda: sid)
-    monkeypatch.setattr(pipe, "_peer", lambda handle: os.getpid())
+    observed_peer = pipe._peer
+
+    def same_process(handle):
+        import ctypes
+
+        session = ctypes.c_ulong()
+        assert ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
+        if session.value:
+            with pytest.raises(OSError):
+                observed_peer(handle)
+        else:
+            assert observed_peer(handle) == os.getpid()
+        return os.getpid()
+
+    monkeypatch.setattr(pipe, "_peer", same_process)
     client = operating_worker.installation(enrolled.app).receipt_verifier
     profile = SimpleNamespace(
         database=wire.worker_database(enrolled.app), operating_verifier_trust=enrolled.trust
@@ -390,7 +412,25 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
         enrollment_digest=trust.approved_artifacts.enrollment_sha256,
         activation_digest=trust.activation_digest,
         powershell_digest=trust.powershell_sha256,
-        worker_verification={"launch_sha256": "7" * 64, "start_script_sha256": "8" * 64},
+        worker_verification={
+            "launch_sha256": "7" * 64,
+            "start_script_sha256": "8" * 64,
+            "startup": dict(
+                repository=tmp_path / "release",
+                runtime_home=tmp_path / "runtime",
+                coordination_home=tmp_path / "locks",
+                python_home=tmp_path / "python",
+                python_executable=tmp_path / "python/python.exe",
+                node_executable=tmp_path / "node/node.exe",
+                wrapper=tmp_path / "task/launch.ps1",
+                wrapper_sha256="2" * 64,
+                task_sha256="1" * 64,
+                startup_sha256="3" * 64,
+                environment={"JARVIS_SUPERVISOR_IMMUTABLE_STARTUP": "1"},
+                api_port=8000,
+                web_port=5173,
+            ),
+        },
     )
     enrolled.profile = profile
     bound = SimpleNamespace(
@@ -446,7 +486,7 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
             receipt=receipt(build_execution_plan(state())),
         )
         message = request.model_dump_json().encode()
-        for pid in (1, 3):
+        for pid in (1, 3, 4):
             with pytest.raises(DomainError):
                 respond(pid, message)
         assert respond(2, message) == wire.confirmation(message)
@@ -468,10 +508,15 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
 
     monkeypatch.setattr(service, "serve_once", once)
     monkeypatch.setattr(service, "listen", fake_listener)
-    monkeypatch.setattr(service, "launch_digest", lambda pid: "7" * 64 if pid != 1 else "6" * 64)
-    monkeypatch.setattr(
-        service, "limited_worker_sid", lambda pid: profile.database_owner if pid != 3 else "wrong"
-    )
+    monkeypatch.setattr(service, "measured_task", lambda _: nullcontext((None, 0)))
+
+    def registration(self, pid):
+        assert self.profile == profile
+        if pid in (1, 3):
+            service.deny(wire.UNAVAILABLE)
+        return object() if pid == 4 else pid
+
+    monkeypatch.setattr(service.RegisteredLaunch, "check", registration)
     monkeypatch.setattr(
         service,
         "_protected_receipt_verifier",
@@ -489,7 +534,12 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
     auth.runtime_installation = (current, enrolled.guard)
     enrolled.profile = ProtectedRuntimeProfile.model_validate(
         profile.model_dump(include=set(ProtectedRuntimeProfile.model_fields))
-        | {"operating_verifier_trust": current, "worker_verification": {"launch_sha256": "7" * 64}}
+        | {
+            "operating_verifier_trust": current,
+            "worker_verification": profile.worker_verification.model_copy(
+                update={"start_script_sha256": None}
+            ),
+        }
     )
     previous = len(checks)
     service._current(enrolled)
@@ -596,11 +646,33 @@ def test_installed_worker_rechecks_live_sponsor_without_operator_access(
     workspace_id = reservation.workspace_id
     with state.task_leases._write() as session:
         auth.system(session)
+        grant, _ = state.operating_runtime_grants.require(
+            session, c.worker, use, use.grant_id, "workspace.develop"
+        )
         sponsor = workspace_sponsor(
-            c.app, session, workspace_id, approval.policy_id, c.operator.actor_id
+            c.app,
+            session,
+            workspace_id,
+            approval.policy_id,
+            c.operator.actor_id,
+            expires_at=grant.record.expires_at,
         )
         assert native_control(c.app, session, workspace_id, c.operator) is None
         assert native_control(c.app, session, workspace_id, sponsor) == c.operator.actor_id
+        with monkeypatch.context() as delayed:
+            from app import operating_sponsor
+
+            clock = [datetime.now(UTC)]
+
+            def slow_reply(raw):
+                clock[0] = grant.record.expires_at
+                return confirmation(raw)
+
+            delayed.setattr(operating_worker, "exchange", slow_reply)
+            delayed.setattr(operating_sponsor, "datetime", SimpleNamespace(now=lambda tz: clock[0]))
+            with pytest.raises(DomainError) as late:
+                native_control(c.app, session, workspace_id, sponsor)
+            assert late.value.code == "OPERATING_POLICY_OPERATOR_REQUIRED"
         with pytest.raises(DomainError):
             native_control(c.app, session, "another-workspace", sponsor)
         with pytest.raises(DomainError):
@@ -663,6 +735,8 @@ def test_supervisor_isolates_worker_from_operator_and_controller_settings(tmp_pa
         calls.append((args, kwargs["env"]))
         return FakeProcess(args)
 
+    config.environment["JARVIS_GITHUB_OBSERVATION_PROFILE_JSON"] = "api-only"
+    config.environment["JARVIS_GITHUB_OBSERVATION_WATCH_JSON"] = '{"enabled":true}'
     supervisor = RuntimeSupervisor(config, process_factory=factory)
     attach_logger(supervisor)
     supervisor._start_process(supervisor.processes["autonomous_worker"])
@@ -672,6 +746,9 @@ def test_supervisor_isolates_worker_from_operator_and_controller_settings(tmp_pa
     assert env["JARVIS_REMOTE_CONTROL_ENABLED"] == "false"
     assert env["JARVIS_REMOTE_BROWSER_ENABLED"] == "false"
     assert not env["JARVIS_REMOTE_OPERATOR_TOKEN"]
+    assert not env["JARVIS_GITHUB_OBSERVATION_PROFILE_JSON"]
+    assert env["JARVIS_GITHUB_OBSERVATION_WATCH_JSON"] == "{}"
+    assert config.environment["JARVIS_GITHUB_OBSERVATION_PROFILE_JSON"] == "api-only"
     assert "JARVIS_PROTECTED_ENROLLMENT_ROOT" not in env
     assert "JARVIS_PROTECTED_MAINTENANCE_SHA256" not in env
     assert config.environment["JARVIS_AUTO_MIGRATE"] == "true"
@@ -730,3 +807,380 @@ def test_worker_requires_isolation_and_supervisor_overrides_before_opening_datab
     assert not calls
     operating_worker._require_context()
     assert calls == ["checked"]
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_real_installed_factory_never_creates_or_repairs_state(enrolled, tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from hashlib import sha256
+
+    from app import operating_worker
+    from app.validation_journal import worker_verification as wire
+
+    monkeypatch.chdir(tmp_path)
+    for key, value in {
+        "AUTO_MIGRATE": "false",
+        "REMOTE_CONTROL_ENABLED": "false",
+        "REMOTE_OPERATOR_TOKEN": "",
+        "AUTONOMOUS_WORKER_ENABLED": "true",
+        "AUTONOMOUS_WORKER_ACTOR_ID": enrolled.trust.standing.runtime_actor_id,
+        "AUTONOMOUS_WORKER_INSTANCE_ID": "limited-worker",
+        "MODEL_EXECUTION_MODE": "local_only",
+        "MODEL_OLLAMA_ENABLED": "true",
+        "OPERATING_VERIFIER_TRUST_JSON": enrolled.trust.model_dump_json(),
+        "DATA_DIRECTORY": str(tmp_path),
+    }.items():
+        monkeypatch.setenv("JARVIS_" + key, value)
+
+    database = wire.worker_database(enrolled.app)
+    registered = []
+
+    async def run(app, installed):
+        try:
+            installed.verified_boundary_guard()
+            registered.append(app.state.engine.url)
+            assert app.state.repository._require_initialized
+            assert app.state.engine.url.query == {"mode": "rw", "uri": "true"}
+            assert app.state.protected_maintenance_only
+        finally:
+            app.state.engine.dispose()
+
+    allowed = None
+
+    def exchange(raw):
+        if not allowed or wire.Request.model_validate_json(raw).binding != allowed:
+            raise OSError
+        return wire.confirmation(raw)
+
+    monkeypatch.setattr(operating_worker, "_require_context", lambda: None)
+    monkeypatch.setattr(operating_worker, "exchange", exchange)
+    monkeypatch.setattr(worker, "_run_app", run)
+    for case, change in (
+        ("missing", None),
+        ("unseeded", "delete from departments"),
+        ("no-state", "delete from system_state"),
+        ("stopped", "update system_state set emergency_stop=1"),
+        ("old", "update alembic_version set version_num='old'"),
+        ("foreign", "pragma journal_mode=delete"),
+        ("offline", "pragma journal_mode=delete"),
+        ("valid", None),
+    ):
+        target = tmp_path / (case + " local.db")
+        monkeypatch.setenv("JARVIS_DATABASE_URL", "sqlite:///" + target.as_posix())
+        allowed = wire.binding(enrolled.trust, database if case == "foreign" else target.resolve())
+        if case == "offline":
+            allowed = None
+        if case != "missing":
+            with (
+                closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as src,
+                closing(sqlite3.connect(target)) as conn,
+            ):
+                src.backup(conn)
+                if change:
+                    conn.execute(change)
+                    conn.commit()
+
+        def fingerprint(path=target):
+            return sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+        before = fingerprint()
+        if case == "valid":
+            operating_worker.main()
+            assert len(registered) == 1
+        else:
+            with pytest.raises(DomainError) as error:
+                operating_worker.main()
+            assert error.value.code == wire.UNAVAILABLE
+            assert not registered
+            assert before == fingerprint(), case
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_slow_success_cannot_renew_or_spend_an_expired_grant(enrolled, candidate, monkeypatch):
+    from app import operating_runtime_grants as grants_module
+    from app import operating_worker
+    from app.models.operational_authorization import RuntimeGrantRequest
+    from app.operating_development import OperatingDevelopment
+    from app.operating_installation import attest_pending
+    from app.validation_journal.worker_verification import confirmation
+    from tests.test_standing_authorization import attest_review, start
+
+    c = candidate
+    intent = start(c)
+    c.trust = enrolled.trust
+    state = c.app.state
+    state.remote_control_service = None
+    state.settings.remote_control_enabled = False
+    state.settings.remote_operator_token = None
+    monkeypatch.setattr(operating_worker, "exchange", confirmation)
+    worker._install_worker(c.app, operating_worker.installation(c.app))
+    attest_review(c)
+    c.authorization.issue_standing(c.worker, intent)
+    assert attest_pending(enrolled) == 1
+    _, use = OperatingDevelopment(c.app).reserve(c.worker, intent)
+    grants = state.operating_runtime_grants
+    with state.task_leases._write() as session:
+        grant, _ = grants.require(session, c.worker, use, use.grant_id, "workspace.develop")
+    renew = RuntimeGrantRequest(
+        **use.model_dump(exclude={"grant_id"}),
+        expected_grant_plan_sha256=grant.record.plan_sha256,
+        previous_grant_id=grant.grant_id,
+    )
+    clock = [datetime.now(UTC)]
+
+    def slow_reply(raw):
+        clock[0] = grant.record.expires_at
+        return confirmation(raw)
+
+    monkeypatch.setattr(operating_worker, "exchange", slow_reply)
+    monkeypatch.setattr(grants_module, "datetime", SimpleNamespace(now=lambda tz: clock[0]))
+    for operation in ("require", "current", "renew"):
+        clock[0] = datetime.now(UTC)
+        assert clock[0] < grant.record.expires_at
+        with pytest.raises(DomainError) as refused:
+            if operation == "renew":
+                grants.issue(c.worker, renew)
+            else:
+                with state.task_leases._write() as session:
+                    if operation == "require":
+                        grants.require(session, c.worker, use, use.grant_id, "workspace.develop")
+                    else:
+                        grants.require_current_plan(
+                            session, c.worker, use, grant.record.plan_sha256, "workspace.develop"
+                        )
+        assert refused.value.code == "OPERATING_RUNTIME_GRANT_EXPIRED"
+    with state.repository.session_factory() as session:
+        assert grants._latest(session, grant.record.plan).grant_id == grant.grant_id
+
+
+def test_same_command_line_requires_one_live_registered_supervisor(monkeypatch):
+    from app.validation_journal import worker_service as service
+
+    sid = "S-1-5-21-1-2-3-1001"
+
+    def process(pid, parent, *opts):
+        return SimpleNamespace(
+            pid=pid,
+            parent=lambda: parent,
+            cmdline=lambda: ["python.exe", *opts],
+            exe=lambda: "python.exe",
+            cwd=lambda: "fixture",
+            is_running=lambda: True,
+        )
+
+    engine = process(10, None, "wrapper")
+    supervisor = process(20, engine, "supervise")
+    child = process(30, supervisor, "-I", "-B", "-X", "utf8", "-m", "app.operating_worker")
+    monkeypatch.setattr(service.psutil, "Process", lambda pid: child)
+    times = {p.pid: "windows-filetime:" + str(p.pid) for p in (child, supervisor, engine)}
+    monkeypatch.setattr(service, "process_identity", times.get)
+    monkeypatch.setattr(service, "limited_worker_sid", lambda pid: sid)
+    profile = SimpleNamespace(
+        database_owner=sid,
+        worker_verification=SimpleNamespace(launch_sha256=service.launch_digest(30)),
+    )
+    instance = [b"1" * 32, 10, times[10]]
+    guard = service.RegisteredLaunch(profile, lambda: tuple(instance), earliest=9)
+    first = guard.check(30)
+    assert guard.check(30) == first
+    # Identical command line and SID, different invocation or recycled PID.
+    for index, replacement in [(0, b"2" * 32), (1, 11), (2, "windows-filetime:11")]:
+        saved = instance[index]
+        instance[index] = replacement
+        with pytest.raises(DomainError):
+            guard.check(30)
+        instance[index] = saved
+    for proc in (supervisor, engine):
+        old = times[proc.pid]
+        times[proc.pid] = "windows-filetime:" + str(proc.pid + 1)
+        with pytest.raises(DomainError):
+            guard.check(30)
+        times[proc.pid] = old
+    with pytest.raises(DomainError):
+        service.RegisteredLaunch(profile, lambda: tuple(instance), earliest=11).check(30)
+    supervisor.parent = lambda: process(99, None, "wrapper")
+    with pytest.raises(DomainError):
+        service.RegisteredLaunch(profile, lambda: tuple(instance), earliest=9).check(30)
+    supervisor.parent = lambda: engine
+    monkeypatch.setattr(service, "limited_worker_sid", lambda pid: "wrong" if pid == 20 else sid)
+    with pytest.raises(DomainError):
+        guard.check(30)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="ReadDirectoryChangesW requires Windows")
+def test_measured_launch_detects_in_place_changes_even_if_restored(tmp_path):
+    from app.self_build.git_namespace_watch import namespace_watch
+
+    target = tmp_path / "runtime.py"
+    target.write_bytes(b"first")
+    with pytest.raises(DomainError):
+        with namespace_watch(tmp_path, include_writes=True) as unchanged:
+            unchanged()
+            assert target.read_bytes() == b"first"
+            unchanged()
+            target.write_bytes(b"other")
+            target.write_bytes(b"first")
+            unchanged()
+
+
+def test_worker_task_reader_has_no_task_start_or_arbitrary_command_path():
+    from app.runtime_supervisor.worker_task import INSPECT
+
+    assert "S-1-5-18" in INSPECT
+    assert "GetInstances(0)" in INSPECT
+    assert "Export-ScheduledTask" in INSPECT
+    assert "InstanceGuid" in INSPECT and "EnginePID" in INSPECT
+    assert "Start-ScheduledTask" not in INSPECT and ".Run(" not in INSPECT
+    assert "Invoke-Expression" not in INSPECT and "Register-ScheduledTask" not in INSPECT
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Task Scheduler")
+def test_limited_session_cannot_run_the_protected_task_reader():
+    import csv
+    import ctypes
+    import subprocess
+    from pathlib import Path
+
+    from app.runtime_supervisor.worker_task import INSPECT
+    from app.validation_runner.worker_pipe import limited_worker_sid
+
+    sid = next(
+        csv.reader(
+            [subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True).strip()]
+        )
+    )[1]
+    if sid == "S-1-5-18":
+        pytest.skip("Limited-account refusal requires a non-SYSTEM test process")
+    root = Path(os.environ["SystemRoot"])
+    powershell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run(
+        [str(powershell), "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", INSPECT],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.DEVNULL,
+        cwd=root,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 10 and not result.stdout
+    session = ctypes.c_ulong()
+    assert ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
+    if session.value:
+        with pytest.raises(OSError):
+            limited_worker_sid(os.getpid())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows startup handles")
+def test_independent_startup_measurement_precedes_task_checks(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from hashlib import sha256
+
+    from app.runtime_supervisor import startup_integrity, worker_task
+    from app.validation_journal.maintenance_entry import WorkerStartup
+
+    release = tmp_path / "release"
+    vite = release / "apps/web/node_modules/vite/bin/vite.js"
+    vite.parent.mkdir(parents=True)
+    vite.write_bytes(b"test bundle")
+    (release / "apps/api").mkdir()
+    home = tmp_path / "runtime-tools"
+    home.mkdir()
+    python = home / "python.exe"
+    python.write_bytes(b"test runtime")
+    node = home / "node.exe"
+    node.write_bytes(b"test node")
+    wrapper = tmp_path / "wrapper.ps1"
+    wrapper.write_bytes(b"# private script")
+    p = WorkerStartup(
+        repository=release,
+        runtime_home=tmp_path / "state",
+        coordination_home=tmp_path / "locks",
+        python_home=home,
+        python_executable=python,
+        node_executable=node,
+        wrapper=wrapper,
+        wrapper_sha256=sha256(wrapper.read_bytes()).hexdigest(),
+        task_sha256="e" * 64,
+        startup_sha256="f" * 64,
+        api_port=8000,
+        web_port=5173,
+        environment={
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "JARVIS_SUPERVISOR_IMMUTABLE_STARTUP": "1",
+        },
+    )
+    profile = SimpleNamespace(
+        database=tmp_path / "worker.db",
+        database_owner="S-1-5-21-1-2-3-4",
+        worker_verification=SimpleNamespace(startup=p),
+        operating_verifier_trust=SimpleNamespace(
+            model_dump_json=lambda: '{"mode":"installed-controller-v1"}'
+        ),
+    )
+    # Private Windows ACL fixtures and scheduler instance are supplied separately.
+    monkeypatch.setattr(startup_integrity, "_directory", lambda *_: None)
+    monkeypatch.setattr(startup_integrity, "private_acl", lambda *_: None)
+    instances = []
+
+    def read(profile, config):
+        instances.append(config.repository)
+        return nullcontext(lambda: (b"1" * 32, 42, "windows-filetime:1"))
+
+    monkeypatch.setattr(worker_task, "_reader", read)
+    config = worker_task._configuration(profile)
+    original = startup_integrity.startup_digest(config, home, profile.database_owner)
+    with pytest.raises(DomainError), worker_task.measured_task(profile):
+        pytest.fail("Mismatched startup must not reach task readback")
+    assert instances == []
+    profile.worker_verification.startup = p.model_copy(update={"startup_sha256": original})
+    with worker_task.measured_task(profile) as (inspect, earliest):
+        assert earliest > 0 and inspect()[1] == 42
+        assert instances == [release]
+        with pytest.raises(OSError):
+            wrapper.write_bytes(b"changed while pinned")
+    with pytest.raises(DomainError), worker_task.measured_task(profile) as (inspect, _):
+        python.write_bytes(b"new runtime!")
+        inspect()
+        pytest.fail("Changed startup bytes must invalidate an active registration")
+    python.write_bytes(b"test runtime")
+    wrapper.write_bytes(b"changed before startup")
+    with pytest.raises(DomainError), worker_task.measured_task(profile):
+        pytest.fail("Changed wrapper cannot be adopted")
+
+
+def test_pipe_accepts_exact_binary_sid_with_alias_but_never_a_different_acl(monkeypatch):
+    """Windows can return LA for a machine-local numeric SID ending in RID 500."""
+    import csv
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        pytest.skip("Windows kernel transport")
+
+    from app.validation_runner import worker_pipe as pipe
+
+    current = next(
+        csv.reader(
+            [subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True).strip()]
+        )
+    )[1]
+    local_admin = current.rsplit("-", 1)[0] + "-500"
+    monkeypatch.setattr(pipe, "_PIPE", r"\\.\pipe\JarvisTest-" + uuid4().hex)
+    monkeypatch.setattr(pipe, "_SYSTEM", current)
+    monkeypatch.setattr(pipe, "limited_worker_sid", lambda: local_admin)
+    with pipe.listen(local_admin) as handle:
+        pipe._authenticate(handle)
+        with monkeypatch.context() as other:
+            # Same RID on a different machine is not the same user.
+            other.setattr(pipe, "limited_worker_sid", lambda: "S-1-5-21-11-22-33-500")
+            with pytest.raises(OSError):
+                pipe._authenticate(handle)
+        with monkeypatch.context() as altered:
+            altered.setattr(pipe, "_ACCESS", pipe._ACCESS | 4)
+            with pytest.raises(OSError):
+                pipe._authenticate(handle)
+        with monkeypatch.context() as owner:
+            owner.setattr(pipe, "_SYSTEM", "SY")
+            with pytest.raises(OSError):
+                pipe._authenticate(handle)

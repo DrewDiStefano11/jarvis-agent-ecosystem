@@ -17,6 +17,8 @@ from app.github_publication.validation_consumer import require_guard
 from app.installed_artifact_verifier import require_installed_measurement
 from app.operating_installation import installed_controller
 from app.operational_authorization import deny
+from app.runtime_supervisor.ownership import process_identity
+from app.runtime_supervisor.worker_task import measured_task
 from app.self_build.policy import digest
 from app.validation_journal.maintenance_entry import (
     MaintenanceProfile,
@@ -27,7 +29,7 @@ from app.validation_runner.guest_registry import pinned_storage_registration, ve
 from app.validation_runner.worker_pipe import limited_worker_sid, listen, serve_once
 
 
-def launch_digest(pid):
+def _chain(pid):
     """Read OS process metadata only. Never open paths supplied by a client."""
     child = psutil.Process(pid)
     parent = child.parent()
@@ -41,10 +43,70 @@ def launch_digest(pid):
         if not supervisor:
             deny(UNAVAILABLE)
         chain.append(supervisor)
+    return chain
+
+
+def launch_digest(pid):
+    return _digest(_chain(pid))
+
+
+def _digest(chain):
     observed = [(p.exe(), p.cwd(), p.cmdline()) for p in chain]
     if not all(p.is_running() for p in chain):
         deny(UNAVAILABLE)
     return digest(["jarvis-worker-launch-v1", observed])
+
+
+class RegisteredLaunch:
+    """Only the active measured task and its limited supervisor may own a worker."""
+
+    def __init__(self, profile, inspect, earliest):
+        self.profile = profile
+        self.inspect = inspect
+        self.earliest = earliest
+        self.bound = None
+
+    def check(self, pid):
+        invocation = self.inspect()
+        _, engine, engine_identity = invocation
+        chain = _chain(pid)
+        supervisor = chain[-1]
+        if _digest(chain) != self.profile.worker_verification.launch_sha256:
+            deny(UNAVAILABLE)
+        if supervisor.pid != engine:
+            parent = supervisor.parent()
+            if not parent or parent.pid != engine:
+                deny(UNAVAILABLE)
+            chain.append(parent)
+        observed = []
+        previous = None
+        for process in chain:
+            identity = process_identity(process.pid)
+            if (
+                not identity
+                or not identity.startswith("windows-filetime:")
+                or limited_worker_sid(process.pid) != self.profile.database_owner
+                or not process.is_running()
+            ):
+                deny(UNAVAILABLE)
+            created = int(identity.split(":")[1])
+            if created < self.earliest or (previous is not None and created > previous):
+                deny(UNAVAILABLE)
+            previous = created
+            observed.append((process.pid, identity))
+        if observed[-1] != (engine, engine_identity):
+            deny(UNAVAILABLE)
+        owner = (invocation, supervisor.pid, next(t for p, t in observed if p == supervisor.pid))
+        if self.bound and owner != self.bound:
+            old, past_pid, past_identity = self.bound
+            if (
+                old[0] == invocation[0]
+                or process_identity(old[1]) == old[2]
+                or process_identity(past_pid) == past_identity
+            ):
+                deny(UNAVAILABLE)
+        self.bound = owner
+        return owner, tuple(observed)
 
 
 def _current(controller):
@@ -123,14 +185,14 @@ def serve(controller):
     _protected_receipt_verifier(profile)
     with ThreadPoolExecutor(max_workers=1) as pool:
         reports = _Readback(controller, pool)
-        with listen(profile.database_owner) as handle:
+        with (
+            measured_task(profile) as (inspect, earliest),
+            listen(profile.database_owner) as handle,
+        ):
+            registration = RegisteredLaunch(profile, inspect, earliest)
 
             def respond(pid, raw):
-                if (
-                    limited_worker_sid(pid) != profile.database_owner
-                    or launch_digest(pid) != profile.worker_verification.launch_sha256
-                ):
-                    deny(UNAVAILABLE)
+                owner = registration.check(pid)
                 _current(controller)
                 result = answer(
                     controller,
@@ -141,6 +203,8 @@ def serve(controller):
                 )
                 _current(controller)
                 reports.current()
+                if registration.check(pid) != owner:
+                    deny(UNAVAILABLE)
                 return result
 
             while True:

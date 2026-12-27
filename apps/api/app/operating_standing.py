@@ -328,5 +328,9 @@ def issue(authorization, actor, request):
             )
             approval = ApprovedOperatingPolicy(policy_id=identifier, **payload)
             require_scope(session, approval, trust, app)
+        now = datetime.now(UTC)
+        workspace._reservation_owner(request, plan, run, session, now)
+        if not approval.approved_at <= now < approval.policy.expires_at:
+            deny("OPERATING_POLICY_EXPIRED")
     authorization.leases.repository.refresh_event_cursor()
     return approval

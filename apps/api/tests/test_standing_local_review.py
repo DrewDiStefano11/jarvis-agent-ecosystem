@@ -1,0 +1,243 @@
+"""Verified local review uses real policy and journal records in temporary databases."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.autonomous_worker import __main__ as worker
+from app.core.errors import DomainError
+from app.development_validation.evidence import ReceiptVerifier, build_execution_plan
+from app.models.operational_authorization import MachineInstallationTrust
+from tests.test_protected_worker import enrolled as enrolled
+from tests.test_standing_authorization import candidate as candidate
+from tests.test_standing_authorization import live_deadline as live_deadline
+from tests.test_standing_authorization import workspace as workspace
+from tests.test_validation_evidence import KEY, state
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("outcome", ["lost_confirmation", "rejected"])
+def test_verified_local_review_settles_only_the_original_lease(
+    enrolled, candidate, monkeypatch, outcome
+):
+    """Real policy, signed journal, lease, runtime and restart. Git and guest are fixtures."""
+    from sqlalchemy import select
+
+    from app import operating_worker
+    from app.db.models import AuditEventRow, TaskLeaseRow, TaskRow
+    from app.development_agent import native_queue, standing_worker
+    from app.development_agent.native_validation import QueuedCommitStateReader
+    from app.development_validation.planner import POLICY_DIGEST, PUBLICATION
+    from app.models.agent_runtime import ConfirmPauseCommand
+    from app.models.development_validation import FileChange
+    from app.models.operational_authorization import (
+        ApproveOperatingSourceValidation,
+        RuntimeGrantLimits,
+    )
+    from app.models.validation_journal import JournalRequest
+    from app.operating_development import OperatingDevelopment
+    from app.operating_installation import attest_pending
+    from app.operational_authorization import DECISION_ISSUER
+    from app.self_build.policy import digest
+    from app.validation_journal.worker_verification import confirmation
+    from tests.test_development_execution import local_worker
+    from tests.test_standing_authorization import DOC, attest_review, start
+    from tests.test_validation_journal import finalize_fixture
+
+    c, app = candidate, candidate.app
+    intent = start(c)
+    config = enrolled.trust.model_dump(mode="json")
+    config["standing"]["source_validation"].update(
+        validation_policy_sha256=POLICY_DIGEST, allowed_gates=PUBLICATION, lifetime_seconds=1800
+    )
+    config["standing"]["runtime_grants"] = RuntimeGrantLimits(
+        lifetime_seconds=300, maximum_renewals=10
+    ).model_dump()
+    c.trust = enrolled.trust = MachineInstallationTrust.model_validate(config)
+    app.state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    monkeypatch.setattr(operating_worker, "exchange", confirmation)
+    worker._install_worker(app, operating_worker.installation(app))
+    attest_review(c)
+    c.authorization.issue_standing(c.worker, intent)
+    assert attest_pending(enrolled) == 1
+    reservation, use = OperatingDevelopment(app).reserve(c.worker, intent)
+    workspace_id = reservation.workspace_id
+    executor = app.state.development_executor = local_worker(app, None)
+    journal = app.state.development_validation_journal_service
+    journal.verifier = ReceiptVerifier({("fixture", "key-1"): KEY})
+    runtime = app.state.agent_runtime_service
+    run = runtime.read_run_authorized(use.runtime_run_id, c.worker)
+    task_id = run.specification.task_id
+    with app.state.task_leases._write() as session:
+        grant, _ = app.state.operating_runtime_grants.require(
+            session, c.worker, use, use.grant_id, "workspace.develop"
+        )
+    assert "github.draft" not in grant.record.plan.uses
+    assert getattr(app.state, "github_publication_service", None) is None
+    current = state().model_copy(
+        update={
+            "base_sha": use.base_sha,
+            "head_sha": "e" * 40,
+            "changes": (
+                FileChange(
+                    path=DOC,
+                    before_hash="a" * 64,
+                    after_hash="b" * 64,
+                    before_mode="100644",
+                    after_mode="100644",
+                ),
+            ),
+        }
+    )
+    plan = build_execution_plan(current, boundary="publication")
+    selection = SimpleNamespace(
+        queue_id="c" * 64,
+        dispatch_id="d" * 64,
+        refs={
+            "command_id": "local-commit",
+            "worker_id": use.worker_id,
+            "approval_id": "approval",
+            "expected_plan_hash": "a" * 64,
+        },
+        kind="commit",
+        actor_id=c.worker.actor_id,
+        queued_by=DECISION_ISSUER,
+        task_id=task_id,
+        workspace_id=workspace_id,
+        runtime_run_id=use.runtime_run_id,
+        attempt_id=run.active_attempt_id,
+        validation_journal_id="pre-commit",
+        validation_execution_plan_hash="b" * 64,
+    )
+    commit = SimpleNamespace(
+        state="checkpointed",
+        command_id="local-commit",
+        original_approval_id="approval",
+        plan=SimpleNamespace(
+            plan_hash="a" * 64,
+            preparation=SimpleNamespace(
+                plan=SimpleNamespace(
+                    proposal=SimpleNamespace(prospective_commit_sha=current.head_sha)
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(standing_worker.NativeCommitJournal, "read", lambda *a: commit)
+    monkeypatch.setattr(
+        native_queue, "selected", lambda *a, **kw: None if a[5] == "publication" else selection
+    )
+    monkeypatch.setattr(native_queue, "queued_guard", lambda *a, **kw: None)
+
+    def read_committed(reader, row, session, queue_id, *, dispatch_id=None, committed_head=False):
+        assert queue_id == selection.queue_id and committed_head
+        return current, plan.execution_plan_hash
+
+    monkeypatch.setattr(QueuedCommitStateReader, "read_for_queue", read_committed)
+    monkeypatch.setattr(QueuedCommitStateReader, "__call__", lambda *a: current)
+    approval = standing_worker.approve_policy_source_validation(
+        app,
+        c.worker,
+        workspace_id,
+        selection.dispatch_id,
+        ApproveOperatingSourceValidation(
+            **use.model_dump(),
+            queue_id=selection.queue_id,
+            expected_execution_plan_hash=plan.execution_plan_hash,
+            committed_head=True,
+        ),
+    )
+    request = JournalRequest(
+        expected_plan_hash=plan.execution_plan_hash,
+        approval_id=approval.approval_id,
+        worker_id=use.worker_id,
+        lease_token=use.lease_token,
+    )
+    finalized = finalize_fixture(
+        (app, c.worker, None, journal, workspace_id, request),
+        failure_kind="watchdog" if outcome == "rejected" else None,
+    )
+    assert finalized.state == "finalized"
+
+    def deliver(active_grant=grant):
+        return standing_worker._validation(
+            executor,
+            c.worker,
+            workspace_id,
+            request,
+            selection.dispatch_id,
+            SimpleNamespace(current=use, grant=active_grant),
+            selection,
+        )
+
+    def handoffs(session):
+        return session.scalars(
+            select(AuditEventRow).where(
+                AuditEventRow.event_type == "development.local_validation_review_handoff"
+            )
+        ).all()
+
+    if outcome == "rejected":
+        with pytest.raises(DomainError) as failed:
+            deliver()
+        assert failed.value.code == "DEVELOPMENT_LOCAL_VALIDATION_REQUIRED"
+        with app.state.repository.session_factory() as session:
+            assert session.get(TaskLeaseRow, task_id).lease_token == use.lease_token
+            assert session.get(TaskRow, task_id).status == "in_progress"
+            assert not handoffs(session)
+        return
+
+    # Neither a missing required publisher nor a different committed head can
+    # be converted to the local, non-publishing path.
+    publication = SimpleNamespace(
+        record=SimpleNamespace(plan=SimpleNamespace(uses={"github.draft"}))
+    )
+    with pytest.raises(DomainError) as missing:
+        deliver(publication)
+    assert missing.value.code == "GITHUB_PUBLICATION_UNCONFIGURED"
+    with monkeypatch.context() as changed:
+        changed.setattr(commit.plan.preparation.plan.proposal, "prospective_commit_sha", "d" * 40)
+        with pytest.raises(DomainError) as mismatch:
+            deliver()
+        assert mismatch.value.code == "DEVELOPMENT_LOCAL_VALIDATION_REQUIRED"
+    with app.state.repository.session_factory() as session:
+        assert session.get(TaskLeaseRow, task_id).lease_token == use.lease_token
+        assert session.get(TaskRow, task_id).status == "in_progress"
+        assert not handoffs(session)
+    assert runtime.read_run_authorized(use.runtime_run_id, c.worker).state == run.state
+
+    handle = runtime.handle_authorized
+
+    def disconnect(command, *args, **kwargs):
+        if isinstance(command, ConfirmPauseCommand):
+            raise ConnectionError("simulated loss after durable pause request")
+        return handle(command, *args, **kwargs)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(runtime, "handle_authorized", disconnect)
+        with pytest.raises(ConnectionError):
+            deliver()
+    pending = runtime.read_run_authorized(use.runtime_run_id, c.worker)
+    assert pending.state == "pause_requested"
+    assert pending.pause_reason.code == "development_local_validation_review_required"
+    assert pending.pause_reason.metadata["journalDigest"] == finalized.digest
+    assert pending.pause_reason.metadata["headSha"] == current.head_sha
+    with app.state.repository.session_factory() as session:
+        task = session.get(TaskRow, task_id)
+        assert (task.status, task.result) == (
+            "under_review",
+            "validation:" + finalized.intent.journal_id,
+        )
+        assert session.get(TaskLeaseRow, task_id) is None
+        assert len(handoffs(session)) == 1
+        assert use.lease_token not in str(handoffs(session)[0].payload)
+        assert digest(use.lease_token) == finalized.intent.owner.lease_fingerprint
+    restarted = local_worker(app, None)
+    native_queue.confirm_review_handoffs(restarted, "different-worker", c.worker)
+    assert runtime.read_run_authorized(use.runtime_run_id, c.worker) == pending
+    native_queue.confirm_review_handoffs(restarted, use.worker_id, c.worker)
+    paused = runtime.read_run_authorized(use.runtime_run_id, c.worker)
+    assert paused.state == "paused" and paused.active_attempt_id == run.active_attempt_id
+    native_queue.confirm_review_handoffs(restarted, use.worker_id, c.worker)
+    assert runtime.read_run_authorized(use.runtime_run_id, c.worker) == paused
+    with app.state.repository.session_factory() as session:
+        assert session.get(TaskLeaseRow, task_id) is None and len(handoffs(session)) == 1

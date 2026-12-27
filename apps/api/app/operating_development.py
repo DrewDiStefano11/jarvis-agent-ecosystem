@@ -13,7 +13,7 @@ from app.db.session import sqlite_writer_busy
 from app.models.git_inspection import InspectRepositoryRequest
 from app.models.operational_authorization import RuntimeGrantIntent, RuntimeGrantRequest
 from app.models.workspace_creation import CreateWorkspaceRequest
-from app.operating_sponsor import workspace_sponsor
+from app.operating_sponsor import limit_sponsor, workspace_sponsor
 from app.operational_authorization import DECISION_ISSUER, WORKSPACE_DECISION, deny
 from app.routine_changes import Risk, classify_proposal
 from app.self_build.policy import digest
@@ -163,7 +163,16 @@ def _bound(app, session, actor, row, use, *, original=None):
         {k: v for k, v in data.items() if k != "decision_sha256"}
     ):
         deny("STANDING_WORKSPACE_CONFLICT")
-    sponsor = workspace_sponsor(app, session, row.id, approval.policy_id, plan.approved_by)
+    if not grant.record.issued_at <= datetime.now(UTC) < grant.record.expires_at:
+        deny("OPERATING_RUNTIME_GRANT_EXPIRED")
+    sponsor = workspace_sponsor(
+        app,
+        session,
+        row.id,
+        approval.policy_id,
+        plan.approved_by,
+        expires_at=grant.record.expires_at,
+    )
     return grant, approval, sponsor, trust.standing
 
 
@@ -218,7 +227,7 @@ def decision_sponsor(app, session, actor, row, event):
             deny("STANDING_DECISION_INVALID")
     except (AttributeError, TypeError, KeyError, ValueError):
         deny("STANDING_DECISION_INVALID")
-    return sponsor
+    return limit_sponsor(sponsor, expires)
 
 
 def _limits(scope, selection, limits):
@@ -337,6 +346,8 @@ class OperatingDevelopment:
             decision_sponsor(self.app, session, actor, row, prior[0])
             return prior[0].id
         now = datetime.now(UTC)
+        if not grant.record.issued_at <= now < grant.record.expires_at:
+            deny("OPERATING_RUNTIME_GRANT_EXPIRED")
         expires = min(
             now + timedelta(seconds=scope.source_validation.lifetime_seconds),
             approval.policy.expires_at,
