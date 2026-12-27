@@ -794,3 +794,136 @@ async def test_renewal_applies_elapsed_tpm_reset_without_clearing_pending_reserv
     assert succeeded.id in after.reservations
     assert renewed.plan_hash in after.reservations
     assert after.remote_tpm_limit is not None
+
+
+def _renewal_grant(view, later):
+    from app.models.ai_capacity import FreeAllowance
+
+    return FreeAllowance(
+        provider="groq",
+        integration="groq",
+        account_id=view.plan.evidence.account_id,
+        shared_bucket="fixture",
+        models={"vendor/model"},
+        credential_env="FIXTURE_GROQ_KEY",
+        credential_fingerprint=view.plan.evidence.credential_fingerprint,
+        evidence_reference="fixture://response-headers",
+        verified_at=later,
+        valid_until=later + timedelta(minutes=5),
+        window_start=later,
+        resets_at=later + timedelta(minutes=5),
+        remaining_requests=999,
+        nonbillable=True,
+        billing_enabled=False,
+        automatic_recharge=False,
+        credit_consumption=False,
+    )
+
+
+async def test_in_flight_reservation_settles_while_renewal_is_prepared(acceptance, monkeypatch):
+    from app.model_providers.groq_rate_limits import RateBlocked
+    from app.models.groq_capacity import GroqRateState
+    from app.provider_configuration.groq_capacity import GroqCapacityStore
+    from app.provider_configuration.groq_repository import GroqRateStateRow, rate_scope
+
+    app, actor, service, view = acceptance
+    succeeded = await _succeed(service, actor, view)
+    later = succeeded.plan.expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(service.repository, "now", lambda: later)
+    monkeypatch.setattr("app.identity.service.now", lambda: later)
+    grant = _renewal_grant(view, later)
+    store = GroqCapacityStore(app)
+    monkeypatch.setattr(store.repository, "now", lambda: later)
+    store.reserve(grant, "vendor/model", "inflight-complete", 100)
+    store.reserve(grant, "vendor/model", "inflight-reject", 100)
+    store.reserve(grant, "vendor/model", "inflight-uncertain", 100)
+    renewed = _prepare_again(service, actor, view)
+    assert renewed.status == "prepared"
+    with pytest.raises(RateBlocked) as blocked:
+        store.reserve(grant, "vendor/model", "blocked-during-renewal", 100)
+    assert blocked.value.dimensions == ("acceptance_required",)
+    headers = {
+        "x-ratelimit-limit-requests": "1000",
+        "x-ratelimit-remaining-requests": "990",
+        "x-ratelimit-reset-requests": "1m",
+        "x-ratelimit-limit-tokens": "8000",
+        "x-ratelimit-remaining-tokens": "7800",
+        "x-ratelimit-reset-tokens": "1s",
+    }
+    store.complete(grant, "vendor/model", "inflight-complete", 20, headers)
+    store.rejected(grant, "vendor/model", "inflight-reject", {"retry-after": "1"})
+    store.uncertain(grant, "vendor/model", "inflight-uncertain")
+    scope = rate_scope(view.plan.evidence.account_id, view.plan.evidence.model)
+    with service.repository.sessions() as session:
+        state = GroqRateState.model_validate(session.get(GroqRateStateRow, scope).payload)
+    assert state.reservations["inflight-complete"].status == "completed"
+    assert state.reservations["inflight-reject"].status == "rejected"
+    assert state.reservations["inflight-uncertain"].status == "uncertain"
+    assert service.get(actor, renewed.id).status == "prepared"
+
+
+async def test_renewal_applies_updated_account_limits_to_the_retained_ledger(
+    acceptance, monkeypatch
+):
+    from app.model_providers.groq_rate_limits import RateBlocked
+    from app.models.groq_acceptance import PrepareGroqAcceptance
+    from app.models.groq_capacity import GroqLimits, GroqRateState
+    from app.provider_configuration.groq_capacity import GroqCapacityStore
+    from app.provider_configuration.groq_repository import GroqRateStateRow, rate_scope
+
+    app, actor, service, view = acceptance
+    succeeded = await _succeed(service, actor, view)
+    later = succeeded.plan.expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(service.repository, "now", lambda: later)
+    monkeypatch.setattr("app.identity.service.now", lambda: later)
+    grant = _renewal_grant(view, later)
+    store = GroqCapacityStore(app)
+    monkeypatch.setattr(store.repository, "now", lambda: later)
+    store.reserve(grant, "vendor/model", "pending-limits", 100)
+    renewed_limits = GroqLimits(rpm=2, rpd=500, tpm=8000, tpd=100000)
+    evidence = view.plan.evidence.model_copy(
+        update={
+            "limits": renewed_limits,
+            "verified_at": later,
+            "valid_until": later + timedelta(minutes=5),
+        }
+    )
+    renewed = service.prepare(
+        actor,
+        PrepareGroqAcceptance(provider_name="groq", expected_revision=1, account_evidence=evidence),
+    )
+    service.approve(actor, renewed.id, renewed.plan_hash)
+
+    def renewed_response(request):
+        return httpx.Response(
+            200,
+            headers={
+                "x-ratelimit-limit-requests": "1000",
+                "x-ratelimit-remaining-requests": "998",
+                "x-ratelimit-reset-requests": "1m",
+                "x-ratelimit-limit-tokens": "8000",
+                "x-ratelimit-remaining-tokens": "7980",
+                "x-ratelimit-reset-tokens": "1s",
+            },
+            json={
+                "model": "vendor/model",
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(renewed_response)) as client:
+        result = await service.execute(actor, renewed.id, renewed.plan_hash, client=client)
+    assert result.status == "succeeded"
+    scope = rate_scope(view.plan.evidence.account_id, view.plan.evidence.model)
+    with service.repository.sessions() as session:
+        after = GroqRateState.model_validate(session.get(GroqRateStateRow, scope).payload)
+    assert after.limits == renewed_limits
+    assert after.reservations["pending-limits"].status == "reserved"
+    assert succeeded.id in after.reservations
+    assert renewed.plan_hash in after.reservations
+    assert after.remote_tpm_limit == 8000
+    assert after.remote_rpd_limit == 500
+    with pytest.raises(RateBlocked) as blocked:
+        store.reserve(grant, "vendor/model", "over-renewed-rpm", 100)
+    assert "rpm" in blocked.value.dimensions

@@ -17,6 +17,7 @@ from app.db.models import AgentPermissionAssignmentRow, IdentityAgentRow, System
 from app.model_providers.groq_rate_limits import (
     RateBlocked,
     _at,
+    apply_limits,
     bootstrap_state,
     complete,
     parse_headers,
@@ -463,7 +464,7 @@ class GroqAcceptanceService:
                 try:
                     # Apply elapsed resets before bounding the renewal reservation.
                     # Pending reservations stay reserved and still consume restored capacity.
-                    state = _at(state, now)
+                    state = apply_limits(_at(state, now), view.plan.evidence.limits)
                     token_bound = view.plan.token_reservation
                     if state.remote_tpm_remaining is not None:
                         token_bound = min(token_bound, state.remote_tpm_remaining)

@@ -88,6 +88,24 @@ def _at(state, now):
     return state.model_copy(update=changes)
 
 
+def apply_limits(state, limits: GroqLimits):
+    """Adopt renewed operator ceilings without clearing usage or pending reservations."""
+    changes = {"limits": limits}
+    if state.remote_rpd_limit is not None:
+        changes["remote_rpd_limit"] = min(limits.rpd, state.remote_rpd_limit)
+    if state.remote_tpm_limit is not None:
+        changes["remote_tpm_limit"] = min(limits.tpm, state.remote_tpm_limit)
+    if state.remote_rpd_remaining is not None:
+        changes["remote_rpd_remaining"] = min(
+            state.remote_rpd_remaining, changes.get("remote_rpd_limit", limits.rpd)
+        )
+    if state.remote_tpm_remaining is not None:
+        changes["remote_tpm_remaining"] = min(
+            state.remote_tpm_remaining, changes.get("remote_tpm_limit", limits.tpm)
+        )
+    return state.model_copy(update=changes)
+
+
 def bootstrap_state(limits: GroqLimits, request_id: str, now: datetime, token_bound: int):
     if now.tzinfo is None or not request_id or not 1 <= token_bound <= min(limits.tpm, limits.tpd):
         raise ValueError("invalid bounded bootstrap reservation")

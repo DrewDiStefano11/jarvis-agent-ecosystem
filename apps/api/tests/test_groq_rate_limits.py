@@ -206,3 +206,19 @@ def test_new_header_clamp_keeps_unsettled_request_reservations():
     )
     state = complete(state, "response", now + timedelta(milliseconds=1), 10, snapshot)
     assert state.remote_tpm_remaining <= 700
+
+
+def test_renewed_limits_clamp_remote_capacity_without_clearing_reservations():
+    from app.model_providers.groq_rate_limits import apply_limits, reserve
+    from app.models.groq_capacity import GroqLimits
+
+    state, now = fixture_state()
+    state = reserve(state, "pending", now, 100)
+    renewed = GroqLimits(rpm=10, rpd=500, tpm=4000, tpd=100000)
+    updated = apply_limits(state, renewed)
+    assert updated.limits == renewed
+    assert updated.reservations["pending"].status == "reserved"
+    assert updated.remote_rpd_limit == 500
+    assert updated.remote_tpm_limit == 4000
+    assert updated.remote_rpd_remaining <= 500
+    assert updated.remote_tpm_remaining <= 4000

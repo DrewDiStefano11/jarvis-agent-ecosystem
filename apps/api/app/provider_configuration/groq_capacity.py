@@ -25,7 +25,14 @@ class GroqCapacityStore:
         if row is None:
             raise limits.RateBlocked(["acceptance_required"])
         _, receipt = self.repository.acceptance(session, row.acceptance_id)
-        if receipt.status != "succeeded" or not receipt.initialized_capacity:
+        current_receipt = receipt.status == "succeeded" and receipt.initialized_capacity
+        # Renewal replaces the receipt while existing reservations still need settlement.
+        # New dispatch stays closed until the replacement receipt succeeds.
+        ledger_initialized = current_receipt or state.last_headers is not None
+        if require_current:
+            if not current_receipt:
+                raise limits.RateBlocked(["acceptance_required"])
+        elif not ledger_initialized:
             raise limits.RateBlocked(["acceptance_required"])
         if require_current:
             # Only this native receipt-backed path uses header-tracked quota.

@@ -1046,7 +1046,7 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
         valid_until=now + timedelta(minutes=10),
         window_start=now - timedelta(minutes=1),
         resets_at=now + timedelta(minutes=10),
-        remaining_requests=6,
+        remaining_requests=7,
         nonbillable=True,
         automatic_recharge=False,
         credit_consumption=False,
