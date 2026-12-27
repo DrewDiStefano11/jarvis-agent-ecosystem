@@ -46,7 +46,7 @@ AUTONOMOUS_ROLE_GRANTS = {
     "coding": frozenset({"code_generation", "structured_output"}),
 }
 AUTONOMOUS_ROLE_SCREENS = {
-    "planning": frozenset({"planning", "structured_output"}),
+    "planning": frozenset({"planning", "structured_output", "trust_boundary"}),
     "coding": frozenset({"coding", "structured_output"}),
 }
 QUALIFICATION_SUPPORTED = SUPPORTED | {

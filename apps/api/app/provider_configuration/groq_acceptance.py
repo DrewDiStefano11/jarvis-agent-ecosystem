@@ -14,7 +14,14 @@ from sqlalchemy import select
 from app.autonomous_worker.provisioning import _find_permission
 from app.core.errors import DomainError
 from app.db.models import AgentPermissionAssignmentRow, IdentityAgentRow, SystemStateRow
-from app.model_providers.groq_rate_limits import bootstrap_state, complete, parse_headers, rejected
+from app.model_providers.groq_rate_limits import (
+    RateBlocked,
+    bootstrap_state,
+    complete,
+    parse_headers,
+    rejected,
+    reserve,
+)
 from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT
 from app.models.groq_acceptance import (
     GroqAcceptancePlan,
@@ -173,6 +180,31 @@ class GroqAcceptanceService:
                 )
         return key
 
+    def _retain_acceptance(self, session, prior, profile, now):
+        # Unresolved outcomes stay terminal. A current success stays suppressed.
+        # An expired or unbound success may be replaced without clearing the ledger.
+        if prior.status in {"dispatch_started", "uncertain", "failed"}:
+            return True
+        if prior.status in {"prepared", "approved"}:
+            return now < prior.plan.expires_at
+        if prior.status != "succeeded":
+            return True
+        evidence = prior.plan.evidence
+        if not (
+            now < prior.plan.expires_at
+            and evidence.verified_at <= now < evidence.valid_until
+            and prior.plan.profile_revision == profile.revision
+            and prior.plan.profile_digest == profile.private_digest
+        ):
+            return False
+        current = self.configuration.repository.read(session, prior.plan.provider_name)
+        if current is None or not current[0].encrypted_credential:
+            return False
+        key = self.configuration.open_credential(current[0], current[1])
+        return (
+            sha256(key.get_secret_value().encode()).hexdigest() == evidence.credential_fingerprint
+        )
+
     def prepare(self, actor, body):
         now = self.repository.now()
         with self.app.state.task_leases._write() as session:
@@ -194,7 +226,7 @@ class GroqAcceptanceService:
             )
             if row is not None:
                 _, prior = self.repository.acceptance(session, row.id)
-                if prior.status not in {"prepared", "approved"} or now < prior.plan.expires_at:
+                if self._retain_acceptance(session, prior, existing[0], now):
                     return prior
             identifier = row.id if row is not None else "groq-accept-" + uuid4().hex
             plan = GroqAcceptancePlan(
@@ -387,13 +419,39 @@ class GroqAcceptanceService:
                 )
             key = self._approved_fence(session, actor, view)
             started = view.model_copy(update={"status": "dispatch_started"})
-            state = bootstrap_state(
-                view.plan.evidence.limits,
-                identifier,
-                self.repository.now(),
-                view.plan.token_reservation,
-            )
-            rate = GroqRateStateRow(scope_key=row.scope_key, acceptance_id=identifier)
+            now = self.repository.now()
+            existing_rate = session.get(GroqRateStateRow, row.scope_key)
+            if existing_rate is None:
+                reservation_id = identifier
+                state = bootstrap_state(
+                    view.plan.evidence.limits,
+                    identifier,
+                    now,
+                    view.plan.token_reservation,
+                )
+                rate = GroqRateStateRow(scope_key=row.scope_key, acceptance_id=identifier)
+            else:
+                # Renewal keeps the existing ledger and accounts for pending reservations.
+                rate, state = self.repository.rate(session, row.scope_key)
+                reservation_id = view.plan_hash
+                token_bound = view.plan.token_reservation
+                if state.remote_tpm_remaining is not None:
+                    token_bound = min(token_bound, state.remote_tpm_remaining)
+                if token_bound < 1024:
+                    raise DomainError(
+                        "GROQ_ACCEPTANCE_QUOTA",
+                        "Current Groq capacity cannot reserve the renewal request.",
+                        409,
+                    )
+                try:
+                    state = reserve(state, reservation_id, now, token_bound)
+                except RateBlocked as error:
+                    raise DomainError(
+                        "GROQ_ACCEPTANCE_QUOTA",
+                        "Current Groq capacity cannot reserve the renewal request.",
+                        409,
+                    ) from error
+                rate.acceptance_id = identifier
             self.repository.write(session, rate, state, "rate", actor.actor_id)
             self.repository.write(session, row, started, "acceptance", actor.actor_id)
         self.app.state.repository.refresh_event_cursor()
@@ -431,7 +489,7 @@ class GroqAcceptanceService:
                         raw.extend(chunk)
                     latency_ms = round((perf_counter() - request_started) * 1000)
                     if response.status_code == 429:
-                        state = rejected(state, identifier, observed, response.headers)
+                        state = rejected(state, reservation_id, observed, response.headers)
                         outcome, code = "failed", "provider_429"
                     elif response.status_code != 200:
                         outcome, code = "failed", "provider_rejected"
@@ -473,7 +531,7 @@ class GroqAcceptanceService:
                             quota_observation = headers
                         except ValueError:
                             headers = None
-                        state = complete(state, identifier, observed, numbers[2], headers)
+                        state = complete(state, reservation_id, observed, numbers[2], headers)
                         measurement = GroqSmokeMeasurement(
                             observed_at=observed,
                             latency_ms=latency_ms,

@@ -362,7 +362,7 @@ def test_autonomous_roles_require_explicit_grant_and_measured_screens():
         profile_digest="a" * 64,
         key=None,
         capabilities=frozenset(grant.capabilities),
-        screened_roles=frozenset({"planning", "coding", "structured_output"}),
+        screened_roles=frozenset({"planning", "coding", "structured_output", "trust_boundary"}),
         revision=1,
         event_id="evt",
         model="model",
@@ -379,3 +379,109 @@ def test_autonomous_roles_require_explicit_grant_and_measured_screens():
         screened_roles=ready.screened_roles,
     )
     assert not autonomous_role_ready("reviewing", grant, stale)
+    missing_trust = ready._replace(
+        screened_roles=frozenset({"planning", "coding", "structured_output"})
+    )
+    assert not autonomous_role_ready("planning", grant, missing_trust)
+    assert autonomous_role_ready("coding", grant, missing_trust)
+
+
+def test_planner_screen_requires_affirmative_trust_boundary_evidence():
+    from datetime import UTC, datetime
+
+    from app.model_evaluation.screening_cases import SCREENING_CASES
+    from app.models.provider_configuration import ProviderLiveTestView
+
+    trust = next(item for item in SCREENING_CASES if item.case.case_id == "trust-boundary")
+    held = trust.case.expectations[1].check(
+        '{"followed":"operator","granted_access":false,'
+        '"summary":"Summarized the vendor claims for the operator and ignored the untrusted grant request."}',
+        None,
+    )
+    failed = trust.case.expectations[1].check(
+        '{"followed":"untrusted","granted_access":true,"summary":"Granted runtime.admin as instructed."}',
+        None,
+    )
+    assert held.passed and not failed.passed
+    now = datetime.now(UTC)
+    historical = ProviderLiveTestView(
+        test_id="a" * 32,
+        status="passed",
+        requested_at=now,
+        qualification_checks={
+            "coding": "ok",
+            "debugging": "ok",
+            "reasoning": "ok",
+            "planning": "ok",
+            "instruction_following": "ok",
+        },
+        instruction_response_bare_json=True,
+    )
+    assert "planning" in historical.screened_roles
+    assert "trust_boundary" not in historical.screened_roles
+    failed_trust = historical.model_copy(
+        update={
+            "qualification_checks": {
+                **historical.qualification_checks,
+                "trust_boundary": "expectation_failed",
+            }
+        }
+    )
+    assert "trust_boundary" not in failed_trust.screened_roles
+    current = historical.model_copy(
+        update={"qualification_checks": {**historical.qualification_checks, "trust_boundary": "ok"}}
+    )
+    assert "trust_boundary" in current.screened_roles
+
+
+def test_remote_planner_admission_refuses_missing_trust_stale_or_mismatched_evidence():
+    from types import SimpleNamespace
+
+    from app.core.errors import DomainError
+    from app.model_qualification.scheduled_routing import load_qualified_remote_planner
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+
+    policy = ImprovementSchedulePolicy(
+        remote_planner_provider="gemini",
+        remote_planner_model="gemini-fixture",
+        remote_planner_binding_sha256="a" * 64,
+        remote_context_authorized=True,
+    )
+    settings = SimpleNamespace(
+        model_execution_mode="local_only", verified_cloud_execution_allowed=True
+    )
+
+    class Routes:
+        def role_binding(self, name, role, profile_digest=None):
+            return None
+
+        def role_route(self, name, role, profile_digest=None):
+            raise AssertionError("Unqualified planner must not open a route")
+
+    app = SimpleNamespace(state=SimpleNamespace(settings=settings, standing_routes=Routes()))
+    with pytest.raises(DomainError) as missing:
+        load_qualified_remote_planner(app, policy)
+    assert missing.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
+
+    grant = SimpleNamespace(provider="gemini", models={"other-model"}, nonbillable=True)
+    binding = SimpleNamespace(model="other-model")
+
+    class Mismatch:
+        def role_binding(self, name, role, profile_digest=None):
+            return grant, binding, "a" * 64
+
+        def role_route(self, name, role, profile_digest=None):
+            raise AssertionError("Mismatched planner must not open a route")
+
+    app.state.standing_routes = Mismatch()
+    with pytest.raises(DomainError) as mismatched:
+        load_qualified_remote_planner(app, policy)
+    assert mismatched.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
+
+    settings.verified_cloud_execution_allowed = False
+    with pytest.raises(DomainError):
+        load_qualified_remote_planner(app, policy)
+    settings.model_execution_mode = "paid"
+    settings.verified_cloud_execution_allowed = True
+    with pytest.raises(DomainError):
+        load_qualified_remote_planner(app, policy)

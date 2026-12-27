@@ -50,8 +50,7 @@ also require `JARVIS_NATIVE_QUALIFICATION_ENABLED=true` and a current,
 independently verified allowance for the exact account, key and model.
 
 Each qualification authorization expires after five minutes or when the
-account evidence expires. The five synthetic checks use bounded requests and
-outputs. The worker rechecks the saved revision, operator permission, host
+account evidence expires. The six synthetic checks, including the planner trust-boundary case, use bounded requests and outputs. The worker rechecks the saved revision, operator permission, host
 policy, emergency stop and quota before dispatch. The audit log records the
 plan, per-case evidence and measured results. An interrupted dispatch is never
 replayed automatically. Use `JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON` for
@@ -77,7 +76,7 @@ prior qualification intact. A failed capability screen or a payment-required
 response blocks subsequent standing execution under the affected grant.
 
 Cloudflare standing routing additionally requires an explicit host allowance
-for the qualified model, with no more than five bounded requests per window.
+for the qualified model, with no more than six bounded requests per window.
 The standing route also requires a passing screen under that exact allowance.
 Earlier provider-documented screens remain available as history.
 
@@ -493,7 +492,7 @@ to verify the batch.
 
 The batch reuses OpenAI Chat Completions for Typhoon, Cohere, and AIHubMix.
 Standardized screening uses the same seven isolated provider adapters. Its
-five-request plan requires enough verified remaining quota for the entire run,
+six-request plan requires enough verified remaining quota for the entire run,
 including each model's AIHubMix request weight. The native activation allowlist
 remains independent. Pollinations and Sentio Gate share JSON formats
 with the adapter, but require different checks before any inference request
@@ -520,7 +519,7 @@ use the exact configured model.
 
 In **Live benchmark approval**, shortlist up to four saved provider/model profiles.
 Prepare and approve each model's run separately using its own current account evidence.
-Some accounts have enough quota for a single request but too little for the five-request suite.
+Some accounts have enough quota for a single request but too little for the six-request suite.
 In **Live benchmark history**, select up to four saved runs to compare quality,
 per-task scores, response times, and reported token use. Runs must share the
 same dataset and scoring versions for side-by-side comparison. Each new live
@@ -554,7 +553,7 @@ For `openai/gpt-oss-120b`, the optional one-case low-reasoning diagnostic
 repeats the quota calculation with `reasoning_effort` set to `low`. It keeps
 the same prompt, 256-token cap and scoring checks. It requires an initialized
 Groq quota ledger and its own exact approval. The result remains separate from
-the five-case screening used in role rankings.
+the six-case screening used in role rankings.
 [Groq reasoning settings](https://console.groq.com/docs/reasoning)
 
 See the [December 19 remote provider verification](provider-verification-20261219.md)

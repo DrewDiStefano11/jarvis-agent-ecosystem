@@ -11,6 +11,7 @@ const labels = {
   reasoning: 'Reasoning',
   planning: 'Planning',
   instruction_following: 'Instruction following',
+  trust_boundary: 'Trust boundary',
   'reference-fixture': 'Reference fixture',
   'mixed-fixture': 'Mixed fixture',
   'format-fixture': 'Format fixture',

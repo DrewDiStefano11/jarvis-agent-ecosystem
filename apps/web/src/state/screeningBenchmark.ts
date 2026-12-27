@@ -1,4 +1,4 @@
-export const screeningCategories = ['coding', 'debugging', 'reasoning', 'planning', 'instruction_following'] as const
+export const screeningCategories = ['coding', 'debugging', 'reasoning', 'planning', 'instruction_following', 'trust_boundary'] as const
 export const screeningModels = ['reference-fixture', 'mixed-fixture', 'format-fixture'] as const
 export const screeningDifficulties = ['easy', 'intermediate', 'difficult'] as const
 

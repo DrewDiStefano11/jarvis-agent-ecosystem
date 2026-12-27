@@ -335,7 +335,20 @@ async def test_invalid_success_cannot_initialize_capacity(acceptance, content, c
 
 
 @pytest.fixture
-def acceptance(profile_app):
+def acceptance(profile_app, monkeypatch):
+    import os
+
+    if os.name != "nt":
+        from pydantic import SecretStr
+
+        monkeypatch.setattr(
+            "app.provider_configuration.service.protect",
+            lambda key: b"opaque:" + key.get_secret_value().encode(),
+        )
+        monkeypatch.setattr(
+            "app.provider_configuration.service.unprotect",
+            lambda payload: SecretStr(payload.removeprefix(b"opaque:").decode()),
+        )
     from app.models.groq_acceptance import GroqAccountEvidence, PrepareGroqAcceptance
     from app.provider_configuration.bootstrap import ProviderRuntimeControls
     from app.provider_configuration.groq_acceptance import GroqAcceptanceService
@@ -463,3 +476,220 @@ async def test_approved_groq_acceptance_requires_host_activation_before_dispatch
             await service.execute(actor, view.id, view.plan_hash, client=client)
     assert error.value.code == "GROQ_ACCEPTANCE_DISABLED"
     assert service.get(actor, view.id).status == "approved"
+
+
+def _acceptance_response(request):
+    return httpx.Response(
+        200,
+        headers={
+            "x-ratelimit-limit-requests": "1000",
+            "x-ratelimit-remaining-requests": "999",
+            "x-ratelimit-reset-requests": "1m",
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "7980",
+            "x-ratelimit-reset-tokens": "1s",
+        },
+        json={
+            "model": "vendor/model",
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        },
+    )
+
+
+async def _succeed(service, actor, view):
+    service.approve(actor, view.id, view.plan_hash)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_acceptance_response)) as client:
+        result = await service.execute(actor, view.id, view.plan_hash, client=client)
+    assert result.status == "succeeded" and result.initialized_capacity
+    return result
+
+
+def _prepare_again(service, actor, view):
+    from app.models.groq_acceptance import PrepareGroqAcceptance
+
+    return service.prepare(
+        actor,
+        PrepareGroqAcceptance(
+            provider_name="groq",
+            expected_revision=1,
+            account_evidence=view.plan.evidence,
+        ),
+    )
+
+
+async def test_current_success_is_suppressed_until_the_receipt_expires(acceptance, monkeypatch):
+    from datetime import timedelta
+
+    _, actor, service, view = acceptance
+    succeeded = await _succeed(service, actor, view)
+    replay = _prepare_again(service, actor, view)
+    assert replay.id == succeeded.id and replay.status == "succeeded"
+    later = succeeded.plan.expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(service.repository, "now", lambda: later)
+    renewed = _prepare_again(service, actor, view)
+    assert renewed.status == "prepared" and renewed.id == succeeded.id
+    assert renewed.plan_hash != succeeded.plan_hash
+    assert renewed.plan.profile_revision == succeeded.plan.profile_revision
+    assert (
+        renewed.plan.evidence.credential_fingerprint
+        == succeeded.plan.evidence.credential_fingerprint
+    )
+
+
+async def test_renewal_preserves_the_rate_ledger_and_pending_reservations(acceptance, monkeypatch):
+    from datetime import timedelta
+
+    from app.models.ai_capacity import FreeAllowance
+    from app.models.groq_capacity import GroqRateState
+    from app.provider_configuration.groq_capacity import GroqCapacityStore
+    from app.provider_configuration.groq_repository import GroqRateStateRow, rate_scope
+
+    app, actor, service, view = acceptance
+    succeeded = await _succeed(service, actor, view)
+    scope = rate_scope(view.plan.evidence.account_id, view.plan.evidence.model)
+    with service.repository.sessions() as session:
+        before = GroqRateState.model_validate(session.get(GroqRateStateRow, scope).payload)
+    later = succeeded.plan.expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(service.repository, "now", lambda: later)
+    monkeypatch.setattr(GroqCapacityStore, "reserve", GroqCapacityStore.reserve)
+    grant = FreeAllowance(
+        provider="groq",
+        integration="groq",
+        account_id=view.plan.evidence.account_id,
+        shared_bucket="fixture",
+        models={"vendor/model"},
+        credential_env="FIXTURE_GROQ_KEY",
+        credential_fingerprint=view.plan.evidence.credential_fingerprint,
+        evidence_reference="fixture://response-headers",
+        verified_at=later,
+        valid_until=later + timedelta(minutes=5),
+        window_start=later,
+        resets_at=later + timedelta(minutes=5),
+        remaining_requests=999,
+        nonbillable=True,
+        billing_enabled=False,
+        automatic_recharge=False,
+        credit_consumption=False,
+    )
+    # Evidence on the original receipt is still the acceptance binding; the store
+    # only needs a current nonbillable grant to place a pending reservation.
+    store = GroqCapacityStore(app)
+    monkeypatch.setattr(store.repository, "now", lambda: later)
+    store.reserve(grant, "vendor/model", "pending-fixture", 100)
+    renewed = _prepare_again(service, actor, view)
+    service.approve(actor, renewed.id, renewed.plan_hash)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_acceptance_response)) as client:
+        result = await service.execute(actor, renewed.id, renewed.plan_hash, client=client)
+    assert result.status == "succeeded"
+    with service.repository.sessions() as session:
+        after = GroqRateState.model_validate(session.get(GroqRateStateRow, scope).payload)
+        rate_row = session.get(GroqRateStateRow, scope)
+    assert rate_row.acceptance_id == renewed.id
+    assert set(before.reservations) <= set(after.reservations)
+    assert after.reservations["pending-fixture"].status == "reserved"
+    assert renewed.plan_hash in after.reservations
+    assert after.remote_tpm_remaining < before.remote_tpm_remaining
+
+
+async def test_renewal_refuses_when_pending_reservations_exhaust_capacity(acceptance, monkeypatch):
+    from datetime import timedelta
+
+    from app.models.ai_capacity import FreeAllowance
+    from app.models.groq_capacity import GroqRateState
+    from app.provider_configuration.groq_capacity import GroqCapacityStore
+    from app.provider_configuration.groq_repository import GroqRateStateRow, rate_scope
+
+    app, actor, service, view = acceptance
+    succeeded = await _succeed(service, actor, view)
+    later = succeeded.plan.expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(service.repository, "now", lambda: later)
+    grant = FreeAllowance(
+        provider="groq",
+        integration="groq",
+        account_id=view.plan.evidence.account_id,
+        shared_bucket="fixture",
+        models={"vendor/model"},
+        credential_env="FIXTURE_GROQ_KEY",
+        credential_fingerprint=view.plan.evidence.credential_fingerprint,
+        evidence_reference="fixture://response-headers",
+        verified_at=later,
+        valid_until=later + timedelta(minutes=5),
+        window_start=later,
+        resets_at=later + timedelta(minutes=5),
+        remaining_requests=999,
+        nonbillable=True,
+        billing_enabled=False,
+        automatic_recharge=False,
+        credit_consumption=False,
+    )
+    store = GroqCapacityStore(app)
+    monkeypatch.setattr(store.repository, "now", lambda: later)
+    store.reserve(grant, "vendor/model", "pending-exhaust", 7980)
+    renewed = _prepare_again(service, actor, view)
+    service.approve(actor, renewed.id, renewed.plan_hash)
+    calls = []
+
+    def forbidden(request):
+        calls.append(request)
+        raise AssertionError("Quota-exhausted renewal reached the network")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        with pytest.raises(DomainError) as rejected:
+            await service.execute(actor, renewed.id, renewed.plan_hash, client=client)
+    assert rejected.value.code == "GROQ_ACCEPTANCE_QUOTA" and not calls
+    scope = rate_scope(view.plan.evidence.account_id, view.plan.evidence.model)
+    with service.repository.sessions() as session:
+        state = GroqRateState.model_validate(session.get(GroqRateStateRow, scope).payload)
+    assert state.reservations["pending-exhaust"].status == "reserved"
+    assert service.get(actor, renewed.id).status == "approved"
+
+
+async def test_ambiguous_acceptance_cannot_be_renewed(acceptance, monkeypatch):
+    from datetime import timedelta
+
+    _, actor, service, view = acceptance
+    service.approve(actor, view.id, view.plan_hash)
+
+    def timeout(request):
+        raise httpx.ReadTimeout("untrusted detail must not escape", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+        uncertain = await service.execute(actor, view.id, view.plan_hash, client=client)
+    assert uncertain.status == "uncertain"
+    monkeypatch.setattr(
+        service.repository, "now", lambda: uncertain.plan.expires_at + timedelta(seconds=1)
+    )
+    retained = _prepare_again(service, actor, view)
+    assert retained.id == uncertain.id and retained.status == "uncertain"
+
+
+async def test_renewal_requires_the_current_profile_and_credential(acceptance, monkeypatch):
+    from datetime import timedelta
+
+    from app.models.groq_acceptance import PrepareGroqAcceptance
+
+    app, actor, service, view = acceptance
+    succeeded = await _succeed(service, actor, view)
+    later = succeeded.plan.expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(service.repository, "now", lambda: later)
+    with pytest.raises(DomainError):
+        service.prepare(
+            actor,
+            PrepareGroqAcceptance(
+                provider_name="groq",
+                expected_revision=2,
+                account_evidence=view.plan.evidence,
+            ),
+        )
+    changed = view.plan.evidence.model_copy(update={"credential_fingerprint": "b" * 64})
+    with pytest.raises(DomainError) as rejected:
+        service.prepare(
+            actor,
+            PrepareGroqAcceptance(
+                provider_name="groq", expected_revision=1, account_evidence=changed
+            ),
+        )
+    assert rejected.value.code == "GROQ_ACCEPTANCE_BINDING_CHANGED"
+    retained = service.get(actor, succeeded.id)
+    assert retained.status == "succeeded"

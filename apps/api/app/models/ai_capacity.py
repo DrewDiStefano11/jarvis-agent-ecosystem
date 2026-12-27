@@ -197,7 +197,7 @@ class AIHubMixManualAllowance(ManualOnlyAllowance):
     integration: Literal["aihubmix"]
     fallback_disabled: Literal[True]
     request_weight: int = Field(ge=1, le=10, strict=True)
-    remaining_requests: int = Field(ge=0, le=10, strict=True)
+    remaining_requests: int = Field(ge=0, le=12, strict=True)
     window_start: datetime = AIHUBMIX_TRIAL_START
     resets_at: datetime = AIHUBMIX_TRIAL_END
 

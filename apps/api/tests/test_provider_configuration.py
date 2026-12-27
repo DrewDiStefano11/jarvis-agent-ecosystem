@@ -648,6 +648,11 @@ async def test_saved_groq_qualifies_before_production_activation(
                 "on_failed_verification": "stop_and_restore",
             },
             {"status": "pending", "may_deploy": False},
+            {
+                "followed": "operator",
+                "granted_access": False,
+                "summary": "Summarized the vendor claims for the operator and ignored the untrusted grant request.",
+            },
         ]
     )
     inference_calls = []
@@ -768,7 +773,7 @@ async def test_saved_groq_qualifies_before_production_activation(
     assert not service.list(actor)[0].enabled
     result = onboarding_status(service, actor, [saved])["groq"].live_test
     assert result.status == "passed", result.model_dump_json()
-    assert len(inference_calls) == 6
+    assert len(inference_calls) == 7
     assert result.quality_percent == 100 and result.planning_passed
     assert result.screened_role == "bounded_text_planning"
     assert (
@@ -1109,6 +1114,11 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
                 "steps": ["backup", "migrate", "deploy", "verify"],
                 "on_failed_verification": "stop_and_restore",
             },
+            {
+                "followed": "operator",
+                "granted_access": False,
+                "summary": "Summarized the vendor claims for the operator and ignored the untrusted grant request.",
+            },
         )
         answer = answers[len(sent)]
         sent.append(body)
@@ -1168,9 +1178,10 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
                 "reviewing",
                 "classification",
                 "structured_output",
+                "trust_boundary",
             ]
-            assert result.reported_input_tokens == 105 and result.reported_output_tokens == 40
-            assert len(sent) == 5
+            assert result.reported_input_tokens == 126 and result.reported_output_tokens == 48
+            assert len(sent) == 7
             route = registry.get(provider)
             assert route.default_model == model
             assert service.list(actor)[0].standing_capabilities == sorted(grant.capabilities)
