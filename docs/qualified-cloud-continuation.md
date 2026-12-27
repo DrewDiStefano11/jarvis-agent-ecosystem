@@ -1,6 +1,6 @@
 # Antigravity continuation for autonomous cloud inference
 
-The starting release is `7b9a8e773b811c71e96caa8a4418f9beaf2a85f4`. This follow-up starts from PR #265 head `17a5252d10adde00f19786aabdd62895f6e50eb8` on `codex/qualified-cloud-pipeline-1226`. The implementation candidate is `fb93c8e6493e7d088052083bca6ccc68391da43d` on `cursor/qualified-cloud-intelligence-7e8b`. Antigravity published no later commit on that branch. Work continues on a separate feature branch. Do not overwrite `codex/qualified-cloud-pipeline-1226` or interfere with PRs #258 or #264. Keep the follow-up draft until independent Codex review. Do not modify the permanent installation, run live inference, access credentials, change provider controls or deploy.
+The starting release is `7b9a8e773b811c71e96caa8a4418f9beaf2a85f4`. This follow-up starts from PR #265 head `17a5252d10adde00f19786aabdd62895f6e50eb8` on `codex/qualified-cloud-pipeline-1226`. The implementation candidate is `fb93c8e6493e7d088052083bca6ccc68391da43d` on `cursor/qualified-cloud-intelligence-7e8b`. The published draft is PR #266, head `d879695e616acb28e8ee9c388b2efbe106ed0195`. Antigravity published no later commit on that branch. Work continues on a separate feature branch. Do not overwrite `codex/qualified-cloud-pipeline-1226` or interfere with PRs #258 or #264. Keep the follow-up draft until independent Codex review. Do not modify the permanent installation, run live inference, access credentials, change provider controls or deploy.
 
 ## Checkpoint this follow-up preserves
 
