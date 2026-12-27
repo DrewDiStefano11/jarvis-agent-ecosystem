@@ -801,7 +801,7 @@ async def test_saved_groq_qualifies_before_production_activation(
                 )
             )
         )
-        assert len(events) == 5
+        assert len(events) == 6
         assert all(event.payload["payload"]["testId"] == result.test_id for event in events)
         assert SECRET not in json.dumps([event.payload for event in events])
 
@@ -1157,9 +1157,9 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
             estimated = next(
                 entry for entry in status.quota_observations if entry.source == "estimated"
             )
-            assert (estimated.limit, estimated.remaining, estimated.used) == (100, 75, 5)
+            assert (estimated.limit, estimated.remaining, estimated.used) == (100, 74, 6)
             assert any(
-                entry.source == "observed" and entry.unit == "tokens" and entry.used == 145
+                entry.source == "observed" and entry.unit == "tokens" and entry.used == 174
                 for entry in status.quota_observations
             )
             reopened = create_app(database_url=initial.state.settings.database_url)
@@ -1177,11 +1177,11 @@ async def test_host_scope_admits_only_current_screened_route(profile_app, monkey
                 "reasoning",
                 "reviewing",
                 "classification",
-                "structured_output",
                 "trust_boundary",
+                "structured_output",
             ]
             assert result.reported_input_tokens == 126 and result.reported_output_tokens == 48
-            assert len(sent) == 7
+            assert len(sent) == 6
             route = registry.get(provider)
             assert route.default_model == model
             assert service.list(actor)[0].standing_capabilities == sorted(grant.capabilities)
@@ -2321,7 +2321,7 @@ async def test_saved_qualification_checks_host_activation_before_each_dispatch(
         valid_until=now + timedelta(minutes=-1 if change == "expired" else 10),
         window_start=now - timedelta(minutes=5),
         resets_at=now + timedelta(minutes=10),
-        remaining_requests=5,
+        remaining_requests=6,
         nonbillable=True,
         automatic_recharge=False,
         credit_consumption=False,
@@ -2409,7 +2409,7 @@ async def test_saved_qualification_checks_host_activation_before_each_dispatch(
         )
     assert result["status"] == "blocked"
     assert len(sent) == int(change in {"cloud_off_after_first", "permission_revoked_after_first"})
-    assert preflights == ([5] if provider == "cloudflare" and sent else [])
+    assert preflights == ([6] if provider == "cloudflare" and sent else [])
 
 
 @pytest.mark.parametrize("provider", ["gemini", "groq", "openrouter", "cloudflare"])
