@@ -2,20 +2,21 @@
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import UTC, timedelta
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.autonomous_worker.provisioning import _find_permission
 from app.core.errors import DomainError
 from app.db.models import AgentPermissionAssignmentRow, IdentityAgentRow, SystemStateRow
 from app.model_providers.groq_rate_limits import (
     RateBlocked,
+    _at,
     bootstrap_state,
     complete,
     parse_headers,
@@ -325,8 +326,9 @@ class GroqAcceptanceService:
                 "Acceptance permission definition is incompatible.",
                 409,
             )
+        issued = None
         try:
-            identity.assign_permission(
+            issued = identity.assign_permission(
                 actor.actor_id,
                 AssignPermissionRequest(
                     permission_id=permission.id,
@@ -350,16 +352,40 @@ class GroqAcceptanceService:
                     "Acceptance changed before approval committed.",
                     409,
                 )
-            grant = session.scalar(
-                select(AgentPermissionAssignmentRow).where(
-                    AgentPermissionAssignmentRow.agent_id == actor.actor_id,
-                    AgentPermissionAssignmentRow.permission_id == permission.id,
-                    AgentPermissionAssignmentRow.resource_type == "model_acceptance",
-                    AgentPermissionAssignmentRow.resource_id == identifier,
-                    AgentPermissionAssignmentRow.revoked_at.is_(None),
-                    AgentPermissionAssignmentRow.effect == "allow",
+            now = self.repository.now()
+            if issued is not None:
+                grant = session.get(AgentPermissionAssignmentRow, issued.id)
+            else:
+                grant = session.scalar(
+                    select(AgentPermissionAssignmentRow)
+                    .where(
+                        AgentPermissionAssignmentRow.agent_id == actor.actor_id,
+                        AgentPermissionAssignmentRow.permission_id == permission.id,
+                        AgentPermissionAssignmentRow.resource_type == "model_acceptance",
+                        AgentPermissionAssignmentRow.resource_id == identifier,
+                        AgentPermissionAssignmentRow.revoked_at.is_(None),
+                        AgentPermissionAssignmentRow.effect == "allow",
+                        AgentPermissionAssignmentRow.starts_at <= now,
+                        or_(
+                            AgentPermissionAssignmentRow.expires_at.is_(None),
+                            AgentPermissionAssignmentRow.expires_at > now,
+                        ),
+                    )
+                    .order_by(AgentPermissionAssignmentRow.starts_at.desc())
                 )
-            )
+            expires_at = grant.expires_at if grant is not None else None
+            if expires_at is not None and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if (
+                grant is None
+                or grant.revoked_at is not None
+                or (expires_at is not None and expires_at <= now)
+            ):
+                raise DomainError(
+                    "GROQ_ACCEPTANCE_PERMISSION_DENIED",
+                    "The exact approval grant is no longer active.",
+                    403,
+                )
             approved = current.model_copy(
                 update={
                     "status": "approved",
@@ -434,16 +460,15 @@ class GroqAcceptanceService:
                 # Renewal keeps the existing ledger and accounts for pending reservations.
                 rate, state = self.repository.rate(session, row.scope_key)
                 reservation_id = view.plan_hash
-                token_bound = view.plan.token_reservation
-                if state.remote_tpm_remaining is not None:
-                    token_bound = min(token_bound, state.remote_tpm_remaining)
-                if token_bound < 1024:
-                    raise DomainError(
-                        "GROQ_ACCEPTANCE_QUOTA",
-                        "Current Groq capacity cannot reserve the renewal request.",
-                        409,
-                    )
                 try:
+                    # Apply elapsed resets before bounding the renewal reservation.
+                    # Pending reservations stay reserved and still consume restored capacity.
+                    state = _at(state, now)
+                    token_bound = view.plan.token_reservation
+                    if state.remote_tpm_remaining is not None:
+                        token_bound = min(token_bound, state.remote_tpm_remaining)
+                    if token_bound < 1024:
+                        raise RateBlocked(["provider_tpm"])
                     state = reserve(state, reservation_id, now, token_bound)
                 except RateBlocked as error:
                     raise DomainError(
