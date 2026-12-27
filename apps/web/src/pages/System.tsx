@@ -593,9 +593,9 @@ export function System() {
             <HealthRow label="Window start" value={date(inference?.windowStartedAt)}/>
             <HealthRow label="Observed" value={date(inference?.observedAt)}/>
           </dl></section>
-          <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider.</p><dl>
+          <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider. Registration is not live model availability.</p><dl>
             <HealthRow label="Worker" value={worker?.status ?? unknown} tone={worker?.enabled && worker.status === 'degraded' ? 'warning' : 'muted'}/>
-            <HealthRow label="Provider" value={worker ? worker.providerReady ? 'Ready' : 'Not ready' : unknown} tone={worker?.providerReady ? 'good' : 'muted'}/>
+            <HealthRow label="Provider" value={worker ? worker.providerReady ? 'Configured' : 'Not configured' : unknown} tone="muted"/>
             <HealthRow label="Mode" value={worker?.modelExecutionMode?.replaceAll('_', ' ') ?? unknown}/>
           </dl><Link to="/runtime">Open Planning →</Link></section>
           <section className="system-health-panel system-sync" aria-labelledby="system-sync-title"><h2 id="system-sync-title">Synchronization</h2><p>Shared event stream and HTTP refresh.</p><dl><HealthRow label="Event stream" value={connection} tone={connection === 'connected' ? 'good' : 'warning'}/><HealthRow label="Last synchronized" value={lastSync ? date(lastSync) : 'Never'}/></dl><button disabled={refreshing} onClick={async () => { setRefreshing(true); try { await refresh() } finally { setRefreshing(false) } }}>{refreshing ? 'Refreshing…' : 'Refresh state'}</button></section>
