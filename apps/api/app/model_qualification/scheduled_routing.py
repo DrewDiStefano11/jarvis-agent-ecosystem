@@ -22,6 +22,13 @@ PROFILE_MAX_BYTES = 256 * 1024
 PROFILE_MAX_AGE = timedelta(days=30)
 
 
+def installed_execution_allowed(settings):
+    """Permit pinned local work to coexist with explicitly activated free routes."""
+    return (
+        settings.model_execution_mode == "local_only" or settings.verified_cloud_execution_allowed
+    )
+
+
 def planner_unavailable():
     return DomainError(
         "SCHEDULED_PLANNING_UNAVAILABLE",

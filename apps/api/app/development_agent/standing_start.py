@@ -8,6 +8,7 @@ from app.agent_runtime.errors import AgentRuntimeError
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.core.errors import DomainError
 from app.db.models import AgentRuntimeRunRow, ResultReviewRow, TaskAttemptRow, TaskLeaseRow, TaskRow
+from app.model_qualification.scheduled_routing import installed_execution_allowed
 from app.models.agent_runtime import (
     AgentRunSpecification,
     BeginAttemptCommand,
@@ -36,7 +37,7 @@ def _eligible(worker, actor, worker_id, trust, task_id, session):
         or not worker.settings.worker_enabled
         or worker.settings.provider != "local"
         or not settings.autonomous_worker_enabled
-        or settings.model_execution_mode != "local_only"
+        or not installed_execution_allowed(settings)
         or not policy.queue_planning
         or policy.repo_sha != scope.base_sha
         or policy.maximum_active_tasks != 1

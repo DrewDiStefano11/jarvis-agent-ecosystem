@@ -365,8 +365,9 @@ def test_standing_rechecks_independent_planner_review_at_issue_and_use(candidate
         c.authorization.issue_standing(c.worker, intent)
 
 
+@pytest.mark.parametrize("hybrid", [False, True])
 def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt(
-    candidate, tmp_path, monkeypatch
+    candidate, tmp_path, monkeypatch, hybrid
 ):
     import asyncio
 
@@ -394,6 +395,12 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
     settings.autonomous_worker_actor_id = c.worker.actor_id
     settings.autonomous_worker_enabled = True
     settings.model_execution_mode = "local_only"
+    if hybrid:
+        from tests.test_free_ai_capacity import allowance
+
+        settings.model_free_allowances_json = f"[{allowance().model_dump_json()}]"
+        settings.model_execution_mode = "free_only"
+        settings.model_verified_cloud_enabled = True
     settings.improvement_schedule_json = ImprovementSchedulePolicy(
         enabled=True,
         actor_id=c.worker.actor_id,
@@ -440,6 +447,13 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
         )
     assert run() is None
     attest_review(c, task_id)
+    if hybrid:
+        settings.model_verified_cloud_enabled = False
+        assert run() is None
+        settings.model_verified_cloud_enabled = True
+        worker.settings.provider = "verified"
+        assert run() is None
+        worker.settings.provider = "local"
     with state.task_leases._write() as session:
         session.get(SystemStateRow, 1).emergency_stop = True
     assert run() is None

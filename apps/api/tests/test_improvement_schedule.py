@@ -1213,7 +1213,8 @@ async def test_refill_corruption_does_not_create_more_work(schedule_app, damage)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "change", [None, "disabled", "different_actor", "remote_mode", "model_changed"]
+    "change",
+    [None, "disabled", "different_actor", "remote_mode", "model_changed", "hybrid", "hybrid_drift"],
 )
 async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
     schedule_app, monkeypatch, tmp_path, change
@@ -1229,6 +1230,38 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
     provider, profile_file, data = await prepare_planner_fixture(
         app, scheduler, policy, actor, tmp_path
     )
+    if change in {"hybrid", "hybrid_drift"}:
+        from pydantic import SecretStr
+
+        from app.model_providers.free_endpoints import compatible_endpoint
+        from app.model_providers.openai_compatible import OpenAICompatibleProvider
+        from tests.test_free_ai_capacity import allowance
+
+        grant = allowance(capabilities=provider.capabilities)
+        settings.model_free_allowances_json = f"[{grant.model_dump_json()}]"
+        settings.model_execution_mode = provider.execution_mode = "free_only"
+        settings.model_verified_cloud_enabled = True
+        remote = OpenAICompatibleProvider(
+            name=grant.provider,
+            base_url=compatible_endpoint(grant),
+            api_key=SecretStr("test-key"),
+            default_model="model",
+            capabilities=provider.capabilities,
+            execution_mode="free_only",
+            free_allowance=grant,
+        )
+        monkeypatch.setattr(remote, "free_eligible", lambda *_: pytest.fail("remote probe"))
+        await app.state.model_router.registry.register(remote)
+        execute = app.state.model_router.execute
+
+        async def local_only(**kwargs):
+            route = kwargs["requirements"]
+            assert route.provider_allowlist == {provider.name}
+            assert not route.allow_remote and not route.allow_fallback
+            assert not route.allow_quota_fallback and route.maximum_fallbacks == 0
+            return await execute(**kwargs)
+
+        monkeypatch.setattr(app.state.model_router, "execute", local_only)
 
     now = datetime.now(UTC)
     result = await scheduler.tick(now)
@@ -1275,7 +1308,11 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
 
     async with httpx.AsyncClient(
         base_url="http://127.0.0.1:9",
-        transport=httpx.MockTransport(planner_fixture_transport(calls, change)),
+        transport=httpx.MockTransport(
+            planner_fixture_transport(
+                calls, "model_changed" if change == "hybrid_drift" else change
+            )
+        ),
     ) as client:
         provider._client = client
         worker = app.state.task_leases.register_worker("schedule-fixture", "schedule-fixture", 60)
@@ -1283,7 +1320,7 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
             worker.id, task_id=result.task_id
         )
 
-    if change is None:
+    if change in {None, "hybrid"}:
         assert result.stage == "human_review_required"
         assert result.requiresHumanReview is False
         assert len(calls) == 1
@@ -1338,7 +1375,7 @@ async def test_scheduled_planning_resumes_queue_and_requires_live_local_policy(
         with scheduler.sessions() as session, pytest.raises(DomainError) as corrupted:
             backlog.development_evidence_in_session(session, successor.id)
         assert corrupted.value.code == "IMPROVEMENT_BACKLOG_LINEAGE_INVALID"
-    elif change == "model_changed":
+    elif change in {"model_changed", "hybrid_drift"}:
         assert calls == []
         assert result.failureCode == "scheduled_planner_not_qualified"
         assert result.requestCount == 0
