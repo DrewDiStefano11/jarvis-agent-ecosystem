@@ -237,10 +237,10 @@ class DevelopmentDispatchService:
         if (
             (evidence is not None and evidence.reviewed_plan is not None)
             or limits.coding_profile_sha256
-            or limits.coding_qualification_sha256
+            or getattr(limits, "coding_qualification_sha256", None)
         ):
             configuration = getattr(self.app.state, "development_provider_settings", None)
-            if limits.coding_qualification_sha256:
+            if getattr(limits, "coding_qualification_sha256", None):
                 from app.model_qualification.scheduled_routing import load_qualified_remote_coder
 
                 load_qualified_remote_coder(self.app, limits, limits.coding_qualification_sha256)

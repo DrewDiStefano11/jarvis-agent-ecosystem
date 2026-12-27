@@ -62,7 +62,11 @@ These features stay off until the host owner separately completes all of the fol
 
 ## Evidence and remaining review
 
-Linux-local focused suites passed for improvement scheduling, standing authorization, hosted development routing, free capacity, stage budgets, model routing and qualification observations. One hosted proposal replay and Windows credential-protection cases remain Windows-host checks. Independent Codex review is required before merge. Merge PR #265 first, then this follow-up. Do not merge this draft from the implementing session.
+Windows CI on `0e7ad2aba86a3073356ee7071bbbf727ffeb2c02` failed two shards:
+- `backend-tests-models`: `test_production_executor_refuses_even_an_enabled_injected_router` raised because incomplete executor settings had no `provider`.
+- `backend-tests-system`: `test_revocation_during_provider_health_prevents_inference_post[worker_authority]` raised because a historical limits fixture omitted `coding_qualification_sha256`.
+
+The repair treats a missing provider as not verified and a missing remote coding binding as absent, then still fails closed through the existing router and qualification gates. After the repair, both previously failing tests passed locally. `python scripts/backend_ci.py check` collected 5558 tests. Ruff format and lint passed. Full Linux shard reruns still cannot complete Windows-only native mutation, Hyper-V and credential-protection cases; those remain Windows-host checks. Independent Codex review is required before merge. Merge PR #265 first, then this follow-up. Do not merge this draft from the implementing session.
 
 ## Secondary worker trust check
 

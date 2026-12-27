@@ -256,7 +256,7 @@ class DevelopmentExecutor:
         app = getattr(self, "app", None)
         state = getattr(app, "state", None)
         if (
-            self.settings.provider == "verified"
+            getattr(self.settings, "provider", None) == "verified"
             and state is not None
             and hasattr(state, "development_provider_settings")
             and hasattr(state, "model_router")
@@ -418,7 +418,7 @@ class DevelopmentExecutor:
             if (
                 (evidence is not None and evidence.reviewed_plan is not None)
                 or limits.coding_profile_sha256
-                or limits.coding_qualification_sha256
+                or getattr(limits, "coding_qualification_sha256", None)
             ):
                 await verify_coding_dispatch(
                     self.app.state.settings,
