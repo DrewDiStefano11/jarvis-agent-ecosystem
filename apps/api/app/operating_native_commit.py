@@ -82,9 +82,14 @@ def history(session, event, row, plan, command_id):
     return decision
 
 
-def _sponsor(service, session, row, decision):
+def _sponsor(service, session, row, decision, expires_at):
     actor = workspace_sponsor(
-        service.app, session, row.id, decision.policy_id, decision.approved_by
+        service.app,
+        session,
+        row.id,
+        decision.policy_id,
+        decision.approved_by,
+        expires_at=expires_at,
     )
     service.preparation.operator(actor, row, session)
     service.permission(actor, row, session)
@@ -99,7 +104,7 @@ def require_live(service, session, event, actor, row, plan, request):
         or not decision.issued_at <= now < decision.expires_at
     ):
         deny("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN")
-    _sponsor(service, session, row, decision)
+    _sponsor(service, session, row, decision, decision.expires_at)
     scope = RuntimeGrantIntent(
         policy_id=decision.policy_id,
         receipt_id=decision.receipt_id,
@@ -113,6 +118,8 @@ def require_live(service, session, event, actor, row, plan, request):
     service.app.state.operating_runtime_grants.require_current_plan(
         session, actor, scope, decision.runtime_grant_plan_sha256, "git.commit"
     )
+    if not decision.issued_at <= datetime.now(UTC) < decision.expires_at:
+        deny("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN")
 
 
 def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None):
@@ -134,7 +141,7 @@ def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None)
                 )
             now = datetime.now(UTC)
             approved, _ = authorization.current(session, request.policy_id, now)
-            _sponsor(service, session, row, approved)
+            _sponsor(service, session, row, approved, grant.record.expires_at)
             if (
                 row.runtime_run_id != request.runtime_run_id
                 or attempt != plan.preparation.plan.proposal.lineage.attempt_id
@@ -155,6 +162,9 @@ def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None)
                     == Risk.HIGH
                 ):
                     deny("STANDING_SOURCE_REVIEW_REQUIRED")
+            now = datetime.now(UTC)
+            if not grant.record.issued_at <= now < grant.record.expires_at:
+                deny("OPERATING_RUNTIME_GRANT_EXPIRED")
             expires = min(
                 approved.policy.expires_at,
                 now + timedelta(seconds=approved.policy.native_commit_lifetime_seconds),
@@ -210,6 +220,8 @@ def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None)
                     {**data, "decision_sha256": digest(data)},
                 )
             guard(check_authority=False)
+            if not now <= datetime.now(UTC) < min(expires, grant.record.expires_at):
+                deny("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN")
             result = NativeCommitApproval(
                 approval_id=event_id,
                 approved_by=approved.approved_by,

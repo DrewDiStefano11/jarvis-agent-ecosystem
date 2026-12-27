@@ -1,13 +1,14 @@
 """Transaction-local sponsor evidence for the native standing fences only."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import SessionTransaction
 
 from app.agent_runtime.authorization import RuntimeActorContext
-from app.db.models import AuditEventRow, DevelopmentWorkspaceRow
+from app.db.models import AuditEventRow, DevelopmentWorkspaceRow, TaskLeaseRow
 from app.operational_authorization import DECISION_ISSUER, WORKSPACE_DECISION, deny
+from app.self_build.policy import digest
 
 
 @dataclass(frozen=True)
@@ -15,16 +16,26 @@ class _WorkspaceSponsor(RuntimeActorContext):
     transaction: SessionTransaction
     workspace_id: str
     policy_id: str
+    expires_at: datetime
 
 
-def workspace_sponsor(app, session, workspace_id, policy_id, sponsor_id):
+def limit_sponsor(actor, expires_at):
+    """A native decision can shorten the live grant. It cannot extend it."""
+    if type(actor) is _WorkspaceSponsor:
+        return replace(actor, expires_at=min(actor.expires_at, expires_at))
+    return actor
+
+
+def workspace_sponsor(app, session, workspace_id, policy_id, sponsor_id, *, expires_at):
     actor = app.state.agent_runtime_service.authorizer.authenticate(sponsor_id)
     if getattr(app.state, "remote_control_service", None) is not None:
         return actor
     transaction = session.get_transaction()
     if transaction is None:
         deny("OPERATING_POLICY_OPERATOR_REQUIRED")
-    return _WorkspaceSponsor(actor.actor_id, actor.stable_key, transaction, workspace_id, policy_id)
+    return _WorkspaceSponsor(
+        actor.actor_id, actor.stable_key, transaction, workspace_id, policy_id, expires_at
+    )
 
 
 def native_control(app, session, workspace_id, actor):
@@ -61,6 +72,18 @@ def native_control(app, session, workspace_id, actor):
         or row.task_id != approval.policy.task_id
         or row.actor_id != trust.standing.runtime_actor_id
         or row.repository_id != approval.policy.repository_id
+    ):
+        deny("OPERATING_POLICY_OPERATOR_REQUIRED")
+    # The last installation challenge may have spanned any of these deadlines.
+    lease = session.get(TaskLeaseRow, row.task_id)
+    now = datetime.now(UTC)
+    if (
+        not approval.approved_at <= now < min(actor.expires_at, approval.policy.expires_at)
+        or lease is None
+        or lease.worker_id != row.worker_id
+        or digest(lease.lease_token) != row.lease_fingerprint
+        or now
+        >= (lease.expires_at if lease.expires_at.tzinfo else lease.expires_at.replace(tzinfo=UTC))
     ):
         deny("OPERATING_POLICY_OPERATOR_REQUIRED")
     return trust.standing.sponsor_id

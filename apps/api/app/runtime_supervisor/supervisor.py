@@ -609,6 +609,8 @@ class RuntimeSupervisor:
         ):
             # Isolated wheel installs consume the already migrated database.
             environment["JARVIS_AUTO_MIGRATE"] = "false"
+            environment["JARVIS_GITHUB_OBSERVATION_PROFILE_JSON"] = ""
+            environment["JARVIS_GITHUB_OBSERVATION_WATCH_JSON"] = "{}"
             environment.pop("JARVIS_PROTECTED_ENROLLMENT_ROOT", None)
             environment.pop("JARVIS_PROTECTED_MAINTENANCE_SHA256", None)
         environment.setdefault("PYTHONUTF8", "1")

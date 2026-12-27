@@ -289,7 +289,11 @@ def _validation(worker, actor, workspace_id, authority, dispatch_id, monitor, se
         return
     publication = getattr(app.state, "github_publication_service", None)
     if publication is None:
-        refuse("GITHUB_PUBLICATION_UNCONFIGURED")
+        if "github.draft" in monitor.grant.record.plan.uses:
+            refuse("GITHUB_PUBLICATION_UNCONFIGURED")
+        from app.development_agent.local_review import handoff
+
+        return handoff(worker, actor, authority, selection, snapshot)
     plan = publication.preview(actor, workspace_id, command, snapshot.intent.journal_id)
     request = ApproveOperatingDraft(
         **monitor.current.model_dump(),
@@ -339,4 +343,4 @@ async def continue_owned(worker, actor, workspace_id, authority, root, dispatch_
         native_queue.acknowledge(worker, actor, authority, selection)
         if "publication" in history:
             native_queue.acknowledge(worker, actor, authority, history["publication"])
-    await monitor.run(_validation, *args, monitor, selection)
+    return await monitor.run(_validation, *args, monitor, selection)
