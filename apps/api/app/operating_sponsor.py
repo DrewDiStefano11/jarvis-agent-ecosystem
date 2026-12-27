@@ -38,6 +38,33 @@ def workspace_sponsor(app, session, workspace_id, policy_id, sponsor_id, *, expi
     )
 
 
+def recheck_control(app, session, workspace_id, actor):
+    """Recheck time-scoped control after native_control in the same transaction.
+
+    This is a final veto only. The original native operator check must authenticate
+    the decision and verify the installation before any such recheck.
+    """
+    remote = getattr(app.state, "remote_control_service", None)
+    if remote is not None:
+        remote.access.authorize_in_session(actor, "control", session)
+        return
+    from app.remote_control.access import check_in_session
+
+    installed = app.state.operating_authorization.runtime_installation
+    if (
+        type(actor) is not _WorkspaceSponsor
+        or actor.workspace_id != workspace_id
+        or actor.transaction is not session.get_transaction()
+        or not actor.transaction.is_active
+        or installed is None
+        or installed[0].standing is None
+        or actor.actor_id != installed[0].standing.sponsor_id
+        or datetime.now(UTC) >= actor.expires_at
+    ):
+        deny("OPERATING_POLICY_OPERATOR_REQUIRED")
+    check_in_session(app.state.identity_service, actor.actor_id, actor, "control", session)
+
+
 def native_control(app, session, workspace_id, actor):
     """Return the independently configured identity after checking live control RBAC.
 

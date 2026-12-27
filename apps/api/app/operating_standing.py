@@ -328,6 +328,11 @@ def issue(authorization, actor, request):
             )
             approval = ApprovedOperatingPolicy(policy_id=identifier, **payload)
             require_scope(session, approval, trust, app)
+        # The signed scope and installation checks can span a change in effective
+        # permissions. Refuse inside this transaction, including on policy replay.
+        authorization.standing_sponsor(sponsor, session)
+        workspace.authorize(sponsor, plan.task_id, session, write=True)
+        workspace.authorize(actor, plan.task_id, session, write=True)
         now = datetime.now(UTC)
         workspace._reservation_owner(request, plan, run, session, now)
         if not approval.approved_at <= now < approval.policy.expires_at:

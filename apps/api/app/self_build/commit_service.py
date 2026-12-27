@@ -227,7 +227,9 @@ class CommitPreparationService:
             valid = False
         if not valid:
             fail("GIT_COMMIT_INSPECTION_APPROVAL_REQUIRED", 403)
-        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
+        sponsor = decision_sponsor(self.app, session, actor, row, event)
+        self.operator(sponsor, row, session)
+        return sponsor, expiry
 
     def approval(self, actor, row, plan, request, session):
         if request.expected_plan_hash != plan.plan_hash:

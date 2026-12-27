@@ -174,10 +174,14 @@ class TaskLeaseRepository:
         instance_id: str,
         lease_seconds: int | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        commit_guard=None,
     ) -> Worker:
         now = datetime.now(UTC)
         duration = lease_seconds or self.default_lease_seconds
         with self._write() as session:
+            if commit_guard is not None:
+                commit_guard(session)
             existing = session.scalar(select(WorkerRow).where(WorkerRow.instance_id == instance_id))
             if existing:
                 if existing.name != name:

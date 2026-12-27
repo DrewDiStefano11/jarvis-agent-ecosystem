@@ -50,14 +50,36 @@ def local_database(url):
     return path
 
 
-def binding(trust, database):
+def git_identity(executable, sha256):
+    from app.runtime_supervisor.config import _is_remote_windows_path
+    from app.self_build.git_observer import GitObserver
+
+    if not isinstance(executable, (str, Path)) or not isinstance(sha256, str):
+        deny(UNAVAILABLE)
+    # Use the same native implementation rule as the self-build observer.
+    path = GitObserver(executable, sha256).executable
+    if ".." in path.parts or _is_remote_windows_path(path):
+        deny(UNAVAILABLE)
+    actual = path.resolve(strict=True)
+    if actual != path or not actual.is_file():
+        deny(UNAVAILABLE)
+    return str(actual), sha256
+
+
+def binding(trust, database, git_executable, git_sha256):
     root = Path(__file__).resolve().parents[1]
     modules = {
         name: sha256((root / name).read_text(encoding="utf-8").encode()).hexdigest()
         for name in (*WORKER_VERIFICATION_SOURCES, "development_validation/evidence.py")
     }
     return digest(
-        ["jarvis-enrolled-worker-v1", trust.model_dump(mode="json"), str(database), modules]
+        [
+            "jarvis-enrolled-worker-v2",
+            trust.model_dump(mode="json"),
+            str(database),
+            git_identity(git_executable, git_sha256),
+            modules,
+        ]
     )
 
 
@@ -74,7 +96,8 @@ def answer(controller, profile, verifier, report, raw):
     )
     if (
         message.model_dump_json().encode() != raw
-        or message.binding != binding(controller.trust, profile.database)
+        or message.binding
+        != binding(controller.trust, profile.database, profile.git_executable, profile.git_sha256)
         or controller.trust != profile.operating_verifier_trust
         or type(verifier) is not ReceiptVerifier
     ):

@@ -208,14 +208,37 @@ class OperatingSourceValidation:
         require_source_scope(scope, plan)
         return binding, expires
 
-    def require_live(self, session, actor, request, event, row, *, expected_plan=None):
+    def require_live(
+        self, session, actor, request, event, row, *, expected_plan=None, finalize=None
+    ):
         try:
             queued = SourceValidationBinding.model_validate(event.payload["payload"]["binding"])
         except (AttributeError, KeyError, TypeError, ValueError):
             deny("OPERATING_SOURCE_VALIDATION_PROVENANCE_INVALID")
+        if finalize is not None:
+            if expected_plan is None or not queued.committed_head:
+                deny("OPERATING_SOURCE_VALIDATION_PLAN_CHANGED")
+
+            def pinned(plan, guard):
+                _, grant = self._require_plan(
+                    session, actor, request, event, row, plan, expected_plan
+                )
+                return finalize(grant, guard)
+
+            return self.journal._plan(
+                actor,
+                row.id,
+                session,
+                queue_id=queued.queue_id,
+                committed_head=True,
+                finalize=pinned,
+            )
         _, _, plan = self.journal._plan(
             actor, row.id, session, queue_id=queued.queue_id, committed_head=queued.committed_head
         )
+        return self._require_plan(session, actor, request, event, row, plan, expected_plan)
+
+    def _require_plan(self, session, actor, request, event, row, plan, expected_plan):
         binding, expiry = self.history(session, event, row, plan)
         now = datetime.now(UTC)
         if (

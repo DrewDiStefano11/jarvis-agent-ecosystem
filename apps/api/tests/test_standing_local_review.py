@@ -38,6 +38,7 @@ def test_verified_local_review_settles_only_the_original_lease(
     from app.operating_development import OperatingDevelopment
     from app.operating_installation import attest_pending
     from app.operational_authorization import DECISION_ISSUER
+    from app.self_build.native_validation_state import NativeValidationStateReader
     from app.self_build.policy import digest
     from app.validation_journal.worker_verification import confirmation
     from tests.test_development_execution import local_worker
@@ -107,7 +108,9 @@ def test_verified_local_review_settles_only_the_original_lease(
         runtime_run_id=use.runtime_run_id,
         attempt_id=run.active_attempt_id,
         validation_journal_id="pre-commit",
-        validation_execution_plan_hash="b" * 64,
+        validation_execution_plan_hash=build_execution_plan(
+            current.model_copy(update={"head_sha": use.base_sha}), boundary="publication"
+        ).execution_plan_hash,
     )
     commit = SimpleNamespace(
         state="checkpointed",
@@ -117,7 +120,19 @@ def test_verified_local_review_settles_only_the_original_lease(
             plan_hash="a" * 64,
             preparation=SimpleNamespace(
                 plan=SimpleNamespace(
-                    proposal=SimpleNamespace(prospective_commit_sha=current.head_sha)
+                    proposal=SimpleNamespace(
+                        prospective_commit_sha=current.head_sha,
+                        parent_sha=use.base_sha,
+                        original_base_sha=use.base_sha,
+                        repository_identity=current.repository_identity,
+                        files=(
+                            SimpleNamespace(
+                                path=DOC,
+                                before=SimpleNamespace(sha256="a" * 64, mode="100644"),
+                                after=SimpleNamespace(sha256="b" * 64, mode="100644"),
+                            ),
+                        ),
+                    )
                 )
             ),
         ),
@@ -126,14 +141,47 @@ def test_verified_local_review_settles_only_the_original_lease(
     monkeypatch.setattr(
         native_queue, "selected", lambda *a, **kw: None if a[5] == "publication" else selection
     )
-    monkeypatch.setattr(native_queue, "queued_guard", lambda *a, **kw: None)
+    from datetime import UTC, datetime, timedelta
 
-    def read_committed(reader, row, session, queue_id, *, dispatch_id=None, committed_head=False):
-        assert queue_id == selection.queue_id and committed_head
-        return current, plan.execution_plan_hash
+    root = SimpleNamespace(
+        admitted_at=datetime.now(UTC),
+        plan=SimpleNamespace(limits=SimpleNamespace(maximum_seconds=600, queued_for_worker=True)),
+    )
+    monkeypatch.setattr(native_queue, "queued_guard", lambda *a, **kw: root)
+    namespace = SimpleNamespace(pinned=False, changed=False)
 
-    monkeypatch.setattr(QueuedCommitStateReader, "read_for_queue", read_committed)
-    monkeypatch.setattr(QueuedCommitStateReader, "__call__", lambda *a: current)
+    # Exercise the real queue reader, commit-plan matching and callback chain.
+    # Only the native history, owned queue selection and physical pins are fixtures.
+    history = SimpleNamespace(
+        current=commit,
+        original=commit,
+        source_snapshot=SimpleNamespace(current_inventory=()),
+    )
+    monkeypatch.setattr(standing_worker.NativeCommitJournal, "history", lambda *a: history)
+
+    def binding(reader, row, session):
+        assert row.id == workspace_id
+        return c.worker, use, selection, SimpleNamespace(**selection.refs)
+
+    def capture(reader, actor, workspace, command, *, finalize):
+        assert actor == c.worker and workspace == workspace_id and command == commit.command_id
+
+        def guard(*, check_authority=True):
+            assert namespace.pinned
+            if namespace.changed:
+                raise DomainError("DEVELOPMENT_NATIVE_SOURCE_CONFLICT", "changed", 409)
+
+        assert not namespace.pinned
+        namespace.pinned = True
+        try:
+            result = finalize(current, history, None, guard)
+            guard()
+            return result
+        finally:
+            namespace.pinned = False
+
+    monkeypatch.setattr(QueuedCommitStateReader, "_binding", binding)
+    monkeypatch.setattr(NativeValidationStateReader, "capture", capture)
     approval = standing_worker.approve_policy_source_validation(
         app,
         c.worker,
@@ -198,12 +246,68 @@ def test_verified_local_review_settles_only_the_original_lease(
         changed.setattr(commit.plan.preparation.plan.proposal, "prospective_commit_sha", "d" * 40)
         with pytest.raises(DomainError) as mismatch:
             deliver()
-        assert mismatch.value.code == "DEVELOPMENT_LOCAL_VALIDATION_REQUIRED"
+        assert mismatch.value.code == "DEVELOPMENT_NATIVE_SOURCE_CONFLICT"
     with app.state.repository.session_factory() as session:
         assert session.get(TaskLeaseRow, task_id).lease_token == use.lease_token
         assert session.get(TaskRow, task_id).status == "in_progress"
         assert not handoffs(session)
     assert runtime.read_run_authorized(use.runtime_run_id, c.worker).state == run.state
+
+    from app.operating_source_validation import OperatingSourceValidation
+
+    require_live = OperatingSourceValidation.require_live
+    grants = app.state.operating_runtime_grants
+    require_current = grants.require_current_plan
+    pause = app.state.task_leases.pause_for_review_in_session
+
+    def assert_late_failure(fault):
+        active = changed = False
+
+        def last_check(self, *args, **kwargs):
+            nonlocal active
+            active = kwargs.get("expected_plan") is not None
+            try:
+                return require_live(self, *args, **kwargs)
+            finally:
+                active = False
+
+        def delayed(*args, **kwargs):
+            nonlocal changed
+            grant = require_current(*args, **kwargs)
+            if active and not changed and args[-1] == "source.validate":
+                changed = True
+                if fault == "budget":
+                    patch.setattr(root, "admitted_at", datetime.now(UTC) - timedelta(seconds=601))
+                elif fault == "drift":
+                    patch.setattr(namespace, "changed", True)
+            return grant
+
+        def settle(*args, **kwargs):
+            assert namespace.pinned
+            pause(*args, **kwargs)
+            if fault == "during_settlement":
+                patch.setattr(namespace, "changed", True)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(OperatingSourceValidation, "require_live", last_check)
+            patch.setattr(grants, "require_current_plan", delayed)
+            patch.setattr(app.state.task_leases, "pause_for_review_in_session", settle)
+            with pytest.raises(DomainError) as refused:
+                deliver()
+            assert changed and not namespace.pinned
+            assert refused.value.code == (
+                "DEVELOPMENT_BUDGET_EXHAUSTED"
+                if fault == "budget"
+                else "DEVELOPMENT_NATIVE_SOURCE_CONFLICT"
+            )
+        with app.state.repository.session_factory() as session:
+            assert session.get(TaskLeaseRow, task_id).lease_token == use.lease_token
+            assert session.get(TaskRow, task_id).status == "in_progress"
+            assert not handoffs(session)
+        assert runtime.read_run_authorized(use.runtime_run_id, c.worker).state == run.state
+
+    for fault in ("budget", "drift", "during_settlement"):
+        assert_late_failure(fault)
 
     handle = runtime.handle_authorized
 

@@ -18,6 +18,7 @@ from app.installed_artifact_verifier import require_installed_measurement
 from app.operating_installation import installed_controller
 from app.operational_authorization import deny
 from app.runtime_supervisor.ownership import process_identity
+from app.runtime_supervisor.startup_integrity import LAUNCH_ENVIRONMENT
 from app.runtime_supervisor.worker_task import measured_task
 from app.self_build.policy import digest
 from app.validation_journal.maintenance_entry import (
@@ -57,6 +58,20 @@ def _digest(chain):
     return digest(["jarvis-worker-launch-v1", observed])
 
 
+def _check_launch_environment(process, expected):
+    # Only the public startup allowlist participates. No environment values are
+    # returned, recorded, or accepted from the pipe client.
+    observed = {}
+    for key, value in process.environ().items():
+        name = key.upper()
+        if name in LAUNCH_ENVIRONMENT:
+            if name in observed:
+                deny(UNAVAILABLE)
+            observed[name] = value
+    if observed != expected or not process.is_running():
+        deny(UNAVAILABLE)
+
+
 class RegisteredLaunch:
     """Only the active measured task and its limited supervisor may own a worker."""
 
@@ -71,6 +86,7 @@ class RegisteredLaunch:
         _, engine, engine_identity = invocation
         chain = _chain(pid)
         supervisor = chain[-1]
+        python_processes = tuple(chain)
         if _digest(chain) != self.profile.worker_verification.launch_sha256:
             deny(UNAVAILABLE)
         if supervisor.pid != engine:
@@ -96,6 +112,8 @@ class RegisteredLaunch:
             observed.append((process.pid, identity))
         if observed[-1] != (engine, engine_identity):
             deny(UNAVAILABLE)
+        for process in python_processes:
+            _check_launch_environment(process, self.profile.worker_verification.startup.environment)
         owner = (invocation, supervisor.pid, next(t for p, t in observed if p == supervisor.pid))
         if self.bound and owner != self.bound:
             old, past_pid, past_identity = self.bound
@@ -122,8 +140,7 @@ def _current(controller):
         or trust.standing.draft_publication is not None
     ):
         deny(UNAVAILABLE)
-    with auth.leases.session_factory() as session:
-        auth.system(session)
+    _require_running(auth)
 
     scope = trust.standing.hyper_v
     start = profile.worker_verification.start_script_sha256
@@ -155,6 +172,11 @@ def _current(controller):
             start,
             storage_digest=profile.storage_digest,
         )
+
+
+def _require_running(auth):
+    with auth.leases.session_factory() as session:
+        auth.system(session)
 
 
 class _Readback:
@@ -205,6 +227,9 @@ def serve(controller):
                 reports.current()
                 if registration.check(pid) != owner:
                     deny(UNAVAILABLE)
+                # The last task read can cross a stop or a failed background refresh.
+                _require_running(controller.app.state.operating_authorization)
+                reports.current()
                 return result
 
             while True:
@@ -225,7 +250,9 @@ def main():
     if os.name != "nt" or not sys.flags.isolated:
         parser.exit(1, "Isolated Windows controller required.\n")
     try:
-        with installed_controller(privileged=args.enrolled_hyperv) as protected:
+        with installed_controller(
+            privileged=args.enrolled_hyperv, verification_only=True
+        ) as protected:
             serve(protected)
     except (
         OSError,

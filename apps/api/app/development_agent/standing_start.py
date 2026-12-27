@@ -73,14 +73,20 @@ def _eligible(worker, actor, worker_id, trust, task_id, session):
     ):
         deny("STANDING_BASE_CHANGED")
     sponsor = runtime.authorizer.authenticate(scope.sponsor_id)
-    auth.standing_sponsor(sponsor, session)
-    workspace.authorize(sponsor, task_id, session, write=True)
-    workspace.authorize(actor, task_id, session, write=True)
-    state.result_review_service.authorize(actor.actor_id, task.parent_task_id, session=session)
-    for operation in ("create", "queue", "claim", "record_checkpoint"):
-        runtime.authorizer.authorize_task(actor, operation, task_id=task_id, session=session)
+
+    def permissions():
+        auth.standing_sponsor(sponsor, session)
+        workspace.authorize(sponsor, task_id, session, write=True)
+        workspace.authorize(actor, task_id, session, write=True)
+        state.result_review_service.authorize(actor.actor_id, task.parent_task_id, session=session)
+        for operation in ("create", "queue", "claim", "record_checkpoint"):
+            runtime.authorizer.authorize_task(actor, operation, task_id=task_id, session=session)
+
+    permissions()
     _, fingerprint = worker.dispatches.task(session, task_id)
     lineage = _lineage(session, task_id, scope, worker.app)
+    # Do not spend an attempt on RBAC that expired during the signed lineage checks.
+    permissions()
     return "run-standing-" + digest([fingerprint, lineage, trust.model_dump(mode="json")])[:40]
 
 
@@ -133,8 +139,10 @@ def _start(worker, actor, worker_id, trust, task_id):
                 select(TaskAttemptRow.id).where(TaskAttemptRow.task_id == task_id).limit(1)
             ):
                 deny("STANDING_OWNER_REQUIRED")
-        elif session.get(TaskRow, task_id).status != "in_progress":
-            deny("STANDING_OWNER_REQUIRED")
+        else:
+            lease = leases._require_lease(session, task_id, worker_id, token, datetime.now(UTC))
+            if lease.attempt_number != 1 or session.get(TaskRow, task_id).status != "in_progress":
+                deny("STANDING_OWNER_REQUIRED")
 
     def commit(command):
         runtime.handle_authorized(

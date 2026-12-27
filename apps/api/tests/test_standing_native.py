@@ -555,6 +555,10 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
             if installed:
                 assert c.app.state.remote_control_service is None
                 assert c.app.state.settings.remote_operator_token is None
+                # A caught error after persisting an intent must not look like a
+                # successful handoff to the independently reopened controller.
+                assert journal._checkpoint(c.worker, snapshot)[0] is not None
+                _assert_reopened_protected_queue(c, snapshot, selection, monkeypatch)
                 c.authorization.runtime_installation = None
             else:
                 c.authorization.revoke(
@@ -566,3 +570,68 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
             assert calls == ["/api/chat"]
 
     asyncio.run(run())
+
+
+def _assert_reopened_protected_queue(c, snapshot, selection, monkeypatch):
+    """Use a separate controller engine without inheriting worker services or its router."""
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app.models.validation_journal import JournalRequest
+    from app.validation_journal import maintenance_entry as entry
+    from app.validation_journal.worker_verification import worker_database
+
+    settings = c.app.state.settings
+    profile = entry.ProtectedRuntimeProfile(
+        database=worker_database(c.app),
+        database_owner="S-1-5-21-1-2-3-1001",
+        operator_id=c.trust.standing.sponsor_id,
+        repositories=json.loads(settings.self_build_repositories_json),
+        git_executable=Path(settings.self_build_git_executable),
+        git_sha256=settings.self_build_git_sha256,
+        collector_id="fixture",
+        receipt_key_id="key-1",
+        operating_verifier_trust=c.trust,
+    )
+    request = JournalRequest(
+        worker_id=c.use.worker_id,
+        lease_token=c.use.lease_token,
+        approval_id=snapshot.intent.owner.approval_id,
+        expected_plan_hash=snapshot.intent.plan.execution_plan_hash,
+    )
+    live = True
+
+    def authority_check():
+        if not live:
+            entry.refuse()
+
+    with monkeypatch.context() as fixture:
+        fixture.setattr(entry, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True)))
+        fixture.setattr(entry, "windows_directory", lambda *a, **kw: nullcontext(1))
+        fixture.setattr(entry, "private_windows_acl", lambda *a: None)
+        fixture.setattr(entry, "private_acl", lambda *a: None)
+        fixture.setattr(entry, "WindowsCollectorKey", lambda: lambda: b"k" * 32)
+        with entry._open_protected_journal(profile, authority_check=authority_check) as journal:
+            state = journal.app.state
+            assert state.engine is not c.app.state.engine
+            assert state.development_model_router is None
+            with pytest.raises(DomainError) as disabled:
+                state.development_executor.enabled()
+            assert disabled.value.code == "DEVELOPMENT_EXECUTION_DISABLED"
+            actor = journal.runtime.authenticate_actor(c.worker.actor_id)
+            reopened = journal.read(actor, c.workspace_id, snapshot.intent.journal_id)
+            assert reopened == snapshot
+            assert journal._checkpoint(actor, reopened)[0] is not None
+            with journal.repository.sessions() as session:
+                row, _, plan = journal._fence(actor, c.workspace_id, request, session)
+                assert plan == snapshot.intent.plan
+                with pytest.raises(DomainError) as changed:
+                    journal.state_reader.read_for_queue(
+                        row, session, selection["queue_id"], dispatch_id="different"
+                    )
+                assert changed.value.code == "DEVELOPMENT_NATIVE_VALIDATION_CONFLICT"
+                live = False
+                with pytest.raises(DomainError):
+                    journal._fence(actor, c.workspace_id, request, session)
+            assert state.development_model_router is None

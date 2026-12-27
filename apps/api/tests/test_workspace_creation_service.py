@@ -2883,3 +2883,44 @@ def test_source_mutation_published_recovery_foreign_stage_never_records_completi
         for item in service.runtime.checkpoints_authorized(refused.plan.runtime_run_id, actor)
         if item.state_reference.startswith("source-mutation:")
     )
+
+
+def test_executor_edit_denied_during_last_sponsor_check_never_renames(editing, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import UTC
+
+    from app.identity import service as identity
+    from app.source_mutation import driver
+
+    app, actor, _, service, request, target, scope = editing
+    blocked = datetime.now(UTC) + timedelta(hours=1)
+    app.state.identity_service.assign_permission(
+        actor.actor_id, AssignPermissionRequest(effect="deny", starts_at=blocked, **scope)
+    )
+    stage = driver.staging_file
+    operator = service.operator
+    staged = False
+    checked = []
+
+    @contextmanager
+    def after_stage(*args, **kwargs):
+        nonlocal staged
+        with stage(*args, **kwargs) as opened:
+            yield opened
+        staged = True
+
+    def slow_operator(*args):
+        operator(*args)
+        if staged:
+            checked.append(True)
+            monkeypatch.setattr(identity, "now", lambda: blocked)
+
+    monkeypatch.setattr(driver, "staging_file", after_stage)
+    monkeypatch.setattr(service, "operator", slow_operator)
+    monkeypatch.setattr(
+        driver, "rename_pinned", lambda *args: pytest.fail("rename after executor denial")
+    )
+    with pytest.raises(DomainError) as error:
+        service.apply(actor, request)
+    assert checked and error.value.code == "SOURCE_MUTATION_PERMISSION_DENIED"
+    assert (target / "source.py").read_bytes() == b"value = 1\n"

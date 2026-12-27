@@ -179,6 +179,7 @@ def measured_task(profile):
     owner = profile.database_owner
     with ExitStack() as stack:
         stack.enter_context(pinned_image(pins.wrapper, pins.wrapper_sha256))
+        stack.enter_context(pinned_image(profile.git_executable, profile.git_sha256))
         verify_startup_wrapper(pins.wrapper, pins.wrapper_sha256, owner)
         watches = []
         for root in _layout(config, pins.python_home):

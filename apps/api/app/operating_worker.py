@@ -5,14 +5,16 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from secrets import token_hex
 
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.autonomous_worker import __main__ as worker
+from app.core.config import Settings
 from app.core.errors import DomainError
+from app.db.session import require_installed_database
 from app.main import DATABASE_REVISION
 from app.models.operational_authorization import MachineInstallationTrust
 from app.models.validation_execution import SignedReceipt
@@ -32,12 +34,20 @@ from app.validation_runner.worker_pipe import exchange, limited_worker_sid
 @dataclass(frozen=True, slots=True)
 class _Client:
     expected: str
+    git_pins: tuple[str, str]
+    settings: Settings = field(compare=False, repr=False)
+
+    def _unchanged(self):
+        return self.git_pins == (
+            self.settings.self_build_git_executable,
+            self.settings.self_build_git_sha256,
+        )
 
     def _check(self, receipt=None):
         try:
             request = Request(binding=self.expected, nonce=token_hex(32), receipt=receipt)
             raw = request.model_dump_json().encode()
-            if exchange(raw) == confirmation(raw):
+            if self._unchanged() and exchange(raw) == confirmation(raw) and self._unchanged():
                 return
         except (OSError, ValueError, DomainError):
             pass
@@ -66,7 +76,8 @@ def _client(settings, trust, database):
         or (token is not None and token.get_secret_value())
     ):
         deny(UNAVAILABLE)
-    return _Client(binding(trust, database))
+    pins = (settings.self_build_git_executable, settings.self_build_git_sha256)
+    return _Client(binding(trust, database, *pins), pins, settings)
 
 
 def installation(app, *, database=None):
@@ -107,16 +118,7 @@ def _open_verified_worker():
     expected.guard()
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        if (
-            connection.execute("SELECT version_num FROM alembic_version").fetchall()
-            != [(DATABASE_REVISION,)]
-            or connection.execute("SELECT 1 FROM departments LIMIT 1").fetchone() != (1,)
-            or connection.execute("SELECT emergency_stop FROM system_state WHERE id=1").fetchone()
-            != (0,)
-            or connection.execute("PRAGMA journal_mode").fetchone() != ("wal",)
-        ):
-            deny(UNAVAILABLE)
+        require_installed_database(connection, DATABASE_REVISION)
     expected.guard()
     app = worker.create_app(recover_interrupted_workflow=False, installed_worker_database=database)
     try:

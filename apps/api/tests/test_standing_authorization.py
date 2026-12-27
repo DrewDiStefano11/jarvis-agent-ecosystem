@@ -475,6 +475,34 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
         assert pending.state == "queued" and session.get(TaskLeaseRow, task_id) is None
         run_id = pending.run_id
     settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    # A positive lineage challenge can return after the original lease expires.
+    # Keep the runtime queued until a current guard can commit the first claim.
+    from app.development_agent import standing_start
+
+    lineage = standing_start._lineage
+    after = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after[-1] if after else datetime.now(tz)
+
+    def slow_lineage(session, *args):
+        proof = lineage(session, *args)
+        lease = session.get(TaskLeaseRow, task_id)
+        if lease is not None:
+            after.append(lease.expires_at.replace(tzinfo=UTC))
+        return proof
+
+    with monkeypatch.context() as delayed:
+        delayed.setattr(standing_start, "datetime", Clock)
+        delayed.setattr(standing_start, "_lineage", slow_lineage)
+        assert start_reviewed_child(worker, c.worker, owner.id, c.trust) is None
+        assert after
+        with state.repository.session_factory() as session:
+            queued = session.get(AgentRuntimeRunRow, run_id)
+            assert queued.state == "queued" and queued.attempt_count == 0
+            assert session.get(TaskLeaseRow, task_id).attempt_number == 1
     first = run()
     assert first is not None and first[0] == run_id
     assert run() == first

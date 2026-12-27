@@ -38,7 +38,7 @@ def _proof(journal, actor, snapshot, queue_id):
     )
 
 
-def _require_current(service, actor, authority, value, snapshot, session):
+def _require_current(service, actor, authority, value, snapshot, session, settle):
     app = service.app
     journal = app.state.development_validation_journal_service
     consumer = getattr(app.state, "development_commit_validation_consumer", None)
@@ -65,7 +65,7 @@ def _require_current(service, actor, authority, value, snapshot, session):
         or plan.validation.boundary != "publication"
     ):
         refuse(INVALID)
-    native_queue.queued_guard(service, actor, authority, value)
+    root = native_queue.queued_guard(service, actor, authority, value)
     commit = NativeCommitJournal(app.state.self_build_native_commit_service).read(
         actor, row.id, value.refs["command_id"]
     )
@@ -89,7 +89,7 @@ def _require_current(service, actor, authority, value, snapshot, session):
         refuse(INVALID)
 
     event = session.get(AuditEventRow, owner.approval_id)
-    binding, _ = OperatingSourceValidation.history(session, event, row, plan)
+    binding, source_deadline = OperatingSourceValidation.history(session, event, row, plan)
     if not binding.committed_head or binding.queue_id != value.queue_id:
         refuse(INVALID)
     require_guard(consumer.boundary_guard, INVALID)
@@ -109,20 +109,41 @@ def _require_current(service, actor, authority, value, snapshot, session):
         worker_id=owner.worker_id,
         lease_token=authority.lease_token,
     )
-    _, grant = OperatingSourceValidation(journal).require_live(
-        session, actor, request, event, row, expected_plan=plan
+
+    def require_time(grant):
+        native_queue.require_queued_budget(service, root)
+        now = datetime.now(UTC)
+        if (
+            "github.draft" in grant.record.plan.uses
+            or now >= min(source_deadline, grant.record.expires_at)
+            or any(
+                step.receipt is None
+                or not now - timedelta(hours=1) <= step.receipt.measurement.finished_at <= now
+                for step in snapshot.steps
+            )
+        ):
+            refuse(INVALID)
+
+    settled = None
+
+    def pinned(grant, guard):
+        nonlocal settled
+        if settled is not None or not callable(guard):
+            refuse(INVALID)
+        # The exact committed source and Git references stay pinned through the
+        # lease change and event. Any late drift rolls this entire transaction back.
+        guard(check_authority=False)
+        require_time(grant)
+        settle(session)
+        guard(check_authority=False)
+        settled = grant
+
+    OperatingSourceValidation(journal).require_live(
+        session, actor, request, event, row, expected_plan=plan, finalize=pinned
     )
-    now = datetime.now(UTC)
-    if (
-        "github.draft" in grant.record.plan.uses
-        or now >= grant.record.expires_at
-        or any(
-            step.receipt is None
-            or not now - timedelta(hours=1) <= step.receipt.measurement.finished_at <= now
-            for step in snapshot.steps
-        )
-    ):
+    if settled is None:
         refuse(INVALID)
+    require_time(settled)
 
 
 def handoff(service, actor, authority, value, snapshot):
@@ -132,7 +153,6 @@ def handoff(service, actor, authority, value, snapshot):
     runtime = service.dispatches.runtime
 
     def settle(session):
-        _require_current(service, actor, authority, value, snapshot, session)
         leases.pause_for_review_in_session(
             session,
             value.task_id,
@@ -166,7 +186,9 @@ def handoff(service, actor, authority, value, snapshot):
         execution_fence=RuntimeExecutionFence(
             task_id=value.task_id, worker_id=authority.worker_id, lease_token=authority.lease_token
         ),
-        commit_guard=settle,
+        commit_guard=lambda session: _require_current(
+            service, actor, authority, value, snapshot, session, settle
+        ),
     )
     confirm(
         service,

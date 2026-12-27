@@ -217,7 +217,20 @@ class SourceMutationService:
             valid = False
         if not valid:
             refuse("SOURCE_MUTATION_APPROVAL_REQUIRED")
-        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
+        sponsor = decision_sponsor(self.app, session, actor, row, event)
+        self.operator(sponsor, row, session)
+        # Verifying the sponsor may have crossed the executor's permission or
+        # lease deadline. A positive reply cannot extend either one.
+        from app.operating_sponsor import recheck_control
+
+        self.permission(actor, row, session)
+        recheck_control(self.app, session, row.id, sponsor)
+        now = datetime.now(UTC)
+        self.repository.leases._require_lease(
+            session, row.task_id, request.worker_id, request.lease_token, now
+        )
+        if now >= expires:
+            refuse("SOURCE_MUTATION_APPROVAL_REQUIRED")
         return row, plan, proposal, creation, nonce
 
     def intent(self, stored, plan, session):

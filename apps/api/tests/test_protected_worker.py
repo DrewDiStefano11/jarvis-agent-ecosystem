@@ -21,6 +21,20 @@ from tests.test_standing_authorization import workspace as workspace
 from tests.test_validation_evidence import KEY, receipt, state
 
 
+def _verification_profile(enrolled):
+    from pathlib import Path
+
+    from app.validation_journal.worker_verification import worker_database
+
+    settings = enrolled.app.state.settings
+    return SimpleNamespace(
+        database=worker_database(enrolled.app),
+        operating_verifier_trust=enrolled.trust,
+        git_executable=Path(settings.self_build_git_executable),
+        git_sha256=settings.self_build_git_sha256,
+    )
+
+
 def worker_argv(tmp_path, **extra):
     config = make_config(
         tmp_path,
@@ -35,7 +49,7 @@ def worker_argv(tmp_path, **extra):
 
 
 @pytest.fixture
-def enrolled(candidate):
+def enrolled(candidate, tmp_path):
     sensor = machine(candidate, attest=False)
     trust = candidate.trust.model_dump(mode="json")
     trust["standing"].update(
@@ -44,7 +58,14 @@ def enrolled(candidate):
     )
     trust["activation_digest"] = "4" * 64
     sensor.trust = MachineInstallationTrust.model_validate(trust)
+    from hashlib import sha256
+
+    git = tmp_path / "tools" / "mingw64" / "bin" / "git.exe"
+    git.parent.mkdir(parents=True)
+    git.write_bytes(b"identity test only")
     settings = sensor.app.state.settings
+    settings.self_build_git_executable = str(git)
+    settings.self_build_git_sha256 = sha256(git.read_bytes()).hexdigest()
     settings.operating_verifier_trust_json = sensor.trust.model_dump_json()
     settings.autonomous_worker_actor_id = sensor.trust.standing.runtime_actor_id
     settings.autonomous_worker_max_concurrency = 1
@@ -87,9 +108,7 @@ def test_verification_only_channel_checks_exact_receipt_and_fresh_installation(
     app = enrolled.app
     observed = enrolled.measure()
     key_holder = ReceiptVerifier({("fixture", "key-1"): KEY})
-    profile = SimpleNamespace(
-        database=protected.worker_database(app), operating_verifier_trust=enrolled.trust
-    )
+    profile = _verification_profile(enrolled)
     checked = []
 
     def exchange(raw):
@@ -130,7 +149,8 @@ def test_unavailable_or_replayed_confirmation_cannot_serve_as_a_guard(monkeypatc
     from app import operating_worker
     from app.validation_journal.worker_verification import confirmation
 
-    client = operating_worker._Client("a" * 64)
+    settings = SimpleNamespace(self_build_git_executable="fixture", self_build_git_sha256="b" * 64)
+    client = operating_worker._Client("a" * 64, ("fixture", "b" * 64), settings)
     seen = []
 
     def playback(raw):
@@ -193,9 +213,7 @@ def test_untrusted_bindings_or_changed_installation_are_never_confirmed(enrolled
     installed = operating_worker.installation(app)
     auth = app.state.operating_authorization
     report = enrolled.measure()
-    profile = SimpleNamespace(
-        database=wire.worker_database(app), operating_verifier_trust=enrolled.trust
-    )
+    profile = _verification_profile(enrolled)
     verifier = ReceiptVerifier({("fixture", "key-1"): KEY})
     good = wire.Request(binding=installed.receipt_verifier.expected, nonce="1" * 64, receipt=None)
     raw = good.model_dump_json().encode()
@@ -251,9 +269,7 @@ def test_supervised_main_denies_missing_service_before_registration_and_stops_on
     from app.validation_journal import worker_verification as wire
 
     app = enrolled.app
-    profile = SimpleNamespace(
-        database=wire.worker_database(app), operating_verifier_trust=enrolled.trust
-    )
+    profile = _verification_profile(enrolled)
     verifier = ReceiptVerifier({("fixture", "key-1"): KEY})
     report = enrolled.measure()
     events = []
@@ -264,7 +280,7 @@ def test_supervised_main_denies_missing_service_before_registration_and_stops_on
             raise OSError
         return wire.answer(enrolled, profile, verifier, report, raw)
 
-    def register(*args):
+    def register(*args, **kwargs):
         assert app.state.operating_authorization.require_installation() == enrolled.trust
         events.append("registered")
         return SimpleNamespace(id="worker")
@@ -340,9 +356,7 @@ def test_signed_receipt_round_trip_over_windows_message_pipe(enrolled, monkeypat
 
     monkeypatch.setattr(pipe, "_peer", same_process)
     client = operating_worker.installation(enrolled.app).receipt_verifier
-    profile = SimpleNamespace(
-        database=wire.worker_database(enrolled.app), operating_verifier_trust=enrolled.trust
-    )
+    profile = _verification_profile(enrolled)
     verifier = ReceiptVerifier({("fixture", "key-1"): KEY})
     report = enrolled.measure()
 
@@ -400,8 +414,8 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
                 worktree_root=str(tmp_path / "tasks"),
             )
         },
-        git_executable=tmp_path / "git.exe",
-        git_sha256="2" * 64,
+        git_executable=Path(enrolled.app.state.settings.self_build_git_executable),
+        git_sha256=enrolled.app.state.settings.self_build_git_sha256,
         collector_id="fixture",
         receipt_key_id="key-1",
         operating_verifier_trust=trust,
@@ -481,7 +495,7 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
     def once(handle, respond):
         assert handle == 99
         request = wire.Request(
-            binding=wire.binding(trust, database),
+            binding=wire.binding(trust, database, profile.git_executable, profile.git_sha256),
             nonce="f" * 64,
             receipt=receipt(build_execution_plan(state())),
         )
@@ -490,20 +504,66 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
             with pytest.raises(DomainError):
                 respond(pid, message)
         assert respond(2, message) == wire.confirmation(message)
+        # The second live task read may span a stop or a failed measurement.
+        from app.db.models import SystemStateRow
+
+        for fault in ("stop", "stale"):
+            with monkeypatch.context() as changes:
+                reads = []
+
+                def delayed(self, pid, reads=reads, fault=fault):
+                    reads.append(pid)
+                    if len(reads) == 2:
+                        if fault == "stop":
+                            with auth.leases._write() as session:
+                                session.get(SystemStateRow, 1).emergency_stop = True
+                        else:
+                            changes.setitem(
+                                enrolled.report["result"],
+                                "ObservedAtUtc",
+                                datetime.now(UTC) - timedelta(minutes=6),
+                            )
+                    return pid
+
+                changes.setattr(service.RegisteredLaunch, "check", delayed)
+                try:
+                    with pytest.raises((DomainError, ValueError)):
+                        respond(2, message)
+                    assert reads == [2, 2]
+                finally:
+                    with auth.leases._write() as session:
+                        session.get(SystemStateRow, 1).emergency_stop = False
         # The service must have checked the VM binding before and after the request.
         assert len(checks) >= 5
         before = policy_digest(), build_execution_plan(state()).execution_plan_hash
         read = Path.read_text
 
-        def changed(path, *args, **kwargs):
-            body = read(path, *args, **kwargs)
-            return body + "\n# changed worker adapter" if path.name == "worker_pipe.py" else body
+        # Both processes must agree on the actual launch, signed scope and
+        # local/verified admission code before an old challenge can be confirmed.
+        for module in (
+            "model_qualification/scheduled_routing.py",
+            "provider_configuration/standing.py",
+            "models/operational_authorization.py",
+            "models/development_dispatch.py",
+            "development_agent/config.py",
+            "development_agent/hosted.py",
+            "validation_runner/worker_pipe.py",
+        ):
 
-        monkeypatch.setattr(Path, "read_text", changed)
-        assert before[0] != policy_digest()
-        assert before[1] != build_execution_plan(state()).execution_plan_hash
-        with pytest.raises(DomainError):
-            respond(2, message)
+            def changed(path, *args, module=module, **kwargs):
+                body = read(path, *args, **kwargs)
+                return (
+                    body + "\n# changed installed source"
+                    if path.as_posix().endswith("/" + module)
+                    else body
+                )
+
+            with monkeypatch.context() as change:
+                change.setattr(Path, "read_text", changed)
+                assert before[0] != policy_digest(), module
+                assert before[1] != build_execution_plan(state()).execution_plan_hash, module
+                with pytest.raises(DomainError):
+                    respond(2, message)
         raise End
 
     monkeypatch.setattr(service, "serve_once", once)
@@ -821,6 +881,8 @@ def test_real_installed_factory_never_creates_or_repairs_state(enrolled, tmp_pat
     monkeypatch.chdir(tmp_path)
     for key, value in {
         "AUTO_MIGRATE": "false",
+        "SELF_BUILD_GIT_EXECUTABLE": enrolled.app.state.settings.self_build_git_executable,
+        "SELF_BUILD_GIT_SHA256": enrolled.app.state.settings.self_build_git_sha256,
         "REMOTE_CONTROL_ENABLED": "false",
         "REMOTE_OPERATOR_TOKEN": "",
         "AUTONOMOUS_WORKER_ENABLED": "true",
@@ -868,7 +930,12 @@ def test_real_installed_factory_never_creates_or_repairs_state(enrolled, tmp_pat
     ):
         target = tmp_path / (case + " local.db")
         monkeypatch.setenv("JARVIS_DATABASE_URL", "sqlite:///" + target.as_posix())
-        allowed = wire.binding(enrolled.trust, database if case == "foreign" else target.resolve())
+        allowed = wire.binding(
+            enrolled.trust,
+            database if case == "foreign" else target.resolve(),
+            enrolled.app.state.settings.self_build_git_executable,
+            enrolled.app.state.settings.self_build_git_sha256,
+        )
         if case == "offline":
             allowed = None
         if case != "missing":
@@ -963,6 +1030,7 @@ def test_same_command_line_requires_one_live_registered_supervisor(monkeypatch):
         return SimpleNamespace(
             pid=pid,
             parent=lambda: parent,
+            environ=lambda: {"Path": "fixture", "UNRELATED": "ignored"},
             cmdline=lambda: ["python.exe", *opts],
             exe=lambda: "python.exe",
             cwd=lambda: "fixture",
@@ -978,12 +1046,27 @@ def test_same_command_line_requires_one_live_registered_supervisor(monkeypatch):
     monkeypatch.setattr(service, "limited_worker_sid", lambda pid: sid)
     profile = SimpleNamespace(
         database_owner=sid,
-        worker_verification=SimpleNamespace(launch_sha256=service.launch_digest(30)),
+        worker_verification=SimpleNamespace(
+            launch_sha256=service.launch_digest(30),
+            startup=SimpleNamespace(environment={"PATH": "fixture"}),
+        ),
     )
     instance = [b"1" * 32, 10, times[10]]
     guard = service.RegisteredLaunch(profile, lambda: tuple(instance), earliest=9)
     first = guard.check(30)
     assert guard.check(30) == first
+    # Identical process chain with a different effective launch environment.
+    for process_under_test in (supervisor, child):
+        for observed in (
+            {},
+            {"PATH": "different"},
+            {"PATH": "fixture", "NODE_OPTIONS": "--changed"},
+            {"PATH": "fixture", "path": "fixture"},
+        ):
+            with monkeypatch.context() as change:
+                change.setattr(process_under_test, "environ", lambda observed=observed: observed)
+                with pytest.raises(DomainError):
+                    guard.check(30)
     # Identical command line and SID, different invocation or recycled PID.
     for index, replacement in [(0, b"2" * 32), (1, 11), (2, "windows-filetime:11")]:
         saved = instance[index]
@@ -1089,6 +1172,8 @@ def test_independent_startup_measurement_precedes_task_checks(tmp_path, monkeypa
     python.write_bytes(b"test runtime")
     node = home / "node.exe"
     node.write_bytes(b"test node")
+    git = tmp_path / "git.exe"
+    git.write_bytes(b"test git")
     wrapper = tmp_path / "wrapper.ps1"
     wrapper.write_bytes(b"# private script")
     p = WorkerStartup(
@@ -1112,6 +1197,8 @@ def test_independent_startup_measurement_precedes_task_checks(tmp_path, monkeypa
     )
     profile = SimpleNamespace(
         database=tmp_path / "worker.db",
+        git_executable=git,
+        git_sha256=sha256(git.read_bytes()).hexdigest(),
         database_owner="S-1-5-21-1-2-3-4",
         worker_verification=SimpleNamespace(startup=p),
         operating_verifier_trust=SimpleNamespace(
@@ -1139,6 +1226,8 @@ def test_independent_startup_measurement_precedes_task_checks(tmp_path, monkeypa
         assert instances == [release]
         with pytest.raises(OSError):
             wrapper.write_bytes(b"changed while pinned")
+        with pytest.raises(OSError):
+            git.write_bytes(b"changed git while pinned")
     with pytest.raises(DomainError), worker_task.measured_task(profile) as (inspect, _):
         python.write_bytes(b"new runtime!")
         inspect()
@@ -1184,3 +1273,400 @@ def test_pipe_accepts_exact_binary_sid_with_alias_but_never_a_different_acl(monk
             owner.setattr(pipe, "_SYSTEM", "SY")
             with pytest.raises(OSError):
                 pipe._authenticate(handle)
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("privileged", [False, True])
+def test_receipt_service_opens_only_current_read_only_wal(
+    enrolled, tmp_path, monkeypatch, privileged
+):
+    """Exercise both service launch branches and the real protected application factory."""
+    import sqlite3
+    from contextlib import closing, nullcontext
+    from hashlib import sha256
+
+    from sqlalchemy.exc import OperationalError
+
+    from app import operating_installation
+    from app.validation_journal import maintenance_entry as entry
+    from app.validation_journal import worker_service as service
+    from app.validation_journal.worker_verification import worker_database
+
+    trust = enrolled.trust
+    options = {}
+    if privileged:
+        options.update(
+            system_root=tmp_path,
+            registration_id="registration",
+            enrollment_id="enrollment",
+            storage_digest="5" * 64,
+            enrollment_digest=trust.approved_artifacts.enrollment_sha256,
+            activation_digest=trust.activation_digest,
+            powershell_digest=trust.powershell_sha256,
+        )
+    else:
+        trust = trust.model_copy(
+            update={
+                "standing": trust.standing.model_copy(update={"hyper_v": None}),
+                "activation_digest": None,
+            }
+        )
+    kind = entry.MaintenanceProfile if privileged else entry.ProtectedRuntimeProfile
+    profile = kind(
+        database=tmp_path / "test.db",
+        database_owner="S-1-5-21-1-2-3-1001",
+        operator_id=trust.standing.sponsor_id,
+        repositories={
+            "jarvis": dict(
+                repository_identity="github.com/example/jarvis",
+                primary_root=str(tmp_path / "source"),
+                worktree_root=str(tmp_path / "tasks"),
+            )
+        },
+        git_executable=tmp_path / "git.exe",
+        git_sha256="2" * 64,
+        collector_id="fixture",
+        receipt_key_id="key-1",
+        operating_verifier_trust=trust,
+        **options,
+    )
+    # Stub only the Windows enrollment/ACL and collector/VM adapters.
+    for module in (entry, service):
+        monkeypatch.setattr(
+            module, "os", SimpleNamespace(name="nt", environ={}, O_RDONLY=os.O_RDONLY)
+        )
+        monkeypatch.setattr(module, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True)))
+    monkeypatch.setattr(entry, "windows_directory", lambda *a, **kw: nullcontext(1))
+    monkeypatch.setattr(entry, "private_windows_acl", lambda *a: None)
+    monkeypatch.setattr(entry, "private_acl", lambda *a: None)
+    monkeypatch.setattr(entry, "_protected_receipt_verifier", lambda profile: ReceiptVerifier({}))
+    monkeypatch.setattr(
+        entry,
+        "pinned_maintenance_watch",
+        lambda journal, pins, authority_check: nullcontext(
+            SimpleNamespace(
+                containment=SimpleNamespace(journal=journal),
+                authority_check=authority_check,
+                activation_digest=pins.activation_digest,
+            )
+        ),
+    )
+    for module in (entry, operating_installation):
+        monkeypatch.setattr(
+            module, "_configured_profile", lambda **kw: nullcontext((tmp_path, profile))
+        )
+    monkeypatch.setattr(
+        "sys.argv", ["worker_service", *(["--enrolled-hyperv"] if privileged else [])]
+    )
+    served = []
+
+    def inspect(controller):
+        served.append(controller.profile.database)
+        engine = controller.app.state.engine
+        assert case == "valid", "verifier accepted an uninitialized or invalid database"
+        assert engine.url.query == {"mode": "ro", "uri": "true"}
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
+            with pytest.raises(OperationalError):
+                connection.exec_driver_sql("UPDATE system_state SET emergency_stop=1")
+        assert controller.app.state.development_model_router is None
+
+    monkeypatch.setattr(service, "serve", inspect)
+    source = worker_database(enrolled.app)
+    for case, sql in (
+        ("delete", "pragma journal_mode=delete"),
+        ("unseeded", "delete from departments"),
+        ("missing-stop", "delete from system_state"),
+        ("stopped", "update system_state set emergency_stop=1"),
+        ("old", "update alembic_version set version_num='obsolete'"),
+        ("valid", None),
+    ):
+        path = tmp_path / (case + " verifier.db")
+        profile = profile.model_copy(update={"database": path})
+        with (
+            closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src,
+            closing(sqlite3.connect(path)) as target,
+        ):
+            src.backup(target)
+            if sql:
+                target.execute(sql)
+                target.commit()
+        before = sha256(path.read_bytes()).digest()
+        try:
+            if case == "valid":
+                service.main()
+                assert served == [path]
+            else:
+                with pytest.raises(SystemExit) as denied:
+                    service.main()
+                assert denied.value.code == 1
+                assert not served
+        finally:
+            assert before == sha256(path.read_bytes()).digest(), case
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_protected_queue_reader_requires_unchanged_installation_and_acknowledged_commit(
+    enrolled, monkeypatch
+):
+    from app.development_agent import native_queue
+    from app.operational_authorization import DECISION_ISSUER
+
+    app = enrolled.app
+    state = app.state
+    auth = state.operating_authorization
+    executor = state.development_executor
+    actor = state.agent_runtime_service.authenticate_actor(enrolled.trust.standing.runtime_actor_id)
+
+    def guard():
+        return None
+
+    auth.runtime_installation = (enrolled.trust, guard)
+    state.protected_maintenance_only = True
+    state.settings.remote_operator_id = enrolled.trust.standing.sponsor_id
+    state.settings.model_execution_mode = "disabled"
+    state.settings.autonomous_worker_enabled = False
+    state.development_model_router = executor.router = None
+    authority, session = object(), object()
+    root = SimpleNamespace(
+        approved_by=DECISION_ISSUER,
+        plan=SimpleNamespace(limits=SimpleNamespace(queued_for_worker=True)),
+    )
+    value = SimpleNamespace(
+        kind="commit",
+        queued_by=DECISION_ISSUER,
+        editing_record_id="record",
+        editing_plan_hash="plan",
+    )
+    record = SimpleNamespace(editing_binding=value, response=object())
+    verified = []
+
+    def check(a, workspace_id, lease, dispatch_id, tx, *, advancing):
+        assert (a, workspace_id, lease, dispatch_id, tx, advancing) == (
+            actor,
+            "workspace",
+            authority,
+            "dispatch",
+            session,
+            False,
+        )
+        return root, record
+
+    monkeypatch.setattr(executor.dispatches, "check_in_session", check)
+    monkeypatch.setattr(executor.dispatches.repository, "lookup", lambda tx, key: "row")
+    monkeypatch.setattr(native_queue, "history", lambda *a: {"commit": value})
+    monkeypatch.setattr(
+        native_queue, "require_queue_authority", lambda *a, **kw: verified.append(a[3:])
+    )
+    monkeypatch.setattr(native_queue, "checkpoint", lambda *a: (object(), "id"))
+
+    def read(verify=guard):
+        return native_queue.protected_commit_selection(
+            executor, actor, "workspace", authority, "dispatch", session, verify
+        )
+
+    assert read() is value
+    assert verified == [(value, "row", session)]
+    with pytest.raises(DomainError):
+        native_queue.selected(executor, actor, "workspace", authority, "dispatch", "commit")
+    with pytest.raises(DomainError):
+        read(lambda: None)
+    for target, field, changed in (
+        (executor, "router", object()),
+        (state, "protected_maintenance_only", False),
+        (state.settings, "autonomous_worker_enabled", True),
+        (state.settings, "model_execution_mode", "local_only"),
+        (state.settings, "remote_operator_id", actor.actor_id),
+        (auth, "runtime_installation", None),
+        (root, "approved_by", "manual"),
+        (root.plan.limits, "queued_for_worker", False),
+        (record, "response", None),
+        (value, "queued_by", "manual"),
+        (value, "kind", "publication"),
+    ):
+        with monkeypatch.context() as change:
+            change.setattr(target, field, changed)
+            with pytest.raises(DomainError):
+                read()
+    monkeypatch.setattr(native_queue, "checkpoint", lambda *a: (None, "id"))
+    with pytest.raises(DomainError):
+        read()
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_installed_registration_refuses_stop_after_last_positive_challenge(enrolled, monkeypatch):
+    import asyncio
+
+    from app import operating_worker
+    from app.db.models import SystemStateRow
+    from app.validation_journal.worker_verification import confirmation
+
+    app = enrolled.app
+    leases = app.state.task_leases
+    before = leases.list_workers()
+
+    def stop_after_installation(loop, stop):
+        with leases._write() as session:
+            session.get(SystemStateRow, 1).emergency_stop = True
+        stop.set()
+
+    monkeypatch.setattr(operating_worker, "exchange", confirmation)
+    monkeypatch.setattr(worker, "_install_stop_handlers", stop_after_installation)
+    monkeypatch.setattr(app.state.autonomous_worker_service, "validate_enabled", lambda: None)
+    with pytest.raises(DomainError) as error:
+        asyncio.run(worker._run_app(app, operating_worker.installation(app)))
+    assert error.value.code == "OPERATING_POLICY_STOPPED"
+    assert leases.list_workers() == before
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_verifier_binds_effective_git_and_refuses_drift_during_exchange(
+    enrolled, tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    from app import operating_worker
+    from app.validation_journal import worker_verification as wire
+
+    settings = enrolled.app.state.settings
+    git = Path(settings.self_build_git_executable)
+    other = tmp_path / "other" / "mingw64" / "bin" / "git.exe"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(git.read_bytes())
+    profile = SimpleNamespace(
+        database=wire.worker_database(enrolled.app),
+        git_executable=git,
+        git_sha256=settings.self_build_git_sha256,
+        operating_verifier_trust=enrolled.trust,
+    )
+    client = operating_worker.installation(enrolled.app).receipt_verifier
+    verifier = ReceiptVerifier({})
+
+    def exchange(raw):
+        assert str(git).encode() not in raw
+        return wire.answer(enrolled, profile, verifier, enrolled.measure(), raw)
+
+    monkeypatch.setattr(operating_worker, "exchange", exchange)
+    client.guard()
+    for target, name, changed in (
+        (profile, "git_sha256", "a" * 64),
+        (profile, "git_executable", other),
+        (settings, "self_build_git_sha256", "b" * 64),
+        (settings, "self_build_git_executable", str(other)),
+    ):
+        with monkeypatch.context() as change:
+            change.setattr(target, name, changed)
+            with pytest.raises(DomainError):
+                client.guard()
+
+    def drift(raw):
+        reply = exchange(raw)
+        settings.self_build_git_sha256 = "0" * 64
+        return reply
+
+    monkeypatch.setattr(operating_worker, "exchange", drift)
+    with pytest.raises(DomainError):
+        client.guard()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process environment")
+def test_launch_environment_is_measured_from_the_running_process():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import psutil
+
+    from app.validation_journal import worker_service as service
+
+    expected = {
+        "SYSTEMROOT": os.environ["SYSTEMROOT"],
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "JARVIS_SUPERVISOR_IMMUTABLE_STARTUP": "1",
+    }
+    with subprocess.Popen(
+        [
+            str(Path(sys.base_prefix) / "python.exe"),
+            "-I",
+            "-B",
+            "-S",
+            "-c",
+            "import sys; print('ready', flush=True); sys.stdin.read()",
+        ],
+        env={**expected, "EXCLUDED_FIXTURE": "synthetic"},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ) as child:
+        try:
+            assert child.stdout.readline().strip() == b"ready"
+            process = psutil.Process(child.pid)
+            service._check_launch_environment(process, expected)
+            with pytest.raises(DomainError):
+                service._check_launch_environment(process, {**expected, "PYTHONNOUSERSITE": "0"})
+        finally:
+            child.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("role", ["sponsor", "executor", "control"])
+def test_no_policy_if_authority_lapses_during_the_final_scope_check(
+    enrolled, candidate, monkeypatch, role
+):
+    from sqlalchemy import select
+
+    from app import operating_standing, operating_worker
+    from app.autonomous_worker.provisioning import _find_permission
+    from app.db.models import AuditEventRow
+    from app.identity import service as identity
+    from app.models.identity import AssignPermissionRequest
+    from app.operational_authorization import POLICY_APPROVED
+    from app.validation_journal.worker_verification import confirmation
+    from tests.test_standing_authorization import attest_review, start
+
+    c, app = candidate, candidate.app
+    intent = start(c)
+    c.trust = enrolled.trust
+    monkeypatch.setattr(operating_worker, "exchange", confirmation)
+    worker._install_worker(app, operating_worker.installation(app))
+    attest_review(c)
+    permissions = app.state.identity_service
+    control = role == "control"
+    key = "remote.control" if control else "self_build.workspace"
+    blocked = datetime.now(UTC) + timedelta(minutes=2)
+    permissions.assign_permission(
+        (c.worker if role == "executor" else c.operator).actor_id,
+        AssignPermissionRequest(
+            permission_id=_find_permission(permissions, key).id,
+            effect="deny",
+            resource_type="administrative_function" if control else "task",
+            resource_id="remote_control" if control else c.policy.task_id,
+            starts_at=blocked,
+        ),
+    )
+    check = operating_standing.require_scope
+    delayed = []
+
+    def slow_scope(*args):
+        check(*args)
+        delayed.append(True)
+        monkeypatch.setattr(identity, "now", lambda: blocked)
+
+    monkeypatch.setattr(operating_standing, "require_scope", slow_scope)
+    with pytest.raises(DomainError) as failure:
+        c.authorization.issue_standing(c.worker, intent)
+    assert delayed and failure.value.code in {
+        "REMOTE_PERMISSION_DENIED",
+        "SELF_BUILD_PERMISSION_DENIED",
+    }
+    with app.state.repository.session_factory() as session:
+        assert (
+            session.scalar(
+                select(AuditEventRow.id).where(
+                    AuditEventRow.event_type == POLICY_APPROVED,
+                    AuditEventRow.task_id == c.policy.task_id,
+                )
+            )
+            is None
+        )

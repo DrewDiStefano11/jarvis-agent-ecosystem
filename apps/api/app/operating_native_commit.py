@@ -93,6 +93,7 @@ def _sponsor(service, session, row, decision, expires_at):
     )
     service.preparation.operator(actor, row, session)
     service.permission(actor, row, session)
+    return actor
 
 
 def require_live(service, session, event, actor, row, plan, request):
@@ -104,7 +105,7 @@ def require_live(service, session, event, actor, row, plan, request):
         or not decision.issued_at <= now < decision.expires_at
     ):
         deny("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN")
-    _sponsor(service, session, row, decision, decision.expires_at)
+    sponsor = _sponsor(service, session, row, decision, decision.expires_at)
     scope = RuntimeGrantIntent(
         policy_id=decision.policy_id,
         receipt_id=decision.receipt_id,
@@ -115,11 +116,12 @@ def require_live(service, session, event, actor, row, plan, request):
         worker_id=decision.worker_id,
         lease_token=request.lease_token,
     )
-    service.app.state.operating_runtime_grants.require_current_plan(
+    grant = service.app.state.operating_runtime_grants.require_current_plan(
         session, actor, scope, decision.runtime_grant_plan_sha256, "git.commit"
     )
     if not decision.issued_at <= datetime.now(UTC) < decision.expires_at:
         deny("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN")
+    return sponsor, min(decision.expires_at, grant.record.expires_at)
 
 
 def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None):

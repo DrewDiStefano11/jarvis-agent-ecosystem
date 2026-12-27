@@ -29,5 +29,48 @@ def create_database_engine(url: str, echo: bool = False) -> Engine:
     return engine
 
 
+def require_installed_database(connection: sqlite3.Connection, revision: str) -> None:
+    """Never change the existing journal, seed or emergency-stop state."""
+    connection.execute("BEGIN")
+    try:
+        if (
+            connection.execute("SELECT version_num FROM alembic_version").fetchall()
+            != [(revision,)]
+            or connection.execute("SELECT 1 FROM departments LIMIT 1").fetchone() != (1,)
+            or connection.execute("SELECT emergency_stop FROM system_state WHERE id=1").fetchone()
+            != (0,)
+            or connection.execute("PRAGMA journal_mode").fetchone() != ("wal",)
+        ):
+            raise ValueError("The installed runtime database is unavailable.")
+    finally:
+        connection.rollback()
+
+
+def create_installed_database_engine(url: str, revision: str, *, verification_only: bool) -> Engine:
+    """Installed worker and receipt-service connections never initialize SQLite."""
+    from sqlalchemy.engine import make_url
+
+    target = make_url(url)
+    mode = "ro" if verification_only else "rw"
+    if (
+        target.drivername != "sqlite"
+        or not (target.database or "").startswith("file:///")
+        or target.query != {"mode": mode, "uri": "true"}
+    ):
+        raise ValueError("Expected an existing local database.")
+    engine = create_engine(target, connect_args={"check_same_thread": False, "timeout": 5})
+
+    @event.listens_for(engine, "connect")
+    def check(connection: sqlite3.Connection, _: object) -> None:
+        if verification_only:
+            connection.execute("PRAGMA query_only=ON")
+            if connection.execute("PRAGMA query_only").fetchone() != (1,):
+                raise ValueError("Expected a read-only verification connection.")
+        connection.execute("PRAGMA foreign_keys=ON")
+        require_installed_database(connection, revision)
+
+    return engine
+
+
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)

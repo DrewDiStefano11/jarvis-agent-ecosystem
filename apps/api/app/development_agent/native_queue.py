@@ -377,19 +377,99 @@ def selected(
 ):
     root, record = checked_dispatch(service, actor, workspace_id, authority, dispatch_id)
     with service.dispatches.repository.sessions() as session:
-        value = history(service, actor, root, dispatch_id, session).get(kind)
-        if value is not None:
-            row = service.dispatches.repository.lookup(session, workspace_id)
-            require_queue_authority(
-                service,
-                actor,
-                authority,
-                value,
-                row,
-                session,
-                allow_settled_commit=True,
-                allow_settled_publication=allow_settled_publication,
-            )
+        return _validated_selection(
+            service,
+            actor,
+            workspace_id,
+            authority,
+            dispatch_id,
+            kind,
+            session,
+            root,
+            record,
+            allow_settled_publication=allow_settled_publication,
+        )
+
+
+def protected_commit_selection(
+    service, actor, workspace_id, authority, dispatch_id, session, authority_check
+):
+    """Read an existing acknowledged standing commit inside the isolated controller only."""
+    from app.models.operational_authorization import MachineInstallationTrust
+
+    state = service.app.state
+    auth = state.operating_authorization
+    trust = auth.require_installation()
+    if (
+        type(trust) is not MachineInstallationTrust
+        or auth.runtime_installation[1] is not authority_check
+        or not state.protected_maintenance_only
+        or state.settings.model_execution_mode != "disabled"
+        or state.settings.model_verified_cloud_enabled
+        or state.settings.autonomous_worker_enabled
+        or state.settings.remote_operator_id != trust.standing.sponsor_id
+        or state.development_model_router is not None
+        or service.router is not None
+        or service.settings.enabled
+        or service.settings.worker_enabled
+        or actor.actor_id != trust.standing.runtime_actor_id
+    ):
+        refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
+    # No dispatch, inference or new approval is possible in this process. Rebuild the
+    # persisted admission, creation fence, scope, lease and both acknowledgments.
+    root, record = service.dispatches.check_in_session(
+        actor, workspace_id, authority, dispatch_id, session, advancing=False
+    )
+    if (
+        root.approved_by != DECISION_ISSUER
+        or not root.plan.limits.queued_for_worker
+        or record.editing_binding is None
+        or record.response is None
+    ):
+        refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
+    return _validated_selection(
+        service,
+        actor,
+        workspace_id,
+        authority,
+        dispatch_id,
+        "commit",
+        session,
+        root,
+        record,
+        standing_commit_only=True,
+    )
+
+
+def _validated_selection(
+    service,
+    actor,
+    workspace_id,
+    authority,
+    dispatch_id,
+    kind,
+    session,
+    root,
+    record,
+    *,
+    allow_settled_publication=False,
+    standing_commit_only=False,
+):
+    value = history(service, actor, root, dispatch_id, session).get(kind)
+    if value is not None:
+        if standing_commit_only and (value.kind != "commit" or value.queued_by != DECISION_ISSUER):
+            refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
+        row = service.dispatches.repository.lookup(session, workspace_id)
+        require_queue_authority(
+            service,
+            actor,
+            authority,
+            value,
+            row,
+            session,
+            allow_settled_commit=True,
+            allow_settled_publication=allow_settled_publication,
+        )
     if value is None:
         return None
     if (
@@ -451,14 +531,23 @@ def defer(service, actor, authority, value, error):
             )
 
 
-def queued_guard(service, actor, authority, value, *, allow_settled_publication=False):
+def _require_not_cancelled(service):
     stopped = getattr(service, "_native_stop", None)
     if stopped is not None and stopped.get() is not None and stopped.get().is_set():
         refuse("DEVELOPMENT_AUTHORITY_LOST")
-    root, _ = checked_dispatch(service, actor, value.workspace_id, authority, value.dispatch_id)
+
+
+def require_queued_budget(service, root):
+    _require_not_cancelled(service)
     if not service.settings.worker_enabled or not root.plan.limits.queued_for_worker:
         refuse("DEVELOPMENT_WORKER_DISABLED")
     service.dispatches.remaining_seconds(root)
+
+
+def queued_guard(service, actor, authority, value, *, allow_settled_publication=False):
+    _require_not_cancelled(service)
+    root, _ = checked_dispatch(service, actor, value.workspace_id, authority, value.dispatch_id)
+    require_queued_budget(service, root)
     if (
         selected(
             service,
@@ -472,6 +561,8 @@ def queued_guard(service, actor, authority, value, *, allow_settled_publication=
         != value
     ):
         refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
+    require_queued_budget(service, root)
+    return root
 
 
 def review_proof(value, publication):
@@ -840,11 +931,10 @@ def renew_queued(service, actor, workspace_id, authority, dispatch_id):
         require_queue_authority(service, actor, authority, value, row, session)
         if value.kind == "commit":
             native.preparation.live(actor, workspace_id, session, request=request)
-            native.permission(actor, row, session)
-            NativeCommitJournal(native).approval(actor, row, plan, request, session)
-            native.preparation.inspection_approval(
-                actor, row, plan.preparation.plan.inspection_plan, request, session
+            _, _, recheck = NativeCommitJournal(native).effect_authority(
+                actor, row, plan, request, session
             )
+            recheck()
         else:
             configured = getattr(service.app.state, "github_publication_service", None)
             if configured is None:

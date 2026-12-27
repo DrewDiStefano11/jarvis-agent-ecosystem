@@ -39,7 +39,11 @@ from app.coordination.service import CoordinatorService
 from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.transitions import InvalidTransitionError, validate_transition
-from app.db.session import create_database_engine, create_session_factory
+from app.db.session import (
+    create_database_engine,
+    create_installed_database_engine,
+    create_session_factory,
+)
 from app.development_agent.coordination import development_capacity_status
 from app.development_agent.router import operator_router as development_operator_router
 from app.development_agent.router import router as development_review_router
@@ -336,10 +340,13 @@ def create_app(
     recover_interrupted_workflow: bool = True,
     protected_settings: Settings | None = None,
     installed_worker_database: Path | None = None,
+    receipt_verification_only: bool = False,
     provider_runtime_controls: ProviderRuntimeControls | None = None,
 ) -> FastAPI:
     from app.provider_configuration.runtime import ProviderConfigurationSnapshot
 
+    if receipt_verification_only and protected_settings is None:
+        raise ValueError("The verifier requires protected settings.")
     if installed_worker_database is not None:
         if (
             recover_interrupted_workflow
@@ -378,7 +385,12 @@ def create_app(
         )
     if settings.auto_migrate:
         _upgrade_database(settings)
-    engine = create_database_engine(settings.database_url, settings.sql_echo)
+    if installed_worker_database is not None or receipt_verification_only:
+        engine = create_installed_database_engine(
+            settings.database_url, DATABASE_REVISION, verification_only=receipt_verification_only
+        )
+    else:
+        engine = create_database_engine(settings.database_url, settings.sql_echo)
     session_factory = create_session_factory(engine)
     provider_configuration = ProviderConfigurationSnapshot(session_factory, settings)
     settings = provider_configuration.settings(settings, controls)

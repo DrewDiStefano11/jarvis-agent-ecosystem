@@ -142,11 +142,13 @@ class InstalledController:
 
 
 @contextmanager
-def installed_controller(*, privileged=False):
+def installed_controller(*, privileged=False, verification_only=False):
     """The isolated launcher chooses an installed profile, never a caller-provided path."""
     with ExitStack() as stack:
         if privileged:
-            root, profile, context = stack.enter_context(open_protected_controller())
+            root, profile, context = stack.enter_context(
+                open_protected_controller(verification_only=verification_only)
+            )
             app = context.containment.journal.app
             guard = context.authority_check
         else:
@@ -161,7 +163,11 @@ def installed_controller(*, privileged=False):
                 ):
                     deny("INSTALLATION_TRUST_CHANGED")
 
-            app = stack.enter_context(open_protected_runtime(profile, authority_check=guard))
+            app = stack.enter_context(
+                open_protected_runtime(
+                    profile, authority_check=guard, verification_only=verification_only
+                )
+            )
         trust = profile.operating_verifier_trust
         if (
             not isinstance(trust, MachineInstallationTrust)

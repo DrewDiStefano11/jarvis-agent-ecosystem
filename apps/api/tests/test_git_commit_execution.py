@@ -148,7 +148,7 @@ def live_commit_clock(monkeypatch):
 
 @pytest.mark.parametrize("native_test_source_path", ["docs/source.py"], indirect=True)
 def test_operating_commit_binds_real_intent_and_closes_on_revocation(
-    live_commit_clock, approved_execution, request
+    live_commit_clock, approved_execution, request, monkeypatch
 ):
     from app.development_agent.native_queue import original_state
     from app.development_validation.evidence import build_execution_plan
@@ -224,6 +224,70 @@ def test_operating_commit_binds_real_intent_and_closes_on_revocation(
         )
     recorded = c.journal.begin(c.actor, c.workspace_id, delegated)
     assert recorded.original_approval_id == decision.approval_id
+    # A positive inspection or final namespace check must not leave the earlier
+    # exact native decision (or either actor's rights) usable past its deadline.
+    from datetime import UTC, datetime, timedelta
+
+    from app import operating_native_commit
+    from app.autonomous_worker.provisioning import _find_permission
+    from app.identity import service as identity
+    from app.self_build import commit_journal
+
+    permissions = c.app.state.identity_service
+    blocked = datetime.now(UTC) + timedelta(hours=1)
+    for index, principal in enumerate((c.actor, c.operator)):
+        permissions.assign_permission(
+            principal.actor_id,
+            AssignPermissionRequest(
+                permission_id=_find_permission(permissions, "self_build.git.commit.create").id,
+                effect="deny",
+                resource_type="task",
+                resource_id=policy.task_id,
+                starts_at=blocked + timedelta(minutes=index),
+                expires_at=blocked + timedelta(minutes=index + 1),
+            ),
+        )
+
+    def interrupted_progress(fault):
+        elapsed = []
+        inspection = c.native.preparation.inspection_approval
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return elapsed[-1] if elapsed else datetime.now(tz)
+
+        with monkeypatch.context() as delayed:
+            delayed.setattr(commit_journal, "datetime", Clock)
+            delayed.setattr(operating_native_commit, "datetime", Clock)
+
+            def slow_inspection(*args):
+                result = inspection(*args)
+                if fault == "decision":
+                    elapsed.append(decision.expires_at)
+                return result
+
+            def slow_guard(*, check_authority):
+                assert check_authority is False
+                if fault == "grant":
+                    elapsed.append(grant.record.expires_at)
+                if fault in {"worker", "sponsor"}:
+                    when = blocked + timedelta(minutes=int(fault == "sponsor"))
+                    delayed.setattr(identity, "now", lambda: when)
+                    elapsed.append(datetime.now(UTC))
+
+            delayed.setattr(c.native.preparation, "inspection_approval", slow_inspection)
+            with pytest.raises(DomainError) as late:
+                c.journal.transition(c.actor, delegated, recorded, "object_intent", slow_guard)
+            assert elapsed
+            if fault in {"worker", "sponsor"}:
+                assert late.value.code == "GIT_COMMIT_EXECUTION_PERMISSION_DENIED"
+            else:
+                assert late.value.code == "GIT_COMMIT_EXECUTION_APPROVAL_REQUIRED"
+        assert c.journal.read(c.actor, c.workspace_id, delegated.command_id) == recorded
+
+    for fault in ("decision", "grant", "worker", "sponsor"):
+        interrupted_progress(fault)
     with c.native.repository.sessions() as session:
         event = session.get(AuditEventRow, decision.approval_id)
         assert event.event_type == COMMIT_DECISION

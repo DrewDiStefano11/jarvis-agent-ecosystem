@@ -12,6 +12,7 @@ from app.development_agent.context import refuse
 from app.development_agent.native_queue import (
     native_plan,
     original_state,
+    protected_commit_selection,
     resolved_request,
     selected,
 )
@@ -24,7 +25,7 @@ from app.self_build.policy import digest
 from app.validation_journal.service import ValidationJournalService
 
 
-def workspace_binding(app, row, session):
+def workspace_binding(app, row, session, *, controller_guard=None):
     actor = app.state.agent_runtime_service.authenticate_actor(row.actor_id)
     lease = session.get(TaskLeaseRow, row.task_id)
     creation = WorkspaceCreationRecord.model_validate(row.creation_json["record"])
@@ -59,7 +60,13 @@ def workspace_binding(app, row, session):
             dispatches.add(value.dispatch_id)
     if len(dispatches) != 1:
         refuse("DEVELOPMENT_NATIVE_QUEUE_AMBIGUOUS")
-    value = selected(executor, actor, row.id, authority, next(iter(dispatches)), "commit")
+    dispatch_id = next(iter(dispatches))
+    if controller_guard is None:
+        value = selected(executor, actor, row.id, authority, dispatch_id, "commit")
+    else:
+        value = protected_commit_selection(
+            executor, actor, row.id, authority, dispatch_id, session, controller_guard
+        )
     if value is None:
         refuse("DEVELOPMENT_NATIVE_QUEUE_REQUIRED")
     return actor, authority, value, resolved_request(value, authority)
@@ -156,22 +163,30 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
 
 
 class QueuedCommitStateReader:
-    def __init__(self, app):
+    def __init__(self, app, *, controller_guard=None):
         self.app = app
+        self.controller_guard = controller_guard
+
+    def _binding(self, row, session):
+        return workspace_binding(self.app, row, session, controller_guard=self.controller_guard)
 
     def __call__(self, row, session):
-        actor, _, _, request = workspace_binding(self.app, row, session)
+        actor, _, _, request = self._binding(row, session)
         return capture(self.app, actor, row.id, request)
 
-    def read_for_queue(self, row, session, queue_id, *, dispatch_id=None, committed_head=False):
+    def read_for_queue(
+        self, row, session, queue_id, *, dispatch_id=None, committed_head=False, finalize=None
+    ):
         from app.self_build.commit_journal import NativeCommitJournal
 
-        actor, _, selection, request = workspace_binding(self.app, row, session)
+        actor, _, selection, request = self._binding(row, session)
         if selection.queue_id != queue_id or (
             dispatch_id is not None and selection.dispatch_id != dispatch_id
         ):
             refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
         if not committed_head:
+            if finalize is not None:
+                refuse("DEVELOPMENT_NATIVE_COMMIT_PENDING")
             return capture(
                 self.app, actor, row.id, request
             ), selection.validation_execution_plan_hash
@@ -190,17 +205,25 @@ class QueuedCommitStateReader:
                 "head_sha": commit.original.plan.preparation.plan.proposal.prospective_commit_sha
             }
         )
-        measured = capture(self.app, actor, row.id, request)
-        if measured != expected:
-            refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
-        return measured, build_execution_plan(expected, boundary="publication").execution_plan_hash
+
+        def verified(measured, plan, _inventory, guard):
+            if measured != expected or plan != commit.original.plan:
+                refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+            expected_hash = build_execution_plan(
+                expected, boundary="publication"
+            ).execution_plan_hash
+            if finalize is None:
+                return measured, expected_hash
+            return finalize(measured, expected_hash, guard)
+
+        return capture(self.app, actor, row.id, request, finalize=verified)
 
     @property
     def service(self):
         return self.app.state.self_build_native_commit_service
 
     def source_command(self, actor, row, session):
-        current, _, _, request = workspace_binding(self.app, row, session)
+        current, _, _, request = self._binding(row, session)
         if current.actor_id != actor.actor_id:
             refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
         return request

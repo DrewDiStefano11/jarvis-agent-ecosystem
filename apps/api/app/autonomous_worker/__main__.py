@@ -226,6 +226,10 @@ async def _run_app(app, installation):
         stop = asyncio.Event()
         _install_stop_handlers(asyncio.get_running_loop(), stop)
         for index in range(concurrency):
+            registration = {}
+            if installation is not None:
+                app.state.standing_worker_guard()
+                registration["commit_guard"] = app.state.operating_authorization.system
             workers.append(
                 app.state.task_leases.register_worker(
                     "autonomous-planning-worker",
@@ -237,6 +241,7 @@ async def _run_app(app, installation):
                         "poolConcurrency": concurrency,
                         "poolSlot": index + 1,
                     },
+                    **registration,
                 )
             )
         jobs = [asyncio.create_task(_worker_loop(app, service, worker, stop)) for worker in workers]
