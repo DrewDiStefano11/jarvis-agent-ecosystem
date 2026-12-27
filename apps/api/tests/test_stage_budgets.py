@@ -245,9 +245,10 @@ def test_large_context_is_rejected_before_any_dispatch_or_context_commit(client)
 
 
 @pytest.mark.parametrize("kind", ["chatgpt", "codex"])
+@pytest.mark.parametrize("run_id", ["run-direct-fixture", "run-scheduled-planning-fixture"])
 @pytest.mark.asyncio
 async def test_direct_worker_rejects_unbounded_native_transports_before_dispatch(
-    client, kind, monkeypatch
+    client, kind, run_id, monkeypatch
 ):
     from app.agent_runtime.authorization import RuntimeActorContext
     from app.model_providers.contracts import MessageRole, ModelExecutionRequest, ModelMessage
@@ -273,7 +274,10 @@ async def test_direct_worker_rejects_unbounded_native_transports_before_dispatch
     )
     snapshot = SimpleNamespace(
         specification=SimpleNamespace(
-            task_id=assembly.taskId, autonomous_execution=request, maximum_permitted_attempts=1
+            run_id=run_id,
+            task_id=assembly.taskId,
+            autonomous_execution=request,
+            maximum_permitted_attempts=1,
         )
     )
 
