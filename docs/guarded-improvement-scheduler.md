@@ -55,8 +55,15 @@ The acceptance/runtime branch contains the separate free-capacity control taxono
 An enabled policy with both `auto_admit` and `queue_planning` explicitly
 authorizes the scheduler to queue text planning for its own admitted tasks.
 The configured scheduler identity must also be the enabled native worker
-identity, with `JARVIS_MODEL_EXECUTION_MODE=local_only` and a compatible
-loopback adapter. Native task-scoped runtime permissions still apply.
+identity. Use a compatible loopback Ollama adapter with
+`JARVIS_MODEL_EXECUTION_MODE=local_only`. Hosts that separately enable verified
+cloud execution for other operations can keep this local path in `free_only`
+with `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true` and the required account
+allowances. Selecting `free_only` alone leaves scheduled planning unavailable.
+The scheduled worker restricts eligibility checks and dispatch to its pinned
+local adapter. It cannot send the frozen context to a hosted provider or
+fall back on quota, timeout or manifest failure.
+Native task-scoped runtime permissions still apply.
 An operator can grant those permissions for an admitted task. The scheduler
 creates no permission assignments.
 

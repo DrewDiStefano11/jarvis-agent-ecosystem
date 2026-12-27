@@ -12,6 +12,7 @@ from app.db.models import AgentRuntimeRunRow, TaskRow
 from app.goal_planning.guards import task_input_hash
 from app.model_providers.ollama import OllamaProvider
 from app.model_qualification.scheduled_routing import (
+    installed_execution_allowed,
     load_qualified_planner,
     planner_unavailable,
     ranked_installed_planners,
@@ -50,7 +51,7 @@ def _require_worker(settings, policy):
     if (
         not policy.queue_planning
         or not settings.autonomous_worker_enabled
-        or settings.model_execution_mode != "local_only"
+        or not installed_execution_allowed(settings)
         or settings.autonomous_worker_actor_id != policy.actor_id
     ):
         raise _denied()
