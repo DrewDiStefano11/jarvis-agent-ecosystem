@@ -38,15 +38,25 @@ Public and authenticated REST reads of ruleset `30348018` still return
 and `2026-03-10`. The same omission appears on
 `GET /repos/.../rules/branches/canary/alternate`. GraphQL without an inline
 fragment returns `"parameters": {}`. GraphQL with
-`... on UpdateParameters { updateAllowsFetchAndMerge }` currently returns
-`false` for both `30348018` and the disabled probe `30348323`. No observed
-ruleset returned `true`, so GraphQL has not been shown to distinguish a
-configured false value from a default. REST omission is not `false`.
-Unobserved enforcement is not valid. The verifier stays fail-closed.
+`... on UpdateParameters { updateAllowsFetchAndMerge }` returned `false` for
+`30348018` and the disabled probe `30348323`.
 
-A later verifier change may consume GraphQL only after the host records both
-boolean values on disposable rulesets and proves the live destination denial.
-Until then, certification needs behavioral evidence, not a readback default.
+On 27 December 2026, 04:02–04:03 UTC, the owner-authorized host created
+temporary canary ruleset `30604568` for nonexistent ref
+`refs/heads/canary/setting-269-6ff14d4f7515`, sent explicit
+`update_allows_fetch_and_merge: true` and then `false` with REST `2026-03-10`,
+and deleted only that temporary ruleset. REST write responses, ruleset GET
+and branch-rules GET omitted parameters for both writes. GraphQL returned
+`false` for both writes. The original four rulesets, destination rule and
+all 22 refs matched before and after. Request IDs for those configuration
+reads are recorded on [PR #269](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/269#issuecomment-8111435820)
+and are not denial rule-suite IDs.
+
+REST omission is not `false`. GraphQL `false` is not a distinguishable
+configured value. Unobserved enforcement is not valid. The verifier stays
+fail-closed and still requires explicit REST
+`update_allows_fetch_and_merge: false`. Any alternate proof needs a separate
+reviewed and owner-accepted design.
 
 ## Outstanding live evidence
 
@@ -77,13 +87,7 @@ certification blocker.
    integrator merge, and record the update-rule denial with both refs
    unchanged. Restore `main`, refresh evidence, and complete one
    owner-authorized App merge. Read back actor, parents, tree and final refs.
-6. On a disposable destination ruleset, write
-   `update_allows_fetch_and_merge` first `true` then `false`. Record REST
-   ruleset GET, REST branch-rules GET, GraphQL without a fragment, and
-   GraphQL `updateAllowsFetchAndMerge` for each write. Restore the original
-   destination configuration. Do not treat any omitted or empty parameter
-   object as `false`.
-7. After architecture proof, independent review and owner acceptance of any
+6. After architecture proof, independent review and owner acceptance of any
    later verifier change, seal `GitHubCanary` with `certify_github_canary`
    and issue a fresh `seal_ruleset_readback`. `required_review_denied` must
    be the numeric rule-suite ID for the failed reviewer check on the exact
