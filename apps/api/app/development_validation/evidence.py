@@ -15,6 +15,34 @@ from app.development_validation.planner import assess_validation, digest, plan_v
 from app.models.development_validation import ValidationAssessment, ValidationEvidence
 from app.models.validation_execution import ExecutionPlan, SignedReceipt
 
+# A change to either side of the protected receipt boundary invalidates prior
+# dispatch and command approvals. The stop-only watchdog remains independent.
+WORKER_VERIFICATION_SOURCES = (
+    "runtime_supervisor/supervisor.py",
+    "autonomous_worker/__main__.py",
+    "operating_worker.py",
+    "operating_sponsor.py",
+    "operational_authorization.py",
+    "remote_control/access.py",
+    "operating_source_validation.py",
+    "operating_native_commit.py",
+    "self_build/git_service.py",
+    "self_build/creation_service.py",
+    "self_build/commit_service.py",
+    "operating_development.py",
+    "operating_standing.py",
+    "development_agent/standing_start.py",
+    "development_agent/native_queue.py",
+    "source_mutation/service.py",
+    "validation_journal/service.py",
+    "operating_installation.py",
+    "installed_artifact_verifier.py",
+    "validation_journal/maintenance_entry.py",
+    "validation_journal/worker_service.py",
+    "validation_journal/worker_verification.py",
+    "validation_runner/worker_pipe.py",
+)
+
 
 def verify_plan(plan):
     # Structural reconstruction is not approval of candidate derivation inputs.
@@ -207,18 +235,16 @@ def build_execution_plan(state, **derivation):
                         "validation_journal/guest_interlock.py",
                         "validation_journal/guest_launcher.py",
                         "validation_journal/maintenance_watch.py",
-                        "validation_journal/maintenance_entry.py",
+                        *WORKER_VERIFICATION_SOURCES,
                         "validation_runner/collector.py",
                         "validation_runner/windows_credential_store.py",
                         "self_build/native_validation_state.py",
-                        "development_agent/native_queue.py",
                         "development_agent/execution.py",
                         "repositories/task_leases.py",
                         "repositories/sqlalchemy.py",
                         "main.py",
                         "development_agent/native_validation.py",
                         "models/development_native.py",
-                        "validation_journal/service.py",
                         "models/validation_journal.py",
                         "validation_runner/source_transfer.py",
                         "validation_runner/source_storage.py",

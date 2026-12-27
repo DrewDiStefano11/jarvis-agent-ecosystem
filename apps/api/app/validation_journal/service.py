@@ -30,6 +30,7 @@ from app.models.validation_journal import (
 )
 from app.models.validation_verdict import ValidationVerdict
 from app.operating_source_validation import SOURCE_DECISION, OperatingSourceValidation
+from app.operating_sponsor import native_control
 from app.validation_journal.reducer import ZERO_DIGEST, fold
 
 
@@ -119,14 +120,13 @@ class ValidationJournalService:
             return self._plan(actor, workspace_id, session)[2]
 
     def _operator(self, actor, workspace_id, session):
-        access = getattr(self.app.state, "remote_control_service", None)
-        if access is None:
+        operator_id = native_control(self.app, session, workspace_id, actor)
+        if operator_id is None:
             fail("VALIDATION_OPERATOR_UNAVAILABLE", "Authenticated operator access is required.")
-        access.access.authorize_in_session(actor, "control", session)
         row, run = self._context(actor, workspace_id, session, write=True)
         if actor.actor_id in {row.actor_id, run.agent_id}:
             fail("VALIDATION_SELF_APPROVAL_DENIED", "Executor cannot approve validation.", 403)
-        if access.access.actor_id != actor.actor_id:
+        if operator_id != actor.actor_id:
             fail("VALIDATION_OPERATOR_REQUIRED", "Use the configured operator identity.", 403)
 
     def _emit(self, session, actor, task_id, kind, payload):

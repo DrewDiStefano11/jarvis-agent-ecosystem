@@ -40,6 +40,13 @@ ROOT_ENV = "JARVIS_PROTECTED_ENROLLMENT_ROOT"
 PROFILE_ENV = "JARVIS_PROTECTED_MAINTENANCE_SHA256"
 
 
+class WorkerVerificationPins(Contract):
+    """Optional, independent enrollment. No worker-supplied launch parameters."""
+
+    launch_sha256: Digest
+    start_script_sha256: Digest | None = None
+
+
 class ProtectedRuntimeProfile(Contract):
     database: Path
     database_owner: str = Field(pattern=r"^S-1-5-(?:[0-9]+-){0,14}[0-9]+$")
@@ -50,6 +57,7 @@ class ProtectedRuntimeProfile(Contract):
     collector_id: Identifier
     receipt_key_id: Identifier
     operating_verifier_trust: InstallationTrust | None = None
+    worker_verification: WorkerVerificationPins | None = None
 
 
 class MaintenanceProfile(ProtectedRuntimeProfile):
@@ -212,15 +220,19 @@ def open_protected_runtime(profile, *, authority_check):
         yield app
 
 
+def _protected_receipt_verifier(profile):
+    key = WindowsCollectorKey()()
+    if type(key) is not bytes or len(key) != 32 or not any(key):
+        refuse()
+    return ReceiptVerifier({(profile.collector_id, profile.receipt_key_id): key})
+
+
 @contextmanager
 def _open_protected_journal(profile, *, authority_check):
     with open_protected_runtime(profile, authority_check=authority_check) as app:
-        key = WindowsCollectorKey()()
-        if type(key) is not bytes or len(key) != 32 or not any(key):
-            refuse()
         journal = configure_commit_validation(
             app,
-            receipt_verifier=ReceiptVerifier({(profile.collector_id, profile.receipt_key_id): key}),
+            receipt_verifier=_protected_receipt_verifier(profile),
         )
         authority_check()
         yield journal

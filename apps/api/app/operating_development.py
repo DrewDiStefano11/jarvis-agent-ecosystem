@@ -13,6 +13,7 @@ from app.db.session import sqlite_writer_busy
 from app.models.git_inspection import InspectRepositoryRequest
 from app.models.operational_authorization import RuntimeGrantIntent, RuntimeGrantRequest
 from app.models.workspace_creation import CreateWorkspaceRequest
+from app.operating_sponsor import workspace_sponsor
 from app.operational_authorization import DECISION_ISSUER, WORKSPACE_DECISION, deny
 from app.routine_changes import Risk, classify_proposal
 from app.self_build.policy import digest
@@ -162,7 +163,7 @@ def _bound(app, session, actor, row, use, *, original=None):
         {k: v for k, v in data.items() if k != "decision_sha256"}
     ):
         deny("STANDING_WORKSPACE_CONFLICT")
-    sponsor = app.state.agent_runtime_service.authorizer.authenticate(plan.approved_by)
+    sponsor = workspace_sponsor(app, session, row.id, approval.policy_id, plan.approved_by)
     return grant, approval, sponsor, trust.standing
 
 

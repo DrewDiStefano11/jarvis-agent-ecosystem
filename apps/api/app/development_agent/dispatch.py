@@ -14,6 +14,7 @@ from app.development_agent import request as request_builder
 from app.development_agent.context import RepositoryContextReader, refuse
 from app.development_agent.coordination import require_independent_scope
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
+from app.development_validation.evidence import WORKER_VERIFICATION_SOURCES
 from app.model_providers.contracts import ModelExecutionResponse, UsageQuality
 from app.model_providers.tool_calls import decode_model_response
 from app.model_qualification.scheduled_routing import coding_unavailable, load_qualified_coder
@@ -37,11 +38,10 @@ from app.self_improvement.backlog_repository import ImprovementBacklogRepository
 from app.self_improvement.draft_capacity import configured_review_pending_limit
 
 POLICY_SOURCE_PATHS = (
-    "operating_development.py",
-    "operating_standing.py",
     "routine_changes.py",
     "autonomous_worker/service.py",
-    "autonomous_worker/__main__.py",
+    *WORKER_VERIFICATION_SOURCES,
+    "development_validation/evidence.py",
     "self_improvement/schedule.py",
     "self_improvement/backlog_repository.py",
     "self_improvement/draft_capacity.py",
@@ -74,9 +74,7 @@ POLICY_SOURCE_PATHS = (
     "development_agent/provider.py",
     "development_agent/proposals.py",
     "development_agent/execution.py",
-    "development_agent/native_queue.py",
     "development_agent/standing_worker.py",
-    "development_agent/standing_start.py",
     "repositories/task_leases.py",
     "development_agent/native_validation.py",
     "models/development_native.py",
@@ -143,12 +141,10 @@ POLICY_SOURCE_PATHS = (
     "model_providers/tool_calls.py",
     "self_build/change_verifier.py",
     "self_build/applied_source.py",
-    "self_build/commit_service.py",
     "models/git_applied_source.py",
     "models/git_commit_authorization.py",
     "source_edit_planning/service.py",
     "source_edit_planning/projection.py",
-    "source_mutation/service.py",
     "source_change/planner.py",
     "tool_execution/filesystem.py",
 )

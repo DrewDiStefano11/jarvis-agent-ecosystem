@@ -1,0 +1,40 @@
+# Protected standing worker on Windows
+
+Use this path for a reviewed installation that needs local development through protected validation. Enrollment is explicit. Normal workers have no standing authority. The isolated launcher refuses draft publication. Keep independently enrolled publication, integration and rollout callers separate.
+
+## Trust boundaries
+
+| Process | Required evidence | Limits |
+| --- | --- | --- |
+| Limited supervisor and worker | Measured startup, one enrolled Windows user SID, Session 0, one worker slot, the exact public machine trust, an existing database and qualified local models | No controller profile, remote token, signing keys, guest credentials or elevated token |
+| Receipt service | Protected installed controller, independent live artifact reader, fixed local SYSTEM-owned pipe, enrolled worker SID, pinned process chain and existing collector credential | Checks one guard or receipt per connection. No commands, approval, signing, attachment or VM execution protocol |
+| Installation signer | Separate protected invocation of `app.operating_installation`, matching public key and current measured artifacts | Signs pending challenges after its own fresh readback |
+| Reviewer and stop authority | Independent signed task review and separate maintenance authorization | Neither role is supplied by a successful guard |
+
+Protect the controller, service definitions, interpreter, dependencies and launcher against replacement by the worker, API, candidate and stager. The SYSTEM/administrator recovery boundary is trusted. A process name or separate account alone cannot establish independent custody. Only use the service where privileged code and the release installation have been independently verified. Keep the worker out of privileged groups and never give it arbitrary host execution.
+
+## Provision in order
+
+1. Install the approved release as a regular package in the protected interpreter used for isolated launches. Include its Python sources. Editable installs, path-injection files and user site packages are unsuitable. Keep the runtime database and mutable data outside the startup trees. Migrate through the normal release procedure before enabling the worker.
+2. Verify the supervisor wrapper, scheduled task principal, approved revision and `startup_digest` using the [routine deployment procedure](routine-operation.md). The measured child command must resolve to `<python> -I -B -X utf8 -m app.operating_worker` with the API directory as its working directory. The supervisor selects this fixed command only with measured startup, an enabled worker and `installed-controller-v1` trust. The public setting cannot establish a live installation.
+3. Set the exact existing `MachineInstallationTrust` in both protected profile and worker configuration. Enroll distinct reviewer and installation public keys, an active sponsor, a different runtime actor, one repository and base, a bounded source scope, exact profiles and finite grant limits. Set `draft_publication` to null. Retain all existing policy, scheduler and lease restrictions.
+4. Add `worker_verification` to the protected profile. Its `launch_sha256` is `app.self_build.policy.digest(["jarvis-worker-launch-v1", chain])`. Derive the expected chain from independently approved launch definitions in child-first order. Each item is `[absolute_image_path, working_directory, argv_including_argv0]`. Include the Windows venv redirector between Python and the supervisor if present. Use exact Windows spelling and argument boundaries. Compare against `worker_service.launch_digest(pid)` under operator supervision. Never auto-enroll a connecting process. The command pin supplements the existing full startup measurement. It does not measure file contents.
+5. Keep `database_owner` equal to the enrolled limited account SID. Use the same canonical local SQLite file on both sides, without URI options on the worker. Verify private directory, database and profile ACLs. Pin the protected controller root with `JARVIS_PROTECTED_ENROLLMENT_ROOT` and the exact profile file hash with `JARVIS_PROTECTED_MAINTENANCE_SHA256` in the controller context only. The verifier reads the existing `Jarvis.ValidationCollector.v1` under protected custody. Never export it to the worker.
+
+### Select the enrolled profile
+
+- For scope without delegated VM authority use `controller-installation-<digest>.json` and `ProtectedRuntimeProfile`. Omit `start_script_sha256`. This grants no VM authority. A source-only decision still needs independently authorized native VM controls for any guest execution.
+- For a pre-enrolled Hyper-V scope use `controller-maintenance-<digest>.json`, `MaintenanceProfile` and `--enrolled-hyperv` on both controller commands below. Pin `worker_verification.start_script_sha256` to the approved launcher. Match the exact activation, storage, enrollment, host, VM, provisioning and PowerShell pins. An inert disk is insufficient. A gate-specific activation cannot be issued before its source has been staged and sealed. Never invent a future digest, substitute an old gate or silently downgrade a scope. See [Hyper-V operating scope](operating-hyperv-scope.md) and the [preflight contract](hyperv-activation-preflight.md).
+
+## Start and verify
+
+1. In the installation signer's protected context run `python -I -B -m app.operating_installation --check-installation`. Require an exact key and artifact match. Run its existing one-pass signer separately for pending challenges. A broker confirmation cannot satisfy a challenge.
+2. Start `python -I -B -m app.validation_journal.worker_service` in its protected controller context before starting the limited supervisor. It measures before accepting requests and refreshes in the background. Every affirmative response requires a report within the existing five-minute window, current installation evidence and a clear emergency stop. Failure, expiry, missing pins or a dropped connection denies the check.
+3. Start the approved supervisor. Confirm the isolated worker registers only after its guard succeeds. The worker strips remote access and receives no controller credentials. Existing signed standing paths recheck the enrolled sponsor's live `remote.control` permission and native task permissions in the calling transaction. Workspace checks bind the matching policy, workspace, transaction and original decision. Manual approval, revocation and operator routes still require their authenticated operator. Verify permissions again after every role or release change.
+4. Test rejection before launch, guard withdrawal during a poll and invalid receipts on an isolated copy. Confirm independent task review, signed installation readback, policy, source and gate decisions, watchdog readiness and stop settlement separately. Retain the actual evidence and verify that injection of a model response, pipe name or receipt cannot select an adapter. These checks alone do not certify a production gate.
+
+The local channel uses one message per connection, refuses remote clients, checks the connected pipe owner and exact descriptor, and requests data access without creating pipe instances. See [Microsoft's named pipe access rules](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights). A random challenge binds the acknowledgement to the exact request. The client returns only the original authenticated measurement. No general RPC, key material or deserialization of executable objects crosses this channel.
+
+## Withdrawal and recovery
+
+First close admission and account for leases, in-flight effects, stop intents and media. Keep the independent watchdog available through verified settlement. Revoke outstanding authority through the operator path. Stop the limited worker and service through their approved host controls. Restore the previously measured release, wrapper and corresponding trust configuration together. Never retry a consumed boot claim or refresh an old approval after a trust change. Reconcile from the durable journal.

@@ -141,9 +141,9 @@ class CommitPreparationService:
         return source
 
     def operator(self, actor, row, session):
-        self.git.operator(actor, row, session)
+        operator_id = self.git.operator(actor, row, session)
         self.permission(actor, row, session)
-        if self.app.state.remote_control_service.access.actor_id != actor.actor_id:
+        if operator_id != actor.actor_id:
             fail("GIT_COMMIT_OPERATOR_REQUIRED", 403)
 
     def inspection_plan(self, actor, workspace_id, body):

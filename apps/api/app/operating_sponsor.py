@@ -1,0 +1,66 @@
+"""Transaction-local sponsor evidence for the native standing fences only."""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from sqlalchemy.orm import SessionTransaction
+
+from app.agent_runtime.authorization import RuntimeActorContext
+from app.db.models import AuditEventRow, DevelopmentWorkspaceRow
+from app.operational_authorization import DECISION_ISSUER, WORKSPACE_DECISION, deny
+
+
+@dataclass(frozen=True)
+class _WorkspaceSponsor(RuntimeActorContext):
+    transaction: SessionTransaction
+    workspace_id: str
+    policy_id: str
+
+
+def workspace_sponsor(app, session, workspace_id, policy_id, sponsor_id):
+    actor = app.state.agent_runtime_service.authorizer.authenticate(sponsor_id)
+    if getattr(app.state, "remote_control_service", None) is not None:
+        return actor
+    transaction = session.get_transaction()
+    if transaction is None:
+        deny("OPERATING_POLICY_OPERATOR_REQUIRED")
+    return _WorkspaceSponsor(actor.actor_id, actor.stable_key, transaction, workspace_id, policy_id)
+
+
+def native_control(app, session, workspace_id, actor):
+    """Return the independently configured identity after checking live control RBAC.
+
+    A plain actor (including a persisted operator ID) can never select worker authority.
+    Reconstruct the signed standing scope in the calling fence's own transaction.
+    """
+    remote = getattr(app.state, "remote_control_service", None)
+    if remote is not None:
+        remote.access.authorize_in_session(actor, "control", session)
+        return remote.access.actor_id
+    if type(actor) is not _WorkspaceSponsor:
+        return None
+    if (
+        actor.workspace_id != workspace_id
+        or actor.transaction is not session.get_transaction()
+        or not actor.transaction.is_active
+    ):
+        deny("OPERATING_POLICY_OPERATOR_REQUIRED")
+    auth = app.state.operating_authorization
+    approval, trust = auth.current(session, actor.policy_id, datetime.now(UTC))
+    row = session.get(DevelopmentWorkspaceRow, workspace_id)
+    origin = session.get(AuditEventRow, row.approval_id) if row else None
+    if (
+        approval.policy.standing_evidence_sha256 is None
+        or approval.approved_by != actor.actor_id
+        or origin is None
+        or origin.actor != DECISION_ISSUER
+        or origin.event_type != WORKSPACE_DECISION
+        or origin.event_session_id != auth.system(session).event_session_id
+        or origin.task_id != row.task_id
+        or origin.payload["payload"].get("policy_id") != approval.policy_id
+        or row.task_id != approval.policy.task_id
+        or row.actor_id != trust.standing.runtime_actor_id
+        or row.repository_id != approval.policy.repository_id
+    ):
+        deny("OPERATING_POLICY_OPERATOR_REQUIRED")
+    return trust.standing.sponsor_id

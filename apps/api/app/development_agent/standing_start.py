@@ -68,7 +68,7 @@ def _eligible(worker, actor, worker_id, trust, task_id, session):
     ):
         deny("STANDING_BASE_CHANGED")
     sponsor = runtime.authorizer.authenticate(scope.sponsor_id)
-    auth.operator(sponsor, session)
+    auth.standing_sponsor(sponsor, session)
     workspace.authorize(sponsor, task_id, session, write=True)
     workspace.authorize(actor, task_id, session, write=True)
     state.result_review_service.authorize(actor.actor_id, task.parent_task_id, session=session)

@@ -110,6 +110,31 @@ class OperatingAuthorization:
             deny("OPERATING_POLICY_OPERATOR_REQUIRED")
         remote.access.authorize_in_session(actor, "control", session)
 
+    def standing_sponsor(self, actor, session):
+        """Recheck the enrolled sponsor. Never authenticate an operator in the worker."""
+        state = self.app.state
+        if getattr(state, "remote_control_service", None) is not None:
+            return self.operator(actor, session)
+        from app.remote_control.access import check_in_session
+
+        trust = self.require_installation()
+        token = state.settings.remote_operator_token
+        if (
+            type(trust) is not MachineInstallationTrust
+            or not callable(getattr(state, "standing_worker_guard", None))
+            or trust.standing.draft_publication is not None
+            or trust.standing.runtime_actor_id != state.settings.autonomous_worker_actor_id
+            or actor.actor_id != trust.standing.sponsor_id
+            or actor.actor_id == trust.standing.runtime_actor_id
+            or state.settings.remote_control_enabled
+            or (token is not None and token.get_secret_value())
+        ):
+            deny("OPERATING_POLICY_OPERATOR_REQUIRED")
+        self.system(session)
+        check_in_session(
+            state.identity_service, trust.standing.sponsor_id, actor, "control", session
+        )
+
     def emit(self, session, kind, task_id, actor_id, payload, *, allow_stop=False):
         state = self.system(session, allow_stop=allow_stop)
         self.leases._add_event(
@@ -198,7 +223,10 @@ class OperatingAuthorization:
         operator = self.app.state.agent_runtime_service.authorizer.authenticate(
             approval.approved_by
         )
-        self.operator(operator, session)
+        if policy.standing_evidence_sha256 is None:
+            self.operator(operator, session)
+        else:
+            self.standing_sponsor(operator, session)
         self.app.state.self_build_workspace_service.authorize(
             operator, policy.task_id, session, write=True
         )

@@ -16,6 +16,7 @@ from app.models.git_inspection import (
     RepositoryObservation,
 )
 from app.operating_development import decision_sponsor
+from app.operating_sponsor import native_control
 from app.runtime_supervisor import windows_job as job_module
 from app.self_build import git_image as image_module
 from app.self_build import git_namespace_watch as namespace_watch_module
@@ -105,10 +106,9 @@ class GitInspectionService:
             return self.plan_in_session(actor, workspace_id, session)[1]
 
     def operator(self, actor, row, session):
-        access = getattr(self.app.state, "remote_control_service", None)
-        if access is None:
+        operator_id = native_control(self.app, session, row.id, actor)
+        if operator_id is None:
             self.fail("SELF_BUILD_APPROVAL_UNAVAILABLE", "Configure authenticated operator access.")
-        access.access.authorize_in_session(actor, "control", session)
         self.workspace.authorize(actor, row.task_id, session, write=True)
         self.permission(actor, row.task_id, session)
         run = self.repository.runtime(session, row.runtime_run_id)
@@ -118,6 +118,7 @@ class GitInspectionService:
                 "The implementation actor cannot approve repository inspection.",
                 403,
             )
+        return operator_id
 
     def event(self, session, row, actor, event_type, payload):
         self.repository.leases._add_event(

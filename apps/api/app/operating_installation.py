@@ -34,6 +34,7 @@ from app.validation_journal.maintenance_entry import (
     ADMINISTRATORS,
     PROFILE_ENV,
     ROOT_ENV,
+    ProtectedRuntimeProfile,
     _configured_profile,
     open_protected_controller,
     open_protected_runtime,
@@ -109,6 +110,7 @@ class InstalledController:
     root: Path
     trust: MachineInstallationTrust
     guard: Callable
+    profile: ProtectedRuntimeProfile | None = None
 
     def measure(self):
         self.guard()
@@ -178,7 +180,7 @@ def installed_controller(*, privileged=False):
             deny("INSTALLATION_TRUST_CHANGED")
         try:
             guard()
-            yield InstalledController(app, root, trust, guard)
+            yield InstalledController(app, root, trust, guard, profile)
         finally:
             active = False
 

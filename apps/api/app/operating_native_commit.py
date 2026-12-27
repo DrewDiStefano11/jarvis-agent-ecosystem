@@ -10,6 +10,7 @@ from app.models.operational_authorization import (
     RuntimeGrantIntent,
 )
 from app.operating_source_validation import require_source_scope
+from app.operating_sponsor import workspace_sponsor
 from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny, policy_issuer
 from app.self_build.policy import digest
 
@@ -81,8 +82,10 @@ def history(session, event, row, plan, command_id):
     return decision
 
 
-def _sponsor(service, session, row, approved_by):
-    actor = service.preparation.runtime.authorizer.authenticate(approved_by)
+def _sponsor(service, session, row, decision):
+    actor = workspace_sponsor(
+        service.app, session, row.id, decision.policy_id, decision.approved_by
+    )
     service.preparation.operator(actor, row, session)
     service.permission(actor, row, session)
 
@@ -96,7 +99,7 @@ def require_live(service, session, event, actor, row, plan, request):
         or not decision.issued_at <= now < decision.expires_at
     ):
         deny("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN")
-    _sponsor(service, session, row, decision.approved_by)
+    _sponsor(service, session, row, decision)
     scope = RuntimeGrantIntent(
         policy_id=decision.policy_id,
         receipt_id=decision.receipt_id,
@@ -131,7 +134,7 @@ def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None)
                 )
             now = datetime.now(UTC)
             approved, _ = authorization.current(session, request.policy_id, now)
-            _sponsor(service, session, row, approved.approved_by)
+            _sponsor(service, session, row, approved)
             if (
                 row.runtime_run_id != request.runtime_run_id
                 or attempt != plan.preparation.plan.proposal.lineage.attempt_id
