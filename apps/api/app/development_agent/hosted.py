@@ -97,6 +97,7 @@ def build_verified_router(settings, existing, application_settings, standing_rou
         free_capacity=original.free_capacity,
         configuration_guard=original.configuration_guard,
         groq_capacity=original.groq_capacity,
+        groq_low_reasoning=original.groq_low_reasoning,
         quota_observer=original.quota_observer,
     )
     return ModelRouter(
