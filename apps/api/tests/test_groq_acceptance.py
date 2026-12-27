@@ -927,3 +927,69 @@ async def test_renewal_applies_updated_account_limits_to_the_retained_ledger(
     with pytest.raises(RateBlocked) as blocked:
         store.reserve(grant, "vendor/model", "over-renewed-rpm", 100)
     assert "rpm" in blocked.value.dimensions
+
+
+async def test_renewal_keeps_settlements_made_while_dispatch_is_started(acceptance, monkeypatch):
+    import asyncio
+
+    from app.model_providers.groq_rate_limits import RateBlocked
+    from app.models.groq_capacity import GroqRateState
+    from app.provider_configuration.groq_capacity import GroqCapacityStore
+    from app.provider_configuration.groq_repository import GroqRateStateRow, rate_scope
+
+    app, actor, service, view = acceptance
+    succeeded = await _succeed(service, actor, view)
+    later = succeeded.plan.expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(service.repository, "now", lambda: later)
+    monkeypatch.setattr("app.identity.service.now", lambda: later)
+    grant = _renewal_grant(view, later)
+    store = GroqCapacityStore(app)
+    monkeypatch.setattr(store.repository, "now", lambda: later)
+    store.reserve(grant, "vendor/model", "inflight-complete", 100)
+    store.reserve(grant, "vendor/model", "inflight-reject", 100)
+    store.reserve(grant, "vendor/model", "inflight-uncertain", 100)
+    store.reserve(grant, "vendor/model", "inflight-cooldown", 100)
+    renewed = _prepare_again(service, actor, view)
+    service.approve(actor, renewed.id, renewed.plan_hash)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(request):
+        entered.set()
+        await release.wait()
+        return _acceptance_response(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(held)) as client:
+        pending = asyncio.create_task(
+            service.execute(actor, renewed.id, renewed.plan_hash, client=client)
+        )
+        await asyncio.wait_for(entered.wait(), 5)
+        assert service.get(actor, renewed.id).status == "dispatch_started"
+        with pytest.raises(RateBlocked) as blocked:
+            store.reserve(grant, "vendor/model", "blocked-during-dispatch", 100)
+        assert blocked.value.dimensions == ("acceptance_required",)
+        headers = {
+            "x-ratelimit-limit-requests": "1000",
+            "x-ratelimit-remaining-requests": "990",
+            "x-ratelimit-reset-requests": "1m",
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "7800",
+            "x-ratelimit-reset-tokens": "1s",
+        }
+        store.complete(grant, "vendor/model", "inflight-complete", 20, headers)
+        store.rejected(grant, "vendor/model", "inflight-reject", {})
+        store.uncertain(grant, "vendor/model", "inflight-uncertain")
+        store.rejected(grant, "vendor/model", "inflight-cooldown", {"retry-after": "30"})
+        release.set()
+        result = await pending
+    assert result.status == "succeeded"
+    scope = rate_scope(view.plan.evidence.account_id, view.plan.evidence.model)
+    with service.repository.sessions() as session:
+        after = GroqRateState.model_validate(session.get(GroqRateStateRow, scope).payload)
+    assert after.reservations["inflight-complete"].status == "completed"
+    assert after.reservations["inflight-reject"].status == "rejected"
+    assert after.reservations["inflight-uncertain"].status == "uncertain"
+    assert after.reservations["inflight-cooldown"].status == "rejected"
+    assert after.reservations[renewed.plan_hash].status == "completed"
+    assert after.unknown_provider_capacity
+    assert after.blocked_until == later + timedelta(seconds=30)
+    assert not result.initialized_capacity

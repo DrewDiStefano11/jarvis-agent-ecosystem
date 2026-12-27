@@ -23,6 +23,7 @@ from app.model_providers.groq_rate_limits import (
     parse_headers,
     rejected,
     reserve,
+    uncertain,
 )
 from app.models.ai_capacity import GROQ_ONBOARDING_ACCOUNT
 from app.models.groq_acceptance import (
@@ -489,6 +490,7 @@ class GroqAcceptanceService:
         initialized = False
         quota_observation = None
         measurement = None
+        settlement = ("uncertain", None, None)
         try:
             async with asyncio.timeout(30):
                 with self.repository.sessions() as session:
@@ -515,9 +517,10 @@ class GroqAcceptanceService:
                         raw.extend(chunk)
                     latency_ms = round((perf_counter() - request_started) * 1000)
                     if response.status_code == 429:
-                        state = rejected(state, reservation_id, observed, response.headers)
+                        settlement = ("rejected", observed, response.headers)
                         outcome, code = "failed", "provider_429"
                     elif response.status_code != 200:
+                        settlement = None
                         outcome, code = "failed", "provider_rejected"
                     else:
                         body = json.loads(raw)
@@ -557,7 +560,7 @@ class GroqAcceptanceService:
                             quota_observation = headers
                         except ValueError:
                             headers = None
-                        state = complete(state, reservation_id, observed, numbers[2], headers)
+                        settlement = ("complete", observed, (numbers[2], headers))
                         measurement = GroqSmokeMeasurement(
                             observed_at=observed,
                             latency_ms=latency_ms,
@@ -565,29 +568,19 @@ class GroqAcceptanceService:
                             output_tokens=numbers[1],
                             response={"ok": answer[0][1]},
                         )
-                        initialized = not state.unknown_provider_capacity
-                        outcome, code = (
-                            "succeeded",
-                            "acceptance_ok" if initialized else "quota_headers_missing_or_invalid",
-                        )
+                        outcome, code = "succeeded", "acceptance_ok"
         except DomainError:
+            settlement = None
             outcome, code = "failed", "authority_revoked_before_send"
         except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+            settlement = None
             outcome, code = "failed", "provider_response_invalid"
         except (httpx.HTTPError, TimeoutError, OSError):
+            settlement = ("uncertain", None, None)
             outcome, code = "uncertain", "outcome_unknown"
         finally:
             if owned:
                 await client.aclose()
-        result = started.model_copy(
-            update={
-                "status": outcome,
-                "result_code": code,
-                "initialized_capacity": initialized,
-                "quota_observation": quota_observation,
-                "smoke_measurement": measurement,
-            }
-        )
         with self.app.state.task_leases._write() as session:
             row, current = self.repository.acceptance(session, identifier)
             if current.status != "dispatch_started" or current.plan_hash != expected_hash:
@@ -596,7 +589,41 @@ class GroqAcceptanceService:
                     "Acceptance outcome cannot replace different authority.",
                     409,
                 )
-            rate, _ = self.repository.rate(session, row.scope_key)
+            # Reload so a concurrent settlement is not replaced by the pre-HTTP snapshot.
+            rate, state = self.repository.rate(session, row.scope_key)
+            now = self.repository.now()
+            try:
+                if settlement is not None and settlement[0] == "complete":
+                    actual_tokens, headers = settlement[2]
+                    state = complete(
+                        state,
+                        reservation_id,
+                        now,
+                        actual_tokens,
+                        headers,
+                        observed_at=settlement[1],
+                    )
+                    initialized = not state.unknown_provider_capacity
+                    if not initialized:
+                        code = "quota_headers_missing_or_invalid"
+                elif settlement is not None and settlement[0] == "rejected":
+                    state = rejected(state, reservation_id, settlement[1], settlement[2])
+                elif settlement is not None and settlement[0] == "uncertain":
+                    state = uncertain(state, reservation_id, now)
+            except (RateBlocked, ValueError, KeyError):
+                rate, state = self.repository.rate(session, row.scope_key)
+                initialized = False
+                if outcome == "succeeded":
+                    outcome, code = "failed", "provider_response_invalid"
+            result = started.model_copy(
+                update={
+                    "status": outcome,
+                    "result_code": code,
+                    "initialized_capacity": initialized,
+                    "quota_observation": quota_observation,
+                    "smoke_measurement": measurement,
+                }
+            )
             self.repository.write(session, rate, state, "rate", actor.actor_id)
             self.repository.write(session, row, result, "acceptance", actor.actor_id)
             if initialized and self.configuration.credential_vault is None:
