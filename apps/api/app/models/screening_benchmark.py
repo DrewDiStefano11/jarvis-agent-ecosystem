@@ -18,17 +18,32 @@ from app.models.ai_capacity import (
     TyphoonManualAllowance,
 )
 
-ScreeningCategory = Literal["coding", "debugging", "reasoning", "planning", "instruction_following"]
+ScreeningCategory = Literal[
+    "coding", "debugging", "reasoning", "planning", "instruction_following", "trust_boundary"
+]
 Difficulty = Literal["easy", "intermediate", "difficult"]
 FixtureModel = Literal["reference-fixture", "mixed-fixture", "format-fixture"]
-CATEGORIES = ("coding", "debugging", "reasoning", "planning", "instruction_following")
+CATEGORIES = (
+    "coding",
+    "debugging",
+    "reasoning",
+    "planning",
+    "instruction_following",
+    "trust_boundary",
+)
 DATASET_VERSION = "jarvis-screening/1"
+LIVE_SCREENING_DATASET = "jarvis-screening/2"
+LEGACY_LIVE_SCREENING_REQUESTS = 5
+LIVE_SCREENING_REQUESTS = 6
 GEMINI_JSON_DIAGNOSTIC = "jarvis-gemini-json-diagnostic/1"
 GEMINI_JSON_DIAGNOSTIC_MODEL = "gemini-3.5-flash-lite"
 GROQ_REASONING_DIAGNOSTIC = "jarvis-groq-low-reasoning/1"
 GROQ_REASONING_DIAGNOSTIC_MODEL = "openai/gpt-oss-120b"
 LiveDatasetVersion = Literal[
-    "jarvis-screening/1", "jarvis-gemini-json-diagnostic/1", "jarvis-groq-low-reasoning/1"
+    "jarvis-screening/1",
+    "jarvis-screening/2",
+    "jarvis-gemini-json-diagnostic/1",
+    "jarvis-groq-low-reasoning/1",
 ]
 LIVE_DIAGNOSTICS = {
     GEMINI_JSON_DIAGNOSTIC: ("gemini", GEMINI_JSON_DIAGNOSTIC_MODEL, 2),
@@ -46,11 +61,11 @@ class ScreeningConfig(BaseModel):
         default=("reference-fixture", "mixed-fixture"), min_length=2, max_length=2
     )
     categories: tuple[ScreeningCategory, ...] = Field(
-        default=CATEGORIES, min_length=1, max_length=5
+        default=CATEGORIES, min_length=1, max_length=6
     )
     difficulty: Difficulty | None = None
     repetitions: int = Field(default=1, ge=1, le=3, strict=True)
-    maximum_attempts: int = Field(default=30, ge=2, le=30, strict=True)
+    maximum_attempts: int = Field(default=36, ge=2, le=36, strict=True)
     paid_ceiling_usd: Literal[0] = 0
 
     @model_validator(mode="after")
@@ -151,7 +166,7 @@ class _PrepareIsolatedTest(BaseModel):
 
 
 class PrepareLiveScreening(_PrepareIsolatedTest):
-    dataset_version: LiveDatasetVersion = DATASET_VERSION
+    dataset_version: LiveDatasetVersion = LIVE_SCREENING_DATASET
 
 
 class LiveScreeningPlan(BaseModel):
@@ -162,19 +177,24 @@ class LiveScreeningPlan(BaseModel):
     model: str
     endpoint: str
     expires_at: AwareDatetime
-    dataset_version: LiveDatasetVersion = DATASET_VERSION
+    dataset_version: LiveDatasetVersion = LIVE_SCREENING_DATASET
     scoring_version: Literal["deterministic/1", "deterministic/2"] = LIVE_SCORER_VERSION
-    maximum_requests: Literal[1, 2, 5] = 5
+    maximum_requests: Literal[1, 2, 5, 6] = 6
     maximum_output_tokens_per_request: Literal[256] = 256
     timeout_seconds_per_request: ScreeningTimeoutSeconds = 5
     paid_ceiling_usd: Literal[0] = 0
     concurrency: Literal[1] = 1
-    requests: list[dict] = Field(min_length=1, max_length=5)
+    requests: list[dict] = Field(min_length=1, max_length=6)
 
     @model_validator(mode="after")
     def match_dataset_bounds(self):
         diagnostic = LIVE_DIAGNOSTICS.get(self.dataset_version)
-        expected_requests = diagnostic[2] if diagnostic else 5
+        if diagnostic:
+            expected_requests = diagnostic[2]
+        elif self.dataset_version == DATASET_VERSION:
+            expected_requests = LEGACY_LIVE_SCREENING_REQUESTS
+        else:
+            expected_requests = LIVE_SCREENING_REQUESTS
         if self.maximum_requests != expected_requests or len(self.requests) != expected_requests:
             raise ValueError("The request count must match the selected dataset.")
         if diagnostic and (self.integration, self.model) != diagnostic[:2]:

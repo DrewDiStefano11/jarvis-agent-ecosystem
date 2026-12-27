@@ -92,12 +92,16 @@ def local_development_router_enabled(settings, router):
     )
 
 
-def build_development_router(settings, local_router, application_settings=None):
+def build_development_router(
+    settings, local_router, application_settings=None, standing_routes=None
+):
     """Create a separate bounded route; generic paid/subscription routes stay disabled."""
     if settings.provider == "verified":
         from app.development_agent.hosted import build_verified_router
 
-        return build_verified_router(settings, local_router, application_settings)
+        return build_verified_router(
+            settings, local_router, application_settings, standing_routes=standing_routes
+        )
     if (
         not settings.enabled
         or settings.provider != "local"
@@ -126,6 +130,22 @@ def build_development_router(settings, local_router, application_settings=None):
         RetryExecutor(RetryPolicy(maximum_attempts=1)),
         capacity=local_router.capacity,
     )
+
+
+def refresh_development_router(app):
+    """Rebuild the bounded development route from the current qualified registry."""
+    settings = app.state.development_provider_settings
+    router = build_development_router(
+        settings,
+        app.state.model_router,
+        app.state.settings,
+        standing_routes=getattr(app.state, "standing_routes", None),
+    )
+    app.state.development_model_router = router
+    executor = getattr(app.state, "development_executor", None)
+    if executor is not None:
+        executor.router = router
+    return router
 
 
 def development_router_enabled(settings, router, application_settings=None):

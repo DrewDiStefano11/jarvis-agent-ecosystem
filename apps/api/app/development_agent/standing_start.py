@@ -35,7 +35,11 @@ def _eligible(worker, actor, worker_id, trust, task_id, session):
     if (
         admission_closed(session)
         or not worker.settings.worker_enabled
-        or worker.settings.provider != "local"
+        or worker.settings.provider not in {"local", "verified"}
+        or (
+            worker.settings.provider == "verified"
+            and (not settings.verified_cloud_execution_allowed or not scope.remote_coding_bindings)
+        )
         or not settings.autonomous_worker_enabled
         or not installed_execution_allowed(settings)
         or not policy.queue_planning

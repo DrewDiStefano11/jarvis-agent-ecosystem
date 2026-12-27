@@ -1951,3 +1951,95 @@ async def test_coding_profile_pool_shares_manifest_lookup_across_duplicate_pins(
         (pins["current_best"], "coder-a"),
         (pins["backup"], "coder-b"),
     ]
+
+
+def test_remote_planner_selection_is_explicit_and_exclusive():
+    from pydantic import ValidationError
+
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+
+    policy = ImprovementSchedulePolicy(
+        remote_planner_provider="gemini",
+        remote_planner_model="gemini-fixture",
+        remote_planner_binding_sha256="a" * 64,
+        remote_context_authorized=True,
+    )
+    dumped = policy.model_dump(mode="json")
+    assert dumped["remote_planner_provider"] == "gemini"
+    assert "remote_planner_provider" not in ImprovementSchedulePolicy().model_dump(mode="json")
+    with pytest.raises(ValidationError):
+        ImprovementSchedulePolicy(remote_planner_provider="gemini")
+    with pytest.raises(ValidationError):
+        ImprovementSchedulePolicy(
+            planner_profile_sha256="b" * 64,
+            remote_planner_provider="gemini",
+            remote_planner_model="gemini-fixture",
+            remote_planner_binding_sha256="a" * 64,
+        )
+    with pytest.raises(ValidationError):
+        ImprovementSchedulePolicy(remote_context_authorized=True)
+
+
+def test_remote_planning_context_rejects_local_only_sources():
+    from types import SimpleNamespace
+
+    from app.core.errors import DomainError
+    from app.model_qualification.scheduled_routing import require_remote_planning_context
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+
+    policy = ImprovementSchedulePolicy(
+        remote_planner_provider="gemini",
+        remote_planner_model="gemini-fixture",
+        remote_planner_binding_sha256="a" * 64,
+        remote_context_authorized=True,
+    )
+    allowed = SimpleNamespace(
+        status="completed",
+        reviewedArtifactReferences=[],
+        researchReferences=[],
+        manifest=SimpleNamespace(includedSources=[SimpleNamespace(sourceType="task_request")]),
+        report=SimpleNamespace(redactionCount=0),
+    )
+    assert require_remote_planning_context(allowed, policy) is allowed
+    denied = SimpleNamespace(
+        status="completed",
+        reviewedArtifactReferences=[],
+        researchReferences=[],
+        manifest=SimpleNamespace(includedSources=[SimpleNamespace(sourceType="repository_file")]),
+        report=SimpleNamespace(redactionCount=1),
+    )
+    with pytest.raises(DomainError) as error:
+        require_remote_planning_context(denied, policy)
+    assert error.value.code == "SCHEDULED_PLANNING_UNAVAILABLE"
+    unauthorized = policy.model_copy(update={"remote_context_authorized": False})
+    with pytest.raises(DomainError):
+        require_remote_planning_context(allowed, unauthorized)
+
+
+def test_planner_and_coder_execution_modes_are_independently_selectable():
+    from app.development_agent.config import DevelopmentProviderSettings
+    from app.models.improvement_schedule import ImprovementSchedulePolicy
+
+    local_planner = ImprovementSchedulePolicy(planner_profile_sha256="a" * 64)
+    remote_planner = ImprovementSchedulePolicy(
+        remote_planner_provider="gemini",
+        remote_planner_model="vendor/planner:free",
+        remote_planner_binding_sha256="b" * 64,
+        remote_context_authorized=True,
+    )
+    local_coder = DevelopmentProviderSettings(
+        enabled=True, provider="local", model="coder", local_provider="ollama"
+    )
+    remote_coder = DevelopmentProviderSettings(
+        enabled=True,
+        provider="verified",
+        model="vendor/coder:free",
+        hosted_provider="gemini",
+    )
+    assert local_planner.remote_planner_binding_sha256 is None
+    assert remote_planner.planner_profile_sha256 is None
+    assert local_coder.provider == "local" and remote_coder.provider == "verified"
+    # Mixed pairs remain independently configurable.
+    assert local_planner.queue_planning is False
+    assert remote_coder.hosted_provider == "gemini"
+    assert local_coder.coding_profile_pool == ()

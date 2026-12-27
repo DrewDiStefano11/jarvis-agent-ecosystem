@@ -25,6 +25,7 @@ class DevelopmentLimits(Contract):
     local_endpoint: str | None = Field(default=None, min_length=1, max_length=300, repr=False)
     hosted_route_digest: Digest | None = None
     coding_profile_sha256: Digest | None = None
+    coding_qualification_sha256: Digest | None = None
     completion_criteria: tuple[str, ...] = Field(min_length=1, max_length=16, repr=False)
     maximum_dispatches: int = Field(default=2, ge=1, le=8, strict=True)
     maximum_reserved_output_tokens: int = Field(default=8192, ge=1, le=131072, strict=True)
@@ -72,6 +73,8 @@ class DevelopmentLimits(Contract):
             value.pop("hosted_route_digest", None)
         if self.coding_profile_sha256 is None:
             value.pop("coding_profile_sha256", None)
+        if self.coding_qualification_sha256 is None:
+            value.pop("coding_qualification_sha256", None)
         if not self.queued_for_worker:
             value.pop("queued_for_worker", None)
         return value
@@ -85,6 +88,10 @@ class DevelopmentLimits(Contract):
                 and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", self.model)
             )
             or (self.local_endpoint is not None and self.hosted_route_digest is not None)
+            or (
+                self.coding_qualification_sha256 is not None
+                and (self.hosted_route_digest is None or self.coding_profile_sha256 is not None)
+            )
             or any(not text.strip() for text in self.completion_criteria)
             or len("\n".join(self.completion_criteria)) > 2000
         ):

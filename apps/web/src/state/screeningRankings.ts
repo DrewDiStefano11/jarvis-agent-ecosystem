@@ -8,7 +8,7 @@ type Metric = Category | 'overall' | 'response_rate' | 'speed'
 export const screeningRubricVersion = 'jarvis-role-screening/1'
 export const screeningMetricLabels: Record<Metric, string> = {
   planning: 'Planning', reasoning: 'Reasoning', coding: 'Coding', debugging: 'Debugging',
-  instruction_following: 'Instruction following', code_review: 'Code review',
+  instruction_following: 'Instruction following', trust_boundary: 'Trust boundary', code_review: 'Code review',
   long_context: 'Long-context comprehension', agentic_development: 'Agentic development',
   overall: 'Overall quality', response_rate: 'Response rate', speed: 'Response speed',
 }

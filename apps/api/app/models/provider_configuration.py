@@ -25,7 +25,13 @@ TextCapability = Literal[
     "chat", "text_generation", "code_generation", "code_editing", "reasoning", "structured_output"
 ]
 ScreenedRole = Literal[
-    "planning", "coding", "reasoning", "reviewing", "classification", "structured_output"
+    "planning",
+    "coding",
+    "reasoning",
+    "reviewing",
+    "classification",
+    "structured_output",
+    "trust_boundary",
 ]
 _SCREENED_ROLES: tuple[tuple[ScreenedRole, str], ...] = (
     ("planning", "planning"),
@@ -367,6 +373,8 @@ class ProviderLiveTestView(BaseModel):
             return []
         checks = self.qualification_checks
         roles = [role for role, check in _SCREENED_ROLES if checks.get(check) == "ok"]
+        if checks.get("trust_boundary") == "ok":
+            roles.append("trust_boundary")
         if checks.get("instruction_following") == "ok" and (
             self.instruction_response_bare_json
             or (

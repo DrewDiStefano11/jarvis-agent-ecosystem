@@ -1,4 +1,4 @@
-export const screeningCategories = ['coding', 'debugging', 'reasoning', 'planning', 'instruction_following'] as const
+export const screeningCategories = ['coding', 'debugging', 'reasoning', 'planning', 'instruction_following', 'trust_boundary'] as const
 export const screeningModels = ['reference-fixture', 'mixed-fixture', 'format-fixture'] as const
 export const screeningDifficulties = ['easy', 'intermediate', 'difficult'] as const
 
@@ -99,7 +99,7 @@ export interface LiveScreeningApprovalProposal {
   plan_hash: string
 }
 
-export const liveScreeningDataset = 'jarvis-screening/1'
+export const liveScreeningDataset = 'jarvis-screening/2'
 export const geminiJsonDiagnosticDataset = 'jarvis-gemini-json-diagnostic/1'
 export const geminiJsonDiagnosticModel = 'gemini-3.5-flash-lite'
 export const groqReasoningDiagnosticDataset = 'jarvis-groq-low-reasoning/1'
