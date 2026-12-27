@@ -1,6 +1,7 @@
 """Host-owner authorization for bounded text workloads on screened routes."""
 
 from hashlib import sha256
+from typing import NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import or_, select
@@ -35,6 +36,18 @@ _ROLE_CAPABILITIES = {
     "coding": "code_generation",
     "reviewing": "code_editing",
     "reasoning": "reasoning",
+    "structured_output": "structured_output",
+}
+_GRANT_CAPABILITIES = _TEXT_CAPABILITIES.union(_ROLE_CAPABILITIES.values())
+# Autonomous planning and coding need structured JSON plus the matching screen.
+# A chat pass, isolated benchmark or manual allowance cannot satisfy these gates.
+AUTONOMOUS_ROLE_GRANTS = {
+    "planning": frozenset({"chat", "structured_output"}),
+    "coding": frozenset({"code_generation", "structured_output"}),
+}
+AUTONOMOUS_ROLE_SCREENS = {
+    "planning": frozenset({"planning", "structured_output"}),
+    "coding": frozenset({"coding", "structured_output"}),
 }
 QUALIFICATION_SUPPORTED = SUPPORTED | {
     "aihubmix",
@@ -71,7 +84,7 @@ def approved_grants(settings):
         and grant.integration in SUPPORTED
         and len(grant.models) == 1
         and "chat" in grant.capabilities
-        and grant.capabilities <= _TEXT_CAPABILITIES.union(_ROLE_CAPABILITIES.values())
+        and grant.capabilities <= _GRANT_CAPABILITIES
         and (grant.integration != "groq" or grant.models == {GROQ_REASONING_DIAGNOSTIC_MODEL})
         and (grant.integration != "openrouter" or settings.model_qualified_openrouter_byok_disabled)
         and (
@@ -116,6 +129,55 @@ def fingerprint(grant):
     )
 
 
+def measured_capabilities(outcome):
+    capabilities = set(_TEXT_CAPABILITIES)
+    for role in outcome.screened_roles:
+        mapped = _ROLE_CAPABILITIES.get(role)
+        if mapped is not None:
+            capabilities.add(mapped)
+        if role == "planning":
+            capabilities.add("chat")
+    return capabilities
+
+
+def role_binding_digest(role, grant, binding):
+    """Non-secret identifier for one exact autonomous remote role qualification."""
+    return digest(
+        {
+            "role": role,
+            "provider": grant.provider,
+            "integration": grant.integration,
+            "account_id": grant.account_id,
+            "model": binding.model,
+            "route_authority": fingerprint(grant),
+            "profile_revision": binding.revision,
+            "profile_digest": binding.profile_digest,
+            "qualification_event_id": binding.event_id,
+            "screened_roles": sorted(binding.screened_roles),
+            "capabilities": sorted(grant.capabilities),
+        }
+    )
+
+
+def autonomous_role_ready(role, grant, binding):
+    required_grant = AUTONOMOUS_ROLE_GRANTS.get(role)
+    required_screens = AUTONOMOUS_ROLE_SCREENS.get(role)
+    if required_grant is None or required_screens is None or binding is None:
+        return False
+    advertised = frozenset(
+        item.value if hasattr(item, "value") else item for item in binding.capabilities
+    )
+    return (
+        required_grant <= grant.capabilities
+        and required_screens <= binding.screened_roles
+        and required_grant <= advertised
+        and grant.nonbillable is True
+        and grant.billing_enabled is False
+        and grant.automatic_recharge is False
+        and grant.credit_consumption is False
+    )
+
+
 def make_adapter(state, grant, key, guard, *, screening=False, timeout=8, capabilities=None):
     return OpenAICompatibleProvider(
         name=grant.provider,
@@ -142,6 +204,16 @@ def make_adapter(state, grant, key, guard, *, screening=False, timeout=8, capabi
         screening_json_object=screening and grant.integration in {"gemini", "cohere"},
         quota_observer=getattr(state, "provider_quota_observer", None),
     )
+
+
+class StandingBinding(NamedTuple):
+    profile_digest: str
+    key: object
+    capabilities: frozenset
+    screened_roles: frozenset
+    revision: int
+    event_id: str
+    model: str
 
 
 class StandingRoutes:
@@ -205,16 +277,20 @@ class StandingRoutes:
         ):
             return None
         outcome = ProviderLiveTestView.model_validate(evidence.get("qualificationResult"))
-        capabilities = _TEXT_CAPABILITIES | {
-            _ROLE_CAPABILITIES[role]
-            for role in outcome.screened_roles
-            if role in _ROLE_CAPABILITIES
-        }
+        capabilities = measured_capabilities(outcome)
         self.service.require_account_evidence(grant, model)
         key = self.service.open_credential(row, profile)
         if sha256(key.get_secret_value().encode()).hexdigest() != grant.credential_fingerprint:
             return None
-        return row.private_digest, key, frozenset(grant.capabilities & capabilities)
+        return StandingBinding(
+            profile_digest=row.private_digest,
+            key=key,
+            capabilities=frozenset(grant.capabilities & capabilities),
+            screened_roles=frozenset(outcome.screened_roles),
+            revision=row.revision,
+            event_id=event.id,
+            model=model,
+        )
 
     def route(self, name, profile_digest=None):
         grant = self.grants.get(name)
@@ -223,22 +299,67 @@ class StandingRoutes:
         try:
             with self.service.repository.sessions() as session:
                 binding = self._bound(session, grant)
-            if binding is None or (profile_digest is not None and binding[0] != profile_digest):
+            if binding is None or (
+                profile_digest is not None and binding.profile_digest != profile_digest
+            ):
                 return None
             return make_adapter(
                 self.state,
                 grant,
-                binding[1],
+                binding.key,
                 lambda: self._current(grant, binding),
-                capabilities=binding[2],
+                capabilities=binding.capabilities,
             )
         except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
             return None
 
+    def role_binding(self, name, role, profile_digest=None):
+        grant = self.grants.get(name)
+        if grant is None or self.service.credential_vault is not None:
+            return None
+        try:
+            with self.service.repository.sessions() as session:
+                binding = self._bound(session, grant)
+            if (
+                binding is None
+                or (profile_digest is not None and binding.profile_digest != profile_digest)
+                or not autonomous_role_ready(role, grant, binding)
+            ):
+                return None
+            return grant, binding, role_binding_digest(role, grant, binding)
+        except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
+            return None
+
+    def role_route(self, name, role, profile_digest=None):
+        selected = self.role_binding(name, role, profile_digest)
+        if selected is None:
+            return None
+        grant, binding, _ = selected
+        required = AUTONOMOUS_ROLE_GRANTS[role]
+        try:
+            return make_adapter(
+                self.state,
+                grant,
+                binding.key,
+                lambda: self._role_current(grant, binding, role),
+                capabilities=binding.capabilities & required | (binding.capabilities & {"chat"}),
+            )
+        except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
+            return None
+
+    def _role_current(self, grant, binding, role):
+        try:
+            with self.service.repository.sessions() as session:
+                current = self._bound(session, grant)
+            return current == binding and autonomous_role_ready(role, grant, current)
+        except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
+            return False
+
     def _current(self, grant, binding):
         try:
             with self.service.repository.sessions() as session:
-                return self._bound(session, grant) == binding
+                current = self._bound(session, grant)
+            return current == binding
         except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
             return False
 

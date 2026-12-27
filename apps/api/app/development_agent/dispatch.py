@@ -61,6 +61,8 @@ POLICY_SOURCE_PATHS = (
     "models/groq_acceptance.py",
     "models/groq_capacity.py",
     "provider_configuration/service.py",
+    "provider_configuration/standing.py",
+    "provider_configuration/native_qualification.py",
     "provider_configuration/router.py",
     "provider_configuration/provisioning.py",
     "provider_configuration/metadata.py",
@@ -233,13 +235,20 @@ class DevelopmentDispatchService:
         _, fingerprint = self.task(session, row.task_id)
         evidence = self.improvement_evidence(session, actor, row.task_id)
         if (
-            evidence is not None and evidence.reviewed_plan is not None
-        ) or limits.coding_profile_sha256:
+            (evidence is not None and evidence.reviewed_plan is not None)
+            or limits.coding_profile_sha256
+            or limits.coding_qualification_sha256
+        ):
             configuration = getattr(self.app.state, "development_provider_settings", None)
-            pool = getattr(configuration, "coding_profile_pool", ())
-            if pool and limits.coding_profile_sha256 not in pool:
-                raise coding_unavailable()
-            load_qualified_coder(self.app.state.settings, limits)
+            if limits.coding_qualification_sha256:
+                from app.model_qualification.scheduled_routing import load_qualified_remote_coder
+
+                load_qualified_remote_coder(self.app, limits, limits.coding_qualification_sha256)
+            else:
+                pool = getattr(configuration, "coding_profile_pool", ())
+                if pool and limits.coding_profile_sha256 not in pool:
+                    raise coding_unavailable()
+                load_qualified_coder(self.app.state.settings, limits)
         payload = dict(
             schema_version="1.0",
             task_id=row.task_id,

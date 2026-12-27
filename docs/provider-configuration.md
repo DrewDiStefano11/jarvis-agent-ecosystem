@@ -138,6 +138,19 @@ profile revision. Credential changes, removal, emergency stop, expired evidence
 and exhausted quota make the route unavailable. Groq production still requires
 the independently verified native receipt for its canonical account.
 
+Autonomous planning and coding are separate from that bounded text route. A
+standing grant may include `structured_output`, but the route stays ineligible
+for those roles unless the grant names the required capabilities and the current
+screen measured both the matching role and structured output. Chat success,
+an isolated benchmark or a manual allowance cannot qualify either role.
+Scheduled remote planning additionally requires an explicit
+`remote_planner_provider`, exact namespaced `remote_planner_model`,
+`remote_planner_binding_sha256` and `remote_context_authorized=true` on the
+improvement schedule policy. Standing cloud coding requires
+`remote_coding_bindings` on the signed standing scope plus
+`JARVIS_DEVELOPMENT_PROVIDER=verified` and the exact hosted provider and model.
+Both remain disabled until those pins match current nonbillable evidence.
+
 On an already active verified native route, **Test** can also run the existing
 single synthetic planning check. Hosted Resources uses its existing approved
 exact screening plans.

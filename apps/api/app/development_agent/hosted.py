@@ -32,6 +32,7 @@ def eligible(settings, provider, application_settings):
         or provider.free_capacity is None
         or not isinstance(provider.api_key, SecretStr)
         or not REQUIRED <= provider.capabilities
+        or (provider.configuration_guard is not None and not provider.configuration_guard())
     ):
         return False
     grant = provider.free_allowance
@@ -61,10 +62,24 @@ def eligible(settings, provider, application_settings):
     return True
 
 
-def build_verified_router(settings, existing, application_settings):
+def _screened_coding_provider(settings, existing, standing_routes):
+    if standing_routes is None or settings.hosted_provider not in standing_routes.grants:
+        return None
+    return standing_routes.role_route(settings.hosted_provider, "coding")
+
+
+def build_verified_router(settings, existing, application_settings, standing_routes=None):
     if not isinstance(existing, ModelRouter):
         return None
-    providers = [item for item in existing.registry.list() if item.name == settings.hosted_provider]
+    screened = _screened_coding_provider(settings, existing, standing_routes)
+    if standing_routes is not None and settings.hosted_provider in getattr(
+        standing_routes, "grants", {}
+    ):
+        providers = [screened] if screened is not None else []
+    else:
+        providers = [
+            item for item in existing.registry.list() if item.name == settings.hosted_provider
+        ]
     if len(providers) != 1 or not eligible(settings, providers[0], application_settings):
         return None
     original = providers[0]

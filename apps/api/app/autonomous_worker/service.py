@@ -58,7 +58,11 @@ from app.model_providers.errors import (
 )
 from app.model_providers.ollama import OllamaProvider
 from app.model_providers.router import ModelRouter, RoutingRequirements
-from app.model_qualification.scheduled_routing import verify_planner_dispatch
+from app.model_qualification.scheduled_routing import (
+    remote_planner_selected,
+    require_remote_planning_context,
+    verify_planner_dispatch,
+)
 from app.models.agent_runtime import (
     AbandonAttemptCommand,
     AgentRunSnapshot,
@@ -989,20 +993,34 @@ class AutonomousWorkerService:
         assembly = self.executions.load_context_assembly(request.context_assembly_id)
         self._authorize_frozen_context(actor, assembly)
         scheduled = is_scheduled_planning(snapshot.specification.run_id)
+        policy = getattr(self.settings, "improvement_schedule_policy", None)
+        remote_scheduled = scheduled and policy is not None and remote_planner_selected(policy)
         if scheduled and assembly.executionBudget is None:
             raise AutonomousWorkerError("MODEL_EXECUTION_BUDGET_EXCEEDED")
+        if remote_scheduled:
+            try:
+                require_remote_planning_context(assembly, self.settings.improvement_schedule_policy)
+            except DomainError:
+                raise AutonomousWorkerError("SCHEDULED_PLANNER_NOT_QUALIFIED") from None
         allowed_direct = None
         if assembly.executionBudget is not None:
             providers = direct_providers(self.router)
             if scheduled:
                 # Limit both budget estimation and eligibility probes to the pinned adapter.
-                providers = tuple(
-                    provider
-                    for provider in providers
-                    if provider.name == request.provider_preference
-                    and type(provider) is OllamaProvider
-                    and provider.is_local
-                )
+                if remote_scheduled:
+                    providers = tuple(
+                        provider
+                        for provider in providers
+                        if provider.name == request.provider_preference and not provider.is_local
+                    )
+                else:
+                    providers = tuple(
+                        provider
+                        for provider in providers
+                        if provider.name == request.provider_preference
+                        and type(provider) is OllamaProvider
+                        and provider.is_local
+                    )
             allowed_direct = frozenset(provider.name for provider in providers)
             if not allowed_direct or (
                 request.provider_preference and request.provider_preference not in allowed_direct
@@ -1032,7 +1050,9 @@ class AutonomousWorkerService:
             except ValueError:
                 raise AutonomousWorkerError("MODEL_EXECUTION_BUDGET_EXCEEDED") from None
         free_mode = self.settings.model_execution_mode == "free_only"
-        allow_hosted = not scheduled and self.settings.verified_cloud_execution_allowed
+        allow_hosted = (
+            remote_scheduled or not scheduled
+        ) and self.settings.verified_cloud_execution_allowed
         if not free_mode and request.correction_policy is not None:
             if execution.requestCount >= request_count:
                 raise AutonomousWorkerError("MODEL_DISPATCH_OUTCOME_UNKNOWN")
@@ -1108,7 +1128,12 @@ class AutonomousWorkerService:
                         provider_name,
                         model,
                         request.planner_profile_sha256,
+                        app=getattr(self.development_executor, "app", None),
                     )
+                    if remote_scheduled:
+                        require_remote_planning_context(
+                            assembly, self.settings.improvement_schedule_policy
+                        )
                 except DomainError as exc:
                     raise AutonomousWorkerError("SCHEDULED_PLANNER_NOT_QUALIFIED") from exc
                 # Metadata I/O can outlive the lease or an operator decision.
@@ -1146,12 +1171,14 @@ class AutonomousWorkerService:
             requested_provider=request.provider_preference,
             required_capability=ModelCapability.CHAT,
             preferred_model=request.model_name,
-            prefer_local=self.settings.model_prefer_local,
+            prefer_local=self.settings.model_prefer_local and not remote_scheduled,
             allow_remote=allow_hosted,
-            allow_fallback=allow_hosted,
-            allow_quota_fallback=allow_hosted,
+            allow_fallback=allow_hosted and not scheduled,
+            allow_quota_fallback=allow_hosted and not scheduled,
             maximum_fallbacks=(
-                min(20, max(0, len(self.router.registry.list()) - 1)) if allow_hosted else 0
+                min(20, max(0, len(self.router.registry.list()) - 1))
+                if allow_hosted and not scheduled
+                else 0
             ),
         )
         budget = TaskBudget(

@@ -43,20 +43,26 @@ class ProviderRegistry:
                 raise UnknownProviderError(f"unknown provider: {name}", provider=name)
             return provider
 
+    def _qualified(self) -> list[ModelProvider]:
+        if self.qualified_routes is None:
+            return []
+        return list(self.qualified_routes())
+
     def get(self, name: str) -> ModelProvider:
+        # Screened standing routes win over any static same-name registration.
+        qualified = next((item for item in self._qualified() if item.name == name), None)
+        if qualified is not None:
+            return qualified
         provider = self._providers.get(name)
-        if provider is None and self.qualified_routes is not None:
-            provider = next((item for item in self.qualified_routes() if item.name == name), None)
         if provider is None:
             raise UnknownProviderError(f"unknown provider: {name}", provider=name)
         return provider
 
     def list(self) -> list[ModelProvider]:
-        providers = list(self._providers.values())
-        if self.qualified_routes is not None:
-            providers.extend(
-                item for item in self.qualified_routes() if item.name not in self._providers
-            )
+        qualified = self._qualified()
+        screened = {item.name for item in qualified}
+        providers = [item for item in self._providers.values() if item.name not in screened]
+        providers.extend(qualified)
         return providers
 
     def summaries(self) -> list[ProviderSummary]:

@@ -253,6 +253,17 @@ class DevelopmentExecutor:
         application_settings = getattr(
             getattr(getattr(self, "app", None), "state", None), "settings", None
         )
+        app = getattr(self, "app", None)
+        state = getattr(app, "state", None)
+        if (
+            self.settings.provider == "verified"
+            and state is not None
+            and hasattr(state, "development_provider_settings")
+            and hasattr(state, "model_router")
+        ):
+            from app.development_agent.config import refresh_development_router
+
+            refresh_development_router(app)
         if not development_router_enabled(self.settings, self.router, application_settings):
             refuse("DEVELOPMENT_EXECUTION_DISABLED")
 
@@ -405,10 +416,17 @@ class DevelopmentExecutor:
             evidence = live_root.plan.improvement_evidence
             limits = live_root.plan.limits
             if (
-                evidence is not None and evidence.reviewed_plan is not None
-            ) or limits.coding_profile_sha256:
+                (evidence is not None and evidence.reviewed_plan is not None)
+                or limits.coding_profile_sha256
+                or limits.coding_qualification_sha256
+            ):
                 await verify_coding_dispatch(
-                    self.app.state.settings, self.router, limits, provider_name, model
+                    self.app.state.settings,
+                    self.router,
+                    limits,
+                    provider_name,
+                    model,
+                    app=self.app,
                 )
             # Authority can change during either the resource or qualification check.
             self.check(actor, workspace_id, authority, record.reservation.dispatch_id)

@@ -303,3 +303,79 @@ async def test_workers_preflight_rechecks_billing_after_successful_account_reads
     paid = True
     assert not await cloudflare_onboarding.verify_workers_capacity(account, token, 4)
     assert [method for method, _ in calls] == ["POST", "GET", "POST", "GET"]
+
+
+def test_standing_grants_accept_structured_output_without_relaxing_identity(monkeypatch):
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from app.core.config import Settings
+    from app.provider_configuration.standing import approved_grants
+
+    now = datetime.now(UTC)
+    grant = {
+        "provider": "gemini",
+        "integration": "gemini",
+        "account_id": "fixture-account",
+        "shared_bucket": "fixture-account-allowance",
+        "models": ["gemini-fixture"],
+        "capabilities": [
+            "chat",
+            "text_generation",
+            "code_generation",
+            "structured_output",
+        ],
+        "credential_env": "FIXTURE_API_KEY",
+        "credential_fingerprint": "a" * 64,
+        "evidence_reference": "fixture://independent-zero-cost-evidence",
+        "verified_at": now.isoformat(),
+        "valid_until": (now + timedelta(minutes=10)).isoformat(),
+        "window_start": (now - timedelta(minutes=1)).isoformat(),
+        "resets_at": (now + timedelta(minutes=10)).isoformat(),
+        "remaining_requests": 6,
+        "nonbillable": True,
+        "automatic_recharge": False,
+        "credit_consumption": False,
+        "billing_enabled": False,
+    }
+    monkeypatch.setenv("JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS", "gemini")
+    monkeypatch.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", json.dumps([grant]))
+    accepted = approved_grants(Settings())
+    assert "gemini" in accepted
+    assert "structured_output" in accepted["gemini"].capabilities
+
+    chat_only = grant | {"capabilities": ["chat", "text_generation"]}
+    monkeypatch.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", json.dumps([chat_only]))
+    assert "gemini" in approved_grants(Settings())
+
+
+def test_autonomous_roles_require_explicit_grant_and_measured_screens():
+    from types import SimpleNamespace
+
+    from app.provider_configuration.standing import StandingBinding, autonomous_role_ready
+    from tests.test_free_ai_capacity import allowance
+
+    grant = allowance(
+        capabilities={"chat", "text_generation", "code_generation", "structured_output"}
+    )
+    ready = StandingBinding(
+        profile_digest="a" * 64,
+        key=None,
+        capabilities=frozenset(grant.capabilities),
+        screened_roles=frozenset({"planning", "coding", "structured_output"}),
+        revision=1,
+        event_id="evt",
+        model="model",
+    )
+    assert autonomous_role_ready("planning", grant, ready)
+    assert autonomous_role_ready("coding", grant, ready)
+
+    chat_pass = ready._replace(screened_roles=frozenset({"planning"}))
+    assert not autonomous_role_ready("planning", grant, chat_pass)
+    missing_grant = allowance(capabilities={"chat", "text_generation", "code_generation"})
+    assert not autonomous_role_ready("coding", missing_grant, ready)
+    stale = SimpleNamespace(
+        capabilities=ready.capabilities,
+        screened_roles=ready.screened_roles,
+    )
+    assert not autonomous_role_ready("reviewing", grant, stale)
