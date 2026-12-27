@@ -75,6 +75,22 @@ def test_429_retains_uncertain_reservation_and_blocks_until_retry_after():
     assert reserve(state, "later", now + timedelta(seconds=12), 1)
 
 
+def test_429_cooldown_uses_response_time_after_a_later_ledger_settlement():
+    from app.model_providers.groq_rate_limits import rejected, reserve
+
+    state, now = fixture_state()
+    state = reserve(state, "renewal", now, 200)
+    state = reserve(state, "ordinary", now, 100)
+    observed = now + timedelta(seconds=1)
+    settled = now + timedelta(seconds=3)
+    state = rejected(state, "ordinary", settled, {"retry-after": "1"})
+    state = rejected(state, "renewal", settled, {"retry-after": "30"}, observed_at=observed)
+    assert state.reservations["renewal"].status == "rejected"
+    assert state.reservations["ordinary"].status == "rejected"
+    assert state.last_seen == settled
+    assert state.blocked_until == observed + timedelta(seconds=30)
+
+
 def test_missing_headers_never_initialize_verified_remote_capacity():
     from app.model_providers.groq_rate_limits import RateBlocked, bootstrap_state, complete, reserve
     from app.models.groq_capacity import GroqLimits

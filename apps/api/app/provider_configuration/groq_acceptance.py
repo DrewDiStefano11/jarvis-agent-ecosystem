@@ -517,7 +517,7 @@ class GroqAcceptanceService:
                         raw.extend(chunk)
                     latency_ms = round((perf_counter() - request_started) * 1000)
                     if response.status_code == 429:
-                        settlement = ("rejected", observed, response.headers)
+                        settlement = ("rejected", observed, dict(response.headers))
                         outcome, code = "failed", "provider_429"
                     elif response.status_code != 200:
                         settlement = None
@@ -607,7 +607,14 @@ class GroqAcceptanceService:
                     if not initialized:
                         code = "quota_headers_missing_or_invalid"
                 elif settlement is not None and settlement[0] == "rejected":
-                    state = rejected(state, reservation_id, settlement[1], settlement[2])
+                    # Advance the ledger at settlement time; keep Retry-After on the response time.
+                    state = rejected(
+                        state,
+                        reservation_id,
+                        now,
+                        settlement[2],
+                        observed_at=settlement[1],
+                    )
                 elif settlement is not None and settlement[0] == "uncertain":
                     state = uncertain(state, reservation_id, now)
             except (RateBlocked, ValueError, KeyError):
