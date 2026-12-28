@@ -56,7 +56,7 @@ describe('Evolution trajectory workspace', () => {
     vi.mocked(useAppStore).mockReturnValue({
       tasks: [
         {
-          id: 'draft-6',
+          id: 'task-completed',
           title: 'Showcase steering integration',
           description: 'Sample showcase record: Natural-language task steering.',
           status: 'completed',
@@ -100,7 +100,7 @@ describe('Evolution trajectory workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Inspect evolution milestone Showcase steering integration' }))
     expect(screen.getByText('Completed record')).toBeInTheDocument()
     expect(screen.queryByText('Confirmed Verified')).not.toBeInTheDocument()
-    expect(screen.getByText(/Saved task evidence may include demonstration results/i)).toBeInTheDocument()
+    expect(screen.getByText('Demonstration record')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Inspect evolution milestone Queued outbox verification' }))
     expect(screen.getByText('Queued record')).toBeInTheDocument()

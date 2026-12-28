@@ -12,7 +12,7 @@ interface TopoNode {
   y: number
   title: string
   sub: string
-  tone: 'ok' | 'warn' | 'bad'
+  tone: 'ok' | 'warn' | 'bad' | 'unknown'
   color: string
   icon: LucideIcon
   href: string
@@ -236,8 +236,8 @@ export function System() {
       x: 642,
       y: 162,
       title: 'Free-Tier Providers',
-      sub: worker?.providerReady ? `${worker.modelExecutionMode.replaceAll('_', ' ')}` : 'Not configured',
-      tone: worker?.providerReady ? 'ok' : 'warn',
+      sub: worker ? worker.providerReady ? 'Registered with router' : 'Not configured' : 'Unconfirmed',
+      tone: 'unknown',
       color: '#fbbf24',
       icon: Cloud,
       href: '/models',
@@ -504,7 +504,7 @@ export function System() {
           <div className="sys-inspector-eyebrow">
             <span>Node Inspector</span>
             <span className={`sys-inspector-tone tone-${selectedNode.tone}`}>
-              {selectedNode.tone === 'ok' ? 'Healthy' : selectedNode.tone === 'warn' ? 'Attention' : 'Alert'}
+              {selectedNode.tone === 'ok' ? 'Healthy' : selectedNode.tone === 'warn' ? 'Attention' : selectedNode.tone === 'bad' ? 'Alert' : 'Availability unverified'}
             </span>
           </div>
           <div className="sys-inspector-head">

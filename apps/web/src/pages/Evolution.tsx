@@ -4,11 +4,12 @@ import { ArrowRight, ChevronDown, GitBranch } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
+import { isSeededGoal } from '../state/goalProvenance'
 import { useSelfImprovementState } from '../state/useSelfImprovementState'
 import '../styles/evolution.css'
 
 type FilterKind = 'all' | 'completed' | 'active' | 'proposed'
-type RecordKind = 'completed' | 'active' | 'queued' | 'proposed'
+type RecordKind = 'completed' | 'active' | 'waiting' | 'closed' | 'proposed'
 
 interface EvolutionItem {
   id: string
@@ -20,6 +21,7 @@ interface EvolutionItem {
   source: string
   taskId?: string
   taskStatus?: string
+  demonstration?: boolean
   agentIds?: string[]
   artifactCount?: number
   eventCount?: number
@@ -30,14 +32,17 @@ const ACTIVE_STATUSES = new Set(['planning', 'assigned', 'in_progress', 'under_r
 function recordKind(status: string): RecordKind {
   if (status === 'completed') return 'completed'
   if (ACTIVE_STATUSES.has(status)) return 'active'
-  return 'queued'
+  if (status === 'failed' || status === 'cancelled') return 'closed'
+  return 'waiting'
 }
 
 function recordLabel(item: EvolutionItem) {
   if (item.kind === 'proposed') return 'Proposed · Not Yet Built'
   if (item.kind === 'completed') return 'Completed record'
-  if (item.taskStatus === 'failed' || item.taskStatus === 'cancelled') return 'Failed record'
-  if (item.kind === 'queued') return 'Queued record'
+  if (item.taskStatus === 'failed') return 'Failed record'
+  if (item.taskStatus === 'cancelled') return 'Cancelled record'
+  if (item.taskStatus === 'queued') return 'Queued record'
+  if (item.kind === 'waiting') return 'Waiting record'
   return 'Active record'
 }
 
@@ -222,6 +227,7 @@ export function Evolution() {
         source: 'Native jarvis-platform task record',
         taskId: task.id,
         taskStatus: task.status,
+        demonstration: isShowcase || isSeededGoal(task.id),
         agentIds: task.assignedAgentIds ?? [],
         artifactCount: (task.artifactIds?.length ?? 0) + artifacts.filter(a => a.taskId === task.id).length,
         eventCount: auditEvents.filter(e => e.taskId === task.id).length,
@@ -241,13 +247,14 @@ export function Evolution() {
         source: 'Self-improvement backlog API',
         taskId: item.entry.task_id,
         taskStatus: item.task_status,
+        demonstration: isShowcase || isSeededGoal(item.entry.task_id),
         agentIds: linked?.assignedAgentIds ?? [],
         artifactCount: artifacts.filter(a => a.taskId === item.entry.task_id).length,
         eventCount: auditEvents.filter(e => e.taskId === item.entry.task_id).length,
       })
     }
     return mapped
-  }, [tasks, si.backlog, artifacts, auditEvents])
+  }, [tasks, si.backlog, artifacts, auditEvents, isShowcase])
 
   const dynamicProposals = useMemo<EvolutionItem[]>(() => {
     const fromBaselines: EvolutionItem[] = (si.baselines[0]?.proposals ?? []).slice(0, 2).map(prop => ({
@@ -264,7 +271,11 @@ export function Evolution() {
 
   const allItems = useMemo(() => [...confirmedItems, ...dynamicProposals], [confirmedItems, dynamicProposals])
   const completedStage = confirmedItems.filter(i => i.kind === 'completed').slice(0, 3)
-  const activeStage = confirmedItems.filter(i => i.kind === 'active' || i.kind === 'queued').slice(0, 3)
+  const activeStage = [
+    ...confirmedItems.filter(i => i.kind === 'active'),
+    ...confirmedItems.filter(i => i.kind === 'waiting'),
+    ...confirmedItems.filter(i => i.kind === 'closed'),
+  ].slice(0, 3)
   const proposedStage = dynamicProposals.slice(0, 3)
 
   const stageItems = useMemo(
@@ -297,7 +308,7 @@ export function Evolution() {
   const col2Pos = nodePositions(activeStage.length, 294)
   const col3Pos = nodePositions(proposedStage.length, 564)
 
-  const isDimmed = (kind: EvolutionItem['kind']) => filter !== 'all' && (kind === 'queued' || filter !== kind)
+  const isDimmed = (kind: EvolutionItem['kind']) => filter !== 'all' && filter !== kind
 
   return (
     <div className="evolution-workspace">
@@ -334,7 +345,7 @@ export function Evolution() {
               </div>
               <div className="evo-dag-legend">
                 <span><i style={{ background: '#34d399' }} /> Completed records</span>
-                <span><i style={{ background: '#a78bfa' }} /> Open records</span>
+                <span><i style={{ background: '#a78bfa' }} /> Other task records</span>
                 <span><i style={{ border: '1.5px dashed #fbbf24', background: 'transparent' }} /> Proposed horizon</span>
               </div>
             </div>
@@ -351,7 +362,7 @@ export function Evolution() {
                 {/* Column Header Pills */}
                 {[
                   { x: 24, label: 'COMPLETED RECORDS', accent: '#34d399' },
-                  { x: 294, label: 'OPEN TASK RECORDS', accent: '#a78bfa' },
+                  { x: 294, label: 'OTHER TASK RECORDS', accent: '#a78bfa' },
                   { x: 564, label: 'PROPOSED NEXT HORIZON', accent: '#fbbf24' },
                 ].map(hdr => (
                   <g key={hdr.label} transform={`translate(${hdr.x} 8)`} pointerEvents="none">
@@ -566,7 +577,8 @@ export function Evolution() {
               </div>
 
               <p className="evo-insp-detail">{selectedItem.detail}</p>
-              {selectedItem.kind === 'completed' && (
+              {selectedItem.demonstration && <p className="muted">Demonstration record</p>}
+              {selectedItem.kind === 'completed' && !selectedItem.demonstration && (
                 <p className="muted">Saved task evidence may include demonstration results. Inspect the native task to verify model execution.</p>
               )}
 
