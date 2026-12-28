@@ -879,6 +879,7 @@ def unattended(protected, repo, monkeypatch):
         merge_commit=MERGED,
         github_evidence={case: str(i) for i, case in enumerate(sorted(CANARY_CASES), 1)},
         destination_updated_at=datetime(2026, 12, 27, tzinfo=UTC),
+        destination_version_id=1,
     )
     pins = MergeAppPins(
         app_id=203,
@@ -910,6 +911,7 @@ def unattended(protected, repo, monkeypatch):
         enforcement="active",
         bypass_actors=[],
         updated_at="2026-12-27T00:00:00Z",
+        version_id=1,
         conditions={
             "ref_name": {
                 "include": ["~ALL" if identifier == 43 else "refs/heads/main"],
@@ -1303,6 +1305,7 @@ def test_canary_certificate_cannot_prove_production_destination(unattended, repo
         candidate_tree=T1,
         canary_sha256=pins.canary_sha256,
         destination_updated_at=datetime(2026, 12, 27, tzinfo=UTC),
+        destination_version_id=1,
         owner_acceptance={
             "repository_id": repo.target.repository_id,
             "destination_ruleset_id": pins.destination_ruleset_id,
@@ -1314,6 +1317,7 @@ def test_canary_certificate_cannot_prove_production_destination(unattended, repo
             "candidate_tree": T1,
             "canary_sha256": pins.canary_sha256,
             "destination_updated_at": datetime(2026, 12, 27, tzinfo=UTC),
+            "destination_version_id": 1,
             "issued_at": datetime.now(UTC),
             "expires_at": datetime.now(UTC) + timedelta(minutes=5),
             "signature": "0" * 128,
@@ -1369,6 +1373,7 @@ def _owner_acceptance(owner_key, pins, repo, **overrides):
         candidate_tree=T1,
         canary_sha256=pins.canary_sha256,
         destination_updated_at=datetime(2026, 12, 27, tzinfo=UTC),
+        destination_version_id=1,
         issued_at=now,
         expires_at=now + timedelta(minutes=5),
         signature="0" * 128,
@@ -1399,6 +1404,7 @@ def _production_proof(owner_key, pins, repo, **overrides):
         candidate_tree=T1,
         canary_sha256=pins.canary_sha256,
         destination_updated_at=datetime(2026, 12, 27, tzinfo=UTC),
+        destination_version_id=1,
         owner_acceptance=_owner_acceptance(owner_key, pins, repo),
         observed_at=datetime.now(UTC),
     )
@@ -1692,6 +1698,104 @@ def test_verify_rules_rejects_destination_ruleset_updated_after_denial(unattende
     with pytest.raises(DomainError) as strict:
         engine.strict()
     assert strict.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
+def test_fresh_seal_cannot_reuse_proof_after_ruleset_version_change(unattended, repo):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.routine_integration import RoutineIntegrator
+    from app.routine_merge_authority import (
+        certify_production_destination,
+        seal_ruleset_readback,
+        verify_rules,
+    )
+
+    pins = repo.scope.automatic
+    owner = Ed25519PrivateKey.generate()
+    original = repo.ruleset
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    _install_production_denial(repo, pushed_at=datetime.now(UTC) - timedelta(seconds=5))
+    owner_hex = owner.public_key().public_bytes_raw().hex()
+
+    def revoked(_):
+        return False
+
+    proof = certify_production_destination(
+        repo,
+        pins,
+        _production_proof(owner, pins, repo),
+        repo.rules_key,
+        owner_key=owner_hex,
+        revoked=revoked,
+    )
+    assert proof.evidence.destination_version_id == 1
+    repo.ruleset = lambda identifier: {
+        **_omit_destination_parameters(original(identifier)),
+        "version_id": 2,
+    }
+    with pytest.raises(DomainError) as reseal:
+        seal_ruleset_readback(
+            repo,
+            pins,
+            repo.legacy_canary,
+            repo.rules_key,
+            production_destination_proof=proof,
+            owner_key=owner_hex,
+            owner_acceptance_revoked=revoked,
+        )
+    assert reseal.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+    repo.ruleset = lambda identifier: _omit_destination_parameters(original(identifier))
+    receipt = seal_ruleset_readback(
+        repo,
+        pins,
+        repo.legacy_canary,
+        repo.rules_key,
+        production_destination_proof=proof,
+        owner_key=owner_hex,
+        owner_acceptance_revoked=revoked,
+    )
+    repo.ruleset = lambda identifier: {
+        **_omit_destination_parameters(original(identifier)),
+        "version_id": 2,
+    }
+    with pytest.raises(DomainError) as refused:
+        verify_rules(
+            repo,
+            pins,
+            receipt,
+            datetime.now(UTC),
+            production_destination_proof=proof,
+            owner_key=owner_hex,
+            owner_acceptance_revoked=revoked,
+        )
+    assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+    engine = RoutineIntegrator(
+        repo,
+        repo.scope,
+        readback=lambda: receipt,
+        production_destination_proof=lambda: proof,
+        owner_key=owner_hex,
+        owner_acceptance_revoked=revoked,
+    )
+    with pytest.raises(DomainError) as strict:
+        engine.strict()
+    assert strict.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+    repo.ruleset = lambda identifier: {
+        key: value
+        for key, value in _omit_destination_parameters(original(identifier)).items()
+        if key != "version_id"
+    }
+    with pytest.raises(DomainError) as missing:
+        verify_rules(
+            repo,
+            pins,
+            receipt,
+            datetime.now(UTC),
+            production_destination_proof=proof,
+            owner_key=owner_hex,
+            owner_acceptance_revoked=revoked,
+        )
+    assert missing.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
 
 
 def test_canary_rejects_destination_ruleset_updated_after_denial(unattended, repo):

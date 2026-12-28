@@ -95,6 +95,7 @@ class GitHubCanary(Contract):
     # GitHub request or rule-evaluation identifiers kept in the owner audit record.
     github_evidence: dict[str, str] = Field(max_length=len(CANARY_CASES))
     destination_updated_at: datetime
+    destination_version_id: PositiveID | None = None
     review_app_id: PositiveID | None = None
 
     @model_serializer(mode="wrap")
@@ -102,6 +103,8 @@ class GitHubCanary(Contract):
         value = handler(self)
         if self.review_app_id is None:
             value.pop("review_app_id", None)
+        if self.destination_version_id is None:
+            value.pop("destination_version_id", None)
         return value
 
     def validate_for(self, target, pins):
@@ -143,9 +146,17 @@ class ProductionDestinationAcceptance(Contract):
     candidate_tree: Commit
     canary_sha256: Digest
     destination_updated_at: datetime
+    destination_version_id: PositiveID | None = None
     issued_at: datetime
     expires_at: datetime
     signature: Signature
+
+    @model_serializer(mode="wrap")
+    def preserve_absent_version(self, handler):
+        value = handler(self)
+        if self.destination_version_id is None:
+            value.pop("destination_version_id", None)
+        return value
 
 
 class ProductionDestinationProof(Contract):
@@ -161,8 +172,16 @@ class ProductionDestinationProof(Contract):
     candidate_tree: Commit
     canary_sha256: Digest
     destination_updated_at: datetime
+    destination_version_id: PositiveID | None = None
     owner_acceptance: ProductionDestinationAcceptance
     observed_at: datetime
+
+    @model_serializer(mode="wrap")
+    def preserve_absent_version(self, handler):
+        value = handler(self)
+        if self.destination_version_id is None:
+            value.pop("destination_version_id", None)
+        return value
 
     def validate_for(self, target, pins):
         _require(
@@ -196,12 +215,19 @@ def _require(condition, code="ROUTINE_DESTINATION_UNVERIFIED"):
         raise DomainError(code, "Current protected merge authority is required.", 409)
 
 
+def _version_id(ruleset):
+    if "version_id" not in ruleset:
+        return None
+    _require(type(ruleset["version_id"]) is int and ruleset["version_id"] > 0)
+    return ruleset["version_id"]
+
+
 def _ruleset_shape(item):
     shape = {key: item[key] for key in ("id", "target", "enforcement", "conditions", "rules")}
     shape["updated_at"] = _github_time(item["updated_at"])
-    if "version_id" in item:
-        _require(type(item["version_id"]) is int and item["version_id"] > 0)
-        shape["version_id"] = item["version_id"]
+    version = _version_id(item)
+    if version is not None:
+        shape["version_id"] = version
     return shape
 
 
@@ -223,12 +249,27 @@ def _github_denial_time(denial, now, *, window=timedelta(seconds=60)):
     return pushed
 
 
+def _revision_marker(ruleset):
+    return {
+        "id": ruleset["id"],
+        "updated_at": _github_time(ruleset["updated_at"]),
+        "version_id": _version_id(ruleset),
+    }
+
+
 def _ruleset_revision(ruleset, denial, recorded=None):
-    """Reject a destination proof if the live ruleset changed after the denial."""
-    updated = _github_time(ruleset["updated_at"])
+    """Reject a destination proof if the live ruleset revision changed."""
+    marker = _revision_marker(ruleset)
     pushed = _github_time(denial["pushed_at"])
-    _require(updated <= pushed and (recorded is None or updated == recorded))
-    return updated
+    _require(marker["updated_at"] <= pushed)
+    if recorded is not None:
+        # Absence is not a match once a version_id was previously observed.
+        _require(
+            marker["id"] == recorded["id"]
+            and marker["updated_at"] == recorded["updated_at"]
+            and marker["version_id"] == recorded["version_id"]
+        )
+    return marker
 
 
 def _verify_production_acceptance(acceptance, owner_key, proof, *, now, revoked):
@@ -248,6 +289,7 @@ def _verify_production_acceptance(acceptance, owner_key, proof, *, now, revoked)
             and approval.candidate_tree == proof.candidate_tree
             and approval.canary_sha256 == proof.canary_sha256
             and approval.destination_updated_at == proof.destination_updated_at
+            and approval.destination_version_id == proof.destination_version_id
             and approval.issued_at <= now < approval.expires_at
             and approval.expires_at - approval.issued_at <= timedelta(hours=1),
             code,
@@ -380,7 +422,15 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
         # Actor/ref/before_sha alone can match an unrelated failed update.
         # Require GitHub's denied candidate SHA and its parents/head/tree.
         _require(
-            _ruleset_revision(destination, denial, record.destination_updated_at)
+            _ruleset_revision(
+                destination,
+                denial,
+                {
+                    "id": record.destination_ruleset_id,
+                    "updated_at": record.destination_updated_at,
+                    "version_id": record.destination_version_id,
+                },
+            )["updated_at"]
             == record.destination_updated_at
         )
         _denied_candidate(
@@ -486,8 +536,16 @@ def certify_production_destination(
         denial = reader._get(f"/rulesets/rule-suites/{record.denial_suite_id}")
         _github_denial_time(denial, now)
         _require(
-            _ruleset_revision(destination, denial, record.destination_updated_at)
-            == record.destination_updated_at
+            _ruleset_revision(
+                destination,
+                denial,
+                {
+                    "id": record.destination_ruleset_id,
+                    "updated_at": record.destination_updated_at,
+                    "version_id": record.destination_version_id,
+                },
+            )["id"]
+            == record.destination_ruleset_id
         )
         _require(
             denial["repository_id"] == record.repository_id
@@ -550,8 +608,16 @@ def _production_destination_proof(reader, pins, signed, now, *, owner_key, revok
     denial = reader._get(f"/rulesets/rule-suites/{evidence.denial_suite_id}")
     _github_denial_time(denial, now)
     _require(
-        _ruleset_revision(destination, denial, evidence.destination_updated_at)
-        == evidence.destination_updated_at
+        _ruleset_revision(
+            destination,
+            denial,
+            {
+                "id": evidence.destination_ruleset_id,
+                "updated_at": evidence.destination_updated_at,
+                "version_id": evidence.destination_version_id,
+            },
+        )["id"]
+        == evidence.destination_ruleset_id
     )
     _require(
         denial["repository_id"] == evidence.repository_id
