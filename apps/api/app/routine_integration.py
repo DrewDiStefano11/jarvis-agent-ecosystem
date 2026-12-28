@@ -2,6 +2,7 @@
 
 import base64
 import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha1, sha256
@@ -404,10 +405,19 @@ def _latest_decisive_review(app, reviews):
     return max(matches, key=lambda item: item["id"], default=None)
 
 
-def _confirmed_review(app, target, number, base, head, reviews):
+def _require_fresh_reviews(issued_times):
+    now = time.time()
+    require(
+        issued_times and all(0 <= now - stamp <= 60 for stamp in issued_times),
+        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+    )
+
+
+def _confirmed_review(app, target, number, base, head, reviews, issued_times):
     latest = _latest_decisive_review(app, reviews)
     require(
-        latest is not None and app.confirms(target, number, base, head, latest),
+        latest is not None
+        and app.confirms(target, number, base, head, latest, issued_times=issued_times),
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
     return latest["id"]
@@ -423,23 +433,38 @@ def prepare_canary_independent_review_check(
 ):
     subject = governance_subject(reader, number)
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    payload = _prepare_review_check(reader, scope, number, pins, authorized_subject=subject)
+    issued_times = []
+    payload = _prepare_review_check(
+        reader, scope, number, pins, authorized_subject=subject, issued_times=issued_times
+    )
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
+    _require_fresh_reviews(issued_times)
     return payload
 
 
-def _prepare_review_check(reader, scope, number, pins, *, authorized_subject=None):
+def _prepare_review_check(
+    reader, scope, number, pins, *, authorized_subject=None, issued_times=None
+):
+    issued_times = [] if issued_times is None else issued_times
     payload = _current_review_payload(
-        reader, scope, number, pins=pins, authorized_subject=authorized_subject
+        reader,
+        scope,
+        number,
+        pins=pins,
+        authorized_subject=authorized_subject,
+        issued_times=issued_times,
     )
     require(
         not _bound_review_checks(reader, pins.review_app_id, payload),
         "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
     )
+    _require_fresh_reviews(issued_times)
     return payload
 
 
-def _current_review_payload(reader, scope, number, *, pins=None, authorized_subject=None):
+def _current_review_payload(
+    reader, scope, number, *, pins=None, authorized_subject=None, issued_times
+):
     pins = pins if pins is not None else scope.automatic
     subject = governance_subject(reader, number)
     require(
@@ -457,7 +482,7 @@ def _current_review_payload(reader, scope, number, *, pins=None, authorized_subj
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
     review_id = _confirmed_review(
-        app, reader.target, number, subject.base, subject.head, reader.reviews(number)
+        app, reader.target, number, subject.base, subject.head, reader.reviews(number), issued_times
     )
     require(subject == governance_subject(reader, number), "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
     return check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
@@ -585,7 +610,7 @@ def _review_check(reader, pins, subject, review_id):
     )
 
 
-def confirmed_reviews(target, scope, number, code, risk, reviews):
+def confirmed_reviews(target, scope, number, code, risk, reviews, *, issued_times=None):
     """Offline check of the exact approvals selected from one remote response."""
     first = target.reviewer_app
     require(first is not None, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
@@ -602,12 +627,16 @@ def confirmed_reviews(target, scope, number, code, risk, reviews):
             "ROUTINE_SECOND_REVIEW_REQUIRED",
         )
         apps.append(second)
+    issued_times = [] if issued_times is None else issued_times
     confirmed = []
     for app in apps:
         require(app.bot_id not in (*scope.publisher_ids, scope.integrator_id))
         confirmed.append(
-            _confirmed_review(app, target, number, code.base_sha, code.head_sha, reviews)
+            _confirmed_review(
+                app, target, number, code.base_sha, code.head_sha, reviews, issued_times
+            )
         )
+    _require_fresh_reviews(issued_times)
     return confirmed
 
 
@@ -900,13 +929,23 @@ class RoutineIntegrator:
             claim("merge", evidence, reviews=current_reviews, before_send=True)
             # Waiting for the durable writer or CI guard can consume the
             # remaining lifetime of the signed review and rules evidence.
+            issued_times = []
             require(
-                confirmed_reviews(reader.target, scope, number, code, risk, current_reviews)
+                confirmed_reviews(
+                    reader.target,
+                    scope,
+                    number,
+                    code,
+                    risk,
+                    current_reviews,
+                    issued_times=issued_times,
+                )
                 == evidence["review_ids"],
                 "ROUTINE_REVIEWS_CHANGED",
             )
             for guard in guards:
                 guard()
+            _require_fresh_reviews(issued_times)
 
         response = self.merge_transport(number, code.head_sha, before_send)
         require(response["merged"] is True, "ROUTINE_MERGE_UNCONFIRMED")

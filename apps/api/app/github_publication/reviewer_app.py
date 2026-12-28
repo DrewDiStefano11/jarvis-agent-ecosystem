@@ -43,7 +43,7 @@ class ReviewerApp:
     def login(self):
         return self.slug + "[bot]"
 
-    def confirms(self, target, number, base, head, item):
+    def confirms(self, target, number, base, head, item, *, issued_times=None):
         """Verify a fresh installation check bound to this exact GitHub approval."""
         try:
             user = item["user"]
@@ -84,6 +84,8 @@ class ReviewerApp:
                 padding.PKCS1v15(),
                 hashes.SHA256(),
             )
+            if issued_times is not None:
+                issued_times.append(int(issued))
             return True
         except (InvalidSignature, OSError, TypeError, ValueError, OverflowError, KeyError):
             return False

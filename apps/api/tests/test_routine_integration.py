@@ -1253,6 +1253,7 @@ def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, rep
         (True, "retarget"),
         (True, "actor_drift"),
         (True, "claim_expiry"),
+        (True, "guard_expiry"),
     ],
 )
 def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
@@ -1430,7 +1431,14 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
         return original_get(path)
 
     repo.canary_reader._get = get
-    if fault and fault not in {"expired", "dismissed", "actor_drift", "retarget", "claim_expiry"}:
+    if fault and fault not in {
+        "expired",
+        "dismissed",
+        "actor_drift",
+        "retarget",
+        "claim_expiry",
+        "guard_expiry",
+    }:
         with pytest.raises(DomainError) as refused:
             certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
         assert refused.value.code == (
@@ -1473,7 +1481,26 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
 
     integrator = RoutineIntegrator(repo, scope, readback=lambda: readback, merge_transport=merge)
 
+    claimed = False
+    if fault == "guard_expiry":
+        strict = integrator.strict
+
+        def delayed_guard():
+            if claimed:
+                later = time.time() + 65
+                monkeypatch.setattr(time, "time", lambda: later)
+
+        def with_delay(*, boundary_guards=None):
+            result = strict(boundary_guards=boundary_guards)
+            if boundary_guards is not None:
+                boundary_guards.append(delayed_guard)
+            return result
+
+        integrator.strict = with_delay
+
     def claim(phase, evidence, **kwargs):
+        nonlocal claimed
+        claimed = kwargs.get("before_send")
         if fault == "claim_expiry" and kwargs.get("before_send"):
 
             class Later(datetime):
@@ -2792,3 +2819,26 @@ def test_rotated_integrator_credential_is_never_sent(repo, method):
         assert requests == ["GET"]
     finally:
         reader.close()
+
+
+def test_review_expires_during_paginated_check_history(repo, monkeypatch):
+    import time
+
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(
+            review_app_id=repo.target.reviewer_app.app_id, governance_app_id=210, app_id=203
+        ),
+    )
+    checks = repo.checks
+
+    def delayed(sha, *, include_history=False):
+        if include_history:
+            later = time.time() + 65
+            monkeypatch.setattr(time, "time", lambda: later)
+        return checks(sha, include_history=include_history)
+
+    repo.checks = delayed
+    with pytest.raises(DomainError) as refused:
+        prepare_independent_review_check(repo, scope, 12)
+    assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
