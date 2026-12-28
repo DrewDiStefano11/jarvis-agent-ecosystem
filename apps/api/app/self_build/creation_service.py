@@ -16,6 +16,7 @@ from app.models.workspace_creation import (
     WorkspaceCreationPlan,
     WorkspaceCreationRecord,
 )
+from app.operating_cancellation import guard_commit, require_active
 from app.operating_development import decision_sponsor
 from app.operating_sponsor import recheck_control
 from app.runtime_supervisor import windows_job
@@ -209,6 +210,7 @@ class WorkspaceCreationService:
         )
         if now >= expires:
             raise DomainError("SELF_BUILD_APPROVAL_REQUIRED", "The exact approval expired.", 403)
+        guard_commit(session)
         return row, plan, run.active_attempt_id
 
     def intent(self, row):
@@ -440,6 +442,7 @@ class WorkspaceCreationService:
                 or record.worker_id != request.worker_id
             ):
                 fail("SELF_BUILD_CREATION_CONFLICT", "Recover the original creation lineage.")
+        require_active()
         return record, nonce, private_digest
 
     def transition(
@@ -494,10 +497,12 @@ class WorkspaceCreationService:
         def authority_check():
             # Short transactions revalidate operator/lease/runtime/stop; none spans Git I/O.
             self.current(actor, workspace_id, request)
+            require_active()
 
         driver = checkout_driver.CheckoutDriver(self.git.tool(), authority_check)
         policy = self.workspace.policies.get(record.plan.workspace.repository_id)
         owner = ownership(record, nonce)
+        authority_check()
         registration = driver.create(policy, record.plan, owner)
         if record.state == "prepared":
             record = self.transition(

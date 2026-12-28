@@ -1,9 +1,6 @@
 """Exact decisions consumed through the existing native journals, never model authority."""
 
-import asyncio
-from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
-from threading import Event
 from time import monotonic, sleep
 
 from sqlalchemy import select
@@ -15,6 +12,7 @@ from app.db.session import sqlite_writer_busy
 from app.models.git_inspection import InspectRepositoryRequest
 from app.models.operational_authorization import RuntimeGrantIntent, RuntimeGrantRequest
 from app.models.workspace_creation import CreateWorkspaceRequest
+from app.operating_cancellation import guard_commit, require_active, run_native
 from app.operating_sponsor import limit_sponsor, workspace_sponsor
 from app.operational_authorization import DECISION_ISSUER, WORKSPACE_DECISION, deny
 from app.routine_changes import Risk, classify_proposal
@@ -22,13 +20,6 @@ from app.self_build.policy import digest
 
 INSPECT = "self_build.git_inspection.approved"
 CREATE = "self_build.workspace_creation.approved"
-
-
-_grant_stops = ContextVar("grant_monitor_stops", default=())
-
-
-def monitor_cancelled():
-    return any(stop.is_set() for stop in _grant_stops.get())
 
 
 class GrantMonitor:
@@ -73,11 +64,13 @@ class GrantMonitor:
             self.service.require(
                 session, self.actor, self.current, self.current.grant_id, "workspace.develop"
             )
+            guard_commit(session)
 
         # A protected validation read can hold SQLite's writer while inspecting
         # native Git state. Only retry failure to BEGIN, never an uncertain write.
         deadline = monotonic() + min(90, self.remaining())
         for attempt in range(20):
+            require_active()
             try:
                 self.service.leases.renew_lease(
                     record.plan.task_id, self.worker_id, self.lease_token, commit_guard=live
@@ -93,6 +86,7 @@ class GrantMonitor:
                 ):
                     raise
                 sleep(0.25)
+        require_active()
         self.grant = self.service.issue(
             self.actor,
             RuntimeGrantRequest(
@@ -104,28 +98,7 @@ class GrantMonitor:
         self.current = self.current.model_copy(update={"grant_id": self.grant.grant_id})
 
     async def run(self, operation, *args):
-        stop = Event()
-        token = _grant_stops.set((*_grant_stops.get(), stop))
-        try:
-            work = asyncio.create_task(asyncio.to_thread(operation, *args))
-        finally:
-            _grant_stops.reset(token)
-        try:
-            while not work.done():
-                delay = self.renewal_delay()
-                if delay > 0:
-                    await asyncio.wait({work}, timeout=delay)
-                elif self.grant.record.renewal_number < self.grant.record.plan.maximum_renewals:
-                    await asyncio.to_thread(self.renew)
-                else:
-                    # Existing fences will refuse work beyond the final deadline.
-                    break
-            return await asyncio.shield(work)
-        finally:
-            # Native calls are not cancellable by dropping a coroutine.
-            if not work.done():
-                stop.set()
-                await asyncio.shield(asyncio.gather(work, return_exceptions=True))
+        return await run_native(operation, *args, monitor=self)
 
 
 def _bound(app, session, actor, row, use, *, original=None):
@@ -324,7 +297,9 @@ class OperatingDevelopment:
 
         auth = self.app.state.operating_authorization
         approval = auth.issue_standing(actor, intent)
+        require_active()
         receipt = auth.standing_receipt(actor, approval.policy_id)
+        require_active()
         values = dict(
             **intent.model_dump(), policy_id=approval.policy_id, receipt_id=receipt.receipt_id
         )
@@ -333,6 +308,7 @@ class OperatingDevelopment:
         preview = grants.preview(actor, request)
         with self.leases.session_factory() as session:
             latest = grants._latest(session, preview.plan)
+        require_active()
         grant = latest or grants.issue(
             actor,
             RuntimeGrantRequest(
@@ -341,6 +317,7 @@ class OperatingDevelopment:
             ),
         )
         use = UseRuntimeGrant(**values, grant_id=grant.grant_id)
+        require_active()
         reservation = self.app.state.self_build_workspace_service.reserve_under_policy(
             actor,
             PolicyWorkspaceRequest(**values, runtime_grant_id=use.grant_id),
@@ -354,8 +331,7 @@ class OperatingDevelopment:
             from app.development_agent.native_queue import effect_window
 
             effect_window(self.app, session, actor, row, standing=True)
-        elif monitor_cancelled():
-            deny("DEVELOPMENT_AUTHORITY_LOST")
+        require_active()
         binding = _binding(row, grant)
         prior = session.scalars(
             select(AuditEventRow)
@@ -422,6 +398,7 @@ class OperatingDevelopment:
             if len(previous) > 1:
                 deny("STANDING_INSPECTION_AMBIGUOUS")
         self.leases.repository.refresh_event_cursor()
+        require_active()
         if previous:
             observed = self.git.read(actor, workspace_id, previous[0].id)
         else:
@@ -439,6 +416,7 @@ class OperatingDevelopment:
             self.creator.permission(actor, row, session)
             decision = self._record(session, actor, row, use, self.creator, CREATE, creation)
         self.leases.repository.refresh_event_cursor()
+        require_active()
         authority = CreateWorkspaceRequest(
             **owner,
             inspection_id=observed.inspection_id,
@@ -456,6 +434,7 @@ class OperatingDevelopment:
             _limits(scope, selection, limits)
         args = actor, workspace_id, authority, selection, limits
         plan = worker.dispatches.preview(*args)
+        require_active()
         return worker.dispatches.admit(None, *args, plan.plan_hash, standing_use=use)
 
     def _apply(self, actor, workspace_id, use, authority, dispatch_id):

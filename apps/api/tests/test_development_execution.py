@@ -1565,7 +1565,9 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
         == "pause_requested"
     )
     restart_pipeline()
-    assert await service.run_once(authority.worker_id, actor) is None
+    from app.development_agent.execution import REVIEW_HANDOFF_CONFIRMED
+
+    assert await service.run_once(authority.worker_id, actor) is REVIEW_HANDOFF_CONFIRMED
     app.state.repository.reload()
     reviewed = app.state.repository.tasks[c.iteration.task_id]
     assert reviewed.id == development[-1].task_id == pubplan.task_id

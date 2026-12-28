@@ -1,6 +1,5 @@
 """Advance only reviewed, already leased native work under the pinned standing scope."""
 
-import asyncio
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -25,6 +24,7 @@ from app.models.operational_authorization import (
 )
 from app.models.publication_lifecycle import AdvancePublication, PublicationRequest
 from app.models.self_build import WorkspaceIntent
+from app.operating_cancellation import guard_commit, run_native
 from app.operating_development import GrantMonitor, OperatingDevelopment
 from app.operating_native_commit import approve
 from app.operating_source_validation import OperatingSourceValidation
@@ -86,10 +86,10 @@ async def admit_owned(worker, actor, worker_id):
         # The first poll can issue a challenge. Only an independent authenticated
         # readback unlocks the next poll, and only for this original run.
         try:
-            reservation, use = await asyncio.to_thread(service.reserve, actor, intent)
+            reservation, use = await run_native(service.reserve, actor, intent)
         except DomainError as error:
             if error.code == "INSTALLATION_CHECK_PENDING":
-                _hold_pending(app, actor, intent, plan)
+                await run_native(_hold_pending, app, actor, intent, plan)
             raise
         monitor = GrantMonitor(app, actor, use)
         selection = ContextSelection(paths=scope.source_validation.allowed_paths)
@@ -129,6 +129,7 @@ def _hold_pending(app, actor, intent, plan):
             or workspace._workspace_plan(intent, run) != plan
         ):
             refuse("STANDING_AUTHORITY_CHANGED")
+        guard_commit(session)
 
     leases.renew_lease(
         plan.task_id, intent.worker_id, intent.lease_token, seconds, commit_guard=guard
@@ -293,7 +294,7 @@ async def continue_owned(worker, actor, workspace_id, authority, root, dispatch_
     if monitor is None or not worker.settings.worker_enabled:
         refuse("STANDING_AUTHORITY_DISABLED")
     if monitor.renewal_delay() <= 0:
-        await asyncio.to_thread(monitor.renew)
+        await run_native(monitor.renew)
     args = worker, actor, workspace_id, authority, dispatch_id
     with worker.dispatches.repository.sessions() as session:
         history = native_queue.history(worker, actor, root, dispatch_id, session)

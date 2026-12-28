@@ -46,11 +46,18 @@ WORKER_VERIFICATION_SOURCES = (
     "self_build/commit_recovery_read.py",
     "self_build/commit_runner.py",
     "self_build/commit_completion.py",
+    "operating_cancellation.py",
     "operating_development.py",
     "operating_standing.py",
     "self_improvement/backlog_repository.py",
     # The installation and controller must agree on the signed role bindings
     # and on local or qualified cloud eligibility before accepting a receipt.
+    "autonomous_worker/service.py",
+    "model_providers/ollama.py",
+    "model_qualification/metrics.py",
+    "model_qualification/profile.py",
+    "model_qualification/ranking.py",
+    "self_build/service.py",
     "model_qualification/scheduled_routing.py",
     "provider_configuration/standing.py",
     "provider_configuration/owner_qualification.py",

@@ -4,6 +4,7 @@ import hmac
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.event import listen
 
 from app.db.models import AuditEventRow, DevelopmentWorkspaceRow, SystemStateRow
 from app.models.agent_runtime import AgentRunSnapshot, AgentRunSpecification
@@ -135,67 +136,88 @@ def dispatch(
         authority_check=guard,
         execution_deadline=execution_deadline,
     )
-    with service.repository.leases._write() as session:
-        # Existing global state serializes stop, lease fences and competing claims.
-        if (
-            session.scalar(select(SystemStateRow).where(SystemStateRow.id == 1).with_for_update())
-            is None
-        ):
-            fail("GUEST_COMMAND_UNAVAILABLE", "Native runtime state unavailable.")
-        row, _, plan = service._fence(actor, workspace_id, request, session)
-        checked = fold(service._entries(session, row.task_id, journal_id))
-        if checked != snapshot or plan != snapshot.intent.plan:
-            fail("GUEST_COMMAND_UNAVAILABLE", "Original command journal changed.")
-        if (
-            _native_deadline(service, actor, request, expected, checked, session)
-            < execution_deadline
-        ):
-            fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
-        history = list(
-            session.scalars(
-                select(AuditEventRow)
-                .where(
-                    AuditEventRow.task_id == row.task_id,
-                    AuditEventRow.event_type == "development_validation.guest_command_dispatch",
+
+    def claim():
+        with service.repository.leases._write() as session:
+            # Existing global state serializes stop, lease fences and competing claims.
+            if (
+                session.scalar(
+                    select(SystemStateRow).where(SystemStateRow.id == 1).with_for_update()
                 )
-                .limit(129)
+                is None
+            ):
+                fail("GUEST_COMMAND_UNAVAILABLE", "Native runtime state unavailable.")
+            row, _, plan = service._fence(actor, workspace_id, request, session)
+            checked = fold(service._entries(session, row.task_id, journal_id))
+            if checked != snapshot or plan != snapshot.intent.plan:
+                fail("GUEST_COMMAND_UNAVAILABLE", "Original command journal changed.")
+            if (
+                _native_deadline(service, actor, request, expected, checked, session)
+                < execution_deadline
+            ):
+                fail("GUEST_COMMAND_UNAVAILABLE", "Native execution authority was shortened.")
+            history = list(
+                session.scalars(
+                    select(AuditEventRow)
+                    .where(
+                        AuditEventRow.task_id == row.task_id,
+                        AuditEventRow.event_type == "development_validation.guest_command_dispatch",
+                    )
+                    .limit(129)
+                )
             )
-        )
-        if len(history) >= 129:
-            fail("GUEST_COMMAND_UNAVAILABLE", "Command dispatch history requires reconciliation.")
-        for event in history:
-            try:
-                previous = SignedGuestCommand.model_validate(event.payload["payload"]["command"])
-                # Expired commands remain durable claims. Verify their signature
-                # before reading identifiers; malformed lineage cannot hide one.
-                # A task's key rotation requires explicit reconciliation, not a
-                # permissive verification fallback or automatic claim reset.
-                if previous.key_id != key_id or not recorded_signature_matches(
-                    previous, signing_key
+            if len(history) >= 129:
+                fail(
+                    "GUEST_COMMAND_UNAVAILABLE", "Command dispatch history requires reconciliation."
+                )
+            for event in history:
+                try:
+                    previous = SignedGuestCommand.model_validate(
+                        event.payload["payload"]["command"]
+                    )
+                    # Expired commands remain durable claims. Verify their signature
+                    # before reading identifiers; malformed lineage cannot hide one.
+                    # A task's key rotation requires explicit reconciliation, not a
+                    # permissive verification fallback or automatic claim reset.
+                    if previous.key_id != key_id or not recorded_signature_matches(
+                        previous, signing_key
+                    ):
+                        fail(
+                            "GUEST_COMMAND_UNAVAILABLE",
+                            "Command dispatch history is unauthenticated.",
+                        )
+                except (KeyError, TypeError, ValueError):
+                    fail("GUEST_COMMAND_UNAVAILABLE", "Command dispatch history is invalid.")
+                if previous.binding.journal_id == expected.journal_id and (
+                    previous.binding.started_digest == expected.started_digest
+                    or previous.binding.command_run_id == expected.command_run_id
                 ):
                     fail(
-                        "GUEST_COMMAND_UNAVAILABLE", "Command dispatch history is unauthenticated."
+                        "GUEST_COMMAND_ALREADY_CLAIMED",
+                        "Recover evidence or reconcile; never resend.",
                     )
-            except (KeyError, TypeError, ValueError):
-                fail("GUEST_COMMAND_UNAVAILABLE", "Command dispatch history is invalid.")
-            if previous.binding.journal_id == expected.journal_id and (
-                previous.binding.started_digest == expected.started_digest
-                or previous.binding.command_run_id == expected.command_run_id
-            ):
-                fail(
-                    "GUEST_COMMAND_ALREADY_CLAIMED", "Recover evidence or reconcile; never resend."
-                )
-        boundary_check(expected)
-        service._emit(
-            session,
-            actor,
-            row.task_id,
-            "guest_command_dispatch",
-            {
-                "command": command.model_dump(mode="json"),
-                "state": "claimed",
-            },
-        )
+            boundary_check(expected)
+
+            def require_time(transaction):
+                transaction.flush()
+                if datetime.now(UTC) >= min(command.expires_at, execution_deadline):
+                    fail("GUEST_COMMAND_UNAVAILABLE", "Native command claim expired.")
+
+            # The independent boundary check can span the command or boot deadline.
+            require_time(session)
+            listen(session, "before_commit", require_time, once=True)
+            service._emit(
+                session,
+                actor,
+                row.task_id,
+                "guest_command_dispatch",
+                {
+                    "command": command.model_dump(mode="json"),
+                    "state": "claimed",
+                },
+            )
+
+    service.with_queued_source(actor, workspace_id, request, claim)
     service.repository.leases.repository.refresh_event_cursor()
     guard()
     channel.send(command, authority_check=guard)

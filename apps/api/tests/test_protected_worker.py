@@ -541,6 +541,13 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
         # Both processes must agree on the actual launch, signed scope and
         # local/verified admission code before an old challenge can be confirmed.
         for module in (
+            "autonomous_worker/service.py",
+            "model_providers/ollama.py",
+            "operating_cancellation.py",
+            "model_qualification/metrics.py",
+            "model_qualification/profile.py",
+            "model_qualification/ranking.py",
+            "self_build/service.py",
             "model_qualification/scheduled_routing.py",
             "provider_configuration/standing.py",
             "provider_configuration/owner_qualification.py",

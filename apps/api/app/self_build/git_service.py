@@ -15,6 +15,7 @@ from app.models.git_inspection import (
     RepositoryInspectionPlan,
     RepositoryObservation,
 )
+from app.operating_cancellation import guard_commit, require_active
 from app.operating_development import decision_sponsor
 from app.operating_sponsor import native_control, recheck_control
 from app.runtime_supervisor import windows_job as job_module
@@ -201,6 +202,7 @@ class GitInspectionService:
         self.operator(sponsor, row, session)
         # The installed sponsor challenge may block past an executor permission,
         # lease or decision deadline. Only local checks follow that challenge.
+        policy = self.workspace.policies.get(row.repository_id)
         recheck_control(self.app, session, row.id, sponsor)
         self.workspace.authorize(actor, row.task_id, session, write=True)
         self.permission(actor, row.task_id, session)
@@ -210,7 +212,8 @@ class GitInspectionService:
         )
         if now >= expires:
             raise DomainError("SELF_BUILD_APPROVAL_REQUIRED", "The exact approval expired.", 403)
-        return row, plan, self.workspace.policies.get(row.repository_id)
+        guard_commit(session)
+        return row, plan, policy
 
     def inspect(self, actor, workspace_id, request):
         with self.repository.leases._write() as session:
@@ -222,9 +225,11 @@ class GitInspectionService:
         def guard():
             with self.repository.leases._write() as session:
                 self.fence(actor, workspace_id, request, session)
+            require_active()
 
         observer = self.tool()
         observer.authority_check = guard
+        require_active()
         observation = RepositoryObservation(**observer.inspect(policy, plan.base_sha))
         finished = datetime.now(UTC)
         with self.repository.leases._write() as session:

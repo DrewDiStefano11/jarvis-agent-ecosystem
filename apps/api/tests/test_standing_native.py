@@ -157,6 +157,53 @@ def test_standing_native_checkout_resumes_original_decisions_without_operator_or
     assert (c.target / DOC).read_bytes() == b"Original description\n"
 
 
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("step", ["inspection", "creation"])
+def test_cancel_during_checkout_challenge_stops_next_effect(native, monkeypatch, step):
+    from app.operating_development import GrantMonitor
+    from tests.test_standing_authorization import cancel_during_check
+
+    c = native
+    monitor = GrantMonitor(c.app, c.worker, c.use)
+    service = c.development.git if step == "inspection" else c.development.creator
+    original = service.fence
+    challenge = service.operator
+    returned = []
+    blocked = []
+
+    def install(block):
+        def delayed(*args):
+            challenge(*args)
+            if in_fence and not blocked:
+                blocked.append(True)
+                block()
+
+        in_fence = []
+
+        def fence(*args, **kwargs):
+            in_fence.append(True)
+            try:
+                result = original(*args, **kwargs)
+                if blocked:
+                    returned.append(True)
+                    raise DomainError("TEST_REACHED_NEXT_EFFECT", "Late checkout", 409)
+                return result
+            finally:
+                in_fence.pop()
+
+        monkeypatch.setattr(service, "operator", delayed)
+        monkeypatch.setattr(service, "fence", fence)
+
+    asyncio.run(
+        cancel_during_check(
+            lambda: monitor.run(c.development.materialize, c.worker, c.workspace_id, monitor),
+            install,
+        )
+    )
+    assert blocked == [True] and not returned
+    assert not c.target.exists()
+
+
 @pytest.mark.parametrize("revoke", ["stop", "installation"])
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 def test_revocation_between_inspection_and_creation_prevents_materialization(

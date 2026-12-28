@@ -48,6 +48,27 @@ def _pin_queued_source(operation):
         def write():
             return operation(self, actor, workspace_id, request, *args, **kwargs)
 
+        return self.with_queued_source(actor, workspace_id, request, write)
+
+    return run
+
+
+class ValidationJournalService:
+    def __init__(self, app, *, state_reader, receipt_verifier):
+        self.app = app
+        self.workspace = app.state.self_build_workspace_service
+        self.repository = self.workspace.repository
+        self.runtime = app.state.agent_runtime_service
+        # Trusted host adapters, never values selected by model or request payload.
+        self.state_reader = state_reader
+        self.verifier = receipt_verifier
+
+    def with_queued_source(self, actor, workspace_id, request, operation):
+        """Hold queued source pins through a synchronous operation and its commits.
+
+        Capture before entering any writer. Only physical measurements can be
+        reused. The journal must still fence the live authority in each writer.
+        """
         hold = getattr(self.state_reader, "with_pins", None)
         if callable(hold):
             with self.repository.sessions() as session:
@@ -74,21 +95,8 @@ def _pin_queued_source(operation):
                             "VALIDATION_OWNER_MISMATCH",
                             "Validation requires the original owner and plan.",
                         )
-                    return hold(row, session, binding.queue_id, write)
-        return write()
-
-    return run
-
-
-class ValidationJournalService:
-    def __init__(self, app, *, state_reader, receipt_verifier):
-        self.app = app
-        self.workspace = app.state.self_build_workspace_service
-        self.repository = self.workspace.repository
-        self.runtime = app.state.agent_runtime_service
-        # Trusted host adapters, never values selected by model or request payload.
-        self.state_reader = state_reader
-        self.verifier = receipt_verifier
+                    return hold(row, session, binding.queue_id, operation)
+        return operation()
 
     def _context(self, actor, workspace_id, session, *, write):
         row = session.get(DevelopmentWorkspaceRow, workspace_id)

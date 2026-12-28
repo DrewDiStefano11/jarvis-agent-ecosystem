@@ -56,6 +56,8 @@ The local channel uses one message per connection, refuses remote clients, check
 
 Check the emergency stop and the installed worker binding before searching for a coding model. The worker must find a current, signed coding profile with a matching installed manifest or a signed, individually qualified provider and model on an explicitly enabled verified route. A free allowance alone is insufficient. If the model is unavailable the reviewed child stays queued without a run, lease, workspace reservation or operating policy. Recheck the same role in each admission transaction. The provider still performs its own dispatch checks.
 
+A blocking sponsor challenge can outlast a permission or lease. The worker rechecks the executor's effective workspace permission after the last reservation challenge. The scheduler samples the lease time after acquiring the writer and rechecks eligibility after its authorization guard. Cancelling the poll signals outstanding startup, reservation, renewal and checkout work and waits for it to settle. Inspect durable checkpoints before resuming an interrupted operation. A cancellation cannot undo an effect already completed.
+
 ### Reopen the queued validation
 
 Use the separately authorized protected journal process for staging and validation. It must start with model execution, worker dispatch and cloud access disabled. Its reader reconstructs the original standing admission and verifies the persisted edit, queue, acknowledgements, live installation, permissions and lease. It cannot select a new dispatch, call a model or issue a decision. The receipt service does not gain this authority.
@@ -66,11 +68,13 @@ Budget the entire operation from the original admission, including time spent in
 
 Measure the queued source and Git references before acquiring the SQLite writer. Keep the physical pins through the write, recheck the recorded binding, permissions and live lease inside the transaction and check the pins again at commit. Release the pins at the end of that call. A new call requires a fresh measurement.
 
+Apply the same rules to direct media, launcher, boot and guest command transactions. Recheck forward progress after each blocking acknowledgement before allocating a directory, creating an ISO or writing a registration. Check again after the file opens and before writing bytes. Preserve a partial allocation for reconciliation. Never adopt it as an authorized image or retry a consumed claim. Boot and command claims must still be within their original deadlines when the final guard returns and when the transaction commits.
+
 ## Local handoff after protected validation
 
 With no publication authority, the worker verifies the current committed source, original queue and lease, acknowledged final journal, authenticated receipts and live standing grant. It holds the committed source and reference checks through settlement and rechecks the original dispatch budget. It pauses the task as `under_review` with `validation:<journal-id>` and records `development.local_validation_review_handoff` in the same transaction as the runtime pause request and lease settlement. Check the journal digest, exact commit SHA, attempt and checkpoint against the durable pause metadata. A failed gate, expired authority, changed source or missing publisher for an authorized publication path cannot produce this handoff.
 
-If confirmation is interrupted, the same worker can confirm `development_local_validation_review_required` from the matching durable records before checking inference capacity. A recovered poll returns without contacting a provider. This creates neither a new attempt nor new effect authority. The result remains pending independent review. The handoff does not create a PR, authorize acceptance, count as integration or trigger further development. A subsequent publication or integration needs its own supported authority.
+If confirmation is interrupted, the same worker can confirm `development_local_validation_review_required` from the matching durable records before checking inference capacity. The worker still requires its configured provider at startup. Confirming a saved pause ends the entire poll before a capacity check, provider request, tool, coordination or unrelated planning dispatch. This creates neither a new attempt nor new effect authority. The result remains pending independent review. The handoff does not create a PR, authorize acceptance, count as integration or trigger further development. A subsequent publication or integration needs its own supported authority.
 
 ## Withdrawal and recovery
 

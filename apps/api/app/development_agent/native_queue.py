@@ -539,7 +539,7 @@ def defer(service, actor, authority, value, error):
 
 
 def _require_not_cancelled(service):
-    from app.operating_development import monitor_cancelled
+    from app.operating_cancellation import monitor_cancelled
 
     stopped = getattr(service, "_native_stop", None)
     if monitor_cancelled() or (

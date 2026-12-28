@@ -26,6 +26,7 @@ from app.models.agent_runtime import (
 )
 from app.models.development_dispatch import DevelopmentLimits
 from app.models.operational_authorization import MachineInstallationTrust
+from app.operating_cancellation import guard_commit, require_active, run_native
 from app.operating_standing import _lineage
 from app.operational_authorization import deny
 from app.routine_deployment import admission_closed
@@ -132,6 +133,7 @@ def _require_coder(worker, scope, limits):
 
 
 def _eligible(worker, actor, worker_id, trust, task_id, session, limits):
+    require_active()
     state = worker.app.state
     auth = state.operating_authorization
     auth.system(session)
@@ -195,6 +197,7 @@ def _eligible(worker, actor, worker_id, trust, task_id, session, limits):
     _require_coder(worker, scope, limits)
     # Do not spend an attempt on RBAC that expired during the signed lineage checks.
     permissions()
+    require_active()
     return "run-standing-" + digest([fingerprint, lineage, trust.model_dump(mode="json")])[:40]
 
 
@@ -251,8 +254,10 @@ def _start(worker, actor, worker_id, trust, task_id, limits):
             lease = leases._require_lease(session, task_id, worker_id, token, datetime.now(UTC))
             if lease.attempt_number != 1 or session.get(TaskRow, task_id).status != "in_progress":
                 deny("STANDING_OWNER_REQUIRED")
+        guard_commit(session)
 
     def commit(command):
+        require_active()
         runtime.handle_authorized(
             command,
             actor,
@@ -279,6 +284,7 @@ def _start(worker, actor, worker_id, trust, task_id, limits):
         if current.state.value != step:
             continue
         if step == "queued" and token is None:
+            require_active()
             owned = leases.acquire_task(worker_id, task_id=task_id, commit_guard=guard)
             if owned is None:
                 return False
@@ -356,9 +362,7 @@ async def start_reviewed_child(worker, actor, worker_id, trust):
         return None
     for task_id in ids:
         try:
-            run_id = await asyncio.to_thread(
-                _start, worker, actor, worker_id, trust, task_id, limits
-            )
+            run_id = await run_native(_start, worker, actor, worker_id, trust, task_id, limits)
             if run_id:
                 return run_id
         except (DomainError, AgentRuntimeError):

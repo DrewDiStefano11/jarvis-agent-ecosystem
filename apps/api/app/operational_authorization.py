@@ -20,6 +20,7 @@ from app.models.operational_authorization import (
     VerifierTrust,
     WorkspacePolicyEvaluation,
 )
+from app.operating_cancellation import guard_commit
 from app.self_build.policy import digest
 
 POLICY_APPROVED = "operating_policy.approved"
@@ -137,6 +138,8 @@ class OperatingAuthorization:
 
     def emit(self, session, kind, task_id, actor_id, payload, *, allow_stop=False):
         state = self.system(session, allow_stop=allow_stop)
+        if actor_id == DECISION_ISSUER and not allow_stop:
+            guard_commit(session)
         self.leases._add_event(
             session,
             kind,

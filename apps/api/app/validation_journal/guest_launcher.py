@@ -431,21 +431,25 @@ def _preflight(
     from app.operating_hyperv import require_operating_hyperv
 
     journal = fence.delivery.service
-    with journal.repository.leases._write() as session:
-        journal._fence(
-            fence.delivery.actor,
-            fence.delivery.workspace_id,
-            fence.delivery.request,
-            session,
-            advancing=True,
-        )
-        require_operating_hyperv(
-            journal,
-            session,
-            fence.delivery.request,
-            registration.binding,
-            enrollment_sha256=enrollment_digest,
-        )
+
+    def check():
+        with journal.repository.leases._write() as session:
+            journal._fence(
+                fence.delivery.actor,
+                fence.delivery.workspace_id,
+                fence.delivery.request,
+                session,
+                advancing=True,
+            )
+            require_operating_hyperv(
+                journal,
+                session,
+                fence.delivery.request,
+                registration.binding,
+                enrollment_sha256=enrollment_digest,
+            )
+
+    fence.delivery.with_source(check)
     verify_protected_start(
         registry_root,
         enrollment_digest,

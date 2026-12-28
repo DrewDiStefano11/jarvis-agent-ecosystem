@@ -56,6 +56,10 @@ def domain_failure_category(code):
     return categories.get(code, "authority_lost" if code in authority_codes else "internal_error")
 
 
+# A settled handoff consumes a whole worker poll without dispatching new work.
+REVIEW_HANDOFF_CONFIRMED = object()
+
+
 class DevelopmentExecutor:
     """Application-owned provider calls. Model output grants no filesystem authority."""
 
@@ -86,7 +90,7 @@ class DevelopmentExecutor:
 
         # A previously recorded pause must survive loss of the provider or quota.
         if await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor):
-            return None
+            return REVIEW_HANDOFF_CONFIRMED
         self.enabled()
         from app.development_agent.standing_worker import admit_owned, continue_owned
         from app.operational_authorization import DECISION_ISSUER

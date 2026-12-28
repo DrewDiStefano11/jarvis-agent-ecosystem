@@ -146,6 +146,63 @@ def reserve(c, request, approval):
 
 
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_reservation_rechecks_executor_after_last_grant_challenge(candidate, monkeypatch):
+    from app.autonomous_worker.provisioning import _find_permission
+    from app.db.models import DevelopmentWorkspaceRow
+    from app.identity import service as identities
+    from app.models.identity import AssignPermissionRequest
+    from app.operational_authorization import WORKSPACE_DECISION
+
+    c = candidate
+    intent = start(c)
+    configure(c)
+    approval = c.authorization.issue_standing(c.worker, intent)
+    grants = c.app.state.operating_runtime_grants
+    identity = c.app.state.identity_service
+    permission = _find_permission(identity, "self_build.workspace")
+    denial = identities.now() + timedelta(minutes=2)
+    identity.assign_permission(
+        c.worker.actor_id,
+        AssignPermissionRequest(
+            permission_id=permission.id,
+            effect="deny",
+            resource_type="task",
+            resource_id=c.policy.task_id,
+            starts_at=denial,
+        ),
+    )
+    require = grants.require
+    challenged = []
+
+    def crossing(session, *args):
+        result = require(session, *args)
+        if session.scalar(
+            select(AuditEventRow.id).where(AuditEventRow.event_type == WORKSPACE_DECISION)
+        ):
+            challenged.append(True)
+            monkeypatch.setattr(identities, "now", lambda: denial)
+        return result
+
+    monkeypatch.setattr(grants, "require", crossing)
+    with pytest.raises(DomainError) as error:
+        reserve(c, intent, approval)
+    assert error.value.code == "SELF_BUILD_PERMISSION_DENIED" and challenged == [True]
+    with c.app.state.repository.session_factory() as session:
+        assert (
+            session.scalar(
+                select(DevelopmentWorkspaceRow).where(
+                    DevelopmentWorkspaceRow.task_id == c.policy.task_id
+                )
+            )
+            is None
+        )
+        for model in (AuditEventRow, OutboxEventRow):
+            assert (
+                session.scalar(select(model).where(model.event_type == WORKSPACE_DECISION)) is None
+            )
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 def test_standing_child_derives_finite_authority_and_reuses_grant_and_outbox(candidate):
     c = candidate
     intent = start(c)
@@ -333,6 +390,35 @@ async def test_standing_coder_preflight_uses_exact_live_hosted_role(capacity):
     selected = grant, SimpleNamespace(model="model"), pin
     provider.configuration_guard = lambda: False
     assert await qualified_coder(worker, scope) is None
+
+
+async def cancel_during_check(operation, install):
+    """Cancel a real poll after a positive blocking check, before it returns."""
+    import asyncio
+    import threading
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    resume = threading.Event()
+    finished = threading.Event()
+
+    def block():
+        loop.call_soon_threadsafe(entered.set)
+        assert resume.wait(20)
+        finished.set()
+
+    install(block)
+    task = asyncio.create_task(operation())
+    try:
+        await asyncio.wait_for(entered.wait(), 60)
+        task.cancel()
+        await asyncio.sleep(0)
+        draining = not task.done()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert draining and finished.is_set()
 
 
 @pytest.mark.asyncio
@@ -689,6 +775,34 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
         assert run() is None
     with state.task_leases._write() as session:
         session.get(SystemStateRow, 1).emergency_stop = False
+    if not hybrid:
+        from app.development_agent import standing_start
+
+        def install(block):
+            check = standing_start._lineage
+
+            def delayed(*args):
+                result = check(*args)
+                block()
+                return result
+
+            interrupted.setattr(standing_start, "_lineage", delayed)
+
+        with monkeypatch.context() as interrupted:
+            asyncio.run(
+                cancel_during_check(
+                    lambda: start_reviewed_child(worker, c.worker, owner.id, c.trust), install
+                )
+            )
+        with state.repository.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(AgentRuntimeRunRow).where(AgentRuntimeRunRow.task_id == task_id)
+                )
+                is None
+            )
+            assert session.get(TaskLeaseRow, task_id) is None
+
     original = state.task_leases.acquire_task
 
     def revoke_before_claim(*args, **kwargs):
@@ -736,6 +850,39 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
     first = run()
     assert first is not None and first[0] == run_id
     assert run() == first
+    if not hybrid:
+        # Cancellation while the reservation policy is still being recorded
+        # must roll back the new decision and its outbox item in this poll.
+        def interrupt_issuance(block):
+            emit = c.authorization.emit
+
+            def delayed(session, kind, *args, **kwargs):
+                event_id = emit(session, kind, *args, **kwargs)
+                if kind == POLICY_APPROVED:
+                    block()
+                return event_id
+
+            interrupted.setattr(c.authorization, "emit", delayed)
+
+        with monkeypatch.context() as interrupted:
+            asyncio.run(
+                cancel_during_check(
+                    lambda: admit_owned(worker, c.worker, owner.id), interrupt_issuance
+                )
+            )
+        with state.repository.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(DevelopmentWorkspaceRow).where(
+                        DevelopmentWorkspaceRow.task_id == task_id
+                    )
+                )
+                is None
+            )
+            for model in (AuditEventRow, OutboxEventRow):
+                assert (
+                    session.scalar(select(model).where(model.event_type == POLICY_APPROVED)) is None
+                )
     with state.task_leases._write() as session:
         session.get(TaskLeaseRow, task_id).expires_at = datetime.now(UTC) + timedelta(seconds=8)
     asyncio.run(admit_owned(worker, c.worker, owner.id))

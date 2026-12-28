@@ -16,6 +16,46 @@ from tests.test_standing_authorization import workspace as workspace
 from tests.test_validation_evidence import KEY, state
 
 
+@pytest.mark.asyncio
+async def test_recovered_review_ends_outer_poll_before_unrelated_queued_planning(
+    tmp_path, monkeypatch
+):
+    from tests.test_autonomous_worker import FakeRouter, worker_fixture
+    from tests.test_development_execution import local_worker
+
+    router = FakeRouter([])
+    app, client, _, owner = worker_fixture(tmp_path, router=router)
+    try:
+        service = app.state.autonomous_worker_service
+        executor = local_worker(app, None)
+        service.development_executor = executor
+        calls = []
+
+        def confirmed(worker, worker_id, actor):
+            assert worker is executor and worker_id == owner.id
+            calls.append(actor.actor_id)
+            return True
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("confirmed review must consume this poll")
+
+        monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
+        monkeypatch.setattr("app.development_agent.native_queue.confirm_review_handoffs", confirmed)
+        monkeypatch.setattr(executor, "enabled", unexpected)
+        monkeypatch.setattr(service, "tool_executor", SimpleNamespace(run_once=unexpected))
+        monkeypatch.setattr(service, "coordinator", SimpleNamespace(run_available=unexpected))
+        monkeypatch.setattr(service, "_acquire_work", unexpected)
+        monkeypatch.setattr(router, "execute", unexpected)
+        assert await service.run_once(owner.id) is None
+        assert calls == [app.state.settings.autonomous_worker_actor_id]
+        assert not router.requests
+        assert app.state.repository.tasks["task-demo"].status == "queued"
+        run = app.state.agent_runtime_service.repository.load_run("run-autonomous-1")
+        assert run.state == "queued" and run.active_attempt_id is None
+    finally:
+        client.__exit__(None, None, None)
+
+
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 @pytest.mark.parametrize("outcome", ["lost_confirmation", "rejected"])
 def test_verified_local_review_settles_only_the_original_lease(

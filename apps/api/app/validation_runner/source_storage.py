@@ -97,27 +97,30 @@ def stage_native_source(
         {**binding.model_dump(), "capsule_digest": capsule.capsule_digest}
     )
 
+    medium = build_source_media(capsule, payload, authority_check=authority_check)
+
     def guard():
         authority_check()
         journal.acknowledge(actor, workspace_id, request, snapshot)
+        # Acknowledging the original checkpoint can block. Only a fresh
+        # progress check may authorize the next allocation or write.
+        with journal.repository.leases._write() as session:
+            journal._fence(
+                actor, workspace_id, request, session, advancing=resume_registration_digest is None
+            )
+            require_operating_hyperv(
+                journal,
+                session,
+                request,
+                binding,
+                enrollment_sha256=enrollment_digest,
+                image_byte_count=len(medium),
+            )
 
-    medium = build_source_media(capsule, payload, authority_check=authority_check)
-    guard()
-    with journal.repository.leases._write() as session:
-        journal._fence(
-            actor, workspace_id, request, session, advancing=resume_registration_digest is None
-        )
-        require_operating_hyperv(
-            journal,
-            session,
-            request,
-            binding,
-            enrollment_sha256=enrollment_digest,
-            image_byte_count=len(medium),
-        )
-    try:
+    def stage():
+        guard()
         if resume_registration_digest is None:
-            staged = _stage_files(
+            return _stage_files(
                 storage_root,
                 registry_root,
                 binding,
@@ -129,7 +132,7 @@ def stage_native_source(
                 started_digest=snapshot.digest,
             )
         else:
-            staged = _reopen_staged_files(
+            return _reopen_staged_files(
                 storage_root,
                 registry_root,
                 binding,
@@ -140,6 +143,9 @@ def stage_native_source(
                 started_digest=snapshot.digest,
                 registration_digest=resume_registration_digest,
             )
+
+    try:
+        staged = journal.with_queued_source(actor, workspace_id, request, stage)
     except (OSError, ValueError):
         refuse()
 
@@ -243,8 +249,9 @@ def _stage_files(
         handle = stack.enter_context(windows_directory(allocation, internal=True))
         private_windows_acl(handle, sid)
         allocation_id = _identity(allocation.stat(follow_symlinks=False))
-        guard()
-        image_id = _write_new(image, medium, image_digest, sid, create_file, security, kernel)
+        image_id = _write_new(
+            image, medium, image_digest, sid, create_file, security, kernel, guard
+        )
         registration = StorageRegistration(
             binding=binding,
             owner=capsule.owner,
@@ -269,7 +276,6 @@ def _stage_files(
         record = RegisteredValidationVm(registration=registration, journal_id=journal_id)
         raw = record.model_dump_json().encode("utf-8")
         registration_digest = sha256(raw).hexdigest()
-        guard()
         _write_new(
             registry_root / f"controller-storage-{registration_digest}.json",
             raw,
@@ -278,6 +284,7 @@ def _stage_files(
             create_file,
             security,
             kernel,
+            guard,
         )
         guard()
     return StagedSource(record, registration_digest, capsule, image_digest, len(medium))
@@ -342,8 +349,11 @@ def _private_creation(sid):
         kernel.LocalFree(descriptor)
 
 
-def _write_new(path, content, expected_digest, sid, create_file, security, kernel):
+def _write_new(path, content, expected_digest, sid, create_file, security, kernel, guard):
+    guard()
     with _open_new_private_file(path, sid, create_file, security, kernel) as output:
+        # A delayed open must not authorize any bytes on its own.
+        guard()
         output.write(content)
         output.flush()
         os.fsync(output.fileno())

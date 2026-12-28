@@ -31,6 +31,7 @@ from app.models.development_dispatch import (
     EditingBinding,
 )
 from app.models.domain import Task
+from app.operating_cancellation import guard_commit, require_active
 from app.operating_development import admission_sponsor
 from app.operational_authorization import DECISION_ISSUER
 from app.self_build.policy import digest
@@ -39,7 +40,6 @@ from app.self_improvement.draft_capacity import configured_review_pending_limit
 
 POLICY_SOURCE_PATHS = (
     "routine_changes.py",
-    "autonomous_worker/service.py",
     *WORKER_VERIFICATION_SOURCES,
     "development_validation/evidence.py",
     "self_improvement/schedule.py",
@@ -112,7 +112,6 @@ POLICY_SOURCE_PATHS = (
     "context/budget.py",
     "model_providers/contracts.py",
     "model_providers/policy.py",
-    "model_providers/ollama.py",
     "model_providers/openai_compatible.py",
     "model_providers/factory.py",
     "model_providers/free_capacity.py",
@@ -519,6 +518,7 @@ class DevelopmentDispatchService:
                         self.app, session, actor, row, authority, plan, use=standing_use
                     )
                     self.creation.operator(sponsor, row, session)
+                    guard_commit(session)
                     issuer = RuntimeActorContext(
                         actor_id=DECISION_ISSUER, stable_key=DECISION_ISSUER
                     )
@@ -549,10 +549,12 @@ class DevelopmentDispatchService:
                         )
                     )
                 guard.in_transaction(session)
+                require_active()
             return record
 
         record = self.reader.inspect(actor, workspace_id, authority, selection, finalize=finalize)
         self.repository.leases.repository.refresh_event_cursor()
+        require_active()
         self.acknowledge(actor, authority, workspace_id, record, root=True)
         return record
 
