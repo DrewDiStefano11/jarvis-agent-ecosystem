@@ -34,7 +34,7 @@ Independent code-path audit of `main` (`5a4dc8b7`) plus cross-PR transition effe
 
 ## Part 2 — Seven-Day Unattended Operational Acceptance Guide for Drew (Priority 7)
 
-Once Codex finishes permanent-host enrollment, PRs #267/#269 (and `L3R-APD` + #270) are deployed, and the pre-campaign boot/recovery drill passes, Drew can use JARVIS normally while observing its 168-hour (7-day) unattended reliability campaign.
+Follow the [operating release gates](../operating-release-acceptance.md) first. Record the approved deployment, enrollment, genuine user task, autonomous draft, independent review, continued scheduler admission and successful boot and recovery drill. Record the UTC start and baseline ledger only after those gates pass.
 
 > **No new monitoring daemon is needed.** Every criterion below uses JARVIS's existing UI routes, `scripts/jarvis.ps1`, `scripts/permanent-host-acceptance.py`, `reliability.json`, and read-only SQLite / GitHub records.
 
@@ -77,6 +77,6 @@ Once per day during the 7-day campaign (without stopping or mutating the runtime
    ```powershell
    $python = (Resolve-Path .\apps\api\.venv\Scripts\python.exe).Path
    $status = .\scripts\jarvis.ps1 status --json | ConvertFrom-Json
-   & $python scripts/permanent-host-acceptance.py --reliability-runtime-home $status.runtimeHome --runtime-diagnostics --discover
+   & $python scripts/permanent-host-acceptance.py --reliability-runtime-home $status.runtimeHome --runtime-diagnostics --discover --reliability-window-days 8
    ```
-   - Confirm `reliability-window: PASS` (`observedDays: 7/7`) in the generated `.local/permanent-host-acceptance/<timestamp>/acceptance.md`. *(Note: `permanent-host-acceptance.py` intentionally exits with code `2` and `production_ready: false` because Criterion A is runtime availability only; pair that report with the SQLite audit receipts, merged routine PR URL(s), and $0.00 provider billing screenshots from the table above to sign off full 7-day operational acceptance.)*
+   - At exactly 168 hours the interval touches eight UTC dates. Require all eight observed dates and a passing reliability check. Capture the UTC end time and compare the boundary days against the start snapshot and timestamped logs. If reporting later, include every date starting at the original baseline. Missing coverage or ambiguous incidents block sign-off. Calendar buckets alone cannot establish 168 hours of service, autonomous productivity, reviewed improvements, deployment or zero spend. Correlate each criterion with the independent evidence above.
