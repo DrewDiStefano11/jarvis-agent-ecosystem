@@ -157,6 +157,7 @@ class ModelRouter:
             )
             and provider.name not in requirements.provider_denylist
             and (requirements.allow_remote or provider.is_local)
+            and (not hasattr(provider, "supports_request") or provider.supports_request(request))
             and (
                 not hasattr(provider, "free_eligible")
                 or provider.free_eligible(self.effective_model(provider, request, requirements))
