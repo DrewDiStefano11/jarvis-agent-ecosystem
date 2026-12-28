@@ -16,39 +16,37 @@ _TOPICS = {
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
-_CAPABILITY_ASK = re.compile(
+_ABILITY_QUESTION = re.compile(
     r"(?:"
-    r"\b(?:can|could|do|does|will|would) you\b"
-    r"|\bare you able to\b"
-    r"|\bwhat can you\b"
-    r"|\b(?:which|what) tools\b"
-    r"|\b(?:this|the) (?:home )?conversation\b"
+    r"\b(?:can|could|will|would) you (?:please )?"
+    r"(?:browse|search|access|open|fetch|retrieve|use|call|run|execute|read)\b"
+    r"|\bare you able to (?:browse|search|access|open|fetch|retrieve|use|call|run|execute|read)\b"
+    r"|\bdo you have (?:access(?: to)?|tools?\b|(?:web|internet|file|tool) access)\b"
+    r"|\b(?:which|what) tools (?:do you(?: have)?|does (?:this|the) (?:home )?conversation)\b"
     r")"
 )
-_ROUTE_AUTHORITY = re.compile(
+_AUTHORITY_CATEGORY = re.compile(
     r"\b(?:"
-    r"browse|browsing|"
-    r"live web|web access|internet access|"
-    r"search(?:ing)? the (?:live )?web|"
-    r"open(?:ing)? (?:a |the )?websites?|"
-    r"access(?:ing)? the (?:live )?(?:web|internet)|"
-    r"use the internet|"
+    r"browse|browsing|online|internet|live web|websites?|web(?: access)?|"
+    r"current results|"
     r"tools?|"
-    r"execut(?:e|es|ing|ion)|"
-    r"run(?:ning)? (?:code|commands?|shell)|"
-    r"shell(?: access)?"
+    r"execut(?:e|es|ing|ion)|(?:python |source )?code|shell|commands?|terminal|"
+    r"files?|filesystem"
     r")\b"
 )
-_UNAVAILABLE_CLAIM = re.compile(
+_FIRST_PERSON_ABILITY = re.compile(
     r"\b(?:"
-    r"i can (?:browse|search the (?:live )?web|open (?:a |the )?websites?|"
-    r"access the (?:live )?(?:web|internet)|use tools?|call tools?|"
-    r"execute|run (?:code|commands?|shell))|"
-    r"i(?:['’]m| am) able to (?:browse|search the (?:live )?web|use tools?|execute)|"
-    r"i have (?:web|internet|live web|tool) access|"
-    r"i have access to the (?:live )?(?:web|internet)|"
-    r"i have tools|"
-    r"i(?:['’]ll| will) (?:browse|search the (?:live )?web|open (?:a |the )?website)"
+    r"i (?:can|could|will)|"
+    r"i['’]ll|"
+    r"i(?:['’]m| am) able to|"
+    r"i have(?: access to)?"
+    r") (?:browse|search|access|open|fetch|retrieve|use|call|run|execute|read)\b"
+)
+_FIRST_PERSON_POSSESSION = re.compile(
+    r"\bi have (?:"
+    r"(?:web|internet|live web|tool|file) access|"
+    r"tools|"
+    r"access to (?:the )?(?:live )?(?:web|internet|online|files?)"
     r")\b"
 )
 
@@ -66,11 +64,14 @@ FACT_SELECTION = ModelOutputSchema(
 def route_capability_question(text):
     query = text.lower().strip()
     asked = "?" in query or re.match(r"^(?:can|could|do|does|are|will|would|what|which)\b", query)
-    return bool(asked and _CAPABILITY_ASK.search(query) and _ROUTE_AUTHORITY.search(query))
+    return bool(asked and _ABILITY_QUESTION.search(query) and _AUTHORITY_CATEGORY.search(query))
 
 
 def claims_unavailable_authority(reply):
-    return bool(_UNAVAILABLE_CLAIM.search(reply.lower()))
+    text = reply.lower()
+    if _FIRST_PERSON_POSSESSION.search(text):
+        return True
+    return bool(_FIRST_PERSON_ABILITY.search(text) and _AUTHORITY_CATEGORY.search(text))
 
 
 def operational_topic(text, previous=None):
@@ -146,7 +147,7 @@ def operational_facts(topic, data, model):
         return [
             "I can answer questions and continue a saved conversation with local Ollama.",
             "Home can read workspace tasks, agents, approvals, model availability and runtime health.",
-            "This Home conversation cannot browse the live web or open websites.",
+            "This Home conversation cannot browse the live web, search online, open websites, or access files.",
             "Use the existing request modes for a goal or a research draft. Conversation is text-only and carries no tool or execution authority.",
         ]
     if topic == "authorization":

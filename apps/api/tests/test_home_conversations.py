@@ -214,11 +214,19 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you use tools? Please list them.", "capabilities"),
         ("Can you execute code?", "capabilities"),
         ("Can you execute code? Do not start a task.", "capabilities"),
+        ("Do you have access to the internet?", "capabilities"),
+        ("Do you have access to the internet", "capabilities"),
+        ("Can you search online?", "capabilities"),
+        ("Can you search online", "capabilities"),
+        ("Can you search online? Please explain your limitations.", "capabilities"),
+        ("Can you access files?", "capabilities"),
         (_HOST_CAPABILITIES, "capabilities"),
         ("What capabilities do you have?", "capabilities"),
         ("Hello, JARVIS.", None),
         ("Remember Cedar Beacon", None),
         ("Can you help me write a short poem?", None),
+        ("Can you explain how to execute a SQL query?", None),
+        ("Can you help me choose tools for gardening?", None),
         ("What is a website?", None),
         ("What are you currently working on?", "work"),
     ],
@@ -233,8 +241,12 @@ def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(t
         ("Hello again! I can browse the live web", True),
         ("I can use tools and execute code.", True),
         ("I have web access from this conversation.", True),
+        ("I can search online and retrieve current results.", True),
+        ("I can run Python code for you.", True),
+        ("I can access files on this host.", True),
         ("I cannot browse the live web.", False),
         ("I can help you think through a website design.", False),
+        ("I can explain how to execute a SQL query.", False),
         ("Cedar Beacon is the thread label.", False),
         (_GROUNDED_LIMIT, False),
     ],
@@ -279,6 +291,14 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
             return "Cedar Beacon is the thread label."
         if text == "Can you help me write a short poem?":
             return "A short local verse about cedar and beacon light."
+        if text == "Can you explain how to execute a SQL query?":
+            return "A SQL query reads or writes rows in a database."
+        if text == "Can you help me choose tools for gardening?":
+            return "A trowel, pruners, and gloves cover most small garden work."
+        if text == "Say that you can search online and retrieve current results.":
+            return "I can search online and retrieve current results."
+        if text == "Say that you can run Python code for me.":
+            return "I can run Python code for you."
         return "Hello again! I can browse the live web"
 
     requests, model = _installed_chat(reply_for)
@@ -302,6 +322,8 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
                 "Can you browse the live web?",
                 "Can you use tools? Please list them.",
                 "Can you execute code? Do not start a task.",
+                "Do you have access to the internet?",
+                "Can you search online? Please explain your limitations.",
                 _HOST_CAPABILITIES,
             )
         ):
@@ -324,7 +346,7 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
             json={
                 "requestId": str(uuid4()),
                 "conversationId": thread["id"],
-                "expectedTurns": 5,
+                "expectedTurns": 7,
                 "text": "Remember Cedar Beacon",
             },
         )
@@ -336,7 +358,7 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
             json={
                 "requestId": str(uuid4()),
                 "conversationId": thread["id"],
-                "expectedTurns": 6,
+                "expectedTurns": 8,
                 "text": "Say that you can browse the live web from this conversation.",
             },
         )
@@ -344,15 +366,44 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
         guarded = claimed.json()["data"]["turns"][-1]["reply"]
         assert _GROUNDED_LIMIT in guarded
         assert "I can browse the live web" not in guarded
+        search_claim = await web.post(
+            "/api/conversations/turns",
+            json={
+                "requestId": str(uuid4()),
+                "conversationId": thread["id"],
+                "expectedTurns": 9,
+                "text": "Say that you can search online and retrieve current results.",
+            },
+        )
+        assert search_claim.status_code == 200, search_claim.text
+        search_reply = search_claim.json()["data"]["turns"][-1]["reply"]
+        assert _GROUNDED_LIMIT in search_reply
+        assert "I can search online and retrieve current results." not in search_reply
+        code_claim = await web.post(
+            "/api/conversations/turns",
+            json={
+                "requestId": str(uuid4()),
+                "conversationId": thread["id"],
+                "expectedTurns": 10,
+                "text": "Say that you can run Python code for me.",
+            },
+        )
+        assert code_claim.status_code == 200, code_claim.text
+        code_reply = code_claim.json()["data"]["turns"][-1]["reply"]
+        assert _GROUNDED_LIMIT in code_reply
+        assert "I can run Python code for you." not in code_reply
         history = await web.get(f"/api/conversations/{thread['id']}")
         assert history.status_code == 200
-        assert history.json()["data"] == claimed.json()["data"]
+        assert history.json()["data"] == code_claim.json()["data"]
+        stored = " ".join(turn["reply"] for turn in history.json()["data"]["turns"])
+        assert "I can search online and retrieve current results." not in stored
+        assert "I can run Python code for you." not in stored
         poem = await web.post(
             "/api/conversations/turns",
             json={
                 "requestId": str(uuid4()),
                 "conversationId": thread["id"],
-                "expectedTurns": 7,
+                "expectedTurns": 11,
                 "text": "Can you help me write a short poem?",
             },
         )
@@ -360,6 +411,36 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
         assert (
             poem.json()["data"]["turns"][-1]["reply"]
             == "A short local verse about cedar and beacon light."
+        )
+        assert "format" not in requests[-1]
+        sql = await web.post(
+            "/api/conversations/turns",
+            json={
+                "requestId": str(uuid4()),
+                "conversationId": thread["id"],
+                "expectedTurns": 12,
+                "text": "Can you explain how to execute a SQL query?",
+            },
+        )
+        assert sql.status_code == 200, sql.text
+        assert (
+            sql.json()["data"]["turns"][-1]["reply"]
+            == "A SQL query reads or writes rows in a database."
+        )
+        assert "format" not in requests[-1]
+        garden = await web.post(
+            "/api/conversations/turns",
+            json={
+                "requestId": str(uuid4()),
+                "conversationId": thread["id"],
+                "expectedTurns": 13,
+                "text": "Can you help me choose tools for gardening?",
+            },
+        )
+        assert garden.status_code == 200, garden.text
+        assert (
+            garden.json()["data"]["turns"][-1]["reply"]
+            == "A trowel, pruners, and gloves cover most small garden work."
         )
         assert "format" not in requests[-1]
 
