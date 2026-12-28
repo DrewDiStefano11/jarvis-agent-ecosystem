@@ -100,6 +100,8 @@ def configure(
     target,
     publisher_ids,
     credential_target=None,
+    publisher_app=None,
+    publisher_session=None,
     validation_service=None,
     verified_boundary_guard=None,
     hosted_ci_guard=None,
@@ -117,7 +119,17 @@ def configure(
     consumer = PublicationValidationConsumer(
         service=validation_service, verified_boundary_guard=verified_boundary_guard
     )
-    broker = WindowsCredentialBroker(credential_target) if credential_target is not None else None
+    if credential_target is not None and (
+        publisher_app is not None or publisher_session is not None
+    ):
+        fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
+    if publisher_session is not None and publisher_app is None:
+        fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
+    broker = (
+        WindowsCredentialBroker(credential_target)
+        if credential_target is not None
+        else publisher_session
+    )
     slots = getattr(app.state, "github_publication_slots", None)
     if slots is None:
         maximum = getattr(
@@ -135,6 +147,7 @@ def configure(
         publisher_ids=publisher_ids,
         validation=consumer,
         broker=broker,
+        publisher_app=publisher_app,
         hosted_ci_guard=hosted_ci_guard,
         configuration_guard=current,
         slots=slots,

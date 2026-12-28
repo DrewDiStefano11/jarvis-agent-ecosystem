@@ -135,6 +135,7 @@ class InstalledWorker:
     target: object | None = None
     publisher_ids: tuple[int, ...] = ()
     hosted_ci_guard: object | None = None
+    publisher_session: object | None = None
 
 
 def _install_worker(app, installation):
@@ -179,6 +180,7 @@ def _install_worker(app, installation):
             target is not None
             or installation.publisher_ids
             or installation.hosted_ci_guard is not None
+            or installation.publisher_session is not None
         ):
             deny(unavailable)
     else:
@@ -190,11 +192,20 @@ def _install_worker(app, installation):
             or not callable(installation.hosted_ci_guard)
         ):
             deny(unavailable)
+        publisher = installation.publisher_session
+        if publisher is not None:
+            from app.github_publication.publisher_app import PublisherBroker
+
+            if type(publisher) is not PublisherBroker or publisher.target != target:
+                deny(unavailable)
+            publisher.pins.check(target, installation.publisher_ids)
         service = configure(
             app,
             target=target,
             publisher_ids=installation.publisher_ids,
-            credential_target="Jarvis/GitHub/standing-draft",
+            credential_target="Jarvis/GitHub/standing-draft" if publisher is None else None,
+            publisher_app=publisher.pins if publisher is not None else None,
+            publisher_session=publisher,
             validation_service=journal,
             verified_boundary_guard=current,
             hosted_ci_guard=installation.hosted_ci_guard,

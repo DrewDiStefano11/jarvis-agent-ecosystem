@@ -8,6 +8,7 @@ from app.agent_runtime.authorization import RuntimeActorContext, ScopedRuntimeEv
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, TaskRow
 from app.github_publication.capacity import PublicationSlots
+from app.github_publication.publisher_app import PublisherApp, PublisherBroker, PublisherSession
 from app.github_publication.validation_consumer import require_guard
 from app.models import publication_lifecycle as contracts
 from app.models.publication_lifecycle import PublicationPlan
@@ -32,6 +33,7 @@ class PublicationService:
         publisher_ids,
         validation,
         broker=None,
+        publisher_app=None,
         hosted_ci_guard=None,
         configuration_guard=None,
         slots=None,
@@ -44,6 +46,22 @@ class PublicationService:
             or len(set(self.publisher_ids)) != len(self.publisher_ids)
             or any(type(value) is not int or value <= 0 for value in self.publisher_ids)
         ):
+            fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
+        binding = ""
+        if publisher_app is not None:
+            if type(publisher_app) is not PublisherApp:
+                fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
+            publisher_app.check(target, self.publisher_ids)
+            if broker is not None and (
+                type(broker) not in (PublisherBroker, PublisherSession)
+                or broker.target != target
+                or broker.pins != publisher_app
+            ):
+                fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
+            binding = repr(publisher_app) + (
+                Path(__file__).parents[1] / "routine_merge_authority.py"
+            ).read_text(encoding="utf-8")
+        elif isinstance(broker, (PublisherBroker, PublisherSession)):
             fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
         self.validation, self.broker, self.hosted_ci_guard = validation, broker, hosted_ci_guard
         self.configuration_guard = configuration_guard
@@ -59,6 +77,7 @@ class PublicationService:
                 + Path(contracts.__file__).read_text(encoding="utf-8")
                 + repr(target)
                 + repr(self.publisher_ids)
+                + binding
             ).encode()
         ).hexdigest()
 

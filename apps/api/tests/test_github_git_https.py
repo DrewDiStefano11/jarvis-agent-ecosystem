@@ -324,3 +324,210 @@ async def test_response_cannot_acknowledge_an_unverified_publication(response_ki
             "changed-repository": "GITHUB_REPOSITORY_IDENTITY_CHANGED",
         }[response_kind]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "overbroad",
+        "other_repo",
+        "wrong_bot",
+        "all_repos",
+        "revoked",
+        "expired",
+        "other_app",
+        "during_post",
+    ],
+)
+async def test_protected_publisher_installation_session(monkeypatch, fault):
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from app import routine_merge_authority as authority
+    from app.github_publication.publisher_api import GitHubPublisherAPI
+    from app.github_publication.publisher_app import (
+        PublisherApp,
+        PublisherBroker,
+        publication_pass,
+        publisher_session,
+    )
+    from app.github_publication.service import PublicationService
+
+    pins = PublisherApp(7, 8, 9, 42, "draft-bot")
+    permissions = {
+        "contents": "write",
+        "pull_requests": "write",
+        "metadata": "read",
+        "checks": "read",
+        "statuses": "read",
+    }
+    events = []
+    revoked = False
+
+    def guard():
+        if revoked:
+            raise DomainError("REVOKED", "Revoked", 403)
+
+    def issuer(request):
+        assert request.url.host == "api.github.com"
+        events.append(request.method)
+        if request.url.path == "/repos/example/repository/installation":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 8,
+                    "app_id": 99 if fault == "other_app" else 7,
+                    "target_id": 9,
+                    "app_slug": "draft-bot",
+                    "suspended_at": None,
+                    "repository_selection": "all" if fault == "all_repos" else "selected",
+                    "permissions": permissions,
+                },
+            )
+        if request.method == "POST":
+            assert request.url.path == "/app/installations/8/access_tokens"
+            assert json.loads(request.content) == {
+                "repository_ids": [123],
+                "permissions": {
+                    "contents": "write",
+                    "pull_requests": "write",
+                    "checks": "read",
+                    "statuses": "read",
+                },
+            }
+            return httpx.Response(
+                201,
+                json={
+                    "token": "ghs_fixture",
+                    "expires_at": (
+                        datetime.now(UTC) + timedelta(minutes=-1 if fault == "expired" else 30)
+                    ).isoformat(),
+                    "repositories": [{"id": 99 if fault == "other_repo" else 123}],
+                    "permissions": {**permissions, "checks": "write"}
+                    if fault == "overbroad"
+                    else permissions,
+                },
+            )
+        assert request.headers["Authorization"] == "Bearer ghs_fixture"
+        if request.method == "DELETE":
+            assert request.url.path == "/installation/token"
+            return httpx.Response(204)
+        assert request.url.path == "/users/draft-bot[bot]"
+        return httpx.Response(
+            200,
+            json={
+                "id": 99 if fault == "wrong_bot" else 42,
+                "type": "Bot",
+                "login": "draft-bot[bot]",
+            },
+        )
+
+    def publish(request):
+        nonlocal revoked
+        if request.method == "POST":
+            assert fault == "during_post"
+            revoked = True
+            return httpx.Response(
+                200,
+                content=packet(b"unpack ok\n") + packet(b"ok refs/heads/codex/job\n") + b"0000",
+                headers={"content-type": "application/x-git-receive-pack-result"},
+            )
+        assert request.url.path != "/user"
+        if request.url.path.endswith("/info/refs"):
+            return httpx.Response(
+                200,
+                content=synthetic_advertisement(),
+                headers={"content-type": "application/x-git-receive-pack-advertisement"},
+            )
+        if request.url.path.endswith("/branches/main"):
+            return httpx.Response(200, json={"name": "main", "commit": {"sha": "a" * 40}})
+        return identity(request)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        authority.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(issuer)),
+    )
+    monkeypatch.setattr(authority.jwt, "encode", lambda *args, **kwargs: "fixture")
+    factory = PublisherBroker(
+        TARGET,
+        pins,
+        lambda check: publisher_session(TARGET, pins, lambda: SecretStr("fixture"), guard=check),
+    )
+    context = publication_pass(factory, guard)
+    if fault not in (None, "revoked", "during_post"):
+        with pytest.raises(DomainError), context:
+            pytest.fail("Invalid installation admitted")
+        if "POST" in events:
+            assert events[-1] == "DELETE"
+        else:
+            assert fault in ("all_repos", "other_app")
+        return
+    with context as broker:
+
+        def profile(app, credentials=None):
+            return PublicationService(
+                None,
+                target=TARGET,
+                publisher_ids=(42,),
+                validation=None,
+                broker=credentials,
+                publisher_app=app,
+            ).policy_digest
+
+        assert profile(pins, broker) == profile(pins) != profile(replace(pins, installation_id=77))
+        assert profile(pins, factory) == profile(pins)
+        with pytest.raises(DomainError):
+            profile(replace(pins, installation_id=77), broker)
+        push = candidate()
+        git, _ = service(publish, broker=broker, fence=Fence(sha256(push.body).hexdigest()))
+        api = GitHubPublisherAPI(
+            TARGET, broker, Fence(), publisher_ids=(42,), transport=httpx.MockTransport(publish)
+        )
+        assert await api.base_head() == "a" * 40
+        revoked = fault == "revoked"
+        if fault == "during_post":
+            with pytest.raises(DomainError) as error:
+                await git.push(push)
+            assert revoked and error.value.code == "REVOKED"
+        elif revoked:
+            with pytest.raises(DomainError):
+                await git.advertise()
+        else:
+            assert await git.advertise() == synthetic_advertisement()
+    assert events == ["GET", "POST", "GET", "DELETE"]
+    revoked = False
+    with pytest.raises(DomainError):
+        broker.resolve()
+    with publication_pass(factory, guard) as renewed:
+        assert renewed is not broker
+        assert renewed.resolve() is not None
+    assert events == ["GET", "POST", "GET", "DELETE"] * 2
+
+
+@pytest.mark.parametrize("failure", ["key", "factory"])
+def test_publisher_credential_errors_do_not_leak(failure):
+    from app.github_publication.publisher_app import (
+        PublisherApp,
+        PublisherBroker,
+        publication_pass,
+        publisher_session,
+    )
+
+    pins = PublisherApp(7, 8, 9, 42, "draft-bot")
+
+    def unavailable(*args):
+        raise OSError("private diagnostic")
+
+    def factory(guard):
+        return publisher_session(TARGET, pins, unavailable, guard=guard)
+
+    broker = PublisherBroker(TARGET, pins, unavailable if failure == "factory" else factory)
+    with pytest.raises(DomainError) as error, publication_pass(broker, lambda: None):
+        pytest.fail("missing credential admitted")
+    assert error.value.code == "GITHUB_CREDENTIAL_UNAVAILABLE"
+    assert "private diagnostic" not in str(error.value)
+    assert error.value.__suppress_context__

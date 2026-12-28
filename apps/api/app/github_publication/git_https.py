@@ -28,6 +28,7 @@ from app.github_publication.git_protocol import (
     packet,
     receive_result,
 )
+from app.github_publication.publisher_app import PublisherSession
 from app.github_publication.transport import GitHubRetry, RepositoryTarget
 from app.github_publication.windows_credential_reader import CredentialBroker
 
@@ -75,6 +76,8 @@ class GitHubPushHTTPS:
         self._scope = ContextVar("github_publication_rpc", default=None)
 
     def _check(self, operation, digest):
+        if type(self._broker) is PublisherSession:
+            self._broker.resolve()
         result = self._fence.check(operation, digest)
         if result is not None:
             if inspect.iscoroutine(result):
@@ -109,6 +112,17 @@ class GitHubPushHTTPS:
             await asyncio.gather(work, watch, return_exceptions=True)
             self._scope.reset(scope)
 
+    async def _publisher(self, token):
+        if type(self._broker) is PublisherSession:
+            self._broker.confirm(self.target, self._publisher_ids, token)
+            return
+        try:
+            principal = json.loads(await self._exchange(identity=True, publisher=True, token=token))
+            if type(principal.get("id")) is not int or principal["id"] not in self._publisher_ids:
+                raise ValueError
+        except (ValueError, AttributeError, TypeError, UnicodeError):
+            fail("GITHUB_PUBLISHER_IDENTITY_CHANGED", 403)
+
     async def _exchange(self, *, identity=False, publisher=False, body=None, token=None):
         scope = self._scope.get()
         if scope is None:
@@ -127,18 +141,7 @@ class GitHubPushHTTPS:
             fail("GITHUB_CREDENTIAL_UNAVAILABLE")
         if not identity:
             await self._identity(token)
-            try:
-                principal = json.loads(
-                    await self._exchange(identity=True, publisher=True, token=token)
-                )
-                if (
-                    not isinstance(principal, dict)
-                    or type(principal.get("id")) is not int
-                    or principal["id"] not in self._publisher_ids
-                ):
-                    raise ValueError
-            except (ValueError, UnicodeError, KeyError, TypeError):
-                fail("GITHUB_PUBLISHER_IDENTITY_CHANGED", 403)
+            await self._publisher(token)
         repository = f"/{self.target.owner}/{self.target.name}"
         if identity:
             host = "https://api.github.com"

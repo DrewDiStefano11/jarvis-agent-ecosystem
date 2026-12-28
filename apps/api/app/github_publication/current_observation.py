@@ -6,6 +6,7 @@ import httpx
 
 from app.github_publication.collector import collect
 from app.github_publication.journal import PublicationJournal
+from app.github_publication.publisher_app import publication_pass
 from app.github_publication.service import fail
 from app.github_publication.transport import GitHubReader
 
@@ -41,11 +42,14 @@ def collect_guarded(
     if service.broker is None:
         fail("GITHUB_CREDENTIAL_UNAVAILABLE")
     guard()
-    reader = Reader(service.target, service.broker)
-    try:
-        return collect(reader, pr_number, approved_base_sha, publisher_ids=service.publisher_ids)
-    finally:
-        reader.close()
+    with publication_pass(service.broker, guard) as broker:
+        reader = Reader(service.target, broker)
+        try:
+            return collect(
+                reader, pr_number, approved_base_sha, publisher_ids=service.publisher_ids
+            )
+        finally:
+            reader.close()
 
 
 def read_current(service, actor, snapshot):

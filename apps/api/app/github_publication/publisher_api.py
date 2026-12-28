@@ -71,12 +71,7 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
         except Exception:
             fail("GITHUB_CREDENTIAL_UNAVAILABLE")
         await self._identity(token)
-        try:
-            principal = json.loads(await self._exchange(identity=True, publisher=True, token=token))
-            if type(principal.get("id")) is not int or principal["id"] not in self._publisher_ids:
-                raise ValueError
-        except (ValueError, AttributeError, TypeError, UnicodeError):
-            fail("GITHUB_PUBLISHER_IDENTITY_CHANGED", 403)
+        await self._publisher(token)
         self._check(*scope)
         try:
             async with httpx.AsyncClient(

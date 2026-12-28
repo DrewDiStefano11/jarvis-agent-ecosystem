@@ -10,6 +10,7 @@ from app.github_publication.branch_publication import publish_branch
 from app.github_publication.git_https import GitHubPushHTTPS
 from app.github_publication.journal import PublicationJournal
 from app.github_publication.publisher_api import GitHubPublisherAPI
+from app.github_publication.publisher_app import publication_pass
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.transport import GitHubRetry
 from app.self_build.native_validation_state import state_from_recovery
@@ -181,7 +182,7 @@ def advance_publication(
                 if snapshot.push_request_digest is None:
                     fail("GITHUB_PUSH_INTENT_REQUIRED")
 
-        async def work():
+        async def work(broker):
             if snapshot.state == "blocked":
                 require()
                 if (
@@ -193,10 +194,10 @@ def advance_publication(
             require()
             fence = Fence()
             api = GitHubPublisherAPI(
-                service.target, service.broker, fence, publisher_ids=service.publisher_ids
+                service.target, broker, fence, publisher_ids=service.publisher_ids
             )
             git = GitHubPushHTTPS(
-                service.target, service.broker, fence, publisher_ids=service.publisher_ids
+                service.target, broker, fence, publisher_ids=service.publisher_ids
             )
             if await api.base_head() != plan.approved_base_sha:
                 fail("GITHUB_BASE_ADVANCED")
@@ -247,7 +248,8 @@ def advance_publication(
                 )
             snapshot = journal.acknowledge(actor, request, snapshot, source_guard)
             try:
-                asyncio.run(work())
+                with publication_pass(service.broker, require) as broker:
+                    asyncio.run(work(broker))
             except DomainError as error:
                 if snapshot.state not in {"blocked", "completed"}:
                     deadline = (

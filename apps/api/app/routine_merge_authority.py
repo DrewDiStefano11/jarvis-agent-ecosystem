@@ -404,8 +404,13 @@ def _request_json(client, method, path, status, **kwargs):
 
 
 @contextmanager
-def installation_credential(target, pins, signing_key, *, merge=False):
+def installation_credential(target, pins, signing_key, *, merge=False, publisher_guard=None):
     """Mint a selected-repo token for one pass or one merge, and revoke on exit."""
+    from app.github_publication.publisher_app import PublisherApp
+    from app.github_publication.validation_consumer import require_guard
+
+    publisher = type(pins) is PublisherApp
+    _require(publisher == (publisher_guard is not None) and not (publisher and merge))
     now = datetime.now(UTC)
     token = None
     with httpx.Client(
@@ -451,6 +456,19 @@ def installation_credential(target, pins, signing_key, *, merge=False):
                     "pull_requests": "write",
                 }
             )
+            if publisher:
+                permissions = {
+                    "contents": "write",
+                    "pull_requests": "write",
+                    "checks": "read",
+                    "statuses": "read",
+                }
+                _require(
+                    all(type(installation[k]) is int for k in ("id", "app_id", "target_id"))
+                    and installation["repository_selection"] == "selected"
+                    and installation["permissions"] == {**permissions, "metadata": "read"}
+                )
+                require_guard(publisher_guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
             data = _request_json(
                 client,
                 "POST",
@@ -473,9 +491,26 @@ def installation_credential(target, pins, signing_key, *, merge=False):
             _require(
                 data["permissions"] == {**permissions, "metadata": "read"}
                 and [item["id"] for item in data["repositories"]] == [target.repository_id]
+                and type(data["repositories"][0]["id"]) is int
                 and now < expires <= now + timedelta(minutes=61),
                 "ROUTINE_APP_TOKEN_REQUIRED",
             )
+            if publisher:
+                require_guard(publisher_guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
+                bot = _request_json(
+                    client,
+                    "GET",
+                    f"/users/{pins.slug}%5Bbot%5D",
+                    200,
+                    headers={"Authorization": "Bearer " + raw},
+                )
+                _require(
+                    bot["type"] == "Bot"
+                    and type(bot["id"]) is int
+                    and bot["id"] == pins.bot_id
+                    and bot["login"] == pins.slug + "[bot]",
+                    "GITHUB_PUBLISHER_IDENTITY_CHANGED",
+                )
         except (ValueError, TypeError, KeyError, AttributeError, jwt.PyJWTError, httpx.HTTPError):
             raise DomainError(
                 "ROUTINE_APP_TOKEN_REQUIRED", "GitHub App token unavailable.", 409

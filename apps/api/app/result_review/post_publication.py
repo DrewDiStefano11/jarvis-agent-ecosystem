@@ -130,6 +130,11 @@ def observe(app, actor, workspace_id, publication_id, request, *, authority_guar
         return item
 
     item = guard()
+
+    def require_current():
+        # The collector's credential guard is a synchronous no-result fence.
+        guard()
+
     plan = item.publication.plan
     slots = app.state.github_observation_slots
     try:
@@ -143,7 +148,7 @@ def observe(app, actor, workspace_id, publication_id, request, *, authority_guar
                 publication,
                 item.publication.pr_number,
                 plan.approved_base_sha,
-                guard,
+                require_current,
                 expected_branch=plan.branch,
                 expected_head=plan.commit_sha,
             )
