@@ -1,7 +1,7 @@
 # Independent Reliability Assessment & Seven-Day Operational Acceptance Guide
 
-Date: 2026-12-27  
-Author: Gemini (Independent Research & Architecture Workstream)  
+- Date: 2026-12-27
+- Author: Gemini (Independent Research & Architecture Workstream)
 Baseline `main`: `5a4dc8b7c8eea7d6ef04b9446356c0410b385e39`
 
 This document covers **Priority 4** (*Independent reliability and recovery assessment* across the 15 operational failure scenarios) and **Priority 7** (*Concise operational acceptance guide for Drew* reusing existing supervisor ledgers, SQLite audit records, and acceptance scripts without introducing a second monitoring system).

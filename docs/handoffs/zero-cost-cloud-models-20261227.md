@@ -1,7 +1,7 @@
 # Zero-Cost Cloud Intelligence & Provider Qualification Research Handoff
 
-Date: 2026-12-27  
-Author: Gemini (Independent Research & Architecture Workstream)  
+- Date: 2026-12-27
+- Author: Gemini (Independent Research & Architecture Workstream)
 Baseline `main`: `5a4dc8b7c8eea7d6ef04b9446356c0410b385e39` (post-PR #265 & PR #266; pairs with PR #270 runtime capability fixes)
 
 This maintained handoff fulfills **Priority 2** (*Zero-cost cloud intelligence research*). It evaluates realistically usable models across JARVIS's integrated providers (`app.model_providers`, `app.provider_configuration`) using primary provider documentation and retained repository diagnostics. **No stored JARVIS credentials were read or exercised, and no live paid or promotional inference was run.**

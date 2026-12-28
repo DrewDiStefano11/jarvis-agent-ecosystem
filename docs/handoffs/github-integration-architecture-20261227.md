@@ -1,8 +1,8 @@
 # Production GitHub Integration Architecture & Standing Authorization Design Handoff
 
-Date: 2026-12-27  
-Author: Gemini (Independent Research & Architecture Workstream)  
-Baseline `main`: `5a4dc8b7c8eea7d6ef04b9446356c0410b385e39`  
+- Date: 2026-12-27
+- Author: Gemini (Independent Research & Architecture Workstream)
+- Baseline `main`: `5a4dc8b7c8eea7d6ef04b9446356c0410b385e39`
 Related active PRs: PR #269 (`cursor/app-review-integration-d538`, Grok-owned), PR #267 (`codex/protected-worker-1227`, Codex-owned)
 
 This handoff resolves **Priority 1** (the production GitHub integration architecture blocker) and **Priority 5** (reducing unnecessary recurring owner interaction while preserving fail-closed security and least privilege). It does not modify PR #269, PR #267, repository protections, or production credentials.
