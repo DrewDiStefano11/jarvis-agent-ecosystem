@@ -161,7 +161,9 @@ def _canary_check_pins(scope, subject, acceptance, owner_key, revoked):
 
 def prepare_canary_routine_check(reader, scope, subject, code, acceptance, owner_key, *, revoked):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    return _prepare_routine_check(reader, scope, subject, code, pins)
+    payload = _prepare_routine_check(reader, scope, subject, code, pins)
+    require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
+    return payload
 
 
 def prepare_routine_check(reader, scope, subject, code):
@@ -421,7 +423,9 @@ def prepare_canary_independent_review_check(
 ):
     subject = governance_subject(reader, number)
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    return _prepare_review_check(reader, scope, number, pins, authorized_subject=subject)
+    payload = _prepare_review_check(reader, scope, number, pins, authorized_subject=subject)
+    require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
+    return payload
 
 
 def _prepare_review_check(reader, scope, number, pins, *, authorized_subject=None):
@@ -492,7 +496,12 @@ def reconcile_canary_independent_review_check(
     installation_guard,
 ):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    return _reconcile_review_check(reader, pins, subject, review_id, check_id, installation_guard)
+
+    def current():
+        require(callable(installation_guard) and installation_guard() is None)
+        require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
+
+    return _reconcile_review_check(reader, pins, subject, review_id, check_id, current)
 
 
 def _reconcile_review_check(reader, pins, subject, review_id, check_id, installation_guard):
@@ -546,6 +555,7 @@ def _reconcile_review_check(reader, pins, subject, review_id, check_id, installa
 
     def assert_withdrawn():
         require(withdrawn(), "ROUTINE_AUTOMATED_REVIEW_STILL_CURRENT")
+        require(installation_guard() is None)
 
     for check in eligible:
         reader.invalidate_independent_review_check(

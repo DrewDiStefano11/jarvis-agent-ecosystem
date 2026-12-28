@@ -105,8 +105,10 @@ def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault):
         owner = Ed25519PrivateKey.generate()
     key = owner.public_key().public_bytes_raw().hex()
 
+    withdrawn = False
+
     def revoked(_):
-        return fault == "revoked"
+        return fault == "revoked" or withdrawn
 
     def review():
         return prepare_canary_independent_review_check(
@@ -124,6 +126,19 @@ def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault):
                 issue()
             assert refused.value.code == "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
         return
+    checks = repo.checks
+
+    def revoke_during_read(*args, **kwargs):
+        nonlocal withdrawn
+        withdrawn = True
+        return checks(*args, **kwargs)
+
+    repo.checks = revoke_during_read
+    with pytest.raises(DomainError) as rejected:
+        review()
+    assert rejected.value.code == "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+    withdrawn = False
+    repo.checks = checks
     review_payload = review()
     assert review_payload["head_sha"] == subject.merge_commit
     repo.check_runs.append(
@@ -131,6 +146,41 @@ def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault):
     )
     assert governance()["external_id"] == subject.external_id("routine-low")
     assert scope.automatic is None
+    repo.checks = revoke_during_read
+    with pytest.raises(DomainError) as rejected:
+        governance()
+    assert rejected.value.code == "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+    withdrawn = False
+    repo.checks = checks
+    repo.bot_reviews[0]["state"] = "DISMISSED"
+    from app.routine_integration import reconcile_canary_independent_review_check
+
+    def invalidate(identifier, app_id, before_send, *, expected):
+        original = repo.reviews
+
+        def final_read(number):
+            nonlocal withdrawn
+            withdrawn = True
+            return original(number)
+
+        repo.reviews = final_read
+        before_send()
+        pytest.fail("revoked canary attempted an update")
+
+    repo.invalidate_independent_review_check = invalidate
+    with pytest.raises(DomainError) as rejected:
+        reconcile_canary_independent_review_check(
+            repo,
+            scope,
+            subject,
+            1,
+            630,
+            approval,
+            key,
+            revoked=revoked,
+            installation_guard=lambda: None,
+        )
+    assert withdrawn and rejected.value.code == "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
 
 
 @pytest.mark.parametrize(
