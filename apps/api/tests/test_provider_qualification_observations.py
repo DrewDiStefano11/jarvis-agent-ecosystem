@@ -612,3 +612,385 @@ def test_cloudflare_standing_grant_covers_the_six_case_suite(monkeypatch):
     too_wide = grant | {"remaining_requests": 7}
     monkeypatch.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", json.dumps([too_wide]))
     assert "cloudflare" not in approved_grants(Settings())
+
+
+def test_standing_runtime_adapters_preserve_timeouts_and_gpt_oss_low_reasoning():
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from app.core.config import Settings
+    from app.development_agent.config import DevelopmentProviderSettings, build_development_router
+    from app.model_providers.contracts import ModelCapability, ModelExecutionRequest
+    from app.model_providers.free_capacity import FreeCapacityRepository
+    from app.model_providers.registry import ProviderRegistry
+    from app.model_providers.retry import RetryExecutor, RetryPolicy
+    from app.model_providers.router import ModelRouter
+    from app.models.ai_capacity import CLOUDFLARE_NATIVE_SCREENING_MODEL, FreeAllowance
+    from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL
+    from app.provider_configuration.standing import make_adapter
+
+    now = datetime.now(UTC)
+    secret = SecretStr("standing-runtime-fixture-key")
+    key_hash = sha256(secret.get_secret_value().encode()).hexdigest()
+
+    def grant_for(integration, model, *, window=True, capabilities=None):
+        return FreeAllowance(
+            provider=integration,
+            integration=integration,
+            account_id="a" * 32,
+            shared_bucket=f"standing-{integration}",
+            models={model},
+            capabilities=capabilities
+            or {"chat", "text_generation", "code_generation", "structured_output"},
+            credential_env="FIXTURE_API_KEY",
+            credential_fingerprint=key_hash,
+            evidence_reference="fixture://standing-runtime",
+            verified_at=now - timedelta(minutes=1),
+            valid_until=now + timedelta(minutes=10),
+            window_start=(now - timedelta(minutes=1)) if window else None,
+            resets_at=(now + timedelta(minutes=10)) if window else None,
+            remaining_requests=6 if window else None,
+            nonbillable=True,
+            automatic_recharge=False,
+            credit_consumption=False,
+            billing_enabled=False,
+        )
+
+    groq_grant = grant_for("groq", GROQ_REASONING_DIAGNOSTIC_MODEL, window=False)
+    cf_grant = grant_for("cloudflare", CLOUDFLARE_NATIVE_SCREENING_MODEL)
+    or_grant = grant_for("openrouter", "google/gemma-4-31b-it:free")
+    settings = Settings(
+        _env_file=None,
+        JARVIS_MODEL_EXECUTION_MODE="free_only",
+        JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True,
+        JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED=True,
+        JARVIS_MODEL_OPENAI_COMPATIBLE_TIMEOUT_SECONDS=45,
+        JARVIS_MODEL_FREE_ALLOWANCES_JSON=(
+            f"[{groq_grant.model_dump_json()},{cf_grant.model_dump_json()},{or_grant.model_dump_json()}]"
+        ),
+    )
+    state = SimpleNamespace(
+        settings=settings,
+        provider_runtime_controls=SimpleNamespace(execution_mode="free_only"),
+        repository=SimpleNamespace(session_factory=lambda: None),
+        groq_capacity=SimpleNamespace(available=lambda *_args: True),
+        development_provider_settings=DevelopmentProviderSettings(
+            enabled=True,
+            provider="verified",
+            hosted_provider="groq",
+            model=GROQ_REASONING_DIAGNOSTIC_MODEL,
+            timeout_seconds=120,
+        ),
+    )
+
+    # Screening keeps the tight 8-second synthetic probe deadline.
+    screening_adapter = make_adapter(state, or_grant, secret, lambda: True, screening=True)
+    assert screening_adapter.timeout_seconds == 8
+    assert screening_adapter.strict_screening is True
+
+    # Production standing routes use configured runtime timeouts, not 8s screening caps.
+    runtime_or = make_adapter(state, or_grant, secret, lambda: True, screening=False)
+    assert runtime_or.timeout_seconds == 45
+    assert runtime_or.strict_screening is False
+
+    # Groq and Cloudflare GPT-OSS models keep the qualified low-reasoning envelope at runtime.
+    runtime_groq = make_adapter(
+        state,
+        groq_grant,
+        secret,
+        lambda: True,
+        screening=False,
+        timeout=state.development_provider_settings.timeout_seconds,
+    )
+    groq_payload = runtime_groq.completion_payload(
+        ModelExecutionRequest(
+            prompt="Return bounded JSON.",
+            model=GROQ_REASONING_DIAGNOSTIC_MODEL,
+            max_output_tokens=1024,
+        )
+    )
+    assert groq_payload["reasoning_effort"] == "low"
+
+    runtime_cf = make_adapter(state, cf_grant, secret, lambda: True, screening=False)
+    cf_payload = runtime_cf.completion_payload(
+        ModelExecutionRequest(
+            prompt="Return bounded JSON.",
+            model=CLOUDFLARE_NATIVE_SCREENING_MODEL,
+            max_output_tokens=256,
+        )
+    )
+    assert cf_payload["reasoning_effort"] == "low"
+
+    # Verified development router copies both full coding timeout and Groq low-reasoning posture.
+    app_with_groq = Settings(
+        _env_file=None,
+        JARVIS_MODEL_EXECUTION_MODE="free_only",
+        JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True,
+        JARVIS_MODEL_FREE_ALLOWANCES_JSON=f"[{groq_grant.model_dump_json()}]",
+    )
+
+    class ReadyStanding:
+        grants = {"groq": groq_grant}
+
+        def role_route(self, name, role):
+            assert (name, role) == ("groq", "coding")
+            return runtime_groq
+
+    existing_router = ModelRouter(
+        ProviderRegistry([]), RetryExecutor(RetryPolicy(maximum_attempts=1))
+    )
+    existing_router.registry.free_capacity = FreeCapacityRepository(lambda: None)
+    dev_router = build_development_router(
+        state.development_provider_settings,
+        existing_router,
+        app_with_groq,
+        standing_routes=ReadyStanding(),
+    )
+    assert dev_router is not None
+    copied_groq = dev_router.registry.get("groq")
+    assert copied_groq.timeout_seconds == 120
+    assert copied_groq.groq_low_reasoning is True
+    assert copied_groq.capabilities == frozenset(
+        {ModelCapability.CODE_GENERATION, ModelCapability.STRUCTURED_OUTPUT}
+    )
+
+
+@pytest.mark.asyncio
+async def test_standing_openrouter_transient_429_preserves_remaining_daily_bucket(tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    import httpx
+    from pydantic import SecretStr
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.config import Settings
+    from app.db.models import Base
+    from app.model_providers.contracts import ModelExecutionRequest
+    from app.model_providers.errors import QuotaExhaustedError, RateLimitError
+    from app.model_providers.free_capacity import FreeCapacityRepository
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.models.ai_capacity import FreeAllowance
+    from app.provider_configuration.standing import make_adapter
+
+    engine = create_engine(f"sqlite:///{(tmp_path / 'quota.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+
+    now = datetime.now(UTC)
+    secret = SecretStr("openrouter-runtime-fixture")
+    model = "google/gemma-4-31b-it:free"
+    grant = FreeAllowance(
+        provider="openrouter",
+        integration="openrouter",
+        account_id="openrouter-free-account",
+        shared_bucket="openrouter-daily",
+        models={model},
+        capabilities={"chat", "text_generation", "structured_output"},
+        credential_env="OPENROUTER_API_KEY",
+        credential_fingerprint=sha256(secret.get_secret_value().encode()).hexdigest(),
+        evidence_reference="fixture://openrouter-free",
+        verified_at=now - timedelta(minutes=1),
+        valid_until=now + timedelta(minutes=20),
+        window_start=now - timedelta(minutes=5),
+        resets_at=now + timedelta(hours=4),
+        remaining_requests=10,
+        nonbillable=True,
+        automatic_recharge=False,
+        credit_consumption=False,
+        billing_enabled=False,
+    )
+    capacity = FreeCapacityRepository(sessions)
+    capacity.configure([grant])
+    state = SimpleNamespace(
+        settings=Settings(
+            _env_file=None,
+            JARVIS_MODEL_EXECUTION_MODE="free_only",
+            JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=True,
+            JARVIS_MODEL_QUALIFIED_OPENROUTER_BYOK_DISABLED=True,
+            JARVIS_MODEL_FREE_ALLOWANCES_JSON=f"[{grant.model_dump_json()}]",
+        ),
+        provider_runtime_controls=SimpleNamespace(execution_mode="free_only"),
+        repository=SimpleNamespace(session_factory=sessions),
+        groq_capacity=None,
+    )
+
+    responses = [
+        httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            json={"error": {"message": "Rate limit exceeded: free-models-per-min."}},
+        ),
+        httpx.Response(
+            429,
+            json={"error": {"message": "Rate limit exceeded: free-models-per-day."}},
+        ),
+    ]
+    base_url = compatible_endpoint(grant)
+    async with httpx.AsyncClient(
+        base_url=base_url,
+        transport=httpx.MockTransport(lambda _req: responses.pop(0)),
+        trust_env=False,
+    ) as client:
+        adapter = make_adapter(state, grant, secret, lambda: True, screening=False)
+        adapter._client = client
+
+        # Per-minute 429 debits only the single attempted request; daily allowance stays usable.
+        with pytest.raises(RateLimitError):
+            await adapter.execute(
+                ModelExecutionRequest(
+                    prompt="Plan bounded step.", model=model, max_output_tokens=128
+                )
+            )
+        snap = capacity.snapshot()[0]
+        assert snap["remaining_requests"] == 9
+        assert snap["exhausted"] is False
+
+        # Hard daily quota 429 still immediately exhausts the entire bucket fail-closed.
+        with pytest.raises(QuotaExhaustedError):
+            await adapter.execute(
+                ModelExecutionRequest(
+                    prompt="Plan bounded step.", model=model, max_output_tokens=128
+                )
+            )
+        snap_after_hard = capacity.snapshot()[0]
+        assert snap_after_hard["remaining_requests"] == 0
+        assert snap_after_hard["exhausted"] is True
+
+
+@pytest.mark.asyncio
+async def test_router_skips_cloudflare_for_oversize_requests_instead_of_aborting(tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    import httpx
+    from pydantic import SecretStr
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.models import Base
+    from app.model_providers.budget import TaskBudget
+    from app.model_providers.contracts import ModelCapability, ModelExecutionRequest
+    from app.model_providers.free_capacity import FreeCapacityRepository
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.model_providers.openai_compatible import HealthCheckStrategy, OpenAICompatibleProvider
+    from app.model_providers.registry import ProviderRegistry
+    from app.model_providers.retry import RetryExecutor, RetryPolicy
+    from app.model_providers.router import ModelRouter, RoutingRequirements
+    from app.models.ai_capacity import CLOUDFLARE_NATIVE_SCREENING_MODEL, FreeAllowance
+
+    engine = create_engine(f"sqlite:///{(tmp_path / 'router_cf.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+
+    now = datetime.now(UTC)
+    secret = SecretStr("router-fixture-secret")
+    key_hash = sha256(secret.get_secret_value().encode()).hexdigest()
+
+    def build_grant(provider, model):
+        return FreeAllowance(
+            provider=provider,
+            integration=provider,
+            account_id="a" * 32,
+            shared_bucket=f"bucket-{provider}",
+            models={model},
+            capabilities={"chat", "text_generation", "structured_output"},
+            credential_env="FIXTURE_KEY",
+            credential_fingerprint=key_hash,
+            evidence_reference="fixture://router",
+            verified_at=now - timedelta(minutes=1),
+            valid_until=now + timedelta(minutes=20),
+            window_start=now - timedelta(minutes=5),
+            resets_at=now + timedelta(hours=2),
+            remaining_requests=6,
+            nonbillable=True,
+            automatic_recharge=False,
+            credit_consumption=False,
+            billing_enabled=False,
+        )
+
+    cf_grant = build_grant("cloudflare", CLOUDFLARE_NATIVE_SCREENING_MODEL)
+    gemini_model = "gemini-3.5-flash-lite"
+    gemini_grant = build_grant("gemini", gemini_model)
+    capacity = FreeCapacityRepository(sessions)
+    capacity.configure([cf_grant, gemini_grant])
+
+    cf_provider = OpenAICompatibleProvider(
+        name="cloudflare",
+        base_url=compatible_endpoint(cf_grant),
+        api_key=secret,
+        default_model=CLOUDFLARE_NATIVE_SCREENING_MODEL,
+        capabilities=frozenset({ModelCapability.CHAT, ModelCapability.STRUCTURED_OUTPUT}),
+        health_strategy=HealthCheckStrategy.CONFIGURATION,
+        execution_mode="free_only",
+        free_allowance=cf_grant,
+        free_capacity=capacity,
+        configuration_guard=lambda: True,
+    )
+
+    gemini_base = compatible_endpoint(gemini_grant)
+    async with httpx.AsyncClient(
+        base_url=gemini_base,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "model": gemini_model,
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+                },
+            )
+        ),
+        trust_env=False,
+    ) as gemini_client:
+        gemini_provider = OpenAICompatibleProvider(
+            name="gemini",
+            base_url=gemini_base,
+            api_key=secret,
+            default_model=gemini_model,
+            capabilities=frozenset({ModelCapability.CHAT, ModelCapability.STRUCTURED_OUTPUT}),
+            health_strategy=HealthCheckStrategy.CONFIGURATION,
+            execution_mode="free_only",
+            free_allowance=gemini_grant,
+            free_capacity=capacity,
+            configuration_guard=lambda: True,
+            client=gemini_client,
+        )
+        router = ModelRouter(
+            ProviderRegistry([cf_provider, gemini_provider]),
+            RetryExecutor(RetryPolicy(maximum_attempts=1)),
+        )
+        # 1536-token planning request exceeds Cloudflare's 256-token Workers Free bound;
+        # router must skip Cloudflare during eligibility rather than crashing on _execute().
+        oversize = ModelExecutionRequest(prompt="Plan rollout.", max_output_tokens=1536)
+        eligible = await router.eligible(
+            oversize,
+            RoutingRequirements(
+                required_capability=ModelCapability.CHAT, prefer_local=False, allow_remote=True
+            ),
+        )
+        assert [item.name for item in eligible] == ["gemini"]
+        response = await router.execute(
+            request=oversize,
+            requirements=RoutingRequirements(
+                required_capability=ModelCapability.CHAT, prefer_local=False, allow_remote=True
+            ),
+            budget=TaskBudget(maximum_requests=1, maximum_output_tokens=1536),
+        )
+        assert response.provider == "gemini"
+
+        # Bounded <=256-token request still keeps Cloudflare eligible.
+        bounded = ModelExecutionRequest(prompt="Short check.", max_output_tokens=256)
+        eligible_bounded = await router.eligible(
+            bounded,
+            RoutingRequirements(
+                required_capability=ModelCapability.CHAT, prefer_local=False, allow_remote=True
+            ),
+        )
+        assert [item.name for item in eligible_bounded] == ["cloudflare", "gemini"]
