@@ -22,6 +22,17 @@ _HOST_CAPABILITIES = (
 _GROUNDED_LIMIT = "Conversation is text-only and carries no tool or execution authority."
 
 
+def test_recent_completion_question_uses_ordered_records_only():
+    from app.conversation.grounding import choose_reply
+
+    assert operational_topic("What have you completed recently?") == "completed"
+    assert operational_topic("Which tasks were finished?") == "completed"
+    assert operational_topic("I finished work.") is None
+    assert choose_reply("completed", ["lead", "latest", "older"], '{"order":[2,1]}') == (
+        "lead\n\nlatest\n\nolder"
+    )
+
+
 @pytest.fixture
 def home_app(tmp_path, monkeypatch):
     monkeypatch.setenv("WEB_ORIGIN", _ORIGIN)
@@ -34,6 +45,70 @@ def home_app(tmp_path, monkeypatch):
     app.state.model_router.capacity.resources = lambda: True
     yield app
     app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_app, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    provider = home_app.state.model_router.registry.get("ollama")
+    now = datetime.now(UTC)
+
+    def model(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200, json={"models": [{"name": "fixture:local", "digest": "a" * 64}]}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture:local",
+                "message": {"role": "assistant", "content": "I deployed everything."},
+                "done": True,
+            },
+        )
+
+    records = []
+    monkeypatch.setattr(home_app.state.repository, "list_tasks_durable", lambda: records)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+
+        async def answer():
+            response = await web.post(
+                "/api/conversations/turns",
+                json={"requestId": str(uuid4()), "text": "What have you completed recently?"},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["data"]["turns"][-1]["reply"]
+
+        assert "No completed task records" in await answer()
+        for i in range(8):
+            records.append(
+                SimpleNamespace(
+                    id=str(i),
+                    title=f"sample {i}",
+                    status="queued" if i == 7 else "completed",
+                    completedAt=None if i == 6 else now + timedelta(seconds=i),
+                    updatedAt=now,
+                    progress=0,
+                    blockedBy=[],
+                )
+            )
+        reply = await answer()
+        assert reply.index("sample 5") < reply.index("sample 1")
+        assert all(
+            label not in reply for label in ("sample 0", "sample 6", "sample 7", "I deployed")
+        )
 
 
 @pytest.mark.asyncio

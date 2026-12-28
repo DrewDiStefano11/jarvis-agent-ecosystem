@@ -4,6 +4,8 @@ Home's Automatic mode sends ordinary messages down a local conversation path. Th
 
 ## Runtime and authority
 
+Questions about recent completions use up to five durable completed tasks ordered by completion time. Missing timestamps, queued tasks and active work are excluded. A task record cannot establish who performed the work or whether a release reached production.
+
 - The loopback API verifies the configured dashboard origin. A conversation accepts only user text, a thread identifier, the expected turn count and a retry identifier.
 - Home uses the configured Ollama adapter only after verifying the exact installed local manifest. The shared native inference capacity applies, and emergency stop is checked before model dispatch and before saving a reply.
 - Model requests contain no tools and the service never enters goal intake, worker execution or repository mutation. Replies display as plain text. An action suggested in a reply requires a separate operator decision through the normal controls.

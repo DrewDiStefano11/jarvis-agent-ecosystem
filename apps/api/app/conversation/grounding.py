@@ -6,6 +6,7 @@ import re
 from app.model_providers.contracts import ModelOutputSchema
 
 _TOPICS = {
+    "completed": r"\b(?:you (?:have )?(?:completed|finished)|(?:completed|finished) (?:tasks|work)|tasks (?:were |are |have been )?(?:completed|finished)|recent (?:completions|accomplishments))\b",
     "models": r"\b(?:models?|ollama|providers?)\b",
     "authorization": r"\b(?:autonom\w*|permission|blocked|prevent\w*|authoriz\w*)\b",
     "next": r"\b(?:what should|what can (?:we|i) do|work on next|next step)\b",
@@ -138,6 +139,14 @@ def operational_facts(topic, data, model):
         if task["status"] in {"planning", "in_progress", "assigned", "retrying"}
     ]
 
+    if topic == "completed":
+        records = data["recent_completions"]
+        if not records:
+            return ["No completed task records with a completion time are available."]
+        return [
+            "Latest recorded task completions. These records alone do not verify autonomous execution or deployment.",
+            *(f"{when} · Task title: {title}" for when, title in records),
+        ]
     if topic == "work":
         core = (
             "Native worker activity is unavailable."
@@ -234,6 +243,8 @@ def operational_facts(topic, data, model):
 
 def choose_reply(topic, facts, response):
     """Reorder facts with Ollama's selection. Never publish unchecked operational prose."""
+    if topic == "completed":
+        return "\n\n".join(facts)
     try:
         selected = json.loads(response).get("order", [])
     except (ValueError, AttributeError, RecursionError):

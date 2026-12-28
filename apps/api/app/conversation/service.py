@@ -132,6 +132,14 @@ class ConversationService:
             ),
             "active_task_count": sum(task.status in active_states for task in tasks),
             "task_counts": Counter(task.status for task in tasks),
+            "recent_completions": [
+                (task.completedAt.isoformat(), redact_secrets(" ".join(task.title.split()))[:120])
+                for task in sorted(
+                    (t for t in tasks if t.status == "completed" and t.completedAt is not None),
+                    key=lambda t: (t.completedAt, t.id),
+                    reverse=True,
+                )[:5]
+            ],
             "recent_nonterminal_tasks": [
                 {
                     "title": redact_secrets(task.title[:120]),
