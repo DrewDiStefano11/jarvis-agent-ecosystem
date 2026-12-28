@@ -16,6 +16,41 @@ _TOPICS = {
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
+_CAPABILITY_ASK = re.compile(
+    r"(?:"
+    r"\b(?:can|could|do|does|will|would) you\b"
+    r"|\bare you able to\b"
+    r"|\bwhat can you\b"
+    r"|\b(?:which|what) tools\b"
+    r"|\b(?:this|the) (?:home )?conversation\b"
+    r")"
+)
+_ROUTE_AUTHORITY = re.compile(
+    r"\b(?:"
+    r"browse|browsing|"
+    r"live web|web access|internet access|"
+    r"search(?:ing)? the (?:live )?web|"
+    r"open(?:ing)? (?:a |the )?websites?|"
+    r"access(?:ing)? the (?:live )?(?:web|internet)|"
+    r"use the internet|"
+    r"tools?|"
+    r"execut(?:e|es|ing|ion)|"
+    r"run(?:ning)? (?:code|commands?|shell)|"
+    r"shell(?: access)?"
+    r")\b"
+)
+_UNAVAILABLE_CLAIM = re.compile(
+    r"\b(?:"
+    r"i can (?:browse|search the (?:live )?web|open (?:a |the )?websites?|"
+    r"access the (?:live )?(?:web|internet)|use tools?|call tools?|"
+    r"execute|run (?:code|commands?|shell))|"
+    r"i(?:['’]m| am) able to (?:browse|search the (?:live )?web|use tools?|execute)|"
+    r"i have (?:web|internet|live web|tool) access|"
+    r"i have access to the (?:live )?(?:web|internet)|"
+    r"i have tools|"
+    r"i(?:['’]ll| will) (?:browse|search the (?:live )?web|open (?:a |the )?website)"
+    r")\b"
+)
 
 FACT_SELECTION = ModelOutputSchema(
     name="home_workspace_facts",
@@ -28,8 +63,22 @@ FACT_SELECTION = ModelOutputSchema(
 )
 
 
+def route_capability_question(text):
+    query = text.lower().strip()
+    asked = "?" in query or re.match(r"^(?:can|could|do|does|are|will|would|what|which)\b", query)
+    return bool(asked and _CAPABILITY_ASK.search(query) and _ROUTE_AUTHORITY.search(query))
+
+
+def claims_unavailable_authority(reply):
+    return bool(_UNAVAILABLE_CLAIM.search(reply.lower()))
+
+
 def operational_topic(text, previous=None):
     query = text.lower().strip()
+    # First-person web, tool, and execution questions stay grounded even with a
+    # trailing follow-up sentence after the question mark.
+    if route_capability_question(query):
+        return "capabilities"
     # A trigger word alone should never reinterpret a greeting or a personal statement.
     if not (
         query.endswith("?") or re.match(r"^(?:what|which|who|how|why|show|list|tell)\b", query)
@@ -97,6 +146,7 @@ def operational_facts(topic, data, model):
         return [
             "I can answer questions and continue a saved conversation with local Ollama.",
             "Home can read workspace tasks, agents, approvals, model availability and runtime health.",
+            "This Home conversation cannot browse the live web or open websites.",
             "Use the existing request modes for a goal or a research draft. Conversation is text-only and carries no tool or execution authority.",
         ]
     if topic == "authorization":
