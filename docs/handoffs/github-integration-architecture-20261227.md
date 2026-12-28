@@ -5,7 +5,7 @@
 - Baseline `main`: `5a4dc8b7c8eea7d6ef04b9446356c0410b385e39`
 Related active PRs: PR #269 (`cursor/app-review-integration-d538`, Grok-owned), PR #267 (`codex/protected-worker-1227`, Codex-owned)
 
-This handoff resolves **Priority 1** (the production GitHub integration architecture blocker) and **Priority 5** (reducing unnecessary recurring owner interaction while preserving fail-closed security and least privilege). It does not modify PR #269, PR #267, repository protections, or production credentials.
+This is a proposed architecture. Preserve existing protections and counted approvals until the exact implementation, enforcement evidence and owner acceptance are verified. A missing parameter alone never proves denial.
 
 ---
 
@@ -100,12 +100,12 @@ To ensure no automated process ever shares `User(owner_id)` identity or merge ca
 - **Rules:** **Exactly `[ {"type": "update"} ]`** (no other rules)
 - **Bypass list:**
   - `[{"actor_type": "Integration", "actor_id": <integrator_app_id>, "bypass_mode": "pull_request"}]`
-  - *(Optional owner lane, **only** if `owner_id not in scope.publisher_ids` so no automated service holds an owner PAT)*: `{"actor_type": "User", "actor_id": <owner_id>, "bypass_mode": "pull_request"}`. Even with this entry, Ruleset A (`bypass_actors: []`) still forces Drew's non-routine PRs to pass all 11 CI jobs, `jarvis/independent-review`, thread resolution, and `jarvis/integration-authority` (issued via `prepare_owner_check` from Drew's Ed25519 `OwnerAcceptance`), and `bypass_mode: "pull_request"` still blocks direct `git push origin main`!
+  - No owner bypass. Owner acceptance records a decision on a specific candidate. Only the integrator may send a merge after rechecking live authority. If the installed integrator cannot process that decision, keep the change blocked.
 
 #### Ruleset C — `non-main-destination-fence`
 - **Target:** `branch`, `enforcement: "active"`, `conditions: {"ref_name": {"include": ["~ALL"], "exclude": ["refs/heads/main"]}}`
 - **Rules:** `[ {"type": "update"} ]`
-- **Bypass list:** Publisher App(s) in `destination_bypass_app_ids` (and optionally `User(owner_id)`), with **Integrator App (`pins.app_id`), Reviewer App (`pins.review_app_id`), and Governance App (`pins.governance_app_id`) strictly absent**.
+- **Bypass list:** Publisher App(s) in `destination_bypass_app_ids`, with **Integrator App (`pins.app_id`), Reviewer App (`pins.review_app_id`), and Governance App (`pins.governance_app_id`) strictly absent**.
 
 ### 3.3 Proposed Controls for Check Freshness and Destination Verification
 
@@ -157,7 +157,7 @@ During codebase audit against `L3R-APD`, three exact code paths were identified 
    - Today `verify_rules` asserts `if identifier in sources: _require(snapshot["bypass_actors"] == [])` for **every** ruleset matching `main`.
    - **Required adjustment:** Partition `sources` on `main` into:
      - Policy rulesets (`sources - {pins.main_actor_ruleset_id}`): must be non-empty and every one must still have `snapshot["bypass_actors"] == []`.
-     - Pinned `pins.main_actor_ruleset_id` (when configured): must have `conditions == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}`, `rules` containing **only** `[{"type": "update"}]` (no parameters on non-fork; explicit `update_allows_fetch_and_merge: False` on fork), and `bypass_actors` equal strictly to `[{"actor_type": "Integration", "actor_id": pins.app_id, "bypass_mode": "pull_request"}]` (plus optional `User(owner_id, "pull_request")` **only** if `pins.allow_owner_pr_merge is True` and `pins.owner_id not in scope.publisher_ids`; reject `"always"` or `"exempt"` modes!).
+     - Pinned `pins.main_actor_ruleset_id` (when configured): must have `conditions == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}`, `rules` containing **only** `[{"type": "update"}]` (no parameters on non-fork; explicit `update_allows_fetch_and_merge: False` on fork), and `bypass_actors` equal strictly to `[{"actor_type": "Integration", "actor_id": pins.app_id, "bypass_mode": "pull_request"}]`. Reject all additional actors.
 
 3. **`apps/api/app/routine_integration.py` (`verify_main_rules`):**
    - Keep `required_approving_review_count >= 1` mandatory whenever `review_app_id is None` or `main_actor_ruleset_id is None`.
@@ -171,7 +171,7 @@ Extend the existing `MergeAppPins` only for the pinned main actor ruleset and an
 ### Required Regression Tests for `L3R-APD` Follow-Up PR
 
 1. Reject `required_approving_review_count == 0` if any of `review_app_id`, `governance_app_id`, `main_actor_ruleset_id`, or `allowed_merge_methods == ["merge"]` is missing.
-2. Reject `main_actor_ruleset_id` if `bypass_mode` is `"always"` or `"exempt"`, if any extra rule or actor is present, or if `allow_owner_pr_merge=True` while `owner_id in scope.publisher_ids`.
+2. Reject `main_actor_ruleset_id` if `bypass_mode` is `"always"` or `"exempt"` or if any extra rule or actor is present, including an owner.
 3. Reject `additional_repository_rule_unconfirmed:update` when an unpinned `update` ruleset targets `main`, and accept when the sole `update` rule on `main` comes from `pins.main_actor_ruleset_id`.
 4. Reject `ProductionDestinationProof` if `repository["fork"] is True` without explicit REST `false`, if `denial["repository_id"] != target.repository_id`, if `after_sha` is not a two-parent merge commit `[before_sha, probe_head_sha]`, if the probe ref moved, or if the denial did not postdate the live ruleset revision, a required revision field is missing or different, or owner acceptance fails verification.
 5. Reject a direct-ref-update denial of the identical two-parent commit when no authenticated evidence of the exact PR merge request is present.
@@ -190,7 +190,7 @@ Drew is the sole human owner. Below is the complete audit of every authorization
 | **3. Child task admission (`accept_review`)** | `operating_standing.accept_review(auth, task_id, signature)` requires an Ed25519 detached signature from `standing.reviewer_public_key` (`L4` in Dec 27 audit). | **Missing host producer process** (repository deliberately excludes signing keys from the API/worker). | **Host-side automated reviewer daemon** running under a separate Windows local account holding the `reviewer_public_key` private key: polls paused low-risk scheduled planning runs, runs deterministic + independent qualified reviewer model checks, records `ResultReviewRow` as `local-result-reviewer`, signs `review_message(...)`, and invokes `accept_review`. Zero recurring Drew action for low-risk items; high/critical priority or hard-gate items already fail closed in `review_message()` (`operating_standing.py:39-46`)! |
 | **4. Worker installation & sponsor checks** | Failed on stock supervisor (`L2`, `L3`). | Implementation gap in stock supervisor launch/IPC. | **Owned by Codex PR #267** (`InstalledWorker` pipe + `standing_sponsor` check without operator credentials in worker). |
 | **5. Standing operating policy & runtime grant renewal** | `operating_standing.issue` issues 1-hour task policy (`decision_lifetime_seconds=300`); `operating_installation` attests installed artifacts via `readback-installed.ps1`; worker renews live grant within policy window (`PR #257`). | Already automated once `python -I -m app.operating_installation` runs as its separate Windows scheduled task! | **No recurring owner interaction** once Codex registers the `operating_installation` task under its separate verifier SID. |
-| **6. Draft PR publication** | Refused by supervisor worker launcher in #267 to preserve credential separation; runs via dedicated `InstalledWorker` publisher pass with `Jarvis/GitHub/standing-draft`. | Intentional credential custody separation. | Run a separate low-privilege Windows scheduled task for the standing publisher (`Jarvis/GitHub/standing-draft` using a dedicated Publisher GitHub App — **no PAT expiration!**). |
+| **6. Draft PR publication** | Refused by supervisor worker launcher in #267 to preserve credential separation; runs via dedicated `InstalledWorker` publisher pass with `Jarvis/GitHub/standing-draft`. | Intentional credential custody separation. | Keep App publication blocked until the publisher can mint short-lived installation tokens and verify the pinned installation, repository and App identity for both Git and API operations. The current static credential broker and `/user` checks cannot establish that identity. |
 | **7. GitHub PR review & merge (`integrate_once`)** | Blocked by GitHub counted human approval (`required_approving_review_count >= 1`) and non-fork `update_allows_fetch_and_merge` REST omission. | **Platform limitation + verifier omission requirement.** | Adopt **`L3R-APD`** (§3–§4 above): Reviewer App `6200342` + Governance App `6366293` + Integrator App `6366235` with ephemeral RS256 installation tokens. Would remove recurring human approvals and PAT rotations after a verified rollout for low-risk routine paths (`scope.allowed_paths`), while holding `Risk.MODERATE` and `Risk.HIGH` for Drew's explicit `OwnerAcceptance` (`prepare_owner_check`). |
 | **8. Application rollout (`rollout_once`)** | `WindowsRollout.advance` verifies two-parent merge, merged `main` CI, backup, settlement guard, and startup measurement (`startup_digest`). | Automatic for compatible source-only low-risk releases; blocks only when interpreter/venv/Node/wrapper `startup_sha256` or Hyper-V scope changes. | **Keep one-time owner approval** for dependency, startup wrapper, migration-chain, or Hyper-V media changes. Routine low-risk Python/TS/docs changes within `allowed_paths` deploy unattended. |
 
