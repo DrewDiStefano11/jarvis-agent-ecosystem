@@ -147,14 +147,28 @@ def validate_production_evidence(
     }
 
 
-def evaluate_reliability(runtime_home: Path, window_days: int) -> dict:
+def evaluate_reliability(
+    runtime_home: Path, window_days: int, *, now=None, start=None
+) -> dict:
     """Aggregate the supervisor's durable runtime ledger into an acceptance check."""
     sys.path.insert(0, str(ROOT / "apps/api"))
     from app.runtime_supervisor.reliability import summarize
 
-    summary = summarize(runtime_home, window_days=window_days)
+    summary = summarize(runtime_home, window_days=window_days, now=now)
     status = {"pass": "PASS", "fail": "FAIL"}.get(summary["status"], "BLOCKED")
+    interval = {}
+    if start is not None:
+        elapsed = (now - start).total_seconds()
+        interval = {
+            "reportedStart": start.isoformat(),
+            "observedAt": now.isoformat(),
+            "elapsedSeconds": elapsed,
+            "minimumElapsed": elapsed >= 168 * 3600,
+        }
+        if not interval["minimumElapsed"] and status == "PASS":
+            status = "BLOCKED"
     return {
+        **interval,
         "name": "reliability-window",
         "status": status,
         "windowDays": summary["windowDays"],
@@ -175,7 +189,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Aggregate the supervisor reliability ledger from this runtime home",
     )
-    parser.add_argument(
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument(
+        "--campaign-start",
+        type=datetime.fromisoformat,
+        help="Reported start with UTC offset. Include every touched UTC date and require 168 elapsed hours.",
+    )
+    window.add_argument(
         "--reliability-window-days",
         type=int,
         default=7,
@@ -223,6 +243,22 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--task-id requires --local-model and --worker-id")
     if args.worker_id and not args.task_id:
         parser.error("--worker-id requires --task-id")
+    now = datetime.now(UTC)
+    start = args.campaign_start
+    if start is not None:
+        if (
+            not args.reliability_runtime_home
+            or start.utcoffset() is None
+            or start > now
+        ):
+            parser.error(
+                "campaign start requires a runtime home and a nonfuture timestamp with offset"
+            )
+        try:
+            start = start.astimezone(UTC)
+        except OverflowError:
+            parser.error("campaign start outside supported UTC range")
+        args.reliability_window_days = (now.date() - start.date()).days + 1
     if not 1 <= args.reliability_window_days <= 60:
         parser.error("reliability window must be between 1 and 60 days")
     # A new directory prevents a previous run's green artifact from satisfying this run.
@@ -234,7 +270,10 @@ def main(argv: list[str] | None = None) -> int:
     reliability_check = None
     if args.reliability_runtime_home:
         reliability_check = evaluate_reliability(
-            args.reliability_runtime_home.resolve(), args.reliability_window_days
+            args.reliability_runtime_home.resolve(),
+            args.reliability_window_days,
+            now=now,
+            start=start,
         )
         checks.append(reliability_check)
     if args.discover:
@@ -394,6 +433,15 @@ def main(argv: list[str] | None = None) -> int:
             f"- reliability window observed: {reliability_check['observedDays']}/"
             f"{reliability_check['windowDays']} UTC days"
         )
+        if start is not None:
+            lines.extend(
+                [
+                    f"- Reported start {start.isoformat()}, observed at {now.isoformat()}",
+                    f"- Elapsed seconds {reliability_check['elapsedSeconds']} of 604800 required",
+                    "- Whole UTC dates include boundary hours. Verify timestamped logs separately.",
+                    "- This check does not establish continuous uptime, productivity or improvement.",
+                ]
+            )
     lines += [
         "",
         *[f"- {item['id']}: {item['name']} — {item['status']}" for item in criteria],

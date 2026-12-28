@@ -388,3 +388,66 @@ def test_reliability_window_option_validation(tmp_path):
         host.main(["--out", str(tmp_path), "--reliability-window-days", "61"])
     assert exc.value.code == 2
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("seconds", "failure", "expected"),
+    [(604799, False, "BLOCKED"), (604800, False, "PASS"), (604800, True, "FAIL")],
+)
+def test_campaign_covers_first_day_and_requires_elapsed_time(
+    tmp_path, monkeypatch, seconds, failure, expected
+):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor.reliability import record_event
+
+    start = datetime(2026, 12, 1, 16, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return start + timedelta(seconds=seconds)
+
+    monkeypatch.setattr(host, "datetime", Clock)
+    home = tmp_path / "runtime"
+    record_event(home, "supervisor.started", at=start)
+    if failure:
+        record_event(home, "supervisor.failed", at=start)
+    for day in range(8):
+        record_event(home, "supervisor.activeDay", at=start + timedelta(days=day, minutes=-1))
+    result = host.main(
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "--reliability-runtime-home",
+            str(home),
+            "--campaign-start",
+            "2026-12-02T01:00:00+09:00",
+        ]
+    )
+    assert result == (1 if failure else 2)
+    report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_text())
+    check = report["checks"][0]
+    assert check["windowDays"] == 8
+    assert check["elapsedSeconds"] == seconds
+    assert check["status"] == expected
+    assert report["criteria"][0]["status"] == expected
+    assert report["production_ready"] is False
+
+
+@pytest.mark.parametrize(
+    "value", ["invalid", "2026-01-01", "2099-01-01T00:00:00Z", "2000-01-01T00:00:00Z"]
+)
+def test_reject_invalid_campaign_start(tmp_path, value):
+    with pytest.raises(SystemExit):
+        host.main(
+            [
+                "--out",
+                str(tmp_path),
+                "--reliability-runtime-home",
+                str(tmp_path),
+                "--campaign-start",
+                value,
+            ]
+        )
+    assert not list(tmp_path.iterdir())

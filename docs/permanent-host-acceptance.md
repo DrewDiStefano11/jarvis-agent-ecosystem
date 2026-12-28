@@ -1,5 +1,7 @@
 # Permanent-host acceptance and operator runbook
 
+Use the [consolidated activation sequence](handoffs/remote-readiness-20261228.md) for release gates and the optional `--campaign-start` check. The default rolling count of UTC dates does not establish 168 elapsed hours.
+
 Use the existing Python 3.12 API environment and locked frontend dependencies. Start a new installation with the [Windows host procedure](windows-host-setup.md). No script here installs/starts Ollama, downloads a model, enables cloud inference, provisions identities, changes permissions or promotes software. Do not run live-model options on the development computer.
 
 Use the [permanent-host return checklist](host-return.md) for the activation sequence.
