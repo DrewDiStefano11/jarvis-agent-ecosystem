@@ -149,7 +149,8 @@ class OpenAICompatibleProvider(ProviderBase):
         ):
             raise ProviderConfigurationError("screening requires a guarded free allowance")
         if groq_low_reasoning and (
-            not strict_screening
+            configuration_guard is None
+            or execution_mode != "free_only"
             or free_allowance is None
             or free_allowance.integration != "groq"
             or default_model != "openai/gpt-oss-120b"
@@ -184,6 +185,16 @@ class OpenAICompatibleProvider(ProviderBase):
                 raise ProviderConfigurationError(
                     "client endpoint differs from the verified provider"
                 )
+
+    def supports_request(self, request: ModelExecutionRequest) -> bool:
+        if self.free_allowance is not None and self.free_allowance.integration == "cloudflare":
+            return (
+                request.max_output_tokens is not None
+                and request.max_output_tokens <= 256
+                and sum(len(message.content.encode("utf-8")) for message in request.messages)
+                <= 4096
+            )
+        return True
 
     def free_eligible(self, model: str) -> bool:
         if self.configuration_guard is not None and not self.configuration_guard():
@@ -294,7 +305,8 @@ class OpenAICompatibleProvider(ProviderBase):
             if self.groq_low_reasoning:
                 payload["reasoning_effort"] = "low"
         if (
-            self.strict_screening
+            self.free_allowance is not None
+            and self.configuration_guard is not None
             and self.free_allowance.integration == "cloudflare"
             and model == "@cf/openai/gpt-oss-20b"
         ):
@@ -356,13 +368,8 @@ class OpenAICompatibleProvider(ProviderBase):
         if self.free_allowance is not None and self.free_allowance.integration == "cloudflare":
             from app.provider_configuration.cloudflare_onboarding import verify_workers_capacity
 
-            if (
-                request.max_output_tokens is None
-                or request.max_output_tokens > 256
-                or sum(len(message.content.encode("utf-8")) for message in request.messages) > 4096
-                or not await verify_workers_capacity(
-                    self.free_allowance.account_id, self.api_key, required_free_requests
-                )
+            if not self.supports_request(request) or not await verify_workers_capacity(
+                self.free_allowance.account_id, self.api_key, required_free_requests
             ):
                 raise ProviderExecutionDisabledError(
                     "Workers Free preflight or bounded request requirements failed",

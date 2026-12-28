@@ -71,3 +71,15 @@ The repair treats a missing provider as not verified and a missing remote coding
 ## Secondary worker trust check
 
 The stock worker entry point still calls `run()` with no `InstalledWorker`. When standing trust is present, `_install_worker` refuses startup unless a verification-only receipt client and live installation guard are supplied. That repository fence is present. The remaining production launcher, receipt service and host installation stay with the permanent-host owner.
+
+
+## Free request capacity and saved development results
+
+A verified cloud developer needs available capacity before a new model request.
+If capacity is exhausted, the worker leaves new requests pending. The router and
+provider recheck capacity at dispatch and reserve it against the shared ledger.
+A response from the last allowed request still goes through the current route,
+qualification, authorization and lease checks. Its receipt and saved proposal
+can be recovered while the account is out of capacity, with zero repeat calls.
+The next request requires fresh capacity under the existing no-paid-fallback
+policy.

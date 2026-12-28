@@ -12,8 +12,6 @@ from app.db.models import (
     AgentRuntimeRunRow,
     AuditEventRow,
     IdentityAgentRow,
-    ModelExecutionRow,
-    ResultReviewRow,
     TaskAttemptRow,
     TaskLeaseRow,
     TaskRow,
@@ -34,13 +32,14 @@ def review_message(authorization, session, task_id, trust):
     scope = trust.standing
     if scope is None or trust != authorization.trust():
         deny("STANDING_AUTHORITY_CHANGED")
-    evidence, analysis = ImprovementBacklogRepository.development_evidence_and_analysis(
+    evidence, analysis, review_rows = ImprovementBacklogRepository.development_lineage_in_session(
         session, task_id
     )
     if (
         evidence is None
         or analysis is None
         or evidence.reviewed_plan is None
+        or review_rows is None
         or evidence.reviewed_plan.development_task_id != task_id
         or evidence.entry.priority in {"critical", "high"}
         or evidence.proposal.risk == "high"
@@ -52,10 +51,9 @@ def review_message(authorization, session, task_id, trust):
         deny("STANDING_BASE_CHANGED")
     # Reuse the result reviewer's existing provisioned identity and RBAC.
     # A dual-role worker must never convert its own review into authority.
-    review = session.get(ResultReviewRow, evidence.reviewed_plan.review_id)
-    execution = session.get(ModelExecutionRow, review.execution_id) if review else None
-    planner = session.get(AgentRuntimeRunRow, execution.runtime_run_id) if execution else None
-    reviewer = session.get(IdentityAgentRow, review.actor_id) if review else None
+    task, review, execution = review_rows
+    planner = session.get(AgentRuntimeRunRow, execution.runtime_run_id)
+    reviewer = session.get(IdentityAgentRow, review.actor_id)
     if (
         planner is None
         or reviewer is None
@@ -70,7 +68,6 @@ def review_message(authorization, session, task_id, trust):
     app.state.result_review_service.authorize(
         reviewer.id, execution.task_id, review=True, session=session
     )
-    task = session.get(TaskRow, task_id)
     binding = {
         "event_session": state.event_session_id,
         "trust_sha256": digest(trust.model_dump(mode="json")),

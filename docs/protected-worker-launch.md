@@ -68,6 +68,10 @@ Check the native acknowledgement for the exact journal sequence, attempt and dig
 
 Budget the entire operation from the original admission, including time spent in Git, queue recovery and validation. Grant renewal cannot reset this deadline. Check cancellation, authority, the remaining budget and the original attempt at each forward effect. A stopped or expired operation may still need authenticated inspection, media removal or a safety stop.
 
+On each standing review check, the worker uses the task, review and execution rows from that check’s validated planning lineage. It repeats the join on the next check. Cancellation during grant renewal aborts the grant write. Inspect the lease and grant separately because the lease may already have renewed.
+
+Recalculate the dispatch and validation fingerprints and enroll matching worker and controller packages after changing provider bootstrap, routing or the OpenAI-compatible transport. A mixed installation must reject the old challenge. Keep the release on hold if either role fails its independent readback.
+
 Measure the queued source and Git references before acquiring the SQLite writer. Keep the physical pins through the write, recheck the recorded binding, permissions and live lease inside the transaction and check the pins again at commit. Release the pins at the end of that call. A new call requires a fresh measurement.
 
 Apply the same rules to direct media, launcher, boot and guest command transactions. Recheck forward progress after each blocking acknowledgement before allocating a directory, creating an ISO or writing a registration. Check again after the file opens and before writing bytes. Preserve a partial allocation for reconciliation. Never adopt it as an authorized image or retry a consumed claim. Boot and command claims must still be within their original deadlines when the final guard returns and when the transaction commits.

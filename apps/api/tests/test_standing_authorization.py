@@ -795,7 +795,33 @@ def test_renewal_only_retries_busy_begin_before_the_live_authority_fence(candida
         assert monitor.current == original
     mode = "transient"
     attempts.clear()
-    monitor.renew()
+    # The lease can renew successfully and a native writer can immediately
+    # reacquire SQLite before the independent grant transaction starts.
+    from contextlib import contextmanager
+
+    write = leases._write
+    issue = monitor.service.issue
+    acquisitions = []
+
+    @contextmanager
+    def contended():
+        acquisitions.append(True)
+        if len(acquisitions) == 1:
+            failure = sqlite3.OperationalError("grant writer busy")
+            failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise OperationalError("BEGIN IMMEDIATE", (), failure)
+        with write() as session:
+            yield session
+
+    def issue_with_contention(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(leases, "_write", contended)
+            return issue(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(monitor.service, "issue", issue_with_contention)
+        monitor.renew()
+    assert len(acquisitions) == 2
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert monitor.grant.record.renewal_number == grant.record.renewal_number + 1
 
@@ -815,7 +841,64 @@ def test_renewal_only_retries_busy_begin_before_the_live_authority_fence(candida
 
 
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
-def test_standing_rechecks_independent_planner_review_at_issue_and_use(candidate):
+@pytest.mark.parametrize("boundary", ["busy", "emit"])
+def test_cancelled_grant_renewal_never_advances_the_grant(candidate, monkeypatch, boundary):
+    import sqlite3
+    from contextlib import contextmanager
+    from threading import Event
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.models.operational_authorization import UseRuntimeGrant
+    from app.operating_cancellation import _stops
+    from app.operating_development import GrantMonitor
+
+    c = candidate
+    intent = start(c)
+    configure(c)
+    approved = c.authorization.issue_standing(c.worker, intent)
+    work, grant, _ = reserve(c, intent, approved)
+    original = UseRuntimeGrant(
+        **work.model_dump(exclude={"runtime_grant_id"}), grant_id=grant.grant_id
+    )
+    monitor = GrantMonitor(c.app, c.worker, original)
+    leases = monitor.service.leases
+    write, emit = leases._write, c.authorization.emit
+    stopped, acquisitions = Event(), []
+
+    @contextmanager
+    def writer():
+        acquisitions.append(True)
+        if boundary == "busy" and len(acquisitions) == 2:
+            failure = sqlite3.OperationalError("grant writer busy")
+            failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise OperationalError("BEGIN IMMEDIATE", (), failure)
+        with write() as session:
+            yield session
+
+    def interrupt(*args, **kwargs):
+        result = emit(*args, **kwargs)
+        stopped.set()
+        return result
+
+    token = _stops.set((stopped,))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(leases, "_write", writer)
+            patch.setattr("app.operating_development.sleep", lambda _: stopped.set())
+            patch.setattr(c.authorization, "emit", interrupt)
+            with pytest.raises(DomainError) as failure:
+                monitor.renew()
+            assert failure.value.code == "DEVELOPMENT_AUTHORITY_LOST"
+            assert len(acquisitions) == 2
+    finally:
+        _stops.reset(token)
+    assert monitor.current == original
+    assert GrantMonitor(c.app, c.worker, original).grant == grant
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_standing_rechecks_independent_planner_review_at_issue_and_use(candidate, monkeypatch):
     from app.db.models import IdentityAgentRow, ModelExecutionRow, ResultReviewRow
 
     c = candidate
@@ -826,6 +909,16 @@ def test_standing_rechecks_independent_planner_review_at_issue_and_use(candidate
         review = session.scalar(select(ResultReviewRow))
         execution = session.get(ModelExecutionRow, review.execution_id)
         reviewer = session.get(IdentityAgentRow, review.actor_id)
+        # The lineage join already checked these rows. Reuse only within this check.
+        get = session.get
+
+        def checked_get(model, *args, **kwargs):
+            assert model not in (ResultReviewRow, ModelExecutionRow)
+            return get(model, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "get", checked_get)
+            c.authorization.current(session, approval.policy_id, datetime.now(UTC))
         reviewer.is_enabled = False
         with pytest.raises(DomainError):
             c.authorization.current(session, approval.policy_id, datetime.now(UTC))

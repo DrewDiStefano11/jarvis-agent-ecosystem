@@ -96,7 +96,9 @@ class DevelopmentExecutor:
         from app.development_agent.standing_worker import admit_owned, continue_owned
         from app.operational_authorization import DECISION_ISSUER
 
-        await admit_owned(self, actor, worker_id)
+        capacity_available = self.new_request_capacity()
+        if capacity_available:
+            await admit_owned(self, actor, worker_id)
         renewals = []
         deferrals = []
         with self.dispatches.repository.sessions() as session:
@@ -209,6 +211,8 @@ class DevelopmentExecutor:
                                 )
                             )
                         continue
+                elif not capacity_available:
+                    continue
                 try:
                     self.route(root)
                 except DomainError as error:
@@ -275,6 +279,12 @@ class DevelopmentExecutor:
             refresh_development_router(app)
         if not development_router_enabled(self.settings, self.router, application_settings):
             refuse("DEVELOPMENT_EXECUTION_DISABLED")
+
+    def new_request_capacity(self):
+        if self.settings.provider != "verified":
+            return True
+        provider = self.router.registry.get(self.settings.hosted_provider)
+        return provider.free_eligible(self.settings.model)
 
     def route(self, root):
         self.enabled()
@@ -619,6 +629,8 @@ class DevelopmentExecutor:
 
         if record is not None and record.response is not None:
             return await measured(self.plan, actor, workspace_id, authority, record)
+        if record is None and not self.new_request_capacity():
+            refuse("DEVELOPMENT_EXECUTION_DISABLED")
         record, fresh = await measured(
             self.dispatches.reserve, actor, workspace_id, authority, selection, command_id
         )

@@ -297,15 +297,15 @@ class ImprovementBacklogRepository:
 
     @staticmethod
     def development_evidence_in_session(session, task_id):
-        evidence, _ = ImprovementBacklogRepository.development_evidence_and_analysis(
+        evidence, _, _ = ImprovementBacklogRepository.development_lineage_in_session(
             session, task_id
         )
         return evidence
 
     @staticmethod
-    def development_evidence_and_analysis(session, task_id):
-        """Expose the exact analysis already validated for this evidence, without caching."""
-        root_id, reviewed_plan = ImprovementBacklogRepository.reviewed_plan_in_session(
+    def development_lineage_in_session(session, task_id):
+        """Return the validated inputs for one check, without retaining rows across calls."""
+        root_id, reviewed_plan, review_rows = ImprovementBacklogRepository._reviewed_plan(
             session, task_id
         )
         rows = session.scalars(
@@ -317,7 +317,7 @@ class ImprovementBacklogRepository:
             .limit(2)
         ).all()
         if not rows and not root_id.startswith("task-improve-"):
-            return None, None
+            return None, None, None
         if len(rows) != 1:
             raise DomainError(
                 "IMPROVEMENT_BACKLOG_LINEAGE_INVALID",
@@ -347,13 +347,13 @@ class ImprovementBacklogRepository:
             sources=analysis.baseline.sources,
             reviewed_plan=reviewed_plan,
         )
-        return evidence, analysis
+        return evidence, analysis, review_rows
 
     @staticmethod
-    def reviewed_plan_in_session(session, task_id):
+    def _reviewed_plan(session, task_id):
         task = session.get(TaskRow, task_id)
         if task is None or task.parent_task_id is None:
-            return task_id, None
+            return task_id, None, None
         reviews = session.execute(
             select(ResultReviewRow, ResultArtifactContentRow, ModelExecutionRow)
             .join(ModelExecutionRow, ModelExecutionRow.execution_id == ResultReviewRow.execution_id)
@@ -367,7 +367,7 @@ class ImprovementBacklogRepository:
             .limit(2)
         ).all()
         if not reviews:
-            return task_id, None
+            return task_id, None, None
 
         from app.models.autonomous_worker import PlanningReviewResult
         from app.models.result_review import ResultReviewReceipt
@@ -400,6 +400,7 @@ class ImprovementBacklogRepository:
             or receipt.actorId != review.actor_id
             or receipt.commandId != review.command_id
             or receipt.executionId != execution.execution_id
+            or review.execution_id != execution.execution_id
             or receipt.artifactId != artifact.artifact_id
             or receipt.resultHash != review.result_hash
             or execution.result_hash != artifact.content_hash
@@ -407,13 +408,14 @@ class ImprovementBacklogRepository:
             or sha256(artifact.content.encode()).hexdigest() != artifact.content_hash
         ):
             raise invalid()
-        return parent.id, ReviewedImprovementPlan(
+        plan = ReviewedImprovementPlan(
             development_task_id=task.id,
             artifact_id=artifact.artifact_id,
             review_id=review.id,
             result_hash=artifact.content_hash,
             result=PlanningReviewResult.model_validate_json(artifact.content),
         )
+        return parent.id, plan, (task, review, execution)
 
     @staticmethod
     def admit_in_session(session, entry):

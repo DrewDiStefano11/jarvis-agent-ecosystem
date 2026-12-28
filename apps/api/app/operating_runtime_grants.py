@@ -1,12 +1,15 @@
 """Short-lived runtime authority usable only with an exact native lease and plan."""
 
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.agent_runtime.authorization import RuntimeAuthorizationContext
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.db.models import AuditEventRow
+from app.db.session import sqlite_writer_busy
 from app.models.agent_runtime import AgentRunSnapshot
 from app.models.identity import AuthorizationDecision
 from app.models.operational_authorization import (
@@ -15,6 +18,7 @@ from app.models.operational_authorization import (
     RuntimeGrantPreview,
     RuntimeGrantRecord,
 )
+from app.operating_cancellation import guard_commit
 from app.operational_authorization import DECISION_ISSUER, deny
 from app.self_build.policy import digest
 
@@ -151,8 +155,23 @@ class OperatingRuntimeGrants:
             latest = RuntimeGrant(grant_id=row.id, record=record)
         return latest
 
-    def issue(self, actor, request):
-        with self.leases._write() as session:
+    def issue(self, actor, request, *, retry_begin=None):
+        with ExitStack() as stack:
+            # Only a failed acquisition is repeatable. Once entered, even a
+            # nested BEGIN error or an uncertain commit must escape unchanged.
+            while True:
+                try:
+                    session = stack.enter_context(self.leases._write())
+                    break
+                except OperationalError as error:
+                    if (
+                        retry_begin is None
+                        or error.statement != "BEGIN IMMEDIATE"
+                        or not sqlite_writer_busy(error)
+                        or not retry_begin()
+                    ):
+                        raise
+            guard_commit(session)
             now = datetime.now(UTC)
             plan, deadline, _, _ = self._plan(session, actor, request, now)
             plan_sha = digest(plan.model_dump(mode="json"))

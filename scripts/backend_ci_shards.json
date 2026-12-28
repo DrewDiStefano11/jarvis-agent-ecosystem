@@ -2,6 +2,7 @@
   "runtime": [
     "tests/test_routine_changes.py",
     "tests/test_standing_authorization.py",
+    "tests/test_grant_contention.py",
     "tests/test_standing_native.py",
     "tests/test_agent_runtime_attempts.py",
     "tests/test_agent_runtime_contracts.py",

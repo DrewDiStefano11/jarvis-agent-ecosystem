@@ -86,6 +86,18 @@ class GrantMonitor:
                 ):
                     raise
                 sleep(0.25)
+
+        # Share the original retry budget across both writer acquisitions.
+        def retry_begin():
+            nonlocal attempt
+            require_active()
+            if attempt >= 19 or min(deadline - monotonic(), self.remaining()) <= 0.25:
+                return False
+            attempt += 1
+            sleep(0.25)
+            require_active()
+            return min(deadline - monotonic(), self.remaining()) > 0
+
         require_active()
         self.grant = self.service.issue(
             self.actor,
@@ -94,6 +106,7 @@ class GrantMonitor:
                 previous_grant_id=self.current.grant_id,
                 expected_grant_plan_sha256=self.grant.record.plan_sha256,
             ),
+            retry_begin=retry_begin,
         )
         self.current = self.current.model_copy(update={"grant_id": self.grant.grant_id})
 
