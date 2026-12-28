@@ -299,7 +299,9 @@ async def test_real_router_reserves_shared_quota_and_rechecks_activation_after_h
 
 
 @pytest.mark.asyncio
-async def test_hosted_proposal_uses_native_admission_and_replays_without_inference(development):
+async def test_hosted_proposal_uses_native_admission_and_replays_without_inference(
+    development, monkeypatch
+):
     import json
 
     import httpx
@@ -321,6 +323,7 @@ async def test_hosted_proposal_uses_native_admission_and_replays_without_inferen
     ):
         setattr(app.state.settings, field, getattr(current, field))
     settings = configuration(worker_enabled=True)
+    monkeypatch.setattr("app.development_agent.execution.resources_available", lambda _: True)
     calls = []
 
     def respond(request):
@@ -391,7 +394,7 @@ async def test_hosted_proposal_uses_native_admission_and_replays_without_inferen
 
     from app.db.models import AuditEventRow
 
-    with app.state.repository.sessions() as session:
+    with dispatches.repository.sessions() as session:
         receipts = session.scalar(
             select(func.count())
             .select_from(AuditEventRow)
