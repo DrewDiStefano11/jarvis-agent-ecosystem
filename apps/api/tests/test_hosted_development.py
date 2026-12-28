@@ -310,7 +310,7 @@ async def test_hosted_proposal_uses_native_admission_and_replays_without_inferen
     from tests.test_development_agent import proposal
 
     app, actor, operator, authority, _, target, _, context = development
-    grant = allowance(capabilities=CAPABILITIES)
+    grant = allowance(capabilities=CAPABILITIES, remaining_requests=1)
     capacity = FreeCapacityRepository(app.state.repository.session_factory)
     capacity.configure([grant])
     current = application_settings(grant)
@@ -320,7 +320,7 @@ async def test_hosted_proposal_uses_native_admission_and_replays_without_inferen
         "model_free_allowances_json",
     ):
         setattr(app.state.settings, field, getattr(current, field))
-    settings = configuration()
+    settings = configuration(worker_enabled=True)
     calls = []
 
     def respond(request):
@@ -377,11 +377,27 @@ async def test_hosted_proposal_uses_native_admission_and_replays_without_inferen
         )
         result = await service.execute(*args)
         assert result.state == "awaiting_source_approval"
+        assert not router.registry.get("groq").free_eligible(settings.model)
         assert await service.execute(*args) == result
+        assert await service.run_once(authority.worker_id, actor) is None
+        with pytest.raises(DomainError) as paused:
+            await service.execute(*args[:-1], "no-second-request")
+        assert paused.value.code == "DEVELOPMENT_EXECUTION_DISABLED"
     assert len(calls) == 1 and "tools" not in calls[0]
     assert authority.lease_token not in json.dumps(calls)
     assert "test-key" not in json.dumps(calls)
-    assert capacity.snapshot()[0]["remaining_requests"] == 4
+    assert capacity.snapshot()[0]["remaining_requests"] == 0
+    from sqlalchemy import func, select
+
+    from app.db.models import AuditEventRow
+
+    with app.state.repository.sessions() as session:
+        receipts = session.scalar(
+            select(func.count())
+            .select_from(AuditEventRow)
+            .where(AuditEventRow.event_type == "development.dispatch.received")
+        )
+    assert receipts == 1
     assert (target / "source.py").read_bytes() == b"value = 1\n"
     assert not (target / "new.py").exists()
 

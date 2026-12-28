@@ -7,7 +7,7 @@ from pydantic import SecretStr
 from app.core.config import Settings
 from app.model_providers.contracts import ModelCapability
 from app.model_providers.errors import ModelProviderError
-from app.model_providers.free_capacity import require_allowance
+from app.model_providers.free_capacity import require_allowance, require_nonbillable_account
 from app.model_providers.free_endpoints import compatible_endpoint
 from app.model_providers.openai_compatible import HealthCheckStrategy, OpenAICompatibleProvider
 from app.model_providers.registry import ProviderRegistry
@@ -19,6 +19,7 @@ REQUIRED = frozenset({ModelCapability.CODE_GENERATION, ModelCapability.STRUCTURE
 
 
 def eligible(settings, provider, application_settings):
+    """Recheck route authority independently of capacity for a new request."""
     if (
         not settings.enabled
         or settings.provider != "verified"
@@ -53,8 +54,9 @@ def eligible(settings, provider, application_settings):
         ):
             return False
         if grant.integration == "groq":
-            if not provider.free_eligible(settings.model):
+            if provider.groq_capacity is None:
                 return False
+            require_nonbillable_account(grant, settings.model)
         else:
             require_allowance(grant, settings.model)
     except (ModelProviderError, ValueError):
