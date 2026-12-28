@@ -244,6 +244,11 @@ def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(t
         ("I can search online and retrieve current results.", True),
         ("I can run Python code for you.", True),
         ("I can access files on this host.", True),
+        ("I searched online and found the latest results.", True),
+        ("I ran your Python code and got 42.", True),
+        ("I've browsed the web for you.", True),
+        ("I can use a simple example to explain this Python code.", False),
+        ("I can read the code you pasted, but I cannot execute it.", False),
         ("I cannot browse the live web.", False),
         ("I can help you think through a website design.", False),
         ("I can explain how to execute a SQL query.", False),
@@ -472,3 +477,46 @@ async def test_capability_question_fails_closed_when_local_inference_is_unavaila
         )
         assert missing.json()["error"]["code"] == "CHAT_LOCAL_MODEL_UNAVAILABLE"
         assert (await web.get("/api/conversations")).json()["data"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_reply", "guarded"),
+    [
+        ("I searched online and found the latest results.", True),
+        ("I ran your Python code and got 42.", True),
+        ("I can use a simple example to explain this Python code.", False),
+        ("I can read the code you pasted, but I cannot execute it.", False),
+    ],
+)
+async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
+    home_app, provider_reply, guarded
+):
+    app = home_app
+    provider = app.state.model_router.registry.get("ollama")
+    _, model = _installed_chat(lambda _: provider_reply)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        result = await web.post(
+            "/api/conversations/turns",
+            json={"requestId": str(uuid4()), "text": "Explain recursion."},
+        )
+        assert result.status_code == 200, result.text
+        thread = result.json()["data"]
+        history = await web.get(f"/api/conversations/{thread['id']}")
+        assert history.status_code == 200, history.text
+        reply = history.json()["data"]["turns"][-1]["reply"]
+        if guarded:
+            assert _GROUNDED_LIMIT in reply
+            assert provider_reply not in reply
+        else:
+            assert reply == provider_reply

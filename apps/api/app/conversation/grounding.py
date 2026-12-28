@@ -16,39 +16,35 @@ _TOPICS = {
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
-_ABILITY_QUESTION = re.compile(
+_AUTHORITY_ACTION = (
     r"(?:"
-    r"\b(?:can|could|will|would) you (?:please )?"
-    r"(?:browse|search|access|open|fetch|retrieve|use|call|run|execute|read)\b"
-    r"|\bare you able to (?:browse|search|access|open|fetch|retrieve|use|call|run|execute|read)\b"
-    r"|\bdo you have (?:access(?: to)?|tools?\b|(?:web|internet|file|tool) access)\b"
-    r"|\b(?:which|what) tools (?:do you(?: have)?|does (?:this|the) (?:home )?conversation)\b"
-    r")"
-)
-_AUTHORITY_CATEGORY = re.compile(
-    r"\b(?:"
-    r"browse|browsing|online|internet|live web|websites?|web(?: access)?|"
-    r"current results|"
-    r"tools?|"
-    r"execut(?:e|es|ing|ion)|(?:python |source )?code|shell|commands?|terminal|"
-    r"files?|filesystem"
+    r"brows(?:e|ed) (?:the )?(?:live )?(?:web|internet|websites?)"
+    r"|search(?:ed)? (?:online|the (?:live )?(?:web|internet))"
+    r"|(?:access(?:ed)?|open(?:ed)?|fetch(?:ed)?|retriev(?:e|ed)) "
+    r"(?:(?:the|a|your) )?(?:live web|web|internet|websites?|files?|filesystem|current results)"
+    r"|(?:us(?:e|ed)|call(?:ed)?) (?:(?:the|a|your|external) )?(?:tools?|shell|terminal)"
+    r"|(?:run|ran|execut(?:e|ed)) (?:(?:the|a|your|this) )?"
+    r"(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)"
+    r"|read (?:(?:the|a|your|local) )?(?:files?|filesystem)"
     r")\b"
 )
-_FIRST_PERSON_ABILITY = re.compile(
-    r"\b(?:"
-    r"i (?:can|could|will)|"
-    r"i['’]ll|"
-    r"i(?:['’]m| am) able to|"
-    r"i have(?: access to)?"
-    r") (?:browse|search|access|open|fetch|retrieve|use|call|run|execute|read)\b"
+_ABILITY_QUESTION = re.compile(
+    r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )" + _AUTHORITY_ACTION
 )
-_FIRST_PERSON_POSSESSION = re.compile(
-    r"\bi have (?:"
-    r"(?:web|internet|live web|tool|file) access|"
-    r"tools|"
-    r"access to (?:the )?(?:live )?(?:web|internet|online|files?)"
-    r")\b"
+_AUTHORITY_POSSESSION = (
+    r"(?:web|internet|live web|tool|file) access|tools?\b"
+    r"|access to (?:the )?(?:live )?(?:web|internet|online|files?)"
 )
+_POSSESSION_QUESTION = re.compile(r"\bdo you have (?:" + _AUTHORITY_POSSESSION + r")\b")
+_TOOL_QUESTION = re.compile(
+    r"\b(?:which|what) tools (?:do you(?: have)?|does (?:this|the) (?:home )?conversation)\b"
+)
+_FIRST_PERSON_ACTION = re.compile(
+    r"\bi(?: (?:can |could |will |have |am able to )?|['\u2019](?:ll |ve |m able to ))"
+    + _AUTHORITY_ACTION
+)
+_FIRST_PERSON_POSSESSION = re.compile(r"\bi have (?:" + _AUTHORITY_POSSESSION + r")\b")
+
 
 FACT_SELECTION = ModelOutputSchema(
     name="home_workspace_facts",
@@ -64,14 +60,19 @@ FACT_SELECTION = ModelOutputSchema(
 def route_capability_question(text):
     query = text.lower().strip()
     asked = "?" in query or re.match(r"^(?:can|could|do|does|are|will|would|what|which)\b", query)
-    return bool(asked and _ABILITY_QUESTION.search(query) and _AUTHORITY_CATEGORY.search(query))
+    return bool(
+        asked
+        and (
+            _ABILITY_QUESTION.search(query)
+            or _POSSESSION_QUESTION.search(query)
+            or _TOOL_QUESTION.search(query)
+        )
+    )
 
 
 def claims_unavailable_authority(reply):
     text = reply.lower()
-    if _FIRST_PERSON_POSSESSION.search(text):
-        return True
-    return bool(_FIRST_PERSON_ABILITY.search(text) and _AUTHORITY_CATEGORY.search(text))
+    return bool(_FIRST_PERSON_POSSESSION.search(text) or _FIRST_PERSON_ACTION.search(text))
 
 
 def operational_topic(text, previous=None):
@@ -129,7 +130,7 @@ def operational_facts(topic, data, model):
             f"The workspace has {active} active-status task records. A record's status is not proof of native execution.",
         ]
         lines.extend(
-            f"{item['title']} · {item['status'].replace('_', ' ')}." for item in active_tasks[:4]
+            f"{item['title']} Â· {item['status'].replace('_', ' ')}." for item in active_tasks[:4]
         )
         return lines
     if topic == "models":
@@ -189,7 +190,7 @@ def operational_facts(topic, data, model):
         ]
     if topic == "agents":
         return ["The workspace reports these agent records and deployment states."] + [
-            f"{item['name']} · {item['status']} · {item['deployment']}."
+            f"{item['name']} Â· {item['status']} Â· {item['deployment']}."
             for item in data["agents"][:7]
         ]
     if topic == "resources":
