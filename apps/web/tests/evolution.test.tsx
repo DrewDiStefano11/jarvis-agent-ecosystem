@@ -51,4 +51,93 @@ describe('Evolution trajectory workspace', () => {
     fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
     expect(screen.getByText(/Admitted backlog/i)).toBeInTheDocument()
   })
+
+  it('does not treat completed, queued, failed, or simulated records as verified execution', () => {
+    vi.mocked(useAppStore).mockReturnValue({
+      tasks: [
+        {
+          id: 'task-completed',
+          title: 'Showcase steering integration',
+          description: 'Sample showcase record: Natural-language task steering.',
+          status: 'completed',
+          progress: 100,
+          projectId: 'jarvis-platform',
+          result: 'Completed conversational task steering.',
+        },
+        {
+          id: 'draft-3',
+          title: 'Queued outbox verification',
+          description: 'Sample showcase record: Outbox delivery.',
+          status: 'queued',
+          progress: 0,
+          projectId: 'jarvis-platform',
+        },
+        {
+          id: 'task-failed-platform',
+          title: 'Failed platform experiment',
+          description: 'A failed native record.',
+          status: 'failed',
+          progress: 35,
+          projectId: 'jarvis-platform',
+        },
+      ],
+      artifacts: [],
+      auditEvents: [],
+      system: {
+        environment: 'local',
+        autonomousWorker: { providerReady: true },
+      },
+      demoPulse: false,
+      selectTask: vi.fn(),
+    } as unknown as ReturnType<typeof useAppStore>)
+
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+
+    expect(screen.queryByText('Confirmed Verified')).not.toBeInTheDocument()
+    expect(screen.queryByText(/verified ·/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/PR #19[89]/)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect evolution milestone Showcase steering integration' }))
+    expect(screen.getByText('Completed record')).toBeInTheDocument()
+    expect(screen.queryByText('Confirmed Verified')).not.toBeInTheDocument()
+    expect(screen.getByText('Demonstration record')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect evolution milestone Queued outbox verification' }))
+    expect(screen.getByText('Queued record')).toBeInTheDocument()
+    expect(screen.queryByText('Active Implementation')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect evolution milestone Failed platform experiment' }))
+    expect(screen.getByText('Failed record')).toBeInTheDocument()
+    expect(screen.queryByText('Active Implementation')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: /ROUTING/i }))
+    expect(screen.getByText(/Provider configured/i)).toBeInTheDocument()
+    expect(screen.queryByText(/Provider ready/i)).not.toBeInTheDocument()
+  })
+
+  it('does not invent a completed baseline when no platform task has finished', () => {
+    vi.mocked(useAppStore).mockReturnValue({
+      tasks: [
+        {
+          id: 't-queued',
+          title: 'Queued platform request',
+          description: 'Waiting for planning',
+          status: 'queued',
+          progress: 0,
+          projectId: 'jarvis-platform',
+        },
+      ],
+      artifacts: [],
+      auditEvents: [],
+      system: { environment: 'local' },
+      demoPulse: false,
+      selectTask: vi.fn(),
+    } as unknown as ReturnType<typeof useAppStore>)
+
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+
+    expect(screen.queryByText(/PR #19[89]/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Confirmed Verified')).not.toBeInTheDocument()
+    expect(screen.getByText('0 completed records · 0 active · $0.00')).toBeInTheDocument()
+  })
 })
