@@ -22,7 +22,13 @@ From the deployed checkout, as the existing Windows service user:
 `status --json` always exits `0`. Read the JSON. `runtime-doctor` exit `0` is
 healthy, `1` is degraded, `2` is blocked, and `3` means the doctor itself failed.
 
-Then open the loopback dashboard URL printed by `status`. Useful pages:
+Run the diagnostics with the same deployed configuration as the supervisor.
+Open `webEndpoint` from the runtime doctor JSON. This is the configured
+dashboard address. Check the report's `frontend` result for reachability. If
+configuration prevents the doctor from reporting an endpoint, look up
+`JARVIS_SUPERVISOR_WEB_URL` in the service launch configuration. Its default
+comes from `JARVIS_SUPERVISOR_WEB_HOST` and `JARVIS_SUPERVISOR_WEB_PORT`
+(`http://127.0.0.1:5173` with default settings).
 
 | Page | What to read |
 | --- | --- |
@@ -52,7 +58,12 @@ Loopback API, with `X-Jarvis-Actor-Id` where the route requires it:
 - `processes.api`, `processes.web` and, when enabled, `processes.autonomous_worker` report `processState: "running"` and `terminationFailed: false`.
 - `GET /api/health` `status` is `healthy`, `databaseReachable` and `schemaCurrent` are true, `recoveryRequired` is false, `outboxExhaustedCount` is `0`, `expiredLeaseCount` is `0`, `staleWorkerCount` is `0`.
 - If the worker is enabled: `autonomousWorker.status` is `healthy`, `reasonCode` is null, and `lastWorkerHeartbeat` is inside `JARVIS_AUTONOMOUS_WORKER_LEASE_SECONDS` (default 60s).
-- Live model availability is confirmed by `doctor` / `runtime-doctor` / `scripts/permanent-host-acceptance.py --discover --runtime-diagnostics`. `providerReady: true` means a provider is registered, not that Ollama or a qualified model is reachable.
+- For local inference, find the `model_provider` check in `runtime-doctor --json`.
+  A healthy result checks reachability and the configured model's presence.
+  The supervisor `doctor` checks prerequisites, including the Ollama URL.
+  `providerReady: true` reports router registration. For cloud inference,
+  check explicit activation, current account and role qualification evidence,
+  and the provider's capacity diagnostics.
 - Emergency stop is inactive during authorized work.
 - A newly created user task stays `queued` until planning is explicitly prepared. Home conversation replies do not create tasks.
 - Scheduler, development and publication remain default-off until their existing owner gates are enabled.
@@ -64,8 +75,8 @@ Loopback API, with `X-Jarvis-Actor-Id` where the route requires it:
 | `terminationFailed: true` or reliability `process.terminationFailure` | A child process did not confirm exit | Hard stop. Preserve logs and the database. Do not kill unproven PIDs. |
 | `supervisorState: "failed"` | Supervisor recorded an unclean failure | Inspect `<runtimeHome>\logs\supervisor.log`. Do not restart in a loop. |
 | `autonomous_worker_unavailable` | Enabled worker has no heartbeat inside the lease | Check worker process state and `autonomous_worker.log`. At most one supervised restart if the supervisor is stale. |
-| `no_local_provider_available` | No registered local provider, or live Ollama/model check failed | Start owner-managed Ollama with `OLLAMA_NO_CLOUD=1`. The supervisor never starts Ollama. |
-| `free_capacity_unavailable` | Verified free route has no remaining qualified capacity | Wait for quota renewal. There is no paid fallback. |
+| `no_local_provider_available` | The worker cannot select a configured local provider | Check `model_provider` for registration, service reachability and model presence. If the service is down, start owner-managed Ollama with `OLLAMA_NO_CLOUD=1`. |
+| `free_capacity_unavailable` | The worker has no selectable free route. Configuration, activation, expired evidence or exhausted quota can cause this. | Check provider registration, owner-approved activation, current account and role qualification evidence, then the quota ledger or provider capacity diagnostics. Wait for a reset only when the diagnostics confirm exhaustion. |
 | `model_execution_disabled` | Worker enabled, but execution mode is neither `local_only` nor `free_only` | Restore the owner-approved mode. Do not enable paid inference. |
 | `execution_lease_lost`, expired leases, stale workers | Ownership expired or a worker disappeared | API recovery requeues remaining retry budget. Inspect `task.lease.expired` audit. A successor gets a new fencing token. |
 | `model_result_corrupt`, `autonomous_runtime_state_corrupt`, `model_execution_outbox_exhausted`, `schema_unavailable` | Durable runtime evidence failed | Hard stop. Follow [recovery](../recovery.md). Do not delete the database. |
