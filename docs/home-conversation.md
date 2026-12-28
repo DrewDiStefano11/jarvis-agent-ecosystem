@@ -28,6 +28,13 @@ selector. A chat opt-in never authorizes task execution or a fallback.
    automatically resend. Resolve its outcome before making a new request.
    Revoke the provider or clear the configuration and restart to disable.
 
+The compatible provider adapter also rejects nonzero or malformed explicit
+`usage.cost` on a free route. Non-Groq capacity is exhausted for the affected
+window. Groq retains its uncertain-request accounting. This detects conflicting
+evidence after a response. Only verified account controls can prevent billing.
+Reconcile any discrepancy at the provider before renewing the allowance.
+Recalculate worker and dispatch measurements after installing this adapter.
+
 Home's Automatic mode sends ordinary messages down a local conversation path. The previous composer classified greetings and unrecognized questions as needing a mode before submitting any API request. Recognized workspace lookups use read-only answer cards even when a saved chat is open. The cards display alongside the chat without adding model turns. Clear goal submissions still use native goal intake and its planning consent. An explicit request to save a draft stays draft-only. In a chat thread, choose **Goal**, **Draft only**, **Research**, or **Monitor** to start separate work. Linked task steering remains an explicit action on a selected task.
 
 ## Runtime and authority

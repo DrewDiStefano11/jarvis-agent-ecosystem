@@ -497,6 +497,20 @@ class OpenAICompatibleProvider(ProviderBase):
             )
         ):
             raise _malformed(self.name, model, "provider response contains a credential")
+        # A free grant authorizes dispatch, never acceptance of contradictory
+        # billing evidence. Do not discard an explicit charge during normalization.
+        if self.free_allowance is not None and isinstance(body, dict):
+            usage = body.get("usage")
+            if isinstance(usage, dict) and "cost" in usage:
+                cost = usage["cost"]
+                if type(cost) not in (int, float) or cost != 0:
+                    if groq_context is None:
+                        self.free_capacity.exhaust(self.free_allowance)
+                    raise QuotaExhaustedError(
+                        "Provider reported inconsistent free-route cost evidence",
+                        provider=self.name,
+                        model=model,
+                    )
         normalized = _normalize_completion(
             body,
             provider=self.name,
