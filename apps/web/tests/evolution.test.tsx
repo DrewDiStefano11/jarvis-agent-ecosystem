@@ -1,10 +1,15 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Evolution } from '../src/pages/Evolution'
 import { useAppStore } from '../src/state/AppStore'
+import * as selfImprovementModule from '../src/state/useSelfImprovementState'
 
 vi.mock('../src/state/AppStore', () => ({ useAppStore: vi.fn() }))
+
+beforeEach(() => {
+  vi.restoreAllMocks()
+})
 
 describe('Evolution trajectory workspace', () => {
   it('renders capability trajectory, switches filters, inspects proposed horizon, and opens native task', () => {
@@ -50,5 +55,49 @@ describe('Evolution trajectory workspace', () => {
     expect(screen.getByText(/Derived from worker & inference metrics/i)).toBeInTheDocument()
     fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
     expect(screen.getByText(/Admitted backlog/i)).toBeInTheDocument()
+  })
+
+  it('does not fabricate PR #198 completion on an empty live runtime and surfaces blocked scheduler state', () => {
+    vi.spyOn(selfImprovementModule, 'useSelfImprovementState').mockReturnValue({
+      loading: false,
+      error: null,
+      authorized: true,
+      baselines: [],
+      backlog: [],
+      candidates: [],
+      schedule: {
+        enabled: true,
+        auto_admit: true,
+        queue_planning: true,
+        interval_seconds: 300,
+        result: {
+          capture_id: 'cap-1',
+          baseline_id: 'base-1',
+          outcome: 'blocked',
+          task_id: null,
+        },
+      },
+      refresh: vi.fn(),
+    })
+    vi.mocked(useAppStore).mockReturnValue({
+      tasks: [],
+      system: { environment: 'production' },
+      runtime: { actorId: 'operator-1' },
+      demoPulse: false,
+      selectTask: vi.fn(),
+    } as unknown as ReturnType<typeof useAppStore>)
+
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+
+    expect(screen.queryByText(/PR #198 Verified Baseline Kernel/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/PR #198 → PR #199 Active/i)).not.toBeInTheDocument()
+    expect(screen.getByText(/0 verified · 0 active/i)).toBeInTheDocument()
+    expect(screen.getByText('Scheduler blocked')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
+    expect(screen.getByText('blocked')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Scheduled self-improvement refill or planning is currently blocked.',
+    )
   })
 })

@@ -201,7 +201,7 @@ export function System() {
       y: 162,
       title: 'Autonomous Worker',
       sub: worker ? `${worker.status} · ${worker.activeExecutionCount} running` : 'Unavailable',
-      tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : worker?.status === 'degraded' ? 'warn' : 'ok',
+      tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : worker?.status === 'unavailable' ? 'bad' : 'warn',
       color: '#22d3ee',
       icon: Bot,
       href: '/runtime',
@@ -311,6 +311,7 @@ export function System() {
       {Boolean(system?.staleWorkerCount) && <p role="alert">{system?.staleWorkerCount} active worker heartbeat{system?.staleWorkerCount === 1 ? ' is' : 's are'} stale.</p>}
       {system && (!system.databaseHealthy || !system.schemaCurrent) && <p role="alert">Database connectivity or schema needs attention. Inspect the technical details and existing runtime diagnostics.</p>}
       {worker?.enabled && worker.status === 'degraded' && <p role="alert">Local execution is degraded. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Inspect worker and provider readiness in Planning.'}</p>}
+      {worker?.enabled === false && <p>Autonomous worker execution is disabled ({worker.reasonCode?.replaceAll('_', ' ') ?? 'enable worker execution to process queued runs'}).</p>}
     </section>
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}

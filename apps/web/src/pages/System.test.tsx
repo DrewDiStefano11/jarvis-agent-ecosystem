@@ -116,3 +116,28 @@ it('does not invent a development task count when admission measurements are una
   expect(within(panel).getAllByText('Unavailable').length).toBeGreaterThan(0)
   expect(within(panel).queryByText('0 / 1')).not.toBeInTheDocument()
 })
+
+it('reports disabled autonomous worker execution in system attention instead of hiding the blocker', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: {
+      status: 'healthy',
+      simulator: { state: 'idle' },
+      autonomousWorker: {
+        enabled: false,
+        status: 'disabled',
+        activeExecutionCount: 0,
+        reasonCode: 'autonomous_worker_disabled',
+      },
+    },
+    connection: 'connected',
+    refresh: vi.fn(),
+    action: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  const attention = screen.getByRole('region', { name: 'System attention' })
+  expect(
+    within(attention).getByText(
+      'Autonomous worker execution is disabled (autonomous worker disabled).',
+    ),
+  ).toBeVisible()
+})

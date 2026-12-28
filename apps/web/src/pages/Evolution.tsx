@@ -226,7 +226,7 @@ export function Evolution() {
         eventCount: auditEvents.filter(e => e.taskId === item.entry.task_id).length,
       })
     }
-    if (!mapped.some(m => m.kind === 'completed')) {
+    if (isShowcase && !mapped.some(m => m.kind === 'completed')) {
       mapped.unshift({
         id: 'baseline-pr198',
         kind: 'completed',
@@ -238,7 +238,7 @@ export function Evolution() {
       })
     }
     return mapped
-  }, [tasks, si.backlog, artifacts, auditEvents])
+  }, [tasks, si.backlog, artifacts, auditEvents, isShowcase])
 
   const dynamicProposals = useMemo<EvolutionItem[]>(() => {
     const fromBaselines: EvolutionItem[] = (si.baselines[0]?.proposals ?? []).slice(0, 2).map(prop => ({
@@ -298,7 +298,18 @@ export function Evolution() {
             <p className="eyebrow">System development &amp; capability growth</p>
             <h1>Evolution</h1>
           </div>
-          <span className="evo-baseline-pill"><i aria-hidden="true" /> PR #198 → PR #199 Active</span>
+          <span className="evo-baseline-pill">
+            <i aria-hidden="true" />{' '}
+            {isShowcase
+              ? 'PR #198 → PR #199 Active'
+              : si.schedule?.result?.outcome === 'blocked'
+                ? 'Scheduler blocked'
+                : si.schedule?.enabled
+                  ? 'Scheduler active'
+                  : si.schedule && !si.schedule.enabled
+                    ? 'Scheduler disabled'
+                    : `${completedCount} verified · ${activeCount} active`}
+          </span>
         </div>
 
         <nav className="evo-tabs" aria-label="Filter evolution records">
@@ -325,7 +336,7 @@ export function Evolution() {
               </div>
               <div className="evo-dag-legend">
                 <span><i style={{ background: '#34d399' }} /> Confirmed completed</span>
-                <span><i style={{ background: '#a78bfa' }} /> Active PR #199</span>
+                <span><i style={{ background: '#a78bfa' }} /> {isShowcase ? 'Active PR #199' : 'Active implementation'}</span>
                 <span><i style={{ border: '1.5px dashed #fbbf24', background: 'transparent' }} /> Proposed horizon</span>
               </div>
             </div>
@@ -342,7 +353,7 @@ export function Evolution() {
                 {/* Column Header Pills */}
                 {[
                   { x: 24, label: 'BASELINE & VERIFIED', accent: '#34d399' },
-                  { x: 294, label: 'ACTIVE WORK (PR #199)', accent: '#a78bfa' },
+                  { x: 294, label: isShowcase ? 'ACTIVE WORK (PR #199)' : 'ACTIVE IMPLEMENTATION', accent: '#a78bfa' },
                   { x: 564, label: 'PROPOSED NEXT HORIZON', accent: '#fbbf24' },
                 ].map(hdr => (
                   <g key={hdr.label} transform={`translate(${hdr.x} 8)`} pointerEvents="none">
@@ -623,6 +634,15 @@ export function Evolution() {
                 <span>Refill scheduler</span>
                 <strong>{si.schedule ? (si.schedule.enabled ? `Enabled (${si.schedule.interval_seconds}s)` : 'Disabled') : (si.authorized ? 'Unavailable' : 'Select identity')}</strong>
               </div>
+              {si.schedule?.result && (
+                <div className="evo-kv-row">
+                  <span>Last schedule outcome</span>
+                  <strong>{si.schedule.result.outcome}</strong>
+                </div>
+              )}
+              {si.schedule?.result?.outcome === 'blocked' && (
+                <small role="alert">Scheduled self-improvement refill or planning is currently blocked.</small>
+              )}
               {si.baselines[0]?.baseline.missing_metrics.length ? (
                 <small className="muted">
                   Missing metrics: {si.baselines[0].baseline.missing_metrics.join(', ')}
