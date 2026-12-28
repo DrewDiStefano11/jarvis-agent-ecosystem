@@ -273,11 +273,12 @@ def _strict(
         rules,
         governance_app_id=automatic.governance_app_id if automatic else None,
         review_app_id=automatic.review_app_id if automatic else None,
+        actor_ruleset_id=automatic.main_actor_ruleset_id if automatic else None,
     )
     return protection_digest
 
 
-def verify_main_rules(rules, *, governance_app_id, review_app_id=None):
+def verify_main_rules(rules, *, governance_app_id, review_app_id=None, actor_ruleset_id=None):
     contexts = set()
     strict = False
     review = False
@@ -309,8 +310,20 @@ def verify_main_rules(rules, *, governance_app_id, review_app_id=None):
                     for item in params["required_status_checks"]
                 )
         if rule["type"] == "pull_request":
+            count = params.get("required_approving_review_count")
             review |= (
-                params.get("required_approving_review_count", 0) >= 1
+                type(count) is int
+                and (
+                    count >= 1
+                    or (
+                        count == 0
+                        and review_app_id is not None
+                        and actor_ruleset_id is not None
+                        and params.get("allowed_merge_methods") == ["merge"]
+                        and [r["ruleset_id"] for r in rules if r["type"] == "update"]
+                        == [actor_ruleset_id]
+                    )
+                )
                 and params.get("dismiss_stale_reviews_on_push") is True
                 and params.get("required_review_thread_resolution") is True
             )
@@ -722,6 +735,7 @@ class RoutineIntegrator:
                 number,
                 code.base_sha,
                 publisher_ids=(*scope.publisher_ids, scope.integrator_id),
+                actor_ruleset_id=scope.automatic.main_actor_ruleset_id if scope.automatic else None,
             )
             require(observed.head_sha == code.head_sha and observed.draft == pr["draft"])
             if scope.automatic is not None:
@@ -842,13 +856,22 @@ class RoutineIntegrator:
                 == evidence["automatic"]["governance_check_id"],
                 "ROUTINE_GOVERNANCE_CHECK_CHANGED",
             )
+            require(self.strict() == protection, "ROUTINE_PROTECTION_CHANGED")
+            current = self._current(number, branch, code)
+            require(
+                current["node_id"] == evidence["node_id"]
+                and current["merge_commit_sha"] == pr["merge_commit_sha"]
+                and current["mergeable_state"] == "clean"
+                and current["mergeable"] is True
+                and current["draft"] is False,
+                "ROUTINE_REVISION_CHANGED",
+            )
             current_reviews = reader.reviews(number)
             require(
                 confirmed_reviews(reader.target, scope, number, code, risk, current_reviews)
                 == evidence["review_ids"],
                 "ROUTINE_REVIEWS_CHANGED",
             )
-            require(self.strict() == protection, "ROUTINE_PROTECTION_CHANGED")
             claim("merge", evidence, reviews=current_reviews, before_send=True)
 
         response = self.merge_transport(number, code.head_sha, before_send)

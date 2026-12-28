@@ -9,7 +9,7 @@ Use the protected deployment composition to open the enrolled runtime and config
 
 A return value of `None` means no eligible work was selected. Keep the existing protected measurement job separate. Leave the service owner responsible for Windows task control. An error preserves claims and admission state for the owning recovery path. A changed approved base requires a matching protected scope before additional development.
 
-GitHub's branch read must show classic protection disabled. Every applicable `main` ruleset must have an explicitly empty exemption list. The unattended mode obtains the full list from its individually enrolled independent verifier, checks it against the live public rules and fails closed when the evidence is missing. The ordinary protected PR workflow remains available under repository governance.
+GitHub's branch read must show classic protection disabled. In the default counted mode every applicable `main` ruleset must have an explicitly empty exemption list. The unattended mode obtains the full list from its individually enrolled independent verifier, checks it against the live public rules and fails closed when the evidence is missing. The ordinary protected PR workflow remains available under repository governance.
 
 ## Independent review withdrawal
 
@@ -23,8 +23,8 @@ check history. A recorded Check Run prevents sequential publication for the
 same signed review.
 
 GitHub evaluates an ordinary merge independently of reviewer reconciliation.
-Keep at least one GitHub-counted approval on the protected branch. The verifier
-rejects a zero-approval ruleset even when the independent App check is required.
+Keep at least one GitHub-counted approval on the protected branch. An App check alone never permits a zero-approval ruleset. The
+[separate actor gate](#layered-actor-gate) is for isolated evaluation pending live evidence.
 The protected integrator also rechecks the live signed review at its merge boundary.
 
 ## One-time GitHub App setup
@@ -32,8 +32,65 @@ The protected integrator also rechecks the live signed review at its merge bound
 1. **Register and install identities.** In GitHub Developer settings, the owner registers a private integration App and installs it on selected repositories. Begin with a fresh, disposable repository for synthetic fixtures. Add the production repository only after the live tests below. Grant repository Contents write, Pull requests write, Actions read, Checks read and the implicit Metadata read. Give the integration App no Administration, Rulesets write, Checks write, Workflows write or bypass privileges. Use a separately controlled governance App with Checks write and the read access needed to verify evidence. The independent reviewer App remains separate from the integrator. Keep every signing key in its respective protected process and outside source workspaces, GitHub comments, and the runtime API.
 2. **Prepare both rulesets in the disposable repository.** On literal `refs/heads/main`, enable an active ruleset with an empty bypass list, a pull request requirement, one or more eligible independent approvals, stale-review dismissal, resolved conversations, strict base freshness, the eleven existing GitHub Actions contexts, and `jarvis/integration-authority` tied to the governance App. Preserve deletion and non-fast-forward protection. Configure ordinary merge commits and leave native auto-merge and branch auto-deletion off. Create a second active branch ruleset with ref inclusion `~ALL`, exact exclusion `refs/heads/main`, and the `update` rule with `update_allows_fetch_and_merge: false`. Limit bypass on this second ruleset to the exact repository owner as a User actor and explicitly enrolled publisher Apps that need branch updates. The integration App must be absent. Owner edits to either ruleset require pausing credential issuance and revoking outstanding installations before the edit.
 3. **Install the separate evidence producers.** The governance App uses `ProtectedIntegration.governance_check(ref, independent_reader)` for an exact low-risk native handoff and `prepare_owner_check` for an independently signed, unrevoked owner acceptance of a high-risk candidate. Both produce an exact prospective-merge check payload. Only the governance App publishes it with `GitHubReader.publish_integration_check`. Keep protected check identities and acceptance revocations in that host's durable audit and use `invalidate_integration_check` to turn a revoked success into a failure. An unattended merge can consume only a low-risk success. High-risk acceptance permits only the ordinary owner-controlled path. Independently verify that GitHub evaluates the governance check on the prospective merge commit and all eleven CI jobs on the accepted candidate. The repository settings verifier must have authoritative visibility into every effective bypass list and uses `seal_ruleset_readback` with its separate Ed25519 key. If GitHub hides any list, keep the protected handoff. Give the merge App no access to settings-verifier credentials.
-4. **Run the disposable-repository acceptance below using the actual integration App.** The owner reviews the raw GitHub evidence, records the `GitHubCanary` and pins its canonical digest. The independent verifier runs `certify_github_canary` with its authenticated disposable-repository reader. It re-reads the successful App merge, exact parents, both final refs, and the destination denial from GitHub rule-suite insights. REST omission of `update_allows_fetch_and_merge` is unobserved, not `false`. GraphQL `false` is not a distinguishable configured value. Canary certification may accept an omitted REST destination flag only together with a numeric GitHub rule-suite denial of the integrator App's update on the exact alternate destination, and only when that denial's `after_sha` parents, head and tree match the recorded retarget attempt. Production `seal_ruleset_readback` still requires an explicit REST `update_allows_fetch_and_merge: false` unless a fresh owner-signed production destination proof is supplied, and `RoutineIntegrator.strict()` must re-obtain that same proof on every pass. Omitted production parameters stay fail-closed otherwise. The result is the signed canary passed to `seal_ruleset_readback`. Keep GitHub request and rule-evaluation IDs and observed refs with the record. The retarget denial reference must be the numeric rule-suite ID. Keep repository-scoped test tokens out of the audit record.
+4. **Run the disposable-repository acceptance below using the actual integration App.** The owner reviews the raw GitHub evidence, records the `GitHubCanary` and pins its canonical digest. The independent verifier runs `certify_github_canary` with its authenticated disposable-repository reader. It re-reads the successful App merge, exact parents, both final refs, and the destination denial from GitHub rule-suite insights. REST omission of `update_allows_fetch_and_merge` is unobserved, not `false`. GraphQL `false` is not a distinguishable configured value. Canary certification requires [independent attribution](#destination-evidence) for an omitted REST destination flag together with a numeric GitHub rule-suite denial of the integrator App's update on the exact alternate destination, and only when that denial's `after_sha` parents, head and tree match the recorded retarget attempt. Production `seal_ruleset_readback` still requires an explicit REST `update_allows_fetch_and_merge: false` unless a fresh owner-signed production destination proof is supplied, and `RoutineIntegrator.strict()` must re-obtain that same proof on every pass. Omitted production parameters stay fail-closed otherwise. The result is the signed canary passed to `seal_ruleset_readback`. Keep GitHub request and rule-evaluation IDs and observed refs with the record. The retarget denial reference must be the numeric rule-suite ID. Keep repository-scoped test tokens out of the audit record.
 5. **Repeat the verified settings on the production repository.** Use literal `main` and source-bound checks on the production rulesets, including all eleven contexts from `CI_JOBS`. Enroll `MergeAppPins` in `IntegrationScope.automatic` and include the new scope in the existing protected installation fingerprint. Set the integrator ID to its App bot ID. Supply `MergeAdapters` to `integrate_once` only from the protected launcher. The signing callback returns the protected App PEM as a secret and the readback callback fetches the independent, freshly signed ruleset observation. The launcher must be able to stop minting on revocation. JARVIS mints a repository-scoped readiness token per pass and a narrower Contents-write token only for the claimed merge, revoking both on scope exit. The observer and rollout retain their own read-only credentials.
+
+### Destination evidence
+
+Keep automatic enrollment off. A denied ref update can produce the same GitHub
+[rule suite](https://docs.github.com/en/rest/repos/rule-suites) as the intended
+merge attempt, including identical parents and tree. No production witness has
+been demonstrated. Use a separately controlled observer only if it can authenticate
+both the actual GitHub PR merge request and response and their connection to the
+specific suite. A matching timestamp, operator assertion, pasted response, or local
+reconstruction cannot establish that connection. If unavailable, stop here.
+
+For omitted destination parameters the independent observer must sign
+`signature_message(b"jarvis-denied-merge-v1", exchange)` with the Ed25519 key
+pinned by `denial_witness_key`. Keep this key outside the owner, verifier,
+integrator, publisher and review processes. The `DeniedMerge` exchange binds the
+literal repository PR merge PUT path, PR number, merge method, head, tree, HTTP
+denial status, GitHub request ID, SHA-256 of the response body, suite ID and
+canonical `digest` of the entire authenticated suite. Retain the sanitized source
+evidence in the protected audit. Never retain authorization headers. The verifier
+checks the signature and re-reads the suite. Only a verified non-fork with no
+upstream metadata qualifies. Record this `WitnessedDenial` as
+`destination_witness` on the canary or production record.
+
+For production, sign the exact witness digest in
+`ProductionDestinationAcceptance.witness_sha256`. The proof must still pass
+the one-hour owner window, revocation, separate verifier signature, 60-second
+GitHub denial freshness, live probe PR and ref, and exact ruleset revision checks
+on each pass. Missing version IDs block this path. Do not equate history and
+detail timestamps or substitute a canary probe. This short proof window cannot
+sustain unattended integration on its own. Prefer verified explicit REST false.
+Regenerate canary and readback signatures under the v2 domains bound to all
+`MergeAppPins` after authorized installation, even for unchanged counted scopes.
+
+### Layered actor gate
+
+Evaluate only in a separately authorized disposable repository. Keep counted
+production settings and automatic enrollment unchanged. The optional
+`MergeAppPins.main_actor_ruleset_id` pins the production actor rule, while
+`GitHubCanary.main_actor_ruleset_id` identifies its disposable counterpart.
+Each must target only literal main with one active update rule. Allow exactly
+the integrator App in pull-request-only mode. No owner bypass is supported.
+Require a separate publisher identity. The existing user broker verifies
+`GET /user`, so an installation token is unsuitable for that broker.
+
+Keep the policy ruleset bypass list empty. Require merge commits only, strict
+CI from Actions, both App checks, resolved threads, stale dismissal, no deletion
+or force-push, and the independently signed approval. Only this combination
+can accept a GitHub count of zero. Leave the separate non-main update fence
+in place. Before certification capture an ordinary PR merge denial by the owner
+with all other gates green. Record `non_integrator_witness` using the same
+independent observation process. The sole active failure must be the actor rule.
+Prove the integrator can merge this exact candidate, and separately prove that
+other credentials, direct updates, stale reviews, retargeting and revoked
+authority cannot merge. Pause issuance and revoke outstanding grants before
+any change to these rules. Revert the disposable settings on an unexpected
+result and retain the evidence. Require new exact owner acceptance before any
+production change. No branch protection changes are made by the verifier.
 
 ### Independent App review check
 

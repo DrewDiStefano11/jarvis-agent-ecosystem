@@ -94,6 +94,23 @@ test('lost acknowledgement shows uncertainty and no automatic replay', async () 
   expect(store.action).toHaveBeenCalledOnce()
 })
 
+test('configured provider registration is not labeled as live model readiness', () => {
+  store.system = {
+    ...snapshot,
+    autonomousWorker: {
+      enabled: true,
+      status: 'healthy',
+      modelExecutionMode: 'local_only',
+      providerReady: true,
+      workerActorId: 'operator',
+    },
+  } as unknown as SystemStatus
+  show()
+  expect(screen.getByText('Configured')).toBeInTheDocument()
+  expect(screen.queryByText('Ready')).not.toBeInTheDocument()
+  expect(screen.getByText(/configured provider/i)).toBeInTheDocument()
+})
+
 test('technical identifiers remain available behind a native disclosure', () => {
   show()
   const detail = document.querySelector<HTMLDetailsElement>('.system-technical')!

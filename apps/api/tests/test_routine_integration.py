@@ -431,6 +431,8 @@ class Provider:
         return dict(
             id=1,
             full_name="operator/repository",
+            fork=False,
+            owner={"id": 201},
             allow_merge_commit=True,
             delete_branch_on_merge=False,
             permissions={"admin": False, "push": True},
@@ -926,6 +928,7 @@ def unattended(protected, repo, monkeypatch):
     from app.self_build.policy import digest
 
     key = Ed25519PrivateKey.generate()
+    repo.witness_key = Ed25519PrivateKey.generate()
     canary = GitHubCanary(
         repository_id=2,
         app_id=203,
@@ -952,6 +955,7 @@ def unattended(protected, repo, monkeypatch):
         slug="routine-integration",
         destination_ruleset_id=43,
         governance_app_id=210,
+        denial_witness_key=repo.witness_key.public_key().public_bytes_raw().hex(),
         rules_verifier_key=key.public_key().public_bytes_raw().hex(),
         canary_sha256=digest(canary.model_dump(mode="json")),
     )
@@ -997,6 +1001,7 @@ def unattended(protected, repo, monkeypatch):
         head={"sha": HEAD, "repo": {"id": 2}},
     )
     denial = dict(
+        id=int(canary.github_evidence["retarget_denied_with_both_refs_unchanged"]),
         repository_id=2,
         actor_id=11,
         ref=canary.denied_destination,
@@ -1065,12 +1070,14 @@ def unattended(protected, repo, monkeypatch):
         "/branches/codex%2Ffuture": {"commit": {"sha": BASE}},
     }
     canary_reader = SimpleNamespace(
-        target=SimpleNamespace(repository_id=2, base_branch="main"),
+        target=SimpleNamespace(
+            repository_id=2, base_branch="main", owner="operator", name="canary"
+        ),
         ruleset=repo.ruleset,
         rules=repo.rules,
         base_details=repo.base_details,
         _get=responses.__getitem__,
-        repository=lambda: {"id": 2, "owner": {"id": 201}},
+        repository=lambda: {"id": 2, "owner": {"id": 201}, "fork": False},
         pull_request=lambda _: canary_pr,
         base_ref=lambda: MERGED,
     )
@@ -1146,8 +1153,31 @@ def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, rep
     assert legacy_readback.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
 
 
-@pytest.mark.parametrize("fault", [None, "wrong_base", "wrong_head", "wrong_tree"])
-def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattended, repo, fault):
+@pytest.mark.parametrize(
+    ("layered", "fault"),
+    [
+        (False, None),
+        (False, "wrong_base"),
+        (False, "wrong_head"),
+        (False, "wrong_tree"),
+        (True, None),
+        (True, "extra_actor"),
+        (True, "wrong_mode"),
+        (True, "extra_rule"),
+        (True, "unbound"),
+        (True, "other_rule"),
+        (True, "methods"),
+        (True, "counted"),
+        (True, "extra_failure"),
+        (True, "dismissed"),
+        (True, "expired"),
+        (True, "retarget"),
+        (True, "actor_drift"),
+    ],
+)
+def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
+    unattended, repo, layered, fault, monkeypatch
+):
     from app.routine_merge_authority import (
         REVIEW_CHECK,
         certify_github_canary,
@@ -1157,8 +1187,48 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattend
 
     reviewer_id = repo.target.reviewer_app.app_id
     canary = repo.legacy_canary.observed.model_copy(update={"review_app_id": reviewer_id})
+    actor_denial = {
+        "id": 101,
+        "repository_id": 2,
+        "actor_id": 201,
+        "ref": "refs/heads/main",
+        "before_sha": BASE,
+        "after_sha": TRIAL,
+        "pushed_at": "2026-12-27T23:00:00Z",
+        "result": "fail",
+        "rule_evaluations": [
+            {
+                "rule_source": {"id": 44},
+                "rule_type": "update",
+                "enforcement": "active",
+                "result": "fail",
+            },
+            {
+                "rule_source": {"id": 42},
+                "rule_type": "required_status_checks",
+                "enforcement": "active",
+                "result": "fail" if fault == "extra_failure" else "pass",
+            },
+            {
+                "rule_source": {"id": 42},
+                "rule_type": "pull_request",
+                "enforcement": "active",
+                "result": "pass",
+            },
+        ],
+    }
+    if layered:
+        canary = canary.model_copy(
+            update={
+                "main_actor_ruleset_id": 44,
+                "non_integrator_witness": None
+                if fault == "unbound"
+                else _signed_exchange(repo, actor_denial, name="canary", pr=2),
+            }
+        )
     pins = repo.scope.automatic.model_copy(
         update={
+            "main_actor_ruleset_id": 44 if layered else None,
             "review_app_id": reviewer_id,
             "canary_sha256": digest(canary.model_dump(mode="json")),
         }
@@ -1170,6 +1240,14 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattend
         rules[1]["parameters"]["required_status_checks"].append(
             {"context": REVIEW_CHECK, "integration_id": reviewer_id}
         )
+        if layered:
+            rules[0]["parameters"].update(
+                required_approving_review_count=1 if fault == "counted" else 0,
+                allowed_merge_methods=["squash"] if fault == "methods" else ["merge"],
+            )
+            rules.append({"type": "update", "ruleset_id": 44})
+            if fault == "other_rule":
+                rules.append({"type": "update", "ruleset_id": 42})
         return rules
 
     original_ruleset = repo.ruleset
@@ -1180,7 +1258,23 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattend
             ruleset["rules"] = [
                 {key: value for key, value in row.items() if key != "ruleset_id"}
                 for row in app_rules()
+                if row["ruleset_id"] == 42
             ]
+        if identifier == 44:
+            ruleset["rules"] = [{"type": "update"}]
+            ruleset["bypass_actors"] = [
+                {
+                    "actor_type": "Integration",
+                    "actor_id": 203,
+                    "bypass_mode": "always" if fault == "wrong_mode" else "pull_request",
+                }
+            ]
+            if fault == "extra_actor":
+                ruleset["bypass_actors"].append(
+                    {"actor_type": "User", "actor_id": 201, "bypass_mode": "pull_request"}
+                )
+            if fault == "extra_rule":
+                ruleset["rules"].append({"type": "deletion"})
         return ruleset
 
     repo.rules = app_rules
@@ -1190,6 +1284,8 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattend
     original_get = repo.canary_reader._get
 
     def get(path):
+        if path == "/rulesets/rule-suites/101":
+            return actor_denial
         if path == denial_path:
             return {
                 "repository_id": canary.repository_id,
@@ -1218,14 +1314,102 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(unattend
         return original_get(path)
 
     repo.canary_reader._get = get
-    if fault:
+    if fault and fault not in {"expired", "dismissed", "actor_drift", "retarget"}:
         with pytest.raises(DomainError) as refused:
             certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
-        assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+        assert refused.value.code == (
+            "ROUTINE_STRICT_BASE_REQUIRED"
+            if fault == "methods"
+            else "ROUTINE_DESTINATION_UNVERIFIED"
+        )
         return
     certified = certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
     readback = seal_ruleset_readback(repo, pins, certified, repo.rules_key)
     assert certified.observed.review_app_id == readback.evidence.review_app_id == reviewer_id
+    if not layered:
+        return
+    scope = replace(repo.scope, automatic=pins)
+    repo.check_runs.append(
+        dict(
+            prepare_independent_review_check(repo, scope, 12),
+            id=630,
+            app={"id": reviewer_id},
+            check_suite={"id": 46},
+        )
+    )
+
+    def merge(number, head, before_send):
+        if fault == "dismissed":
+            repo.bot_reviews[0]["state"] = "DISMISSED"
+        if fault == "expired":
+            later = time.time() + 65
+            monkeypatch.setattr(time, "time", lambda: later)
+        if fault == "actor_drift":
+            repo.ruleset = lambda identifier: {**app_ruleset(identifier), "bypass_actors": []}
+        if fault == "retarget":
+            repo.pr["merge_commit_sha"] = MERGED
+        return repo._request(
+            "PUT",
+            "/repos/operator/repository/pulls/12/merge",
+            body={"sha": head, "merge_method": "merge"},
+            before_send=before_send,
+        )
+
+    integrator = RoutineIntegrator(repo, scope, readback=lambda: readback, merge_transport=merge)
+
+    def advance():
+        return integrator.advance(
+            12,
+            BRANCH,
+            repo.code,
+            revalidate=lambda: repo.code,
+            claim=lambda phase, evidence, **kwargs: readiness_identity(evidence),
+        )
+
+    if fault:
+        with pytest.raises(DomainError):
+            advance()
+        assert [event[0] for event in repo.events] == ["POST"]
+    else:
+        assert advance().state == "merged"
+        assert [event[0] for event in repo.events] == ["POST", "PUT"]
+
+
+def test_only_exact_pinned_actor_rule_is_understood_by_collector():
+    from app.github_publication.collector import required_policy
+
+    updates = [{"type": "update", "ruleset_id": 44}]
+    assert required_policy({}, updates)[2] == ("additional_repository_rule_unconfirmed:update",)
+    assert required_policy({}, updates, actor_ruleset_id=44)[2] == ()
+    updates.append({"type": "update", "ruleset_id": 45})
+    assert required_policy({}, updates, actor_ruleset_id=44)[2] == (
+        "additional_repository_rule_unconfirmed:update",
+    )
+
+
+def _signed_exchange(repo, denial, *, name="repository", pr=99, **overrides):
+    from app.routine_merge_authority import DeniedMerge, WitnessedDenial, signature_message
+    from app.self_build.policy import digest
+
+    exchange = DeniedMerge(
+        path=f"/repos/operator/{name}/pulls/{pr}/merge",
+        method="PUT",
+        merge_method="merge",
+        pr=pr,
+        head=HEAD,
+        tree=T1,
+        response_status=405,
+        request_id="AA:BB:CC",
+        response_sha256="8" * 64,
+        suite_id=denial["id"],
+        suite_sha256=digest(denial),
+    ).model_copy(update=overrides)
+    return WitnessedDenial(
+        exchange=exchange,
+        signature=repo.witness_key.sign(
+            signature_message(b"jarvis-denied-merge-v1", exchange)
+        ).hex(),
+    )
 
 
 def _omit_destination_parameters(ruleset):
@@ -1239,6 +1423,9 @@ def _omit_destination_parameters(ruleset):
     [
         None,
         "missing_denial",
+        "direct_ref",
+        "wrong_endpoint",
+        "fork",
         "wrong_actor",
         "wrong_rule",
         "explicit_true",
@@ -1330,7 +1517,25 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
     repo.ruleset = repo.canary_reader.ruleset = ruleset
     repo.canary_reader._get = get_candidate
     pins = repo.scope.automatic
-    canary = repo.legacy_canary.observed
+    from app.self_build.policy import digest
+
+    witness = _signed_exchange(
+        repo,
+        original_get(denial_path),
+        name="canary",
+        pr=2,
+        **(
+            {"path": "/repos/operator/canary/git/refs/heads/alternate"}
+            if fault == "wrong_endpoint"
+            else {}
+        ),
+    )
+    if fault == "fork":
+        repo.canary_reader.repository = lambda: {"id": 2, "owner": {"id": 201}, "fork": True}
+    canary = repo.legacy_canary.observed.model_copy(
+        update={"destination_witness": None if fault == "direct_ref" else witness}
+    )
+    pins = pins.model_copy(update={"canary_sha256": digest(canary.model_dump(mode="json"))})
     if fault:
         with pytest.raises(DomainError) as refused:
             certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
@@ -1437,6 +1642,7 @@ def _owner_acceptance(owner_key, pins, repo, **overrides):
         canary_sha256=pins.canary_sha256,
         destination_updated_at=datetime(2026, 12, 27, tzinfo=UTC),
         destination_version_id=1,
+        witness_sha256=digest(repo.witness.model_dump(mode="json")) if repo.witness else None,
         issued_at=now,
         expires_at=now + timedelta(minutes=5),
         signature="0" * 128,
@@ -1468,6 +1674,7 @@ def _production_proof(owner_key, pins, repo, **overrides):
         canary_sha256=pins.canary_sha256,
         destination_updated_at=datetime(2026, 12, 27, tzinfo=UTC),
         destination_version_id=1,
+        destination_witness=repo.witness,
         owner_acceptance=_owner_acceptance(owner_key, pins, repo),
         observed_at=datetime.now(UTC),
     )
@@ -1478,6 +1685,7 @@ def _production_proof(owner_key, pins, repo, **overrides):
 def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/heads/codex/future"):
     original = repo._get
     denial = dict(
+        id=9,
         repository_id=repo.target.repository_id,
         actor_id=actor_id,
         ref=ref,
@@ -1503,6 +1711,15 @@ def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/h
         return original(path)
 
     repo._get = get
+    repo.witness = _signed_exchange(repo, denial)
+    pull_request = repo.pull_request
+    repo.probe = dict(
+        number=99,
+        merged=False,
+        head={"repo": {"id": 1}, "sha": HEAD},
+        base={"repo": {"id": 1}, "ref": "codex/future", "sha": BASE},
+    )
+    repo.pull_request = lambda number: repo.probe if number == 99 else pull_request(number)
     return denial
 
 
@@ -1511,6 +1728,12 @@ def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/h
     [
         None,
         "zero_digest",
+        "no_witness",
+        "forged_witness",
+        "wrong_suite",
+        "direct_ref",
+        "moved_ref",
+        "fork",
         "unknown_acceptance",
         "mismatched_acceptance",
         "stale",
@@ -1545,7 +1768,21 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         pushed = pushed + timedelta(seconds=30)
     if fault == "old_denial":
         pushed = pushed - timedelta(days=365)
-    _install_production_denial(repo, pushed_at=pushed)
+    denial = _install_production_denial(repo, pushed_at=pushed)
+    if fault == "no_witness":
+        repo.witness = None
+    if fault == "forged_witness":
+        repo.witness = repo.witness.model_copy(update={"signature": "0" * 128})
+    if fault == "wrong_suite":
+        repo.witness = _signed_exchange(repo, denial, suite_id=10)
+    if fault == "direct_ref":
+        repo.witness = _signed_exchange(
+            repo, denial, path="/repos/operator/repository/git/refs/heads/codex/future"
+        )
+    if fault == "moved_ref":
+        repo.probe["base"]["sha"] = TRIAL
+    if fault == "fork":
+        repo.repository = lambda: {"id": 1, "owner": {"id": 201}, "fork": True}
     proof = _production_proof(owner, pins, repo)
     if fault == "no_version":
         proof = proof.model_copy(

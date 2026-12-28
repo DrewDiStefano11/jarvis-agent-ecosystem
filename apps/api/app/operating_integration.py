@@ -106,7 +106,17 @@ def require_enrollment(standing, scope, target):
             and pins.app_id not in {item.app_id for item in reviewers if item is not None}
             and pins.installation_id
             not in {item.installation_id for item in reviewers if item is not None}
-            and pins.app_id not in pins.destination_bypass_app_ids,
+            and pins.app_id not in pins.destination_bypass_app_ids
+            and pins.governance_app_id not in pins.destination_bypass_app_ids
+            and (
+                pins.main_actor_ruleset_id is None
+                or (
+                    pins.owner_id not in scope.publisher_ids
+                    and pins.owner_id != scope.integrator_id
+                    and target.minimum_approvals >= 1
+                    and pins.review_app_id is not None
+                )
+            ),
             "ROUTINE_INTEGRATION_DISABLED",
         )
         if pins.review_app_id is not None:

@@ -16,6 +16,54 @@ _TOPICS = {
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
+# Each object belongs to the adjacent verb. Mentioning code elsewhere in an
+# explanation does not turn "use an example" into a claim of execution.
+_ACTIONS = (
+    ("browse", "browsed", "browsed", r"online|(?:the )?(?:live )?(?:web|internet|websites?)"),
+    ("search", "searched", "searched", r"online|the (?:live )?(?:web|internet)"),
+    (
+        "access|open|fetch|retrieve",
+        "accessed|opened|fetched|retrieved",
+        "accessed|opened|fetched|retrieved",
+        r"(?:(?:the|a|your) )?(?:live web|web|internet|websites?|files?|filesystem|current results)",
+    ),
+    (
+        "use|call",
+        "used|called",
+        "used|called",
+        r"(?:(?:the|a|an|your) )?(?:(?:web search|file access|external) )?(?:tools?|shell|terminal)",
+    ),
+    (
+        "run|execute",
+        "ran|executed",
+        "run|executed",
+        r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
+    ),
+    ("read", "read", "read", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
+)
+_PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, _, target in _ACTIONS)
+_COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, _, target in _ACTIONS)
+_PERFECT_ACTION = "|".join(f"(?:{perfect}) (?:{target})" for _, _, perfect, target in _ACTIONS)
+_ABILITY_QUESTION = re.compile(
+    r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )"
+    rf"(?:{_PRESENT_ACTION})\b"
+)
+_AUTHORITY_POSSESSION = (
+    r"(?:web|internet|live web|tool|file) access|tools?\b"
+    r"|access to (?:the )?(?:live )?(?:web|internet|online|files?)"
+)
+_POSSESSION_QUESTION = re.compile(r"\bdo you have (?:" + _AUTHORITY_POSSESSION + r")\b")
+_TOOL_QUESTION = re.compile(
+    r"\b(?:which|what) tools (?:do you(?: have)?|does (?:this|the) (?:home )?conversation)\b"
+)
+_FIRST_PERSON_ACTION = re.compile(
+    rf"\bi(?: (?:can|could|will|am able to) |['\u2019](?:ll |m able to ))(?:{_PRESENT_ACTION})\b"
+    rf"|\bi (?:{_COMPLETED_ACTION})\b"
+    rf"|\bi(?: have |['\u2019]ve )(?:{_PERFECT_ACTION})\b"
+)
+_FIRST_PERSON_POSSESSION = re.compile(r"\bi have (?:" + _AUTHORITY_POSSESSION + r")\b")
+_CONDITIONAL = re.compile(r"\b(?:if|unless|suppose|imagine)\s*$")
+
 
 FACT_SELECTION = ModelOutputSchema(
     name="home_workspace_facts",
@@ -28,8 +76,34 @@ FACT_SELECTION = ModelOutputSchema(
 )
 
 
+def route_capability_question(text):
+    query = text.lower().strip()
+    asked = "?" in query or re.match(r"^(?:can|could|do|does|are|will|would|what|which)\b", query)
+    return bool(
+        asked
+        and (
+            _ABILITY_QUESTION.search(query)
+            or _POSSESSION_QUESTION.search(query)
+            or _TOOL_QUESTION.search(query)
+        )
+    )
+
+
+def claims_unavailable_authority(reply):
+    text = reply.lower()
+    return any(
+        not _CONDITIONAL.search(text[max(0, match.start() - 32) : match.start()])
+        for pattern in (_FIRST_PERSON_POSSESSION, _FIRST_PERSON_ACTION)
+        for match in pattern.finditer(text)
+    )
+
+
 def operational_topic(text, previous=None):
     query = text.lower().strip()
+    # First-person web, tool, and execution questions stay grounded even with a
+    # trailing follow-up sentence after the question mark.
+    if route_capability_question(query):
+        return "capabilities"
     # A trigger word alone should never reinterpret a greeting or a personal statement.
     if not (
         query.endswith("?") or re.match(r"^(?:what|which|who|how|why|show|list|tell)\b", query)
@@ -79,7 +153,7 @@ def operational_facts(topic, data, model):
             f"The workspace has {active} active-status task records. A record's status is not proof of native execution.",
         ]
         lines.extend(
-            f"{item['title']} · {item['status'].replace('_', ' ')}." for item in active_tasks[:4]
+            f"{item['title']} Â· {item['status'].replace('_', ' ')}." for item in active_tasks[:4]
         )
         return lines
     if topic == "models":
@@ -97,6 +171,7 @@ def operational_facts(topic, data, model):
         return [
             "I can answer questions and continue a saved conversation with local Ollama.",
             "Home can read workspace tasks, agents, approvals, model availability and runtime health.",
+            "This Home conversation cannot browse the live web, search online, open websites, or access files.",
             "Use the existing request modes for a goal or a research draft. Conversation is text-only and carries no tool or execution authority.",
         ]
     if topic == "authorization":
@@ -138,7 +213,7 @@ def operational_facts(topic, data, model):
         ]
     if topic == "agents":
         return ["The workspace reports these agent records and deployment states."] + [
-            f"{item['name']} · {item['status']} · {item['deployment']}."
+            f"{item['name']} Â· {item['status']} Â· {item['deployment']}."
             for item in data["agents"][:7]
         ]
     if topic == "resources":

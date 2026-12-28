@@ -9,6 +9,12 @@ ruleset REST or GraphQL readback experiments for
 `update_allows_fetch_and_merge`. Those experiments are conclusively
 unsuccessful.
 
+**Subsequent verification requirement.** Follow the
+[endpoint attribution and layered canary requirements](../routine-operation.md#destination-evidence)
+before relying on any denial below. A rule suite by itself cannot identify the
+merge API request. The observer and exact revision evidence remain unproven.
+Regenerate v2 signatures only after the new requirements pass.
+
 ## Current repository candidate
 
 The combined App-review implementation, fail-closed regression coverage and
