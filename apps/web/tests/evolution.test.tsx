@@ -143,7 +143,11 @@ describe('Evolution trajectory workspace', () => {
     expect(screen.getByText('0 completed records · 0 active · $0.00')).toBeInTheDocument()
   })
 
-  it.each([{ refills: [] }, { refills: [{ ordinal: 1 }] }])(
+  it.each([
+    { refills: [] },
+    { refills: [{ selection: { entry: null } }] },
+    { refills: [{ selection: { entry: { task_id: 'task-refill' } } }, { selection: { entry: null } }] },
+  ])(
     'reports the initial scheduler outcome as historical with refill evidence %j',
     ({ refills }) => {
       vi.spyOn(selfImprovementModule, 'useSelfImprovementState').mockReturnValue({
@@ -188,7 +192,7 @@ describe('Evolution trajectory workspace', () => {
       expect(screen.getByText('Initial schedule outcome')).toBeInTheDocument()
       expect(screen.getByText(/initial cycle reported a planning or admission blocker/i)).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-      if (refills.length) {
+      if (refills.some(refill => refill.selection.entry)) {
         expect(screen.getByText('Recorded refill admissions')).toBeInTheDocument()
         expect(screen.getByText('1')).toBeInTheDocument()
       } else {

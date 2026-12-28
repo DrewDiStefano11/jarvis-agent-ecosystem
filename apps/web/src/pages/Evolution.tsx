@@ -114,6 +114,7 @@ function radarVertex(angleDeg: number, ratio: number, cx = 64, cy = 56, maxR = 3
 export function Evolution() {
   const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, demoPulse, selectTask, selectAgent } = useAppStore()
   const si = useSelfImprovementState(runtime?.actorId)
+  const refillAdmissions = si.schedule?.refills?.filter(refill => refill.selection.entry).length ?? 0
   const [filter, setFilter] = useState<FilterKind>('all')
   const [selectedId, setSelectedId] = useState<string>('')
   const [activeTrackIdx, setActiveTrackIdx] = useState(0)
@@ -651,10 +652,10 @@ export function Evolution() {
               {si.schedule?.result?.outcome === 'blocked' && (
                 <small>The initial cycle reported a planning or admission blocker.</small>
               )}
-              {Boolean(si.schedule?.refills?.length) && (
+              {refillAdmissions > 0 && (
                 <div className="evo-kv-row">
                   <span>Recorded refill admissions</span>
-                  <strong>{si.schedule?.refills?.length}</strong>
+                  <strong>{refillAdmissions}</strong>
                 </div>
               )}
               {si.baselines[0]?.baseline.missing_metrics.length ? (
