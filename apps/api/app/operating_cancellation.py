@@ -39,10 +39,18 @@ def guard_commit(session):
     event.listen(session, "before_commit", veto, once=True)
 
 
+def owned_task(stop, coroutine):
+    """Inherit this poll's stop signal even inside a nested to_thread call."""
+    token = _stops.set((*_stops.get(), stop))
+    try:
+        return asyncio.create_task(coroutine)
+    finally:
+        _stops.reset(token)
+
+
 async def run_native(operation, *args, monitor=None):
     """Signal the thread and await its settlement before releasing the poll."""
     stop = Event()
-    token = _stops.set((*_stops.get(), stop))
     pending = set()
 
     def launch(action, *values):
@@ -50,7 +58,7 @@ async def run_native(operation, *args, monitor=None):
             require_active()
             return action(*values)
 
-        task = asyncio.create_task(asyncio.to_thread(checked))
+        task = owned_task(stop, asyncio.to_thread(checked))
         pending.add(task)
         return task
 
@@ -70,7 +78,6 @@ async def run_native(operation, *args, monitor=None):
         return await asyncio.shield(work)
     finally:
         stop.set()
-        _stops.reset(token)
         if pending:
             settled = asyncio.gather(*pending, return_exceptions=True)
             interrupted = False

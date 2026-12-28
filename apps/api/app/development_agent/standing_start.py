@@ -8,7 +8,13 @@ from sqlalchemy import select
 from app.agent_runtime.errors import AgentRuntimeError
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.core.errors import DomainError
-from app.db.models import AgentRuntimeRunRow, ResultReviewRow, TaskAttemptRow, TaskLeaseRow, TaskRow
+from app.db.models import (
+    AgentRuntimeRunRow,
+    ResultReviewRow,
+    TaskAttemptRow,
+    TaskLeaseRow,
+    TaskRow,
+)
 from app.development_agent.repository import DevelopmentAdmissionRow
 from app.model_qualification.roles import QualificationRole
 from app.model_qualification.scheduled_routing import (
@@ -27,7 +33,7 @@ from app.models.agent_runtime import (
 from app.models.development_dispatch import DevelopmentLimits
 from app.models.operational_authorization import MachineInstallationTrust
 from app.operating_cancellation import guard_commit, require_active, run_native
-from app.operating_standing import _lineage
+from app.operating_standing import _lineage, recheck_reviewer
 from app.operational_authorization import deny
 from app.routine_deployment import admission_closed
 from app.self_build.policy import digest
@@ -183,8 +189,13 @@ def _eligible(worker, actor, worker_id, trust, task_id, session, limits):
         deny("STANDING_BASE_CHANGED")
     sponsor = runtime.authorizer.authenticate(scope.sponsor_id)
 
-    def permissions():
+    def permissions(*, after_review=False):
         auth.standing_sponsor(sponsor, session)
+        if after_review:
+            # The final installation exchange can cross a qualification or
+            # timed denial. Check both after it, before spending a lease.
+            _require_coder(worker, scope, limits)
+            recheck_reviewer(session, task_id, worker.app)
         workspace.authorize(sponsor, task_id, session, write=True)
         workspace.authorize(actor, task_id, session, write=True)
         state.result_review_service.authorize(actor.actor_id, task.parent_task_id, session=session)
@@ -194,9 +205,7 @@ def _eligible(worker, actor, worker_id, trust, task_id, session, limits):
     permissions()
     _, fingerprint = worker.dispatches.task(session, task_id)
     lineage = _lineage(session, task_id, scope, worker.app)
-    _require_coder(worker, scope, limits)
-    # Do not spend an attempt on RBAC that expired during the signed lineage checks.
-    permissions()
+    permissions(after_review=True)
     require_active()
     return "run-standing-" + digest([fingerprint, lineage, trust.model_dump(mode="json")])[:40]
 

@@ -229,11 +229,12 @@ class OperatingAuthorization:
         if policy.standing_evidence_sha256 is None:
             self.operator(operator, session)
         else:
-            from app.operating_standing import require_scope
+            from app.operating_standing import recheck_reviewer, require_scope
 
             require_scope(session, approval, trust, self.app)
             # Recheck time-bound sponsor rights after all scope challenges.
             self.standing_sponsor(operator, session)
+            recheck_reviewer(session, policy.task_id, self.app)
         self.app.state.self_build_workspace_service.authorize(
             operator, policy.task_id, session, write=True
         )

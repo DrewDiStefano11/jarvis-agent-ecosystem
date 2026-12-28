@@ -54,6 +54,21 @@ WORKER_VERIFICATION_SOURCES = (
     # and on local or qualified cloud eligibility before accepting a receipt.
     "autonomous_worker/service.py",
     "model_providers/ollama.py",
+    # Evaluate the same case catalog, role requirements, account status and
+    # provider profile in the limited worker and the independent controller.
+    "model_evaluation/cases.py",
+    "model_evaluation/expectations.py",
+    "model_qualification/roles.py",
+    "model_qualification/scoring.py",
+    "model_providers/free_capacity.py",
+    "model_providers/free_endpoints.py",
+    "models/ai_capacity.py",
+    "models/provider_configuration.py",
+    "models/screening_benchmark.py",
+    "provider_configuration/service.py",
+    "provider_configuration/repository.py",
+    "provider_configuration/protection.py",
+    "core/config.py",
     "model_qualification/metrics.py",
     "model_qualification/profile.py",
     "model_qualification/ranking.py",

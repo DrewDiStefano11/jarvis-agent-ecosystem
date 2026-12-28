@@ -5,6 +5,7 @@ Native commit/publication journals alone own effect progress and recovery.
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.event import listen
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent_runtime.authorization import RuntimeActorContext
@@ -497,10 +498,29 @@ def resolved_request(value, authority):
 
 def reserve_attempt(service, actor, authority, value):
     with service.dispatches.repository.leases._write() as session:
-        row, *_ = service.dispatches.creation.fence(actor, value.workspace_id, authority, session)
-        service.dispatches.check_in_session(
-            actor, value.workspace_id, authority, value.dispatch_id, session, advancing=False
+        service.enabled()
+        root, record = service.dispatches.check_in_session(
+            actor, value.workspace_id, authority, value.dispatch_id, session, advancing=True
         )
+        require_queued_budget(service, root)
+        if (
+            record.editing_binding is None
+            or record.response is None
+            or _validated_selection(
+                service,
+                actor,
+                value.workspace_id,
+                authority,
+                value.dispatch_id,
+                value.kind,
+                session,
+                root,
+                record,
+            )
+            != value
+        ):
+            refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
+        row, *_ = service.dispatches.creation.fence(actor, value.workspace_id, authority, session)
         entries = session.scalars(
             select(AuditEventRow.id)
             .where(
@@ -512,6 +532,15 @@ def reserve_attempt(service, actor, authority, value):
         ).all()
         if len(entries) >= 3:
             refuse("DEVELOPMENT_NATIVE_ATTEMPTS_EXHAUSTED")
+
+        # The writer holds the original selection stable, but neither the
+        # dispatch deadline nor a cancelled poll can be frozen by that lock.
+        def check_progress(transaction):
+            transaction.flush()
+            require_queued_budget(service, root)
+
+        require_queued_budget(service, root)
+        listen(session, "before_commit", check_progress, once=True)
         service.dispatches.creation.git.event(
             session, row, actor, ATTEMPT, dict(queueId=value.queue_id, ordinal=len(entries) + 1)
         )

@@ -164,6 +164,21 @@ def _lineage(session, task_id, scope, app):
     return digest(proof)
 
 
+def recheck_reviewer(session, task_id, app):
+    """Local veto after the final installation check in the same signed lineage."""
+    # _lineage already verified the signature and the reviewer's unique stable
+    # key. Time-based permission changes can take effect without a new write.
+    task = session.get(TaskRow, task_id)
+    reviewer = session.scalar(
+        select(IdentityAgentRow.id).where(IdentityAgentRow.stable_key == "local-result-reviewer")
+    )
+    if not reviewer or task is None or not task.parent_task_id:
+        deny("STANDING_REVIEW_REQUIRED")
+    app.state.result_review_service.authorize(
+        reviewer, task.parent_task_id, review=True, session=session
+    )
+
+
 def original_owner(session, task_id, *, live=None):
     """Bind the sole native and leased attempts, even after a paused handoff."""
     task = session.get(TaskRow, task_id)
@@ -333,6 +348,7 @@ def issue(authorization, actor, request):
         # The signed scope and installation checks can span a change in effective
         # permissions. Refuse inside this transaction, including on policy replay.
         authorization.standing_sponsor(sponsor, session)
+        recheck_reviewer(session, plan.task_id, app)
         workspace.authorize(sponsor, plan.task_id, session, write=True)
         workspace.authorize(actor, plan.task_id, session, write=True)
         now = datetime.now(UTC)

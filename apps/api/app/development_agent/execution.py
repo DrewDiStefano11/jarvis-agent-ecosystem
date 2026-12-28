@@ -26,6 +26,7 @@ from app.models.development_agent import DevelopmentProposal
 from app.models.development_dispatch import DevelopmentAdmission, DevelopmentIteration
 from app.models.source_mutation import ApplySourceMutation
 from app.models.workspace_creation import CreateWorkspaceRequest, WorkspaceCreationRecord
+from app.operating_cancellation import owned_task, run_native
 from app.self_build.policy import digest
 from app.self_improvement.schedule import resources_available
 from app.source_mutation.service import SourceMutationService
@@ -338,7 +339,7 @@ class DevelopmentExecutor:
                 max(0.1, self.monitor_interval_seconds) if native else self.monitor_interval_seconds
             )
             if monitor is not None and monitor.renewal_delay() <= 0:
-                await asyncio.to_thread(monitor.renew)
+                await run_native(monitor.renew)
             if native:
                 from app.development_agent.native_queue import renew_queued, review_paused
 
@@ -373,11 +374,12 @@ class DevelopmentExecutor:
 
         stopped = Event()
         token = self._native_stop.set(stopped)
-        effect = asyncio.create_task(
-            asyncio.to_thread(advance_queued, self, actor, workspace_id, authority, dispatch_id)
+        effect = owned_task(
+            stopped,
+            asyncio.to_thread(advance_queued, self, actor, workspace_id, authority, dispatch_id),
         )
-        monitor = asyncio.create_task(
-            self.monitor(actor, workspace_id, authority, dispatch_id, native=True)
+        monitor = owned_task(
+            stopped, self.monitor(actor, workspace_id, authority, dispatch_id, native=True)
         )
         try:
             done, _ = await asyncio.wait((effect, monitor), return_when=asyncio.FIRST_COMPLETED)
@@ -461,8 +463,9 @@ class DevelopmentExecutor:
                 ),
             )
         )
-        monitor = asyncio.create_task(
-            self.monitor(actor, workspace_id, authority, record.reservation.dispatch_id)
+        stopped = Event()
+        monitor = owned_task(
+            stopped, self.monitor(actor, workspace_id, authority, record.reservation.dispatch_id)
         )
         try:
             done, _ = await asyncio.wait(
@@ -479,6 +482,7 @@ class DevelopmentExecutor:
             self.check(actor, workspace_id, authority, record.reservation.dispatch_id)
             return response
         finally:
+            stopped.set()
             # Supported adapters propagate cancellation and close their owned HTTP streams.
             for task in (provider, monitor):
                 if not task.done():

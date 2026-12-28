@@ -544,6 +544,19 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
             "autonomous_worker/service.py",
             "model_providers/ollama.py",
             "operating_cancellation.py",
+            "model_evaluation/cases.py",
+            "model_evaluation/expectations.py",
+            "model_qualification/roles.py",
+            "model_qualification/scoring.py",
+            "model_providers/free_capacity.py",
+            "model_providers/free_endpoints.py",
+            "models/ai_capacity.py",
+            "models/provider_configuration.py",
+            "models/screening_benchmark.py",
+            "provider_configuration/service.py",
+            "provider_configuration/repository.py",
+            "provider_configuration/protection.py",
+            "core/config.py",
             "model_qualification/metrics.py",
             "model_qualification/profile.py",
             "model_qualification/ranking.py",
@@ -1671,6 +1684,77 @@ def test_launch_environment_is_measured_from_the_running_process():
                 service._check_launch_environment(process, {**expected, "PYTHONNOUSERSITE": "0"})
         finally:
             child.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("action", ["issue", "current"])
+def test_reviewer_denial_during_last_policy_challenge(enrolled, candidate, monkeypatch, action):
+    from sqlalchemy import select
+
+    from app import operating_worker
+    from app.autonomous_worker.provisioning import _find_permission
+    from app.db.models import AuditEventRow, IdentityAgentRow, TaskRow
+    from app.identity import service as identity
+    from app.models.identity import AssignPermissionRequest
+    from app.operational_authorization import POLICY_APPROVED
+    from app.validation_journal.worker_verification import confirmation
+    from tests.test_standing_authorization import attest_review, start
+
+    c, app = candidate, candidate.app
+    intent = start(c)
+    c.trust = enrolled.trust
+    monkeypatch.setattr(operating_worker, "exchange", confirmation)
+    worker._install_worker(app, operating_worker.installation(app))
+    attest_review(c)
+    with app.state.repository.session_factory() as session:
+        reviewer = session.scalar(
+            select(IdentityAgentRow.id).where(
+                IdentityAgentRow.stable_key == "local-result-reviewer"
+            )
+        )
+        parent = session.get(TaskRow, c.policy.task_id).parent_task_id
+    assert reviewer and parent
+    permissions = app.state.identity_service
+    blocked = datetime.now(UTC) + timedelta(minutes=2)
+    permissions.assign_permission(
+        reviewer,
+        AssignPermissionRequest(
+            permission_id=_find_permission(
+                permissions, "results.review" if action == "issue" else "results.read"
+            ).id,
+            effect="deny",
+            resource_type="task",
+            resource_id=parent,
+            starts_at=blocked,
+        ),
+    )
+    if action == "current":
+        approval = c.authorization.issue_standing(c.worker, intent)
+    authorize = c.authorization.standing_sponsor
+    replies = []
+
+    def delayed(*args):
+        authorize(*args)
+        replies.append(True)
+        if action == "current" or len(replies) == 2:
+            monkeypatch.setattr(identity, "now", lambda: blocked)
+
+    monkeypatch.setattr(c.authorization, "standing_sponsor", delayed)
+    with pytest.raises(DomainError) as failure:
+        if action == "issue":
+            c.authorization.issue_standing(c.worker, intent)
+        else:
+            with app.state.repository.session_factory() as session:
+                c.authorization.current(session, approval.policy_id, datetime.now(UTC))
+    assert replies and failure.value.code == "RESULT_REVIEW_PERMISSION_DENIED"
+    with app.state.repository.session_factory() as session:
+        issued = session.scalars(
+            select(AuditEventRow.id).where(
+                AuditEventRow.event_type == POLICY_APPROVED,
+                AuditEventRow.task_id == c.policy.task_id,
+            )
+        ).all()
+        assert issued == ([approval.policy_id] if action == "current" else [])
 
 
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)

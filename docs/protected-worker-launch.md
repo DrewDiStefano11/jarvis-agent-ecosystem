@@ -56,7 +56,9 @@ The local channel uses one message per connection, refuses remote clients, check
 
 Check the emergency stop and the installed worker binding before searching for a coding model. The worker must find a current, signed coding profile with a matching installed manifest or a signed, individually qualified provider and model on an explicitly enabled verified route. A free allowance alone is insufficient. If the model is unavailable the reviewed child stays queued without a run, lease, workspace reservation or operating policy. Recheck the same role in each admission transaction. The provider still performs its own dispatch checks.
 
-A blocking sponsor challenge can outlast a permission or lease. The worker rechecks the executor's effective workspace permission after the last reservation challenge. The scheduler samples the lease time after acquiring the writer and rechecks eligibility after its authorization guard. Cancelling the poll signals outstanding startup, reservation, renewal and checkout work and waits for it to settle. Inspect durable checkpoints before resuming an interrupted operation. A cancellation cannot undo an effect already completed.
+A blocking installation challenge can outlast a permission, lease or coding qualification. After the last challenge, the worker checks the independent reviewer's effective read and review permissions on the planning task when it claims the child, issues a standing policy or uses that policy again. The worker checks coding eligibility again before the first lease and the executor's workspace permission after the last reservation challenge. The scheduler samples the lease time after acquiring the writer and rechecks eligibility after its authorization guard.
+
+Both provider and native polls signal outstanding renewal work and wait for it to settle on cancellation or completion. Attempt reservation verifies the original queue under the writer and checks the remaining budget and cancellation again at commit. Inspect durable checkpoints before resuming an interrupted operation. A cancellation cannot undo an effect already completed.
 
 ### Reopen the queued validation
 
