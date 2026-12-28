@@ -6,7 +6,12 @@ import re
 from app.model_providers.contracts import ModelOutputSchema
 
 _TOPICS = {
-    "completed": r"\b(?:you (?:have )?(?:completed|finished)|(?:completed|finished) (?:tasks|work)|tasks (?:were |are |have been )?(?:completed|finished)|recent (?:completions|accomplishments))\b",
+    "completed": (
+        r"^(?:what (?:have you (?:completed|finished)|did you (?:complete|finish))"
+        r"|(?:which|what) tasks (?:were |are |have been )(?:completed|finished)"
+        r"|(?:show|list)(?: me)?(?: the)?(?: recent(?:ly)?)? (?:completed tasks|finished tasks|completions))"
+        r"(?: recently| lately)?[?.!]*$"
+    ),
     "models": r"\b(?:models?|ollama|providers?)\b",
     "authorization": r"\b(?:autonom\w*|permission|blocked|prevent\w*|authoriz\w*)\b",
     "next": r"\b(?:what should|what can (?:we|i) do|work on next|next step)\b",

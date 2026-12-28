@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections import Counter
 from datetime import UTC, datetime
 
@@ -22,7 +23,23 @@ from app.model_providers.contracts import (
 from app.model_providers.errors import BudgetExceededError, ModelProviderError, RequestTimeoutError
 from app.model_providers.http import is_loopback_endpoint
 from app.model_providers.ollama import OllamaProvider
-from app.model_providers.security import redact_secrets
+from app.model_providers.security import SECRET_KEY, redact_secrets
+
+
+def _task_label(title):
+    label = " ".join(title.split())
+    if (
+        SECRET_KEY.search(label)
+        or redact_secrets(label) != label
+        or re.search(
+            r"gh[pousr]_|github_pat_|sk-|AKIA|AIza|gsk_|\b(?:basic|bearer)\s|private key",
+            label,
+            re.I,
+        )
+    ):
+        return "[title withheld]"
+    return label[:120]
+
 
 _PROMPT = """You are JARVIS, the Home assistant. Answer naturally and briefly.
 For a greeting, say hello warmly. Remember names and details in the conversation.
@@ -133,7 +150,7 @@ class ConversationService:
             "active_task_count": sum(task.status in active_states for task in tasks),
             "task_counts": Counter(task.status for task in tasks),
             "recent_completions": [
-                (task.completedAt.isoformat(), redact_secrets(" ".join(task.title.split()))[:120])
+                (task.completedAt.isoformat(), _task_label(task.title))
                 for task in sorted(
                     (t for t in tasks if t.status == "completed" and t.completedAt is not None),
                     key=lambda t: (t.completedAt, t.id),
@@ -142,7 +159,7 @@ class ConversationService:
             ],
             "recent_nonterminal_tasks": [
                 {
-                    "title": redact_secrets(task.title[:120]),
+                    "title": _task_label(task.title),
                     "status": task.status,
                     "progress": task.progress,
                     "awaits_dependency": bool(task.blockedBy),

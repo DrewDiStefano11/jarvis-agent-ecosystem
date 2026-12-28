@@ -28,6 +28,7 @@ def test_recent_completion_question_uses_ordered_records_only():
     assert operational_topic("What have you completed recently?") == "completed"
     assert operational_topic("Which tasks were finished?") == "completed"
     assert operational_topic("I finished work.") is None
+    assert operational_topic("How do I archive completed tasks?") != "completed"
     assert choose_reply("completed", ["lead", "latest", "older"], '{"order":[2,1]}') == (
         "lead\n\nlatest\n\nolder"
     )
@@ -56,6 +57,7 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
     now = datetime.now(UTC)
 
     def model(request):
+        assert b"EXAMPLE" not in request.content
         if request.url.path == "/api/tags":
             return httpx.Response(
                 200, json={"models": [{"name": "fixture:local", "digest": "a" * 64}]}
@@ -104,7 +106,11 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
                     blockedBy=[],
                 )
             )
+        records[2].title = "Rotate github_pat_EXAMPLE"
+        records[3].title = "Authorization: Basic EXAMPLE"
         reply = await answer()
+        assert "EXAMPLE" not in reply
+        assert reply.count("[title withheld]") == 2
         assert reply.index("sample 5") < reply.index("sample 1")
         assert all(
             label not in reply for label in ("sample 0", "sample 6", "sample 7", "I deployed")
