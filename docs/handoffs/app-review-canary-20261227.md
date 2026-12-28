@@ -83,6 +83,9 @@ Canary certification (`certify_github_canary`) requires:
 - every destination, required-check and required-review denial must carry
   GitHub's `after_sha`, and that SHA's parents, head and tree must match
   the recorded retarget or merge attempt for the reviewed PR
+- each of those denials must postdate the live ruleset `updated_at`, and
+  every later readback or `strict()` recheck must re-read the same
+  ruleset id and `updated_at`
 - if REST omits `parameters`, certification still requires that bound
   destination denial; actor, ref and `before_sha` alone are not enough
 - independent reviewer App identity, exact base/head/tree binding, review
@@ -119,7 +122,9 @@ destination, with unchanged refs, bound to the exact candidate
 independent verifier re-reads that denial with
 `certify_production_destination`. Freshness is taken from GitHub's
 rule-suite `pushed_at`, re-read on every verification, and expires after
-60 seconds. Future-dated or out-of-window suites fail closed. Owner
+60 seconds. Future-dated or out-of-window suites fail closed. The live
+destination ruleset `updated_at` must be no later than that denial and
+must match the certified revision on every recheck. Owner
 acceptance must be an Ed25519 signature over the exact repository,
 destination, candidate and suite, using the same owner-authority pattern
 as `owner_acceptance_check`. A digest-shaped string is not acceptance.

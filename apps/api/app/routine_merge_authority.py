@@ -94,6 +94,7 @@ class GitHubCanary(Contract):
     merge_commit: Commit
     # GitHub request or rule-evaluation identifiers kept in the owner audit record.
     github_evidence: dict[str, str] = Field(max_length=len(CANARY_CASES))
+    destination_updated_at: datetime
     review_app_id: PositiveID | None = None
 
     @model_serializer(mode="wrap")
@@ -141,6 +142,7 @@ class ProductionDestinationAcceptance(Contract):
     candidate_head: Commit
     candidate_tree: Commit
     canary_sha256: Digest
+    destination_updated_at: datetime
     issued_at: datetime
     expires_at: datetime
     signature: Signature
@@ -158,6 +160,7 @@ class ProductionDestinationProof(Contract):
     candidate_head: Commit
     candidate_tree: Commit
     canary_sha256: Digest
+    destination_updated_at: datetime
     owner_acceptance: ProductionDestinationAcceptance
     observed_at: datetime
 
@@ -194,7 +197,12 @@ def _require(condition, code="ROUTINE_DESTINATION_UNVERIFIED"):
 
 
 def _ruleset_shape(item):
-    return {key: item[key] for key in ("id", "target", "enforcement", "conditions", "rules")}
+    shape = {key: item[key] for key in ("id", "target", "enforcement", "conditions", "rules")}
+    shape["updated_at"] = _github_time(item["updated_at"])
+    if "version_id" in item:
+        _require(type(item["version_id"]) is int and item["version_id"] > 0)
+        shape["version_id"] = item["version_id"]
+    return shape
 
 
 def _commit_sha(value):
@@ -202,11 +210,25 @@ def _commit_sha(value):
     return value
 
 
+def _github_time(value):
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    _require(parsed.tzinfo is not None)
+    return parsed
+
+
 def _github_denial_time(denial, now, *, window=timedelta(seconds=60)):
     """Bind freshness to GitHub's rule-suite timestamp, never a caller clock."""
-    pushed = datetime.fromisoformat(str(denial["pushed_at"]).replace("Z", "+00:00"))
-    _require(pushed.tzinfo is not None and timedelta(0) <= now - pushed <= window)
+    pushed = _github_time(denial["pushed_at"])
+    _require(timedelta(0) <= now - pushed <= window)
     return pushed
+
+
+def _ruleset_revision(ruleset, denial, recorded=None):
+    """Reject a destination proof if the live ruleset changed after the denial."""
+    updated = _github_time(ruleset["updated_at"])
+    pushed = _github_time(denial["pushed_at"])
+    _require(updated <= pushed and (recorded is None or updated == recorded))
+    return updated
 
 
 def _verify_production_acceptance(acceptance, owner_key, proof, *, now, revoked):
@@ -225,6 +247,7 @@ def _verify_production_acceptance(acceptance, owner_key, proof, *, now, revoked)
             and approval.candidate_head == proof.candidate_head
             and approval.candidate_tree == proof.candidate_tree
             and approval.canary_sha256 == proof.canary_sha256
+            and approval.destination_updated_at == proof.destination_updated_at
             and approval.issued_at <= now < approval.expires_at
             and approval.expires_at - approval.issued_at <= timedelta(hours=1),
             code,
@@ -356,6 +379,10 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
         )
         # Actor/ref/before_sha alone can match an unrelated failed update.
         # Require GitHub's denied candidate SHA and its parents/head/tree.
+        _require(
+            _ruleset_revision(destination, denial, record.destination_updated_at)
+            == record.destination_updated_at
+        )
         _denied_candidate(
             reader,
             denial,
@@ -380,6 +407,8 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                 for item in check_denial["rule_evaluations"]
             )
         )
+        for identifier in sources:
+            _ruleset_revision(reader.ruleset(identifier), check_denial)
         _denied_candidate(
             reader,
             check_denial,
@@ -418,6 +447,8 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                     for item in review_denial["rule_evaluations"]
                 )
             )
+        for identifier in sources:
+            _ruleset_revision(reader.ruleset(identifier), review_denial)
         _denied_candidate(
             reader,
             review_denial,
@@ -454,6 +485,10 @@ def certify_production_destination(
         _destination(destination, pins, allow_unobserved_update_flag=True)
         denial = reader._get(f"/rulesets/rule-suites/{record.denial_suite_id}")
         _github_denial_time(denial, now)
+        _require(
+            _ruleset_revision(destination, denial, record.destination_updated_at)
+            == record.destination_updated_at
+        )
         _require(
             denial["repository_id"] == record.repository_id
             and denial["actor_id"] == pins.bot_id
@@ -514,6 +549,10 @@ def _production_destination_proof(reader, pins, signed, now, *, owner_key, revok
     _destination(destination, pins, allow_unobserved_update_flag=True)
     denial = reader._get(f"/rulesets/rule-suites/{evidence.denial_suite_id}")
     _github_denial_time(denial, now)
+    _require(
+        _ruleset_revision(destination, denial, evidence.destination_updated_at)
+        == evidence.destination_updated_at
+    )
     _require(
         denial["repository_id"] == evidence.repository_id
         and denial["actor_id"] == pins.bot_id
@@ -606,6 +645,7 @@ def verify_rules(
                 snapshot["target"] == "branch"
                 and snapshot["enforcement"] == "active"
                 and _ruleset_shape(current) == _ruleset_shape(snapshot)
+                and current["id"] == snapshot["id"] == identifier
                 and (
                     "bypass_actors" not in current
                     or current["bypass_actors"] == snapshot["bypass_actors"]
