@@ -178,13 +178,18 @@ def autonomous_role_ready(role, grant, binding):
     )
 
 
-def make_adapter(state, grant, key, guard, *, screening=False, timeout=8, capabilities=None):
+def make_adapter(state, grant, key, guard, *, screening=False, timeout=None, capabilities=None):
+    resolved_timeout = (
+        (8 if screening else getattr(state.settings, "model_openai_compatible_timeout_seconds", 30))
+        if timeout is None
+        else timeout
+    )
     return OpenAICompatibleProvider(
         name=grant.provider,
         base_url=compatible_endpoint(grant),
         api_key=key,
         default_model=next(iter(grant.models)),
-        timeout_seconds=timeout,
+        timeout_seconds=resolved_timeout,
         capabilities=frozenset(
             ModelCapability(item)
             for item in (grant.capabilities if capabilities is None else capabilities)
@@ -199,8 +204,9 @@ def make_adapter(state, grant, key, guard, *, screening=False, timeout=8, capabi
         free_capacity=FreeCapacityRepository(state.repository.session_factory),
         groq_capacity=state.groq_capacity,
         configuration_guard=guard,
-        strict_screening=screening or grant.integration == "openrouter",
-        groq_low_reasoning=screening and grant.integration == "groq",
+        strict_screening=screening,
+        groq_low_reasoning=grant.integration == "groq"
+        and grant.models == {GROQ_REASONING_DIAGNOSTIC_MODEL},
         screening_json_object=screening and grant.integration in {"gemini", "cohere"},
         quota_observer=getattr(state, "provider_quota_observer", None),
     )
@@ -336,12 +342,20 @@ class StandingRoutes:
             return None
         grant, binding, _ = selected
         required = AUTONOMOUS_ROLE_GRANTS[role]
+        coding_timeout = (
+            getattr(
+                getattr(self.state, "development_provider_settings", None), "timeout_seconds", None
+            )
+            if role == "coding"
+            else None
+        )
         try:
             return make_adapter(
                 self.state,
                 grant,
                 binding.key,
                 lambda: self._role_current(grant, binding, role),
+                timeout=coding_timeout,
                 capabilities=binding.capabilities & required | (binding.capabilities & {"chat"}),
             )
         except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):

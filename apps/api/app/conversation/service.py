@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from app.conversation.grounding import (
     FACT_SELECTION,
     choose_reply,
+    claims_unavailable_authority,
     operational_facts,
     operational_topic,
 )
@@ -219,7 +220,14 @@ class ConversationService:
                     "Ollama did not return a usable text reply. Try again.",
                     502,
                 )
-            return choose_reply(topic, facts, reply) if topic else reply, model, observed
+            if topic:
+                return choose_reply(topic, facts, reply), model, observed
+            if claims_unavailable_authority(reply):
+                snapshot = await asyncio.to_thread(self._workspace_facts, ())
+                observed = datetime.fromisoformat(snapshot["observed_at"])
+                facts = operational_facts("capabilities", snapshot, model)
+                return choose_reply("capabilities", facts, ""), model, observed
+            return reply, model, observed
 
         try:
             async with asyncio.timeout(85):
