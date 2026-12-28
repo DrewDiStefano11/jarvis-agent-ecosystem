@@ -3,6 +3,8 @@
 Use the existing Python 3.12 API environment and locked frontend dependencies. Start a new installation with the [Windows host procedure](windows-host-setup.md). No script here installs/starts Ollama, downloads a model, enables cloud inference, provisions identities, changes permissions or promotes software. Do not run live-model options on the development computer.
 
 Use the [permanent-host return checklist](host-return.md) for the activation sequence.
+After Codex disconnects, use the [observation guide](operations/observation-guide.md)
+for daily monitoring. That guide does not start models or grant authority.
 When combined in one invocation, a failed or blocked discovery, runtime diagnostic
 or fixture control blocks both local evaluation and the authorized production task.
 

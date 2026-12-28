@@ -67,6 +67,7 @@ export interface ImprovementScheduleStatus {
   interval_seconds: number
   capture_id?: string | null
   window_end?: string | null
+  refills?: ReadonlyArray<{ ordinal: number }>
   result?: {
     capture_id: string
     baseline_id: string

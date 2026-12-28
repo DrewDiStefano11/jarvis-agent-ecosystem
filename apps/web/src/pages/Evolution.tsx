@@ -4,23 +4,46 @@ import { ArrowRight, ChevronDown, GitBranch } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
+import { isSeededGoal } from '../state/goalProvenance'
 import { useSelfImprovementState } from '../state/useSelfImprovementState'
 import '../styles/evolution.css'
 
 type FilterKind = 'all' | 'completed' | 'active' | 'proposed'
+type RecordKind = 'completed' | 'active' | 'waiting' | 'closed' | 'proposed'
 
 interface EvolutionItem {
   id: string
-  kind: 'completed' | 'active' | 'proposed'
+  kind: RecordKind
   title: string
   detail: string
   evidence: string
   pct: number
   source: string
   taskId?: string
+  taskStatus?: string
+  demonstration?: boolean
   agentIds?: string[]
   artifactCount?: number
   eventCount?: number
+}
+
+const ACTIVE_STATUSES = new Set(['planning', 'assigned', 'in_progress', 'under_review', 'revision_requested', 'retrying'])
+
+function recordKind(status: string): RecordKind {
+  if (status === 'completed') return 'completed'
+  if (ACTIVE_STATUSES.has(status)) return 'active'
+  if (status === 'failed' || status === 'cancelled') return 'closed'
+  return 'waiting'
+}
+
+function recordLabel(item: EvolutionItem) {
+  if (item.kind === 'proposed') return 'Proposed · Not Yet Built'
+  if (item.kind === 'completed') return 'Completed record'
+  if (item.taskStatus === 'failed') return 'Failed record'
+  if (item.taskStatus === 'cancelled') return 'Cancelled record'
+  if (item.taskStatus === 'queued') return 'Queued record'
+  if (item.kind === 'waiting') return 'Waiting record'
+  return 'Active record'
 }
 
 interface CapabilityTrack {
@@ -183,7 +206,7 @@ export function Evolution() {
         shortLabel: 'ROUTING',
         name: 'Zero-Cost Router',
         pct: Math.min(100, routingPct),
-        detail: worker ? `$0.00 ceiling · Provider ${worker.providerReady ? 'ready' : 'not configured'}${infRate != null ? ` · ${(infRate * 100).toFixed(0)}% success` : ''}` : 'Worker telemetry unavailable',
+        detail: worker ? `$0.00 ceiling · Provider ${worker.providerReady ? 'configured' : 'not configured'}${infRate != null ? ` · ${(infRate * 100).toFixed(0)}% recorded completion` : ''}` : 'Worker telemetry unavailable',
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from worker & inference metrics',
       },
     ]
@@ -196,13 +219,15 @@ export function Evolution() {
       seenTaskIds.add(task.id)
       return {
         id: `task-${task.id}`,
-        kind: task.status === 'completed' ? 'completed' : 'active',
+        kind: recordKind(task.status),
         title: task.title,
         detail: task.result ?? task.description,
-        evidence: `Confirmed task · ${task.status.replaceAll('_', ' ')} (${task.progress ?? 0}%)`,
+        evidence: `Saved task record · ${task.status.replaceAll('_', ' ')} (${task.progress ?? 0}%)`,
         pct: task.progress ?? (task.status === 'completed' ? 100 : 0),
-        source: 'Native jarvis-platform task',
+        source: 'Native jarvis-platform task record',
         taskId: task.id,
+        taskStatus: task.status,
+        demonstration: isShowcase || isSeededGoal(task.id),
         agentIds: task.assignedAgentIds ?? [],
         artifactCount: (task.artifactIds?.length ?? 0) + artifacts.filter(a => a.taskId === task.id).length,
         eventCount: auditEvents.filter(e => e.taskId === task.id).length,
@@ -214,27 +239,18 @@ export function Evolution() {
       const linked = tasks.find(t => t.id === item.entry.task_id)
       mapped.push({
         id: `si-${item.entry.id}`,
-        kind: item.task_status === 'completed' ? 'completed' : 'active',
+        kind: recordKind(item.task_status),
         title: linked?.title ?? `Improvement backlog ${item.entry.work_kind.replaceAll('_', ' ')}`,
         detail: linked?.description ?? `Admitted self-improvement backlog item (${item.entry.priority} priority) from baseline ${item.entry.baseline_id.slice(0, 10)}.`,
-        evidence: `Backlog task · ${item.task_status.replaceAll('_', ' ')}`,
+        evidence: `Backlog task record · ${item.task_status.replaceAll('_', ' ')}`,
         pct: linked?.progress ?? (item.task_status === 'completed' ? 100 : 25),
         source: 'Self-improvement backlog API',
         taskId: item.entry.task_id,
+        taskStatus: item.task_status,
+        demonstration: isShowcase || isSeededGoal(item.entry.task_id),
         agentIds: linked?.assignedAgentIds ?? [],
         artifactCount: artifacts.filter(a => a.taskId === item.entry.task_id).length,
         eventCount: auditEvents.filter(e => e.taskId === item.entry.task_id).length,
-      })
-    }
-    if (isShowcase && !mapped.some(m => m.kind === 'completed')) {
-      mapped.unshift({
-        id: 'baseline-pr198',
-        kind: 'completed',
-        title: 'PR #198 Verified Baseline Kernel',
-        detail: 'Approved main integration baseline with all 11 CI checks green prior to PR #199 UX campaign.',
-        evidence: 'Confirmed main integration · PR #198',
-        pct: 100,
-        source: 'GitHub PR #198 baseline',
       })
     }
     return mapped
@@ -255,7 +271,11 @@ export function Evolution() {
 
   const allItems = useMemo(() => [...confirmedItems, ...dynamicProposals], [confirmedItems, dynamicProposals])
   const completedStage = confirmedItems.filter(i => i.kind === 'completed').slice(0, 3)
-  const activeStage = confirmedItems.filter(i => i.kind === 'active').slice(0, 3)
+  const activeStage = [
+    ...confirmedItems.filter(i => i.kind === 'active'),
+    ...confirmedItems.filter(i => i.kind === 'waiting'),
+    ...confirmedItems.filter(i => i.kind === 'closed'),
+  ].slice(0, 3)
   const proposedStage = dynamicProposals.slice(0, 3)
 
   const stageItems = useMemo(
@@ -298,18 +318,6 @@ export function Evolution() {
             <p className="eyebrow">System development &amp; capability growth</p>
             <h1>Evolution</h1>
           </div>
-          <span className="evo-baseline-pill">
-            <i aria-hidden="true" />{' '}
-            {isShowcase
-              ? 'PR #198 → PR #199 Active'
-              : si.schedule?.result?.outcome === 'blocked'
-                ? 'Scheduler blocked'
-                : si.schedule?.enabled
-                  ? 'Scheduler active'
-                  : si.schedule && !si.schedule.enabled
-                    ? 'Scheduler disabled'
-                    : `${completedCount} verified · ${activeCount} active`}
-          </span>
         </div>
 
         <nav className="evo-tabs" aria-label="Filter evolution records">
@@ -321,7 +329,7 @@ export function Evolution() {
         </nav>
 
         <div className="evo-bar-right">
-          <span className="evo-chip">{completedCount} verified · {activeCount} active · $0.00</span>
+          <span className="evo-chip">{completedCount} completed records · {activeCount} active · $0.00</span>
           <Link to="/projects?id=jarvis-platform" className="evo-project-link">Platform →</Link>
         </div>
       </header>
@@ -335,8 +343,8 @@ export function Evolution() {
                 <span>Capability &amp; Milestone Trajectory</span>
               </div>
               <div className="evo-dag-legend">
-                <span><i style={{ background: '#34d399' }} /> Confirmed completed</span>
-                <span><i style={{ background: '#a78bfa' }} /> {isShowcase ? 'Active PR #199' : 'Active implementation'}</span>
+                <span><i style={{ background: '#34d399' }} /> Completed records</span>
+                <span><i style={{ background: '#a78bfa' }} /> Other task records</span>
                 <span><i style={{ border: '1.5px dashed #fbbf24', background: 'transparent' }} /> Proposed horizon</span>
               </div>
             </div>
@@ -352,8 +360,8 @@ export function Evolution() {
 
                 {/* Column Header Pills */}
                 {[
-                  { x: 24, label: 'BASELINE & VERIFIED', accent: '#34d399' },
-                  { x: 294, label: isShowcase ? 'ACTIVE WORK (PR #199)' : 'ACTIVE IMPLEMENTATION', accent: '#a78bfa' },
+                  { x: 24, label: 'COMPLETED RECORDS', accent: '#34d399' },
+                  { x: 294, label: 'OTHER TASK RECORDS', accent: '#a78bfa' },
                   { x: 564, label: 'PROPOSED NEXT HORIZON', accent: '#fbbf24' },
                 ].map(hdr => (
                   <g key={hdr.label} transform={`translate(${hdr.x} 8)`} pointerEvents="none">
@@ -414,9 +422,9 @@ export function Evolution() {
                   ...proposedStage.map((item, idx) => ({ item, pos: col3Pos[idx]! })),
                 ].map(({ item, pos }) => {
                   const isSelected = selectedItem?.id === item.id
-                  const accent = item.kind === 'completed' ? '#34d399' : item.kind === 'active' ? '#a78bfa' : '#fbbf24'
+                  const accent = item.kind === 'completed' ? '#34d399' : item.kind === 'proposed' ? '#fbbf24' : '#a78bfa'
                   const shortTitle = item.title.length > 26 ? `${item.title.slice(0, 24)}…` : item.title
-                  const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${item.pct}% · ${item.kind}`
+                  const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${item.pct}% · ${item.taskStatus?.replaceAll('_', ' ') ?? item.kind}`
                   return (
                     <g
                       key={item.id}
@@ -559,19 +567,19 @@ export function Evolution() {
             <>
               <h2 className="evo-insp-title">{selectedItem.title}</h2>
               <div className="evo-insp-badges">
-                <span className={`evo-origin-tag is-${selectedItem.kind === 'completed' ? 'verified' : selectedItem.kind}`}>
-                  {selectedItem.kind === 'completed'
-                    ? 'Confirmed Verified'
-                    : selectedItem.kind === 'active'
-                      ? 'Active Implementation'
-                      : 'Proposed · Not Yet Built'}
+                <span className={`evo-origin-tag is-${selectedItem.kind === 'completed' ? 'verified' : selectedItem.kind === 'proposed' ? 'proposed' : 'active'}`}>
+                  {recordLabel(selectedItem)}
                 </span>
                 <Status
-                  value={selectedItem.kind === 'completed' ? 'completed' : selectedItem.kind === 'active' ? 'in_progress' : 'queued'}
+                  value={selectedItem.taskStatus ?? (selectedItem.kind === 'proposed' ? 'queued' : selectedItem.kind === 'completed' ? 'completed' : 'in_progress')}
                 />
               </div>
 
               <p className="evo-insp-detail">{selectedItem.detail}</p>
+              {selectedItem.demonstration && <p className="muted">Demonstration record</p>}
+              {selectedItem.kind === 'completed' && !selectedItem.demonstration && (
+                <p className="muted">Saved task evidence may include demonstration results. Inspect the native task to verify model execution.</p>
+              )}
 
               <div className="evo-evidence-card">
                 <div className="evo-kv-row"><span>Evidence</span><strong>{selectedItem.evidence}</strong></div>
@@ -579,7 +587,7 @@ export function Evolution() {
                 <div className="evo-kv-row"><span>Completion</span><strong>{selectedItem.kind === 'proposed' ? 'Unstarted' : `${selectedItem.pct}%`}</strong></div>
                 {selectedItem.taskId && (
                   <div className="evo-kv-row">
-                    <span>Verification</span>
+                    <span>Loaded evidence</span>
                     <strong>{selectedItem.artifactCount ?? 0} artifacts · {selectedItem.eventCount ?? 0} audit events</strong>
                   </div>
                 )}
@@ -636,12 +644,18 @@ export function Evolution() {
               </div>
               {si.schedule?.result && (
                 <div className="evo-kv-row">
-                  <span>Last schedule outcome</span>
+                  <span>Initial schedule outcome</span>
                   <strong>{si.schedule.result.outcome}</strong>
                 </div>
               )}
               {si.schedule?.result?.outcome === 'blocked' && (
-                <small role="alert">Scheduled self-improvement refill or planning is currently blocked.</small>
+                <small>The initial cycle reported a planning or admission blocker.</small>
+              )}
+              {Boolean(si.schedule?.refills?.length) && (
+                <div className="evo-kv-row">
+                  <span>Recorded refill admissions</span>
+                  <strong>{si.schedule?.refills?.length}</strong>
+                </div>
               )}
               {si.baselines[0]?.baseline.missing_metrics.length ? (
                 <small className="muted">
