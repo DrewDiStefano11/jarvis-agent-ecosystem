@@ -246,6 +246,8 @@ def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(t
         ("I can access files on this host.", True),
         ("I searched online and found the latest results.", True),
         ("I ran your Python code and got 42.", True),
+        ("I have run your Python code and got 42.", True),
+        ("I've run your Python code and got 42.", True),
         ("I've browsed the web for you.", True),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
@@ -489,6 +491,8 @@ async def test_capability_question_fails_closed_when_local_inference_is_unavaila
     [
         ("I searched online and found the latest results.", True),
         ("I ran your Python code and got 42.", True),
+        ("I have run your Python code and got 42.", True),
+        ("I've run your Python code and got 42.", True),
         ("I can browse online and check current sources.", True),
         ("I can use a web search tool to verify this.", True),
         ("If I run this code, it will print 42.", False),

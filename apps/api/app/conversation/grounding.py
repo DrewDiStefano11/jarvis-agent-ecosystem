@@ -19,27 +19,31 @@ _TOPICS = {
 # Each object belongs to the adjacent verb. Mentioning code elsewhere in an
 # explanation does not turn "use an example" into a claim of execution.
 _ACTIONS = (
-    ("browse", "browsed", r"online|(?:the )?(?:live )?(?:web|internet|websites?)"),
-    ("search", "searched", r"online|the (?:live )?(?:web|internet)"),
+    ("browse", "browsed", "browsed", r"online|(?:the )?(?:live )?(?:web|internet|websites?)"),
+    ("search", "searched", "searched", r"online|the (?:live )?(?:web|internet)"),
     (
         "access|open|fetch|retrieve",
+        "accessed|opened|fetched|retrieved",
         "accessed|opened|fetched|retrieved",
         r"(?:(?:the|a|your) )?(?:live web|web|internet|websites?|files?|filesystem|current results)",
     ),
     (
         "use|call",
         "used|called",
+        "used|called",
         r"(?:(?:the|a|an|your) )?(?:(?:web search|file access|external) )?(?:tools?|shell|terminal)",
     ),
     (
         "run|execute",
         "ran|executed",
+        "run|executed",
         r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
     ),
-    ("read", "read", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
+    ("read", "read", "read", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
 )
-_PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, target in _ACTIONS)
-_COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, target in _ACTIONS)
+_PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, _, target in _ACTIONS)
+_COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, _, target in _ACTIONS)
+_PERFECT_ACTION = "|".join(f"(?:{perfect}) (?:{target})" for _, _, perfect, target in _ACTIONS)
 _ABILITY_QUESTION = re.compile(
     r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )"
     rf"(?:{_PRESENT_ACTION})\b"
@@ -54,7 +58,8 @@ _TOOL_QUESTION = re.compile(
 )
 _FIRST_PERSON_ACTION = re.compile(
     rf"\bi(?: (?:can|could|will|am able to) |['\u2019](?:ll |m able to ))(?:{_PRESENT_ACTION})\b"
-    rf"|\bi(?: (?:have )?|['\u2019]ve )(?:{_COMPLETED_ACTION})\b"
+    rf"|\bi (?:{_COMPLETED_ACTION})\b"
+    rf"|\bi(?: have |['\u2019]ve )(?:{_PERFECT_ACTION})\b"
 )
 _FIRST_PERSON_POSSESSION = re.compile(r"\bi have (?:" + _AUTHORITY_POSSESSION + r")\b")
 _CONDITIONAL = re.compile(r"\b(?:if|unless|suppose|imagine)\s*$")
