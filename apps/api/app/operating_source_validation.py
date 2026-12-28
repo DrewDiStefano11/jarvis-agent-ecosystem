@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
+from sqlalchemy.event import listen
 
 from app.db.models import AuditEventRow
 from app.models.operational_authorization import (
@@ -10,7 +11,7 @@ from app.models.operational_authorization import (
     RuntimeGrantIntent,
     SourceValidationBinding,
 )
-from app.models.validation_journal import JournalApproval
+from app.models.validation_journal import JournalApproval, JournalRequest
 from app.operating_sponsor import workspace_sponsor
 from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED, deny, policy_issuer
 from app.self_build.policy import digest
@@ -54,13 +55,71 @@ class OperatingSourceValidation:
         self.journal._operator(operator, workspace_id, session)
 
     def approve(self, actor, workspace_id, request, *, dispatch_id=None):
+        return self._decide(actor, workspace_id, request, dispatch_id, prepare=False)
+
+    def approve_and_prepare(self, actor, workspace_id, request, *, dispatch_id):
+        """Worker only. Preserve the pinned source through the independent journal fences."""
+        from app.development_agent.native_validation import QueuedCommitStateReader
+
+        reader = self.journal.state_reader
+        if (
+            type(reader) is not QueuedCommitStateReader
+            or reader.app is not self.app
+            or reader.controller_guard is not None
+            or not dispatch_id
+        ):
+            deny("OPERATING_SOURCE_VALIDATION_OWNER_CHANGED")
+        return self._decide(actor, workspace_id, request, dispatch_id, prepare=True)
+
+    def _decide(self, actor, workspace_id, request, dispatch_id, *, prepare):
+        def decide(original):
+            approval = self._approve(actor, workspace_id, request, dispatch_id, original)
+            if not prepare:
+                return approval
+            return self.journal.prepare(
+                actor,
+                workspace_id,
+                JournalRequest(
+                    expected_plan_hash=request.expected_execution_plan_hash,
+                    approval_id=approval.approval_id,
+                    worker_id=request.worker_id,
+                    lease_token=request.lease_token,
+                ),
+            )
+
+        hold = getattr(self.journal.state_reader, "with_pins", None)
+        if callable(hold):
+            with self.journal.repository.sessions() as session:
+                row, _ = self.journal._context(actor, workspace_id, session, write=True)
+                grant, _ = self.runtime_grants.require(
+                    session, actor, request, request.grant_id, "source.validate"
+                )
+                if row.actor_id != actor.actor_id or row.runtime_run_id != request.runtime_run_id:
+                    deny("OPERATING_SOURCE_VALIDATION_OWNER_CHANGED")
+                return hold(
+                    row,
+                    session,
+                    request.queue_id,
+                    lambda: decide(grant.record.plan_sha256),
+                )
+        if prepare:
+            deny("OPERATING_SOURCE_VALIDATION_OWNER_CHANGED")
+        return decide(None)
+
+    def _approve(self, actor, workspace_id, request, dispatch_id, original):
         leases = self.journal.repository.leases
         with leases._write() as session:
             now = datetime.now(UTC)
             row, run = self.journal._context(actor, workspace_id, session, write=True)
-            grant, _ = self.runtime_grants.require(
-                session, actor, request, request.grant_id, "source.validate"
-            )
+            if original is None:
+                grant, _ = self.runtime_grants.require(
+                    session, actor, request, request.grant_id, "source.validate"
+                )
+            else:
+                # A renewal during the scan must still refer to the identical plan.
+                grant = self.runtime_grants.require_current_plan(
+                    session, actor, request, original, "source.validate"
+                )
             approval, _ = self.authorization.current(session, request.policy_id, now)
             self._operator(approval, workspace_id, session)
             if (
@@ -115,9 +174,10 @@ class OperatingSourceValidation:
             if len(records) > 1:
                 deny("OPERATING_SOURCE_VALIDATION_PROVENANCE_INVALID")
             prior = records[0] if records else None
-            self.runtime_grants.require_current_plan(
+            current = self.runtime_grants.require_current_plan(
                 session, actor, request, binding.runtime_grant_plan_sha256, "source.validate"
             )
+            self.journal.workspace.authorize(actor, row.task_id, session, write=True)
             if prior is not None:
                 recorded, expires = self.history(session, prior, row, plan)
                 if recorded != binding or datetime.now(UTC) >= expires:
@@ -145,6 +205,7 @@ class OperatingSourceValidation:
                     DECISION_ISSUER,
                     {**data, "decision_sha256": digest(data)},
                 )
+            self.require_progress(session, actor, row, request, current, expires)
             result = JournalApproval(
                 approval_id=decision_id,
                 workspace_id=workspace_id,
@@ -154,6 +215,32 @@ class OperatingSourceValidation:
             )
         leases.repository.refresh_event_cursor()
         return result
+
+    def require_progress(self, session, actor, row, request, grant, expiry):
+        """A forward effect can only shorten the original admission and native grant."""
+        from app.development_agent.native_queue import effect_window
+
+        check = effect_window(
+            self.app, session, actor, row, standing="workspace.develop" in grant.record.plan.uses
+        )
+
+        def live(transaction):
+            self.journal.workspace.authorize(actor, row.task_id, transaction, write=True)
+            self.journal.repository.leases._require_lease(
+                transaction, row.task_id, request.worker_id, request.lease_token, datetime.now(UTC)
+            )
+            end = check()
+            deadline = min(expiry, grant.record.expires_at)
+            if not grant.record.issued_at <= datetime.now(UTC) < deadline:
+                deny("OPERATING_SOURCE_VALIDATION_PLAN_CHANGED")
+            return deadline if end is None else min(deadline, end)
+
+        def veto(transaction):
+            transaction.flush()
+            live(transaction)
+
+        listen(session, "before_commit", veto, once=True)
+        return live(session)
 
     @staticmethod
     def history(session, event, row, plan):
@@ -271,6 +358,7 @@ class OperatingSourceValidation:
             binding.runtime_grant_plan_sha256,
             "source.validate",
         )
+        self.journal.workspace.authorize(actor, row.task_id, session, write=True)
         if (
             not datetime.fromisoformat(event.payload["payload"]["issuedAt"])
             <= datetime.now(UTC)

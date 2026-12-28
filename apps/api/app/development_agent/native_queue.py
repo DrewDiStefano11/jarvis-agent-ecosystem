@@ -103,6 +103,11 @@ def preview_commit(service, actor, workspace_id, authority, dispatch_id, request
     native = service.app.state.self_build_native_commit_service
     if native.preview(actor, workspace_id, request) != plan:
         refuse("DEVELOPMENT_NATIVE_PLAN_CHANGED")
+    return validation_preview(workspace_id, plan)
+
+
+def validation_preview(workspace_id, plan):
+    """Derive queue identifiers only. Enqueue independently verifies the live plan."""
     execution = build_execution_plan(original_state(plan), boundary="publication")
     journal_id = (
         "validation-"
@@ -110,7 +115,7 @@ def preview_commit(service, actor, workspace_id, authority, dispatch_id, request
             [
                 workspace_id,
                 execution.execution_plan_hash,
-                record.reservation.context.runtime_attempt_id,
+                plan.preparation.plan.proposal.lineage.attempt_id,
             ]
         )[:40]
     )
@@ -360,6 +365,8 @@ def enqueue(service, operator, actor, workspace_id, dispatch_id, body, *, kind):
         else:
             if candidate.supersedes_queue_id != (None if prior is None else prior.queue_id):
                 refuse("DEVELOPMENT_NATIVE_QUEUE_CHANGED")
+            _require_not_cancelled(service)
+            service.dispatches.remaining_seconds(root)
             evidence = dict(selection=candidate.model_dump(mode="json"))
             if operator is None:
                 service.app.state.operating_authorization.emit(
@@ -532,9 +539,47 @@ def defer(service, actor, authority, value, error):
 
 
 def _require_not_cancelled(service):
+    from app.operating_development import monitor_cancelled
+
     stopped = getattr(service, "_native_stop", None)
-    if stopped is not None and stopped.get() is not None and stopped.get().is_set():
+    if monitor_cancelled() or (
+        stopped is not None and stopped.get() is not None and stopped.get().is_set()
+    ):
         refuse("DEVELOPMENT_AUTHORITY_LOST")
+
+
+def effect_window(app, session, actor, row, *, standing=False):
+    """A veto only, bound to the original admission in this transaction.
+
+    Independent manual operations may predate any development admission. A
+    standing effect must have one. The maintenance controller may validate an
+    existing queue without enabling its worker or constructing a router.
+    """
+    worker = getattr(app.state, "development_executor", None)
+    _require_not_cancelled(worker)
+    root = None
+    if standing or session.get(DevelopmentAdmissionRow, row.task_id) is not None:
+        if worker is None:
+            refuse("DEVELOPMENT_ADMISSION_REQUIRED")
+        root, _ = worker.dispatches.document(session, actor, row)
+        if (
+            (standing and root.approved_by != DECISION_ISSUER)
+            or (root.approved_by == DECISION_ISSUER and not root.plan.limits.queued_for_worker)
+            or root.plan.worker_id != row.worker_id
+            or root.plan.lease_fingerprint != row.lease_fingerprint
+            or root.plan.attempt_id
+            != worker.dispatches.repository.runtime(session, row.runtime_run_id).active_attempt_id
+        ):
+            refuse("DEVELOPMENT_ADMISSION_CONFLICT")
+
+    def check():
+        _require_not_cancelled(worker)
+        if root is None:
+            return None
+        return worker.dispatches.effect_deadline(root)
+
+    check()
+    return check
 
 
 def require_queued_budget(service, root):
@@ -544,7 +589,14 @@ def require_queued_budget(service, root):
     service.dispatches.remaining_seconds(root)
 
 
-def queued_guard(service, actor, authority, value, *, allow_settled_publication=False):
+def queued_guard(service, actor, authority, value, *, allow_settled_publication=False) -> None:
+    """Publication requires a synchronous guard that returns nothing on success."""
+    checked_queue(
+        service, actor, authority, value, allow_settled_publication=allow_settled_publication
+    )
+
+
+def checked_queue(service, actor, authority, value, *, allow_settled_publication=False):
     _require_not_cancelled(service)
     root, _ = checked_dispatch(service, actor, value.workspace_id, authority, value.dispatch_id)
     require_queued_budget(service, root)
@@ -777,7 +829,7 @@ def review_record(service, actor, row, snapshot, session):
     return queue, publication, journal
 
 
-def confirm_review_handoffs(service, worker_id, actor):
+def confirm_review_handoffs(service, worker_id, actor) -> bool:
     """Only confirm an already durable review pause; never mint effect authority."""
     from app.development_agent import local_review
     from app.github_publication.lifecycle import fold
@@ -803,11 +855,13 @@ def confirm_review_handoffs(service, worker_id, actor):
         ).all()
     if len(rows) > 8:
         refuse("DEVELOPMENT_WORKER_SCAN_LIMIT")
+    confirmed = False
     for workspace_id, run_id in rows:
         try:
             snapshot = runtime.read_run_authorized(run_id, actor)
             if snapshot.pause_reason and snapshot.pause_reason.code == local_review.REASON:
                 local_review.confirm(service, actor, worker_id, workspace_id, snapshot)
+                confirmed = True
                 continue
             if (
                 snapshot.pause_reason is None
@@ -847,9 +901,11 @@ def confirm_review_handoffs(service, worker_id, actor):
                 actor,
                 commit_guard=guard,
             )
+            confirmed = True
         except (DomainError, SQLAlchemyError, ValueError, KeyError, TypeError, AttributeError):
             # Corrupt/missing handoff evidence never makes a task effect-eligible.
             continue
+    return confirmed
 
 
 def review_paused(service, actor, workspace_id, authority):

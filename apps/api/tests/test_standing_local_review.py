@@ -1,5 +1,6 @@
 """Verified local review uses real policy and journal records in temporary databases."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ def test_verified_local_review_settles_only_the_original_lease(
     from app.db.models import AuditEventRow, TaskLeaseRow, TaskRow
     from app.development_agent import native_queue, standing_worker
     from app.development_agent.native_validation import QueuedCommitStateReader
+    from app.development_agent.source_validation_approval import approve_policy_source_validation
     from app.development_validation.planner import POLICY_DIGEST, PUBLICATION
     from app.models.agent_runtime import ConfirmPauseCommand
     from app.models.development_validation import FileChange
@@ -145,9 +147,16 @@ def test_verified_local_review_settles_only_the_original_lease(
 
     root = SimpleNamespace(
         admitted_at=datetime.now(UTC),
-        plan=SimpleNamespace(limits=SimpleNamespace(maximum_seconds=600, queued_for_worker=True)),
+        approved_by=DECISION_ISSUER,
+        plan=SimpleNamespace(
+            limits=SimpleNamespace(maximum_seconds=600, queued_for_worker=True),
+            worker_id=use.worker_id,
+            lease_fingerprint=digest(use.lease_token),
+            attempt_id=run.active_attempt_id,
+        ),
     )
-    monkeypatch.setattr(native_queue, "queued_guard", lambda *a, **kw: root)
+    monkeypatch.setattr(native_queue, "checked_queue", lambda *a, **kw: root)
+    monkeypatch.setattr(executor.dispatches, "document", lambda *a: (root, "f" * 64))
     namespace = SimpleNamespace(pinned=False, changed=False)
 
     # Exercise the real queue reader, commit-plan matching and callback chain.
@@ -165,6 +174,10 @@ def test_verified_local_review_settles_only_the_original_lease(
 
     def capture(reader, actor, workspace, command, *, finalize):
         assert actor == c.worker and workspace == workspace_id and command == commit.command_id
+        # Emergency stop and grant renewal must be able to acquire their own
+        # writer while the potentially slow source/metadata scan is in progress.
+        with app.state.task_leases._write() as independent:
+            assert independent.in_transaction()
 
         def guard(*, check_authority=True):
             assert namespace.pinned
@@ -182,7 +195,7 @@ def test_verified_local_review_settles_only_the_original_lease(
 
     monkeypatch.setattr(QueuedCommitStateReader, "_binding", binding)
     monkeypatch.setattr(NativeValidationStateReader, "capture", capture)
-    approval = standing_worker.approve_policy_source_validation(
+    approval = approve_policy_source_validation(
         app,
         c.worker,
         workspace_id,
@@ -200,11 +213,68 @@ def test_verified_local_review_settles_only_the_original_lease(
         worker_id=use.worker_id,
         lease_token=use.lease_token,
     )
+    if outcome == "lost_confirmation":
+        from app.autonomous_worker.provisioning import _find_permission
+        from app.identity import service as identity
+        from app.models.identity import AssignPermissionRequest
+
+        initial = journal.prepare(c.worker, workspace_id, request)
+        permissions = app.state.identity_service
+        denied_at = datetime.now(UTC) + timedelta(hours=1)
+        permissions.assign_permission(
+            c.worker.actor_id,
+            AssignPermissionRequest(
+                permission_id=_find_permission(permissions, "self_build.workspace").id,
+                effect="deny",
+                resource_type="task",
+                resource_id=task_id,
+                starts_at=denied_at,
+            ),
+        )
+        emit = journal._emit
+
+        def advance_after_delay(fault):
+            with monkeypatch.context() as delay:
+
+                def slow_projection(*args, **kwargs):
+                    emit(*args, **kwargs)
+                    if fault == "budget":
+                        delay.setattr(
+                            root, "admitted_at", datetime.now(UTC) - timedelta(seconds=601)
+                        )
+                    else:
+                        delay.setattr(identity, "now", lambda: denied_at)
+
+                delay.setattr(journal, "_emit", slow_projection)
+                with pytest.raises(DomainError) as refused:
+                    journal.begin_next_gate(
+                        c.worker, workspace_id, request, initial.intent.journal_id
+                    )
+                assert refused.value.code == (
+                    "DEVELOPMENT_BUDGET_EXHAUSTED"
+                    if fault == "budget"
+                    else "SELF_BUILD_PERMISSION_DENIED"
+                )
+            assert journal.read(c.worker, workspace_id, initial.intent.journal_id) == initial
+
+        advance_after_delay("budget")
+        advance_after_delay("executor")
+
     finalized = finalize_fixture(
         (app, c.worker, None, journal, workspace_id, request),
         failure_kind="watchdog" if outcome == "rejected" else None,
     )
     assert finalized.state == "finalized"
+
+    prepare = journal.prepare
+
+    def pinned_prepare(*args, **kwargs):
+        # Never release the measured source between the policy decision and
+        # the journal's own, independently authorized transaction.
+        assert namespace.pinned
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "prepare", pinned_prepare)
 
     def deliver(active_grant=grant):
         return standing_worker._validation(
@@ -288,7 +358,17 @@ def test_verified_local_review_settles_only_the_original_lease(
             if fault == "during_settlement":
                 patch.setattr(namespace, "changed", True)
 
+        store_audit = runtime.repository._store_audit
+
+        def after_replay(*args, **kwargs):
+            store_audit(*args, **kwargs)
+            if fault == "after_replay":
+                patch.setattr(namespace, "changed", True)
+            elif fault == "late_budget":
+                patch.setattr(root, "admitted_at", datetime.now(UTC) - timedelta(seconds=601))
+
         with monkeypatch.context() as patch:
+            patch.setattr(runtime.repository, "_store_audit", after_replay)
             patch.setattr(OperatingSourceValidation, "require_live", last_check)
             patch.setattr(grants, "require_current_plan", delayed)
             patch.setattr(app.state.task_leases, "pause_for_review_in_session", settle)
@@ -297,7 +377,7 @@ def test_verified_local_review_settles_only_the_original_lease(
             assert changed and not namespace.pinned
             assert refused.value.code == (
                 "DEVELOPMENT_BUDGET_EXHAUSTED"
-                if fault == "budget"
+                if fault in {"budget", "late_budget"}
                 else "DEVELOPMENT_NATIVE_SOURCE_CONFLICT"
             )
         with app.state.repository.session_factory() as session:
@@ -306,7 +386,7 @@ def test_verified_local_review_settles_only_the_original_lease(
             assert not handoffs(session)
         assert runtime.read_run_authorized(use.runtime_run_id, c.worker).state == run.state
 
-    for fault in ("budget", "drift", "during_settlement"):
+    for fault in ("after_replay", "late_budget", "budget", "drift", "during_settlement"):
         assert_late_failure(fault)
 
     handle = runtime.handle_authorized
@@ -338,7 +418,11 @@ def test_verified_local_review_settles_only_the_original_lease(
     restarted = local_worker(app, None)
     native_queue.confirm_review_handoffs(restarted, "different-worker", c.worker)
     assert runtime.read_run_authorized(use.runtime_run_id, c.worker) == pending
-    native_queue.confirm_review_handoffs(restarted, use.worker_id, c.worker)
+    with monkeypatch.context() as offline:
+        offline.setattr(
+            restarted, "enabled", lambda: pytest.fail("recovery must not require inference")
+        )
+        asyncio.run(restarted.run_once(use.worker_id, c.worker))
     paused = runtime.read_run_authorized(use.runtime_run_id, c.worker)
     assert paused.state == "paused" and paused.active_attempt_id == run.active_attempt_id
     native_queue.confirm_review_handoffs(restarted, use.worker_id, c.worker)

@@ -2,9 +2,12 @@
 No collector, signing key, guest or passing fixture is configured by default.
 """
 
+from contextvars import ContextVar
 from datetime import UTC, datetime
+from threading import get_ident
 
 from sqlalchemy import select
+from sqlalchemy.event import listen
 
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, TaskLeaseRow
@@ -166,20 +169,72 @@ class QueuedCommitStateReader:
     def __init__(self, app, *, controller_guard=None):
         self.app = app
         self.controller_guard = controller_guard
+        # Only physical measurements may be reused during this synchronous,
+        # still-pinned call. Every journal fence resolves live authority afresh.
+        self._measurement = ContextVar("queued_measurement", default=None)
+
+    def with_pins(self, row, session, queue_id, operation):
+        binding = self._binding(row, session)
+        actor, _, selection, request = binding
+        if selection.queue_id != queue_id:
+            refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+        held = self._measurement.get()
+        if held is not None:
+            held(row.id, binding)
+            return operation()
+
+        def measured(state, plan, inventory, guard):
+            active = True
+            owner = get_ident()
+            workspace_id = row.id
+
+            def current(workspace, live):
+                if (
+                    not active
+                    or get_ident() != owner
+                    or workspace != workspace_id
+                    or live != binding
+                ):
+                    refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+                guard(check_authority=False)
+                return state, plan, inventory, guard
+
+            token = self._measurement.set(current)
+            try:
+                return operation()
+            finally:
+                active = False
+                self._measurement.reset(token)
+
+        return capture(self.app, actor, row.id, request, finalize=measured)
+
+    def _read(self, row, session, binding, *, finalize=None):
+        actor, _, _, request = binding
+        held = self._measurement.get()
+        if held is None:
+            return capture(self.app, actor, row.id, request, finalize=finalize)
+        measured = held(row.id, binding)
+
+        def check_pins(transaction):
+            transaction.flush()
+            held(row.id, binding)
+
+        listen(session, "before_commit", check_pins, once=True)
+        return measured[0] if finalize is None else finalize(*measured)
 
     def _binding(self, row, session):
         return workspace_binding(self.app, row, session, controller_guard=self.controller_guard)
 
     def __call__(self, row, session):
-        actor, _, _, request = self._binding(row, session)
-        return capture(self.app, actor, row.id, request)
+        return self._read(row, session, self._binding(row, session))
 
     def read_for_queue(
         self, row, session, queue_id, *, dispatch_id=None, committed_head=False, finalize=None
     ):
         from app.self_build.commit_journal import NativeCommitJournal
 
-        actor, _, selection, request = self._binding(row, session)
+        binding = self._binding(row, session)
+        actor, _, selection, request = binding
         if selection.queue_id != queue_id or (
             dispatch_id is not None and selection.dispatch_id != dispatch_id
         ):
@@ -187,9 +242,7 @@ class QueuedCommitStateReader:
         if not committed_head:
             if finalize is not None:
                 refuse("DEVELOPMENT_NATIVE_COMMIT_PENDING")
-            return capture(
-                self.app, actor, row.id, request
-            ), selection.validation_execution_plan_hash
+            return self._read(row, session, binding), selection.validation_execution_plan_hash
 
         commit = NativeCommitJournal(self.service).history(actor, row.id, request.command_id)
         if commit.current.state != "checkpointed":
@@ -216,7 +269,7 @@ class QueuedCommitStateReader:
                 return measured, expected_hash
             return finalize(measured, expected_hash, guard)
 
-        return capture(self.app, actor, row.id, request, finalize=verified)
+        return self._read(row, session, binding, finalize=verified)
 
     @property
     def service(self):

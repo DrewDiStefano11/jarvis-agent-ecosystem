@@ -95,6 +95,61 @@ def approved_execution(native_subject):
     )
 
 
+@pytest.mark.parametrize("fault", ["expired", "cancelled"])
+def test_development_deadline_and_cancellation_veto_git_after_inspection(
+    approved_execution, monkeypatch, fault
+):
+    from contextvars import ContextVar
+    from datetime import UTC, datetime, timedelta
+    from threading import Event
+    from types import SimpleNamespace
+
+    from app.db.models import DevelopmentWorkspaceRow
+    from app.development_agent.dispatch import DevelopmentDispatchService
+    from app.development_agent.repository import DevelopmentAdmissionRow
+
+    c = approved_execution
+    dispatches = DevelopmentDispatchService(c.app)
+    stopped = Event()
+    executor = SimpleNamespace(
+        dispatches=dispatches, _native_stop=ContextVar("native_stop", default=stopped)
+    )
+    monkeypatch.setattr(c.app.state, "development_executor", executor, raising=False)
+    with c.native.repository.leases._write() as session:
+        row = session.get(DevelopmentWorkspaceRow, c.workspace_id)
+        session.add(
+            DevelopmentAdmissionRow(task_id=row.task_id, payload={}, integrity_digest="a" * 64)
+        )
+        session.flush()
+        root = SimpleNamespace(
+            admitted_at=datetime.now(UTC),
+            approved_by=c.operator.actor_id,
+            plan=SimpleNamespace(
+                worker_id=row.worker_id,
+                lease_fingerprint=row.lease_fingerprint,
+                attempt_id=dispatches.repository.runtime(
+                    session, row.runtime_run_id
+                ).active_attempt_id,
+                limits=SimpleNamespace(maximum_seconds=600, queued_for_worker=True),
+            ),
+        )
+        monkeypatch.setattr(dispatches, "document", lambda *args: (root, "a" * 64))
+        _, _, recheck = c.journal.effect_authority(
+            c.actor, row, c.preview, c.execution_request, session
+        )
+        recheck()
+        if fault == "expired":
+            root.admitted_at -= timedelta(seconds=601)
+        else:
+            stopped.set()
+        with pytest.raises(DomainError) as denied:
+            recheck()
+        assert denied.value.code == (
+            "DEVELOPMENT_BUDGET_EXHAUSTED" if fault == "expired" else "DEVELOPMENT_AUTHORITY_LOST"
+        )
+        session.rollback()
+
+
 def test_native_execution_requires_task_permission(native_subject):
     c = native_subject
     with pytest.raises(DomainError) as denied:

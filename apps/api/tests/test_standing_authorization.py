@@ -26,6 +26,7 @@ from app.operational_authorization import DECISION_ISSUER, POLICY_APPROVED
 from app.self_build.policy import digest
 from tests import test_self_build_workspaces
 from tests.agent_runtime_testkit import ts
+from tests.test_free_ai_capacity import capacity as capacity
 from tests.test_operational_authorization import candidate as candidate
 from tests.test_operational_authorization import (
     policy_request,
@@ -278,6 +279,170 @@ def test_grant_monitor_renews_only_live_exact_authority(candidate):
         monitor.renew()
 
 
+@pytest.mark.asyncio
+async def test_standing_coder_preflight_uses_exact_live_hosted_role(capacity):
+    from types import SimpleNamespace
+
+    from app.development_agent.standing_start import _require_coder, qualified_coder
+    from tests.test_hosted_development import (
+        CAPABILITIES,
+        allowance,
+        application_settings,
+        configuration,
+        planning_router,
+    )
+
+    grant = allowance(capabilities=CAPABILITIES)
+    router = planning_router(capacity, grant)
+    provider = router.registry.get("groq")
+    provider.configuration_guard = lambda: True
+    pin = "d" * 64
+    scope = SimpleNamespace(remote_coding_bindings=(pin,))
+    selected = grant, SimpleNamespace(model="model"), pin
+
+    class Standing:
+        grants = {"groq": grant}
+
+        def role_binding(self, name, role):
+            assert (name, role) == ("groq", "coding")
+            return selected
+
+        def role_route(self, name, role):
+            assert (name, role) == ("groq", "coding")
+            return provider
+
+    config = configuration(worker_enabled=True)
+    state = SimpleNamespace(
+        settings=application_settings(grant),
+        development_provider_settings=config,
+        model_router=router,
+        standing_routes=Standing(),
+    )
+    worker = SimpleNamespace(app=SimpleNamespace(state=state), settings=config)
+    limits = await qualified_coder(worker, scope)
+    assert limits.coding_qualification_sha256 == pin
+    assert limits.hosted_route_digest and limits.local_endpoint is None
+    assert (limits.provider, limits.model) == ("groq", "model")
+    _require_coder(worker, scope, limits)
+    selected = grant, SimpleNamespace(model="model"), "e" * 64
+    with pytest.raises(DomainError):
+        _require_coder(worker, scope, limits)
+    assert await qualified_coder(worker, scope) is None
+    selected = grant, SimpleNamespace(model="other"), pin
+    assert await qualified_coder(worker, scope) is None
+    selected = grant, SimpleNamespace(model="model"), pin
+    provider.configuration_guard = lambda: False
+    assert await qualified_coder(worker, scope) is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_grant_monitor_stops_only_its_native_effects():
+    import asyncio
+    import threading
+
+    from app.development_agent.native_queue import _require_not_cancelled
+    from app.operating_development import GrantMonitor
+
+    monitor = object.__new__(GrantMonitor)
+    monitor.renewal_delay = lambda: 60
+    started, resume = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    refused = []
+
+    def operation():
+        _require_not_cancelled(None)
+        loop.call_soon_threadsafe(started.set)
+        assert resume.wait(10)
+        try:
+            _require_not_cancelled(None)
+        except DomainError as error:
+            refused.append(error.code)
+
+    task = asyncio.create_task(monitor.run(operation))
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        _require_not_cancelled(None)
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert refused == ["DEVELOPMENT_AUTHORITY_LOST"]
+    await asyncio.to_thread(_require_not_cancelled, None)
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_standing_review_validates_analysis_once_per_challenge(candidate, monkeypatch):
+    from app.operating_standing import review_message
+    from app.self_improvement.backlog_repository import ImprovementBacklogRepository as Backlog
+
+    c = candidate
+    start(c)
+    configure(c, attest=False)
+    validate = Backlog.validate_lineage
+    checks = []
+
+    def measured(session, entry):
+        checks.append(entry.baseline_id)
+        return validate(session, entry)
+
+    with c.app.state.repository.session_factory() as session:
+        original = review_message(c.authorization, session, c.policy.task_id, c.trust)
+        monkeypatch.setattr(Backlog, "validate_lineage", staticmethod(measured))
+        for number in (1, 2):
+            assert review_message(c.authorization, session, c.policy.task_id, c.trust) == original
+            assert len(checks) == number
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+@pytest.mark.parametrize("delay", ["writer", "authorization"])
+def test_lease_cannot_be_renewed_after_expiry(candidate, monkeypatch, delay):
+    from contextlib import contextmanager
+
+    from app.db.models import TaskLeaseRow
+    from app.repositories import task_leases
+
+    leases = candidate.app.state.task_leases
+    task_id = candidate.policy.task_id
+    with leases.session_factory() as session:
+        lease = session.get(TaskLeaseRow, task_id)
+        expiry = task_leases._utc(lease.expires_at)
+        worker_id, token, version = lease.worker_id, lease.lease_token, lease.version
+
+    current = expiry - timedelta(seconds=1)
+    write = leases._write
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+    @contextmanager
+    def delayed_writer():
+        nonlocal current
+        with write() as session:
+            if delay == "writer":
+                current = expiry
+            yield session
+
+    def authorize(session):
+        nonlocal current
+        assert session.in_transaction()
+        current = expiry
+
+    monkeypatch.setattr(task_leases, "datetime", Clock)
+    monkeypatch.setattr(leases, "_write", delayed_writer)
+    guard = authorize if delay == "authorization" else None
+    with pytest.raises(DomainError) as refused:
+        leases.renew_lease(task_id, worker_id, token, commit_guard=guard)
+    assert refused.value.code == "TASK_LEASE_LOST"
+    with leases.session_factory() as session:
+        lease = session.get(TaskLeaseRow, task_id)
+        assert lease.version == version and task_leases._utc(lease.expires_at) == expiry
+
+
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
 def test_renewal_only_retries_busy_begin_before_the_live_authority_fence(candidate, monkeypatch):
     import sqlite3
@@ -391,6 +556,23 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
     state.development_executor = worker
     owner = state.task_leases.register_worker("standing", "standing", 60)
     machine(c, attest=False)
+    from app.model_providers.ollama import OllamaProvider
+    from tests.test_development_execution import fixture_coding_profile
+
+    pin = asyncio.run(fixture_coding_profile(c.app, tmp_path / "worktrees" / "code", "c" * 64))
+    scope = c.trust.standing.model_copy(
+        update={"coding_profiles": (pin,), "remote_coding_bindings": ("d" * 64,)}
+    )
+    c.trust = c.trust.model_copy(update={"standing": scope})
+    state.settings.operating_verifier_trust_json = c.trust.model_dump_json()
+    c.authorization.runtime_installation = (c.trust, lambda: None)
+    manifest = "c" * 64
+
+    async def installed(provider, model):
+        assert model == "coding-model"
+        return manifest
+
+    monkeypatch.setattr(OllamaProvider, "local_model_digest", installed)
     settings = state.settings
     settings.autonomous_worker_actor_id = c.worker.actor_id
     settings.autonomous_worker_enabled = True
@@ -412,7 +594,7 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
     ).model_dump_json()
 
     def run():
-        selected = start_reviewed_child(worker, c.worker, owner.id, c.trust)
+        selected = asyncio.run(start_reviewed_child(worker, c.worker, owner.id, c.trust))
         with state.repository.session_factory() as session:
             rows = session.scalars(
                 select(AgentRuntimeRunRow).where(AgentRuntimeRunRow.task_id == task_id)
@@ -447,6 +629,48 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
         )
     assert run() is None
     attest_review(c, task_id)
+    from types import SimpleNamespace
+
+    from app.db.models import DevelopmentWorkspaceRow, TaskAttemptRow
+    from app.development_agent.standing_worker import admit_owned
+
+    def unavailable():
+        asyncio.run(admit_owned(worker, c.worker, owner.id))
+        with state.repository.session_factory() as session:
+            for model in (
+                AgentRuntimeRunRow,
+                TaskAttemptRow,
+                TaskLeaseRow,
+                DevelopmentWorkspaceRow,
+            ):
+                assert session.scalar(select(model).where(model.task_id == task_id)) is None
+            assert (
+                session.scalar(
+                    select(AuditEventRow.id).where(
+                        AuditEventRow.task_id == task_id,
+                        AuditEventRow.event_type == POLICY_APPROVED,
+                    )
+                )
+                is None
+            )
+
+    if hybrid:
+        with monkeypatch.context() as mismatch:
+            mismatch.setattr(worker.settings, "provider", "verified")
+            mismatch.setattr(worker.settings, "hosted_provider", "groq")
+            mismatch.setattr(
+                state,
+                "standing_routes",
+                SimpleNamespace(role_binding=lambda name, role: (None, None, "e" * 64)),
+            )
+            unavailable()
+    with monkeypatch.context() as mismatch:
+        mismatch.setattr(worker.settings, "coding_profile_pool", ("e" * 64,))
+        unavailable()
+    manifest = "e" * 64
+    unavailable()
+    manifest = "c" * 64
+
     if hybrid:
         settings.model_verified_cloud_enabled = False
         assert run() is None
@@ -456,7 +680,13 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
         worker.settings.provider = "local"
     with state.task_leases._write() as session:
         session.get(SystemStateRow, 1).emergency_stop = True
-    assert run() is None
+    with monkeypatch.context() as stopped:
+
+        async def unexpected_digest(*args):
+            pytest.fail("a stopped worker must not poll the model registry")
+
+        stopped.setattr(OllamaProvider, "local_model_digest", unexpected_digest)
+        assert run() is None
     with state.task_leases._write() as session:
         session.get(SystemStateRow, 1).emergency_stop = False
     original = state.task_leases.acquire_task
@@ -467,7 +697,7 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
 
     with monkeypatch.context() as setup:
         setup.setattr(state.task_leases, "acquire_task", revoke_before_claim)
-        assert start_reviewed_child(worker, c.worker, owner.id, c.trust) is None
+        assert asyncio.run(start_reviewed_child(worker, c.worker, owner.id, c.trust)) is None
     with state.repository.session_factory() as session:
         pending = session.scalar(
             select(AgentRuntimeRunRow).where(AgentRuntimeRunRow.task_id == task_id)
@@ -497,7 +727,7 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
     with monkeypatch.context() as delayed:
         delayed.setattr(standing_start, "datetime", Clock)
         delayed.setattr(standing_start, "_lineage", slow_lineage)
-        assert start_reviewed_child(worker, c.worker, owner.id, c.trust) is None
+        assert asyncio.run(start_reviewed_child(worker, c.worker, owner.id, c.trust)) is None
         assert after
         with state.repository.session_factory() as session:
             queued = session.get(AgentRuntimeRunRow, run_id)
@@ -508,8 +738,6 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
     assert run() == first
     with state.task_leases._write() as session:
         session.get(TaskLeaseRow, task_id).expires_at = datetime.now(UTC) + timedelta(seconds=8)
-    from app.development_agent.standing_worker import admit_owned
-
     asyncio.run(admit_owned(worker, c.worker, owner.id))
     with state.repository.session_factory() as session:
         assert session.get(TaskLeaseRow, task_id).expires_at.replace(tzinfo=UTC) > datetime.now(
@@ -522,7 +750,7 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
         )
     with state.task_leases._write() as session:
         session.get(TaskLeaseRow, task_id).expires_at = datetime.now(UTC) - timedelta(seconds=1)
-    assert start_reviewed_child(worker, c.worker, owner.id, c.trust) is None
+    assert asyncio.run(start_reviewed_child(worker, c.worker, owner.id, c.trust)) is None
 
 
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)

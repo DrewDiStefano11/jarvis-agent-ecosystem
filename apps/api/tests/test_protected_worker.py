@@ -543,6 +543,10 @@ def test_live_controller_checks_registration_and_does_not_issue_authority(
         for module in (
             "model_qualification/scheduled_routing.py",
             "provider_configuration/standing.py",
+            "provider_configuration/owner_qualification.py",
+            "model_qualification/policy.py",
+            "self_build/commit_recovery_read.py",
+            "self_improvement/backlog_repository.py",
             "models/operational_authorization.py",
             "models/development_dispatch.py",
             "development_agent/config.py",
@@ -961,6 +965,59 @@ def test_real_installed_factory_never_creates_or_repairs_state(enrolled, tmp_pat
             assert error.value.code == wire.UNAVAILABLE
             assert not registered
             assert before == fingerprint(), case
+
+
+@pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)
+def test_every_installed_grant_binding_has_one_fresh_review(enrolled, candidate, monkeypatch):
+    from app import operating_standing, operating_worker
+    from app.db.models import DevelopmentWorkspaceRow
+    from app.operating_development import OperatingDevelopment, _bound
+    from app.operating_installation import attest_pending
+    from app.validation_journal.worker_verification import confirmation
+    from tests.test_standing_authorization import attest_review, start
+
+    c = candidate
+    intent = start(c)
+    c.trust = enrolled.trust
+    state = c.app.state
+    state.remote_control_service = None
+    state.settings.remote_control_enabled = False
+    state.settings.remote_operator_token = None
+    monkeypatch.setattr(operating_worker, "exchange", confirmation)
+    worker._install_worker(c.app, operating_worker.installation(c.app))
+    attest_review(c)
+    c.authorization.issue_standing(c.worker, intent)
+    assert attest_pending(enrolled) == 1
+    _, use = OperatingDevelopment(c.app).reserve(c.worker, intent)
+    grants = state.operating_runtime_grants
+    with state.task_leases._write() as session:
+        grant, _ = grants.require(session, c.worker, use, use.grant_id, "workspace.develop")
+        row = (
+            session.query(DevelopmentWorkspaceRow)
+            .filter_by(task_id=grant.record.plan.task_id)
+            .one()
+        )
+        review = operating_standing.review_message
+        calls = []
+
+        def measure(*args):
+            calls.append(args[2])
+            return review(*args)
+
+        monkeypatch.setattr(operating_standing, "review_message", measure)
+        for index in (1, 2):
+            resolved, approval, sponsor, scope = _bound(
+                c.app, session, c.worker, row, use, original=grant.record.plan_sha256
+            )
+            assert (
+                resolved == grant and approval.approved_by == sponsor.actor_id == scope.sponsor_id
+            )
+            assert calls == [row.task_id] * index
+        with pytest.raises(DomainError):
+            _bound(c.app, session, c.worker, row, use, original="0" * 64)
+        c.authorization.runtime_installation = None
+        with pytest.raises(DomainError):
+            _bound(c.app, session, c.worker, row, use, original=grant.record.plan_sha256)
 
 
 @pytest.mark.parametrize("workspace", ["scheduled_development"], indirect=True)

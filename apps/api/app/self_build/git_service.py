@@ -16,7 +16,7 @@ from app.models.git_inspection import (
     RepositoryObservation,
 )
 from app.operating_development import decision_sponsor
-from app.operating_sponsor import native_control
+from app.operating_sponsor import native_control, recheck_control
 from app.runtime_supervisor import windows_job as job_module
 from app.self_build import git_image as image_module
 from app.self_build import git_namespace_watch as namespace_watch_module
@@ -197,7 +197,19 @@ class GitInspectionService:
                 "Current operator approval of the exact Git inspection plan is required.",
                 403,
             )
-        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
+        sponsor = decision_sponsor(self.app, session, actor, row, event)
+        self.operator(sponsor, row, session)
+        # The installed sponsor challenge may block past an executor permission,
+        # lease or decision deadline. Only local checks follow that challenge.
+        recheck_control(self.app, session, row.id, sponsor)
+        self.workspace.authorize(actor, row.task_id, session, write=True)
+        self.permission(actor, row.task_id, session)
+        now = datetime.now(UTC)
+        self.repository.leases._require_lease(
+            session, row.task_id, request.worker_id, request.lease_token, now
+        )
+        if now >= expires:
+            raise DomainError("SELF_BUILD_APPROVAL_REQUIRED", "The exact approval expired.", 403)
         return row, plan, self.workspace.policies.get(row.repository_id)
 
     def inspect(self, actor, workspace_id, request):

@@ -34,9 +34,12 @@ def review_message(authorization, session, task_id, trust):
     scope = trust.standing
     if scope is None or trust != authorization.trust():
         deny("STANDING_AUTHORITY_CHANGED")
-    evidence = ImprovementBacklogRepository.development_evidence_in_session(session, task_id)
+    evidence, analysis = ImprovementBacklogRepository.development_evidence_and_analysis(
+        session, task_id
+    )
     if (
         evidence is None
+        or analysis is None
         or evidence.reviewed_plan is None
         or evidence.reviewed_plan.development_task_id != task_id
         or evidence.entry.priority in {"critical", "high"}
@@ -45,7 +48,6 @@ def review_message(authorization, session, task_id, trust):
         or any(item.hard_gate for item in evidence.observations)
     ):
         deny("STANDING_REVIEW_REQUIRED")
-    analysis, _ = ImprovementBacklogRepository.validate_lineage(session, evidence.entry)
     if analysis.baseline.repo_sha != scope.base_sha:
         deny("STANDING_BASE_CHANGED")
     # Reuse the result reviewer's existing provisioned identity and RBAC.

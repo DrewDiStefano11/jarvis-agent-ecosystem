@@ -297,6 +297,14 @@ class ImprovementBacklogRepository:
 
     @staticmethod
     def development_evidence_in_session(session, task_id):
+        evidence, _ = ImprovementBacklogRepository.development_evidence_and_analysis(
+            session, task_id
+        )
+        return evidence
+
+    @staticmethod
+    def development_evidence_and_analysis(session, task_id):
+        """Expose the exact analysis already validated for this evidence, without caching."""
         root_id, reviewed_plan = ImprovementBacklogRepository.reviewed_plan_in_session(
             session, task_id
         )
@@ -309,7 +317,7 @@ class ImprovementBacklogRepository:
             .limit(2)
         ).all()
         if not rows and not root_id.startswith("task-improve-"):
-            return None
+            return None, None
         if len(rows) != 1:
             raise DomainError(
                 "IMPROVEMENT_BACKLOG_LINEAGE_INVALID",
@@ -329,7 +337,7 @@ class ImprovementBacklogRepository:
                 item.observation_id
                 for item in (*proposal.experiment.primary, *proposal.experiment.regression)
             )
-        return ImprovementDevelopmentEvidence(
+        evidence = ImprovementDevelopmentEvidence(
             entry=entry,
             analysis_digest=digest(analysis),
             proposal=proposal,
@@ -339,6 +347,7 @@ class ImprovementBacklogRepository:
             sources=analysis.baseline.sources,
             reviewed_plan=reviewed_plan,
         )
+        return evidence, analysis
 
     @staticmethod
     def reviewed_plan_in_session(session, task_id):

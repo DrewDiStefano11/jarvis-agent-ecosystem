@@ -44,6 +44,8 @@ The registered task must run as the enrolled limited owner with the checkout as 
 
 For standing local development follow the [protected Windows worker procedure](protected-worker-launch.md). The measured supervisor selects a fixed isolated entry point for installed controller trust. The worker uses a verification-only client and live guard. Keep the collector key and all signing credentials in the protected contexts. Ordinary worker startup still refuses standing trust without its installed bindings.
 
+Confirm the selected coding role before starting a reviewed child. Leave the child queued if its model, profile or signed role is unavailable. After protected validation, a worker without draft authority must pause for independent review and release its lease. Check the recorded journal and commit before accepting any result. A recovered pause requires no new model request.
+
 Draft publication requires its own separately verified launcher. Supply an `InstalledWorker` to `app.autonomous_worker.__main__.run(installation=...)` with a verification-only receipt client, live installation guard, trusted RepositoryTarget, exact publisher IDs and hosted CI cost guard. Enroll the limited draft credential under `Jarvis/GitHub/standing-draft` only. The measured publisher digest must match the standing draft scope. Use one slot and recheck the boundary on each poll and at validation consumption. The supervisor's verification-only launcher rejects draft scope. No HTTP, environment or model input can choose an arbitrary adapter.
 
 ### Which processes can act

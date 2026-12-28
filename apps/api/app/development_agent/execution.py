@@ -80,12 +80,14 @@ class DevelopmentExecutor:
         # Neither provider construction nor work reads occur by default.
         if not self.settings.worker_enabled:
             return None
-        self.enabled()
         if not await asyncio.to_thread(resources_available, self.app.state.settings.data_directory):
             return None
         from app.development_agent.native_queue import confirm_review_handoffs
 
-        await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor)
+        # A previously recorded pause must survive loss of the provider or quota.
+        if await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor):
+            return None
+        self.enabled()
         from app.development_agent.standing_worker import admit_owned, continue_owned
         from app.operational_authorization import DECISION_ISSUER
 
@@ -344,10 +346,21 @@ class DevelopmentExecutor:
                     raise
                 continue
             root, _ = self.check(actor, workspace_id, authority, dispatch_id)
+
+            def live(session, expected=root):
+                current, _ = self.dispatches.check_in_session(
+                    actor, workspace_id, authority, dispatch_id, session, advancing=True
+                )
+                if current != expected:
+                    refuse("DEVELOPMENT_ADMISSION_CONFLICT")
+                self.worker_authorize(current)
+                self.dispatches.remaining_seconds(current)
+
             self.dispatches.repository.leases.renew_lease(
                 root.plan.task_id,
                 authority.worker_id,
                 authority.lease_token,
+                commit_guard=live,
             )
 
     async def native_call(self, actor, workspace_id, authority, dispatch_id):

@@ -502,9 +502,8 @@ class TaskLeaseRepository:
         *,
         commit_guard=None,
     ) -> TaskLease:
-        now = datetime.now(UTC)
         with self._write() as session:
-            lease = self._require_lease(session, task_id, worker_id, lease_token, now)
+            self._require_lease(session, task_id, worker_id, lease_token, datetime.now(UTC))
             if commit_guard is not None:
                 commit_guard(session)
             worker = session.get(WorkerRow, worker_id)
@@ -518,6 +517,10 @@ class TaskLeaseRepository:
                         409,
                     )
             duration = lease_seconds or worker.lease_seconds or self.default_lease_seconds
+            # Neither waiting for the writer nor checking the renewal can revive
+            # a lease that has since expired.
+            now = datetime.now(UTC)
+            lease = self._require_lease(session, task_id, worker_id, lease_token, now)
             lease.expires_at = now + timedelta(seconds=duration)
             lease.renewed_at = now
             lease.version += 1

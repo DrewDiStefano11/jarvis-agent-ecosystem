@@ -1,7 +1,9 @@
 """Exact decisions consumed through the existing native journals, never model authority."""
 
 import asyncio
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from time import monotonic, sleep
 
 from sqlalchemy import select
@@ -20,6 +22,13 @@ from app.self_build.policy import digest
 
 INSPECT = "self_build.git_inspection.approved"
 CREATE = "self_build.workspace_creation.approved"
+
+
+_grant_stops = ContextVar("grant_monitor_stops", default=())
+
+
+def monitor_cancelled():
+    return any(stop.is_set() for stop in _grant_stops.get())
 
 
 class GrantMonitor:
@@ -95,7 +104,12 @@ class GrantMonitor:
         self.current = self.current.model_copy(update={"grant_id": self.grant.grant_id})
 
     async def run(self, operation, *args):
-        work = asyncio.create_task(asyncio.to_thread(operation, *args))
+        stop = Event()
+        token = _grant_stops.set((*_grant_stops.get(), stop))
+        try:
+            work = asyncio.create_task(asyncio.to_thread(operation, *args))
+        finally:
+            _grant_stops.reset(token)
         try:
             while not work.done():
                 delay = self.renewal_delay()
@@ -110,7 +124,8 @@ class GrantMonitor:
         finally:
             # Native calls are not cancellable by dropping a coroutine.
             if not work.done():
-                await asyncio.shield(work)
+                stop.set()
+                await asyncio.shield(asyncio.gather(work, return_exceptions=True))
 
 
 def _bound(app, session, actor, row, use, *, original=None):
@@ -118,13 +133,27 @@ def _bound(app, session, actor, row, use, *, original=None):
         original = use.grant.record.plan_sha256
         use = use.current
     grants = app.state.operating_runtime_grants
+    authorization = app.state.operating_authorization
     if original is None:
         grant, _ = grants.require(session, actor, use, use.grant_id, "workspace.develop")
+        approval, trust = authorization.current(
+            session, grant.record.plan.policy_id, datetime.now(UTC)
+        )
     else:
-        grant = grants.require_current_plan(session, actor, use, original, "workspace.develop")
+        # evaluate_reservation just reconstructed the signed review for this
+        # exact call. Never retain a policy or proof between native fences.
+        grant, approval = grants.require_current_authority(
+            session, actor, use, original, "workspace.develop"
+        )
+        trust = authorization.require_installation()
+        if approval.policy.verifier_trust_sha256 != digest(trust.model_dump(mode="json")):
+            deny("STANDING_AUTHORITY_CHANGED")
+        operator = app.state.agent_runtime_service.authorizer.authenticate(approval.approved_by)
+        authorization.standing_sponsor(operator, session)
+        app.state.self_build_workspace_service.authorize(
+            operator, approval.policy.task_id, session, write=True
+        )
     plan = grant.record.plan
-    authorization = app.state.operating_authorization
-    approval, trust = authorization.current(session, plan.policy_id, datetime.now(UTC))
     reservation = app.state.self_build_workspace_service.repository.contract(row)
     origin = session.get(AuditEventRow, row.approval_id)
     if (
@@ -321,6 +350,12 @@ class OperatingDevelopment:
     def _record(self, session, actor, row, use, service, kind, plan, *, risk=None):
         grant, approval, sponsor, scope = _bound(self.app, session, actor, row, use)
         service.operator(sponsor, row, session)
+        if kind not in {INSPECT, CREATE}:
+            from app.development_agent.native_queue import effect_window
+
+            effect_window(self.app, session, actor, row, standing=True)
+        elif monitor_cancelled():
+            deny("DEVELOPMENT_AUTHORITY_LOST")
         binding = _binding(row, grant)
         prior = session.scalars(
             select(AuditEventRow)

@@ -50,12 +50,18 @@ class NativeCommitJournal:
 
     def effect_authority(self, actor, row, plan, request, session):
         """Full proof first, then a transaction-local veto after the last blocking guard."""
+        from app.development_agent.native_queue import effect_window
         from app.operating_sponsor import recheck_control
+        from app.operational_authorization import DECISION_ISSUER
 
         self.service.permission(actor, row, session)
         snapshot, metadata, sponsor, deadline = self._approval(actor, row, plan, request, session)
         inspector, inspection_end = self.preparation.inspection_approval(
             actor, row, plan.preparation.plan.inspection_plan, request, session
+        )
+        inspection = session.get(AuditEventRow, request.inspection_approval_id)
+        budget = effect_window(
+            self.service.app, session, actor, row, standing=inspection.actor == DECISION_ISSUER
         )
         transaction = session.get_transaction()
 
@@ -83,6 +89,8 @@ class NativeCommitJournal:
             )
             if now >= min(deadline, inspection_end):
                 self.fail("GIT_COMMIT_EXECUTION_APPROVAL_REQUIRED", 403)
+
+            budget()
 
         return snapshot, metadata, recheck
 

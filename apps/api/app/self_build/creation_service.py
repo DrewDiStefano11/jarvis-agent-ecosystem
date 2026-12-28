@@ -17,6 +17,7 @@ from app.models.workspace_creation import (
     WorkspaceCreationRecord,
 )
 from app.operating_development import decision_sponsor
+from app.operating_sponsor import recheck_control
 from app.runtime_supervisor import windows_job
 from app.self_build import (
     atomic_directory,
@@ -194,7 +195,20 @@ class WorkspaceCreationService:
             fail(
                 "SELF_BUILD_APPROVAL_REQUIRED", "Current exact operator approval is required.", 403
             )
-        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
+        sponsor = decision_sponsor(self.app, session, actor, row, event)
+        self.operator(sponsor, row, session)
+        # The installed sponsor challenge may block past an executor permission,
+        # lease or decision deadline. Only local checks follow that challenge.
+        recheck_control(self.app, session, row.id, sponsor)
+        self.workspace.authorize(actor, row.task_id, session, write=True)
+        self.git.permission(actor, row.task_id, session)
+        self.permission(actor, row, session)
+        now = datetime.now(UTC)
+        self.repository.leases._require_lease(
+            session, row.task_id, request.worker_id, request.lease_token, now
+        )
+        if now >= expires:
+            raise DomainError("SELF_BUILD_APPROVAL_REQUIRED", "The exact approval expired.", 403)
         return row, plan, run.active_attempt_id
 
     def intent(self, row):

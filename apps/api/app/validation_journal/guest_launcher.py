@@ -433,7 +433,11 @@ def _preflight(
     journal = fence.delivery.service
     with journal.repository.leases._write() as session:
         journal._fence(
-            fence.delivery.actor, fence.delivery.workspace_id, fence.delivery.request, session
+            fence.delivery.actor,
+            fence.delivery.workspace_id,
+            fence.delivery.request,
+            session,
+            advancing=True,
         )
         require_operating_hyperv(
             journal,

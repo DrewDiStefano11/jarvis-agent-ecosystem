@@ -221,8 +221,14 @@ class SourceMutationService:
         self.operator(sponsor, row, session)
         # Verifying the sponsor may have crossed the executor's permission or
         # lease deadline. A positive reply cannot extend either one.
+        from app.development_agent.native_queue import effect_window
         from app.operating_sponsor import recheck_control
+        from app.operational_authorization import DECISION_ISSUER
 
+        check = effect_window(
+            self.app, session, actor, row, standing=event.actor == DECISION_ISSUER
+        )
+        self.workspace.authorize(actor, row.task_id, session, write=True)
         self.permission(actor, row, session)
         recheck_control(self.app, session, row.id, sponsor)
         now = datetime.now(UTC)
@@ -231,6 +237,7 @@ class SourceMutationService:
         )
         if now >= expires:
             refuse("SOURCE_MUTATION_APPROVAL_REQUIRED")
+        check()
         return row, plan, proposal, creation, nonce
 
     def intent(self, stored, plan, session):

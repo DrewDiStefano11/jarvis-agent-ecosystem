@@ -10,12 +10,8 @@ from app.db.models import AgentRuntimeRunRow, AuditEventRow, TaskLeaseRow, TaskR
 from app.development_agent import native_queue
 from app.development_agent.context import refuse
 from app.development_agent.repository import DevelopmentAdmissionRow
-from app.development_agent.source_validation_approval import approve_policy_source_validation
-from app.development_agent.standing_start import start_reviewed_child
-from app.model_qualification.roles import QualificationRole
-from app.model_qualification.scheduled_routing import ranked_installed_profiles
+from app.development_agent.standing_start import qualified_coder, start_reviewed_child
 from app.models.development_agent import ContextSelection
-from app.models.development_dispatch import DevelopmentLimits
 from app.models.development_native import QueueDevelopmentCommit, QueueDevelopmentPublication
 from app.models.git_execution import ExecuteNativeCommit, PreviewNativeCommit
 from app.models.operational_authorization import (
@@ -29,9 +25,9 @@ from app.models.operational_authorization import (
 )
 from app.models.publication_lifecycle import AdvancePublication, PublicationRequest
 from app.models.self_build import WorkspaceIntent
-from app.models.validation_journal import JournalRequest
 from app.operating_development import GrantMonitor, OperatingDevelopment
 from app.operating_native_commit import approve
+from app.operating_source_validation import OperatingSourceValidation
 from app.operational_authorization import DECISION_ISSUER
 from app.self_build.commit_journal import NativeCommitJournal
 
@@ -49,7 +45,7 @@ async def admit_owned(worker, actor, worker_id):
         scope = trust.standing
         if scope is None or scope.runtime_actor_id != actor.actor_id:
             return
-        started = await asyncio.to_thread(start_reviewed_child, worker, actor, worker_id, trust)
+        started = await start_reviewed_child(worker, actor, worker_id, trust)
         if isinstance(trust, MachineInstallationTrust) and not started:
             return
         with worker.dispatches.repository.sessions() as session:
@@ -98,62 +94,11 @@ async def admit_owned(worker, actor, worker_id):
         monitor = GrantMonitor(app, actor, use)
         selection = ContextSelection(paths=scope.source_validation.allowed_paths)
         args = actor, reservation.workspace_id, monitor
-        if worker.settings.provider == "verified":
-            from app.development_agent.config import hosted_route_digest, refresh_development_router
-            from app.model_qualification.scheduled_routing import load_qualified_remote_coder
-
-            refresh_development_router(app)
-            router = app.state.development_model_router
-            if router is None:
-                return
-            provider = router.registry.get(worker.settings.hosted_provider)
-            selected = app.state.standing_routes.role_binding(provider.name, "coding")
-            if selected is None:
-                return
-            _, _, binding = selected
-            if binding not in scope.remote_coding_bindings:
-                return
-            limits = DevelopmentLimits(
-                provider=provider.name,
-                model=provider.default_model,
-                hosted_route_digest=hosted_route_digest(provider),
-                coding_qualification_sha256=binding,
-                queued_for_worker=True,
-                maximum_dispatches=1,
-                maximum_reserved_output_tokens=4096,
-                completion_criteria=(
-                    "Implement the independently reviewed task within its selected files.",
-                ),
-            )
-            load_qualified_remote_coder(app, limits, binding)
-            authority = await monitor.run(service.materialize, *args)
-            await monitor.run(service.admit, *args, authority, selection, limits)
+        limits = await qualified_coder(worker, scope)
+        if limits is None:
             return
-        pool = worker.settings.coding_profile_pool
-        pins = tuple(pin for pin in scope.coding_profiles if not pool or pin in pool)
-        ranked = await ranked_installed_profiles(
-            app.state.settings, pins, QualificationRole.CODING, worker.router.registry.list()
-        )
-        for pin, profile in ranked:
-            if profile.provider != "ollama" or (
-                not pool and profile.model != worker.settings.model
-            ):
-                continue
-            limits = DevelopmentLimits(
-                provider=profile.provider,
-                model=profile.model,
-                local_endpoint=worker.router.registry.get(profile.provider).base_url,
-                coding_profile_sha256=pin,
-                queued_for_worker=True,
-                maximum_dispatches=1,
-                maximum_reserved_output_tokens=4096,
-                completion_criteria=(
-                    "Implement the independently reviewed task within its selected files.",
-                ),
-            )
-            authority = await monitor.run(service.materialize, *args)
-            await monitor.run(service.admit, *args, authority, selection, limits)
-            return
+        authority = await monitor.run(service.materialize, *args)
+        await monitor.run(service.admit, *args, authority, selection, limits)
     except DomainError:
         # An ineligible child or pending controller cannot starve unrelated work.
         return
@@ -246,9 +191,11 @@ def _queue_commit(worker, actor, workspace_id, authority, dispatch_id, monitor, 
         worker_id=authority.worker_id,
         lease_token=authority.lease_token,
     )
-    preview = native_queue.preview_commit(
-        worker, actor, workspace_id, authority, dispatch_id, execution
-    )
+    if approved.plan != plan:
+        refuse("DEVELOPMENT_NATIVE_PLAN_CHANGED")
+    # Derive the request from the approval. Enqueue still reads the signed
+    # decision, measures Git afresh and checks the attempt before persisting.
+    preview = native_queue.validation_preview(workspace_id, plan)
     selection = QueueDevelopmentCommit(
         authority=authority,
         execution_actor_id=actor.actor_id,
@@ -296,27 +243,16 @@ def _validation(worker, actor, workspace_id, authority, dispatch_id, monitor, se
         if committed
         else selection.validation_execution_plan_hash
     )
-    approval = approve_policy_source_validation(
-        app,
-        actor,
-        workspace_id,
-        dispatch_id,
-        ApproveOperatingSourceValidation(
-            **monitor.current.model_dump(),
-            queue_id=selection.queue_id,
-            expected_execution_plan_hash=expected,
-            committed_head=committed,
-        ),
+    request = ApproveOperatingSourceValidation(
+        **monitor.current.model_dump(),
+        queue_id=selection.queue_id,
+        expected_execution_plan_hash=expected,
+        committed_head=committed,
     )
-    snapshot = journal.prepare(
-        actor,
-        workspace_id,
-        JournalRequest(
-            expected_plan_hash=expected,
-            approval_id=approval.approval_id,
-            worker_id=authority.worker_id,
-            lease_token=authority.lease_token,
-        ),
+    if (request.worker_id, request.lease_token) != (authority.worker_id, authority.lease_token):
+        refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+    snapshot = OperatingSourceValidation(journal).approve_and_prepare(
+        actor, workspace_id, request, dispatch_id=dispatch_id
     )
     # Only the enrolled protected controller can supply physical validation.
     if not committed or snapshot.state != "finalized":

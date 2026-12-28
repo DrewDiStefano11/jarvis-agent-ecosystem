@@ -100,11 +100,11 @@ class OperatingRuntimeGrants:
             _utc(lease.expires_at),
             _utc(run.deadline) if run.deadline is not None else approval.policy.expires_at,
         )
-        return plan, deadline, run
+        return plan, deadline, run, approval
 
     def preview(self, actor, request):
         with self.leases.session_factory() as session:
-            plan, _, _ = self._plan(session, actor, request, datetime.now(UTC))
+            plan, _, _, _ = self._plan(session, actor, request, datetime.now(UTC))
             return RuntimeGrantPreview(plan=plan, plan_sha256=digest(plan.model_dump(mode="json")))
 
     def _latest(self, session, plan):
@@ -154,7 +154,7 @@ class OperatingRuntimeGrants:
     def issue(self, actor, request):
         with self.leases._write() as session:
             now = datetime.now(UTC)
-            plan, deadline, _ = self._plan(session, actor, request, now)
+            plan, deadline, _, _ = self._plan(session, actor, request, now)
             plan_sha = digest(plan.model_dump(mode="json"))
             if plan_sha != request.expected_grant_plan_sha256:
                 deny("OPERATING_RUNTIME_GRANT_PLAN_CHANGED")
@@ -201,7 +201,7 @@ class OperatingRuntimeGrants:
 
     def require(self, session, actor, request, grant_id, use):
         now = datetime.now(UTC)
-        plan, deadline, run = self._plan(session, actor, request, now)
+        plan, deadline, run, _ = self._plan(session, actor, request, now)
         grant = self._latest(session, plan)
         if grant is None or grant.grant_id != grant_id or use not in plan.uses:
             deny("OPERATING_RUNTIME_GRANT_REQUIRED")
@@ -210,13 +210,18 @@ class OperatingRuntimeGrants:
 
     def require_current_plan(self, session, actor, request, plan_sha256, use):
         """Resolve a renewal by immutable original grant plan, only inside a native gate."""
+        grant, _ = self.require_current_authority(session, actor, request, plan_sha256, use)
+        return grant
+
+    def require_current_authority(self, session, actor, request, plan_sha256, use):
+        """Return this check's authenticated policy together with its matching live grant."""
         now = datetime.now(UTC)
-        plan, deadline, _ = self._plan(session, actor, request, now)
+        plan, deadline, _, approval = self._plan(session, actor, request, now)
         grant = self._latest(session, plan)
         if grant is None or grant.record.plan_sha256 != plan_sha256 or use not in plan.uses:
             deny("OPERATING_RUNTIME_GRANT_REQUIRED")
         self._require_live(grant, max(now, datetime.now(UTC)), deadline)
-        return grant
+        return grant, approval
 
     def read_run(self, actor, request):
         with self.leases.session_factory() as session:

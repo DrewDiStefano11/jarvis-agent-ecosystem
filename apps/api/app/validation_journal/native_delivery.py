@@ -31,7 +31,7 @@ class NativeDeliveryJournal:
         # not enroll whatever filesystem/VM happens to exist at recovery time.
         self.native_verifier = native_identity_verifier
 
-    def _validation(self, session):
+    def _validation(self, session, *, advancing=False):
         # SQLite _write uses BEGIN IMMEDIATE. On row-locking databases, acquire
         # the existing global sequence/stop row before history reads and appends.
         if (
@@ -39,7 +39,9 @@ class NativeDeliveryJournal:
             is None
         ):
             fail("DELIVERY_RUNTIME_UNAVAILABLE", "Native runtime state is missing.")
-        row, run, plan = self.service._fence(self.actor, self.workspace_id, self.request, session)
+        row, run, plan = self.service._fence(
+            self.actor, self.workspace_id, self.request, session, advancing=advancing
+        )
         snapshot = fold(self.service._entries(session, row.task_id, self.journal_id))
         if (
             snapshot.intent.owner.workspace_id != self.workspace_id
@@ -95,8 +97,8 @@ class NativeDeliveryJournal:
             fail("DELIVERY_HISTORY_INVALID", "Native delivery history failed integrity checks.")
         return tuple(entries)
 
-    def _fence(self, session, intent):
-        row, snapshot, plan = self._validation(session)
+    def _fence(self, session, intent, *, advancing=False):
+        row, snapshot, plan = self._validation(session, advancing=advancing)
         if (
             intent.validation_journal_id != self.journal_id
             or intent.registration.owner != snapshot.intent.owner
@@ -174,7 +176,7 @@ class NativeDeliveryJournal:
         )
         intent = NativeDeliveryIntent(effect_id="delivery-" + digest(fields)[:40], **fields)
         with self.service.repository.leases._write() as session:
-            _, snapshot = self._fence(session, intent)
+            _, snapshot = self._fence(session, intent, advancing=operation == "attach_media")
             if expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest:
                 fail("DELIVERY_JOURNAL_CHANGED", "Started validation checkpoint changed.")
             origin = self.service._entries(session, registration.owner.task_id, self.journal_id)[0]
@@ -351,7 +353,7 @@ class NativeDeliveryJournal:
             fail("DELIVERY_AUTHORITY_CHANGED", "Original source attachment required.")
         detach = self.detach_intent(attachment)
         with self.service.repository.leases._write() as session:
-            self._fence(session, attachment)
+            self._fence(session, attachment, advancing=operation == "attach_media")
             attach_history = self._history(session, attachment)
             detach_history = self._history(session, detach)
             if operation == "inspect_media":
@@ -694,7 +696,7 @@ class NativeDeliveryJournal:
     def claim(self, intent):
         self.require_acknowledged(intent)
         with self.service.repository.leases._write() as session:
-            self._fence(session, intent)
+            self._fence(session, intent, advancing=intent.operation == "attach_media")
             history = self._history(session, intent)
             if history[-1].kind != "intent":
                 fail(

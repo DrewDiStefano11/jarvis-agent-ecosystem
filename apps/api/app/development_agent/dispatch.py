@@ -43,7 +43,6 @@ POLICY_SOURCE_PATHS = (
     *WORKER_VERIFICATION_SOURCES,
     "development_validation/evidence.py",
     "self_improvement/schedule.py",
-    "self_improvement/backlog_repository.py",
     "self_improvement/draft_capacity.py",
     "self_improvement/backlog_selection.py",
     "self_improvement/engine.py",
@@ -724,12 +723,14 @@ class DevelopmentDispatchService:
         if self.checkpoint(actor, *values)[0] is None:
             refuse("DEVELOPMENT_CHECKPOINT_REQUIRED")
 
+    def effect_deadline(self, root):
+        deadline = root.admitted_at + timedelta(seconds=root.plan.limits.maximum_seconds)
+        if (deadline - datetime.now(UTC)).total_seconds() < 1:
+            refuse("DEVELOPMENT_BUDGET_EXHAUSTED")
+        return deadline
+
     def remaining_seconds(self, root):
-        remaining = (
-            root.admitted_at
-            + timedelta(seconds=root.plan.limits.maximum_seconds)
-            - datetime.now(UTC)
-        ).total_seconds()
+        remaining = (self.effect_deadline(root) - datetime.now(UTC)).total_seconds()
         if remaining < 1:
             refuse("DEVELOPMENT_BUDGET_EXHAUSTED")
         return min(300, remaining)

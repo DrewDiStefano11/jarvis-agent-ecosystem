@@ -222,6 +222,11 @@ def approve(service, actor, workspace_id, request, *, standing_plan_sha256=None)
                     {**data, "decision_sha256": digest(data)},
                 )
             guard(check_authority=False)
+            if approved.policy.standing_evidence_sha256 is not None:
+                from app.development_agent.native_queue import effect_window
+
+                effect_window(service.app, session, actor, row, standing=True)
+            service.permission(actor, row, session)
             if not now <= datetime.now(UTC) < min(expires, grant.record.expires_at):
                 deny("OPERATING_NATIVE_COMMIT_EXPIRED_OR_FOREIGN")
             result = NativeCommitApproval(

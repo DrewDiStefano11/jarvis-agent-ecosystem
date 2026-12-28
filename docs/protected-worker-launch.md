@@ -21,7 +21,7 @@ Protect the controller, service definitions, interpreter, dependencies and launc
 4. Add `worker_verification` to the protected profile. Its `launch_sha256` is `app.self_build.policy.digest(["jarvis-worker-launch-v1", chain])`. Derive the expected chain from independently approved launch definitions in child-first order. Each item is `[absolute_image_path, working_directory, argv_including_argv0]`. Include the Windows venv redirector between Python and the supervisor if present. Use exact Windows spelling and argument boundaries. Compare against `worker_service.launch_digest(pid)` under operator supervision. Never auto-enroll a connecting process. The command pin supplements the existing full startup measurement. It does not measure file contents.
 5. Keep `database_owner` equal to the enrolled limited account SID. Use the same canonical local SQLite file on both sides, without URI options on the worker. Verify private directory, database and profile ACLs. Pin the protected controller root with `JARVIS_PROTECTED_ENROLLMENT_ROOT` and the exact profile file hash with `JARVIS_PROTECTED_MAINTENANCE_SHA256` in the controller context only. The verifier reads the existing `Jarvis.ValidationCollector.v1` under protected custody. Never export it to the worker. Use the same canonical Git executable and approved SHA-256 on both sides. The verifier pins this image alongside the wrapper. The v2 request binding includes both Git fields, the database path and machine trust. Upgrade both endpoints together.
 
-The worker launch, validation and dispatch measurements share the installed planning and coding eligibility sources. Recompute all three after a change to the signed role bindings, selected model or provider policy code. Retain the prior task and approval history and issue fresh authority against the new measurements. A matching source digest does not qualify a model or permit sending repository data to a provider.
+The worker launch, validation and dispatch measurements share the installed planning and coding eligibility sources. Recompute all three after a change to the signed role bindings, selected model or provider policy code. Retain the prior task and approval history and issue fresh authority against the new measurements. A matching source digest does not qualify a model or permit sending repository data to a provider. The shared source list includes the billing veto, qualification policy, backlog lineage and commit recovery reader. Compare the installed bytes. An unchanged database revision alone gives no assurance about these checks.
 
 ### Independent startup inputs
 
@@ -52,17 +52,25 @@ For example, a pinned PowerShell wrapper can run a dedicated, measured Python in
 
 The local channel uses one message per connection, refuses remote clients, checks the connected pipe owner and exact descriptor, and requests data access without creating pipe instances. See [Microsoft's named pipe access rules](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights). A random challenge binds the acknowledgement to the exact request. The client returns only the original authenticated measurement. No general RPC, key material or deserialization of executable objects crosses this channel.
 
+### Before the first attempt
+
+Check the emergency stop and the installed worker binding before searching for a coding model. The worker must find a current, signed coding profile with a matching installed manifest or a signed, individually qualified provider and model on an explicitly enabled verified route. A free allowance alone is insufficient. If the model is unavailable the reviewed child stays queued without a run, lease, workspace reservation or operating policy. Recheck the same role in each admission transaction. The provider still performs its own dispatch checks.
+
 ### Reopen the queued validation
 
 Use the separately authorized protected journal process for staging and validation. It must start with model execution, worker dispatch and cloud access disabled. Its reader reconstructs the original standing admission and verifies the persisted edit, queue, acknowledgements, live installation, permissions and lease. It cannot select a new dispatch, call a model or issue a decision. The receipt service does not gain this authority.
 
 Check the native acknowledgement for the exact journal sequence, attempt and digest before staging. A durable intent alone is insufficient. If the lease, grant, installation or decision expires during Git measurement, stop and reconcile through the existing lifecycle. Never renew an expired grant or change the recorded plan to make progress.
 
+Budget the entire operation from the original admission, including time spent in Git, queue recovery and validation. Grant renewal cannot reset this deadline. Check cancellation, authority, the remaining budget and the original attempt at each forward effect. A stopped or expired operation may still need authenticated inspection, media removal or a safety stop.
+
+Measure the queued source and Git references before acquiring the SQLite writer. Keep the physical pins through the write, recheck the recorded binding, permissions and live lease inside the transaction and check the pins again at commit. Release the pins at the end of that call. A new call requires a fresh measurement.
+
 ## Local handoff after protected validation
 
 With no publication authority, the worker verifies the current committed source, original queue and lease, acknowledged final journal, authenticated receipts and live standing grant. It holds the committed source and reference checks through settlement and rechecks the original dispatch budget. It pauses the task as `under_review` with `validation:<journal-id>` and records `development.local_validation_review_handoff` in the same transaction as the runtime pause request and lease settlement. Check the journal digest, exact commit SHA, attempt and checkpoint against the durable pause metadata. A failed gate, expired authority, changed source or missing publisher for an authorized publication path cannot produce this handoff.
 
-If confirmation is interrupted, the same worker can confirm `development_local_validation_review_required` from the matching durable records. This creates neither a new attempt nor new effect authority. The result remains pending independent review. The handoff does not create a PR, authorize acceptance, count as integration or trigger further development. A subsequent publication or integration needs its own supported authority.
+If confirmation is interrupted, the same worker can confirm `development_local_validation_review_required` from the matching durable records before checking inference capacity. A recovered poll returns without contacting a provider. This creates neither a new attempt nor new effect authority. The result remains pending independent review. The handoff does not create a PR, authorize acceptance, count as integration or trigger further development. A subsequent publication or integration needs its own supported authority.
 
 ## Withdrawal and recovery
 

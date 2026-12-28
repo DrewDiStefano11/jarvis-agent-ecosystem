@@ -104,7 +104,9 @@ def stage_native_source(
     medium = build_source_media(capsule, payload, authority_check=authority_check)
     guard()
     with journal.repository.leases._write() as session:
-        journal._fence(actor, workspace_id, request, session)
+        journal._fence(
+            actor, workspace_id, request, session, advancing=resume_registration_digest is None
+        )
         require_operating_hyperv(
             journal,
             session,

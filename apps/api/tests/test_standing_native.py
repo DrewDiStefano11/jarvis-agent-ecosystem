@@ -398,9 +398,17 @@ def installed_run(c, git, tmp_path, monkeypatch):
     executor = local_worker(c.app, None)
     state.development_executor = executor
     owner = state.task_leases.register_worker("installed", "installed", 3600)
-    assert start_reviewed_child(executor, actor, owner.id, c.trust) is None
-    attest_review(c)
-    run_id = start_reviewed_child(executor, actor, owner.id, c.trust)
+    from app.model_providers.ollama import OllamaProvider
+
+    async def installed(provider, model):
+        assert model == "coding-model"
+        return "c" * 64
+
+    with monkeypatch.context() as preflight:
+        preflight.setattr(OllamaProvider, "local_model_digest", installed)
+        assert asyncio.run(start_reviewed_child(executor, actor, owner.id, c.trust)) is None
+        attest_review(c)
+        run_id = asyncio.run(start_reviewed_child(executor, actor, owner.id, c.trust))
     assert run_id
     with state.task_leases.session_factory() as session:
         token = session.get(TaskLeaseRow, task_id).lease_token
@@ -446,6 +454,15 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
     measured = native_commit.measured
     queue_commit = standing_worker._queue_commit
     renewed = []
+    preview = native_commit.preview
+    enqueue_checks = []
+
+    def verify_at_enqueue(actor, workspace_id, request):
+        if hasattr(request, "approval_id"):
+            enqueue_checks.append(request.approval_id)
+        return preview(actor, workspace_id, request)
+
+    monkeypatch.setattr(native_commit, "preview", verify_at_enqueue)
 
     def queue_with_renewal(
         worker, actor, workspace_id, authority, dispatch_id, monitor, preparation
@@ -534,6 +551,7 @@ def test_worker_consumes_owned_scheduled_run_and_stops_at_protected_validation(n
             assert await worker.run_once(c.use.worker_id, c.worker) is None
             assert (c.target / DOC).read_bytes() == b"Revised description\n"
             assert renewed == [True]
+            assert len(enqueue_checks) == 1
             with c.app.state.repository.session_factory() as session:
                 rows = session.scalars(
                     select(AuditEventRow).where(
@@ -624,7 +642,9 @@ def _assert_reopened_protected_queue(c, snapshot, selection, monkeypatch):
             assert reopened == snapshot
             assert journal._checkpoint(actor, reopened)[0] is not None
             with journal.repository.sessions() as session:
-                row, _, plan = journal._fence(actor, c.workspace_id, request, session)
+                row, _, plan = journal._fence(
+                    actor, c.workspace_id, request, session, advancing=True
+                )
                 assert plan == snapshot.intent.plan
                 with pytest.raises(DomainError) as changed:
                     journal.state_reader.read_for_queue(

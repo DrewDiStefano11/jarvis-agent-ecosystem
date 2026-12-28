@@ -5,6 +5,7 @@ A production trusted state reader/collector is deliberately not configured.
 """
 
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 
 from sqlalchemy import select
 
@@ -22,6 +23,7 @@ from app.development_validation.planner import digest
 from app.development_validation.repair import build_repair_evidence
 from app.models.agent_runtime import AgentRunAttempt, RecordCheckpointCommand
 from app.models.guest_observation import GuestCommandRecoveryStatus
+from app.models.validation_execution import ExecutionPlan
 from app.models.validation_journal import (
     JournalApproval,
     JournalEntry,
@@ -36,6 +38,46 @@ from app.validation_journal.reducer import ZERO_DIGEST, fold
 
 def fail(code, message, status=409):
     raise DomainError(code, message, status)
+
+
+def _pin_queued_source(operation):
+    """Keep native measurement outside SQLite writers, including checkpoint replay."""
+
+    @wraps(operation)
+    def run(self, actor, workspace_id, request, *args, **kwargs):
+        def write():
+            return operation(self, actor, workspace_id, request, *args, **kwargs)
+
+        hold = getattr(self.state_reader, "with_pins", None)
+        if callable(hold):
+            with self.repository.sessions() as session:
+                event = session.get(AuditEventRow, request.approval_id)
+                if event is not None and event.event_type == SOURCE_DECISION:
+                    row, _ = self._context(actor, workspace_id, session, write=True)
+                    self.repository.leases._require_lease(
+                        session,
+                        row.task_id,
+                        request.worker_id,
+                        request.lease_token,
+                        datetime.now(UTC),
+                    )
+                    try:
+                        plan = ExecutionPlan.model_validate(event.payload["payload"]["plan"])
+                    except (KeyError, TypeError, ValueError):
+                        fail("VALIDATION_PLAN_CHANGED", "The source approval is invalid.")
+                    binding, _ = OperatingSourceValidation.history(session, event, row, plan)
+                    if (
+                        actor.actor_id != row.actor_id
+                        or plan.execution_plan_hash != request.expected_plan_hash
+                    ):
+                        fail(
+                            "VALIDATION_OWNER_MISMATCH",
+                            "Validation requires the original owner and plan.",
+                        )
+                    return hold(row, session, binding.queue_id, write)
+        return write()
+
+    return run
 
 
 class ValidationJournalService:
@@ -203,7 +245,7 @@ class ValidationJournalService:
         self.repository.leases.repository.refresh_event_cursor()
         return result
 
-    def _fence(self, actor, workspace_id, request, session):
+    def _fence(self, actor, workspace_id, request, session, *, advancing=False):
         row, run = self._context(actor, workspace_id, session, write=True)
         self.repository.leases._require_lease(
             session, row.task_id, request.worker_id, request.lease_token, datetime.now(UTC)
@@ -215,9 +257,17 @@ class ValidationJournalService:
             fail("VALIDATION_OWNER_MISMATCH", "Validation requires the original workspace lease.")
         event = session.get(AuditEventRow, request.approval_id)
         if event is not None and event.event_type == SOURCE_DECISION:
-            plan, _ = OperatingSourceValidation(self).require_live(
-                session, actor, request, event, row
-            )
+            approval = OperatingSourceValidation(self)
+            plan, grant = approval.require_live(session, actor, request, event, row)
+            if advancing:
+                approval.require_progress(
+                    session,
+                    actor,
+                    row,
+                    request,
+                    grant,
+                    datetime.fromisoformat(event.payload["payload"]["expiresAt"]),
+                )
             return row, run, plan
         try:
             payload = event.payload["payload"]
@@ -313,9 +363,10 @@ class ValidationJournalService:
         )
         return snapshot
 
+    @_pin_queued_source
     def prepare(self, actor, workspace_id, request):
         with self.repository.leases._write() as session:
-            row, run, plan = self._fence(actor, workspace_id, request, session)
+            row, run, plan = self._fence(actor, workspace_id, request, session, advancing=True)
             owner = JournalOwner(
                 workspace_id=workspace_id,
                 task_id=row.task_id,
@@ -379,6 +430,7 @@ class ValidationJournalService:
             fail("VALIDATION_CHECKPOINT_INVALID", "Native checkpoint differs from durable intent.")
         return (matches[0] if matches else None), identifier, metadata
 
+    @_pin_queued_source
     def acknowledge(self, actor, workspace_id, request, snapshot):
         with self.repository.leases._write() as session:
             row, run, plan = self._fence(actor, workspace_id, request, session)
@@ -666,6 +718,7 @@ class ValidationJournalService:
             command_run_id=step.command_run_id,
         )
 
+    @_pin_queued_source
     def advance(
         self,
         actor,
@@ -693,7 +746,13 @@ class ValidationJournalService:
             self.verifier.verify(receipt)
         fields = dict(gate=gate, command_run_id=command_run_id, receipt=receipt)
         with self.repository.leases._write() as session:
-            row, run, plan = self._fence(actor, workspace_id, request, session)
+            row, run, plan = self._fence(
+                actor,
+                workspace_id,
+                request,
+                session,
+                advancing=kind in {"step_intent", "step_started"},
+            )
             entries = self._entries(session, row.task_id, journal_id)
             if not entries:
                 fail("VALIDATION_JOURNAL_NOT_FOUND", "Validation journal was not found.", 404)
@@ -907,6 +966,7 @@ class ValidationJournalService:
             ),
         )
 
+    @_pin_queued_source
     def record_verdict(self, actor, workspace_id, request, journal_id, *, expected_journal_digest):
         """Atomically persist a current measured assessment and bounded diagnosis.
 

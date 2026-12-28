@@ -2229,6 +2229,39 @@ def test_completed_policy_commit_keeps_draft_handoff_available_after_expiry(monk
     assert foreign.value.code == "DEVELOPMENT_NATIVE_SOURCE_CONFLICT"
 
 
+def test_publication_queue_guard_returns_no_value_and_rechecks_after_selection(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.development_agent import native_queue
+    from app.github_publication.validation_consumer import require_guard
+
+    limits = SimpleNamespace(queued_for_worker=True)
+    root = SimpleNamespace(plan=SimpleNamespace(limits=limits))
+    value = SimpleNamespace(workspace_id="workspace", dispatch_id="dispatch", kind="publication")
+    checks = []
+    service = SimpleNamespace(
+        settings=SimpleNamespace(worker_enabled=True),
+        dispatches=SimpleNamespace(remaining_seconds=checks.append),
+    )
+    monkeypatch.setattr(native_queue, "checked_dispatch", lambda *_: (root, object()))
+    monkeypatch.setattr(native_queue, "selected", lambda *a, **kw: value)
+
+    def guard():
+        return native_queue.queued_guard(service, object(), object(), value)
+
+    require_guard(guard, "GITHUB_ADDITIONAL_AUTHORITY_LOST")
+    assert checks == [root, root]
+
+    def revoke(*a, **kw):
+        service.settings.worker_enabled = False
+        return value
+
+    monkeypatch.setattr(native_queue, "selected", revoke)
+    with pytest.raises(DomainError) as lost:
+        require_guard(guard, "GITHUB_ADDITIONAL_AUTHORITY_LOST")
+    assert lost.value.code == "DEVELOPMENT_WORKER_DISABLED"
+
+
 def test_completed_policy_draft_can_handoff_without_live_effect_approval(monkeypatch):
     from types import SimpleNamespace
 
