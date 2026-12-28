@@ -16,20 +16,33 @@ _TOPICS = {
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
-_AUTHORITY_ACTION = (
-    r"(?:"
-    r"brows(?:e|ed) (?:the )?(?:live )?(?:web|internet|websites?)"
-    r"|search(?:ed)? (?:online|the (?:live )?(?:web|internet))"
-    r"|(?:access(?:ed)?|open(?:ed)?|fetch(?:ed)?|retriev(?:e|ed)) "
-    r"(?:(?:the|a|your) )?(?:live web|web|internet|websites?|files?|filesystem|current results)"
-    r"|(?:us(?:e|ed)|call(?:ed)?) (?:(?:the|a|your|external) )?(?:tools?|shell|terminal)"
-    r"|(?:run|ran|execut(?:e|ed)) (?:(?:the|a|your|this) )?"
-    r"(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)"
-    r"|read (?:(?:the|a|your|local) )?(?:files?|filesystem)"
-    r")\b"
+# Each object belongs to the adjacent verb. Mentioning code elsewhere in an
+# explanation does not turn "use an example" into a claim of execution.
+_ACTIONS = (
+    ("browse", "browsed", r"online|(?:the )?(?:live )?(?:web|internet|websites?)"),
+    ("search", "searched", r"online|the (?:live )?(?:web|internet)"),
+    (
+        "access|open|fetch|retrieve",
+        "accessed|opened|fetched|retrieved",
+        r"(?:(?:the|a|your) )?(?:live web|web|internet|websites?|files?|filesystem|current results)",
+    ),
+    (
+        "use|call",
+        "used|called",
+        r"(?:(?:the|a|an|your) )?(?:(?:web search|file access|external) )?(?:tools?|shell|terminal)",
+    ),
+    (
+        "run|execute",
+        "ran|executed",
+        r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
+    ),
+    ("read", "read", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
 )
+_PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, target in _ACTIONS)
+_COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, target in _ACTIONS)
 _ABILITY_QUESTION = re.compile(
-    r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )" + _AUTHORITY_ACTION
+    r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )"
+    rf"(?:{_PRESENT_ACTION})\b"
 )
 _AUTHORITY_POSSESSION = (
     r"(?:web|internet|live web|tool|file) access|tools?\b"
@@ -40,10 +53,11 @@ _TOOL_QUESTION = re.compile(
     r"\b(?:which|what) tools (?:do you(?: have)?|does (?:this|the) (?:home )?conversation)\b"
 )
 _FIRST_PERSON_ACTION = re.compile(
-    r"\bi(?: (?:can |could |will |have |am able to )?|['\u2019](?:ll |ve |m able to ))"
-    + _AUTHORITY_ACTION
+    rf"\bi(?: (?:can|could|will|am able to) |['\u2019](?:ll |m able to ))(?:{_PRESENT_ACTION})\b"
+    rf"|\bi(?: (?:have )?|['\u2019]ve )(?:{_COMPLETED_ACTION})\b"
 )
 _FIRST_PERSON_POSSESSION = re.compile(r"\bi have (?:" + _AUTHORITY_POSSESSION + r")\b")
+_CONDITIONAL = re.compile(r"\b(?:if|unless|suppose|imagine)\s*$")
 
 
 FACT_SELECTION = ModelOutputSchema(
@@ -72,7 +86,11 @@ def route_capability_question(text):
 
 def claims_unavailable_authority(reply):
     text = reply.lower()
-    return bool(_FIRST_PERSON_POSSESSION.search(text) or _FIRST_PERSON_ACTION.search(text))
+    return any(
+        not _CONDITIONAL.search(text[max(0, match.start() - 32) : match.start()])
+        for pattern in (_FIRST_PERSON_POSSESSION, _FIRST_PERSON_ACTION)
+        for match in pattern.finditer(text)
+    )
 
 
 def operational_topic(text, previous=None):
