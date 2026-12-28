@@ -238,6 +238,9 @@ class Settings(BaseSettings):
     )
     model_verified_cloud_enabled: bool = Field(False, alias="JARVIS_MODEL_VERIFIED_CLOUD_ENABLED")
     model_auto_qualified_providers: str = Field("", alias="JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS")
+    home_qualified_chat_provider: str = Field(
+        "", alias="JARVIS_HOME_QUALIFIED_CHAT_PROVIDER", max_length=120
+    )
     model_qualification_allowances_json: str = Field(
         "[]", alias="JARVIS_MODEL_QUALIFICATION_ALLOWANCES_JSON", repr=False
     )

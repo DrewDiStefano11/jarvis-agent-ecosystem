@@ -1,5 +1,33 @@
 # Home conversations
 
+## Optional qualified text request
+
+Automatic Home chat remains local. A local model operator may separately
+enable one-message text requests through the API. The dashboard has no cloud
+selector. A chat opt-in never authorizes task execution or a fallback.
+
+1. Leave `JARVIS_HOME_QUALIFIED_CHAT_PROVIDER` empty unless a specific provider
+   has been approved for user-supplied chat text. Follow [provider enrollment](provider-configuration.md)
+   for verified free-only activation and the exact standing model. Require
+   native planning, structured-output and trust-boundary screens. Recheck
+   account limits and revocation before enabling this separate disclosure.
+2. Set the variable to that one approved provider name in the protected host
+   configuration. Use the local operator origin and the existing authenticated
+   model operator with `models.configure`. Consult the OpenAPI contract for
+   `POST /api/conversations/qualified-turns`. Supply a fresh request UUID,
+   exact provider and model, non-sensitive text and
+   `disclosure="share-this-message-only"`. Credential filters are incomplete
+   by nature. Keep secrets and private content local.
+3. Check that the saved answer names the expected `hosted://provider/model`.
+   Each request opens a separate thread. Only the fixed instruction and the
+   submitted text go to the provider. No stored history, repository context,
+   tool authority or live status accompanies it. Use the local route for
+   operational questions. The saved thread is visible to local Home readers.
+4. Verify wrong origin, missing role, quota, stale profile, emergency stop,
+   timeout and duplicate request behavior. An interrupted attempt cannot
+   automatically resend. Resolve its outcome before making a new request.
+   Revoke the provider or clear the configuration and restart to disable.
+
 Home's Automatic mode sends ordinary messages down a local conversation path. The previous composer classified greetings and unrecognized questions as needing a mode before submitting any API request. Recognized workspace lookups use read-only answer cards even when a saved chat is open. The cards display alongside the chat without adding model turns. Clear goal submissions still use native goal intake and its planning consent. An explicit request to save a draft stays draft-only. In a chat thread, choose **Goal**, **Draft only**, **Research**, or **Monitor** to start separate work. Linked task steering remains an explicit action on a selected task.
 
 ## Runtime and authority

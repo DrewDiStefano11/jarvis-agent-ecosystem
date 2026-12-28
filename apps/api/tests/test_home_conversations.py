@@ -531,3 +531,148 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
             assert provider_reply not in reply
         else:
             assert reply == provider_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "disabled",
+        "revoked",
+        "unqualified",
+        "stale_after_send",
+        "exhausted",
+        "model",
+        "timeout",
+        "tool_claim",
+        "sensitive",
+        "operational",
+    ],
+)
+async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch, fault):
+    from types import SimpleNamespace
+
+    from app.core.errors import DomainError
+    from app.model_providers.contracts import ModelCapability, ModelExecutionResponse
+    from app.provider_configuration.router import configuration_actor
+
+    state = home_app.state
+    calls = []
+    permissions = []
+    actor = object()
+    home_app.dependency_overrides[configuration_actor] = lambda: actor
+
+    def authorize(who, session):
+        assert who is actor
+        permissions.append(True)
+        if fault == "revoked" and len(permissions) > 2:
+            raise DomainError("MODEL_CONFIGURATION_PERMISSION_DENIED", "Denied", 403)
+
+    async def execute(request):
+        assert adapter.configuration_guard()
+        assert len(request.messages) == 2
+        assert request.messages[-1].content == body["text"]
+        assert not request.tools and request.max_output_tokens == 160
+        calls.append(request)
+        if fault == "timeout":
+            raise TimeoutError("private transport diagnostic")
+        return ModelExecutionResponse(
+            content="I browsed the web."
+            if fault == "tool_claim"
+            else "Try a shorter subject line.",
+            provider="screened",
+            model="wrong" if fault == "model" else "exact",
+            correlation_id=request.correlation_id,
+            latency_ms=2,
+            output_tokens=8,
+        )
+
+    adapter = SimpleNamespace(
+        name="screened",
+        default_model="exact",
+        is_local=False,
+        execution_mode="free_only",
+        timeout_seconds=20,
+        capabilities={ModelCapability.CHAT},
+        configuration_guard=lambda: not (calls and fault == "stale_after_send"),
+        free_eligible=lambda model: fault != "exhausted",
+        supports_request=lambda req: True,
+        execute=execute,
+    )
+
+    def route(name, role):
+        assert (name, role) == ("screened", "planning")
+        return None if fault == "unqualified" else adapter
+
+    monkeypatch.setattr(state.provider_configuration_service, "authorize", authorize)
+    monkeypatch.setattr(state.standing_routes, "role_route", route)
+    if fault != "disabled":
+        monkeypatch.setattr(
+            state,
+            "settings",
+            state.settings.model_copy(
+                update={
+                    "home_qualified_chat_provider": "screened",
+                    "model_execution_mode": "free_only",
+                    "model_verified_cloud_enabled": True,
+                }
+            ),
+        )
+    body = {
+        "requestId": str(uuid4()),
+        "text": "Suggest a writing tip.",
+        "provider": "screened",
+        "model": "exact",
+        "disclosure": "share-this-message-only",
+    }
+    if fault == "sensitive":
+        body["text"] = "Rotate github_pat_EXAMPLE"
+    if fault == "operational":
+        body["text"] = "What are you working on?"
+    async with httpx.AsyncClient(
+        base_url="http://localhost",
+        transport=httpx.ASGITransport(app=home_app),
+        headers={"Origin": _ORIGIN},
+    ) as web:
+        url = "/api/conversations/qualified-turns"
+        assert (await web.post(url, json={**body, "conversationId": "private"})).status_code == 422
+        assert (await web.post(url, json={**body, "disclosure": "no"})).status_code == 422
+        assert (
+            await web.post(url, json=body, headers={"Origin": "https://example.invalid"})
+        ).status_code == 403
+        first = await web.post(url, json=body)
+        again = await web.post(url, json=body)
+        if fault is None:
+            assert first.status_code == 200, first.text
+            assert first.json() == again.json()
+            assert first.json()["data"]["turns"][0]["model"] == "hosted://screened/exact"
+            assert (await web.post(url, json={**body, "model": "other"})).status_code == 409
+        else:
+            assert first.status_code >= 400 and again.status_code >= 400
+            assert "private transport diagnostic" not in first.text
+            assert state.conversation_service.repository.list() == []
+        assert len(calls) == int(
+            fault in (None, "model", "timeout", "tool_claim", "stale_after_send")
+        )
+
+
+@pytest.mark.asyncio
+async def test_qualified_chat_requires_operator_even_on_loopback(home_app):
+    async with httpx.AsyncClient(
+        base_url="http://localhost",
+        transport=httpx.ASGITransport(app=home_app),
+        headers={"Origin": _ORIGIN},
+    ) as web:
+        response = await web.post(
+            "/api/conversations/qualified-turns",
+            json={
+                "requestId": str(uuid4()),
+                "text": "Hello",
+                "provider": "screened",
+                "model": "exact",
+                "disclosure": "share-this-message-only",
+            },
+        )
+        assert response.status_code == 403
+        assert "MODEL_CONFIGURATION_PERMISSION_DENIED" in response.text

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -16,6 +16,17 @@ class SendConversationTurn(BaseModel):
     requestId: UUID
     conversationId: ConversationId | None = None
     expectedTurns: int = Field(default=0, ge=0, strict=True)
+    text: MessageText
+
+
+class QualifiedConversationTurn(BaseModel):
+    """Explicit, isolated text disclosure. Cannot select a thread or supply history."""
+
+    model_config = ConfigDict(extra="forbid")
+    requestId: UUID
+    provider: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,120}$")
+    model: str = Field(pattern=r"^[@a-zA-Z0-9_.:/+-]{1,200}$")
+    disclosure: Literal["share-this-message-only"]
     text: MessageText
 
 

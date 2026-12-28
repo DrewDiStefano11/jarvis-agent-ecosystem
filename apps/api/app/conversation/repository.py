@@ -102,7 +102,7 @@ class ConversationRepository:
         with self.leases.session_factory() as session:
             return self._view(session, self._conversation(session, identifier))
 
-    def begin(self, turn):
+    def begin(self, turn, *, hosted_route=None):
         identifier = turn.conversationId or f"chat-{turn.requestId.hex}"
         now = datetime.now(UTC)
         key = str(turn.requestId)
@@ -117,6 +117,10 @@ class ConversationRepository:
                 session.add(conversation)
                 session.flush()
             if existing:
+                if (
+                    hosted_route is not None or (existing.model or "").startswith("hosted://")
+                ) and (existing.model != hosted_route):
+                    raise DomainError("CHAT_REQUEST_CHANGED", "The selected route changed.", 409)
                 if existing.text != turn.text or existing.conversation_id != identifier:
                     raise DomainError(
                         "CHAT_REQUEST_CHANGED", "Send changed text as a new request.", 409
@@ -160,6 +164,7 @@ class ConversationRepository:
                     text=turn.text,
                     started_at=now,
                     state="pending",
+                    model=hosted_route,
                 )
             )
             return view, False
@@ -175,6 +180,6 @@ class ConversationRepository:
                     409,
                 )
             row.state = "completed" if reply is not None else "failed"
-            row.reply, row.model, row.observed_at = reply, model, observed_at
+            row.reply, row.model, row.observed_at = reply, model or row.model, observed_at
             session.flush()
             return self._view(session, conversation) if reply is not None else None

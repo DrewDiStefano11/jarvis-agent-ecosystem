@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, Request, Response
 
 from app.core.errors import DomainError
@@ -5,10 +7,11 @@ from app.models.conversation import (
     ConversationId,
     ConversationSummary,
     ConversationView,
+    QualifiedConversationTurn,
     SendConversationTurn,
 )
 from app.models.domain import TypedApiResponse
-from app.provider_configuration.router import require_local_operator_origin
+from app.provider_configuration.router import configuration_actor, require_local_operator_origin
 
 
 def local_privacy(request: Request, response: Response):
@@ -39,3 +42,14 @@ def get_conversation(identifier: ConversationId, request: Request):
 @router.post("/turns", response_model=TypedApiResponse[ConversationView])
 async def send_turn(body: SendConversationTurn, request: Request):
     return TypedApiResponse(data=await request.app.state.conversation_service.send(body))
+
+
+@router.post("/qualified-turns", response_model=TypedApiResponse[ConversationView])
+async def send_qualified_turn(
+    body: QualifiedConversationTurn,
+    request: Request,
+    actor: Annotated[object, Depends(configuration_actor)],
+):
+    from app.conversation.qualified import send
+
+    return TypedApiResponse(data=await send(request.app.state, actor, body))
