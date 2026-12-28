@@ -24,6 +24,8 @@ from app.routine_integration import (
     RoutineIntegrator,
     _review_check,
     governance_subject,
+    prepare_canary_independent_review_check,
+    prepare_canary_routine_check,
     prepare_independent_review_check,
     readiness_identity,
     reconcile_independent_review_check,
@@ -71,6 +73,67 @@ def test_automatic_review_rules_require_independent_sources_and_counted_approval
 
 
 @pytest.mark.parametrize(
+    "fault",
+    [None, "revoked", "expired", "same_repository", "wrong_candidate", "wrong_key", "same_app"],
+)
+def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.routine_merge_authority import CanaryCheckAcceptance
+    from app.self_build.policy import digest
+
+    owner = Ed25519PrivateKey.generate()
+    scope = replace(repo.scope, automatic=None)
+    subject = governance_subject(repo, 12)
+    now = datetime.now(UTC)
+    reviewer = repo.target.reviewer_app
+    approval = CanaryCheckAcceptance(
+        subject=subject if fault != "wrong_candidate" else subject.model_copy(update={"tree": T0}),
+        production_repository_id=1 if fault == "same_repository" else 2,
+        app_id=210 if fault == "same_app" else 203,
+        integrator_bot_id=scope.integrator_id,
+        governance_app_id=210,
+        review_app_id=reviewer.app_id,
+        issued_at=now - timedelta(minutes=3),
+        expires_at=now + timedelta(minutes=-1 if fault == "expired" else 5),
+        signature="0" * 128,
+    )
+    payload = approval.model_dump(mode="json", exclude={"signature"})
+    signature = owner.sign(b"jarvis-owner-canary-checks-v1\0" + digest(payload).encode("ascii"))
+    approval = approval.model_copy(update={"signature": signature.hex()})
+    if fault == "wrong_key":
+        owner = Ed25519PrivateKey.generate()
+    key = owner.public_key().public_bytes_raw().hex()
+
+    def revoked(_):
+        return fault == "revoked"
+
+    def review():
+        return prepare_canary_independent_review_check(
+            repo, scope, 12, approval, key, revoked=revoked
+        )
+
+    def governance():
+        return prepare_canary_routine_check(
+            repo, scope, subject, repo.code, approval, key, revoked=revoked
+        )
+
+    if fault:
+        for issue in (review, governance):
+            with pytest.raises(DomainError) as refused:
+                issue()
+            assert refused.value.code == "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+        return
+    review_payload = review()
+    assert review_payload["head_sha"] == subject.merge_commit
+    repo.check_runs.append(
+        dict(review_payload, id=630, app={"id": reviewer.app_id}, check_suite={"id": 9000})
+    )
+    assert governance()["external_id"] == subject.external_id("routine-low")
+    assert scope.automatic is None
+
+
+@pytest.mark.parametrize(
     "fault", [None, "missing", "source", "neutral", "head", "review", "duplicate"]
 )
 def test_independent_review_check_requires_exact_success_from_the_enrolled_app(repo, fault):
@@ -94,10 +157,10 @@ def test_independent_review_check_requires_exact_success_from_the_enrolled_app(r
     if fault == "missing":
         repo.check_runs.clear()
     if fault is None:
-        _review_check(repo, scope, subject, 1)
+        _review_check(repo, scope.automatic, subject, 1)
     else:
         with pytest.raises(DomainError) as refused:
-            _review_check(repo, scope, subject, 1)
+            _review_check(repo, scope.automatic, subject, 1)
         assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
 
 
@@ -1453,6 +1516,7 @@ def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/h
         "stale",
         "future",
         "old_denial",
+        "no_version",
         "ruleset_updated",
     ],
 )
@@ -1469,6 +1533,8 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         current = _omit_destination_parameters(original(identifier))
         if identifier == 43 and fault == "ruleset_updated":
             return {**current, "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
+        if identifier == 43 and fault == "no_version":
+            current.pop("version_id")
         return current
 
     repo.ruleset = ruleset
@@ -1481,6 +1547,15 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         pushed = pushed - timedelta(days=365)
     _install_production_denial(repo, pushed_at=pushed)
     proof = _production_proof(owner, pins, repo)
+    if fault == "no_version":
+        proof = proof.model_copy(
+            update={
+                "destination_version_id": None,
+                "owner_acceptance": _owner_acceptance(
+                    owner, pins, repo, destination_version_id=None
+                ),
+            }
+        )
     if fault == "zero_digest":
         proof = proof.model_copy(update={"owner_acceptance": "0" * 64})
     if fault == "unknown_acceptance":
@@ -1504,6 +1579,7 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         return
     signed = certify_production_destination(repo, pins, proof, repo.rules_key, **kwargs)
     assert signed.evidence.denial_suite_id == 9
+    assert signed.evidence.observed_at == pushed
 
 
 @pytest.mark.parametrize(

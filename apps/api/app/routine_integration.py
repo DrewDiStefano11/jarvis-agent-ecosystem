@@ -19,6 +19,7 @@ from app.routine_merge_authority import (
     MergeAppPins,
     check_payload,
     owner_acceptance_check,
+    verify_canary_check_acceptance,
     verify_rules,
 )
 
@@ -145,9 +146,31 @@ def prepare_owner_check(reader, number, approval, owner_key, *, revoked):
     )
 
 
+def _canary_check_pins(scope, subject, acceptance, owner_key, revoked):
+    require(scope.automatic is None, "ROUTINE_OWNER_ACCEPTANCE_REQUIRED")
+    pins = verify_canary_check_acceptance(
+        acceptance, owner_key, subject, now=datetime.now(UTC), revoked=revoked
+    )
+    require(
+        pins.integrator_bot_id == scope.integrator_id
+        and len({ACTIONS, pins.app_id, pins.governance_app_id, pins.review_app_id}) == 4,
+        "ROUTINE_OWNER_ACCEPTANCE_REQUIRED",
+    )
+    return pins
+
+
+def prepare_canary_routine_check(reader, scope, subject, code, acceptance, owner_key, *, revoked):
+    pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
+    return _prepare_routine_check(reader, scope, subject, code, pins)
+
+
 def prepare_routine_check(reader, scope, subject, code):
     """Independently reconstruct the low-risk path, checks and review on the check host."""
     require(scope.automatic is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
+    return _prepare_routine_check(reader, scope, subject, code, scope.automatic)
+
+
+def _prepare_routine_check(reader, scope, subject, code, pins):
     pr = reader.pull_request(subject.pr)
     require(
         subject == governance_subject(reader, subject.pr)
@@ -164,8 +187,8 @@ def prepare_routine_check(reader, scope, subject, code):
     require(risk == Risk.LOW and tree == subject.tree, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
     _ci(reader, scope, subject.pr, pr["head"]["ref"], code)
     review_ids = _reviews(reader, scope, subject.pr, code, risk)
-    if scope.automatic.review_app_id is not None:
-        _review_check(reader, scope, subject, review_ids[0])
+    if pins.review_app_id is not None:
+        _review_check(reader, pins, subject, review_ids[0])
     return check_payload(subject, "routine-low")
 
 
@@ -375,23 +398,42 @@ def _confirmed_review(app, target, number, base, head, reviews):
 
 def prepare_independent_review_check(reader, scope, number):
     """Produce the independent App check only from an exact, signed review."""
-    payload = _current_review_payload(reader, scope, number)
+    return _prepare_review_check(reader, scope, number, scope.automatic)
+
+
+def prepare_canary_independent_review_check(
+    reader, scope, number, acceptance, owner_key, *, revoked
+):
+    subject = governance_subject(reader, number)
+    pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
+    return _prepare_review_check(reader, scope, number, pins, authorized_subject=subject)
+
+
+def _prepare_review_check(reader, scope, number, pins, *, authorized_subject=None):
+    payload = _current_review_payload(
+        reader, scope, number, pins=pins, authorized_subject=authorized_subject
+    )
     require(
-        not _bound_review_checks(reader, scope.automatic.review_app_id, payload),
+        not _bound_review_checks(reader, pins.review_app_id, payload),
         "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
     )
     return payload
 
 
-def _current_review_payload(reader, scope, number):
+def _current_review_payload(reader, scope, number, *, pins=None, authorized_subject=None):
+    pins = pins if pins is not None else scope.automatic
     subject = governance_subject(reader, number)
+    require(
+        authorized_subject is None or authorized_subject == subject,
+        "ROUTINE_OWNER_ACCEPTANCE_REQUIRED",
+    )
     app = reader.target.reviewer_app
     pr = reader.pull_request(number)
     require(
-        scope.automatic is not None
+        pins is not None
         and app is not None
-        and app.app_id == scope.automatic.review_app_id
-        and app.app_id not in {ACTIONS, scope.automatic.governance_app_id, scope.automatic.app_id}
+        and app.app_id == pins.review_app_id
+        and app.app_id not in {ACTIONS, pins.governance_app_id, pins.app_id}
         and app.bot_id not in (*scope.publisher_ids, scope.integrator_id, pr["user"]["id"]),
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
@@ -417,12 +459,34 @@ def reconcile_independent_review_check(
     reader, scope, subject, review_id, check_id, *, installation_guard
 ):
     """Withdraw a recorded exact check from the protected reviewer host."""
+    return _reconcile_review_check(
+        reader, scope.automatic, subject, review_id, check_id, installation_guard
+    )
+
+
+def reconcile_canary_independent_review_check(
+    reader,
+    scope,
+    subject,
+    review_id,
+    check_id,
+    acceptance,
+    owner_key,
+    *,
+    revoked,
+    installation_guard,
+):
+    pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
+    return _reconcile_review_check(reader, pins, subject, review_id, check_id, installation_guard)
+
+
+def _reconcile_review_check(reader, pins, subject, review_id, check_id, installation_guard):
     require(callable(installation_guard) and installation_guard() is None)
     app = reader.target.reviewer_app
     require(
-        scope.automatic is not None
+        pins is not None
         and app is not None
-        and app.app_id == scope.automatic.review_app_id
+        and app.app_id == pins.review_app_id
         and subject.repository_id == reader.target.repository_id
         and type(review_id) is int
         and review_id > 0
@@ -475,10 +539,10 @@ def reconcile_independent_review_check(
     return True
 
 
-def _review_check(reader, scope, subject, review_id):
+def _review_check(reader, pins, subject, review_id):
     app = reader.target.reviewer_app
     require(
-        app is not None and app.app_id == scope.automatic.review_app_id,
+        app is not None and app.app_id == pins.review_app_id,
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
     expected = check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
@@ -565,7 +629,7 @@ class RoutineIntegrator:
             tree=tree,
         )
         if self.scope.automatic.review_app_id is not None:
-            _review_check(self.reader, self.scope, subject, review_id)
+            _review_check(self.reader, self.scope.automatic, subject, review_id)
         checks = [
             item
             for item in self.reader.checks(preview)

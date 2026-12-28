@@ -528,13 +528,15 @@ def certify_production_destination(
             reader.target.base_branch == "main"
             and signing_key.public_key().public_bytes_raw().hex() == pins.rules_verifier_key
         )
-        _verify_production_acceptance(
+        approval = _verify_production_acceptance(
             record.owner_acceptance, owner_key, record, now=now, revoked=revoked
         )
         destination = reader.ruleset(record.destination_ruleset_id)
         _destination(destination, pins, allow_unobserved_update_flag=True)
         denial = reader._get(f"/rulesets/rule-suites/{record.denial_suite_id}")
-        _github_denial_time(denial, now)
+        pushed = _github_denial_time(denial, now)
+        _require(pushed <= approval.issued_at and record.destination_version_id is not None)
+        record = record.model_copy(update={"observed_at": pushed})
         _require(
             _ruleset_revision(
                 destination,
@@ -600,13 +602,17 @@ def _production_destination_proof(reader, pins, signed, now, *, owner_key, revok
         "ROUTINE_DESTINATION_UNVERIFIED",
     )
     evidence.validate_for(reader.target, pins)
-    _verify_production_acceptance(
+    approval = _verify_production_acceptance(
         evidence.owner_acceptance, owner_key, evidence, now=now, revoked=revoked
     )
     destination = reader.ruleset(pins.destination_ruleset_id)
     _destination(destination, pins, allow_unobserved_update_flag=True)
     denial = reader._get(f"/rulesets/rule-suites/{evidence.denial_suite_id}")
-    _github_denial_time(denial, now)
+    pushed = _github_denial_time(denial, now)
+    _require(
+        evidence.observed_at == pushed <= approval.issued_at
+        and evidence.destination_version_id is not None
+    )
     _require(
         _ruleset_revision(
             destination,
@@ -817,6 +823,38 @@ class OwnerAcceptance(Contract):
     issued_at: datetime
     expires_at: datetime
     signature: Signature
+
+
+class CanaryCheckAcceptance(OwnerAcceptance):
+    """Owner authority for two check producers on one disposable candidate."""
+
+    production_repository_id: PositiveID
+    app_id: PositiveID
+    integrator_bot_id: PositiveID
+    governance_app_id: PositiveID
+    review_app_id: PositiveID
+
+
+def verify_canary_check_acceptance(acceptance, owner_key, subject, *, now, revoked):
+    code = "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+    try:
+        approval = CanaryCheckAcceptance.model_validate(acceptance)
+        _require(
+            approval.subject == subject
+            and approval.production_repository_id != subject.repository_id
+            and approval.issued_at <= now < approval.expires_at
+            and approval.expires_at - approval.issued_at <= timedelta(hours=1),
+            code,
+        )
+        payload = approval.model_dump(mode="json", exclude={"signature"})
+        message = b"jarvis-owner-canary-checks-v1\0" + digest(payload).encode("ascii")
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(owner_key)).verify(
+            bytes.fromhex(approval.signature), message
+        )
+        _require(revoked(digest(payload)) is False, code)
+        return approval
+    except (InvalidSignature, TypeError, ValueError):
+        raise DomainError(code, "Exact canary check authorization is required.", 409) from None
 
 
 def check_payload(subject, decision, *, name=GOVERNANCE_CHECK):

@@ -32,6 +32,7 @@ from app.routine_integration import (
     _changes,
     confirmed_reviews,
     governance_subject,
+    prepare_canary_routine_check,
     prepare_routine_check,
     readiness_identity,
     require,
@@ -446,6 +447,20 @@ class ProtectedIntegration:
         subject = governance_subject(independent_reader, snapshot.pr_number)
         return prepare_routine_check(
             independent_reader, self.scope, subject, validation.intent.plan.code_state
+        )
+
+    def canary_governance_check(self, ref, independent_reader, acceptance, owner_key, *, revoked):
+        """Bind a disposable check to the same acknowledged native publication."""
+        snapshot, validation = self._publication(ref, independent_reader)
+        subject = governance_subject(independent_reader, snapshot.pr_number)
+        return prepare_canary_routine_check(
+            independent_reader,
+            self.scope,
+            subject,
+            validation.intent.plan.code_state,
+            acceptance,
+            owner_key,
+            revoked=revoked,
         )
 
     def _defer(self, ref, error, attempts):

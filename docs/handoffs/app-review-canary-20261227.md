@@ -124,8 +124,11 @@ independent verifier re-reads that denial with
 rule-suite `pushed_at`, re-read on every verification, and expires after
 60 seconds. Future-dated or out-of-window suites fail closed. The live
 destination ruleset `updated_at` must be no later than that denial and
-must match the certified revision, including `version_id` when present,
-on every recheck. Owner
+must match the certified revision on every recheck. The production denial
+fallback requires an explicit `version_id` from the same live ruleset detail.
+When the detail omits it, a history entry with a different timestamp does
+not establish the current revision. Keep production enrollment closed
+until the detail supplies an explicit false flag or a verifiable revision. Owner
 acceptance must be an Ed25519 signature over the exact repository,
 destination, candidate and suite, using the same owner-authority pattern
 as `owner_acceptance_check`. A digest-shaped string is not acceptance.
@@ -184,14 +187,22 @@ The existing host entry points are:
 - Native publication and handoff: standing draft publication, then
   `ProtectedIntegration._publication`. Governance success requires that
   acknowledged native history.
-- Reviewer check: `prepare_independent_review_check` and
-  `GitHubReader.publish_independent_review_check` under isolated canary
-  `IntegrationScope.automatic` pins. Production automatic scope stays unset.
-- Governance check: `ProtectedIntegration.governance_check(ref, independent_reader)`
-  after the native handoff. `prepare_routine_check` also requires those App
-  pins, an enrolled publisher author, and branch `codex/jarvis-` plus 32 hex
-  characters.
-- Integrator pass: `app.routine_host.integrate_once`.
+- Before either check is prepared, authenticate `CanaryCheckAcceptance`
+  against the installed owner's public key and a live revocation source.
+  Sign the canonical record without `signature` using
+  `jarvis-owner-canary-checks-v1\0` followed by the ASCII digest. Bind the
+  exact `GovernanceSubject` from GitHub, the separate production repository
+  ID, the integrator bot and App IDs, both check App IDs, and a window of
+  at most one hour. Use an enrolled canary scope with `automatic` unset.
+- Reviewer check via `prepare_canary_independent_review_check` and
+  `GitHubReader.publish_independent_review_check`, using the protected
+  reviewer installation. Use `reconcile_canary_independent_review_check`
+  for withdrawal during the authorized window.
+- Governance check via `ProtectedIntegration.canary_governance_check`
+  after the acknowledged native handoff. It reuses the native candidate,
+  counted review, CI and routine path checks.
+- Run the live merge and denial probes from the owner-authorized canary
+  window. The production integrator still needs a certified canary.
 - Certification: `certify_github_canary` and `seal_ruleset_readback`.
 
 A fresh eligible canary candidate must be a native publication under
