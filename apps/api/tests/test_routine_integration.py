@@ -994,10 +994,12 @@ def unattended(protected, repo, monkeypatch):
         ),
     )
     canary_pr = dict(
+        number=2,
+        merged_at="2026-12-28T00:00:00Z",
         merged=True,
         merge_commit_sha=MERGED,
         merged_by={"id": 11, "type": "Bot", "login": "routine-integration[bot]"},
-        base={"ref": "main", "repo": {"id": 2}},
+        base={"ref": "main", "repo": {"id": 2}, "sha": BASE},
         head={"sha": HEAD, "repo": {"id": 2}},
     )
     denial = dict(
@@ -1019,6 +1021,7 @@ def unattended(protected, repo, monkeypatch):
         ],
     )
     check_denial = dict(
+        id=int(canary.github_evidence["required_check_denied"]),
         repository_id=2,
         actor_id=11,
         ref="refs/heads/main",
@@ -1030,12 +1033,14 @@ def unattended(protected, repo, monkeypatch):
             dict(
                 rule_source={"id": 42},
                 rule_type="required_status_checks",
+                details=json.dumps({"context": "frontend"}),
                 enforcement="active",
                 result="fail",
             )
         ],
     )
     review_denial = dict(
+        id=int(canary.github_evidence["required_review_denied"]),
         repository_id=2,
         actor_id=11,
         ref="refs/heads/main",
@@ -1167,6 +1172,15 @@ def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, rep
         (True, "unbound"),
         (True, "other_rule"),
         (True, "methods"),
+        (True, "late_actor"),
+        (True, "shared_suite"),
+        (True, "ci_is_review"),
+        (True, "mixed_review"),
+        (True, "wrong_pr"),
+        (True, "wrong_pr_base"),
+        (True, "late_ci"),
+        (True, "late_review"),
+        (True, "late_destination"),
         (True, "counted"),
         (True, "extra_failure"),
         (True, "dismissed"),
@@ -1217,6 +1231,21 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
             },
         ],
     }
+    if fault == "late_actor":
+        actor_denial["pushed_at"] = "2026-12-28T00:00:00Z"
+    if fault == "shared_suite":
+        canary = canary.model_copy(
+            update={
+                "github_evidence": {
+                    **canary.github_evidence,
+                    "required_review_denied": canary.github_evidence["required_check_denied"],
+                }
+            }
+        )
+    if fault == "wrong_pr":
+        repo.canary_reader.pull_request(2)["number"] = 55
+    if fault == "wrong_pr_base":
+        repo.canary_reader.pull_request(2)["base"]["sha"] = HEAD
     if layered:
         canary = canary.model_copy(
             update={
@@ -1286,14 +1315,31 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
     def get(path):
         if path == "/rulesets/rule-suites/101":
             return actor_denial
+        if path == "/rulesets/rule-suites/" + canary.github_evidence["required_check_denied"]:
+            if fault == "ci_is_review":
+                original_get(path)["rule_evaluations"][0]["details"] = json.dumps(
+                    {"context": REVIEW_CHECK}
+                )
+            if fault == "late_ci":
+                return {**original_get(path), "pushed_at": "2026-12-28T00:00:00Z"}
+        if (
+            fault == "late_destination"
+            and path
+            == "/rulesets/rule-suites/"
+            + canary.github_evidence["retarget_denied_with_both_refs_unchanged"]
+        ):
+            return {**original_get(path), "pushed_at": "2026-12-28T00:00:00Z"}
         if path == denial_path:
             return {
+                "id": int(canary.github_evidence["required_review_denied"]),
                 "repository_id": canary.repository_id,
                 "actor_id": pins.bot_id,
                 "ref": "refs/heads/main",
                 "before_sha": HEAD if fault == "wrong_base" else BASE,
                 "after_sha": TRIAL,
-                "pushed_at": "2026-12-27T23:00:00Z",
+                "pushed_at": "2026-12-28T00:00:00Z"
+                if fault == "late_review"
+                else "2026-12-27T23:00:00Z",
                 "result": "fail",
                 "rule_evaluations": [
                     {
@@ -1301,7 +1347,11 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
                         "rule_type": "required_status_checks",
                         "enforcement": "active",
                         "result": "fail",
-                        "details": json.dumps({"context": REVIEW_CHECK}),
+                        "details": json.dumps(
+                            {"context": REVIEW_CHECK, "extra": "frontend"}
+                            if fault == "mixed_review"
+                            else {"context": REVIEW_CHECK}
+                        ),
                     }
                 ],
             }
@@ -1828,11 +1878,17 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         "wrong_actor",
         "wrong_ref",
         "drifted",
+        "hidden",
+        "revoked_during_read",
+        "expired_during_read",
+        "revoked_after_read",
         "canary_only",
         "ruleset_updated",
     ],
 )
-def test_omitted_production_parameters_reach_strict_only_with_live_proof(unattended, repo, fault):
+def test_omitted_production_parameters_reach_strict_only_with_live_proof(
+    unattended, repo, fault, monkeypatch
+):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from app.routine_integration import RoutineIntegrator
@@ -1883,6 +1939,55 @@ def test_omitted_production_parameters_reach_strict_only_with_live_proof(unatten
                 )
             else:
                 proof = record
+    if fault in {"hidden", "revoked_during_read", "expired_during_read", "revoked_after_read"}:
+        from app import routine_merge_authority as authority
+
+        receipt = seal_ruleset_readback(
+            repo,
+            pins,
+            repo.legacy_canary,
+            repo.rules_key,
+            proof,
+            owner_key=owner_hex,
+            owner_acceptance_revoked=revoked,
+        )
+        withdrawn = False
+
+        def limited(identifier):
+            nonlocal withdrawn
+            policy = ruleset(identifier)
+            policy.pop("bypass_actors")
+            withdrawn = fault == "revoked_during_read"
+            if fault == "expired_during_read":
+
+                class Later(datetime):
+                    @classmethod
+                    def now(cls, tz):
+                        return datetime.now(tz) + timedelta(seconds=62)
+
+                monkeypatch.setattr(authority, "datetime", Later)
+            return policy
+
+        repo.ruleset = limited
+        engine = RoutineIntegrator(
+            repo,
+            repo.scope,
+            readback=lambda: receipt,
+            production_destination_proof=proof,
+            owner_key=owner_hex,
+            owner_acceptance_revoked=lambda _: withdrawn,
+        )
+        guards = []
+        if fault in {"hidden", "revoked_after_read"}:
+            assert engine.strict(boundary_guards=guards)
+            if fault == "revoked_after_read":
+                withdrawn = True
+                with pytest.raises(DomainError):
+                    guards[0]()
+        else:
+            with pytest.raises(DomainError):
+                engine.strict()
+        return
     if fault == "drifted":
         denial["after_sha"] = MERGED
     adapters = MergeAdapters(

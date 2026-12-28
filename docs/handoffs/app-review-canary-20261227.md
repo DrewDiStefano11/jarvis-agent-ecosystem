@@ -241,6 +241,11 @@ before/after SHAs. Missing evidence is a certification blocker.
    hosted checks and resolve threads. Do not reuse canary PR `#7`. Put the
    publication receipt, native journal acknowledgement and SHAs in the
    PR #269 comment under heading `2. Native publication`.
+   Capture a separate isolated CI failure while all other gates pass.
+   Keep the numeric suite ID distinct from the reviewer denial. Each
+   denial must predate the successful merge and follow the active ruleset
+   revision. Require a single explicit JSON context in the failing status
+   evaluation. Stop if GitHub returns ambiguous details.
 3. **Reviewer-gate denial.** Withhold reviewer success. Using integrator
    App `6366235`, capture GitHub denial, unchanged `main`, and the numeric
    rule-suite ID. Then isolate the reviewer gate: publish both legitimate
@@ -251,22 +256,26 @@ before/after SHAs. Missing evidence is a certification blocker.
    `3. Reviewer denial`.
 4. **Withdrawal, expiry and stale evidence.** Dismiss or revoke the signed
    review. Confirm the protected integrator holds before minting a merge
-   token. Reconcile with `reconcile_independent_review_check`, confirm the
+   token. Reconcile with `reconcile_canary_independent_review_check`, confirm the
    bound checks fail, and retry the ordinary App merge. Require GitHub
    denial and unchanged refs. On sacrificial fixtures, exercise proof
    expiry, governance revocation, wrong-source checks, and a changed head
    or base. Put each denial or hold, with rule-suite ID when GitHub emits
    one, in the PR #269 comment under heading `4. Withdrawal and expiry`.
 5. **Destination denial and successful merge.** After a fresh independent
-   review, publish `prepare_independent_review_check` and
-   `ProtectedIntegration.governance_check`. Confirm GitHub evaluates both
+   review, publish `prepare_canary_independent_review_check` and
+   `ProtectedIntegration.canary_governance_check` using the exact
+   unrevoked `CanaryCheckAcceptance`. Keep `automatic` unset. Confirm GitHub evaluates both
    App checks on the recorded test merge. Create a disposable alternate
    branch at the exact same base if needed; leave the historical
    `canary/alternate` ref intact. Retarget the PR, attempt the integrator
    merge, and record the update-rule denial with both refs unchanged.
    Capture the denial `after_sha` and confirm its parents are the
    alternate base plus the reviewed head, and that its tree matches the
-   successful merge tree. Restore `main`, refresh evidence, and complete
+   successful merge tree. Restore `main` and refresh evidence. On any
+   prospective merge, base or head drift obtain a newly signed
+   `CanaryCheckAcceptance` and reissue both checks against the new
+   subject before continuing. Complete
    one owner-authorized App merge. Read back actor, parents, tree and
    final refs. Put the destination rule-suite ID, `after_sha`, merge SHA,
    parents, tree and actor in the PR #269 comment under heading

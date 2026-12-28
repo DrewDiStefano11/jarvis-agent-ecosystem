@@ -232,6 +232,7 @@ def _strict(
     production_destination_proof=None,
     owner_key=None,
     owner_acceptance_revoked=None,
+    boundary_guards=None,
 ):
     # Effective rules describe what applies to the branch, but omit who may
     # bypass them. Accept only rulesets whose explicit exemption list is empty.
@@ -254,6 +255,7 @@ def _strict(
             production_destination_proof=proof,
             owner_key=owner_key,
             owner_acceptance_revoked=owner_acceptance_revoked,
+            boundary_guards=boundary_guards,
         )
     else:
         rules, protection_digest = reader.rules(), None
@@ -621,7 +623,7 @@ class RoutineIntegrator:
         self.owner_key = owner_key
         self.owner_acceptance_revoked = owner_acceptance_revoked
 
-    def strict(self):
+    def strict(self, *, boundary_guards=None):
         return _strict(
             self.reader,
             automatic=self.scope.automatic,
@@ -629,6 +631,7 @@ class RoutineIntegrator:
             production_destination_proof=self.production_destination_proof,
             owner_key=self.owner_key,
             owner_acceptance_revoked=self.owner_acceptance_revoked,
+            boundary_guards=boundary_guards,
         )
 
     def governance(self, number, code, tree, preview, review_id):
@@ -778,16 +781,23 @@ class RoutineIntegrator:
         )
         if pr["draft"]:
             require(pr["mergeable_state"] == "draft" and revalidate() == code)
-            self.strict()
+            guards = []
+            self.strict(boundary_guards=guards)
             require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
             final = self._current(number, branch, code)
             require(final == pr and _tree(reader, final["merge_commit_sha"], parents) == tree)
             request_id = claim("ready", evidence)
             require(isinstance(request_id, str) and request_id, "ROUTINE_READINESS_REQUIRED")
+
+            def before_ready():
+                for guard in guards:
+                    guard()
+                claim("ready", evidence, before_send=True)
+
             response = reader._request(
                 "POST",
                 "/graphql",
-                before_send=lambda: claim("ready", evidence, before_send=True),
+                before_send=before_ready,
                 body={
                     "query": "mutation($id: ID!, $request: String!) { markPullRequestReadyForReview(input:{pullRequestId:$id, clientMutationId:$request}) { clientMutationId pullRequest { id number isDraft headRefOid baseRefOid } } }",
                     "variables": {"id": pr["node_id"], "request": request_id},
@@ -856,7 +866,8 @@ class RoutineIntegrator:
                 == evidence["automatic"]["governance_check_id"],
                 "ROUTINE_GOVERNANCE_CHECK_CHANGED",
             )
-            require(self.strict() == protection, "ROUTINE_PROTECTION_CHANGED")
+            guards = []
+            require(self.strict(boundary_guards=guards) == protection, "ROUTINE_PROTECTION_CHANGED")
             current = self._current(number, branch, code)
             require(
                 current["node_id"] == evidence["node_id"]
@@ -872,6 +883,8 @@ class RoutineIntegrator:
                 == evidence["review_ids"],
                 "ROUTINE_REVIEWS_CHANGED",
             )
+            for guard in guards:
+                guard()
             claim("merge", evidence, reviews=current_reviews, before_send=True)
 
         response = self.merge_transport(number, code.head_sha, before_send)

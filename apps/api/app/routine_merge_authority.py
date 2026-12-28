@@ -525,13 +525,14 @@ def _actor_gate(reader, pins, effective, actor_id, rulesets):
         )
 
 
-def _actor_denial(reader, pins, record, rulesets, tree):
+def _actor_denial(reader, pins, record, rulesets, tree, merged_at):
     witness = record.non_integrator_witness
     suite_id = witness.exchange.suite_id
     denial = reader._get(f"/rulesets/rule-suites/{suite_id}")
     _witness(
         reader, pins, witness, denial, suite_id, head=record.approved_head, tree=tree, pr=record.pr
     )
+    _require(_github_time(denial["pushed_at"]) < merged_at)
     failures = [
         row
         for row in denial["rule_evaluations"]
@@ -560,6 +561,26 @@ def _actor_denial(reader, pins, record, rulesets, tree):
     _denied_candidate(
         reader, denial, before_sha=record.main_before_denial, head=record.approved_head, tree=tree
     )
+
+
+def _isolated_failure(suite, sources, rule_type, *, review=False):
+    from app.routine_integration import CI_JOBS
+
+    failures = [
+        item
+        for item in suite["rule_evaluations"]
+        if item["enforcement"] == "active" and item["result"] == "fail"
+    ]
+    _require(len(failures) == 1)
+    failure = failures[0]
+    _require(failure["rule_source"]["id"] in sources and failure["rule_type"] == rule_type)
+    if rule_type == "required_status_checks":
+        # Reject ambiguous free text and multi-check failures. The provider must
+        # identify the isolated failing context, not merely mention a check.
+        pairs = json.loads(failure["details"], object_pairs_hook=tuple)
+        _require(isinstance(pairs, tuple) and len(pairs) == 1 and pairs[0][0] == "context")
+        details = dict(pairs)
+        _require(details["context"] == REVIEW_CHECK if review else details["context"] in CI_JOBS)
 
 
 def certify_github_canary(reader, production_target, pins, record, signing_key):
@@ -605,7 +626,9 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             "/branches/" + quote(record.denied_destination.removeprefix("refs/heads/"), safe="")
         )
         _require(
-            pr["merged"] is True
+            pr["number"] == record.pr
+            and pr["base"]["sha"] == record.main_before_denial
+            and pr["merged"] is True
             and pr["merge_commit_sha"] == record.merge_commit
             and pr["merged_by"]["id"] == pins.bot_id
             and pr["merged_by"]["type"] == "Bot"
@@ -619,14 +642,17 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             == [record.main_before_denial, record.approved_head]
             and alternate["commit"]["sha"] == record.alternate_after_denial
         )
+        merged_at = _github_time(pr["merged_at"])
         merge_tree = _commit_sha(merge["tree"]["sha"])
         if record.main_actor_ruleset_id is not None:
-            _actor_denial(reader, pins, record, policies, merge_tree)
+            _actor_denial(reader, pins, record, policies, merge_tree, merged_at)
         number = int(record.github_evidence["retarget_denied_with_both_refs_unchanged"])
         _require(number > 0)
         denial = reader._get(f"/rulesets/rule-suites/{number}")
         _require(
-            denial["repository_id"] == record.repository_id
+            denial["id"] == number
+            and _github_time(denial["pushed_at"]) < merged_at
+            and denial["repository_id"] == record.repository_id
             and denial["actor_id"] == pins.bot_id
             and denial["ref"] == record.denied_destination
             and denial["before_sha"] == record.alternate_before_denial
@@ -676,22 +702,18 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                 pr=record.pr,
             )
         check_denial_id = int(record.github_evidence["required_check_denied"])
-        _require(check_denial_id > 0)
+        _require(check_denial_id > 0 and check_denial_id != number)
         check_denial = reader._get(f"/rulesets/rule-suites/{check_denial_id}")
         _require(
-            check_denial["repository_id"] == record.repository_id
+            check_denial["id"] == check_denial_id
+            and _github_time(check_denial["pushed_at"]) < merged_at
+            and check_denial["repository_id"] == record.repository_id
             and check_denial["actor_id"] == pins.bot_id
             and check_denial["ref"] == "refs/heads/main"
             and check_denial["before_sha"] == record.main_before_denial
             and check_denial["result"] == "fail"
-            and any(
-                item["rule_source"].get("id") in sources
-                and item["rule_type"] == "required_status_checks"
-                and item["enforcement"] == "active"
-                and item["result"] == "fail"
-                for item in check_denial["rule_evaluations"]
-            )
         )
+        _isolated_failure(check_denial, sources, "required_status_checks")
         for identifier in sources:
             _ruleset_revision(reader.ruleset(identifier), check_denial)
         _denied_candidate(
@@ -702,36 +724,23 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             tree=merge_tree,
         )
         review_denial_id = int(record.github_evidence["required_review_denied"])
-        _require(review_denial_id > 0)
+        _require(review_denial_id > 0 and review_denial_id not in {check_denial_id, number})
         review_denial = reader._get(f"/rulesets/rule-suites/{review_denial_id}")
         _require(
-            review_denial["repository_id"] == record.repository_id
+            review_denial["id"] == review_denial_id
+            and _github_time(review_denial["pushed_at"]) < merged_at
+            and review_denial["repository_id"] == record.repository_id
             and review_denial["actor_id"] == pins.bot_id
             and review_denial["ref"] == "refs/heads/main"
             and review_denial["before_sha"] == record.main_before_denial
             and review_denial["result"] == "fail"
         )
-        if pins.review_app_id is not None:
-            _require(
-                any(
-                    item["rule_source"].get("id") in sources
-                    and item["rule_type"] == "required_status_checks"
-                    and item["enforcement"] == "active"
-                    and item["result"] == "fail"
-                    and f'"{REVIEW_CHECK}"' in item.get("details", "")
-                    for item in review_denial["rule_evaluations"]
-                )
-            )
-        else:
-            _require(
-                any(
-                    item["rule_source"].get("id") in sources
-                    and item["rule_type"] == "pull_request"
-                    and item["enforcement"] == "active"
-                    and item["result"] == "fail"
-                    for item in review_denial["rule_evaluations"]
-                )
-            )
+        _isolated_failure(
+            review_denial,
+            sources,
+            "required_status_checks" if pins.review_app_id is not None else "pull_request",
+            review=True,
+        )
         for identifier in sources:
             _ruleset_revision(reader.ruleset(identifier), review_denial)
         _denied_candidate(
@@ -811,6 +820,16 @@ def certify_production_destination(
             == record.after_sha
         )
         _production_probe(reader, pins, record, denial, owner_key)
+        _verify_production_acceptance(
+            record.owner_acceptance,
+            owner_key,
+            record,
+            now=max(now, datetime.now(UTC)),
+            revoked=revoked,
+        )
+        checked = max(now, datetime.now(UTC))
+        _require(checked < approval.expires_at)
+        _github_denial_time(denial, checked)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DomainError(
             "ROUTINE_DESTINATION_UNVERIFIED",
@@ -825,7 +844,7 @@ def certify_production_destination(
     )
 
 
-def _production_destination_proof(reader, pins, signed, now, *, owner_key, revoked):
+def _production_destination_proof(reader, pins, signed, now, *, destination, owner_key, revoked):
     signed = SignedProductionDestinationProof.model_validate(signed)
     evidence = signed.evidence
     _verify_signature(
@@ -839,8 +858,8 @@ def _production_destination_proof(reader, pins, signed, now, *, owner_key, revok
     approval = _verify_production_acceptance(
         evidence.owner_acceptance, owner_key, evidence, now=now, revoked=revoked
     )
-    destination = reader.ruleset(pins.destination_ruleset_id)
-    _destination(destination, pins, allow_unobserved_update_flag=True)
+    # The settings verifier sees bypass lists. verify_rules compares the signed
+    # snapshot against live shape, revision and any visible bypass list.
     denial = reader._get(f"/rulesets/rule-suites/{evidence.denial_suite_id}")
     pushed = _github_denial_time(denial, now)
     _production_probe(reader, pins, evidence, denial, owner_key)
@@ -885,6 +904,8 @@ def _production_destination_proof(reader, pins, signed, now, *, owner_key, revok
         == evidence.after_sha
     )
 
+    return evidence
+
 
 def verify_rules(
     reader,
@@ -895,6 +916,7 @@ def verify_rules(
     *,
     owner_key=None,
     owner_acceptance_revoked=None,
+    boundary_guards=None,
 ):
     """Match the independent bypass readback to live GitHub rules and destination."""
     try:
@@ -924,15 +946,17 @@ def verify_rules(
         matches = [rule for rule in destination["rules"] if rule["type"] == "update"]
         _require(len(matches) == 1)
         update_rule = matches[0]
+        proof = None
         if update_rule.get("parameters") is None:
             # Default-off: omitted REST parameters stay unverified unless a fresh
             # production destination proof is supplied. Canary denial is not reused.
             _require(production_destination_proof is not None)
-            _production_destination_proof(
+            proof = _production_destination_proof(
                 reader,
                 pins,
                 production_destination_proof,
                 now,
+                destination=destination,
                 owner_key=owner_key,
                 revoked=owner_acceptance_revoked,
             )
@@ -979,6 +1003,27 @@ def verify_rules(
                 review_app_id=pins.review_app_id,
                 actor_ruleset_id=pins.main_actor_ruleset_id,
             )
+
+        def check_freshness():
+            current_time = max(now, datetime.now(UTC))
+            if proof is not None:
+                _verify_production_acceptance(
+                    proof.owner_acceptance,
+                    owner_key,
+                    proof,
+                    now=current_time,
+                    revoked=owner_acceptance_revoked,
+                )
+                current_time = max(current_time, datetime.now(UTC))
+                _require(
+                    current_time < proof.owner_acceptance.expires_at
+                    and timedelta(0) <= current_time - proof.observed_at <= timedelta(seconds=60)
+                )
+            _require(timedelta(0) <= current_time - evidence.observed_at <= timedelta(seconds=60))
+
+        check_freshness()
+        if boundary_guards is not None:
+            boundary_guards.append(check_freshness)
         return effective, digest([rulesets[key] for key in sorted(rulesets)])
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DomainError(
