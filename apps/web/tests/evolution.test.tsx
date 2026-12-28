@@ -95,7 +95,7 @@ describe('Evolution trajectory workspace', () => {
 
     expect(screen.queryByText('Confirmed Verified')).not.toBeInTheDocument()
     expect(screen.queryByText(/verified ·/i)).not.toBeInTheDocument()
-    expect(screen.queryByText('PR #198 Verified Baseline Kernel')).not.toBeInTheDocument()
+    expect(screen.queryByText(/PR #19[89]/)).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Inspect evolution milestone Showcase steering integration' }))
     expect(screen.getByText('Completed record')).toBeInTheDocument()
@@ -136,7 +136,7 @@ describe('Evolution trajectory workspace', () => {
 
     render(<MemoryRouter><Evolution /></MemoryRouter>)
 
-    expect(screen.queryByText('PR #198 Verified Baseline Kernel')).not.toBeInTheDocument()
+    expect(screen.queryByText(/PR #19[89]/)).not.toBeInTheDocument()
     expect(screen.queryByText('Confirmed Verified')).not.toBeInTheDocument()
     expect(screen.getByText('0 completed records · 0 active · $0.00')).toBeInTheDocument()
   })

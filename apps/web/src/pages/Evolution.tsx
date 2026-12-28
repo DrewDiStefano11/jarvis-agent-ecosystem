@@ -318,7 +318,6 @@ export function Evolution() {
             <p className="eyebrow">System development &amp; capability growth</p>
             <h1>Evolution</h1>
           </div>
-          <span className="evo-baseline-pill"><i aria-hidden="true" /> PR #198 → PR #199 Active</span>
         </div>
 
         <nav className="evo-tabs" aria-label="Filter evolution records">
