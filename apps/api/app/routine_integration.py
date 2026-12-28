@@ -803,6 +803,8 @@ class RoutineIntegrator:
                 for guard in guards:
                     guard()
                 claim("ready", evidence, before_send=True)
+                for guard in guards:
+                    guard()
 
             response = reader._request(
                 "POST",
@@ -896,6 +898,15 @@ class RoutineIntegrator:
             for guard in guards:
                 guard()
             claim("merge", evidence, reviews=current_reviews, before_send=True)
+            # Waiting for the durable writer or CI guard can consume the
+            # remaining lifetime of the signed review and rules evidence.
+            require(
+                confirmed_reviews(reader.target, scope, number, code, risk, current_reviews)
+                == evidence["review_ids"],
+                "ROUTINE_REVIEWS_CHANGED",
+            )
+            for guard in guards:
+                guard()
 
         response = self.merge_transport(number, code.head_sha, before_send)
         require(response["merged"] is True, "ROUTINE_MERGE_UNCONFIRMED")

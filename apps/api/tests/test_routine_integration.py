@@ -76,7 +76,7 @@ def test_automatic_review_rules_require_independent_sources_and_counted_approval
     "fault",
     [None, "revoked", "expired", "same_repository", "wrong_candidate", "wrong_key", "same_app"],
 )
-def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault):
+def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault, monkeypatch):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from app.routine_merge_authority import CanaryCheckAcceptance
@@ -181,6 +181,21 @@ def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault):
             installation_guard=lambda: None,
         )
     assert withdrawn and rejected.value.code == "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+
+    class Expired(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return approval.expires_at
+
+    def delayed_revocation(_):
+        monkeypatch.setattr("app.routine_merge_authority.datetime", Expired)
+        return False
+
+    with pytest.raises(DomainError) as expired:
+        prepare_canary_routine_check(
+            repo, scope, subject, repo.code, approval, key, revoked=delayed_revocation
+        )
+    assert expired.value.code == "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
 
 
 @pytest.mark.parametrize(
@@ -1237,6 +1252,7 @@ def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, rep
         (True, "expired"),
         (True, "retarget"),
         (True, "actor_drift"),
+        (True, "claim_expiry"),
     ],
 )
 def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
@@ -1414,7 +1430,7 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
         return original_get(path)
 
     repo.canary_reader._get = get
-    if fault and fault not in {"expired", "dismissed", "actor_drift", "retarget"}:
+    if fault and fault not in {"expired", "dismissed", "actor_drift", "retarget", "claim_expiry"}:
         with pytest.raises(DomainError) as refused:
             certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
         assert refused.value.code == (
@@ -1457,13 +1473,24 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
 
     integrator = RoutineIntegrator(repo, scope, readback=lambda: readback, merge_transport=merge)
 
+    def claim(phase, evidence, **kwargs):
+        if fault == "claim_expiry" and kwargs.get("before_send"):
+
+            class Later(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + timedelta(seconds=65)
+
+            monkeypatch.setattr("app.routine_merge_authority.datetime", Later)
+        return readiness_identity(evidence)
+
     def advance():
         return integrator.advance(
             12,
             BRANCH,
             repo.code,
             revalidate=lambda: repo.code,
-            claim=lambda phase, evidence, **kwargs: readiness_identity(evidence),
+            claim=claim,
         )
 
     if fault:
@@ -1835,6 +1862,8 @@ def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/h
         "moved_ref",
         "fork",
         "unknown_acceptance",
+        "owner_is_verifier",
+        "witness_alias",
         "mismatched_acceptance",
         "stale",
         "future",
@@ -1850,6 +1879,10 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
 
     pins = repo.scope.automatic
     owner = Ed25519PrivateKey.generate()
+    if fault == "owner_is_verifier":
+        owner = repo.rules_key
+    if fault == "witness_alias":
+        owner = repo.witness_key
     original = repo.ruleset
 
     def ruleset(identifier):
@@ -1909,6 +1942,8 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         owner_key=owner.public_key().public_bytes_raw().hex(),
         revoked=lambda _: False,
     )
+    if fault == "witness_alias":
+        kwargs["owner_key"] = kwargs["owner_key"].upper()
     if fault:
         with pytest.raises(DomainError) as refused:
             certify_production_destination(repo, pins, proof, repo.rules_key, **kwargs)
@@ -2408,6 +2443,32 @@ def test_draft_requires_strict_repository_protection_before_ready(repo):
     with pytest.raises(DomainError):
         repo.advance()
     assert not repo.events and not repo.claims
+
+
+def test_ready_rechecks_boundary_after_lease_wait(repo):
+    repo.pr.update(draft=True, mergeable_state="draft")
+    integrator = RoutineIntegrator(repo, repo.scope)
+    strict = integrator.strict
+    expired = False
+
+    def current():
+        if expired:
+            raise DomainError("EXPIRED", "Expired during claim", 409)
+
+    def check(*, boundary_guards=None):
+        if boundary_guards is not None:
+            boundary_guards.append(current)
+        return strict(boundary_guards=boundary_guards)
+
+    def claim(phase, evidence, *, before_send=False):
+        nonlocal expired
+        expired = before_send
+        return "ready-id"
+
+    integrator.strict = check
+    with pytest.raises(DomainError) as denied:
+        integrator.advance(12, BRANCH, repo.code, revalidate=lambda: repo.code, claim=claim)
+    assert denied.value.code == "EXPIRED" and not repo.events
 
 
 @pytest.mark.parametrize("defect", ["parents", "tree", "changed_before_ready"])

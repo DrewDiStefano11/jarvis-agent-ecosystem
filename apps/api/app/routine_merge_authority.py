@@ -325,6 +325,7 @@ def _verify_production_acceptance(acceptance, owner_key, proof, *, now, revoked)
         approval = ProductionDestinationAcceptance.model_validate(acceptance)
         _require(
             isinstance(owner_key, str)
+            and re.fullmatch(r"[0-9a-f]{64}", owner_key)
             and callable(revoked)
             and approval.repository_id == proof.repository_id
             and approval.destination_ruleset_id == proof.destination_ruleset_id
@@ -405,6 +406,9 @@ def _witness(reader, pins, witness, denial, suite_id, *, head, tree, pr=None, ow
 
 
 def _production_probe(reader, pins, record, denial, owner_key):
+    keys = (owner_key, pins.rules_verifier_key, pins.denial_witness_key)
+    _require(all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) for key in keys))
+    _require(len({bytes.fromhex(key) for key in keys}) == 3)
     _nonfork(reader, pins)
     _witness(
         reader,
@@ -1136,6 +1140,7 @@ def verify_canary_check_acceptance(acceptance, owner_key, subject, *, now, revok
             bytes.fromhex(approval.signature), message
         )
         _require(revoked(digest(payload)) is False, code)
+        _require(max(now, datetime.now(UTC)) < approval.expires_at, code)
         return approval
     except (InvalidSignature, TypeError, ValueError):
         raise DomainError(code, "Exact canary check authorization is required.", 409) from None
@@ -1168,6 +1173,7 @@ def owner_acceptance_check(acceptance, owner_key, current, *, now, revoked):
             bytes.fromhex(approval.signature), message
         )
         _require(revoked(digest(payload)) is False, code)
+        _require(max(now, datetime.now(UTC)) < approval.expires_at, code)
         return check_payload(current, "owner-accepted")
     except (InvalidSignature, TypeError, ValueError):
         raise DomainError(code, "Exact owner acceptance is required.", 409) from None
