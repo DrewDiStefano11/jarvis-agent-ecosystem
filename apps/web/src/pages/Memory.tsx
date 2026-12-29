@@ -76,18 +76,14 @@ export function Memory() {
   const [expandedGraph, setExpandedGraph] = useState(false)
 
   const refreshGoals = goals?.refresh
-  const hasGoals = Boolean(goals?.items?.length)
-  const goalsLoading = Boolean(goals?.loading)
   useEffect(() => {
-    if (!hasGoals && !goalsLoading) void refreshGoals?.()
-  }, [hasGoals, goalsLoading, refreshGoals])
+    void refreshGoals?.()
+  }, [refreshGoals])
 
   const refreshResults = results?.refresh
-  const hasLib = Boolean(results?.artifacts?.length)
-  const libLoading = Boolean(results?.loading)
   useEffect(() => {
-    if (!hasLib && !libLoading) void refreshResults?.()
-  }, [hasLib, libLoading, refreshResults])
+    void refreshResults?.()
+  }, [refreshResults])
 
   const reviewedArtifacts = useMemo(() => results?.artifacts ?? [], [results?.artifacts])
   const goalItems = useMemo(() => goals?.items ?? [], [goals?.items])
@@ -434,6 +430,12 @@ export function Memory() {
           <Link className="secondary memory-library-link" to="/library">Open Library →</Link>
         </div>
       </header>
+
+      {(goals?.historyError || results?.error) && (
+        <p className="error-banner" role="alert">
+          Some Memory records could not be loaded. Reopen Memory to try again.
+        </p>
+      )}
 
       <div className="memory-main">
         <div className="memory-stage">
