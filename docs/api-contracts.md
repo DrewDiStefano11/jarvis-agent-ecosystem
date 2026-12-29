@@ -999,3 +999,23 @@ still requires fresh matching consent on submission. No existing draft is
 backfilled. Changing consent replaces the previous policy and can block
 dispatch of its outstanding work. The existing one-attempt planning budget,
 expiry, revocation, RBAC, emergency stop and review requirements remain.
+
+## Home document references
+
+`POST /api/conversations/turns` accepts an optional `documents` selection
+containing `projectId` and up to six `documentIds`. A request that omits the
+selection uses the conversation's authorized links if it has any. An optional
+`expectedDocumentIds` rejects stale link snapshots with
+`DOCUMENT_LINKS_CHANGED` before inference. A successful grounded turn saves
+its links and answer together. `PUT /api/conversations/{identifier}/documents`
+replaces the links without running a model, and an empty selection detaches all
+files. It accepts the same optional expected-link snapshot.
+
+The conversation view returns visible `documents`, a
+`documentsUnavailable` indicator, and per-turn `documentGrounded` and
+`documentAnswer` fields. Answer blocks cite 1-based entries in the evidence
+array. Readback withholds grounded replies whose files are no longer linked
+or authorized. All routes retain existing response envelopes and local
+operator origin restrictions. The qualified hosted turn contract has no
+document fields. See [Library documents](document-library.md) for limits and
+acceptance checks.

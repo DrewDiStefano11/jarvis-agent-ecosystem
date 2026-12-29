@@ -1,15 +1,25 @@
 from datetime import UTC, datetime, timedelta
 
+from pydantic import ValidationError
 from sqlalchemy import DateTime, ForeignKey, Index, String, Text, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.errors import DomainError
 from app.db.base import Base
+from app.db.models import SystemStateRow
 from app.goals.repository import ConversationRow
-from app.models.conversation import ConversationSummary, ConversationTurn, ConversationView
+from app.models.conversation import (
+    ConversationSummary,
+    ConversationTurn,
+    ConversationView,
+    SavedDocumentAnswer,
+)
+from app.models.documents import DocumentAnswer
 
 _HISTORY = 40
 _TURN_DEADLINE = timedelta(seconds=100)
+# Older readers exclude grounded rows, including when an older build is restored.
+_VISIBLE = ("completed", "grounded")
 
 
 class ConversationTurnRow(Base):
@@ -34,13 +44,14 @@ def _utc(value):
 def _turns(conversation_id):
     return select(ConversationTurnRow).where(
         ConversationTurnRow.conversation_id == conversation_id,
-        ConversationTurnRow.state == "completed",
+        ConversationTurnRow.state.in_(_VISIBLE),
     )
 
 
 class ConversationRepository:
     def __init__(self, leases):
         self.leases = leases
+        self.documents = None
 
     def list(self):
         with self.leases.session_factory() as session:
@@ -49,7 +60,7 @@ class ConversationRepository:
                     ConversationTurnRow.conversation_id,
                     func.max(ConversationTurnRow.started_at).label("updated"),
                 )
-                .where(ConversationTurnRow.state == "completed")
+                .where(ConversationTurnRow.state.in_(_VISIBLE))
                 .group_by(ConversationTurnRow.conversation_id)
                 .subquery()
             )
@@ -64,8 +75,7 @@ class ConversationRepository:
                 for row, updated in rows
             ]
 
-    @staticmethod
-    def _view(session, conversation):
+    def _view(self, session, conversation):
         query = _turns(conversation.id)
         total = session.scalar(select(func.count()).select_from(query.subquery()))
         rows = session.scalars(
@@ -73,22 +83,52 @@ class ConversationRepository:
                 ConversationTurnRow.started_at.desc(), ConversationTurnRow.id.desc()
             ).limit(_HISTORY)
         ).all()
+        linked, unavailable = (
+            self.documents.home_links(session, conversation.id) if self.documents else ([], False)
+        )
+        turns = []
+        for row in reversed(rows):
+            grounded = row.state == "grounded"
+            answer = None
+            reply = row.reply
+            if grounded:
+                reply = "This reply is unavailable because its document sources are no longer linked or accessible."
+                if self.documents:
+                    try:
+                        saved = SavedDocumentAnswer.model_validate_json(row.reply)
+                    except ValidationError:
+                        saved = None
+                    sources = (
+                        self.documents.home_evidence(session, saved, linked) if saved else None
+                    )
+                    if sources:
+                        answer = DocumentAnswer(
+                            evidence=sources,
+                            blocks=saved.blocks,
+                            warnings=saved.warnings,
+                            model=row.model,
+                        )
+                        reply = "\n\n".join(block.text for block in saved.blocks)
+            turns.append(
+                ConversationTurn(
+                    id=row.id,
+                    text=row.text,
+                    reply=reply,
+                    model=row.model,
+                    observedAt=_utc(row.observed_at),
+                    documentGrounded=grounded,
+                    documentAnswer=answer,
+                )
+            )
         return ConversationView(
             id=conversation.id,
             title=conversation.title,
             updatedAt=_utc(rows[0].started_at if rows else conversation.created_at),
             completedTurns=total,
             historyTruncated=total > len(rows),
-            turns=[
-                ConversationTurn(
-                    id=row.id,
-                    text=row.text,
-                    reply=row.reply,
-                    model=row.model,
-                    observedAt=_utc(row.observed_at),
-                )
-                for row in reversed(rows)
-            ],
+            turns=turns,
+            documents=linked,
+            documentsUnavailable=unavailable,
         )
 
     @staticmethod
@@ -99,13 +139,36 @@ class ConversationRepository:
         return row
 
     def get(self, identifier):
-        with self.leases.session_factory() as session:
+        reader = self.documents._read if self.documents else self.leases.session_factory
+        with reader() as session:
             return self._view(session, self._conversation(session, identifier))
+
+    def set_documents(self, identifier, selection):
+        with self.leases._write() as session:
+            conversation = self._conversation(session, identifier, lock=True)
+            if selection.expectedDocumentIds is not None:
+                linked, unavailable = self.documents.home_links(session, identifier)
+                self._check_document_links(
+                    [doc.id for doc in linked], selection.expectedDocumentIds, unavailable
+                )
+            self.documents.validate_home_selection(session, selection, lock=True)
+            self.documents.replace_home_links(session, identifier, selection)
+            return self._view(session, conversation)
+
+    @staticmethod
+    def _check_document_links(current, expected, unavailable=False):
+        if unavailable or set(current) != set(expected):
+            raise DomainError(
+                "DOCUMENT_LINKS_CHANGED",
+                "The linked documents changed. Reopen the conversation and try again.",
+                409,
+            )
 
     def begin(self, turn, *, hosted_route=None):
         identifier = turn.conversationId or f"chat-{turn.requestId.hex}"
         now = datetime.now(UTC)
         key = str(turn.requestId)
+        submitted = getattr(turn, "documents", None)
         with self.leases._write() as session:
             existing = session.get(ConversationTurnRow, key)
             if turn.conversationId or existing:
@@ -125,7 +188,17 @@ class ConversationRepository:
                     raise DomainError(
                         "CHAT_REQUEST_CHANGED", "Send changed text as a new request.", 409
                     )
-                if existing.state == "completed":
+                original = None
+                if existing.state == "grounded":
+                    original = SavedDocumentAnswer.model_validate_json(existing.reply).submitted
+                if existing.state == "pending":
+                    original = existing.reply
+                    submitted = submitted.model_dump_json() if submitted else None
+                if existing.state != "failed" and original != submitted:
+                    raise DomainError(
+                        "CHAT_REQUEST_CHANGED", "Send changed attachments as a new request.", 409
+                    )
+                if existing.state in _VISIBLE:
                     return self._view(session, conversation), True
                 if existing.state == "pending" and now - _utc(existing.started_at) < _TURN_DEADLINE:
                     raise DomainError(
@@ -138,6 +211,13 @@ class ConversationRepository:
                 )
 
             view = self._view(session, conversation)
+            expected_documents = getattr(turn, "expectedDocumentIds", None)
+            if expected_documents is not None:
+                self._check_document_links(
+                    [doc.id for doc in view.documents],
+                    expected_documents,
+                    view.documentsUnavailable,
+                )
             if view.completedTurns != turn.expectedTurns:
                 raise DomainError(
                     "CHAT_HISTORY_CHANGED",
@@ -165,6 +245,7 @@ class ConversationRepository:
                     started_at=now,
                     state="pending",
                     model=hosted_route,
+                    reply=submitted.model_dump_json() if submitted else None,
                 )
             )
             return view, False
@@ -178,30 +259,48 @@ class ConversationRepository:
         model=None,
         observed_at=None,
         before_complete=None,
+        document_answer=None,
+        original_documents=(),
     ):
+        completing = reply is not None or document_answer is not None
         with self.leases._write() as session:
             conversation = self._conversation(session, conversation_id, lock=True)
             row = session.get(ConversationTurnRow, key)
             if row is None or row.conversation_id != conversation_id or row.state != "pending":
-                if reply is None:
+                if not completing:
                     return None
                 raise DomainError(
                     "CHAT_INTERRUPTED", "The original request is no longer pending.", 409
                 )
-            if reply is not None and (row.model or "").startswith("hosted://"):
+            if completing and (row.model or "").startswith("hosted://"):
                 # The capacity slot has been released and acquiring this
                 # writer may have waited behind a change of authority.
                 if model != row.model or before_complete is None or before_complete() is not True:
                     raise DomainError(
                         "CHAT_QUALIFIED_UNAVAILABLE", "The approved chat route is unavailable.", 503
                     )
-            if reply is not None and datetime.now(UTC) - _utc(row.started_at) >= _TURN_DEADLINE:
+            if completing and datetime.now(UTC) - _utc(row.started_at) >= _TURN_DEADLINE:
                 raise DomainError(
                     "CHAT_INTERRUPTED",
                     "The response deadline expired. Send again to try another response.",
                     409,
                 )
-            row.state = "completed" if reply is not None else "failed"
+            if document_answer is not None:
+                system = session.get(SystemStateRow, 1, with_for_update=True)
+                if system is None or system.emergency_stop:
+                    raise DomainError("CHAT_EMERGENCY_STOP", "Emergency stop is active.", 409)
+                linked, unavailable = self.documents.home_links(session, conversation_id)
+                self._check_document_links(
+                    [doc.id for doc in linked], original_documents, unavailable
+                )
+                self.documents.validate_home_selection(
+                    session, document_answer.selection, ready=True, lock=True
+                )
+                self.documents.replace_home_links(
+                    session, conversation_id, document_answer.selection
+                )
+                reply = document_answer.model_dump_json()
+            row.state = "grounded" if document_answer else "completed" if completing else "failed"
             row.reply, row.model, row.observed_at = reply, model or row.model, observed_at
             session.flush()
             return self._view(session, conversation) if reply is not None else None

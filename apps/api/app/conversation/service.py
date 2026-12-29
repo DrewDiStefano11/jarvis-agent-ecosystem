@@ -25,6 +25,8 @@ from app.model_providers.errors import BudgetExceededError, ModelProviderError, 
 from app.model_providers.http import is_loopback_endpoint
 from app.model_providers.ollama import OllamaProvider
 from app.model_providers.security import SECRET_KEY, redact_secrets
+from app.models.conversation import SavedDocumentAnswer
+from app.models.documents import DocumentSelection
 
 # Fixed IDs created only by services.seed and simulator.engine. User-submitted
 # titles and generated task IDs do not establish demonstration provenance.
@@ -260,7 +262,20 @@ class ConversationService:
     async def send(self, turn):
         await asyncio.to_thread(self._require_clear_stop)
         provider = self._provider()
-        view, replay = await asyncio.to_thread(self.repository.begin, turn)
+        begin = asyncio.create_task(asyncio.to_thread(self.repository.begin, turn))
+        try:
+            view, replay = await asyncio.shield(begin)
+        except asyncio.CancelledError:
+            # A disconnected client can cancel the await while SQLite is
+            # still reserving the turn. Release a reservation we created.
+            try:
+                view, replay = await begin
+            except DomainError:
+                pass
+            else:
+                if not replay:
+                    await asyncio.to_thread(self.repository.finish, str(turn.requestId), view.id)
+            raise
         if replay:
             return view
 
@@ -272,15 +287,16 @@ class ConversationService:
                     "The configured Ollama model isn't available as an installed local model. Check AI providers.",
                     503,
                 )
-            topic = operational_topic(turn.text, view.turns[-1].text if view.turns else None)
+            history = [item for item in view.turns if not item.documentGrounded]
+            topic = operational_topic(turn.text, history[-1].text if history else None)
             observed = datetime.now(UTC)
             facts = []
             if topic:
                 installed = await provider.list_models() if topic == "models" else ()
                 snapshot = await asyncio.to_thread(self._workspace_facts, installed or ())
                 observed = datetime.fromisoformat(snapshot["observed_at"])
-                if topic == "models" and view.turns:
-                    snapshot["previous_model"] = view.turns[-1].model
+                if topic == "models" and history:
+                    snapshot["previous_model"] = history[-1].model
                 facts = operational_facts(topic, snapshot, model)
                 # Task labels are untrusted workspace content. Rank only
                 # observations and use the matching server-rendered lines.
@@ -293,8 +309,8 @@ class ConversationService:
             messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
             # Classify the first turn in the prompt window using the same
             # predecessor it had when the original answer was rendered.
-            prior = view.turns[-5].text if len(view.turns) >= 5 else None
-            for previous in view.turns[-4:]:
+            prior = history[-5].text if len(history) >= 5 else None
+            for previous in history[-4:]:
                 prior_topic = operational_topic(previous.text, prior)
                 prior = previous.text
                 # Do not feed earlier workspace labels into ordinary chat.
@@ -341,6 +357,14 @@ class ConversationService:
             return _bounded_reply(reply, response.finish_reason), model, observed
 
         try:
+            if view.documentsUnavailable:
+                raise DomainError(
+                    "DOCUMENT_NOT_FOUND",
+                    "The linked documents are unavailable. Review the attachments before sending.",
+                    409,
+                )
+            if turn.documents or view.documents:
+                return await self._send_document_turn(turn, view)
             async with asyncio.timeout(85):
                 reply, model, observed = await self.state.model_router.capacity.run(
                     generate, timeout_seconds=_TIMEOUT
@@ -375,3 +399,88 @@ class ConversationService:
                     503,
                 ) from None
             raise
+
+    async def _send_document_turn(self, turn, view):
+        from app.documents.service import select_evidence
+
+        service = self.state.document_service
+        repository = service.repository
+        original = {doc.id for doc in view.documents}
+        selection = turn.documents
+        if selection is None:
+            if len(view.documents) > 6:
+                raise DomainError(
+                    "DOCUMENT_CONTEXT_LIMIT", "Choose up to six linked documents.", 422
+                )
+            selection = DocumentSelection(
+                projectId=view.documents[0].projectId,
+                documentIds=[doc.id for doc in view.documents],
+            )
+        if view.documents and view.documents[0].projectId != selection.projectId:
+            raise DomainError(
+                "DOCUMENT_CONVERSATION_SCOPE",
+                "Save the conversation's project attachment changes before sending.",
+                409,
+            )
+        identifiers = list(dict.fromkeys(selection.documentIds))
+
+        def verify():
+            with repository._read() as session:
+                linked, unavailable = repository.home_links(session, view.id)
+                self.repository._check_document_links(
+                    [doc.id for doc in linked], original, unavailable
+                )
+                repository.validate_home_selection(session, selection, ready=True)
+
+        await asyncio.to_thread(verify)
+        groups = await asyncio.to_thread(
+            repository.passages, identifiers, selection.projectId, None
+        )
+        previous = next(
+            (
+                item
+                for item in reversed(view.turns)
+                if item.documentAnswer
+                and {source.documentId for source in item.documentAnswer.evidence}
+                == set(identifiers)
+            ),
+            None,
+        )
+        previous_question = previous.text if previous else ""
+        previously_cited = set()
+        if previous:
+            for block in previous.documentAnswer.blocks:
+                for number in block.citations:
+                    source = previous.documentAnswer.evidence[number - 1]
+                    previously_cited.add((source.documentId, source.segment))
+        sources, warnings = await asyncio.to_thread(
+            select_evidence, groups, turn.text, previous_question, previously_cited
+        )
+        if {source.documentId for source in sources} != set(identifiers):
+            raise DomainError(
+                "DOCUMENT_CONTEXT_LIMIT",
+                "At least one selected file exceeds the evidence budget. Choose fewer documents.",
+                422,
+            )
+
+        async def check_access():
+            await asyncio.to_thread(verify)
+
+        blocks, model = await service.answer(
+            turn.text, sources, previous_question=previous_question, verify=check_access
+        )
+        return await asyncio.to_thread(
+            self.repository.finish,
+            str(turn.requestId),
+            view.id,
+            model=model,
+            observed_at=datetime.now(UTC),
+            document_answer=SavedDocumentAnswer(
+                selection=selection,
+                submitted=turn.documents,
+                passages=[(source.documentId, source.segment) for source in sources],
+                blocks=blocks,
+                warnings=warnings,
+            ),
+            original_documents=original,
+        )

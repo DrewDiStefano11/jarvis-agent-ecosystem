@@ -188,9 +188,16 @@ class OllamaProvider(ProviderBase):
             model=body.get("model") or model,
             compatible=False,
         )
-        if calls and (message.get("role") != "assistant" or body.get("done") is not True):
+        requires_complete = calls or (
+            request.output_schema and request.output_schema.name == "document_answer"
+        )
+        if requires_complete and (
+            not isinstance(message, dict)
+            or message.get("role") != "assistant"
+            or body.get("done") is not True
+        ):
             raise MalformedProviderResponseError(
-                "Ollama tool response is incomplete", provider=self.name, model=model
+                "Ollama structured response is incomplete", provider=self.name, model=model
             )
         if not isinstance(content, str) or (not content and not calls):
             raise MalformedProviderResponseError(

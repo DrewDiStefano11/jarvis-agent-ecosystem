@@ -69,3 +69,38 @@ it('does not retry, disclose diagnostics or fall back after a hosted refusal', a
   expect(post).not.toHaveBeenCalled()
   expect(result.current.selected).toBeNull()
 })
+
+it('keeps staged documents through background sync and sends only local references', async () => {
+  const { result, rerender } = renderHook(({ revision }) => useConversationState(revision, 'jarvis'),
+    { initialProps: { revision: 1 } })
+  const document = {
+    id: 'fixture-document', name: 'report.txt', projectId: null, format: 'txt' as const,
+    mediaType: 'text/plain', size: 128, status: 'ready' as const, issue: null, segments: 1,
+    createdAt: completed.updatedAt,
+  }
+  act(() => result.current.documents.add(document))
+  rerender({ revision: 2 })
+  expect(result.current.documents.visible).toEqual([document])
+  await act(async () => { expect(await result.current.send('Summarize', choice)).toBe(false) })
+  expect(request).not.toHaveBeenCalled()
+
+  const thread = { ...completed, documents: [document] }
+  vi.mocked(request).mockResolvedValue(thread)
+  await act(async () => { expect(await result.current.send('Summarize')).toBe(true) })
+  const [path, init] = vi.mocked(request).mock.calls[0]!
+  expect(path).toBe('/api/conversations/turns')
+  expect(JSON.parse(String(init?.body)).documents).toEqual({ projectId: null, documentIds: [document.id] })
+
+  act(() => result.current.clear())
+  expect(result.current.documents.visible).toEqual([])
+  await act(async () => { await result.current.open(thread.id) })
+  expect(result.current.documents.visible).toEqual([document])
+
+  act(() => result.current.documents.remove(document.id))
+  expect(result.current.documents.visible).toEqual([])
+  vi.mocked(request).mockResolvedValue({ ...thread, documents: [] })
+  await act(async () => { expect(await result.current.saveDocuments()).toBe(true) })
+  expect(vi.mocked(request).mock.calls.find(([, options]) => options?.method === 'PUT')?.[0])
+    .toBe('/api/conversations/chat-hosted/documents')
+  expect(result.current.documents.visible).toEqual([])
+})

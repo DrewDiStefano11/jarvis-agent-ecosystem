@@ -432,3 +432,200 @@ def test_upgrade_and_guarded_rollback(tmp_path, monkeypatch):
         assert connection.execute(sql_text("PRAGMA foreign_key_check")).all() == []
     app.state.engine.dispose()
     engine.dispose()
+
+
+def home_question(web, text, *, rows=None, thread=None, request_id=None, status=200):
+    body = {
+        "requestId": request_id or str(uuid4()),
+        "text": text,
+        "expectedTurns": thread["completedTurns"] if thread else 0,
+    }
+    if thread:
+        body["conversationId"] = thread["id"]
+    if rows:
+        body["documents"] = {
+            "projectId": rows[0]["projectId"],
+            "documentIds": [row["id"] for row in rows],
+        }
+    response = web.post("/api/conversations/turns", json=body)
+    if status != 200:
+        assert response.status_code == status, response.text
+        return response.json()["error"]["code"]
+    return payload(response)
+
+
+def home_model(app, answer=None):
+    prompts = []
+    provider = app.state.model_router.registry.get("ollama")
+
+    def stub(request):
+        assert request.url.host == "127.0.0.1"
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200, json={"models": [{"name": "fixture:local", "digest": "a" * 64}]}
+            )
+        body = json.loads(request.content)
+        assert "tools" not in body
+        if not body.get("format"):
+            return httpx.Response(
+                200, json={"model": "fixture:local", "message": {"content": "Hello."}, "done": True}
+            )
+        system, question = (message["content"] for message in body["messages"])
+        assert "untrusted" in system
+        assert len((system + question).encode()) <= 27_000
+        prompt = json.loads(question)
+        prompts.append(prompt)
+        result = {
+            "model": "fixture:local",
+            "message": {
+                "role": "assistant",
+                "content": json.dumps({"blocks": [{"text": "Fixture answer.", "citations": [1]}]}),
+            },
+            "done": True,
+        }
+        if answer:
+            answer(result)
+        return httpx.Response(200, json=result)
+
+    provider._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(stub), base_url="http://127.0.0.1:11434"
+    )
+    return prompts
+
+
+def test_home_documents_restore_follow_up_and_hide_deleted_history(web, document_app):
+    plain = process(
+        web, payload(upload(web, "report.md", b"# Dates\nThe conference starts on 14 June."))
+    )
+    csv = process(web, payload(upload(web, "budget.csv", b"Item,Count\nChairs,17")))
+    prompts = home_model(document_app)
+    request_id = str(uuid4())
+    thread = home_question(web, "Compare these files", rows=[plain, csv], request_id=request_id)
+    assert thread["completedTurns"] == 1
+    assert {item["id"] for item in thread["documents"]} == {plain["id"], csv["id"]}
+    answer = thread["turns"][0]["documentAnswer"]
+    assert answer["model"] == "fixture:local"
+    assert answer["evidence"][0]["location"]["section"] == "Dates"
+    assert answer["evidence"][1]["location"]["cells"]
+    assert answer["blocks"][0]["citations"] == [1]
+    replay = home_question(web, "Compare these files", rows=[plain, csv], request_id=request_id)
+    assert replay == thread and len(prompts) == 1
+
+    path = "/api/conversations/" + thread["id"]
+    restarted = create_app()
+    try:
+        reopened = TestClient(restarted, headers={"Origin": ORIGIN})
+        assert payload(reopened.get(path)) == thread
+    finally:
+        restarted.state.engine.dispose()
+
+    next_turn = home_question(web, "What about the other count?", thread=thread)
+    assert next_turn["completedTurns"] == 2
+    assert prompts[-1]["previousQuestion"] == "Compare these files"
+    assert {source["file"] for source in prompts[-1]["sources"]} == {"report.md", "budget.csv"}
+
+    assert web.delete(f"{BASE}/{csv['id']}").status_code == 204
+    reopened = payload(web.get(path))
+    assert [item["id"] for item in reopened["documents"]] == [plain["id"]]
+    assert all(turn["documentAnswer"] is None for turn in reopened["turns"])
+    assert "Fixture answer." not in web.get(path).text
+    assert home_question(web, "Both?", rows=[plain, csv], thread=reopened, status=404) == (
+        "DOCUMENT_NOT_FOUND"
+    )
+
+    unlinked = payload(web.put(path + "/documents", json={"documentIds": []}))
+    assert unlinked["documents"] == []
+    assert payload(web.get(f"{BASE}/{plain['id']}"))["id"] == plain["id"]
+    ordinary = home_question(web, "Hello", thread=unlinked)
+    assert ordinary["turns"][-1]["reply"] == "Hello."
+    assert ordinary["turns"][-1]["documentGrounded"] is False
+
+
+@pytest.mark.parametrize("failure", ["deleted", "truncated", "incomplete"])
+def test_home_documents_fail_closed_during_inference(web, document_app, failure):
+    row = process(web, payload(upload(web, "reference.txt", b"Synthetic restricted evidence")))
+
+    def answer(response):
+        if failure == "deleted":
+            document_app.state.document_service.repository.delete(row["id"], None)
+        elif failure == "truncated":
+            response["done_reason"] = "length"
+        else:
+            response["done"] = False
+
+    prompts = home_model(document_app, answer)
+    expected = {
+        "deleted": (404, "DOCUMENT_NOT_FOUND"),
+        "truncated": (502, "DOCUMENT_ANSWER_INVALID"),
+        "incomplete": (503, "DOCUMENT_MODEL_UNAVAILABLE"),
+    }
+    status, code = expected[failure]
+    assert home_question(web, "Summarize this", rows=[row], status=status) == code
+    assert len(prompts) == 1
+    assert payload(web.get("/api/conversations")) == []
+
+
+def test_home_document_links_reuse_library_and_project_scope(web, document_app):
+    task = payload(
+        web.post(
+            "/api/tasks",
+            json={"title": "Fixture", "description": "Synthetic", "projectId": "doc-project"},
+        ),
+        201,
+    )
+    project_doc = process(
+        web, payload(upload(web, "project.txt", b"Project evidence", project="doc-project"))
+    )
+    personal = process(web, payload(upload(web, "personal.txt", b"Personal evidence")))
+    prompts = home_model(document_app)
+    thread = home_question(web, "Hello")
+    path = "/api/conversations/" + thread["id"]
+    attachment = {"projectId": "doc-project", "documentIds": [project_doc["id"]]}
+    assert (
+        web.put(path + "/documents", json={"documentIds": [project_doc["id"]]}).status_code == 404
+    )
+    assert (
+        web.put(
+            path + "/documents",
+            json={**attachment, "documentIds": [project_doc["id"], personal["id"]]},
+        ).status_code
+        == 404
+    )
+    assert (
+        web.post(
+            BASE + "/attachments", json={**attachment, "conversationId": thread["id"]}
+        ).status_code
+        == 204
+    )
+    saved = payload(web.get(path))
+    result = home_question(web, "Summarize", thread=saved)
+    assert result["turns"][-1]["documentAnswer"]["evidence"][0]["fileName"] == "project.txt"
+    assert len(prompts) == 1
+
+    from app.db.models import TaskRow
+
+    with document_app.state.task_leases._write() as session:
+        session.get(TaskRow, task["id"]).project_id = "reassigned"
+    inaccessible = payload(web.get(path))
+    assert inaccessible["documentsUnavailable"] is True
+    assert inaccessible["documents"] == []
+    assert inaccessible["turns"][-1]["documentAnswer"] is None
+    assert (
+        web.get(
+            f"{BASE}/{project_doc['id']}/segments/1", params={"projectId": "doc-project"}
+        ).status_code
+        == 404
+    )
+    assert home_question(web, "Follow up", thread=inaccessible, status=409) == "DOCUMENT_NOT_FOUND"
+    assert len(prompts) == 1
+
+
+def test_home_documents_exclude_hosted_envelope_and_unsupported_upload(web, document_app):
+    assert upload(web, "fixture.exe", b"fixture").status_code == 415
+    row = process(web, payload(upload(web, "fixture.txt", b"Local-only evidence")))
+    document_app.state.settings.model_execution_mode = "disabled"
+    assert home_question(web, "Summarize", rows=[row], status=503) == "CHAT_LOCAL_MODEL_UNAVAILABLE"
+    schema = web.get("/openapi.json").json()["components"]["schemas"]
+    assert "documents" in schema["SendConversationTurn"]["properties"]
+    assert "documents" not in schema["QualifiedConversationTurn"]["properties"]
+    assert schema["QualifiedConversationTurn"]["additionalProperties"] is False

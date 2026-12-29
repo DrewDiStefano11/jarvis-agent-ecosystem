@@ -144,8 +144,8 @@ class DocumentRepository:
             raise DomainError("DOCUMENT_PROJECT_NOT_FOUND", "This project is unavailable.", 404)
 
     @staticmethod
-    def _check_conversation(session, conversation_id, project_id):
-        if session.get(ConversationRow, conversation_id) is None:
+    def _check_conversation(session, conversation_id, project_id, *, lock=False):
+        if session.get(ConversationRow, conversation_id, with_for_update=lock) is None:
             raise DomainError(
                 "DOCUMENT_CONVERSATION_NOT_FOUND", "This conversation is unavailable.", 404
             )
@@ -217,6 +217,7 @@ class DocumentRepository:
 
     def list(self, project_id, query, format, conversation_id, offset):
         with self._read() as session:
+            self._check_project(session, project_id)
             statement = select(DocumentRow).where(DocumentRow.scope == (project_id or ""))
             if conversation_id:
                 self._check_conversation(session, conversation_id, project_id)
@@ -249,16 +250,19 @@ class DocumentRepository:
             )
 
     def read(self, identifier, project_id):
-        with self.leases.session_factory() as session:
+        with self._read() as session:
+            self._check_project(session, project_id)
             return snapshot(self._get(session, identifier, project_id), self.clock())
 
     def original(self, identifier, project_id):
         with self._read() as session:
+            self._check_project(session, project_id)
             row = self._get(session, identifier, project_id)
             return row.name, session.get(DocumentBlobRow, row.digest).content
 
     def segment(self, identifier, project_id, segment_index):
         with self._read() as session:
+            self._check_project(session, project_id)
             row = self._get(session, identifier, project_id)
             segment = session.get(DocumentSegmentRow, (row.id, segment_index))
             if segment is None:
@@ -267,6 +271,7 @@ class DocumentRepository:
 
     def claim(self, identifier, project_id):
         with self.leases._write() as session:
+            self._check_project(session, project_id)
             row = self._get(session, identifier, project_id)
             now = self.clock()
             current = snapshot(row, now)
@@ -297,6 +302,7 @@ class DocumentRepository:
 
     def finish(self, identifier, project_id, claim, segments, issue):
         with self.leases._write() as session:
+            self._check_project(session, project_id)
             row = self._get(session, identifier, project_id)
             now = self.clock()
             if row.claim != claim or aware(row.expires_at) <= now:
@@ -325,6 +331,7 @@ class DocumentRepository:
     def passages(self, identifiers, project_id, conversation_id):
         # Use one scope-checked read transaction for every selected document.
         with self._read() as session:
+            self._check_project(session, project_id)
             if conversation_id:
                 self._check_conversation(session, conversation_id, project_id)
             groups = []
@@ -343,9 +350,83 @@ class DocumentRepository:
                 groups.append((document, [evidence(row, segment) for segment in segments]))
             return groups
 
+    def home_links(self, session, conversation_id):
+        rows = session.scalars(
+            select(DocumentRow)
+            .join(ConversationDocumentRow)
+            .where(ConversationDocumentRow.conversation_id == conversation_id)
+            .order_by(DocumentRow.created_at, DocumentRow.id)
+        ).all()
+        if len({row.scope for row in rows}) > 1:
+            return [], True
+        try:
+            if rows:
+                self._check_project(session, rows[0].scope or None)
+        except DomainError:
+            return [], True
+        now = self.clock()
+        return [snapshot(row, now) for row in rows], False
+
+    def validate_home_selection(self, session, selection, *, ready=False, lock=False):
+        self._check_project(session, selection.projectId if selection.documentIds else None)
+        for identifier in dict.fromkeys(selection.documentIds):
+            if lock:
+                session.get(DocumentRow, str(identifier), with_for_update=True)
+            row = self._get(session, identifier, selection.projectId)
+            if ready and row.status not in {"ready", "partial"}:
+                raise DomainError(
+                    "DOCUMENT_NOT_READY", f"{row.name} must finish processing first.", 409
+                )
+
+    def replace_home_links(self, session, conversation_id, selection):
+        previous = {
+            row.document_id: row
+            for row in session.scalars(
+                select(ConversationDocumentRow).filter_by(conversation_id=conversation_id)
+            )
+        }
+        identifiers = {str(identifier) for identifier in selection.documentIds}
+        if previous.keys() == identifiers:
+            return
+        for identifier in previous.keys() - identifiers:
+            session.delete(previous[identifier])
+        for identifier in identifiers - previous.keys():
+            session.add(
+                ConversationDocumentRow(conversation_id=conversation_id, document_id=identifier)
+            )
+        self._event(session, "associated")
+        session.flush()
+
+    def home_evidence(self, session, saved, linked):
+        by_id = {document.id: document for document in linked}
+        if any(
+            identifier not in by_id or by_id[identifier].projectId != saved.selection.projectId
+            for identifier in saved.selection.documentIds
+        ):
+            return None
+        sources = []
+        for identifier, index in saved.passages:
+            if identifier not in by_id or identifier not in saved.selection.documentIds:
+                return None
+            segment = session.get(DocumentSegmentRow, (str(identifier), index))
+            if segment is None:
+                return None
+            document = by_id[identifier]
+            sources.append(
+                Evidence(
+                    documentId=document.id,
+                    fileName=document.name,
+                    segment=index,
+                    location=Location.model_validate(segment.location),
+                    text=segment.text,
+                )
+            )
+        return sources
+
     def associate(self, identifiers, project_id, conversation_id):
         with self.leases._write() as session:
-            self._check_conversation(session, conversation_id, project_id)
+            self._check_project(session, project_id)
+            self._check_conversation(session, conversation_id, project_id, lock=True)
             changed = False
             for identifier in dict.fromkeys(identifiers):
                 row = self._get(session, identifier, project_id)

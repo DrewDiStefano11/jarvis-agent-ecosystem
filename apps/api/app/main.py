@@ -1120,6 +1120,7 @@ def create_app(
         app.state.document_service = DocumentService(
             DocumentRepository(task_leases), app.state.conversation_service
         )
+        app.state.conversation_service.repository.documents = app.state.document_service.repository
         app.include_router(document_router)
 
     @app.get("/api/system/status", response_model=TypedApiResponse[SystemStatus])
