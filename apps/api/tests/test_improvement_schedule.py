@@ -370,6 +370,22 @@ def test_api_lifecycle_default_has_no_scheduler_task(schedule_app):
     assert not app.state.improvement_scheduler.policy.enabled
 
 
+def test_denied_schedule_read_never_measures_private_policy_sources(schedule_app, monkeypatch):
+    from app.core.errors import DomainError
+    from app.self_improvement import schedule
+
+    _, actor, scheduler, *_ = schedule_app
+
+    def unreadable(_):
+        raise OSError("unavailable policy source")
+
+    monkeypatch.setattr(schedule, "policy_digest", unreadable)
+    with pytest.raises(DomainError) as denied:
+        scheduler.status(actor.actor_id)
+    assert denied.value.code == "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED"
+    assert denied.value.status_code == 403
+
+
 @pytest.mark.asyncio
 async def test_schedule_status_requires_explicit_read_grant(schedule_app):
     from fastapi.testclient import TestClient
@@ -796,6 +812,10 @@ async def test_settled_draft_retains_scope_and_obeys_separate_review_capacity(
         total, scopes = backlog.active_scopes_in_session(session)
         assert total == len(scopes) == 1
         assert backlog.draft_aware_capacity(session) == (0, 1)
+        capacity = scheduler.admission_capacity(session)
+        assert capacity.work_slots_used == (0 if draft_limit else 1)
+        assert capacity.drafts_pending_review == (1 if draft_limit else None)
+        assert capacity.blocker == {0: "work_limit", 1: "draft_limit", 2: None}[draft_limit]
     next_result = await scheduler.tick(now + timedelta(seconds=1))
     assert (next_result.task_id != first.task_id) == (draft_limit == 2)
     assert len(backlog.entries()) == (2 if draft_limit == 2 else 1)
@@ -963,20 +983,9 @@ async def test_retryable_failed_work_keeps_refill_waiting(schedule_app):
     assert len(scheduler.backlog.backlog.entries()) == 1
 
 
-@pytest.mark.asyncio
-async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
-    import httpx
-    from sqlalchemy import select
-
-    from app.db.models import AuditEventRow, OutboxEventRow
+def allow_schedule_read(app, actor):
     from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
 
-    app, actor, scheduler, _, _ = configure_refill(schedule_app)
-    app.state.improvement_scheduler = scheduler
-    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
-    first = await scheduler.tick(now)
-    finish_scheduled_task(app, first.task_id)
-    second = await scheduler.tick(now + timedelta(seconds=1))
     permission = app.state.identity_service.create_definition(
         "permission",
         CreatePermissionRequest(
@@ -995,6 +1004,102 @@ async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
             resource_id="improvement_schedule",
         ),
     )
+    return permission.id
+
+
+@pytest.mark.asyncio
+async def test_schedule_status_cannot_disclose_a_refill_after_read_revocation(
+    schedule_app, monkeypatch
+):
+    import asyncio
+
+    from app.core.errors import DomainError
+    from app.models.identity import AssignPermissionRequest
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    permission_id = allow_schedule_read(app, actor)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    identity = scheduler.identity
+    check = identity.check_resource_access
+    loop = asyncio.get_running_loop()
+    written = []
+
+    def concurrent(*args, **kwargs):
+        decision = check(*args, **kwargs)
+        if args[3] == "read_improvement":
+            assert decision.allowed
+            monkeypatch.setattr(identity, "check_resource_access", check)
+            identity.assign_permission(
+                actor.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permission_id,
+                    effect="deny",
+                    resource_type="administrative_function",
+                    resource_id="improvement_schedule",
+                ),
+            )
+            refill = asyncio.run_coroutine_threadsafe(
+                scheduler.tick(now + timedelta(seconds=1)), loop
+            )
+            written.append(refill.result(timeout=30))
+        return decision
+
+    monkeypatch.setattr(identity, "check_resource_access", concurrent)
+    earlier = await asyncio.to_thread(scheduler.status, actor.actor_id)
+    assert len(written) == 1 and written[0].task_id != first.task_id
+    assert not earlier.refills and earlier.admission_capacity.work_slots_used == 0
+    with pytest.raises(DomainError) as denied:
+        scheduler.status(actor.actor_id)
+    assert denied.value.code == "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED"
+
+
+@pytest.mark.asyncio
+async def test_status_uses_one_snapshot_during_concurrent_refill(schedule_app, monkeypatch):
+    import asyncio
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    allow_schedule_read(app, actor)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    measure = scheduler.admission_capacity
+    loop = asyncio.get_running_loop()
+    written = []
+
+    def concurrent_refill(session):
+        capacity = measure(session)
+        monkeypatch.setattr(scheduler, "admission_capacity", measure)
+        # The writer commits a real refill between the two halves of status.
+        refill = asyncio.run_coroutine_threadsafe(scheduler.tick(now + timedelta(seconds=1)), loop)
+        written.append(refill.result(timeout=30))
+        return capacity
+
+    monkeypatch.setattr(scheduler, "admission_capacity", concurrent_refill)
+    earlier = await asyncio.to_thread(scheduler.status, actor.actor_id)
+    assert len(written) == 1 and written[0].task_id != first.task_id
+    assert earlier.admission_capacity.work_slots_used == 0
+    assert not earlier.refills and earlier.pending_refill is None
+    later = scheduler.status(actor.actor_id)
+    assert later.admission_capacity.work_slots_used == 1
+    assert later.refills[0].selection.entry.task_id == written[0].task_id
+
+
+@pytest.mark.asyncio
+async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
+    import httpx
+    from sqlalchemy import select
+
+    from app.db.models import AuditEventRow, OutboxEventRow
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    app.state.improvement_scheduler = scheduler
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    second = await scheduler.tick(now + timedelta(seconds=1))
+    allow_schedule_read(app, actor)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as client:
@@ -1006,7 +1111,23 @@ async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
         assert data["result"] == first.model_dump(mode="json")
         assert data["maximum_admissions_per_cycle"] == 2
         assert data["maximum_active_tasks"] == 1
+        assert data["admission_capacity"] == {
+            "work_slots_used": 1,
+            "drafts_pending_review": None,
+            "blocker": "work_limit",
+        }
         assert data["refills"][0]["selection"]["entry"]["task_id"] == second.task_id
+        finish_scheduled_task(app, second.task_id)
+        later = await client.get(
+            "/api/self-improvement/schedule", headers={"X-Jarvis-Actor-Id": actor.actor_id}
+        )
+        after = later.json()["data"]
+        assert after["admission_capacity"] == {
+            "work_slots_used": 0,
+            "drafts_pending_review": None,
+            "blocker": None,
+        }
+        assert after["result"] == data["result"] and after["refills"] == data["refills"]
         tasks = (await client.get("/api/tasks")).json()["data"]
         assert {first.task_id, second.task_id} <= {task["id"] for task in tasks}
     with app.state.repository.session_factory() as session:

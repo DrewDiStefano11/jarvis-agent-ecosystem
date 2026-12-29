@@ -146,7 +146,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
     ? pending
     : typeof question === 'object'
       ? scoped.filter(item => item.id.toLowerCase() === question.search ||
-        item.title.toLowerCase().replaceAll('’', "'").includes(question.search) ||
+        taskLabel(item.title).toLowerCase().replaceAll('’', "'").includes(question.search) ||
         (item.assignedAgentIds ?? []).some(id => matchingAgentIds.has(id)) ||
         (Boolean(item.assignedManagerId) && matchingAgentIds.has(item.assignedManagerId!)))
       : question === 'completed' ? completions : scoped.filter(item => matchesQuestion(item, question))

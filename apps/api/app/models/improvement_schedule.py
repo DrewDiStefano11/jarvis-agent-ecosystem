@@ -138,6 +138,14 @@ class ImprovementScheduleRefill(ImprovementScheduleRefillIntent):
     selection: ImprovementBacklogSelection
 
 
+class ImprovementAdmissionCapacity(Contract):
+    """Current work limits for the authorized status read, independent of cycle history."""
+
+    work_slots_used: int = Field(ge=0, strict=True)
+    drafts_pending_review: int | None = Field(ge=0, strict=True)
+    blocker: Literal["work_limit", "draft_limit"] | None
+
+
 class ImprovementScheduleStatus(Contract):
     enabled: bool
     auto_admit: bool
@@ -151,3 +159,4 @@ class ImprovementScheduleStatus(Contract):
     maximum_review_pending_drafts: int = Field(default=0, ge=0, le=8, strict=True)
     refills: tuple[ImprovementScheduleRefill, ...] = Field(default=(), max_length=32)
     pending_refill: ImprovementScheduleRefillIntent | None = None
+    admission_capacity: ImprovementAdmissionCapacity | None = None

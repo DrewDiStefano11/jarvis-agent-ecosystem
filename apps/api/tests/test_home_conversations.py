@@ -920,13 +920,27 @@ def test_missing_worker_measurement_is_unknown(home_app, missing):
         "Create risk-based review",
         "Fix disk-space monitoring",
         "Explain basic algebra",
+        "Expand Slovakia regional pilot",
+        "Summarize boroughs_2026 metrics",
+        "Track weighs_tonnes schema",
+        "Migrate logsk_events table",
+        "Audit non-sk-route fallback",
     ],
 )
 def test_ordinary_task_labels_are_visible(title):
     from app.conversation.service import _task_label
 
     assert _task_label(title) == title
-    assert _task_label("Replace sk-EXAMPLE") == "[title withheld]"
+    for sensitive in (
+        "Replace sk-EXAMPLE",
+        "OPENAI_KEY=sk-EXAMPLE",
+        "Rotate ghp_EXAMPLE",
+        "Rotate github_pat_EXAMPLE",
+        "Revoke AKIAIOSFODNN7EXAMPLE",
+        "Revoke AIzaSyEXAMPLE",
+        "Revoke gsk_EXAMPLE",
+    ):
+        assert _task_label(sensitive) == "[title withheld]"
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,7 @@
     "tests/test_standing_local_review.py",
     "tests/test_routine_integration.py",
     "tests/test_routine_merge_authority.py",
+    "tests/test_rule_observation.py",
     "tests/test_agent_runtime_idempotency.py",
     "tests/test_agent_runtime_ledger.py",
     "tests/test_agent_runtime_lineage_pagination.py",

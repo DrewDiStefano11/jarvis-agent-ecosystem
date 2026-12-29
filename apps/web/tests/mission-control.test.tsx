@@ -20,6 +20,33 @@ const healthySystem = {
 } as unknown as SystemStatus
 let store: ReturnType<typeof useAppStore>
 function renderShell() { return render(<MemoryRouter initialEntries={["/mission-control"]}><App/></MemoryRouter>) }
+test.each([
+  [false, true, false, false],
+  [true, false, true, true],
+  [false, false, true, false],
+] as const)('configuration_boundary separates execution state and provider configuration (%s/%s/%s/%s)', (databaseHealthy, schemaCurrent, enabled, providerReady) => {
+  store.system = {
+    ...healthySystem, databaseHealthy, schemaCurrent,
+    autonomousWorker: { ...healthySystem.autonomousWorker!, enabled, providerReady, status: enabled ? 'degraded' : 'disabled' },
+  }
+  renderShell()
+  const local = screen.getByText('Local execution').parentElement!
+  expect(local).toHaveTextContent(enabled ? 'Unknown' : 'Disabled')
+  expect(local).toHaveTextContent(providerReady ? 'Provider configured' : 'Provider not configured')
+  expect(local).not.toHaveTextContent('Provider unavailable')
+})
+
+test.each([true, false])('event delivery requires an actual database reading (%s)', databaseHealthy => {
+  store.system = { ...healthySystem, databaseHealthy }
+  renderShell()
+  expect(screen.getByText('Event delivery').nextElementSibling).toHaveTextContent(
+    databaseHealthy ? /clear/i : /unavailable/i,
+  )
+  if (!databaseHealthy) {
+    expect(screen.queryByText('No system blockers reported')).not.toBeInTheDocument()
+  }
+})
+
 test('new task works in place and preserves a draft after closing', async () => {
   renderShell()
   await userEvent.click(screen.getByRole('button', { name: 'New task' }))
