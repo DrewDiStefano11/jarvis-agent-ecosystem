@@ -21,6 +21,7 @@ from app.routine_merge_authority import (
     MergeAppPins,
     OwnerAcceptance,
     PreparedCheck,
+    RuleRecheck,
     check_payload,
     owner_acceptance_check,
     verify_canary_check_acceptance,
@@ -192,11 +193,14 @@ def _prepared(
         else digest(approval.model_dump(mode="json", exclude={"signature"}))
     )
 
-    def check_authority():
+    def require_active():
         if binding is not None:
             require(
                 callable(revoked) and revoked(binding) is False, "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
             )
+
+    def check_authority():
+        require_active()
         if final_guard is not None:
             require_guard(final_guard, "ROUTINE_AUTHORITY_CHANGED")
 
@@ -221,6 +225,7 @@ def _prepared(
         refresh,
         check_authority,
         check_clocks,
+        require_active,
     )
 
 
@@ -731,14 +736,21 @@ def reconcile_canary_independent_review_check(
 ):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
 
-    def current():
-        require(callable(installation_guard) and installation_guard() is None)
+    def veto():
         require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
 
-    return _reconcile_review_check(reader, pins, subject, review_id, check_id, current)
+    def current():
+        require(callable(installation_guard) and installation_guard() is None)
+        veto()
+
+    return _reconcile_review_check(
+        reader, pins, subject, review_id, check_id, current, final_veto=veto
+    )
 
 
-def _reconcile_review_check(reader, pins, subject, review_id, check_id, installation_guard):
+def _reconcile_review_check(
+    reader, pins, subject, review_id, check_id, installation_guard, *, final_veto=None
+):
     require(callable(installation_guard) and installation_guard() is None)
     app = reader.target.reviewer_app
     require(
@@ -794,7 +806,7 @@ def _reconcile_review_check(reader, pins, subject, review_id, check_id, installa
 
     for check in eligible:
         reader.invalidate_independent_review_check(
-            check["id"], app.app_id, assert_withdrawn, expected=expected
+            check["id"], app.app_id, assert_withdrawn, expected=expected, final_veto=final_veto
         )
     return True
 
@@ -1051,12 +1063,16 @@ class RoutineIntegrator:
         guards = []
 
         def check_guards(local=None):
-            # Finish all potentially blocking revocation reads before the
-            # final local check. Then recheck every clock without more I/O.
-            clocks = [guard() for guard in guards]
+            # A protected claim may wait after policy readback. Recheck
+            # all pinned withdrawals after that wait, then only clocks.
+            checks = [guard() for guard in guards]
             if local is not None:
-                require(callable(local) and local() is None, "ROUTINE_AUTHORITY_CHANGED")
-            for clock in clocks:
+                require_guard(local, "ROUTINE_AUTHORITY_CHANGED")
+            for check in checks:
+                if type(check) is RuleRecheck:
+                    require_guard(check.require_active, "ROUTINE_DESTINATION_UNVERIFIED")
+            for check in checks:
+                clock = check.clocks if type(check) is RuleRecheck else check
                 if clock is not None:
                     require(callable(clock) and clock() is None, "ROUTINE_AUTHORITY_CHANGED")
 

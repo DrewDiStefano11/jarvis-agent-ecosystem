@@ -392,8 +392,10 @@ class GitHubReader:
             if original is not None:
                 # The last remote evidence and local authority reads may
                 # outlive the App enrollment. This synchronous issuer veto
-                # must be local and bounded. Only clock checks follow it.
+                # and the pinned withdrawal vetoes must be local and bounded.
                 self._check_issuer(expected_app_id, check_name)
+                require_guard(original.require_active, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+                require_guard(value.require_active, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             return value
 
@@ -432,16 +434,16 @@ class GitHubReader:
         )
 
     def invalidate_independent_review_check(
-        self, identifier, expected_app_id, before_send, *, expected
+        self, identifier, expected_app_id, before_send, *, expected, final_veto=None
     ):
         from app.routine_merge_authority import REVIEW_CHECK
 
         self._invalidate_protected_check(
-            identifier, expected_app_id, before_send, REVIEW_CHECK, expected
+            identifier, expected_app_id, before_send, REVIEW_CHECK, expected, final_veto=final_veto
         )
 
     def _invalidate_protected_check(
-        self, identifier, expected_app_id, before_send, check_name, expected
+        self, identifier, expected_app_id, before_send, check_name, expected, *, final_veto=None
     ):
         from app.routine_merge_authority import REVIEW_CHECK
 
@@ -493,6 +495,8 @@ class GitHubReader:
             # Recheck local enrollment after any resulting remote waits.
             require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             self._check_issuer(expected_app_id, check_name)
+            if final_veto is not None:
+                require_guard(final_veto, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
 
         self._request(
             "PATCH",

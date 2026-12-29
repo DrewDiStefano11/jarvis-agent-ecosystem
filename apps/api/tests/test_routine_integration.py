@@ -175,7 +175,7 @@ def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault, mo
     repo.bot_reviews[0]["state"] = "DISMISSED"
     from app.routine_integration import reconcile_canary_independent_review_check
 
-    def invalidate(identifier, app_id, before_send, *, expected):
+    def invalidate(identifier, app_id, before_send, *, expected, final_veto):
         original = repo.reviews
 
         def final_read(number):
@@ -301,7 +301,7 @@ def test_independent_review_withdraws_bound_duplicates_and_cannot_republish(repo
     repo.check_runs = [check, duplicate, unrelated]
     attempts = []
 
-    def invalidate(identifier, app_id, before_send, *, expected):
+    def invalidate(identifier, app_id, before_send, *, expected, final_veto):
         before_send()
         assert app_id == app.app_id
         assert expected == payload
@@ -343,7 +343,7 @@ def test_independent_review_withdraws_when_the_original_pr_subject_becomes_ineli
     repo.check_runs = [dict(payload, id=630, app={"id": app.app_id})]
     attempts = []
 
-    def invalidate(identifier, app_id, before_send, *, expected):
+    def invalidate(identifier, app_id, before_send, *, expected, final_veto):
         before_send()
         assert expected == payload
         attempts.append((identifier, app_id))
@@ -399,7 +399,7 @@ def test_review_decisions_follow_submission_time_instead_of_id(repo, order):
     repo.check_runs = [dict(payload, id=631, app={"id": app.app_id})]
     calls = []
 
-    def invalidate(identifier, app_id, before_send, *, expected):
+    def invalidate(identifier, app_id, before_send, *, expected, final_veto):
         before_send()
         calls.append(identifier)
 
@@ -2312,12 +2312,11 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
             return {**result, "after_sha": "f" * 40}
         return result
 
+    inspected = []
+
     def get_candidate(path):
-        result = get(path)
-        if path == f"/git/commits/{TRIAL}" and fault == "wrong_parents":
-            return {**result, "parents": [{"sha": HEAD}, {"sha": BASE}]}
-        if path == f"/git/commits/{TRIAL}" and fault == "wrong_tree":
-            return {**result, "tree": {"sha": T0}}
+        if path.startswith("/git/commits/"):
+            inspected.append(path)
         if path == "/git/commits/" + "e" * 40:
             return {
                 "sha": "e" * 40,
@@ -2327,9 +2326,14 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
         if path == "/git/commits/" + "f" * 40:
             return {
                 "sha": "f" * 40,
-                "parents": [{"sha": BASE}, {"sha": "f" * 40}],
+                "parents": [{"sha": BASE}, {"sha": HEAD}],
                 "tree": {"sha": T0},
             }
+        result = get(path)
+        if path == f"/git/commits/{TRIAL}" and fault == "wrong_parents":
+            return {**result, "parents": [{"sha": HEAD}, {"sha": BASE}]}
+        if path == f"/git/commits/{TRIAL}" and fault == "wrong_tree":
+            return {**result, "tree": {"sha": T0}}
         return result
 
     repo.ruleset = repo.canary_reader.ruleset = ruleset
@@ -2339,7 +2343,9 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
 
     witness = _signed_exchange(
         repo,
-        original_get(denial_path),
+        get(denial_path)
+        if fault in {"mismatched_after_sha", "unrelated_denial"}
+        else original_get(denial_path),
         name="canary",
         pr=2,
         **(
@@ -2358,6 +2364,8 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
         with pytest.raises(DomainError) as refused:
             certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
         assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+        if fault in {"mismatched_after_sha", "unrelated_denial"}:
+            assert "/git/commits/" + get(denial_path)["after_sha"] in inspected
         return
     certified = certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
     assert certified.observed.destination_ruleset_id == 43
@@ -2521,12 +2529,12 @@ def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/h
         ],
     )
 
-    def get(path):
+    def get(path, **kwargs):
         if path == "/rulesets/rule-suites/9":
             return denial
         if path == "/branches/codex%2Ffuture":
             return {"commit": {"sha": BASE}}
-        return original(path)
+        return original(path, **kwargs)
 
     repo._get = get
     repo.witness = _signed_exchange(repo, denial)
@@ -2672,6 +2680,8 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         "revoked_during_read",
         "expired_during_read",
         "revoked_after_read",
+        "withdrawn_during_ready",
+        "withdrawn_during_merge",
         "canary_only",
         "ruleset_updated",
     ],
@@ -2729,7 +2739,14 @@ def test_omitted_production_parameters_reach_strict_only_with_live_proof(
                 )
             else:
                 proof = record
-    if fault in {"hidden", "revoked_during_read", "expired_during_read", "revoked_after_read"}:
+    if fault in {
+        "hidden",
+        "revoked_during_read",
+        "expired_during_read",
+        "revoked_after_read",
+        "withdrawn_during_ready",
+        "withdrawn_during_merge",
+    }:
         from app import routine_merge_authority as authority
 
         receipt = seal_ruleset_readback(
@@ -2747,7 +2764,7 @@ def test_omitted_production_parameters_reach_strict_only_with_live_proof(
             nonlocal withdrawn
             policy = ruleset(identifier)
             policy.pop("bypass_actors")
-            withdrawn = fault == "revoked_during_read"
+            withdrawn = withdrawn or fault == "revoked_during_read"
             if fault == "expired_during_read":
 
                 class Later(datetime):
@@ -2767,6 +2784,35 @@ def test_omitted_production_parameters_reach_strict_only_with_live_proof(
             owner_key=owner_hex,
             owner_acceptance_revoked=lambda _: withdrawn,
         )
+        if fault in {"withdrawn_during_ready", "withdrawn_during_merge"}:
+            from app.routine_integration import readiness_identity
+
+            initial = list(repo.events)
+            ready = fault == "withdrawn_during_ready"
+            if ready:
+                repo.pr.update(draft=True, mergeable_state="draft")
+
+            def final_native_read():
+                nonlocal withdrawn
+                withdrawn = True
+
+            def claim(phase, evidence, *, before_send=False, **kwargs):
+                if before_send:
+                    return final_native_read
+                return "ready-id" if ready else readiness_identity(evidence)
+
+            engine.merge_transport = lambda number, head, before_send: repo._request(
+                "PUT",
+                "/repos/operator/repository/pulls/12/merge",
+                body={"sha": head, "merge_method": "merge"},
+                before_send=before_send,
+            )
+            with pytest.raises(DomainError) as refused:
+                engine.advance(12, BRANCH, repo.code, revalidate=lambda: repo.code, claim=claim)
+            assert withdrawn, refused.value.code
+            assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+            assert repo.events == initial
+            return
         guards = []
         if fault in {"hidden", "revoked_after_read"}:
             assert engine.strict(boundary_guards=guards)
@@ -3856,6 +3902,7 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
     else:
         p.host.scope = scope
     attempts, sent = [], []
+    withdrawn = False
 
     def prepare():
         attempts.append(True)
@@ -3867,9 +3914,19 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
                 reviewer_app=replace(app, proof_path=app.proof_path.with_name("foreign.proof")),
             )
         if canary:
-            return p.host.canary_governance_check(
-                p.ref, repo, approval, key, revoked=lambda _: False
+            decision = p.host.canary_governance_check(
+                p.ref, repo, approval, key, revoked=lambda _: withdrawn
             )
+            if len(attempts) == 2 and fault == "withdrawal_at_handoff":
+                original_handoff = p.host._handoff
+
+                def change(*args):
+                    nonlocal withdrawn
+                    original_handoff(*args)
+                    withdrawn = True
+
+                p.host._handoff = change
+            return decision
         return p.host.governance_check(p.ref, repo)
 
     original = repo.checks
@@ -3940,12 +3997,20 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
             with pytest.raises(DomainError):
                 client.publish_integration_check(prepare, 210)
             assert not sent
+        if fault == "withdrawal_at_handoff":
+            assert withdrawn
         if fault == "issuer":
             assert len(attempts) == 1
         else:
             assert (altered or fault in {"branch", "reviewer"}) and len(attempts) == 2
     finally:
         client.close()
+
+
+def test_canary_owner_withdrawal_at_handoff_cannot_publish(protected, repo, monkeypatch):
+    test_governance_check_rechecks_native_authority_in_second_preparation(
+        protected, repo, monkeypatch, True, "withdrawal_at_handoff"
+    )
 
 
 @pytest.mark.parametrize("fault", ["branch", "publisher", "preview", "rerun", "dismissed"])
@@ -4387,7 +4452,10 @@ def test_governance_retains_original_decision_through_last_issuer_read(repo, cha
         client.close()
 
 
-@pytest.mark.parametrize("outcome", ["clear", "withdrawn", "expired", "review_restored"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["clear", "withdrawn", "expired", "review_restored", "last_expiry", "last_withdrawal"],
+)
 def test_canary_withdrawal_revalidates_after_final_issuer_wait(repo, monkeypatch, outcome):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -4432,16 +4500,16 @@ def test_canary_withdrawal_revalidates_after_final_issuer_wait(repo, monkeypatch
     def revoked(identity):
         assert identity == binding
         auth.append(after_wait)
-        return outcome == "withdrawn" and after_wait
+        return outcome in {"withdrawn", "last_withdrawal"} and after_wait
 
     def issuer():
         nonlocal after_wait
         # The first caller authority check inside the PATCH has returned,
         # but the transport is still waiting on its installation guard.
-        if len(auth) < 5:
+        if len(auth) < (7 if outcome.startswith("last_") else 5):
             return
         after_wait = True
-        if outcome == "expired":
+        if outcome in {"expired", "last_expiry"}:
 
             class Later(datetime):
                 @classmethod

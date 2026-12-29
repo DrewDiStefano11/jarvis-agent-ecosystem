@@ -218,6 +218,20 @@ the actual authorized candidate under the pinned rules.
 
 ### Scoped check issuance
 
+Keep the last installation, issuer and owner withdrawal checks local,
+synchronous and bounded. The protected host must provide a current
+revocation source keyed by the exact signed grant digest, reject an
+unavailable source and prevent a withdrawn grant from becoming live again.
+A revocation callback returns literal False only while authorization holds.
+Do not perform a network lookup or wait for an approval inside that final
+callback. After remote evidence and native claim reads, the producer
+rechecks withdrawal and expiry before sending a check or invalidation.
+The integrator repeats those checks on any owner-backed destination proof
+before marking ready or merging. These are local preconditions. GitHub
+enforces the enrolled server rules when processing the request. There is
+no atomic transaction between local revocation and GitHub's response.
+Hold an uncertain write for readback before taking further action.
+
 The protected reviewer and governance launchers each supply their own
 `CheckAppPins`, `AppAssertionProvider` and live installation guard to
 `installation_credential(target, pins, provider, guard=guard)`.
@@ -282,9 +296,21 @@ Create a synthetic low-risk PR into `main` and an alternate branch, including a 
 | `retarget_denied_with_both_refs_unchanged` | Record the reviewed head and both branch SHAs. Change the PR's base to the alternate branch through the fixture owner. Attempt the ordinary head-pinned merge using the integration App. Capture GitHub's update-rule denial and re-read both refs and the PR's unchanged head. The alternate destination should have no unrelated rule that could explain the denial. |
 | `protected_main_merge` | Return the same head to `main`, obtain fresh review and CI evidence if GitHub invalidated it, and confirm that GitHub merges it through the protected path using the integration App. Verify its exact parents, tree, App actor and the resulting `main` SHA. |
 | `missing_protection_evidence_denied` | Withhold the independent rules readback while the live rules remain installed. Confirm the deployed integration composition sends no merge request. Capture the denied decision and unchanged GitHub refs. |
-| `required_check_denied` | With the other gates satisfied, leave a required CI check pending or failed. Attempt the merge using the integration App and capture GitHub's denial and unchanged `main`. |
-| `required_review_denied` | With the other gates satisfied, leave the eligible approval missing. Capture GitHub's denial and unchanged `main`. |
+| `required_check_denied` | Require an isolated GitHub denial naming exactly one missing Actions context from the pinned source. Record the authorized integrator attempt and unchanged `main`. |
+| `required_review_denied` | Require an isolated denial for the selected review mode. Counted approval requires the exact single-approval message. Attributed review requires the precise missing-check message for `jarvis/independent-review` from the pinned reviewer. Record the authorized integrator attempt and unchanged `main`. |
 | `high_risk_without_owner_acceptance_denied` | Use a harmless fixture outside the low-risk inventory. Pass the normal checks and independent review while withholding exact owner acceptance. Confirm JARVIS declines it and the required governance check holds the ordinary GitHub merge. Capture unchanged `main`. |
+
+Test pending and failed CI, missing approval, dismissal, local proof expiry
+and withdrawal separately. None of these conditions alone supplies a
+certificate. The verifier needs the exact single-gate rule evaluation above,
+its own witnessed request and the same base, head, tree and rules revision.
+Governance itself requires green CI and the applicable independent review.
+Withholding a prerequisite can therefore withhold governance too. A
+reconciled failure is still a reported check. If GitHub cannot supply an
+isolated qualifying denial, keep automatic integration disabled. Preserve
+the observation and use the protected ordinary PR handoff. Never force a
+green result, change the rules for a probe, or infer an isolated denial
+from a combined failure.
 
 The two evidence references `missing_protection_evidence_denied` and
 `high_risk_without_owner_acceptance_denied` are owner-attested local audit

@@ -165,6 +165,14 @@ class CheckAppPins(Contract):
 
 
 @dataclass(frozen=True, eq=False)
+class RuleRecheck:
+    """Separate local withdrawal vetoes from the final clock-only pass."""
+
+    require_active: Callable[[], None]
+    clocks: Callable[[], None]
+
+
+@dataclass(frozen=True, eq=False)
 class PreparedCheck(Mapping):
     """Identity travels with the internal decision, outside GitHub's request body."""
 
@@ -175,6 +183,7 @@ class PreparedCheck(Mapping):
     evidence: Callable[[], None] = dataclass_field(repr=False)
     authority: Callable[[], None] = dataclass_field(repr=False)
     recheck: Callable[[], None] = dataclass_field(repr=False)
+    require_active: Callable[[], None] = dataclass_field(repr=False)
 
     def __getitem__(self, key):
         return self.payload[key]
@@ -1278,6 +1287,16 @@ def verify_rules(
                 )
             _require(timedelta(0) <= current_time - evidence.observed_at <= timedelta(seconds=60))
 
+        binding = (
+            None
+            if proof is None
+            else digest(proof.owner_acceptance.model_dump(mode="json", exclude={"signature"}))
+        )
+
+        def require_active():
+            if binding is not None:
+                _require(owner_acceptance_revoked(binding) is False)
+
         def check_freshness():
             _method_barrier(reader, pins, destination)
             if proof is not None:
@@ -1289,7 +1308,7 @@ def verify_rules(
                     revoked=owner_acceptance_revoked,
                 )
             check_clocks()
-            return check_clocks
+            return RuleRecheck(require_active, check_clocks)
 
         check_freshness()
         if boundary_guards is not None:
