@@ -370,6 +370,10 @@ def test_incomplete_or_failed_reliability_ledger_blocks_criterion_a(tmp_path, mo
     report = json.loads(next((tmp_path / "out-a").glob("*/acceptance.json")).read_text())
     assert report["checks"][0]["status"] == "BLOCKED"
     assert report["checks"][0]["observedDays"] == 4
+    assert report["checks"][0]["ledgerEvidence"] == "partial"
+    assert "Partial UTC coverage" in next((tmp_path / "out-a").glob("*/acceptance.md")).read_text(
+        encoding="utf-8"
+    )
     assert {row["id"]: row["status"] for row in report["criteria"]}["A"] == "BLOCKED"
 
     failed = tmp_path / "failed"
@@ -501,6 +505,10 @@ def test_reject_invalid_campaign_start(tmp_path, value):
         "unknown",
         "deleted",
         "tail_failure",
+        "missing_component",
+        "event_alias",
+        "bad_detail",
+        "aliased_start",
         "lost_tail",
         "inflated",
         "future",
@@ -549,6 +557,15 @@ def test_campaign_cannot_consume_ambiguous_ledger_or_launch_live_work(tmp_path, 
         document["updatedAt"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
     if bad == "old":
         document["updatedAt"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    if bad == "event_alias":
+        document["recentEvents"][-1].update(kind="supervisor", component="activeDay")
+    if bad == "aliased_start":
+        document["recentEvents"][0].update(kind="supervisor", component="started")
+    if bad == "missing_component":
+        document["recentEvents"][-1]["kind"] = "supervisor.failed"
+        del document["recentEvents"][-1]["component"]
+    if bad == "bad_detail":
+        document["recentEvents"][-1]["detail"] = {}
     if bad == "tail_failure":
         document["recentEvents"].append(
             {
@@ -594,7 +611,7 @@ def test_campaign_cannot_consume_ambiguous_ledger_or_launch_live_work(tmp_path, 
     )
     report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
     check, live = report["checks"]
-    expected = "FAIL" if bad in {"both", "tail_failure"} else "BLOCKED"
+    expected = "FAIL" if bad in {"both", "tail_failure", "missing_component"} else "BLOCKED"
     assert outcome == (1 if expected == "FAIL" else 2)
     assert check["status"] == report["criteria"][0]["status"] == expected
     assert check["ledgerEvidence"] in {"missing", "invalid"}
@@ -661,3 +678,60 @@ def test_acceptance_respects_normal_event_retention(tmp_path):
     result = host.evaluate_reliability(home, 8)
     assert result["status"] == "PASS"
     assert result["summary"]["backupSuccesses"] == MAX_RECENT_EVENTS + 2
+
+
+@pytest.mark.parametrize(
+    "mode", ["old_stamp", "new_stamp", "rollover", "misordered", "lost_new_day_counter"]
+)
+def test_saturated_tail_proves_counts_for_newer_dates(tmp_path, monkeypatch, mode):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor.reliability import MAX_RECENT_EVENTS, record_event
+
+    current = datetime(2026, 12, 12, 12, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    monkeypatch.setattr(host, "datetime", Clock)
+    monkeypatch.setattr("app.runtime_supervisor.reliability.utc_now", lambda: current.isoformat())
+    monkeypatch.setattr(host, "run_check", lambda *_a, **_kw: pytest.fail("live dispatch"))
+    yesterday = current - timedelta(days=1)
+    start = current - timedelta(days=7)
+    home = tmp_path / "runtime"
+    record_event(home, "supervisor.started", at=start)
+    for day in range(7):
+        record_event(home, "supervisor.activeDay", at=start + timedelta(days=day))
+    # Seed a full tail in one snapshot. The real writer below then evicts
+    # exactly one entry on the next day.
+    full = record_event(home, "backup.success", at=yesterday)
+    full["recentEvents"] = [full["recentEvents"][-1]] * MAX_RECENT_EVENTS
+    full["days"][yesterday.date().isoformat()]["event.backup.success"] = MAX_RECENT_EVENTS
+    (home / "reliability.json").write_text(json.dumps(full), encoding="utf-8")
+    doc = record_event(home, "supervisor.activeDay", at=current)
+    if mode in {"new_stamp", "old_stamp"}:
+        doc["recentEvents"][-1] = doc["recentEvents"][0]
+        doc["days"][yesterday.date().isoformat()]["event.backup.success"] = MAX_RECENT_EVENTS
+    if mode == "old_stamp":
+        doc["updatedAt"] = yesterday.isoformat()
+    if mode == "misordered":
+        doc["recentEvents"].reverse()
+    if mode == "lost_new_day_counter":
+        doc["days"][current.date().isoformat()]["event.process.failure.api"] = 1
+    (home / "reliability.json").write_text(json.dumps(doc), encoding="utf-8")
+    args = [
+        "--out",
+        str(tmp_path / "out"),
+        "--reliability-runtime-home",
+        str(home),
+        "--campaign-start",
+        start.isoformat(),
+    ]
+    if mode != "rollover":
+        args += ["--local-model", "--model", "fixture"]
+    assert host.main(args) == 2
+    report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
+    expected = "PASS" if mode == "rollover" else "BLOCKED"
+    assert report["checks"][0]["status"] == report["criteria"][0]["status"] == expected

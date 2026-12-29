@@ -190,21 +190,24 @@ def _ledger_integrity(document, summary, now):
         "ollama.recovered",
         "backup.success",
         "backup.failure",
-        "process.terminationFailure",
-        "worker.livenessRecovery",
     }
-    names.update(
-        f"{kind}.{name}"
-        for name in COMPONENTS
-        for kind in (
-            "process.started",
-            "process.startupTimeout",
-            "process.failure",
-            "process.terminationFailure",
-            "worker.livenessRecovery",
-        )
+    pairs = {(name, None): "event." + name for name in names}
+    pairs["worker.livenessRecovery", "autonomous_worker"] = (
+        "event.worker.livenessRecovery.autonomous_worker"
     )
-    permitted = {"event." + name for name in names}
+    pairs.update(
+        {
+            (kind, name): f"event.{kind}.{name}"
+            for name in COMPONENTS
+            for kind in (
+                "process.started",
+                "process.startupTimeout",
+                "process.failure",
+                "process.terminationFailure",
+            )
+        }
+    )
+    permitted = set(pairs.values())
     days = document.get("days")
     events = document.get("recentEvents")
     valid = (
@@ -228,7 +231,13 @@ def _ledger_integrity(document, summary, now):
         valid = False
     for day, counters in days.items() if isinstance(days, dict) else ():
         try:
-            if date.fromisoformat(day).isoformat() != day or day > summary["windowEnd"]:
+            bucket = date.fromisoformat(day)
+            if (
+                bucket.isoformat() != day
+                or updated is None
+                or bucket > updated.date()
+                or day > summary["windowEnd"]
+            ):
                 valid = False
         except ValueError:
             valid = False
@@ -236,7 +245,7 @@ def _ledger_integrity(document, summary, now):
             not isinstance(counters, dict)
             or not counters
             or any(
-                key not in permitted or type(value) is not int or not 0 <= value < 2**63
+                key not in permitted or type(value) is not int or not 0 < value < 2**63
                 for key, value in counters.items()
             )
         ):
@@ -246,6 +255,7 @@ def _ledger_integrity(document, summary, now):
     if not isinstance(events, list) or len(events) != min(MAX_RECENT_EVENTS, total):
         valid = False
     tail = {}
+    first_day = previous_day = None
     for item in events if isinstance(events, list) else ():
         try:
             at = datetime.fromisoformat(item["at"])
@@ -255,19 +265,33 @@ def _ledger_integrity(document, summary, now):
             if updated is None or at > updated:
                 valid = False
             day = at.astimezone(UTC).date().isoformat()
-            kind, component = item["kind"], item["component"]
+            kind = item["kind"]
             if summary["windowStart"] <= day <= summary["windowEnd"] and kind in (
                 "supervisor.failed",
                 "process.terminationFailure",
             ):
                 failed = True
-            key = "event." + kind + ("." + component if component is not None else "")
+            # Identify a definite failure even if other fields are malformed.
+            # Retention can truncate the oldest UTC day, never a newer one.
+            if previous_day and day < previous_day:
+                valid = False
+            previous_day = day
+            first_day = first_day or day
+            key = pairs[kind, item["component"]]
+            if item["detail"] is not None and not isinstance(item["detail"], str):
+                valid = False
             tail[day, key] = tail.get((day, key), 0) + 1
             count = days[day][key]
             if key not in permitted or type(count) is not int or count < tail[day, key]:
                 valid = False
         except (KeyError, ValueError, TypeError, OverflowError):
             valid = False
+    if valid and first_day is not None:
+        for day, counters in days.items():
+            if day > first_day and any(
+                tail.get((day, key)) != count for key, count in counters.items()
+            ):
+                valid = False
     return valid, failed
 
 
