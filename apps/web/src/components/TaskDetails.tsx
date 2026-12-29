@@ -37,6 +37,13 @@ export function TaskDetails() {
   const previousView = useRef(`${selectedTaskId}:summary`)
   const task = tasks.find(item => item.id === selectedTaskId)
   const tab = view.taskId === selectedTaskId ? view.tab : 'summary'
+  const executionId = task?.result?.startsWith('model-execution:') ? task.result.slice('model-execution:'.length) : ''
+  const needsArtifact = tab === 'summary' && Boolean(executionId) && task?.status !== 'under_review'
+  const refreshResults = results?.refresh
+  const canDiscoverResults = !results?.loaded && !results?.loading && !results?.operatorMissing && !results?.error
+  useEffect(() => {
+    if (needsArtifact && canDiscoverResults) void refreshResults?.()
+  }, [needsArtifact, canDiscoverResults, refreshResults])
   useEffect(() => {
     const signature = `${selectedTaskId}:${tab}`
     if (previousView.current === signature) return
@@ -67,7 +74,6 @@ export function TaskDetails() {
   const projectLabel = task.projectId ? projectTitle(task.projectId) : null
   const projectVis = task.projectId ? projectVisual(task.projectId) : null
   const reviewedArtifacts = (results?.artifacts ?? []).filter(item => item.taskId === task.id || task.artifactIds.includes(item.id))
-  const executionId = task.result?.startsWith('model-execution:') ? task.result.slice('model-execution:'.length) : ''
   const acceptedOutput = executionId
     ? reviewedArtifacts.find(item => item.taskId === task.id && item.review.executionId === executionId) : undefined
   const firstApproval = relatedApprovals[0]
@@ -109,7 +115,13 @@ export function TaskDetails() {
               <SafeTaskLink to={`/inbox?exec=${encodeURIComponent(executionId)}`} onClick={close}>Read and review output in Inbox →</SafeTaskLink>
             ) : acceptedOutput ? (
               <SafeTaskLink to={`/library?artifact=${encodeURIComponent(acceptedOutput.id)}`} onClick={close}>Open accepted output in Library →</SafeTaskLink>
-            ) : <p>No accepted deliverable for this execution is in the loaded Library.</p>}
+            ) : results?.loaded ? (
+              <p>No accepted deliverable for this execution is in the loaded Library.</p>
+            ) : results?.operatorMissing ? (
+              <p>Enable local result review in <SafeTaskLink to="/inbox" onClick={close}>Inbox</SafeTaskLink> to inspect accepted output.</p>
+            ) : results?.error ? (
+              <p role="alert">Could not load accepted output. <button type="button" className="link-button" onClick={() => void refreshResults?.()}>Retry result lookup</button></p>
+            ) : <p role="status">Loading accepted output…</p>}
             <details><summary>Execution reference</summary><code>{task.result}</code></details>
           </> : <><p className="muted">Saved task evidence may include demonstration results. Inspect runtime evidence to verify model execution.</p><pre>{task.result}</pre></>}
         </section>}
@@ -117,7 +129,7 @@ export function TaskDetails() {
         <section className="task-detail-section"><PlannedWork record={decomposition.record} error={decomposition.error} execution={coordination.record}/><CoordinatedWork record={coordination.record} error={coordination.error}/></section>
         <section className="task-detail-section"><h3>Child tasks</h3>{children.length ? <ul className="task-detail-children">{children.map(child => <li key={child.id}><button className="link-button" onClick={() => inspect(child.id)}>{child.title}</button><Status value={child.status}/></li>)}</ul> : <p className="muted">No child tasks.</p>}</section>
         <section className="task-detail-section"><h3>Approvals {firstApproval && <SafeTaskLink to={`/approvals?id=${encodeURIComponent(firstApproval.id)}`} className="task-section-inline-link" onClick={close}>Workspace →</SafeTaskLink>}</h3>{relatedApprovals.length ? relatedApprovals.map(approval => <button type="button" className="task-detail-approval is-clickable" key={approval.id} onClick={() => show('approvals')}><span>{approval.title}</span><Status value={approval.status}/></button>) : <p className="muted">No approval records.</p>}</section>
-        <section className="task-detail-section"><h3>Artifacts</h3>{reviewedArtifacts.map(item => <div className="task-detail-artifact" key={`reviewed:${item.id}`}><NavIcon name="library"/><div><strong>{item.name}</strong><p>{item.summary}</p><SafeTaskLink to={`/library?artifact=${encodeURIComponent(item.id)}`} className="task-section-inline-link" onClick={close}>Open deliverable in Library →</SafeTaskLink></div></div>)}{task.artifactIds.map(id => { const artifact = artifacts.find(item => item.id === id); return artifact ? <div className="task-detail-artifact" key={id}><NavIcon name="tasks"/><div><strong>{artifact.name}</strong><p>{artifact.summary}</p><small>Recorded simulated reference</small><code>{artifact.simulatedPath}</code></div></div> : !reviewedArtifacts.some(r => r.id === id) ? <p className="muted" key={id}>Artifact {id} is not in the loaded snapshot.</p> : null })}{!task.artifactIds.length && !reviewedArtifacts.length && <p className="muted">No artifacts yet.</p>}</section>
+        <section className="task-detail-section"><h3>Artifacts</h3>{reviewedArtifacts.map(item => <div className="task-detail-artifact" key={`reviewed:${item.id}`}><NavIcon name="library"/><div><strong>{item.name}</strong><p>{item.summary}</p><SafeTaskLink to={`/library?artifact=${encodeURIComponent(item.id)}`} className="task-section-inline-link" onClick={close}>Open deliverable in Library →</SafeTaskLink></div></div>)}{task.artifactIds.map(id => { const artifact = artifacts.find(item => item.id === id); return artifact ? <div className="task-detail-artifact" key={id}><NavIcon name="tasks"/><div><strong>{artifact.name}</strong><p>{artifact.summary}</p><small>Recorded simulated reference</small><code>{artifact.simulatedPath}</code></div></div> : !reviewedArtifacts.some(r => r.id === id) ? <p className="muted" key={id}>Artifact {id} is not in the loaded snapshot.</p> : null })}{(!needsArtifact || results?.loaded) && !task.artifactIds.length && !reviewedArtifacts.length && <p className="muted">No artifacts yet.</p>}</section>
         <section className="task-detail-section"><h3>Timeline <SafeTaskLink to={`/audit?task=${encodeURIComponent(task.id)}`} className="task-section-inline-link" onClick={close}>Open in Activity →</SafeTaskLink></h3>{timeline.length ? <ol className="task-evidence-timeline">{timeline.map(event => <li key={event.id}><span aria-hidden="true"/><div><strong>{event.summary}</strong><time dateTime={event.timestamp}>{new Date(event.timestamp).toLocaleString()}</time><details><summary>Event record</summary><small>Sequence {event.sequenceNumber} · {event.correlationId}</small></details></div></li>)}</ol> : <p className="muted">No task events yet.</p>}<p className="muted">Up to 20 loaded events for this task, newest first.</p></section>
         <details className="task-detail-section task-technical-details"><summary>Record and team details</summary><dl className="task-detail-facts"><div><dt>Task ID</dt><dd><code>{task.id}</code></dd></div><div><dt>Created</dt><dd>{new Date(task.createdAt).toLocaleString()}</dd></div><div><dt>Updated</dt><dd>{new Date(task.updatedAt).toLocaleString()}</dd></div>{task.completedAt && <div><dt>Completed</dt><dd>{new Date(task.completedAt).toLocaleString()}</dd></div>}</dl>{task.teamSelection && <><h4>Required capabilities</h4><ul>{task.teamSelection.requiredCapabilities.map(capability => <li key={capability}>{capability}</li>)}</ul>{task.teamSelection.optionalCapabilities.length > 0 && <><h4>Optional capabilities</h4><ul>{task.teamSelection.optionalCapabilities.map(capability => <li key={capability}>{capability}</li>)}</ul></>}<h4>Team rationale</h4><ul>{task.teamSelection.rationaleSummaries.map(reason => <li key={reason.agentId}><strong>{assignedName(reason.agentId)}:</strong> {reason.rationale}</li>)}</ul></>}</details>
         <div className="task-detail-cancel"><p>{closed ? 'This task is closed. Its saved evidence remains available.' : 'Cancel this request when its work is no longer needed.'}</p><button className="danger-button" disabled={cancelling || stale || closed} onClick={() => void cancel()}>{cancelling ? 'Cancelling...' : 'Cancel task'}</button></div>{cancelError?.taskId === task.id && <p role="alert">{cancelError.message}</p>}

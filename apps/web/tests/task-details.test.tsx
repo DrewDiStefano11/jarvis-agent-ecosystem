@@ -73,7 +73,29 @@ test('result inspection links to the exact execution awaiting review', () => {
 
 test('a failed execution with a saved result does not imply an accepted deliverable', () => {
   store.tasks = [{ ...task, status: 'failed', result: 'model-execution:exec-task-1' }]
+  store.results = { loaded: true, artifacts: [] } as unknown as typeof store.results
   render(<MemoryRouter><TaskDetails/></MemoryRouter>)
   expect(screen.queryByRole('link', { name: /open accepted outputs/i })).not.toBeInTheDocument()
   expect(screen.getByText('No accepted deliverable for this execution is in the loaded Library.')).toBeInTheDocument()
+})
+
+test('a direct task inspection discovers reviewer artifacts before deciding an accepted result is missing', () => {
+  store.tasks = [{ ...task, status: 'completed', result: 'model-execution:exec-task-1' }]
+  const refresh = vi.fn().mockResolvedValue(undefined)
+  store.results = { refresh, loaded: false, artifacts: [] } as unknown as typeof store.results
+  const view = render(<MemoryRouter initialEntries={['/tasks']}><TaskDetails/></MemoryRouter>)
+  expect(refresh).toHaveBeenCalledOnce()
+  expect(screen.getByText('Loading accepted output…')).toBeInTheDocument()
+  expect(screen.queryByText(/No accepted deliverable/)).not.toBeInTheDocument()
+
+  store.results = {
+    ...store.results, loaded: true,
+    artifacts: [
+      { id: 'other-artifact', taskId: task.id, name: 'Earlier result', summary: '', review: { executionId: 'other-exec' } },
+      { id: 'matching-artifact', taskId: task.id, name: 'Accepted result', summary: '', review: { executionId: 'exec-task-1' } },
+    ],
+  } as typeof store.results
+  view.rerender(<MemoryRouter initialEntries={['/tasks']}><TaskDetails/></MemoryRouter>)
+  expect(screen.getByRole('link', { name: 'Open accepted output in Library →' })).toHaveAttribute('href', '/library?artifact=matching-artifact')
+  expect(refresh).toHaveBeenCalledOnce()
 })
