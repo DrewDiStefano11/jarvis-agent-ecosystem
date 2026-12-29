@@ -36,7 +36,9 @@ class ImprovementBacklogService:
                 "IMPROVEMENT_BACKLOG_PERMISSION_DENIED", "Backlog access is denied.", 403
             )
 
-    async def select(self, actor, request, idempotency_key, *, additional_authorize=None):
+    async def select(
+        self, actor, request, idempotency_key, *, additional_authorize=None, final_authorize=None
+    ):
         self.authorize(actor)
         self.backlog.assert_supported()
         request = SelectImprovementRequest.model_validate_json(request.model_dump_json())
@@ -58,6 +60,20 @@ class ImprovementBacklogService:
             result = ImprovementBacklogSelection.model_validate(claim.response[1]["data"])
             return result.model_copy(update={"outcome": "replayed"}) if result.entry else result
         assert claim.owned and claim.lease_expires_at is not None
+
+        def current_selection(session):
+            self.authorize(actor, session)
+            if datetime.now(UTC) >= claim.lease_expires_at:
+                raise DomainError(
+                    "IMPROVEMENT_SCHEDULE_LEASE_LOST", "Selection claim expired.", 409
+                )
+
+        def current_authority(session):
+            self.authorize(actor, session)
+            if additional_authorize is not None:
+                additional_authorize(session)
+                current_selection(session)
+
         try:
             candidates = ordered_candidates(self.backlog.analyses(request.baseline_ids))
             admitted, active = self.backlog.admission_state(request.baseline_ids)
@@ -123,10 +139,13 @@ class ImprovementBacklogService:
                 )
 
                 def admit(session, selected=entry):
-                    self.authorize(actor, session)
-                    if additional_authorize is not None:
-                        additional_authorize(session)
+                    current_authority(session)
                     self.backlog.admit_in_session(session, selected)
+                    # Scope validation traverses retained histories. Expiry
+                    # here rolls back the admission and task in one write.
+                    if final_authorize is not None:
+                        final_authorize(session)
+                        current_selection(session)
 
                 try:
                     await self.broker.emit(
@@ -170,11 +189,6 @@ class ImprovementBacklogService:
                 blocked_proposals=blocked,
             )
 
-            def authorize_empty(session):
-                self.authorize(actor, session)
-                if additional_authorize is not None:
-                    additional_authorize(session)
-
             self.repository.complete_idempotency(
                 IdempotencyResult(
                     key=key,
@@ -184,7 +198,7 @@ class ImprovementBacklogService:
                     body={"data": result.model_dump(mode="json")},
                     lease_expires_at=claim.lease_expires_at,
                 ),
-                authorize=authorize_empty,
+                authorize=current_authority,
             )
             return result
         finally:

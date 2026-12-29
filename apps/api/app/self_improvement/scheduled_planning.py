@@ -36,7 +36,14 @@ from app.models.domain import Task
 from app.models.goal_planning import direct_goal_budget
 from app.self_improvement.engine import digest
 from app.self_improvement.repository import ImprovementRecordRow
-from app.self_improvement.schedule import CAPTURE, REFILL, RESULT, policy_digest
+from app.self_improvement.schedule import (
+    CAPTURE,
+    REFILL,
+    RESULT,
+    policy_digest,
+    require_scheduling,
+    schedule_stage,
+)
 from app.services.execution_budget import direct_providers, validate_direct_assembly
 
 RUN_PREFIX = "run-scheduled-planning-"
@@ -110,21 +117,10 @@ def has_scheduled_review_binding(session, specification, task):
 def _candidates(expected):
     capture = aliased(ImprovementRecordRow)
     receipt = aliased(ImprovementRecordRow)
-    return (
-        select(TaskRow)
-        .join(
-            receipt,
-            or_(
-                and_(
-                    receipt.kind == RESULT,
-                    receipt.payload["task_id"].as_string() == TaskRow.id,
-                ),
-                and_(
-                    receipt.kind == REFILL,
-                    receipt.payload["selection"]["entry"]["task_id"].as_string() == TaskRow.id,
-                ),
-            ),
-        )
+    # Admission and refill receipts can refer to the same task. A handled
+    # task or a repeated receipt must not consume the bounded planning page.
+    admitted = (
+        select(receipt.id)
         .join(
             capture,
             and_(
@@ -133,8 +129,51 @@ def _candidates(expected):
                 capture.baseline_id == expected,
             ),
         )
-        .where(TaskRow.status.in_(("queued", "retrying")))
+        .where(
+            or_(
+                and_(receipt.kind == RESULT, receipt.payload["task_id"].as_string() == TaskRow.id),
+                and_(
+                    receipt.kind == REFILL,
+                    receipt.payload["selection"]["entry"]["task_id"].as_string() == TaskRow.id,
+                ),
+            )
+        )
+        .exists()
     )
+    # Only the exact scheduled run in 'created' can resume queueing. Preserve
+    # the bind-time check below for races between selection and creation.
+    handled = (
+        select(AgentRuntimeRunRow.run_id)
+        .where(
+            AgentRuntimeRunRow.task_id == TaskRow.id,
+            or_(
+                AgentRuntimeRunRow.run_id != RUN_PREFIX + TaskRow.id,
+                AgentRuntimeRunRow.state != "created",
+            ),
+        )
+        .exists()
+    )
+    return select(TaskRow).where(TaskRow.status.in_(("queued", "retrying")), admitted, ~handled)
+
+
+def _planning_tasks(scheduler, expected, limit):
+    with scheduler.sessions() as session:
+        scheduler.authorize(session, expected)
+        rows = session.scalars(
+            _candidates(expected).order_by(TaskRow.created_at, TaskRow.id).limit(limit)
+        )
+        return [(row.id, row.payload) for row in rows.unique()]
+
+
+def _preflight(runtime, actor, task_id):
+    current = runtime.repository.load_run(RUN_PREFIX + task_id)
+    if current is None:
+        # Do not query a model catalog or assemble a context for tasks
+        # lacking creation or queue rights. Command and commit checks remain.
+        runtime.authorizer.authorize_task(actor, "create", task_id=task_id)
+    if current is None or current.state == "created":
+        runtime.authorizer.authorize_task(actor, "queue", task_id=task_id)
+    return current
 
 
 async def queue_scheduled_planning(app, scheduler):
@@ -157,22 +196,12 @@ async def queue_scheduled_planning(app, scheduler):
         ):
             raise _denied()
         profiles = ((None, profile),)
-    with scheduler.sessions() as session:
-        scheduler.authorize(session, expected)
-        tasks = (
-            session.scalars(
-                _candidates(expected)
-                .order_by(TaskRow.created_at, TaskRow.id)
-                .limit(policy.maximum_active_tasks)
-            )
-            .unique()
-            .all()
-        )
+    tasks = await schedule_stage(_planning_tasks, scheduler, expected, policy.maximum_active_tasks)
     runtime = app.state.agent_runtime_service
     actor = runtime.authenticate_actor(policy.actor_id)
-    for row in tasks:
+    for task_id, payload in tasks:
         try:
-            current = runtime.repository.load_run(RUN_PREFIX + row.id)
+            current = await schedule_stage(_preflight, runtime, actor, task_id)
             if current is not None and current.state != "created":
                 continue
             if current is None and profiles is None:
@@ -181,12 +210,13 @@ async def queue_scheduled_planning(app, scheduler):
                 profiles = await ranked_installed_planners(
                     settings, policy, direct_providers(app.state.model_router)
                 )
-            _queue_task(
+            await schedule_stage(
+                _queue_task,
                 app,
                 scheduler,
                 runtime,
                 actor,
-                Task.model_validate(row.payload),
+                Task.model_validate(payload),
                 expected,
                 profiles,
                 current,
@@ -194,7 +224,7 @@ async def queue_scheduled_planning(app, scheduler):
         except (AgentRuntimeError, DomainError, ValueError) as error:
             logging.getLogger(__name__).warning(
                 "Scheduled planning deferred task_id=%s error_code=%s",
-                row.id,
+                task_id,
                 getattr(error, "code", "invalid_planning_context"),
             )
 
@@ -294,7 +324,20 @@ def _queue_task(app, scheduler, runtime, actor, task, expected, profiles, curren
                 )
             ):
                 raise _denied()
-            scheduler.repository._persist_created_context(session, assembly, task)
+            require_scheduling()
+            # A concurrent team reselection owns its own projection.
+            # The scheduler may persist only this context, and must never
+            # replay assignments from the earlier page of task snapshots.
+            live = Task.model_validate(eligible.payload)
+            if (live.teamSelection, live.assignedManagerId, live.assignedAgentIds) != (
+                task.teamSelection,
+                task.assignedManagerId,
+                task.assignedAgentIds,
+            ):
+                raise _denied()
+            scheduler.repository._persist_created_context(
+                session, assembly, task.model_copy(update={"teamSelection": None})
+            )
             session.add(
                 ImprovementRecordRow(
                     id=digest(run_id),
@@ -318,9 +361,18 @@ def _queue_task(app, scheduler, runtime, actor, task, expected, profiles, curren
         )
         current = runtime.repository.load_run(run_id)
 
+    require_scheduling()
+
     def authorize_queue(session):
         scheduler.authorize(session, expected)
+        if (
+            current.specification.task_id != task.id
+            or current.specification.run_id != run_id
+            or session.scalar(_candidates(expected).where(TaskRow.id == task.id)) is None
+        ):
+            raise _denied()
         require_scheduled_planning(session, settings, scheduler.identity, current.specification)
+        require_scheduling()
 
     runtime.handle_authorized(
         QueueAgentRunCommand(
