@@ -21,6 +21,25 @@ _BLOCKS = frozenset(
 _SKIP = frozenset(
     {"aside", "footer", "form", "iframe", "nav", "noscript", "script", "style", "svg", "template"}
 )
+_OPTIONAL_END = frozenset(
+    {
+        "colgroup",
+        "dd",
+        "dt",
+        "li",
+        "optgroup",
+        "option",
+        "p",
+        "rp",
+        "rt",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+    }
+)
 _VOID = frozenset(
     {
         "area",
@@ -92,8 +111,15 @@ class _PageParser(HTMLParser):
 
     def handle_endtag(self, tag):
         if self._skip:
-            if tag == self._skip[-1]:
-                self._skip.pop()
+            for index in range(len(self._skip) - 1, -1, -1):
+                opened = self._skip[index]
+                if opened == tag:
+                    del self._skip[index:]
+                    break
+                # HTMLParser leaves optional ends (for example li) open.
+                # Keep the skip in place across other unmatched elements.
+                if opened not in _OPTIONAL_END:
+                    break
             return
         if tag == "head":
             self._head = self._in_title = False

@@ -32,6 +32,8 @@ or get around access restrictions. Those cases can report insufficient evidence.
   recognized secret assignments and SearXNG engine and redirect directives,
   uses no proxy, cookies, credentials,
   redirects or retries, and enforces request time, result and raw-body limits.
+  After the loopback connection completes, the adapter rechecks authority
+  immediately before writing the query.
   Untrusted titles and normalized public URLs are deduplicated before
   conversion to the existing discovery lead contract. URL queries are
   omitted from discovery and blocked for retrieval. Provider snippets and

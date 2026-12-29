@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta, timezone
 from urllib.parse import parse_qs
@@ -14,6 +15,7 @@ from app.models.research_search import (
     SearchLead,
     SearchQuery,
 )
+from app.research import searxng as sidecar
 from app.research.searxng import SearxngSearch
 from app.research_search import normalize_candidates, validate_provider_policy
 
@@ -241,6 +243,79 @@ async def test_searxng_posts_only_explicit_query_and_returns_normalized_untruste
     assert all(lead.kind == "discovery_lead" and lead.snippet is None for lead in result.leads)
     await provider.search(QUERY, maximum_results=1)
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", [None, "AUTHORITY_DENIED", "TIMEOUT"])
+async def test_searxng_checks_authority_and_deadline_after_loopback_connect(monkeypatch, denial):
+    connected = False
+    loop = asyncio.get_running_loop()
+    now = loop.time
+    offset = 0
+    received = loop.create_future()
+
+    def guard():
+        nonlocal offset
+        if connected and denial == "TIMEOUT":
+            offset = 60
+        return False if connected and denial == "AUTHORITY_DENIED" else None
+
+    async def fixture(reader, writer):
+        try:
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+            except asyncio.IncompleteReadError as exc:
+                received.set_result(exc.partial)
+                return
+            length = next(
+                int(line.split(b":", 1)[1])
+                for line in headers.splitlines()
+                if line.lower().startswith(b"content-length:")
+            )
+            body = await reader.readexactly(length)
+            received.set_result(headers + body)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 14\r\n\r\n"
+                b'{"results":[]}'
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+
+    connect = asyncio.open_connection
+
+    async def connect_then_recheck(*args, **kwargs):
+        nonlocal connected
+        streams = await connect(*args, **kwargs)
+        connected = True
+        return streams
+
+    async with await asyncio.start_server(fixture, "127.0.0.1", 0) as server:
+        monkeypatch.setattr(sidecar, "_PORT", server.sockets[0].getsockname()[1])
+        monkeypatch.setattr(asyncio, "open_connection", connect_then_recheck)
+        monkeypatch.setattr(loop, "time", lambda: now() + offset)
+        provider = SearxngSearch(
+            SearchBudget(allowedProviders=("searxng",), allowRemote=True),
+            enabled=True,
+            guard=guard,
+        )
+        if denial:
+            with pytest.raises(DomainError) as caught:
+                await provider.search(QUERY, maximum_results=1)
+            offset = 0
+            assert caught.value.code == f"RESEARCH_SEARXNG_{denial}"
+            assert await asyncio.wait_for(received, 2) == b""
+        else:
+            assert await provider.search(QUERY, maximum_results=1) == ()
+            request = await asyncio.wait_for(received, 2)
+            headers, body = request.split(b"\r\n\r\n", 1)
+            assert headers.startswith(b"POST /search HTTP/1.1\r\n")
+            assert parse_qs(body.decode()) == {
+                "q": [QUERY.query],
+                "format": ["json"],
+                "categories": ["general"],
+            }
 
 
 @pytest.mark.asyncio
