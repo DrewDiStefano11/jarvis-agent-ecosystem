@@ -2,13 +2,14 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { documentsApi, type LibraryDocument } from '../src/api/documents'
-import { request } from '../src/api/client'
 import { Documents } from '../src/pages/Documents'
 
-vi.mock('../src/state/AppStore', () => ({ useAppStore: () => ({ tasks: [] }) }))
-vi.mock('../src/api/client', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/api/client')>(),
-  request: vi.fn(),
+const { chatRefresh } = vi.hoisted(() => ({ chatRefresh: vi.fn() }))
+vi.mock('../src/state/AppStore', () => ({
+  useAppStore: () => ({
+    tasks: [],
+    chat: { items: [{ id: 'chat-fixture', title: 'Fixture conversation' }], historyError: '', refresh: chatRefresh },
+  }),
 }))
 vi.mock('../src/api/documents', async importOriginal => ({
   ...await importOriginal<typeof import('../src/api/documents')>(),
@@ -27,7 +28,6 @@ const api = vi.mocked(documentsApi)
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.mocked(request).mockResolvedValue([{ id: 'chat-fixture', title: 'Fixture conversation' }])
   api.list.mockResolvedValue({ documents: [document], more: false })
 })
 
@@ -56,6 +56,8 @@ describe('Documents Library view', () => {
     api.get.mockResolvedValue(document)
     api.section.mockResolvedValue(passage)
     render(<MemoryRouter initialEntries={['/library/documents?conversation=chat-fixture']}><Documents /></MemoryRouter>)
+    expect(screen.getByRole('option', { name: 'Fixture conversation' })).toBeInTheDocument()
+    expect(chatRefresh).toHaveBeenCalledTimes(1)
     fireEvent.click(await screen.findByRole('checkbox', { name: 'fixture.pdf' }))
     fireEvent.change(screen.getByRole('textbox', { name: 'Question' }), { target: { value: 'What does page two say?' } })
     fireEvent.click(screen.getByRole('button', { name: 'Ask local model' }))

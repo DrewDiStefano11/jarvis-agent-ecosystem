@@ -1,11 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { request } from '../api/client'
 import { documentFormats, documentsApi, type DocumentStatus, type Evidence, type LibraryDocument } from '../api/documents'
 import { useAppStore } from '../state/AppStore'
 import { documentError, useDocuments } from '../state/useDocuments'
 import { projectTitle } from '../state/projectVisual'
-import type { ConversationSummary } from '../state/useConversationState'
 import '../styles/documents.css'
 
 const statuses: Record<DocumentStatus, string> = {
@@ -249,24 +247,16 @@ function DocumentWorkspace({ project, conversation }: { project: string; convers
 }
 
 export function Documents() {
-  const { tasks } = useAppStore()
+  const { tasks, chat } = useAppStore()
+  const { items: conversations, historyError, refresh: refreshConversations } = chat
   const [params, setParams] = useSearchParams()
   const project = params.get('project') ?? ''
   const conversation = params.get('conversation') ?? ''
   const projects = [...new Set(tasks.flatMap(task => task.projectId ? [task.projectId] : []))]
-  const [conversations, setConversations] = useState<ConversationSummary[]>([])
-  const [conversationError, setConversationError] = useState('')
   const showcase = Boolean(import.meta.env.VITE_SHOWCASE)
   useEffect(() => {
-    if (showcase) return
-    const controller = new AbortController()
-    void request<ConversationSummary[]>('/api/conversations', { signal: controller.signal }).then(items => {
-      if (!controller.signal.aborted) setConversations(items)
-    }).catch(error => {
-      if (!controller.signal.aborted) setConversationError(documentError(error))
-    })
-    return () => controller.abort()
-  }, [showcase])
+    if (!showcase) void refreshConversations()
+  }, [showcase, refreshConversations])
 
   function select(key: string, value: string) {
     const next = new URLSearchParams(params)
@@ -295,7 +285,7 @@ export function Documents() {
         </label>
       </div>}
     </header>
-    {conversationError && <p role="alert">Saved conversations unavailable. {conversationError}</p>}
+    {historyError && <p role="alert">{historyError}</p>}
     {showcase ? <p>Document storage is available in the local operator workspace.</p> :
       <DocumentWorkspace key={project} project={project} conversation={conversation} />}
   </div>
