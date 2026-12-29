@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from app.context.security import detect_injection, redact_sensitive_data
 from app.conversation.grounding import claims_unavailable_authority, operational_topic
-from app.conversation.service import _CREDENTIAL_PREFIX
+from app.conversation.service import has_credential_marker
 from app.core.errors import DomainError
 from app.model_providers.contracts import (
     MessageRole,
@@ -34,7 +34,7 @@ def _safe(text):
         redact_secrets(text) == text
         and not redact_sensitive_data(text)[1]
         and not detect_injection(text)
-        and not _CREDENTIAL_PREFIX.search(text)
+        and not has_credential_marker(text)
         and not _DISCLOSED_SECRET.search(text)
     )
 
