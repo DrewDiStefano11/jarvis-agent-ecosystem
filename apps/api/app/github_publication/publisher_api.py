@@ -117,10 +117,7 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                     # GitHub accepts refs, not an expected head on draft creation.
                     # Re-read the live pair after listing and identity checks, in
                     # this same guarded pass, before spending the one write.
-                    if await self._base_head() != expected.base:
-                        fail("GITHUB_BASE_ADVANCED", 409)
-                    if await self._branch_head(expected.branch) != expected.head:
-                        fail("GITHUB_PR_HEAD_CHANGED", 409)
+                    await self._live_refs(expected)
                     intent = (
                         update_intent(scope[1], int(suffix.rsplit("/", 1)[1]), patch_author)
                         if method == "PATCH"
@@ -224,6 +221,12 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
             return value["object"]["sha"]
         except (KeyError, TypeError, ValueError):
             fail("GITHUB_REMOTE_REFERENCE_INVALID", 502)
+
+    async def _live_refs(self, expected):
+        if await self._base_head() != expected.base:
+            fail("GITHUB_BASE_ADVANCED", 409)
+        if await self._branch_head(expected.branch) != expected.head:
+            fail("GITHUB_PR_HEAD_CHANGED", 409)
 
     def _verified_pr(self, value, expected):
         try:
@@ -357,6 +360,8 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                 or verified["body"] != approved_body
             ):
                 fail("GITHUB_PR_RECONCILIATION_CONFLICT", 409)
+            # A PR read can lag a branch move even during read-only recovery.
+            await self._live_refs(expected)
             return verified
 
         return await self._guarded("pr_reconcile", digest, reconcile)

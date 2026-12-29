@@ -2,7 +2,7 @@
 
 from app.core.errors import DomainError
 from app.github_publication.current_observation import collect_guarded
-from app.github_publication.journal import PublicationJournal
+from app.github_publication.journal import PublicationJournal, publication_id
 from app.github_publication.service import fail
 
 
@@ -12,6 +12,8 @@ def observe(service, actor, workspace_id, request, operation_id):
     journal = PublicationJournal(service)
     snapshot = journal.read(actor, workspace_id, operation_id)
     plan = snapshot.plan
+    if operation_id != publication_id(plan, request.command_id):
+        fail("GITHUB_PUBLICATION_JOURNAL_INVALID")
     if snapshot.pr_number is None:
         fail("GITHUB_PR_PENDING")
 

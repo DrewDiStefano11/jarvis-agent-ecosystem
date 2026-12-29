@@ -16,6 +16,7 @@ async def publish_branch(
     *,
     branch,
     parent_sha,
+    approved_base_sha,
     commit_sha,
     expected_remote_sha,
     objects,
@@ -52,7 +53,13 @@ async def publish_branch(
         fail("GITHUB_REMOTE_REFERENCE_CONFLICT")
     raw = await git.advertise()
     advertised = advertisement(raw)
-    if dict(advertised.refs).get("refs/heads/" + branch) != expected_remote_sha:
+    refs = dict(advertised.refs)
+    if (
+        not approved_base_sha
+        or refs.get("refs/heads/" + git.target.base_branch) != approved_base_sha
+    ):
+        fail("GITHUB_BASE_ADVANCED")
+    if refs.get("refs/heads/" + branch) != expected_remote_sha:
         fail("GITHUB_REMOTE_REFERENCE_CONFLICT")
     request = receive_request(git.target, branch, parent_sha, commit_sha, raw, objects)
     intent.record_request(request)

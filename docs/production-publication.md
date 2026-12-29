@@ -91,6 +91,12 @@ digests before their network effects. Acknowledgement validates checkpoint run,
 attempt, digest, cursor, state reference and metadata. An audit row alone is not
 an acknowledged effect. Original source/metadata pins remain held during effects.
 
+The first prepared entry binds an approval to the task's command in the same
+write transaction as its audit and outbox records. Recovery uses that command,
+including after approval renewal. Another command cannot spend the same
+approval or restart the same task's repository, branch and commit. A changed
+commit still needs its own exact plan and authority.
+
 Each advancement is bounded. Before a push, remote API and Git advertisement
 must agree on the approved previous ref. Only one exact generated feature ref is
 sent, without force. A remote ref already at the exact commit is adopted only

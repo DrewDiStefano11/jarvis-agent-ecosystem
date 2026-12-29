@@ -124,8 +124,14 @@ def pins(*, check_authority=True):
     return None
 
 
+def operation(c, request):
+    return "publication-" + digest(
+        dict(task=c.plan.task_id, workspace=c.plan.workspace_id, command=request.command_id)
+    )
+
+
 def prepared(c):
-    return c.journal.append(c.actor, c.request, "publication-operation", c.plan, "prepared", pins)
+    return c.journal.append(c.actor, c.request, operation(c, c.request), c.plan, "prepared", pins)
 
 
 def test_audit_outbox_and_lost_checkpoint_ack_reconcile_one_exact_entry(ledger):
@@ -228,3 +234,101 @@ def test_source_guard_failure_rolls_back_both_audit_and_outbox(ledger):
     assert c.journal.read(c.actor, c.plan.workspace_id, value.operation_id) == value
     with c.repository.sessions() as session:
         assert session.scalar(select(func.count()).select_from(OutboxEventRow)) == count
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_uncertain_push_requires_original_command_even_after_renewal(ledger, renew):
+    c = ledger
+    start = prepared(c)
+    pending = c.journal.append(
+        c.actor,
+        c.request,
+        start.operation_id,
+        c.plan,
+        "push_intent",
+        pins,
+        expected=start,
+        request_digest="c" * 64,
+    )
+    c.journal.acknowledge(c.actor, c.request, pending, pins)
+    # The request may have reached GitHub. A caller cannot make the missing
+    # remote appear to be a fresh operation by changing its command.
+    alternate = c.request.model_copy(
+        update={
+            "command_id": "publication-retry",
+            "approval_id": "approval-renewed" if renew else c.request.approval_id,
+        }
+    )
+    with c.repository.sessions() as session:
+        count = session.scalar(select(func.count()).select_from(OutboxEventRow))
+    with pytest.raises(DomainError) as err:
+        c.journal.append(c.actor, alternate, operation(c, alternate), c.plan, "prepared", pins)
+    assert err.value.code == "GITHUB_PUBLICATION_JOURNAL_INVALID"
+    with c.repository.sessions() as session:
+        assert session.scalar(select(func.count()).select_from(OutboxEventRow)) == count
+        assert len(c.journal.entries(session, c.row, start.operation_id)) == 2
+    # Renewal of authority cannot reset the original write intent.
+    continued = c.request.model_copy(update={"approval_id": "approval-renewed"})
+    blocked = c.journal.append(
+        c.actor,
+        continued,
+        start.operation_id,
+        c.plan,
+        "blocked",
+        pins,
+        expected=pending,
+        error_code="GITHUB_PUSH_UNCONFIRMED",
+    )
+    assert blocked.push_request_digest == pending.push_request_digest
+    assert c.journal.read(c.actor, c.plan.workspace_id, start.operation_id) == blocked
+
+
+def test_publication_operation_cannot_be_relabelled(ledger):
+    c = ledger
+    start = prepared(c)
+    other = c.request.model_copy(update={"command_id": "other"})
+    with pytest.raises(DomainError):
+        c.journal.append(
+            c.actor,
+            other,
+            start.operation_id,
+            c.plan,
+            "push_intent",
+            pins,
+            expected=start,
+            request_digest="b" * 64,
+        )
+    assert c.journal.read(c.actor, c.plan.workspace_id, start.operation_id) == start
+
+
+def test_publication_claim_is_serialized_with_native_audit(ledger):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    c = ledger
+    rendezvous = Barrier(2)
+
+    def claim(command):
+        request = c.request.model_copy(update={"command_id": command})
+        rendezvous.wait(timeout=10)
+        try:
+            return c.journal.append(
+                c.actor, request, operation(c, request), c.plan, "prepared", pins
+            )
+        except DomainError as e:
+            assert e.code == "GITHUB_PUBLICATION_JOURNAL_INVALID"
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        claims = list(threads.map(claim, ["first", "second"]))
+    (winner,) = [value for value in claims if value is not None]
+    assert c.journal.read(c.actor, c.plan.workspace_id, winner.operation_id) == winner
+    with c.repository.sessions() as session:
+        assert (
+            len(
+                session.scalars(
+                    select(AuditEventRow).where(AuditEventRow.event_type == EVENT)
+                ).all()
+            )
+            == 1
+        )

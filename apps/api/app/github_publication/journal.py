@@ -2,11 +2,11 @@
 
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.core.errors import DomainError
-from app.db.models import AuditEventRow
+from app.db.models import AuditEventRow, TaskRow
 from app.github_publication.lifecycle import ZERO, fold
 from app.models.agent_runtime import RecordCheckpointCommand
 from app.models.publication_lifecycle import PublicationEntry
@@ -21,6 +21,43 @@ def fail():
         "Publication history or checkpoint differs from protected intent.",
         409,
     )
+
+
+def publication_id(plan, command_id):
+    return "publication-" + digest(
+        dict(task=plan.task_id, workspace=plan.workspace_id, command=command_id)
+    )
+
+
+def require_original_intent(session, plan, request, operation_id):
+    """Check the outer approval and the effect, independently of caller-selected IDs."""
+    if operation_id != publication_id(plan, request.command_id):
+        fail()
+    data = AuditEventRow.payload["payload"]
+    prior = data["entry"]["plan"]
+    conflict = session.scalar(
+        select(AuditEventRow.id)
+        .where(
+            AuditEventRow.event_type == EVENT,
+            AuditEventRow.task_id == plan.task_id,
+            or_(
+                data["approvalId"].as_string() == request.approval_id,
+                and_(
+                    data["entry"]["kind"].as_string() == "prepared",
+                    prior["repository_id"].as_integer() == plan.repository_id,
+                    prior["branch"].as_string() == plan.branch,
+                    prior["commit_sha"].as_string() == plan.commit_sha,
+                ),
+            ),
+            or_(
+                data["operationId"].as_string().is_distinct_from(operation_id),
+                data["commandId"].as_string().is_distinct_from(request.command_id),
+            ),
+        )
+        .limit(1)
+    )
+    if conflict is not None:
+        fail()
 
 
 class PublicationJournal:
@@ -58,6 +95,11 @@ class PublicationJournal:
                 or snapshot.plan.task_id != row.task_id
                 or snapshot.plan.actor_id != row.actor_id
                 or snapshot.plan.runtime_run_id != row.runtime_run_id
+                or any(
+                    publication_id(snapshot.plan, event.payload["payload"]["commandId"])
+                    != operation_id
+                    for event in events
+                )
             ):
                 fail()
             return entries
@@ -74,9 +116,7 @@ class PublicationJournal:
 
     def acknowledged_draft(self, session, actor, row, request, plan):
         """Read an already completed draft and link its effect receipt to the queued approval."""
-        operation_id = "publication-" + digest(
-            dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
-        )
+        operation_id = publication_id(plan, request.command_id)
         try:
             entries = self.entries(session, row, operation_id)
         except DomainError as error:
@@ -120,7 +160,18 @@ class PublicationJournal:
         checkpoint or effect success is invented by an audit-only transition.
         """
         with self.repository.leases._write() as session:
+            # SQLite leases acquire BEGIN IMMEDIATE. Serialize the same
+            # task on row-locking databases before checking prior claims.
+            if session.get_bind().dialect.name != "sqlite":
+                if (
+                    session.scalar(
+                        select(TaskRow.id).where(TaskRow.id == plan.task_id).with_for_update()
+                    )
+                    is None
+                ):
+                    fail()
             row = self.service.live(actor, request, plan, session)
+            require_original_intent(session, plan, request, operation_id)
             if expected is None:
                 exists = session.scalar(
                     select(AuditEventRow)

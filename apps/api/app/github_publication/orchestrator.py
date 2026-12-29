@@ -8,7 +8,7 @@ from app.agent_runtime.authorization import ScopedRuntimeEvidenceActor
 from app.core.errors import DomainError
 from app.github_publication.branch_publication import publish_branch
 from app.github_publication.git_https import GitHubPushHTTPS
-from app.github_publication.journal import PublicationJournal
+from app.github_publication.journal import PublicationJournal, publication_id
 from app.github_publication.lifecycle import update_intent
 from app.github_publication.publisher_api import GitHubPublisherAPI
 from app.github_publication.publisher_app import publication_pass
@@ -54,9 +54,7 @@ def advance_publication(
     if isinstance(service, PublicationService):
         actor = service.execution_actor(actor, request, plan)
     journal = PublicationJournal(service)
-    operation_id = "publication-" + digest(
-        dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
-    )
+    operation_id = publication_id(plan, request.command_id)
 
     def extra_authority():
         if additional_guard is not None:
@@ -237,6 +235,7 @@ def advance_publication(
                     git,
                     branch=plan.branch,
                     parent_sha=plan.parent_sha,
+                    approved_base_sha=plan.approved_base_sha,
                     commit_sha=plan.commit_sha,
                     expected_remote_sha=plan.expected_remote_sha,
                     objects=program.objects,

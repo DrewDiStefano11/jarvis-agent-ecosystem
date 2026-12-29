@@ -383,3 +383,25 @@ def test_creation_with_known_number_and_unverified_author_stays_held(draft, user
     assert draft.advance().state == "blocked"
     assert "pr_created" not in draft.effects
     assert (draft.provider.posts, draft.provider.patches) == (1, 0)
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize("fault", ["missing", "head", "base"])
+def test_confirmed_pr_also_requires_current_refs_after_lost_reply(draft, method, fault):
+    if method == "PATCH":
+        assert draft.advance().pr_number == 7
+        draft.rows[:] = draft.rows[:3]
+        draft.effects.clear()
+        draft.provider.prs[0]["title"] = "Prior revision"
+        draft.fault = "patch_ack"
+    else:
+        draft.provider.lose_ack = True
+    assert draft.advance().state == "blocked"
+    draft.listed = False
+    draft.fault = fault
+    observed = draft.advance()
+    assert observed.state == "blocked" and observed.pr_number is None
+    assert "pr_created" not in draft.effects
+    draft.fault = None
+    assert draft.advance().pr_number == 7
+    assert (draft.provider.posts, draft.provider.patches) == (1, int(method == "PATCH"))
