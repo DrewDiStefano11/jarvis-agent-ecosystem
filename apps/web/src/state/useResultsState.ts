@@ -40,9 +40,8 @@ export function useResultsState() {
   const inflight = useRef(false)
   const generation = useRef(0)
 
-  const discover = useCallback(async (denied?: { taskId: string; actorId: string }) => {
-    const current = ++generation.current
-    setLoading(true)
+  const clearReviewer = useCallback(() => {
+    generation.current += 1
     setScope(null)
     setActorId(null)
     setOperatorMissing(false)
@@ -52,6 +51,12 @@ export function useResultsState() {
     setTaskExecutions({})
     taskReads.current.clear()
     setTaskErrors({})
+  }, [])
+
+  const discover = useCallback(async (denied?: { taskId: string; actorId: string }) => {
+    clearReviewer()
+    const current = generation.current
+    setLoading(true)
     try {
       const operator = await request<{ actorId: string } | null>('/api/results/operator')
       if (current !== generation.current) return
@@ -69,7 +74,7 @@ export function useResultsState() {
     } catch (caught) {
       if (current === generation.current) { setActorId(null); setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
     } finally { if (current === generation.current) setLoading(false) }
-  }, [])
+  }, [clearReviewer])
 
   const refresh = useCallback(() => discover(), [discover])
 
@@ -126,13 +131,28 @@ export function useResultsState() {
     if (digest !== artifact.resultHash) throw new Error('Result artifact hash did not match its saved evidence')
     return text
   }, [actorId, scope])
+  const artifactFailure = useCallback((artifact: ReviewedArtifact, cause: unknown) => {
+    if (scope !== generation.current) return
+    if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+      // Content access can be withdrawn between discovery and preview.
+      // Require a manual refresh so a denied auto-preview cannot loop.
+      clearReviewer()
+    } else {
+      setPreviews(previous => {
+        const next = { ...previous }
+        delete next[artifact.id]
+        return next
+      })
+    }
+    setError(cause instanceof Error ? cause.message : 'Result artifact unavailable')
+  }, [scope, clearReviewer])
   const preview = useCallback(async (artifact: ReviewedArtifact) => {
     try {
       const value = JSON.parse(await artifactText(artifact)) as PlanningResult
       if (scope === generation.current) { setPreviews(current => ({ ...current, [artifact.id]: value })); setError('') }
     }
-    catch (caught) { if (scope === generation.current) setError(caught instanceof Error ? caught.message : 'Preview failed') }
-  }, [artifactText, scope])
+    catch (caught) { artifactFailure(artifact, caught) }
+  }, [artifactFailure, artifactText, scope])
   const download = useCallback(async (artifact: ReviewedArtifact) => {
     try {
       const text = await artifactText(artifact)
@@ -140,8 +160,8 @@ export function useResultsState() {
       const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
       const link = document.createElement('a'); link.href = url; link.download = `${artifact.id}.json`; link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (caught) { if (scope === generation.current) setError(caught instanceof Error ? caught.message : 'Download failed') }
-  }, [artifactText, scope])
+    } catch (caught) { artifactFailure(artifact, caught) }
+  }, [artifactFailure, artifactText, scope])
   const loadTask = useCallback(async (taskId: string) => {
     if (!actorId || scope !== generation.current) return
     const read = Symbol()
@@ -167,5 +187,5 @@ export function useResultsState() {
       if (current()) taskReads.current.delete(taskId)
     }
   }, [actorId, scope, discover])
-  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
+  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors, pending, receipt: actorId && receipt?.actorId === actorId ? receipt : null, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
 }

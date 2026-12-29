@@ -351,7 +351,7 @@ export function Library() {
                       <strong>{inspectedReviewer ? `${inspectedReviewer.name} (${inspectedArtifact.review.actorId})` : inspectedArtifact.review.actorId}</strong>
                     </div>
                     <div className="lib-prov-cell is-full">
-                      <small>Verified SHA-256 Digest</small>
+                      <small>{inspectedPreview ? 'Verified SHA-256 Digest' : 'Recorded SHA-256 Digest'}</small>
                       <strong>{inspectedArtifact.resultHash}</strong>
                     </div>
                   </div>
@@ -360,7 +360,7 @@ export function Library() {
 
               <footer className="lib-receipt-dock">
                 <div className="lib-receipt-left">
-                  <span className="lib-receipt-badge">SHA-256 Verified</span>
+                  <span className="lib-receipt-badge">{inspectedPreview ? 'SHA-256 Verified' : 'Content unverified'}</span>
                   <div className="lib-receipt-meta">
                     <code>{inspectedArtifact.resultHash.slice(0, 24)}…</code>
                     <span>Accepted by {inspectedArtifact.review.actorId} · {formatTimestamp(inspectedArtifact.review.reviewedAt)}</span>

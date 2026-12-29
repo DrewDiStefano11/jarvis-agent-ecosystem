@@ -119,6 +119,41 @@ describe('Home Command Interface', () => {
     vi.mocked(useAppStore).mockReturnValue(makeStore())
   })
 
+  it.each(['success', 'failure'])('manual_snapshot coalesces the slow state read and task discovery after %s', async outcome => {
+    const store = makeStore()
+    let finish!: () => void
+    store.refresh = vi.fn((onFailure?: () => void) => new Promise<void>(resolve => {
+      finish = () => {
+        if (outcome === 'success') store.lastSync = '2026-12-01T00:00:15Z'
+        else onFailure?.()
+        resolve()
+      }
+    }))
+    store.goals.selected = {
+      id: 'goal-a', conversationId: 'conv-a', taskId: 'task-scout-1',
+      title: 'Plan release', messages: [], planning: true,
+    } as unknown as NonNullable<typeof store.goals.selected>
+    const read = vi.spyOn(client, 'request').mockImplementation(async path =>
+      path === '/api/results/operator' ? { actorId: 'reviewer' } : [],
+    )
+    function Page() {
+      store.results = useResultsState()
+      vi.mocked(useAppStore).mockReturnValue(store)
+      return <Home />
+    }
+    const page = () => <MemoryRouter><Page /></MemoryRouter>
+    try {
+      const view = render(page())
+      const reads = () => read.mock.calls.filter(([path]) => path.endsWith('/task-scout-1/executions'))
+      await waitFor(() => expect(reads()).toHaveLength(1))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh saved work' })) })
+      expect(store.refresh).toHaveBeenCalledTimes(1)
+      await act(async () => { finish(); view.rerender(page()) })
+      await waitFor(() => expect(reads()).toHaveLength(2))
+      expect(read.mock.calls.filter(([path]) => path === '/api/results/operator')).toHaveLength(2)
+    } finally { read.mockRestore() }
+  })
+
   it('result_discovery reads the selected task once per reviewer refresh', async () => {
     const store = makeStore()
     store.goals.selected = {

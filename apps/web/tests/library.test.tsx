@@ -110,6 +110,8 @@ describe('Library verified archive workspace', () => {
     // Switch back to All and check Provenance tab
     fireEvent.click(screen.getByRole('button', { name: 'All (2)' }))
     fireEvent.click(screen.getByRole('tab', { name: 'Provenance' }))
+    expect(screen.getByText('Recorded SHA-256 Digest')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('heading', { name: 'fitcore-roadmap.md' }))
     expect(screen.getByText('Verified SHA-256 Digest')).toBeInTheDocument()
   })
 })
@@ -169,4 +171,60 @@ it.each([true, false])('result_discovery withholds unmeasured archive counts (lo
   render(<MemoryRouter><Library /></MemoryRouter>)
   expect(screen.queryByText(/No accepted deliverables|0 Accepted|0 Verified|0 of 0 outputs|All \(0\)/)).not.toBeInTheDocument()
   expect(screen.getByText(loading ? 'Loading accepted outputs…' : 'Accepted outputs unavailable.')).toBeVisible()
+})
+
+
+it.each(['preview', 'download'] as const)('manual_snapshot invalidates A when the same reviewer loses B during %s', async operation => {
+  const text = JSON.stringify({ summary: 'Scoped result' })
+  const artifacts = ['first', 'second'].map(id => ({
+    id, resultHash: createHash('sha256').update(text).digest('hex'),
+  }))
+  const read = vi.spyOn(client, 'request').mockImplementation(async path => {
+    if (path === '/api/results/operator') return { actorId: 'reviewer' }
+    return path === '/api/results/artifacts' ? artifacts : []
+  })
+  const network = vi.fn().mockResolvedValueOnce(new Response(text))
+    .mockResolvedValueOnce(new Response('private error', { status: 403 }))
+  vi.stubGlobal('fetch', network)
+  try {
+    const shared = renderHook(() => useResultsState())
+    await act(async () => { await shared.result.current.refresh() })
+    const first = shared.result.current.artifacts[0]!
+    const second = shared.result.current.artifacts[1]!
+    const old = shared.result.current.preview
+    await act(async () => { await old(first) })
+    expect(shared.result.current.previews.first?.summary).toBe('Scoped result')
+    await act(async () => { await shared.result.current[operation](second) })
+    expect(shared.result.current.loaded).toBe(false)
+    expect(shared.result.current.actorId).toBeNull()
+    expect(shared.result.current.previews).toEqual({})
+    expect(shared.result.current.artifacts).toEqual([])
+    expect(shared.result.current.error).not.toContain('private error')
+    await act(async () => { await old(first) })
+    expect(network).toHaveBeenCalledTimes(2)
+  } finally { read.mockRestore(); vi.unstubAllGlobals() }
+})
+
+it('manual_snapshot marks a mismatched artifact digest as unverified and drops cached content', async () => {
+  const text = JSON.stringify({ summary: 'Trusted result', recommendations: [], risks: [], assumptions: [], missingInformation: [] })
+  const artifact = { id: 'one', name: 'result.json', taskId: 't', resultHash: createHash('sha256').update(text).digest('hex'),
+    summary: 'Example', review: { id: 'r', actorId: 'reader', reviewedAt: '2026-11-10T00:00:00Z' } }
+  const read = vi.spyOn(client, 'request').mockImplementation(async path =>
+    path.endsWith('/operator') ? { actorId: 'reviewer' } : path.endsWith('/artifacts') ? [artifact] : [],
+  )
+  const content = vi.spyOn(client, 'requestText').mockResolvedValueOnce(text).mockResolvedValue('changed')
+  function Page() {
+    const results = useResultsState()
+    vi.mocked(useAppStore).mockReturnValue({ results, tasks: [], agents: [] } as unknown as ReturnType<typeof useAppStore>)
+    return <Library />
+  }
+  try {
+    render(<MemoryRouter><Page /></MemoryRouter>)
+    await screen.findByText('SHA-256 Verified')
+    fireEvent.click(screen.getByRole('button', { name: 'Preview output' }))
+    await screen.findByText(/hash did not match/)
+    expect(screen.queryByText('SHA-256 Verified')).not.toBeInTheDocument()
+    expect(screen.queryByText('Trusted result')).not.toBeInTheDocument()
+    expect(content).toHaveBeenCalledTimes(2)
+  } finally { content.mockRestore(); read.mockRestore() }
 })

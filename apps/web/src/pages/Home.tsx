@@ -825,9 +825,9 @@ export function Home() {
                           type="button"
                           className="secondary"
                           onClick={() => {
-                            void refreshState()
+                            // Successful sync changes lastSync and already refreshes results.
+                            void refreshState(() => { void refreshResults() })
                             void inspect(goals.selected!.id)
-                            void refreshResults()
                           }}
                         >
                           Refresh saved work
