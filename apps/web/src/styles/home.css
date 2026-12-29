@@ -1435,3 +1435,56 @@ html[data-home-immersive="true"] .mission-shell .content:has(.chat-shell) {
     padding-block: 6px;
   }
 }
+
+.home-document-attachments {
+  display: grid;
+  gap: .35rem;
+  padding: .25rem .5rem;
+  min-width: 0;
+}
+
+.home-document-controls,
+.home-document-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem .65rem;
+}
+
+.home-document-attachments label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem;
+  font-size: .8rem;
+}
+
+.home-document-attachments :is(select, input) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.home-document-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.home-document-list li {
+  padding: .25rem 0;
+  font-size: .82rem;
+}
+
+.home-document-picker {
+  max-height: min(18rem, 38vh);
+  overflow: auto;
+}
+
+.home-document-answer {
+  overflow-wrap: anywhere;
+}
+
+.home-document-answer p {
+  white-space: pre-wrap;
+}

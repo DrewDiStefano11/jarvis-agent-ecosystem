@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from sqlalchemy import case, func, or_, select
 
-from app.conversation.repository import ConversationTurnRow
+from app.conversation.repository import VISIBLE_TURN_STATES, ConversationTurnRow
 from app.core.errors import DomainError
 from app.goals.repository import ConversationRow
 from app.models.personal_memory import (
@@ -83,7 +83,7 @@ class PersonalMemoryRepository:
             select(ConversationTurnRow.id)
             .where(
                 ConversationTurnRow.conversation_id == identifier,
-                ConversationTurnRow.state == "completed",
+                ConversationTurnRow.state.in_(VISIBLE_TURN_STATES),
             )
             .limit(1)
         ):

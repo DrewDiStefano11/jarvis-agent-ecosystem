@@ -134,9 +134,9 @@ function parseSnapshot(payload: Record<string, unknown>): {
 export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState(initial)
   const goals = useGoalsState()
-  const chat = useConversationState()
   const results = useResultsState()
   const runtime = useRuntimeState(state.lastSync)
+  const chat = useConversationState(state.syncRevision, runtime.actorId)
   const catalog = useCatalogState(runtime.refreshRuntime)
   const office = useOfficeState(state.lastSync)
   const tools = useToolExecutionState(runtime.actorId, runtime.taskId, state.lastSync)

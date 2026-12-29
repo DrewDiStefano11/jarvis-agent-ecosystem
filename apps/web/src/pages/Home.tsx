@@ -6,6 +6,7 @@ import { AgentAvatar } from '../components/AgentAvatar'
 import { ConversationMemoryScope } from '../components/ConversationMemoryScope'
 import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
 import { HomeAcceptedWork } from '../components/HomeAcceptedWork'
+import { HomeDocumentAnswer } from '../components/HomeDocumentAnswer'
 import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
 import { NavIcon } from '../components/NavIcon'
@@ -340,7 +341,7 @@ export function Home() {
               type="button"
               className="secondary chat-rail-new"
               aria-label="Start new conversation"
-              disabled={goals.busy || chat?.busy}
+              disabled={goals.busy || chat?.busy || chat?.documents?.busy}
               onClick={() => {
                 chat?.clear()
                 goals.newConversation()
@@ -409,7 +410,7 @@ export function Home() {
               <li key={thread.id}>
                 <button
                   aria-current={thread.id === chatThread?.id ? 'true' : undefined}
-                  disabled={chat.busy || goals.busy || Boolean(goals.pending)}
+                  disabled={chat.busy || chat.documents?.busy || goals.busy || Boolean(goals.pending)}
                   onClick={() => {
                     goals.newConversation()
                     setContinuingId(null)
@@ -429,7 +430,7 @@ export function Home() {
               <li key={goal.id}>
                 <button
                   aria-current={goal.id === goals.selected?.id ? 'true' : undefined}
-                  disabled={chat?.busy}
+                  disabled={chat?.busy || chat?.documents?.busy}
                   onClick={() => {
                     chat?.clear()
                     setContinuingId(null)
@@ -587,7 +588,9 @@ export function Home() {
                         <span className="chat-assistant-avatar" aria-hidden="true"><NavIcon name="sparkles" /></span>
                         <div><strong>Jarvis</strong><p className="muted">{turn.model}</p></div>
                       </div>
-                      <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{turn.reply}</p>
+                      {turn.documentAnswer
+                        ? <HomeDocumentAnswer answer={turn.documentAnswer} project={chatThread.documents?.[0]?.projectId} />
+                        : <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{turn.reply}</p>}
                       <small className="muted">Received <time dateTime={turn.observedAt}>{new Date(turn.observedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></small>
                     </article>
                   </div>

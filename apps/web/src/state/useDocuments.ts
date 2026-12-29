@@ -26,7 +26,7 @@ export function documentError(error: unknown) {
   return error instanceof Error ? error.message : 'The document request failed. Try again.'
 }
 
-export function useDocuments(project: string, conversation: string) {
+export function useDocuments(project: string, conversation: string, initialPreview?: PreviewTarget) {
   const [list, setList] = useState<DocumentPage | null>(null)
   const [listError, setListError] = useState('')
   const [filters, setFilters] = useState({ q: '', format: '', offset: 0, linked: false })
@@ -38,7 +38,7 @@ export function useDocuments(project: string, conversation: string) {
   const [progress, setProgress] = useState('')
   const [answer, setAnswer] = useState<(DocumentAnswer & { question: string }) | null>(null)
   const [asking, setAsking] = useState(false)
-  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null)
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(initialPreview ?? null)
   const [previewData, setPreviewData] = useState<{ target: PreviewTarget; state: DocumentPreviewState } | null>(null)
   const preview = previewTarget && (previewData?.target === previewTarget
     ? previewData.state : { ...previewTarget, item: null, source: null, error: '' })
