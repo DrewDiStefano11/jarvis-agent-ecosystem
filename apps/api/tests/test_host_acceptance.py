@@ -1078,3 +1078,15 @@ def test_gap_detection_covers_only_observed_dates_and_unreadable_markers(tmp_pat
 
     monkeypatch.setattr(Path, "lstat", inaccessible)
     assert host.evaluate_reliability(home, 7)["ledgerEvidence"] == "write_gap"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"x", b"2026-01-01", b"2026-02-30\\n", b"0" * 65537],
+    ids=["partial", "missing-eol", "invalid-date", "oversize"],
+)
+def test_invalid_durable_gap_dates_block_older_ledger(tmp_path, content):
+    home = tmp_path / "runtime"
+    _write_reliability_window(home, days=8)
+    (home / "reliability-write-gaps.log").write_bytes(content)
+    assert host.evaluate_reliability(home, 8)["ledgerEvidence"] == "write_gap"

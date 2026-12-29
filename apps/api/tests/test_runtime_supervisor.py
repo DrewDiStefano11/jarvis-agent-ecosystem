@@ -2324,7 +2324,10 @@ def test_supervisor_run_releases_lock_when_job_close_fails(
     assert released == [config.runtime_home / "supervisor.lock", config.lock_path]
     state = read_json(config.state_path)
     assert state is not None
-    assert state["supervisorState"] == "stopped"
+    assert state["supervisorState"] == "failed"
+    assert state["lastCleanSupervisorShutdown"] is None
+    assert state["reliability"]["cleanShutdowns"] == 0
+    assert state["reliability"]["supervisorFailures"] == 1
 
 
 def test_supervisor_run_records_reliability_and_detects_unclean_previous_state(
@@ -2478,3 +2481,121 @@ def test_runtime_home_lock_prevents_conflicting_supervisors(tmp_path, monkeypatc
         assert not (config.runtime_home / "reliability.json").exists()
         with SingletonLock(config.lock_path):
             pass
+
+
+def _idle_supervisor(config, monkeypatch):
+    supervisor = RuntimeSupervisor(config)
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", lambda: None)
+    monkeypatch.setattr(supervisor, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(supervisor, "_probe_dependencies", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_ordered", lambda: None)
+    supervisor.stop_requested = True
+    return supervisor
+
+
+@pytest.mark.parametrize(
+    ("prior", "last", "expected"), [("running", "stopped", 0), ("stopped", "running", 1)]
+)
+def test_previous_shutdown_is_measured_under_lifetime_locks(
+    tmp_path, monkeypatch, prior, last, expected
+):
+    config = make_config(tmp_path)
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    atomic_write_json(config.state_path, {"supervisorState": prior})
+    supervisor = _idle_supervisor(config, monkeypatch)
+    with SingletonLock(config.lock_path):
+        atomic_write_json(
+            config.state_path,
+            {"supervisorState": last, "lastCleanSupervisorShutdown": "2026-10-01T00:00:00Z"},
+        )
+    assert supervisor.run() == 0
+    assert summarize(config.runtime_home)["uncleanShutdownsDetected"] == expected
+
+
+def test_final_state_failure_prevents_clean_shutdown(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    supervisor = _idle_supervisor(config, monkeypatch)
+    save = supervisor._write_state
+
+    def reject(state, **extra):
+        if state == "stopped":
+            raise OSError("simulated failure")
+        return save(state, **extra)
+
+    monkeypatch.setattr(supervisor, "_write_state", reject)
+    assert supervisor.run() == 1
+    summary = summarize(config.runtime_home)
+    assert summary["supervisorFailures"] == 1 and summary["cleanShutdowns"] == 0
+    assert read_json(config.state_path)["supervisorState"] == "failed"
+    with SingletonLock(config.lock_path), SingletonLock(config.runtime_home / "supervisor.lock"):
+        pass
+
+
+@pytest.mark.parametrize("fault", ["ownership", "ledger_and_marker"])
+def test_runtime_gap_survives_ownership_or_marker_outage(tmp_path, monkeypatch, fault):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor import reliability
+    from app.runtime_supervisor import supervisor as module
+    from tests.test_host_acceptance import _write_reliability_window, host
+
+    config = make_config(tmp_path)
+    home = config.runtime_home
+    ensure_supervisor_homes(home, config.coordination_home, config.repository)
+    _write_reliability_window(home, days=8)
+    start = datetime.now(UTC) - timedelta(days=7)
+    assert host.evaluate_reliability(home, 8, start=start)["status"] == "PASS"
+    supervisor = _idle_supervisor(config, monkeypatch)
+    original = module.record_event
+    marker = Path.open
+
+    def restricted(path, *args, **kwargs):
+        if path.name.startswith("reliability-gap-"):
+            raise PermissionError("no new marker")
+        return marker(path, *args, **kwargs)
+
+    def outage():
+        with monkeypatch.context() as faults:
+            if fault == "ownership":
+                faults.setattr(module, "verified_runtime_home", lambda *args: False)
+                faults.setattr(
+                    module,
+                    "record_event",
+                    lambda *a, **k: pytest.fail("reopened an unverified path"),
+                )
+            else:
+
+                def fail_write(*args, **kwargs):
+                    raise OSError("write failed")
+
+                faults.setattr(reliability, "atomic_write_json", fail_write)
+                faults.setattr(Path, "open", restricted)
+            assert not supervisor._record_reliability(
+                "process.failure", component="api", detail="redacted"
+            )
+            assert supervisor._reliability_summary()["status"] == "blocked"
+            assert host.evaluate_reliability(home, 8, start=start)["ledgerEvidence"] == "write_gap"
+        assert module.record_event is original
+
+    monkeypatch.setattr(supervisor, "_start_ordered", outage)
+    assert supervisor.run() == 0
+    assert read_json(config.state_path)["reliability"]["status"] == "blocked"
+    assert next(home.glob("reliability-gap-*.flag")).is_file()
+    assert _idle_supervisor(config, monkeypatch).run() == 0
+    monkeypatch.setattr(host, "run_check", lambda *a, **kw: pytest.fail("live dispatch"))
+    code = host.main(
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "--reliability-runtime-home",
+            str(home),
+            "--campaign-start",
+            start.isoformat(),
+            "--local-model",
+            "--model",
+            "fixture",
+        ]
+    )
+    report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
+    assert code == 2 and report["checks"][0]["ledgerEvidence"] == "write_gap"
+    assert report["checks"][1]["reason"] == "requested_preflight_not_passing"

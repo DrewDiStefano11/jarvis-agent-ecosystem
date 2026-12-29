@@ -53,9 +53,10 @@ Each invocation creates a fresh run directory under ignored `.local/permanent-ho
 
 Statuses are `PASS`, `FAIL`, `BLOCKED`, and `NOT TESTED`. Exit 1 means an executed check failed. Exit 2 means acceptance remains incomplete or blocked. Individual green controls cannot produce full readiness; all six operational criteria retain `NOT TESTED` until their complete host evidence is evaluated independently. This initial runner does not aggregate external attestations or substitute assertions for actual host security evidence.
 
-`--reliability-runtime-home` is the one explicit exception for Criterion A: it reads only the
-supervisor-owned `reliability.json` ledger from the given verified runtime home and adds a
-`reliability-window` check. The default window is seven UTC days (`--reliability-window-days`, 1–60).
+The explicit Criterion A option --reliability-runtime-home reads the supervisor's
+reliability.json, dated write-gap flags and reliability-write-gaps.log in the
+verified runtime home. The reliability-window check defaults to seven UTC
+dates. Use --reliability-window-days to select 1–60 dates.
 The check is `PASS` only when the supervisor recorded a heartbeat on each distinct UTC day
 in the window and a supervisor start, with no supervisor failure or unconfirmed process
 termination. It is `BLOCKED` when any required heartbeat or start is missing and `FAIL` when a
@@ -99,9 +100,21 @@ when they differ. An unsuccessful event write creates an empty
 `reliability-gap-YYYY-MM-DD.flag` in the runtime home for the affected UTC
 date. A covered gap blocks acceptance even after restart or a later successful
 write. Preserve those markers and use a new, independently corroborated
-window that excludes affected dates. If storage also refuses the marker, the
-supervisor logs both failures. Review the logs independently before accepting
-a campaign, including any period of unavailable storage.
+window that excludes affected dates. Stop legacy supervisors before upgrades.
+The additional runtime lock prevents simultaneous writers using separate
+coordination directories.
+
+The supervisor opens an independent date log under both locks and verified
+ownership. It stores only affected UTC dates, including missed records during
+temporary loss of the ownership marker. It retries creation of the dated flags
+after ownership returns. A malformed, oversized or inaccessible date log
+blocks a positive assessment. An older installation may have no date log.
+Retain all files with the release evidence. When storage loses both the record
+and the separate signals, no local file can prove completeness. Inspect
+independent timestamped observations and service logs for any such interruption.
+A clean shutdown is counted only after cleanup, Job Object closure and
+successful persistence of the stopped state. The stopped state file contains
+the snapshot just before that final ledger event.
 The report separately counts supervisor starts, unclean shutdowns, process failures
 and worker recovery attempts. Verify actual restoration with the timestamped evidence.
 A `PASS` here attests only to the

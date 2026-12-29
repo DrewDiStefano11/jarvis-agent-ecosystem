@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from app.runtime_supervisor.io import atomic_write_json, utc_now
 
@@ -219,9 +221,97 @@ def _gap_path(runtime_home: Path, day: date) -> Path:
     return runtime_home / f"reliability-gap-{day.isoformat()}.flag"
 
 
+def mark_write_gap(runtime_home: Path, day: date) -> None:
+    try:
+        with _gap_path(runtime_home, day).open("xb") as stream:
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        pass
+
+
+# A data-free fallback for transient marker reads and a full/unwritable
+# directory. Hold a verified file handle for the lifetime of the owner.
+# Never resolve a fresh writable path while root ownership is uncertain.
+_GAP_DATES = "reliability-write-gaps.log"
+_MAX_GAP_BYTES = 65536
+
+
+def _gap_dates(stream: BinaryIO) -> set[date]:
+    data = stream.read(_MAX_GAP_BYTES + 1)
+    if len(data) > _MAX_GAP_BYTES or len(data) % 11:
+        raise ValueError("Malformed reliability write history")
+    days = set()
+    for offset in range(0, len(data), 11):
+        entry = data[offset : offset + 11]
+        day = date.fromisoformat(entry[:10].decode("ascii"))
+        if (day.isoformat() + "\n").encode("ascii") != entry:
+            raise ValueError("Invalid reliability write date")
+        days.add(day)
+    return days
+
+
+def _ordinary_history(path: Path):
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError("Invalid reliability write history file")
+    return info
+
+
+def _existing_history(path: Path, *, writable=False):
+    info = _ordinary_history(path)
+    stream = path.open("r+b" if writable else "rb", buffering=0)
+    try:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("Reliability write history changed")
+        return stream, _gap_dates(stream)
+    except BaseException:
+        stream.close()
+        raise
+
+
+class WriteGapHistory:
+    """Opened under both lifetime locks. Store at most one UTC date per affected day."""
+
+    def __init__(self, home: Path):
+        path = home / _GAP_DATES
+        try:
+            self.stream = path.open("xb", buffering=0)
+            self.days: set[date] = set()
+        except FileExistsError:
+            self.stream, self.days = _existing_history(path, writable=True)
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def miss(self, day: date) -> None:
+        if day in self.days:
+            return
+        payload = (day.isoformat() + "\n").encode("ascii")
+        end = self.stream.seek(0, os.SEEK_END)
+        if end + len(payload) > _MAX_GAP_BYTES or self.stream.write(payload) != len(payload):
+            raise OSError("Cannot retain the missed reliability date")
+        os.fsync(self.stream.fileno())
+        self.days.add(day)
+
+
 def has_write_gap(runtime_home: Path, summary: dict[str, Any]) -> bool:
     """Check only covered dates. A marker needs no contents or read access."""
     start = date.fromisoformat(summary["windowStart"])
+    end = date.fromisoformat(summary["windowEnd"])
+    try:
+        stream, days = _existing_history(runtime_home / _GAP_DATES)
+    except FileNotFoundError:
+        pass  # A legacy installation may have only the ledger.
+    except (OSError, ValueError):
+        return True
+    else:
+        stream.close()
+        if any(start <= day <= end for day in days):
+            return True
     for offset in range(summary["windowDays"]):
         try:
             _gap_path(runtime_home, start + timedelta(days=offset)).lstat()
@@ -258,10 +348,7 @@ def record_event(
         # Create a separate presence-only marker without touching previous
         # evidence. Later successful appends must never clear it.
         try:
-            with _gap_path(runtime_home, timestamp.date()).open("xb"):
-                pass
-        except FileExistsError:
-            pass
+            mark_write_gap(runtime_home, timestamp.date())
         except OSError as error:
             raise OSError("Reliability event and write-gap marker both failed") from error
         raise
