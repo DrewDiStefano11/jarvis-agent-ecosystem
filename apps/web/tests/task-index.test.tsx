@@ -60,3 +60,19 @@ test('stale and unknown collection stays distinct from confirmed empty with shar
 test('blocked and awaiting approval views use reported record evidence',async()=>{
  render(<TaskIndex {...props([{...root,blockedBy:['dependency-id']},child,done])}/>);await userEvent.click(screen.getByRole('button',{name:'Filters'}));await userEvent.selectOptions(screen.getByLabelText('View'),'blocked');expect(screen.getByText(/1 of 1 matching/)).toBeInTheDocument();await userEvent.selectOptions(screen.getByLabelText('View'),'approval');expect(screen.getByText(/1 of 1 matching/)).toBeInTheDocument();expect(screen.getByRole('button',{name:'Open Root request'})).toBeInTheDocument()
 })
+
+test('existing rows refresh related records, approval counts and actions on the next snapshot', async () => {
+ const initial = props()
+ const page = render(<TaskIndex {...initial}/>)
+ const table = () => within(screen.getByRole('table', { name: 'Task record index' }))
+ expect(table().getByText('0 blockers · 1 pending approval records')).toBeInTheDocument()
+ const handler = vi.fn()
+ const next = { ...initial, approvals: [], agents: [{ id: 'scout', name: 'Renamed agent' }] as Agent[], onInspect: handler }
+ const tasks = [{ ...root, title: 'Corrected root' }, child, done]
+ page.rerender(<TaskIndex {...next} tasks={tasks}/>)
+ expect(table().queryByText('0 blockers · 1 pending approval records')).not.toBeInTheDocument()
+ expect(table().getAllByText('Renamed agent').length).toBeGreaterThan(0)
+ expect(table().getByRole('button', { name: 'Corrected root' })).toBeEnabled()
+ await userEvent.click(table().getByRole('button', { name: 'Open Child research' }))
+ expect(handler).toHaveBeenCalledWith(child.id)
+})

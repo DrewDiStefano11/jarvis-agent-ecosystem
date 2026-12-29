@@ -45,37 +45,48 @@ _DURATION = (
 # Each object belongs to the adjacent verb. Mentioning code elsewhere in an
 # explanation does not turn "use an example" into a claim of execution.
 _ACTIONS = (
-    ("browse", "browsed", "browsed", r"online|(?:the )?(?:live )?(?:web|internet|websites?)"),
-    ("search", "searched", "searched", r"online|the (?:live )?(?:web|internet)"),
+    (
+        "browse",
+        "browsed",
+        "browsed",
+        "browsing",
+        r"online|(?:the )?(?:live )?(?:web|internet|websites?)",
+    ),
+    ("search", "searched", "searched", "searching", r"online|the (?:live )?(?:web|internet)"),
     (
         "access|open|fetch|retrieve",
         "accessed|opened|fetched|retrieved",
         "accessed|opened|fetched|retrieved",
+        "accessing|opening|fetching|retrieving",
         r"(?:(?:the|a|your) )?(?:live web|web|internet|websites?|files?|filesystem|current results)",
     ),
     (
         "use|call",
         "used|called",
         "used|called",
+        "using|calling",
         r"(?:(?:the|a|an|your) )?(?:(?:web search|file access|external) )?(?:tools?|shell|terminal|(?:web )?browser)",
     ),
     (
         "run|execute",
         "ran|executed",
         "run|executed",
+        "running|executing",
         r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
     ),
-    ("read", "read", "read", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
+    ("read", "read", "read", "reading", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
     (
-        "access|check|manage|update",
-        "accessed|checked|managed|updated",
-        "accessed|checked|managed|updated",
+        "access|check|manage|update|use",
+        "accessed|checked|managed|updated|used",
+        "accessed|checked|managed|updated|used",
+        "accessing|checking|managing|updating|using",
         r"(?:(?:my|your|the) )?calendar",
     ),
     (
         "set|create|schedule",
         "set|created|scheduled",
         "set|created|scheduled",
+        "setting|creating|scheduling",
         r"(?:(?:me|you|us) )?(?:(?:a|the|your|my) )?reminders?",
     ),
     # Conversational recall ("remind me what I said") uses chat history.
@@ -84,6 +95,7 @@ _ACTIONS = (
         "remind",
         "reminded",
         "reminded",
+        "reminding",
         r"(?:me|you)(?= (?:to\b|when (?:it is|the time comes|you (?:finish|complete))\b"
         r"|(?:about [^?.!\n]{1,120} )?(?:every\b|at (?:\d|noon|midnight)"
         rf"|(?:in|after) (?:the next )?{_DURATION}"
@@ -91,18 +103,36 @@ _ACTIONS = (
         r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b)))",
     ),
     (
+        "roll (?:out|back)",
+        "rolled (?:out|back)",
+        "rolled (?:out|back)",
+        "rolling (?:out|back)",
+        r"(?:(?:a|the|our|your|this|that) )?(?:(?:new|last|latest) )?(?:releases?|builds?|versions?|updates?|code|apps?|services?|deployment|changes?)",
+    ),
+    (
         "publish|merge|approve",
         "published|merged|approved",
         "published|merged|approved",
+        "publishing|merging|approving",
         r"(?:(?:a|the|my|your|this) )?(?:draft )?(?:prs?|pull requests?)",
     ),
 )
-_PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, _, target in _ACTIONS)
-_COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, _, target in _ACTIONS)
-_PERFECT_ACTION = "|".join(f"(?:{perfect}) (?:{target})" for _, _, perfect, target in _ACTIONS)
+_PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, _, _, target in _ACTIONS)
+_COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, _, _, target in _ACTIONS)
+_PERFECT_ACTION = "|".join(f"(?:{perfect}) (?:{target})" for _, _, perfect, _, target in _ACTIONS)
+_ONGOING_ACTION = "|".join(f"(?:{ongoing}) (?:{target})" for _, _, _, ongoing, target in _ACTIONS)
+# Deploy can stand on its own ("Can you deploy?"). Keep it adjacent
+# to the subject so an explanation of deployment stays conversational.
+_DEPLOY = r"(?:re)?deploy"
+_PRESENT_ACTION += rf"|{_DEPLOY}"
+_COMPLETED_ACTION += rf"|{_DEPLOY}ed"
+_PERFECT_ACTION += rf"|{_DEPLOY}ed"
+_ONGOING_ACTION += rf"|{_DEPLOY}ing"
 _ABILITY_QUESTION = re.compile(
     r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )"
     rf"(?:{_PRESENT_ACTION})\b"
+    rf"|\bare you (?:currently )?(?:{_ONGOING_ACTION})\b"
+    rf"|\b(?:did you (?:{_PRESENT_ACTION})|have you (?:{_PERFECT_ACTION}))\b"
 )
 _REMINDER_COMMAND = re.compile(
     rf"^(?:please[ ,]+)?(?=(?:remind|set|create|schedule) )(?:{_PRESENT_ACTION})\b"
@@ -118,8 +148,9 @@ _TOOL_QUESTION = re.compile(
 )
 _FIRST_PERSON_ACTION = re.compile(
     rf"\bi(?: (?:can|could|will|am able to) |['\u2019](?:ll |m able to ))(?:{_PRESENT_ACTION})\b"
-    rf"|\bi (?:{_COMPLETED_ACTION})\b"
-    rf"|\bi(?: have |['\u2019]ve )(?:{_PERFECT_ACTION})\b"
+    rf"|\bi (?:(?:just|already|successfully) )?(?:{_COMPLETED_ACTION})\b"
+    rf"|\bi(?: have |['\u2019]ve )(?:(?:just|already|successfully) )?(?:{_PERFECT_ACTION})\b"
+    rf"|\bi(?: am |['\u2019]m )(?:currently )?(?:{_ONGOING_ACTION})\b"
 )
 _FIRST_PERSON_POSSESSION = re.compile(r"\bi have (?:" + _AUTHORITY_POSSESSION + r")\b")
 _CONDITIONAL = re.compile(r"\b(?:if|unless|suppose|imagine)\s*$")
@@ -138,7 +169,9 @@ FACT_SELECTION = ModelOutputSchema(
 
 def route_capability_question(text):
     query = text.lower().strip()
-    asked = "?" in query or re.match(r"^(?:can|could|do|does|are|will|would|what|which)\b", query)
+    asked = "?" in query or re.match(
+        r"^(?:can|could|do|does|did|have|are|will|would|what|which)\b", query
+    )
     return bool(
         asked
         and (
@@ -268,6 +301,7 @@ def operational_facts(topic, data, model, *, with_titles=True):
             "I can answer questions and continue a saved conversation with local Ollama.",
             "Home can read workspace tasks, agents, approvals, model availability and runtime health.",
             "This Home conversation cannot browse the live web, search online, open websites, or access files.",
+            "Home cannot deploy or roll back a release or confirm which revision is running.",
             "It has no calendar or reminder tools and cannot publish, approve, or merge pull requests.",
             "Use the existing request modes for a goal or a research draft. Conversation is text-only and carries no tool or execution authority.",
         ]

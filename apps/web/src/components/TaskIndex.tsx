@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, memo, useMemo, useState, type ReactNode } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
 import { useReducedMotion } from 'motion/react'
 import type { Agent, Approval, Task, TaskStatus } from '../types/contracts'
@@ -50,8 +50,168 @@ const statusAccent: Record<string, string> = {
   retrying: '#f472b6',
 }
 
+const emptyIdentities: RuntimeIdentity[] = []
+
+type RowProps = Pick<Props, 'onInspect' | 'onPlan' | 'onCorrect'> & {
+  task: Task
+  byTask: ReadonlyMap<string, Task>
+  byIdentity: ReadonlyMap<string, RuntimeIdentity>
+  byAgent: ReadonlyMap<string, Agent>
+  isSelected: boolean
+  taskPending: number
+  setSelectedTaskId: (id: string) => void
+}
+
+// Paging in 50 more records should not rebuild the rows already on screen.
+// Updated records, lookup maps, counts, selection and handlers remain live.
+const TaskRecordRows = memo(function TaskRecordRows({
+  task, byTask, byAgent, byIdentity, isSelected, taskPending, onInspect, onPlan,
+  onCorrect, setSelectedTaskId,
+}: RowProps) {
+  const parent = byTask.get(task.parentTaskId ?? '')
+  const agentName = (id: string) => byIdentity.get(id)?.display_name ?? byAgent.get(id)?.name ?? id
+  const progress = Number.isFinite(task.progress) ? Math.max(0, Math.min(100, task.progress)) : 0
+  const correctable = ['under_review', 'failed', 'cancelled', 'completed'].includes(task.status)
+  return (
+    <>
+      <tr
+        role="row"
+        className={`task-index-row ${isSelected ? 'is-selected' : ''}`}
+        onClick={() => setSelectedTaskId(task.id)}
+      >
+        <td role="cell" className="task-index-title">
+          <div className="task-request-heading">
+            <span className={`task-request-symbol request-${task.status}`}>
+              <NavIcon name={task.error ? 'attention' : task.status === 'completed' ? 'approvals' : 'tasks'} />
+            </span>
+            <div>
+              <strong>{task.title}</strong>
+              <small>
+                {task.parentTaskId ? (
+                  <>
+                    Subtask of{' '}
+                    <button className="task-index-link" disabled={!parent} onClick={e => { e.stopPropagation(); onInspect(task.parentTaskId!) }}>
+                      {parent?.title ?? task.parentTaskId}
+                    </button>
+                  </>
+                ) : 'Root request'}{' '}
+                · {task.priority} priority
+              </small>
+            </div>
+          </div>
+          <details className="task-record-identity" onClick={e => e.stopPropagation()}>
+            <summary>Record details</summary>
+            <code>{task.id}</code>
+            <small>{task.retryCount}/{task.maxRetries} retries</small>
+            {task.error && <small>{task.error.code}</small>}
+            {task.correctionOfTaskId && (
+              <small>
+                Corrected follow-up to{' '}
+                <button className="task-index-link" disabled={!byTask.has(task.correctionOfTaskId)} onClick={() => onInspect(task.correctionOfTaskId!)}>
+                  {byTask.get(task.correctionOfTaskId)?.title ?? task.correctionOfTaskId}
+                </button>
+              </small>
+            )}
+          </details>
+          {task.childTaskIds.length > 0 && (
+            <details className="task-index-children" onClick={e => e.stopPropagation()}>
+              <summary>{task.childTaskIds.length} subtasks</summary>
+              {task.childTaskIds.map(id => (
+                <button key={id} disabled={!byTask.has(id)} onClick={() => onInspect(id)}>
+                  {byTask.get(id)?.title ?? id}
+                </button>
+              ))}
+            </details>
+          )}
+        </td>
+
+        <td role="cell" className="task-index-state">
+          <div className="task-state-primary">
+            {task.status === 'under_review' && task.result?.startsWith('model-execution:') ? (
+              <span>Awaiting your review</span>
+            ) : (
+              <span className="task-list-ring" aria-label={`${progress}% reported progress`}>
+                <svg viewBox="0 0 40 40" aria-hidden="true">
+                  <circle cx="20" cy="20" r="16" fill="none" stroke="#30394e" strokeWidth="3" />
+                  <circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" strokeWidth="3" pathLength="100" strokeDasharray={`${progress} 100`} transform="rotate(-90 20 20)" />
+                </svg>
+                <span>{progress}%</span>
+              </span>
+            )}
+            <Status value={task.status} />
+          </div>
+          <small>{task.statusMessage.slice(0, 140)}{task.statusMessage.length > 140 ? '...' : ''}</small>
+        </td>
+
+        <td role="cell" className="task-index-assignment">
+          {task.assignedAgentIds.length ? (
+            task.assignedAgentIds.map(id => (
+              <div className="task-assignee" key={id}>
+                <AgentAvatar id={id} name={agentName(id)} size="xs" active={task.status === 'in_progress'} />
+                <span>
+                  {agentName(id)}
+                  <small>{byIdentity.has(id) ? 'Registered identity' : byAgent.has(id) ? 'Demonstration agent' : 'Identity not loaded'}</small>
+                </span>
+              </div>
+            ))
+          ) : (
+            <span className="task-unassigned">Unassigned</span>
+          )}
+        </td>
+
+        <td role="cell" className="task-index-evidence">
+          {task.error && <strong>Error recorded</strong>}
+          {task.result !== null && <span className="task-result-available"><NavIcon name="approvals" />Result available</span>}
+          <small>{task.blockedBy.length} blockers · {taskPending} pending approval records</small>
+        </td>
+
+        <td role="cell" className="task-index-updated">
+          <time dateTime={task.updatedAt}>
+            {new Date(task.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+            <small>{new Date(task.updatedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</small>
+          </time>
+          {task.completedAt && <small>Completed {new Date(task.completedAt).toLocaleDateString()}</small>}
+        </td>
+
+        <td role="cell" className="task-index-inspect" onClick={e => e.stopPropagation()}>
+          <button type="button" className="task-inspect-action" aria-label={`Open ${task.title}`} onClick={() => onInspect(task.id)}>
+            Inspect<NavIcon name="next" />
+          </button>
+          <div className="task-row-secondary-actions">
+            {onPlan && (
+              <button type="button" className="task-secondary-action" aria-label={`${task.result !== null ? 'View runtime evidence for' : 'Plan'} ${task.title}`} onClick={() => onPlan(task.id)}>
+                {task.result !== null ? 'Runtime evidence' : 'Plan'}
+              </button>
+            )}
+            {onCorrect && correctable && (
+              <button type="button" className="task-secondary-action" aria-label={`Revise ${task.title}`} onClick={() => onCorrect(task.id)}>
+                Revise input
+              </button>
+            )}
+          </div>
+        </td>
+      </tr>
+      {task.status === 'completed' && task.result !== null && (
+        <tr role="row" className="task-index-result-row">
+          <td role="cell" colSpan={6}>
+            <details>
+              <summary><NavIcon name="approvals" />Result preview for {task.title}</summary>
+              <pre>{task.result.slice(0, previewLimit)}</pre>
+              {task.result.length > previewLimit && (
+                <p>Result truncated to {previewLimit.toLocaleString()} characters. Open task to inspect its recorded result.</p>
+              )}
+              <p>Recorded task result. Runtime verification is inspected in Planning.</p>
+              <button type="button" onClick={() => onInspect(task.id)}>View full result</button>
+            </details>
+          </td>
+        </tr>
+      )}
+    </>
+  )
+})
+
 export function TaskIndex({
-  tasks, agents, approvals, identities = [], stale, loading, confirmed = true,
+  tasks, agents, approvals, identities = emptyIdentities, stale, loading, confirmed = true,
   onInspect, onRefresh, onPlan, onCorrect, onApprovals, onSelectAgent,
   initialAssignment, initialTaskId, initialView, projectFilter = '', onClearProject,
 }: Props) {
@@ -382,149 +542,21 @@ export function TaskIndex({
                     </tr>
                   </thead>
                   <tbody role="rowgroup">
-                    {shown.map(task => {
-                      const parent = byTask.get(task.parentTaskId ?? '')
-                      const taskPending = pendingCount(task)
-                      const progress = Number.isFinite(task.progress) ? Math.max(0, Math.min(100, task.progress)) : 0
-                      const correctable = ['under_review', 'failed', 'cancelled', 'completed'].includes(task.status)
-                      const isSelected = inspectedTask?.id === task.id
-                      return (
-                        <Fragment key={task.id}>
-                          <tr
-                            role="row"
-                            className={`task-index-row ${isSelected ? 'is-selected' : ''}`}
-                            onClick={() => setSelectedTaskId(task.id)}
-                          >
-                            <td role="cell" className="task-index-title">
-                              <div className="task-request-heading">
-                                <span className={`task-request-symbol request-${task.status}`}>
-                                  <NavIcon name={task.error ? 'attention' : task.status === 'completed' ? 'approvals' : 'tasks'} />
-                                </span>
-                                <div>
-                                  <strong>{task.title}</strong>
-                                  <small>
-                                    {task.parentTaskId ? (
-                                      <>
-                                        Subtask of{' '}
-                                        <button className="task-index-link" disabled={!parent} onClick={e => { e.stopPropagation(); onInspect(task.parentTaskId!) }}>
-                                          {parent?.title ?? task.parentTaskId}
-                                        </button>
-                                      </>
-                                    ) : 'Root request'}{' '}
-                                    · {task.priority} priority
-                                  </small>
-                                </div>
-                              </div>
-                              <details className="task-record-identity" onClick={e => e.stopPropagation()}>
-                                <summary>Record details</summary>
-                                <code>{task.id}</code>
-                                <small>{task.retryCount}/{task.maxRetries} retries</small>
-                                {task.error && <small>{task.error.code}</small>}
-                                {task.correctionOfTaskId && (
-                                  <small>
-                                    Corrected follow-up to{' '}
-                                    <button className="task-index-link" disabled={!byTask.has(task.correctionOfTaskId)} onClick={() => onInspect(task.correctionOfTaskId!)}>
-                                      {byTask.get(task.correctionOfTaskId)?.title ?? task.correctionOfTaskId}
-                                    </button>
-                                  </small>
-                                )}
-                              </details>
-                              {task.childTaskIds.length > 0 && (
-                                <details className="task-index-children" onClick={e => e.stopPropagation()}>
-                                  <summary>{task.childTaskIds.length} subtasks</summary>
-                                  {task.childTaskIds.map(id => (
-                                    <button key={id} disabled={!byTask.has(id)} onClick={() => onInspect(id)}>
-                                      {byTask.get(id)?.title ?? id}
-                                    </button>
-                                  ))}
-                                </details>
-                              )}
-                            </td>
-
-                            <td role="cell" className="task-index-state">
-                              <div className="task-state-primary">
-                                {task.status === 'under_review' && task.result?.startsWith('model-execution:') ? (
-                                  <span>Awaiting your review</span>
-                                ) : (
-                                  <span className="task-list-ring" aria-label={`${progress}% reported progress`}>
-                                    <svg viewBox="0 0 40 40" aria-hidden="true">
-                                      <circle cx="20" cy="20" r="16" fill="none" stroke="#30394e" strokeWidth="3" />
-                                      <circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" strokeWidth="3" pathLength="100" strokeDasharray={`${progress} 100`} transform="rotate(-90 20 20)" />
-                                    </svg>
-                                    <span>{progress}%</span>
-                                  </span>
-                                )}
-                                <Status value={task.status} />
-                              </div>
-                              <small>{task.statusMessage.slice(0, 140)}{task.statusMessage.length > 140 ? '...' : ''}</small>
-                            </td>
-
-                            <td role="cell" className="task-index-assignment">
-                              {task.assignedAgentIds.length ? (
-                                task.assignedAgentIds.map(id => (
-                                  <div className="task-assignee" key={id}>
-                                    <AgentAvatar id={id} name={agentName(id)} size="xs" active={task.status === 'in_progress'} />
-                                    <span>
-                                      {agentName(id)}
-                                      <small>{byIdentity.has(id) ? 'Registered identity' : byAgent.has(id) ? 'Demonstration agent' : 'Identity not loaded'}</small>
-                                    </span>
-                                  </div>
-                                ))
-                              ) : (
-                                <span className="task-unassigned">Unassigned</span>
-                              )}
-                            </td>
-
-                            <td role="cell" className="task-index-evidence">
-                              {task.error && <strong>Error recorded</strong>}
-                              {task.result !== null && <span className="task-result-available"><NavIcon name="approvals" />Result available</span>}
-                              <small>{task.blockedBy.length} blockers · {taskPending} pending approval records</small>
-                            </td>
-
-                            <td role="cell" className="task-index-updated">
-                              <time dateTime={task.updatedAt}>
-                                {new Date(task.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
-                                <small>{new Date(task.updatedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</small>
-                              </time>
-                              {task.completedAt && <small>Completed {new Date(task.completedAt).toLocaleDateString()}</small>}
-                            </td>
-
-                            <td role="cell" className="task-index-inspect" onClick={e => e.stopPropagation()}>
-                              <button type="button" className="task-inspect-action" aria-label={`Open ${task.title}`} onClick={() => onInspect(task.id)}>
-                                Inspect<NavIcon name="next" />
-                              </button>
-                              <div className="task-row-secondary-actions">
-                                {onPlan && (
-                                  <button type="button" className="task-secondary-action" aria-label={`${task.result !== null ? 'View runtime evidence for' : 'Plan'} ${task.title}`} onClick={() => onPlan(task.id)}>
-                                    {task.result !== null ? 'Runtime evidence' : 'Plan'}
-                                  </button>
-                                )}
-                                {onCorrect && correctable && (
-                                  <button type="button" className="task-secondary-action" aria-label={`Revise ${task.title}`} onClick={() => onCorrect(task.id)}>
-                                    Revise input
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                          {task.status === 'completed' && task.result !== null && (
-                            <tr role="row" className="task-index-result-row">
-                              <td role="cell" colSpan={6}>
-                                <details>
-                                  <summary><NavIcon name="approvals" />Result preview for {task.title}</summary>
-                                  <pre>{task.result.slice(0, previewLimit)}</pre>
-                                  {task.result.length > previewLimit && (
-                                    <p>Result truncated to {previewLimit.toLocaleString()} characters. Open task to inspect its recorded result.</p>
-                                  )}
-                                  <p>Recorded task result. Runtime verification is inspected in Planning.</p>
-                                  <button type="button" onClick={() => onInspect(task.id)}>View full result</button>
-                                </details>
-                              </td>
-                            </tr>
-                          )}
-                        </Fragment>
-                      )
-                    })}
+                    {shown.map(task => (
+                      <TaskRecordRows
+                        key={task.id}
+                        task={task}
+                        byTask={byTask}
+                        byAgent={byAgent}
+                        byIdentity={byIdentity}
+                        isSelected={inspectedTask?.id === task.id}
+                        taskPending={pendingCount(task)}
+                        onInspect={onInspect}
+                        onPlan={onPlan}
+                        onCorrect={onCorrect}
+                        setSelectedTaskId={setSelectedTaskId}
+                      />
+                    ))}
                   </tbody>
                 </table>
               </div>
