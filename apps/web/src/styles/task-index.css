@@ -722,6 +722,9 @@
   .task-kanban-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 620px) {
+  .tasks-bar-left, .tasks-bar-pills { flex-wrap: wrap; }
+  .tasks-bar-pills { min-width: 0; }
+  .tasks-pill { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .task-summary-strip { grid-template-columns: minmax(0, 1fr); }
   .task-kanban-board { grid-template-columns: minmax(0, 1fr); }
 }
