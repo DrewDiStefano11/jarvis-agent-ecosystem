@@ -140,7 +140,7 @@ def authorize_fixture_draft(c, service, plan):
     source = build_execution_plan(original_state(c.record.plan), boundary="publication")
     policy = fixture.policy.model_copy(
         update={
-            "runtime_grants": RuntimeGrantLimits(lifetime_seconds=300, maximum_renewals=0),
+            "runtime_grants": RuntimeGrantLimits(lifetime_seconds=300, maximum_renewals=8),
             "source_validation": SourceValidationLimits(
                 allowed_paths=tuple(change.path for change in source.code_state.changes),
                 allowed_gates=tuple(gate.gate for gate in source.validation.gates),
@@ -153,7 +153,7 @@ def authorize_fixture_draft(c, service, plan):
                 base_branch=plan.base_branch,
                 branch_prefix="codex/",
                 publisher_policy_sha256=service.policy_digest,
-                lifetime_seconds=300,
+                lifetime_seconds=1200,
             ),
         }
     )
@@ -207,13 +207,58 @@ def authorize_fixture_draft(c, service, plan):
             headers={"x-jarvis-actor-id": c.actor.actor_id},
         )
     assert response.status_code == 200, response.text
-    return PublicationRequest(
+    publication = PublicationRequest(
         command_id=request.command_id,
         expected_plan_hash=plan.plan_hash,
         approval_id=response.json()["data"]["approval_id"],
         worker_id=request.worker_id,
         lease_token=request.lease_token,
     )
+
+    return publication, maintain_fixture_grant(grants, c.actor, intent, grant)
+
+
+@contextmanager
+def maintain_fixture_grant(grants, actor, intent, original):
+    """Use the finite native renewal chain across real Git and lost-ack recovery."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic
+
+    from app.models.operational_authorization import RuntimeGrantRequest
+
+    stop = Event()
+
+    def renew(previous):
+        deadline = monotonic() + 60
+        request = RuntimeGrantRequest(
+            **intent.model_dump(),
+            expected_grant_plan_sha256=original.record.plan_sha256,
+            previous_grant_id=previous.grant_id,
+        )
+        current = grants.issue(
+            actor, request, retry_begin=lambda: monotonic() < deadline and not stop.wait(0.25)
+        )
+        assert current.record.plan == original.record.plan
+        assert current.record.previous_grant_id == previous.grant_id
+        assert current.record.renewal_number == previous.record.renewal_number + 1
+        return current
+
+    def monitor(current):
+        while current.record.renewal_number < original.record.plan.maximum_renewals:
+            if stop.wait(original.record.plan.lifetime_seconds / 2):
+                return
+            current = renew(current)
+
+    # Always exercise the first rotation, including on fast runners. No
+    # worker lease, policy, draft decision or validation deadline is renewed.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        watcher = pool.submit(monitor, renew(original))
+        try:
+            yield
+        finally:
+            stop.set()
+            watcher.result()
 
 
 # Real Git checkpoint and restart can exceed the default during setup alone.
@@ -297,8 +342,9 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
         c.actor, c.record.workspace_id, c.record.command_id, "fixture-validation"
     )
     if delegated:
-        request = authorize_fixture_draft(c, service, plan)
+        request, monitor = authorize_fixture_draft(c, service, plan)
     else:
+        monitor = nullcontext()
         approved = service.approve(operator, plan, expected_plan_hash=plan.plan_hash)
         request = PublicationRequest(
             command_id="publication-proof",
@@ -398,35 +444,36 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
             service, c.actor, request, plan, before_effect=lambda: attempts.append(True)
         )
 
-    with service.slots.hold("b" * 64):
-        with pytest.raises(DomainError) as busy:
-            advance()
-        assert busy.value.code == "GITHUB_PUBLICATION_CAPACITY_BUSY"
-    assert not attempts and not calls
-    operation_id = "publication-" + digest(
-        dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
-    )
-    with pytest.raises(DomainError) as missing:
-        PublicationJournal(service).read(
-            service.execution_actor(c.actor, request, plan), plan.workspace_id, operation_id
+    with monitor:
+        with service.slots.hold("b" * 64):
+            with pytest.raises(DomainError) as busy:
+                advance()
+            assert busy.value.code == "GITHUB_PUBLICATION_CAPACITY_BUSY"
+        assert not attempts and not calls
+        operation_id = "publication-" + digest(
+            dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
         )
-    assert missing.value.code == "GITHUB_PUBLICATION_NOT_FOUND"
+        with pytest.raises(DomainError) as missing:
+            PublicationJournal(service).read(
+                service.execution_actor(c.actor, request, plan), plan.workspace_id, operation_id
+            )
+        assert missing.value.code == "GITHUB_PUBLICATION_NOT_FOUND"
 
-    uncertain = advance()
-    assert uncertain.state == "blocked"
-    assert uncertain.error_code == "GITHUB_TRANSPORT_UNAVAILABLE"
-    assert posts == {"git": 1, "pr": 1}
+        uncertain = advance()
+        assert uncertain.state == "blocked"
+        assert uncertain.error_code == "GITHUB_TRANSPORT_UNAVAILABLE"
+        assert posts == {"git": 1, "pr": 1}
 
-    recovered = advance()
-    assert recovered.state == "pr_created"
-    assert recovered.pr_number == 7
-    assert posts == {"git": 1, "pr": 1}
-    assert attempts == [True, True]
+        recovered = advance()
+        assert recovered.state == "pr_created"
+        assert recovered.pr_number == 7
+        assert posts == {"git": 1, "pr": 1}
+        assert attempts == [True, True]
 
-    with service.slots.hold("b" * 64):
-        previous_calls = calls.copy()
-        assert advance() == recovered
-        assert calls == previous_calls and attempts == [True, True]
+        with service.slots.hold("b" * 64):
+            previous_calls = calls.copy()
+            assert advance() == recovered
+            assert calls == previous_calls and attempts == [True, True]
 
     if delegated:
         return
