@@ -567,8 +567,8 @@ def _actor_denial(reader, pins, record, rulesets, tree, merged_at):
     )
 
 
-def _isolated_failure(suite, sources, rule_type, *, review=False):
-    from app.routine_integration import CI_JOBS
+def _isolated_failure(suite, rules, rule_type, *, review_app_id=None):
+    from app.routine_integration import ACTIONS, CI_JOBS
 
     failures = [
         item
@@ -577,14 +577,37 @@ def _isolated_failure(suite, sources, rule_type, *, review=False):
     ]
     _require(len(failures) == 1)
     failure = failures[0]
-    _require(failure["rule_source"]["id"] in sources and failure["rule_type"] == rule_type)
-    if rule_type == "required_status_checks":
-        # Reject ambiguous free text and multi-check failures. The provider must
-        # identify the isolated failing context, not merely mention a check.
-        pairs = json.loads(failure["details"], object_pairs_hook=tuple)
-        _require(isinstance(pairs, tuple) and len(pairs) == 1 and pairs[0][0] == "context")
-        details = dict(pairs)
-        _require(details["context"] == REVIEW_CHECK if review else details["context"] in CI_JOBS)
+    source = failure["rule_source"]
+    _require(
+        source["type"] == "ruleset"
+        and type(source["id"]) is int
+        and failure["rule_type"] == rule_type
+    )
+    matching = [
+        row["parameters"]
+        for row in rules
+        if row["ruleset_id"] == source["id"] and row["type"] == rule_type
+    ]
+    _require(len(matching) == 1)
+    details = failure["details"]
+    # Exact single-gate wording observed in GitHub rule suites. Missing,
+    # translated, aggregated or changed provider messages need fresh evidence.
+    if rule_type == "pull_request":
+        _require(
+            matching[0]["required_approving_review_count"] == 1
+            and details == "At least 1 approving review is required by reviewers with write access."
+        )
+        return
+    contexts = {REVIEW_CHECK} if review_app_id is not None else CI_JOBS
+    _require(
+        any(
+            item["context"] in contexts
+            and item.get("integration_id")
+            == (review_app_id if review_app_id is not None else ACTIONS)
+            and details == f'Required status check "{item["context"]}" is expected.'
+            for item in matching[0]["required_status_checks"]
+        )
+    )
 
 
 def certify_github_canary(reader, production_target, pins, record, signing_key):
@@ -717,7 +740,7 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             and check_denial["before_sha"] == record.main_before_denial
             and check_denial["result"] == "fail"
         )
-        _isolated_failure(check_denial, sources, "required_status_checks")
+        _isolated_failure(check_denial, main_rules, "required_status_checks")
         for identifier in sources:
             _ruleset_revision(reader.ruleset(identifier), check_denial)
         _denied_candidate(
@@ -741,9 +764,9 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
         )
         _isolated_failure(
             review_denial,
-            sources,
+            main_rules,
             "required_status_checks" if pins.review_app_id is not None else "pull_request",
-            review=True,
+            review_app_id=pins.review_app_id,
         )
         for identifier in sources:
             _ruleset_revision(reader.ruleset(identifier), review_denial)

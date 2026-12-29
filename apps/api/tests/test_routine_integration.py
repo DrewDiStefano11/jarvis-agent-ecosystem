@@ -1,6 +1,7 @@
 """Exercise ordinary PR integration with independent signed reviews and Git object evidence."""
 
 import base64
+import copy
 import json
 import time
 from dataclasses import replace
@@ -337,11 +338,110 @@ def test_independent_review_withdraws_when_the_original_pr_subject_becomes_ineli
     elif change == "merge-preview":
         repo.pr["merge_commit_sha"] = MERGED
     else:
-        repo.bot_reviews.append(dict(repo.bot_reviews[0], id=2, state="DISMISSED"))
+        repo.bot_reviews.append(
+            dict(
+                repo.bot_reviews[0],
+                id=3,
+                state="DISMISSED",
+                submitted_at=datetime.now(UTC).isoformat(),
+            )
+        )
     assert reconcile_independent_review_check(
         repo, scope, subject, 1, 630, installation_guard=lambda: None
     )
     assert attempts == [(630, app.app_id)]
+
+
+@pytest.mark.parametrize("order", ["later", "equal", "naive", "earlier"])
+def test_review_decisions_follow_submission_time_instead_of_id(repo, order):
+    app = repo.scope.second_reviewer
+    repo.target = replace(repo.target, reviewer_app=app)
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    approval = repo.bot_reviews[1]
+    repo.bot_reviews = [approval]
+    payload = prepare_independent_review_check(repo, scope, 12)
+    stamp = datetime.fromisoformat(approval["submitted_at"])
+    if order == "naive":
+        stamp = stamp.replace(tzinfo=None)
+    elif order != "equal":
+        stamp += timedelta(seconds=1 if order == "later" else -1)
+    repo.bot_reviews.append(
+        dict(approval, id=1, state="CHANGES_REQUESTED", submitted_at=stamp.isoformat())
+    )
+    if order == "earlier":
+        assert prepare_independent_review_check(repo, scope, 12) == payload
+    else:
+        with pytest.raises(DomainError):
+            prepare_independent_review_check(repo, scope, 12)
+    repo.check_runs = [dict(payload, id=631, app={"id": app.app_id})]
+    calls = []
+
+    def invalidate(identifier, app_id, before_send, *, expected):
+        before_send()
+        calls.append(identifier)
+
+    repo.invalidate_independent_review_check = invalidate
+
+    def withdraw():
+        return reconcile_independent_review_check(
+            repo, scope, governance_subject(repo, 12), 2, 631, installation_guard=lambda: None
+        )
+
+    if order in ("equal", "naive"):
+        with pytest.raises(DomainError):
+            withdraw()
+        assert not calls
+    else:
+        assert withdraw() is (order == "later")
+        assert calls == ([631] if order == "later" else [])
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "duplicate", "missing", "size", "short", "bool", "drift", "id"]
+)
+def test_github_history_requires_consistent_distinct_complete_pages(repo, fault):
+    pages = []
+
+    def transport(request):
+        assert request.method == "GET" and request.url.params["filter"] == "all"
+        page = int(request.url.params["page"])
+        pages.append(page)
+        rows = [{"id": i} for i in (range(1, 101) if page == 1 else [101])]
+        data = {"total_count": 101, "check_runs": rows}
+        if fault == "short" and page == 1:
+            rows.pop()
+        if page == 2:
+            if fault == "duplicate":
+                rows[0]["id"] = 1
+            elif fault == "id":
+                rows[0]["id"] = True
+            elif fault == "missing":
+                del data["total_count"]
+            elif fault == "size":
+                rows.clear()
+            elif fault == "drift":
+                data["total_count"] = 102
+            elif fault == "bool":
+                data["total_count"] = True
+        return httpx.Response(200, json=data)
+
+    reader = GitHubReader(
+        repo.target,
+        SimpleNamespace(resolve=lambda: SecretStr("fixture")),
+        transport=httpx.MockTransport(transport),
+    )
+    try:
+        if fault:
+            with pytest.raises(DomainError):
+                reader.checks(TRIAL, include_history=True)
+        else:
+            assert len(reader.checks(TRIAL, include_history=True)) == 101
+        assert pages == ([1] if fault == "short" else [1, 2])
+    finally:
+        reader.close()
 
 
 @pytest.mark.parametrize("fault", [None, "wrong_commit", "unchanged_after_patch"])
@@ -833,6 +933,36 @@ def test_rejection_during_final_remote_checks_blocks_write(protected, repo, phas
     assert len(repo.events) == (0 if phase == "ready" else 1)
 
 
+@pytest.mark.parametrize("phase", ["ready", "merge"])
+def test_local_rejection_during_post_claim_reads_prevents_write(request, repo, phase):
+    protected = request.getfixturevalue("unattended" if phase == "merge" else "protected")
+    if phase == "ready":
+        repo.pr.update(draft=True, mergeable_state="draft")
+    event = protected.host._event
+    pull = repo.pull_request
+    claimed = cancelled = False
+
+    def capture(*args, **kwargs):
+        nonlocal claimed
+        result = event(*args, **kwargs)
+        claimed = kwargs.get("before_send", False)
+        return result
+
+    def cancel(number):
+        nonlocal cancelled
+        if claimed and not cancelled:
+            protected.cancel()
+            cancelled = True
+        return pull(number)
+
+    protected.host._event = capture
+    repo.pull_request = cancel
+    with pytest.raises(DomainError) as held:
+        protected.host.advance(protected.ref)
+    assert claimed and cancelled and held.value.code == "ROUTINE_HANDOFF_REQUIRED"
+    assert len(repo.events) == (0 if phase == "ready" else 1)
+
+
 def _advance_clock(monkeypatch, protected, fault):
     from types import SimpleNamespace
 
@@ -1189,9 +1319,9 @@ def unattended(protected, repo, monkeypatch):
         result="fail",
         rule_evaluations=[
             dict(
-                rule_source={"id": 42},
+                rule_source={"id": 42, "type": "ruleset"},
                 rule_type="required_status_checks",
-                details=json.dumps({"context": "frontend"}),
+                details='Required status check "frontend" is expected.',
                 enforcement="active",
                 result="fail",
             )
@@ -1208,8 +1338,9 @@ def unattended(protected, repo, monkeypatch):
         result="fail",
         rule_evaluations=[
             dict(
-                rule_source={"id": 42},
+                rule_source={"id": 42, "type": "ruleset"},
                 rule_type="pull_request",
+                details="At least 1 approving review is required by reviewers with write access.",
                 enforcement="active",
                 result="fail",
             )
@@ -1299,6 +1430,50 @@ def unattended(protected, repo, monkeypatch):
     return protected
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "thread",
+        "missing",
+        "ambiguous",
+        "wrong_source",
+        "mixed",
+        "aggregate",
+        "invented",
+        "spurious",
+    ],
+)
+def test_counted_canary_requires_an_isolated_provider_denial(unattended, repo, fault):
+    from app.routine_merge_authority import certify_github_canary
+
+    record = repo.legacy_canary.observed
+    category = (
+        "required_review_denied"
+        if fault in {"thread", "missing", "ambiguous", "wrong_source"}
+        else "required_check_denied"
+    )
+    suite = repo.canary_reader._get("/rulesets/rule-suites/" + record.github_evidence[category])
+    row = suite["rule_evaluations"][0]
+    if fault == "missing":
+        row.pop("details", None)
+    elif fault == "wrong_source":
+        row["rule_source"] = {"id": 42, "type": "protected_branch"}
+    else:
+        row["details"] = {
+            "thread": "All conversations must be resolved.",
+            "ambiguous": "At least 1 approving review is required by reviewers with write access. Other failures.",
+            "mixed": 'Required status check "frontend" is expected. Another check is expected.',
+            "aggregate": "2 of 13 required status checks are expected.",
+            "invented": json.dumps({"context": "frontend"}),
+            "spurious": 'Required status check "extra-ci" is expected.',
+        }[fault]
+    with pytest.raises(DomainError) as refused:
+        certify_github_canary(
+            repo.canary_reader, repo.target, repo.scope.automatic, record, repo.rules_key
+        )
+    assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
 def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, repo):
     from app.routine_merge_authority import seal_ruleset_readback, verify_rules
 
@@ -1334,6 +1509,7 @@ def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, rep
         (True, "shared_suite"),
         (True, "ci_is_review"),
         (True, "mixed_review"),
+        (True, "actor_check"),
         (True, "wrong_pr"),
         (True, "wrong_pr_base"),
         (True, "late_ci"),
@@ -1347,6 +1523,11 @@ def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, rep
         (True, "actor_drift"),
         (True, "claim_expiry"),
         (True, "guard_expiry"),
+        (True, "claim_dismissed"),
+        (True, "claim_retarget"),
+        (True, "claim_recheck"),
+        (True, "claim_rerun"),
+        (True, "claim_author"),
     ],
 )
 def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
@@ -1477,8 +1658,8 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
             return actor_denial
         if path == "/rulesets/rule-suites/" + canary.github_evidence["required_check_denied"]:
             if fault == "ci_is_review":
-                original_get(path)["rule_evaluations"][0]["details"] = json.dumps(
-                    {"context": REVIEW_CHECK}
+                original_get(path)["rule_evaluations"][0]["details"] = (
+                    f'Required status check "{REVIEW_CHECK}" is expected.'
                 )
             if fault == "late_ci":
                 return {**original_get(path), "pushed_at": "2026-12-28T00:00:00Z"}
@@ -1503,15 +1684,16 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
                 "result": "fail",
                 "rule_evaluations": [
                     {
-                        "rule_source": {"id": 42},
+                        "rule_source": {
+                            "id": 44 if fault == "actor_check" else 42,
+                            "type": "ruleset",
+                        },
                         "rule_type": "required_status_checks",
                         "enforcement": "active",
                         "result": "fail",
-                        "details": json.dumps(
-                            {"context": REVIEW_CHECK, "extra": "frontend"}
-                            if fault == "mixed_review"
-                            else {"context": REVIEW_CHECK}
-                        ),
+                        "details": "2 of 13 required status checks are expected."
+                        if fault == "mixed_review"
+                        else f'Required status check "{REVIEW_CHECK}" is expected.',
                     }
                 ],
             }
@@ -1531,6 +1713,11 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
         "retarget",
         "claim_expiry",
         "guard_expiry",
+        "claim_dismissed",
+        "claim_retarget",
+        "claim_recheck",
+        "claim_rerun",
+        "claim_author",
     }:
         with pytest.raises(DomainError) as refused:
             certify_github_canary(repo.canary_reader, repo.target, pins, canary, repo.rules_key)
@@ -1574,6 +1761,8 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
 
     integrator = RoutineIntegrator(repo, scope, readback=lambda: readback, merge_transport=merge)
 
+    repo.reviews = lambda number: copy.deepcopy(repo.bot_reviews)
+    repo.pull_request = lambda number: copy.deepcopy(repo.pr)
     claimed = False
     if fault == "guard_expiry":
         strict = integrator.strict
@@ -1594,6 +1783,17 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
     def claim(phase, evidence, **kwargs):
         nonlocal claimed
         claimed = kwargs.get("before_send")
+        if claimed:
+            if fault == "claim_dismissed":
+                repo.bot_reviews[0] = dict(repo.bot_reviews[0], state="DISMISSED")
+            if fault == "claim_retarget":
+                repo.pr["base"]["ref"] = "other"
+            if fault == "claim_author":
+                repo.pr["user"]["id"] = repo.target.reviewer_app.bot_id
+            if fault == "claim_recheck":
+                repo.check_runs[-1]["conclusion"] = "failure"
+            if fault == "claim_rerun":
+                repo.run["run_attempt"] += 1
         if fault == "claim_expiry" and kwargs.get("before_send"):
 
             class Later(datetime):
@@ -1602,7 +1802,7 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
                     return datetime.now(tz) + timedelta(seconds=65)
 
             monkeypatch.setattr("app.routine_merge_authority.datetime", Later)
-        return readiness_identity(evidence)
+        return None if claimed else readiness_identity(evidence)
 
     def advance():
         return integrator.advance(
@@ -2565,6 +2765,80 @@ def test_draft_requires_strict_repository_protection_before_ready(repo):
     assert not repo.events and not repo.claims
 
 
+@pytest.mark.parametrize("change", ["preview", "retarget", "head", "ci", "publisher", "ready"])
+def test_ready_checks_current_draft_after_wait_before_graphql(repo, change):
+    repo.pr.update(draft=True, mergeable_state="draft")
+    repo.pull_request = lambda number: copy.deepcopy(repo.pr)
+
+    def claim(phase, evidence, *, before_send=False):
+        if before_send:
+            if change == "preview":
+                repo.pr["merge_commit_sha"] = MERGED
+            elif change == "retarget":
+                repo.pr["base"]["ref"] = "alternate"
+            elif change == "head":
+                repo.pr["head"]["sha"] = TRIAL
+            elif change == "ci":
+                repo.run["run_attempt"] += 1
+            elif change == "publisher":
+                repo.pr["user"]["id"] = repo.scope.integrator_id
+            else:
+                repo.pr.update(draft=False, mergeable_state="clean")
+        return None if before_send else "ready-id"
+
+    with pytest.raises(DomainError):
+        RoutineIntegrator(repo, repo.scope).advance(
+            12, BRANCH, repo.code, revalidate=lambda: repo.code, claim=claim
+        )
+    assert not repo.events
+
+
+@pytest.mark.parametrize("phase", ["before_claim", "during_claim"])
+def test_expired_rules_before_or_during_merge_claim_cannot_mint_write_token(
+    unattended, repo, monkeypatch, phase
+):
+    host = unattended.host
+    expired = False
+    original = RoutineIntegrator.strict
+
+    def guard():
+        if expired:
+            raise DomainError("EXPIRED", "Proof expired", 409)
+
+    def strict(self, *, boundary_guards=None):
+        proof = original(self, boundary_guards=boundary_guards)
+        if boundary_guards is not None:
+            boundary_guards.append(guard)
+        return proof
+
+    monkeypatch.setattr(RoutineIntegrator, "strict", strict)
+    governance = RoutineIntegrator.governance
+
+    def slow_check(*args):
+        nonlocal expired
+        result = governance(*args)
+        expired = phase == "before_claim"
+        return result
+
+    monkeypatch.setattr(RoutineIntegrator, "governance", slow_check)
+    event = host._event
+
+    def slow_event(ref, kind, *args, **kwargs):
+        nonlocal expired
+        result = event(ref, kind, *args, **kwargs)
+        if kind == unattended.integration.MERGE_CLAIM:
+            expired = True
+        return result
+
+    host._event = slow_event
+    with pytest.raises(DomainError) as denied:
+        host.advance(unattended.ref)
+    assert denied.value.code == "EXPIRED"
+    assert True not in repo.mint_attempts
+    assert bool(unattended.event(unattended.integration.MERGE_CLAIM)) == (phase == "during_claim")
+    assert [event[0] for event in repo.events] == ["POST"]
+
+
 def test_ready_rechecks_boundary_after_lease_wait(repo):
     repo.pr.update(draft=True, mergeable_state="draft")
     integrator = RoutineIntegrator(repo, repo.scope)
@@ -2583,7 +2857,7 @@ def test_ready_rechecks_boundary_after_lease_wait(repo):
     def claim(phase, evidence, *, before_send=False):
         nonlocal expired
         expired = before_send
-        return "ready-id"
+        return None if before_send else "ready-id"
 
     integrator.strict = check
     with pytest.raises(DomainError) as denied:
@@ -2808,7 +3082,20 @@ def test_reconcile_lost_merge_response_demands_integrator_identity_parents_and_t
 
 
 @pytest.mark.parametrize(
-    "fault", ["", "ci", "sha", "attempt", "job", "main", "protection", "review", "parent", "extra"]
+    "fault",
+    [
+        "",
+        "ci",
+        "sha",
+        "attempt",
+        "job",
+        "main",
+        "protection",
+        "review",
+        "late_review",
+        "parent",
+        "extra",
+    ],
 )
 def test_deployment_checks_merged_tree_and_exact_main_ci_without_policy_approval(repo, fault):
     engine = RoutineIntegrator(repo, repo.scope)
@@ -2831,6 +3118,14 @@ def test_deployment_checks_merged_tree_and_exact_main_ci_without_policy_approval
         repo.check_runs.append(repo.check_runs[0])
     if fault == "main":
         repo.live = BASE
+    if fault == "late_review":
+        checks = repo.checks
+
+        def withdraw(sha, **kwargs):
+            repo.bot_reviews[0] = dict(repo.bot_reviews[0], state="DISMISSED")
+            return checks(sha, **kwargs)
+
+        repo.checks = withdraw
     if fault == "review":
         repo.bot_reviews[0]["state"] = "DISMISSED"
     if fault == "parent":

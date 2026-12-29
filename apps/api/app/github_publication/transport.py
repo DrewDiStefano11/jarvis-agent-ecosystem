@@ -267,6 +267,8 @@ class GitHubReader:
 
     def _pages(self, suffix, key=None, params=None):
         entries = []
+        total = None
+        seen = set()
         for page in range(1, 22):
             payload = self._get(suffix, params={**(params or {}), "per_page": 100, "page": page})
             values = (
@@ -278,12 +280,32 @@ class GitHubReader:
             )
             if not isinstance(values, list) or len(values) > 100:
                 raise DomainError("GITHUB_RESPONSE_INVALID", "Invalid GitHub collection.", 502)
+            if key == "check_runs":
+                count = payload.get("total_count")
+                if (
+                    type(count) is not int
+                    or not 0 <= count <= 2048
+                    or (total is not None and total != count)
+                    or len(values) != min(100, count - len(entries))
+                ):
+                    raise DomainError(
+                        "GITHUB_RESPONSE_INVALID", "Incomplete GitHub check history.", 502
+                    )
+                total = count
+            if key == "check_runs" or suffix.endswith("/reviews"):
+                for row in values:
+                    identifier = row.get("id") if isinstance(row, dict) else None
+                    if type(identifier) is not int or identifier <= 0 or identifier in seen:
+                        raise DomainError(
+                            "GITHUB_RESPONSE_INVALID", "Ambiguous GitHub evidence.", 502
+                        )
+                    seen.add(identifier)
             entries.extend(values)
             if len(entries) > 2048:
                 raise DomainError(
                     "GITHUB_EVIDENCE_LIMIT", "GitHub evidence exceeded its bound.", 502
                 )
-            if len(values) < 100:
+            if len(values) < 100 or len(entries) == total:
                 return entries
         raise DomainError("GITHUB_EVIDENCE_LIMIT", "GitHub pagination exceeded its bound.", 502)
 

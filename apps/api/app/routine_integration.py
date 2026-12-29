@@ -422,12 +422,23 @@ def _reviews(reader, scope, number, code, risk, *, issued_times=None):
 
 
 def _latest_decisive_review(app, reviews):
-    matches = [
-        item
-        for item in reviews
-        if item["user"]["id"] == app.bot_id and item["state"] not in {"PENDING", "COMMENTED"}
-    ]
-    return max(matches, key=lambda item: item["id"], default=None)
+    # IDs are allocated before a pending review is submitted. Only an
+    # unambiguous, timezone-aware submission order can supersede a decision.
+    decisions = {}
+    for item in reviews:
+        if item["user"]["id"] != app.bot_id or item["state"] in {"PENDING", "COMMENTED"}:
+            continue
+        try:
+            submitted = datetime.fromisoformat(item["submitted_at"])
+        except (TypeError, ValueError, KeyError):
+            raise DomainError(
+                "ROUTINE_REVIEWS_CHANGED", "Invalid review submission time.", 409
+            ) from None
+        require(
+            submitted.tzinfo is not None and submitted not in decisions, "ROUTINE_REVIEWS_CHANGED"
+        )
+        decisions[submitted] = item
+    return decisions[max(decisions)] if decisions else None
 
 
 def _require_fresh_reviews(issued_times):
@@ -600,10 +611,11 @@ def _reconcile_review_check(reader, pins, subject, review_id, check_id, installa
             row for row in reviews if row["id"] == review_id and row["user"]["id"] == app.bot_id
         ]
         require(len(original) == 1 and original[0]["commit_id"] == subject.head)
+        if original[0]["state"] == "DISMISSED":
+            return True
+        require(original[0]["state"] == "APPROVED", "ROUTINE_REVIEWS_CHANGED")
         latest = _latest_decisive_review(app, reviews)
-        return original[0]["state"] == "DISMISSED" or (
-            latest is not None and latest["id"] > review_id
-        )
+        return latest is not None and latest["id"] != review_id
 
     eligible = [check for check in checks if check.get("conclusion") != "failure"]
     if not eligible or not withdrawn():
@@ -798,6 +810,8 @@ class RoutineIntegrator:
         reader, scope = self.reader, self.scope
         require(revalidate() == code)
         pr = self._current(number, branch, code)
+        target, publisher = reader.target, pr["user"]["id"]
+        preview, draft = pr["merge_commit_sha"], pr["draft"]
         _, tree, risk = _changes(reader, code, scope.allowed_paths)
         parents = [code.base_sha, code.head_sha]
         require(_tree(reader, pr["merge_commit_sha"], parents) == tree)
@@ -810,7 +824,7 @@ class RoutineIntegrator:
                 publisher_ids=(*scope.publisher_ids, scope.integrator_id),
                 actor_ruleset_id=scope.automatic.main_actor_ruleset_id if scope.automatic else None,
             )
-            require(observed.head_sha == code.head_sha and observed.draft == pr["draft"])
+            require(observed.head_sha == code.head_sha and observed.draft == draft)
             if scope.automatic is not None:
                 # Protected App checks apply to the prospective merge commit.
                 observed = observed.model_copy(
@@ -849,22 +863,52 @@ class RoutineIntegrator:
             attempt=attempt,
             risk=risk.value,
         )
-        if pr["draft"]:
+        guards = []
+
+        def check_guards():
+            for guard in guards:
+                guard()
+
+        def current_candidate():
+            current = self._current(number, branch, code)
+            require(
+                reader.target == target
+                and current["user"]["id"] == publisher
+                and current["node_id"] == evidence["node_id"]
+                and current["merge_commit_sha"] == preview
+                and current["draft"] is draft
+                and current["mergeable_state"] == ("draft" if draft else "clean")
+                and current["mergeable"] is True,
+                "ROUTINE_REVISION_CHANGED",
+            )
+            return current
+
+        if draft:
             require(pr["mergeable_state"] == "draft" and revalidate() == code)
-            guards = []
-            self.strict(boundary_guards=guards)
+            protection = self.strict(boundary_guards=guards)
             require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
-            final = self._current(number, branch, code)
+            final = current_candidate()
             require(final == pr and _tree(reader, final["merge_commit_sha"], parents) == tree)
+            check_guards()
             request_id = claim("ready", evidence)
+            check_guards()
             require(isinstance(request_id, str) and request_id, "ROUTINE_READINESS_REQUIRED")
 
             def before_ready():
-                for guard in guards:
-                    guard()
-                claim("ready", evidence, before_send=True)
-                for guard in guards:
-                    guard()
+                check_guards()
+                local = claim("ready", evidence, before_send=True)
+                check_guards()
+                # GraphQL identifies a PR by node, not by head or destination.
+                # Re-read both after any wait for the protected writer.
+                require(
+                    self.strict(boundary_guards=guards) == protection, "ROUTINE_PROTECTION_CHANGED"
+                )
+                require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
+                require(_tree(reader, preview, parents) == tree)
+                current_candidate()
+                if local is not None:
+                    require(callable(local) and local() is None, "ROUTINE_AUTHORITY_CHANGED")
+                check_guards()
 
             response = reader._request(
                 "POST",
@@ -892,13 +936,15 @@ class RoutineIntegrator:
             )
             claim("ready_confirmed", {**evidence, "ready_claim_id": request_id})
             return Result("ready_for_review", tree, risk)
-        protection = self.strict()
-        evidence["review_ids"] = _reviews(reader, scope, number, code, risk)
+        protection = self.strict(boundary_guards=guards)
+        claim_times = []
+        evidence["review_ids"] = _reviews(
+            reader, scope, number, code, risk, issued_times=claim_times
+        )
         require(revalidate() == code)
-        require(self.strict() == protection, "ROUTINE_PROTECTION_CHANGED")
+        require(self.strict(boundary_guards=guards) == protection, "ROUTINE_PROTECTION_CHANGED")
         require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
         reviews = reader.reviews(number)
-        claim_times = []
         require(
             confirmed_reviews(
                 reader.target, scope, number, code, risk, reviews, issued_times=claim_times
@@ -906,82 +952,62 @@ class RoutineIntegrator:
             == evidence["review_ids"],
             "ROUTINE_REVIEWS_CHANGED",
         )
-        final = self._current(number, branch, code)
-        require(
-            final["mergeable_state"] == "clean"
-            and final["mergeable"] is True
-            and final["draft"] is False
-            and final["node_id"] == evidence["node_id"]
-            and final["merge_commit_sha"] == pr["merge_commit_sha"]
-        )
+        current_candidate()
         if scope.automatic is not None:
             require(callable(self.merge_transport), "ROUTINE_APP_TOKEN_REQUIRED")
             evidence["automatic"] = {
                 "rules_sha256": protection,
                 "governance_check_id": self.governance(
-                    number, code, tree, pr["merge_commit_sha"], evidence["review_ids"][0]
+                    number, code, tree, preview, evidence["review_ids"][0]
                 ),
                 "app_id": scope.automatic.app_id,
                 "installation_id": scope.automatic.installation_id,
                 "canary_sha256": scope.automatic.canary_sha256,
             }
+        check_guards()
         _require_fresh_reviews(claim_times)
         require(
             claim("merge", evidence, reviews=reviews) == readiness_identity(evidence),
             "ROUTINE_READINESS_REQUIRED",
         )
+        check_guards()
         _require_fresh_reviews(claim_times)
         if scope.automatic is None:
             return Result("awaiting_protected_merge", tree, risk)
 
-        def before_send():
+        def merge_evidence():
             require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
             require(
-                self.governance(
-                    number, code, tree, pr["merge_commit_sha"], evidence["review_ids"][0]
-                )
+                self.governance(number, code, tree, preview, evidence["review_ids"][0])
                 == evidence["automatic"]["governance_check_id"],
                 "ROUTINE_GOVERNANCE_CHECK_CHANGED",
             )
-            guards = []
             require(self.strict(boundary_guards=guards) == protection, "ROUTINE_PROTECTION_CHANGED")
-            current = self._current(number, branch, code)
-            require(
-                current["node_id"] == evidence["node_id"]
-                and current["merge_commit_sha"] == pr["merge_commit_sha"]
-                and current["mergeable_state"] == "clean"
-                and current["mergeable"] is True
-                and current["draft"] is False,
-                "ROUTINE_REVISION_CHANGED",
-            )
+            current_candidate()
             current_reviews = reader.reviews(number)
             require(
-                confirmed_reviews(reader.target, scope, number, code, risk, current_reviews)
-                == evidence["review_ids"],
-                "ROUTINE_REVIEWS_CHANGED",
-            )
-            for guard in guards:
-                guard()
-            claim("merge", evidence, reviews=current_reviews, before_send=True)
-            # Waiting for the durable writer or CI guard can consume the
-            # remaining lifetime of the signed review and rules evidence.
-            issued_times = []
-            require(
                 confirmed_reviews(
-                    reader.target,
-                    scope,
-                    number,
-                    code,
-                    risk,
-                    current_reviews,
-                    issued_times=issued_times,
+                    target, scope, number, code, risk, current_reviews, issued_times=claim_times
                 )
                 == evidence["review_ids"],
                 "ROUTINE_REVIEWS_CHANGED",
             )
-            for guard in guards:
-                guard()
-            _require_fresh_reviews(issued_times)
+            check_guards()
+            _require_fresh_reviews(claim_times)
+            return current_reviews
+
+        def before_send():
+            current_reviews = merge_evidence()
+            local = claim("merge", evidence, reviews=current_reviews, before_send=True)
+            check_guards()
+            _require_fresh_reviews(claim_times)
+            # Review responses are detached snapshots. A claim can wait behind
+            # another writer. Never re-verify only the old response after it.
+            merge_evidence()
+            if local is not None:
+                require(callable(local) and local() is None, "ROUTINE_AUTHORITY_CHANGED")
+            check_guards()
+            _require_fresh_reviews(claim_times)
 
         response = self.merge_transport(number, code.head_sha, before_send)
         require(response["merged"] is True, "ROUTINE_MERGE_UNCONFIRMED")
@@ -1014,6 +1040,13 @@ class RoutineIntegrator:
                 == evidence["review_ids"]
             )
             run = _ci(self.reader, self.scope, None, "main", code, merged=result.commit)
+            require(
+                _reviews(
+                    self.reader, self.scope, evidence["pr"], code, risk, issued_times=issued_times
+                )
+                == evidence["review_ids"],
+                "ROUTINE_REVIEWS_CHANGED",
+            )
             _require_fresh_reviews(issued_times)
             return run
         except (

@@ -117,6 +117,16 @@ review again and compares the reviewer, PR author, branch and candidate.
 A dismissal, replacement or retarget during either preparation prevents
 the success check from being sent.
 
+Order decisive reviews by timezone-aware submission time. Reject ties,
+duplicate IDs and incomplete or shifting check totals across pages. The
+integrator retains the signed rule and review times across the claim,
+then re-reads the exact candidate, CI and applicable App checks and
+reviews after waiting for the writer. A final local guard checks for
+withdrawal, expiry and stop without holding a writer across GitHub reads.
+Readiness by GraphQL node ID has no compare-and-swap on the destination.
+Remote reads cannot make the subsequent effect atomic. Keep the server
+rules and verify the effect response before recording confirmation.
+
 The 60-second installation proof must still be current when the producer
 returns success. Retain its signed issuance time across paginated reads,
 the final candidate and workflow checks, and any owner revocation lookup.
@@ -142,6 +152,18 @@ review check on the canary's exact base, head and tree. Prove that a changed
 candidate or wrong-source review check remains ineligible and that the
 destination fence still applies to the integration App. The independent
 verifier must certify the new review mode.
+
+Read the [GitHub rule-suite evaluation](https://docs.github.com/en/rest/repos/rule-suites)
+for each denial. A failed pull-request rule can also mean unresolved
+conversations. For counted approval, require the exact single-approval
+denial and a source with that count. For a missing check, require the
+single named expected-check message and its precise context and App
+in the enforcing ruleset. Historical disposable suites 6052146118 and
+6052210300 showed the two message formats. The latter named governance,
+so it cannot certify missing CI or review. A summary count, unknown
+wording or a different policy source leaves the gate unproved.
+These examples establish response shape only. Obtain fresh suites on
+the actual authorized candidate under the pinned rules.
 
 ### Disposable repository acceptance
 

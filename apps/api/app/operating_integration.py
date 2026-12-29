@@ -568,7 +568,7 @@ class ProtectedIntegration:
                     "ready_confirmed": READY_CONFIRMED,
                     "merge": MERGE_CLAIM,
                 }[phase]
-                return self._event(
+                receipt = self._event(
                     ref,
                     kind,
                     evidence,
@@ -577,6 +577,31 @@ class ProtectedIntegration:
                     reviews=reviews,
                     before_send=before_send,
                 )
+                if not before_send:
+                    return receipt
+
+                def after_reads():
+                    # No database writer spans GitHub reads. A local stop,
+                    # rejection, replacement or expiry during those reads wins.
+                    require_guard(self.service.hosted_ci_guard, "GITHUB_HOSTED_CI_COST_UNVERIFIED")
+                    with self.leases.session_factory() as current:
+                        approved = self.authorized(current, ref)
+                        require(not admission_closed(current), "ROUTINE_MAINTENANCE_ACTIVE")
+                        prior = self.auth.linked_event(current, approved, kind)
+                        require(
+                            prior is not None
+                            and prior.event_session_id
+                            == self.auth.system(current).event_session_id,
+                            "ROUTINE_RELEASE_RECORD_INVALID",
+                        )
+                        actor = self.app.state.agent_runtime_service.authenticate_actor(
+                            approved.policy.runtime_actor_id
+                        )
+                        row = self.service.native.repository.lookup(current, ref.workspace_id)
+                        self._handoff(current, actor, row, snapshot)
+                        self._fresh(kind, evidence, snapshot, validation, reviews)
+
+                return after_reads
 
             if pending:
                 require(
