@@ -2,9 +2,12 @@
 No collector, signing key, guest or passing fixture is configured by default.
 """
 
+from contextvars import ContextVar
 from datetime import UTC, datetime
+from threading import get_ident
 
 from sqlalchemy import select
+from sqlalchemy.event import listen
 
 from app.core.errors import DomainError
 from app.db.models import AuditEventRow, TaskLeaseRow
@@ -12,6 +15,7 @@ from app.development_agent.context import refuse
 from app.development_agent.native_queue import (
     native_plan,
     original_state,
+    protected_commit_selection,
     resolved_request,
     selected,
 )
@@ -24,7 +28,7 @@ from app.self_build.policy import digest
 from app.validation_journal.service import ValidationJournalService
 
 
-def workspace_binding(app, row, session):
+def workspace_binding(app, row, session, *, controller_guard=None):
     actor = app.state.agent_runtime_service.authenticate_actor(row.actor_id)
     lease = session.get(TaskLeaseRow, row.task_id)
     creation = WorkspaceCreationRecord.model_validate(row.creation_json["record"])
@@ -59,7 +63,13 @@ def workspace_binding(app, row, session):
             dispatches.add(value.dispatch_id)
     if len(dispatches) != 1:
         refuse("DEVELOPMENT_NATIVE_QUEUE_AMBIGUOUS")
-    value = selected(executor, actor, row.id, authority, next(iter(dispatches)), "commit")
+    dispatch_id = next(iter(dispatches))
+    if controller_guard is None:
+        value = selected(executor, actor, row.id, authority, dispatch_id, "commit")
+    else:
+        value = protected_commit_selection(
+            executor, actor, row.id, authority, dispatch_id, session, controller_guard
+        )
     if value is None:
         refuse("DEVELOPMENT_NATIVE_QUEUE_REQUIRED")
     return actor, authority, value, resolved_request(value, authority)
@@ -156,25 +166,83 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
 
 
 class QueuedCommitStateReader:
-    def __init__(self, app):
+    def __init__(self, app, *, controller_guard=None):
         self.app = app
+        self.controller_guard = controller_guard
+        # Only physical measurements may be reused during this synchronous,
+        # still-pinned call. Every journal fence resolves live authority afresh.
+        self._measurement = ContextVar("queued_measurement", default=None)
+
+    def with_pins(self, row, session, queue_id, operation):
+        binding = self._binding(row, session)
+        actor, _, selection, request = binding
+        if selection.queue_id != queue_id:
+            refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+        held = self._measurement.get()
+        if held is not None:
+            held(row.id, binding)
+            return operation()
+
+        def measured(state, plan, inventory, guard):
+            active = True
+            owner = get_ident()
+            workspace_id = row.id
+
+            def current(workspace, live):
+                if (
+                    not active
+                    or get_ident() != owner
+                    or workspace != workspace_id
+                    or live != binding
+                ):
+                    refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
+                guard(check_authority=False)
+                return state, plan, inventory, guard
+
+            token = self._measurement.set(current)
+            try:
+                return operation()
+            finally:
+                active = False
+                self._measurement.reset(token)
+
+        return capture(self.app, actor, row.id, request, finalize=measured)
+
+    def _read(self, row, session, binding, *, finalize=None):
+        actor, _, _, request = binding
+        held = self._measurement.get()
+        if held is None:
+            return capture(self.app, actor, row.id, request, finalize=finalize)
+        measured = held(row.id, binding)
+
+        def check_pins(transaction):
+            transaction.flush()
+            held(row.id, binding)
+
+        listen(session, "before_commit", check_pins, once=True)
+        return measured[0] if finalize is None else finalize(*measured)
+
+    def _binding(self, row, session):
+        return workspace_binding(self.app, row, session, controller_guard=self.controller_guard)
 
     def __call__(self, row, session):
-        actor, _, _, request = workspace_binding(self.app, row, session)
-        return capture(self.app, actor, row.id, request)
+        return self._read(row, session, self._binding(row, session))
 
-    def read_for_queue(self, row, session, queue_id, *, dispatch_id=None, committed_head=False):
+    def read_for_queue(
+        self, row, session, queue_id, *, dispatch_id=None, committed_head=False, finalize=None
+    ):
         from app.self_build.commit_journal import NativeCommitJournal
 
-        actor, _, selection, request = workspace_binding(self.app, row, session)
+        binding = self._binding(row, session)
+        actor, _, selection, request = binding
         if selection.queue_id != queue_id or (
             dispatch_id is not None and selection.dispatch_id != dispatch_id
         ):
             refuse("DEVELOPMENT_NATIVE_VALIDATION_CONFLICT")
         if not committed_head:
-            return capture(
-                self.app, actor, row.id, request
-            ), selection.validation_execution_plan_hash
+            if finalize is not None:
+                refuse("DEVELOPMENT_NATIVE_COMMIT_PENDING")
+            return self._read(row, session, binding), selection.validation_execution_plan_hash
 
         commit = NativeCommitJournal(self.service).history(actor, row.id, request.command_id)
         if commit.current.state != "checkpointed":
@@ -190,17 +258,25 @@ class QueuedCommitStateReader:
                 "head_sha": commit.original.plan.preparation.plan.proposal.prospective_commit_sha
             }
         )
-        measured = capture(self.app, actor, row.id, request)
-        if measured != expected:
-            refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
-        return measured, build_execution_plan(expected, boundary="publication").execution_plan_hash
+
+        def verified(measured, plan, _inventory, guard):
+            if measured != expected or plan != commit.original.plan:
+                refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
+            expected_hash = build_execution_plan(
+                expected, boundary="publication"
+            ).execution_plan_hash
+            if finalize is None:
+                return measured, expected_hash
+            return finalize(measured, expected_hash, guard)
+
+        return self._read(row, session, binding, finalize=verified)
 
     @property
     def service(self):
         return self.app.state.self_build_native_commit_service
 
     def source_command(self, actor, row, session):
-        current, _, _, request = workspace_binding(self.app, row, session)
+        current, _, _, request = self._binding(row, session)
         if current.actor_id != actor.actor_id:
             refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
         return request

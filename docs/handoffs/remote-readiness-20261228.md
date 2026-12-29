@@ -1,10 +1,13 @@
 # Permanent-host activation and evidence
 
-**Deployment is blocked. No revision has been approved in this campaign.**
-The inspected main revision was `4f51bb0208b3fc4ccbfaa1d1555f693aa9ab63ab`.
+**This procedure grants no deployment authority.**
+The original inspection used main `4f51bb0208b3fc4ccbfaa1d1555f693aa9ab63ab`.
 It contains #265, #266, #268 and #270–273. For the full path, require reviewed
-worker #267, integration #269 or equivalent successors, and this reporting
-change on the selected release. Check #274 and #276 before relying on the new
+worker #267, publication #278, integration #269 or equivalent successors,
+and this reporting change on the selected release. The isolated #267 worker
+stops at local review. Verify a separately authorized publisher handoff before
+counting draft creation. Verify the supervised listener repair and the qualified
+conversation path before relying on either. Check #274 and #276 before relying on the new
 observations. #275 is design guidance. #258 and #264 are included in #269.
 Never install a PR head on the strength of this list.
 

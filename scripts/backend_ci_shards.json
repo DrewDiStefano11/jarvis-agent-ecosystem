@@ -2,6 +2,7 @@
   "runtime": [
     "tests/test_routine_changes.py",
     "tests/test_standing_authorization.py",
+    "tests/test_grant_contention.py",
     "tests/test_standing_native.py",
     "tests/test_agent_runtime_attempts.py",
     "tests/test_agent_runtime_contracts.py",
@@ -30,6 +31,8 @@
   ],
   "autonomy": [
     "tests/test_automatic_installation.py",
+    "tests/test_protected_worker.py",
+    "tests/test_standing_local_review.py",
     "tests/test_routine_integration.py",
     "tests/test_routine_merge_authority.py",
     "tests/test_agent_runtime_idempotency.py",

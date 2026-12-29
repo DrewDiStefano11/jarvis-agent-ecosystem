@@ -59,8 +59,13 @@ supervisor-owned `reliability.json` ledger from the given verified runtime home 
 The check is `PASS` only when the supervisor recorded a heartbeat on each distinct UTC day
 in the window and a supervisor start, with no supervisor failure or unconfirmed process
 termination. It is `BLOCKED` when any required heartbeat or start is missing and `FAIL` when a
-failure or termination failure is recorded. The
-same result is copied to Criterion A and `FAIL` produces exit 1. A `PASS` here attests only to the
+failure or termination failure is recorded. A `FAIL` produces exit 1.
+Rolling dates alone leave Criterion A blocked even if the ledger check passes.
+For campaign acceptance, provide `--campaign-start` with the recorded UTC offset.
+The check must cover every UTC date touched and at least 168 elapsed hours.
+The report separately counts supervisor starts, unclean shutdowns, process failures
+and worker recovery attempts. Verify actual restoration with the timestamped evidence.
+A `PASS` here attests only to the
 ledger's bounded runtime-recovery history and does not establish production readiness or replace the
 remaining Criterion A evidence below (real logon/reboot, workload, restore rehearsal, and power
 behavior). The runtime home path is the supervisor's actual runtime home (`status --json` reports

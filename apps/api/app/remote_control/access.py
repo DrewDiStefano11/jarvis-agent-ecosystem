@@ -92,12 +92,23 @@ class RemoteControlAccess:
         The repository must acquire its existing write fence before invoking this
         method. Authentication outside a transaction is never a commit permit.
         """
-        if actor.actor_id != self.actor_id or operation not in PERMISSIONS:
-            raise DomainError("REMOTE_PERMISSION_DENIED", "Remote operation denied.", 403)
-        permission = PERMISSIONS[operation]
-        decision = self.identity.check_permission_resource_access(
-            self.actor_id, permission, "administrative_function", "remote_control", session=session
-        )
-        if not decision.allowed:
-            raise DomainError("REMOTE_PERMISSION_DENIED", "Remote operation denied.", 403)
-        return RemoteAccessDecision(actor, permission, decision.reason_code)
+        return check_in_session(self.identity, self.actor_id, actor, operation, session)
+
+
+def check_in_session(
+    identity: IdentityService,
+    expected_id: str,
+    actor: RuntimeActorContext,
+    operation: RemoteOperation,
+    session: Session,
+) -> RemoteAccessDecision:
+    """Apply the same live identity and resource policy to an already bound actor."""
+    if actor.actor_id != expected_id or operation not in PERMISSIONS:
+        raise DomainError("REMOTE_PERMISSION_DENIED", "Remote operation denied.", 403)
+    permission = PERMISSIONS[operation]
+    decision = identity.check_permission_resource_access(
+        expected_id, permission, "administrative_function", "remote_control", session=session
+    )
+    if not decision.allowed:
+        raise DomainError("REMOTE_PERMISSION_DENIED", "Remote operation denied.", 403)
+    return RemoteAccessDecision(actor, permission, decision.reason_code)

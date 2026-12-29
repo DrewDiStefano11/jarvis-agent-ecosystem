@@ -40,6 +40,61 @@ def native_validation_clock(monkeypatch, request):
         monkeypatch.setattr(test_self_build_workspaces, "make_spec", specification)
 
 
+def test_slow_boundary_cannot_claim_an_expired_command(authenticated_guest_journal, monkeypatch):
+    from app.validation_journal import guest_command
+    from app.validation_runner.guest_command import NativeGuestCommandChannel
+
+    app, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
+        authenticated_guest_journal
+    )
+    expired = False
+    entered = False
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + (timedelta(days=1) if expired else timedelta(0))
+
+    seal = guest_command.seal_command
+
+    def sealed(*args, **kwargs):
+        nonlocal entered
+        result = seal(*args, **kwargs)
+        entered = True
+        return result
+
+    def boundary(expected):
+        nonlocal expired
+        if entered:
+            expired = True
+
+    monkeypatch.setattr(guest_command, "datetime", Clock)
+    monkeypatch.setattr(guest_command, "seal_command", sealed)
+    channel = NativeGuestCommandChannel(authority_check=lambda: None, boundary_check=boundary)
+    monkeypatch.setattr(channel, "send", lambda *a, **k: pytest.fail("expired dispatch"))
+    with pytest.raises(DomainError):
+        service.dispatch_guest_command(
+            actor,
+            workspace_id,
+            request,
+            snapshot.intent.journal_id,
+            channel=channel,
+            binding=binding,
+            capsule=capsule,
+            key_id="host-command",
+            key_provider=lambda: b"h" * 32,
+            boundary_check=boundary,
+        )
+    assert expired
+    with service.repository.sessions() as session:
+        for model in (AuditEventRow, OutboxEventRow):
+            assert not session.scalar(
+                select(model).where(
+                    model.event_type == "development_validation.guest_command_dispatch"
+                )
+            )
+
+
 @pytest.mark.parametrize("change", ["lease", "approval", "shorten", "renew"])
 def test_dispatched_guest_deadline_uses_original_native_expirations(
     authenticated_guest_journal, monkeypatch, change
@@ -517,6 +572,10 @@ def delivery_profile():
 
 @pytest.fixture
 def native_delivery_bundle(journal):
+    return _delivery_bundle(journal)
+
+
+def _delivery_bundle(journal, *, operating=False):
     from app.development_validation.planner import digest
     from app.models.hyper_v_control import HyperVBinding
     from app.models.validation_cleanup import (
@@ -533,6 +592,11 @@ def native_delivery_bundle(journal):
     file = CapsuleFile(
         path="apps/api/app/example.py", mode="100644", content_digest="a" * 64, byte_count=1
     )
+    if operating:
+        (change,) = snapshot.intent.plan.code_state.changes
+        file = CapsuleFile(
+            path=change.path, mode=change.after_mode, content_digest=change.after_hash, byte_count=1
+        )
     capsule = build_capsule(
         snapshot.intent.plan,
         owner=snapshot.intent.owner,
@@ -544,10 +608,14 @@ def native_delivery_bundle(journal):
     registration = StorageRegistration(
         binding=HyperVBinding(
             host_identity="fixture-host",
-            host_machine_guid="aaaaaaaa-1234-1234-1234-123456789abc",
+            host_machine_guid="12345678-1234-1234-1234-123456789abd"
+            if operating
+            else "aaaaaaaa-1234-1234-1234-123456789abc",
             vm_id="12345678-1234-1234-1234-123456789abc",
             ownership_digest="c" * 64,
-            provisioning_digest=digest(delivery_profile().model_dump(mode="json")),
+            provisioning_digest="5" * 64
+            if operating
+            else digest(delivery_profile().model_dump(mode="json")),
             capsule_digest=capsule.capsule_digest,
         ),
         owner=snapshot.intent.owner,
@@ -575,6 +643,86 @@ def native_delivery_bundle(journal):
         native_identity_verifier=verify,
     )
     return app, effects, registration, capsule, snapshot.intent.plan
+
+
+@pytest.mark.parametrize("operating_source", ["hyperv"], indirect=True)
+def test_native_delivery_holds_queued_measurement_through_commit(operating_source, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from app.development_agent import native_validation
+
+    delegated, actor, operator, workspace_id, approval, request, _ = operating_source
+    service = delegated.journal
+    decision = delegated.approve(actor, workspace_id, approval)
+    request = request.model_copy(
+        update={
+            "approval_id": decision.approval_id,
+            "expected_plan_hash": decision.plan.execution_plan_hash,
+        }
+    )
+    app, delivery, registration, capsule, plan = _delivery_bundle(
+        (service.app, actor, operator, service, workspace_id, request), operating=True
+    )
+    reader = native_validation.QueuedCommitStateReader(app)
+    queue = SimpleNamespace(
+        queue_id=approval.queue_id, validation_execution_plan_hash=plan.execution_plan_hash
+    )
+    monkeypatch.setattr(reader, "_binding", lambda row, session: (actor, None, queue, request))
+    captures = []
+    changed = False
+
+    def capture(app, actor, workspace, command, *, finalize):
+        # A second writer (for example emergency stop) must be able to
+        # acquire the database while the native Git measurement is in progress.
+        with closing(sqlite3.connect(app.state.engine.url.database, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        captures.append(workspace)
+
+        def guard(*, check_authority):
+            assert not check_authority
+            if changed:
+                raise DomainError("TEST_SOURCE_CHANGED", "Source pin changed.", 409)
+
+        return finalize(plan.code_state, None, (), guard)
+
+    monkeypatch.setattr(native_validation, "capture", capture)
+    service.state_reader = reader
+    intent = delivery.prepare(registration, capsule, plan, "attach_media", "e" * 64, 4096)
+    assert captures == [workspace_id]
+    append = delivery._append
+
+    def tamper(*args, **kwargs):
+        nonlocal changed
+        result = append(*args, **kwargs)
+        changed = True
+        return result
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(delivery, "_append", tamper)
+        with pytest.raises(DomainError) as error:
+            delivery.claim(intent)
+        assert error.value.code == "TEST_SOURCE_CHANGED"
+    with service.repository.sessions() as session:
+        assert [entry.kind for entry in delivery._history(session, intent)] == ["intent"]
+        for model in (AuditEventRow, OutboxEventRow):
+            assert (
+                len(
+                    session.scalars(
+                        select(model).where(
+                            model.event_type == "development_validation.native_delivery"
+                        )
+                    ).all()
+                )
+                == 1
+            )
+    changed = False
+    delivery.claim(intent)
+    assert captures == [workspace_id] * 3
+    with service.repository.sessions() as session:
+        assert [entry.kind for entry in delivery._history(session, intent)] == ["intent", "claimed"]
 
 
 def test_routine_deployment_waits_for_matching_native_detachment(native_delivery_bundle):
@@ -775,6 +923,38 @@ def test_native_transfer_keeps_original_intent_binding_after_journal_progress(
     with pytest.raises(DomainError, match="requires reconciliation"):
         allocate(expected_snapshot_digest=initial.digest)
     assert staged_calls == []
+    # The original forward admission may expire during an acknowledgement
+    # inside allocation, even though the source and recovery authority remain live.
+    with monkeypatch.context() as delayed:
+        original_fence = service._fence
+        acknowledge = service.acknowledge
+        staging = False
+        expired = False
+
+        def late_ack(*args, **kwargs):
+            nonlocal expired
+            result = acknowledge(*args, **kwargs)
+            if staging:
+                expired = True
+            return result
+
+        def check(*args, **kwargs):
+            if kwargs.get("advancing") and expired:
+                raise DomainError("TEST_ADMISSION_EXPIRED", "Admission elapsed.", 409)
+            return original_fence(*args, **kwargs)
+
+        def slow_stage(*args, **kwargs):
+            nonlocal staging
+            staging = True
+            return stage(*args, **kwargs)
+
+        delayed.setattr(service, "_fence", check)
+        delayed.setattr(service, "acknowledge", late_ack)
+        delayed.setattr(source_storage, "_stage_files", slow_stage)
+        with pytest.raises(DomainError) as error:
+            allocate(expected_snapshot_digest=current.digest)
+        assert error.value.code == "TEST_ADMISSION_EXPIRED"
+        assert expired and not staged_calls
     staged, intent = allocate(expected_snapshot_digest=current.digest)
     assert allocate(
         resume_registration_digest=staged.registration_digest,
@@ -4665,7 +4845,16 @@ def test_protected_controller_single_dispatch(
 
 
 @pytest.mark.parametrize(
-    "case", ["prepared", "restart", "stop_claimed", "no_checkpoint", "lost_ack", "changed_profile"]
+    "case",
+    [
+        "late_guard",
+        "prepared",
+        "restart",
+        "stop_claimed",
+        "no_checkpoint",
+        "lost_ack",
+        "changed_profile",
+    ],
 )
 def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
     case, containment_bundle, native_delivery_bundle, monkeypatch
@@ -4775,6 +4964,25 @@ def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
             authority_check=lambda: None,
         )
 
+    if case == "late_guard":
+        from app.validation_journal import guest_boot
+
+        owner = fence()
+        checks = []
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return stop.deadline if len(checks) >= 2 else datetime.now(tz)
+
+        monkeypatch.setattr(guest_boot, "datetime", Clock)
+        owner.guard = lambda: checks.append(True)
+        with pytest.raises(DomainError):
+            owner.claim(intent, capsule)
+        assert len(checks) >= 2
+        with delivery.service.repository.sessions() as session:
+            assert not owner._claims(session, current.intent.owner.task_id)
+        return
     if case == "no_checkpoint":
         with pytest.raises(DomainError):
             fence().claim(intent, capsule)

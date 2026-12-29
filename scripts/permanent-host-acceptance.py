@@ -154,6 +154,8 @@ def evaluate_reliability(
     sys.path.insert(0, str(ROOT / "apps/api"))
     from app.runtime_supervisor.reliability import summarize
 
+    if now is None:
+        now = datetime.now(UTC)
     summary = summarize(runtime_home, window_days=window_days, now=now)
     status = {"pass": "PASS", "fail": "FAIL"}.get(summary["status"], "BLOCKED")
     interval = {}
@@ -171,6 +173,14 @@ def evaluate_reliability(
         **interval,
         "name": "reliability-window",
         "status": status,
+        "windowMode": "elapsed_campaign" if start is not None else "rolling_dates",
+        "continuousUptimeEstablished": False,
+        "recoverySignals": {
+            "supervisorStarts": summary["supervisorStarts"],
+            "uncleanShutdownsDetected": summary["uncleanShutdownsDetected"],
+            "processFailures": sum(summary["processFailures"].values()),
+            "workerLivenessRecoveries": summary["workerLivenessRecoveries"],
+        },
         "windowDays": summary["windowDays"],
         "observedDays": summary["observedDays"],
         "windowComplete": summary["windowComplete"],
@@ -395,13 +405,14 @@ def main(argv: list[str] | None = None) -> int:
         if any(c["status"] == "BLOCKED" for c in checks)
         else "NOT TESTED"
     )
+    runtime_status = reliability_check["status"] if reliability_check else "NOT TESTED"
+    if runtime_status == "PASS" and start is None:
+        runtime_status = "BLOCKED"
     criteria = [
         {
             "id": key,
             "name": name,
-            "status": reliability_check["status"]
-            if reliability_check is not None and key == "A"
-            else "NOT TESTED",
+            "status": runtime_status if key == "A" else "NOT TESTED",
         }
         for key, name in CRITERIA.items()
     ]
@@ -416,6 +427,7 @@ def main(argv: list[str] | None = None) -> int:
             "Fixture controls cannot establish production readiness.",
             "Reboot recovery, separate-device TLS, isolation, sustained workload and controlled repair/improvement require separate host evidence.",
             "Reliability evidence is only PASS after the supervisor recorded every UTC day of the requested window without supervisor or termination failures.",
+            "Criterion A also requires a reported campaign start and at least 168 elapsed hours. Daily observations cannot establish continuous uptime.",
         ],
     }
     (out / "acceptance.json").write_text(
@@ -433,6 +445,26 @@ def main(argv: list[str] | None = None) -> int:
             f"- reliability window observed: {reliability_check['observedDays']}/"
             f"{reliability_check['windowDays']} UTC days"
         )
+        signals = reliability_check["recoverySignals"]
+        counts = [
+            f"{signals[key]} {singular if signals[key] == 1 else plural}"
+            for key, singular, plural in (
+                ("supervisorStarts", "supervisor start", "supervisor starts"),
+                ("uncleanShutdownsDetected", "unclean shutdown", "unclean shutdowns"),
+                ("processFailures", "process failure", "process failures"),
+                (
+                    "workerLivenessRecoveries",
+                    "worker recovery attempt",
+                    "worker recovery attempts",
+                ),
+            )
+        ]
+        lines.append("- The ledger recorded " + ", ".join(counts) + ".")
+        if start is None:
+            lines.append(
+                "- Rolling UTC dates cannot establish 168 elapsed hours or continuous uptime. "
+                "Supply --campaign-start with the recorded offset-aware start for Criterion A."
+            )
         if start is not None:
             lines.extend(
                 [

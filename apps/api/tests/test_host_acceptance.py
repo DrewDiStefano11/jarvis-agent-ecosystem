@@ -343,7 +343,7 @@ def test_reliability_window_check_passes_only_with_complete_ledger(tmp_path):
     assert check["summary"]["status"] == "pass"
     criteria = {row["id"]: row["status"] for row in report["criteria"]}
     assert criteria == {
-        "A": "PASS",
+        "A": "BLOCKED",
         "B": "NOT TESTED",
         "C": "NOT TESTED",
         "D": "NOT TESTED",
@@ -353,7 +353,11 @@ def test_reliability_window_check_passes_only_with_complete_ledger(tmp_path):
     assert report["production_ready"] is False
     markdown = next((tmp_path / "out").glob("*/acceptance.md")).read_text(encoding="utf-8")
     assert "reliability window observed: 7/7 UTC days" in markdown
-    assert "A: Recoverable 24/7 runtime — PASS" in markdown
+    assert "A: Recoverable 24/7 runtime — BLOCKED" in markdown
+    assert "Rolling UTC dates" in markdown
+    assert check["windowMode"] == "rolling_dates"
+    assert check["continuousUptimeEstablished"] is False
+    assert "--campaign-start" in markdown
 
 
 def test_incomplete_or_failed_reliability_ledger_blocks_criterion_a(tmp_path, monkeypatch):
@@ -411,6 +415,15 @@ def test_campaign_covers_first_day_and_requires_elapsed_time(
     monkeypatch.setattr(host, "datetime", Clock)
     home = tmp_path / "runtime"
     record_event(home, "supervisor.started", at=start)
+    record_event(home, "supervisor.started", at=start + timedelta(minutes=10))
+    record_event(home, "process.failure", component="api", at=start + timedelta(minutes=11))
+    record_event(
+        home,
+        "worker.livenessRecovery",
+        component="autonomous_worker",
+        at=start + timedelta(minutes=12),
+    )
+    record_event(home, "supervisor.uncleanShutdownDetected", at=start + timedelta(minutes=13))
     if failure:
         record_event(home, "supervisor.failed", at=start)
     for day in range(8):
@@ -430,6 +443,18 @@ def test_campaign_covers_first_day_and_requires_elapsed_time(
     check = report["checks"][0]
     assert check["windowDays"] == 8
     assert check["elapsedSeconds"] == seconds
+    assert check["windowMode"] == "elapsed_campaign"
+    assert check["continuousUptimeEstablished"] is False
+    assert check["recoverySignals"] == {
+        "supervisorStarts": 2,
+        "uncleanShutdownsDetected": 1,
+        "processFailures": 1,
+        "workerLivenessRecoveries": 1,
+    }
+    markdown = next((tmp_path / "out").glob("*/acceptance.md")).read_text(encoding="utf-8")
+    assert "2 supervisor starts" in markdown
+    assert "1 process failure" in markdown
+    assert "1 worker recovery" in markdown
     assert check["status"] == expected
     assert report["criteria"][0]["status"] == expected
     assert report["production_ready"] is False
