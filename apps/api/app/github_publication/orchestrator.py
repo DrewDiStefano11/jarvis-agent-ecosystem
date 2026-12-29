@@ -156,10 +156,14 @@ def advance_publication(
                     if request_digest != snapshot.push_request_digest:
                         fail("GITHUB_PUSH_INTENT_CHANGED")
                 elif operation == "pr_reconcile":
-                    if snapshot.pr_request_digest is None:
-                        transition("pr_intent", request_digest=request_digest)
-                    elif request_digest != snapshot.pr_request_digest:
+                    if snapshot.pr_request_digest not in (None, request_digest):
                         fail("GITHUB_PR_INTENT_CHANGED")
+                elif operation == "pr_write":
+                    # The one-shot claim is durable before sending POST/PATCH.
+                    # A prior uncertain outcome permits only exact readback.
+                    if snapshot.pr_request_digest is not None:
+                        fail("GITHUB_PR_WRITE_UNCONFIRMED")
+                    transition("pr_intent", request_digest=request_digest)
                 elif (
                     operation not in {"git_advertisement", "branch_observation", "base_observation"}
                     or request_digest is not None
@@ -174,8 +178,8 @@ def advance_publication(
                 value_digest = sha256(value.body).hexdigest()
                 if snapshot.push_request_digest is None:
                     transition("push_intent", request_digest=value_digest)
-                elif snapshot.push_request_digest != value_digest:
-                    fail("GITHUB_PUSH_INTENT_CHANGED")
+                else:
+                    fail("GITHUB_PUSH_UNCONFIRMED")
 
             def require_reconciliation(self):
                 require()
@@ -211,6 +215,7 @@ def advance_publication(
                     expected_remote_sha=plan.expected_remote_sha,
                     objects=program.objects,
                     intent=Intent(),
+                    reconcile_only=snapshot.push_request_digest is not None,
                 )
                 transition("pushed")
             if snapshot.pr_number is None:
@@ -225,7 +230,9 @@ def advance_publication(
                     )
                 )
                 value = await api.ensure_draft(plan.branch, plan.commit_sha, marker, title, body)
-                transition("pr_created", pr_number=value["number"], pr_url=value["html_url"])
+                if snapshot.pr_request_digest is None:
+                    fail("GITHUB_PR_INTENT_REQUIRED")
+                return value["number"], value["html_url"]
 
         if replay_without_io():
             return snapshot
@@ -248,8 +255,14 @@ def advance_publication(
                 )
             snapshot = journal.acknowledge(actor, request, snapshot, source_guard)
             try:
+                receipt = None
                 with publication_pass(service.broker, require) as broker:
-                    asyncio.run(work(broker))
+                    receipt = asyncio.run(work(broker))
+                # A confirmed draft alone must not release the queue. A failed
+                # close or a crash leaves only an intent for reconciliation.
+                if receipt is not None:
+                    require()
+                    transition("pr_created", pr_number=receipt[0], pr_url=receipt[1])
             except DomainError as error:
                 if snapshot.state not in {"blocked", "completed"}:
                     deadline = (

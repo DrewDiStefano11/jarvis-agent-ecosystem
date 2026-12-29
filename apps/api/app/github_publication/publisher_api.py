@@ -80,6 +80,10 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
+                if method in ("POST", "PATCH"):
+                    if scope[0] != "pr_reconcile" or scope[1] is None:
+                        fail("GITHUB_PUBLICATION_EFFECT_SCOPE_INVALID", 403)
+                    self._check("pr_write", scope[1], token=token)
                 self._check(*scope, token=token)
                 async with client.stream(
                     method,

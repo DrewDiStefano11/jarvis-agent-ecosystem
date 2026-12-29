@@ -53,7 +53,7 @@ class PublicationService:
                 fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
             publisher_app.check(target, self.publisher_ids)
             if broker is not None and (
-                type(broker) not in (PublisherBroker, PublisherSession)
+                type(broker) is not PublisherBroker
                 or broker.target != target
                 or broker.pins != publisher_app
             ):
@@ -64,6 +64,7 @@ class PublicationService:
         elif isinstance(broker, (PublisherBroker, PublisherSession)):
             fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
         self.validation, self.broker, self.hosted_ci_guard = validation, broker, hosted_ci_guard
+        self.publisher_app = publisher_app
         self.configuration_guard = configuration_guard
         self.slots = (
             slots if slots is not None else PublicationSlots(lambda: native.repository.sessions())

@@ -9,6 +9,7 @@ from app.github_publication.observation_profile import (
     GitHubObservationProfileSettings,
     ReadOnlyObservationProfile,
 )
+from app.github_publication.publisher_app import PublisherBroker
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.source_link import DeploymentSourceReader
 from app.github_publication.validation_consumer import PublicationValidationConsumer
@@ -44,8 +45,12 @@ def observation_profile(app) -> ReadOnlyObservationProfile | PublicationService 
     profile = getattr(app.state, "github_observation_profile", None)
     if profile is not None:
         return profile
-    # Retain explicitly composed publication profiles as observer inputs.
-    return getattr(app.state, "github_publication_service", None)
+    # Legacy credential profiles can supply a reader. A publisher App
+    # must never mint write authority on behalf of an observation.
+    publication = getattr(app.state, "github_publication_service", None)
+    if getattr(publication, "publisher_app", None) is not None:
+        return None
+    return publication
 
 
 class ConfiguredNativeConsumer:
@@ -123,7 +128,9 @@ def configure(
         publisher_app is not None or publisher_session is not None
     ):
         fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
-    if publisher_session is not None and publisher_app is None:
+    if publisher_session is not None and (
+        publisher_app is None or type(publisher_session) is not PublisherBroker
+    ):
         fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
     broker = (
         WindowsCredentialBroker(credential_target)

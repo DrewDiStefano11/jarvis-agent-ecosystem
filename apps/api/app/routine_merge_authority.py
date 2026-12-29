@@ -75,9 +75,9 @@ class AppRegistration(Contract):
     def installed_permissions(self):
         permissions = {"contents": "read", "pull_requests": "read", "metadata": "read"}
         if self.role in {"integrator", "publisher"}:
-            permissions.update(
-                contents="write", pull_requests="write", checks="read", statuses="read"
-            )
+            permissions.update(contents="write", pull_requests="write")
+        if self.role == "integrator":
+            permissions.update(checks="read", statuses="read")
         if self.role in {"governance", "reviewer"}:
             permissions["checks"] = "write"
         if self.role == "reviewer":
@@ -1709,12 +1709,7 @@ def installation_credential(
                 permissions = {"contents": "read"}
             elif publisher:
                 role = "publisher"
-                permissions = {
-                    "contents": "write",
-                    "pull_requests": "write",
-                    "checks": "read",
-                    "statuses": "read",
-                }
+                permissions = {"contents": "write", "pull_requests": "write"}
             elif producer:
                 role = "reviewer" if pins.context == REVIEW_CHECK else "governance"
                 permissions = pins.permissions(review=review)

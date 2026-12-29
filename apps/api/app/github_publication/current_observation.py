@@ -6,9 +6,10 @@ import httpx
 
 from app.github_publication.collector import collect
 from app.github_publication.journal import PublicationJournal
-from app.github_publication.publisher_app import publication_pass
+from app.github_publication.publisher_app import PublisherBroker, PublisherSession
 from app.github_publication.service import fail
 from app.github_publication.transport import GitHubReader
+from app.github_publication.validation_consumer import require_guard
 
 OBSERVATION_SECONDS = 30
 
@@ -28,28 +29,38 @@ def collect_guarded(
             return value
 
         def _request(self, *args, **kwargs):
-            guard()
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                fail("GITHUB_OBSERVATION_DEADLINE")
-            self._client.timeout = httpx.Timeout(min(remaining, 20))
-            value = super()._request(*args, **kwargs)
-            guard()
-            if monotonic() > deadline:
-                fail("GITHUB_OBSERVATION_DEADLINE")
+            previous = kwargs.pop("before_send", None)
+
+            def current():
+                require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    fail("GITHUB_OBSERVATION_DEADLINE")
+                self._client.timeout = httpx.Timeout(min(remaining, 20))
+
+            def before_send():
+                if previous is not None:
+                    require_guard(previous, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+                current()
+
+            current()
+            # Credential resolution may wait. Recheck the observer and the
+            # remaining request allowance at the transport boundary as well.
+            value = super()._request(*args, before_send=before_send, **kwargs)
+            current()
             return value
 
-    if service.broker is None:
+    require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+    broker = service.broker
+    if isinstance(broker, (PublisherBroker, PublisherSession)):
+        fail("GITHUB_OBSERVATION_CREDENTIAL_REQUIRED", 403)
+    if broker is None:
         fail("GITHUB_CREDENTIAL_UNAVAILABLE")
-    guard()
-    with publication_pass(service.broker, guard) as broker:
-        reader = Reader(service.target, broker)
-        try:
-            return collect(
-                reader, pr_number, approved_base_sha, publisher_ids=service.publisher_ids
-            )
-        finally:
-            reader.close()
+    reader = Reader(service.target, broker)
+    try:
+        return collect(reader, pr_number, approved_base_sha, publisher_ids=service.publisher_ids)
+    finally:
+        reader.close()
 
 
 def read_current(service, actor, snapshot):

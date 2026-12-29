@@ -340,6 +340,7 @@ async def test_response_cannot_acknowledge_an_unverified_publication(response_ki
         "other_app",
         "during_post",
         "unconfirmed",
+        "swallowed_revoke",
         "near_expiry",
         "post_lookup",
         "held",
@@ -370,8 +371,6 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         "contents": "write",
         "pull_requests": "write",
         "metadata": "read",
-        "checks": "read",
-        "statuses": "read",
     }
     events, holds = [], []
     revoked = False
@@ -413,8 +412,6 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
                 "permissions": {
                     "contents": "write",
                     "pull_requests": "write",
-                    "checks": "read",
-                    "statuses": "read",
                 },
             }
             return httpx.Response(
@@ -434,7 +431,7 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         assert request.headers["Authorization"] == "Bearer ghs_fixture"
         if request.method == "DELETE":
             assert request.url.path == "/installation/token"
-            return httpx.Response(502 if fault == "unconfirmed" else 204)
+            return httpx.Response(502 if fault in ("unconfirmed", "swallowed_revoke") else 204)
         assert request.url.path == "/users/draft-bot[bot]"
         return httpx.Response(
             200,
@@ -478,6 +475,25 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         pins,
         lambda check: publisher_session(TARGET, pins, signing, guard=check),
     )
+    if fault == "swallowed_revoke":
+        from contextlib import contextmanager
+
+        @contextmanager
+        def quiet_exit(check):
+            try:
+                with publisher_session(TARGET, pins, signing, guard=check) as session:
+                    yield session
+            except DomainError as exc:
+                assert exc.code == "ROUTINE_APP_REVOCATION_UNCONFIRMED"
+
+        with (
+            pytest.raises(DomainError),
+            publication_pass(PublisherBroker(TARGET, pins, quiet_exit), guard) as session,
+        ):
+            assert session.resolve() is not None
+        assert events == ["GET", "POST", "GET", "DELETE"]
+        assert holds == ["held"]
+        return
     context = publication_pass(factory, guard)
     if fault in {"open_api", "open_git", "fence_api", "fence_git"}:
         opened = []
@@ -560,10 +576,11 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
                 publisher_app=app,
             ).policy_digest
 
-        assert profile(pins, broker) == profile(pins) != profile(replace(pins, installation_id=77))
-        assert profile(pins, factory) == profile(pins)
+        assert profile(pins, factory) == profile(pins) != profile(replace(pins, installation_id=77))
         with pytest.raises(DomainError):
-            profile(replace(pins, installation_id=77), broker)
+            profile(pins, broker)
+        with pytest.raises(DomainError):
+            profile(replace(pins, installation_id=77), factory)
         push = candidate()
         git, _ = service(publish, broker=broker, fence=Fence(sha256(push.body).hexdigest()))
         api = GitHubPublisherAPI(

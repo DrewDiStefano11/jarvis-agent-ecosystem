@@ -126,3 +126,50 @@ def test_completed_observation_retries_release_without_releasing_a_later_owner(
     assert slots.occupied(slots.clock()) == 1
     slots.finish(replacement)
     assert slots.occupied(slots.clock()) == 0
+
+
+@pytest.mark.parametrize("loss", ["permission", "deadline", "boolean"])
+def test_collect_rechecks_after_credential_read_before_request(monkeypatch, loss):
+    import httpx
+
+    sent = []
+    available = True
+
+    class Withdrawal:
+        def resolve(self):
+            nonlocal available
+            available = False
+            return Broker().resolve()
+
+    class FixtureReader(GitHubReader):
+        def __init__(self, target, broker):
+            super().__init__(
+                target,
+                broker,
+                transport=httpx.MockTransport(
+                    lambda request: sent.append(request.method) or httpx.Response(503)
+                ),
+            )
+
+    def guard():
+        if not available:
+            if loss == "permission":
+                raise DomainError("REVOKED", "Withdrawn.", 403)
+            if loss == "boolean":
+                return False
+
+    monkeypatch.setattr(current, "GitHubReader", FixtureReader)
+    monkeypatch.setattr(current, "monotonic", lambda: 0 if available or loss != "deadline" else 31)
+    with pytest.raises(DomainError) as error:
+        current.collect_guarded(
+            NS(target=TARGET, broker=Withdrawal(), publisher_ids=(10,)), 12, OLD, guard
+        )
+    assert not sent
+    assert (
+        error.value.code
+        == {
+            "permission": "REVOKED",
+            "deadline": "GITHUB_OBSERVATION_DEADLINE",
+            "boolean": "GITHUB_REQUEST_AUTHORITY_CHANGED",
+        }[loss]
+    )

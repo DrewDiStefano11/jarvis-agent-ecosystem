@@ -20,9 +20,8 @@ configuration. Leave the supervisor, API and integrator without the publisher ke
 
 1. Enroll an independent selected-repository App. Pin its App, installation,
    owner, slug, bot and numeric repository identifiers in `PublisherApp`.
-   Require only contents and
-   pull request write, checks and commit statuses read, and implicit metadata
-   read. GitHub's [installation token procedure](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+   Require Contents and Pull requests write with implicit Metadata read.
+   Checks and commit statuses belong to a separate read-only observer. GitHub's [installation token procedure](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
    describes the repository and permission restrictions.
 2. Verify distinct publisher, reviewer, governance and integrator identities
    and server denial of publisher updates to protected destinations. Recheck
@@ -48,7 +47,13 @@ configuration. Leave the supervisor, API and integrator without the publisher ke
    the pinned repository. The issuer verifies the installation, exact scopes,
    remaining lifetime and bot. Successful revocation requires HTTP 204.
    Leave the persistent hold in place if issuance or deletion is uncertain.
-   Reconcile interrupted effects against durable intent and GitHub readback.
+   A draft becomes eligible for handoff only after the credential is closed,
+   the issuer confirms revocation and the authority and checkpoint pass a
+   final check. Reconcile interrupted effects against durable intent and
+   GitHub readback. After a push or PR write intent has been recorded, an
+   absent ref, missing draft or stale metadata keeps the operation blocked.
+   A retry can only confirm the intended effect. A listing failure before
+   write intent still permits a fresh attempt under current authority.
    Verify consecutive passes, attribution, denial, restart and revocation on
    the protected canary before enabling the role. Intercepted tests establish
    none of these live properties.
@@ -68,7 +73,7 @@ publication scope, and current runtime/lease/emergency-stop authority. Merely
 supplying a callback does not implement those checks. This primitive must remain
 private until that composition exists.
 
-The protected caller must reconcile the actual remote ref before retrying an
+The protected caller must reconcile the actual remote ref after an
 ambiguous write. `branch_publication.py` performs one comparison/reconciliation
 step and requires a durable request-bound intent before either POST or adoption.
 It refuses foreign/concurrently changed refs and reuses an exact previously

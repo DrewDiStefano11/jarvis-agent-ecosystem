@@ -74,6 +74,7 @@ class PublisherSession:
     pins: PublisherApp
     _guard: object = field(repr=False)
     _grant: object = field(init=False, default=None, repr=False)
+    _settled: bool = field(init=False, default=False, repr=False)
 
     def resolve(self):
         from app.routine_merge_authority import InstallationCredential
@@ -102,6 +103,7 @@ class PublisherBroker:
 @contextmanager
 def publication_pass(broker, guard):
     if type(broker) is not PublisherBroker:
+        require_identity(not isinstance(broker, (PublisherSession, PublisherBroker)))
         yield broker
         return
     require_guard(guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
@@ -121,6 +123,14 @@ def publication_pass(broker, guard):
         )
         session.resolve()
         yield session
+    # Disposal happens even on an unconfirmed revocation. Only the
+    # issuing context can also attest to normal completion of the hold.
+    if session._grant is not None or session._settled is not True:
+        raise DomainError(
+            "ROUTINE_APP_REVOCATION_UNCONFIRMED",
+            "Publisher closure unconfirmed. Suspend issuance until reconciliation.",
+            503,
+        )
 
 
 @contextmanager
@@ -141,3 +151,4 @@ def publisher_session(target, pins, signing_key, *, guard):
             yield session
         finally:
             object.__setattr__(session, "_grant", None)
+    object.__setattr__(session, "_settled", True)
