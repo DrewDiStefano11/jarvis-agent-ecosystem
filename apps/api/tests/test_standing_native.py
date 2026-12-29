@@ -447,12 +447,11 @@ def installed_run(c, git, tmp_path, monkeypatch):
     owner = state.task_leases.register_worker("installed", "installed", 3600)
     from app.model_providers.ollama import OllamaProvider
 
-    async def installed(provider, model):
-        assert model == "coding-model"
-        return "c" * 64
+    async def installed_catalog(provider):
+        return {"models": [{"name": "coding-model", "digest": "c" * 64}]}
 
     with monkeypatch.context() as preflight:
-        preflight.setattr(OllamaProvider, "local_model_digest", installed)
+        preflight.setattr(OllamaProvider, "_model_catalog", installed_catalog)
         assert asyncio.run(start_reviewed_child(executor, actor, owner.id, c.trust)) is None
         attest_review(c)
         run_id = asyncio.run(start_reviewed_child(executor, actor, owner.id, c.trust))

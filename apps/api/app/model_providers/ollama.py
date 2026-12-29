@@ -287,32 +287,48 @@ class OllamaProvider(ProviderBase):
 
     async def local_model_digest(self, model: str) -> str | None:
         """Verify an exact installed model manifest without asking Ollama to run it."""
-        if not self.is_local or self.execution_mode not in {"local_only", "free_only"}:
-            return None
+        return (await self.local_model_digests({model})).get(model)
+
+    async def local_model_digests(self, models: set[str]) -> dict[str, str]:
+        """Read the exact requested manifests from one fresh local catalog."""
+        if (
+            not models
+            or not self.is_local
+            or self.execution_mode not in {"local_only", "free_only"}
+        ):
+            return {}
         try:
             body = await self._model_catalog()
         except ModelProviderError:
-            return None
+            return {}
         if not isinstance(body, dict) or not isinstance(body.get("models"), list):
-            return None
-        matching = [
-            entry
-            for entry in body["models"]
-            if isinstance(entry, dict) and (entry.get("model") or entry.get("name")) == model
-        ]
-        if len(matching) != 1:
-            return None
-        entry = matching[0]
-        manifest = entry.get("digest")
-        if (
-            entry.get("remote_model")
-            or entry.get("remote_host")
-            or not isinstance(manifest, str)
-            or len(manifest) != 64
-            or any(char not in "0123456789abcdef" for char in manifest)
-        ):
-            return None
-        return manifest
+            return {}
+
+        entries = {}
+        duplicates = set()
+        for entry in body["models"]:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("model") or entry.get("name")
+            if not isinstance(name, str) or name not in models:
+                continue
+            if name in entries:
+                duplicates.add(name)
+            entries[name] = entry
+
+        digests = {}
+        for name, entry in entries.items():
+            manifest = entry.get("digest")
+            if (
+                name not in duplicates
+                and not entry.get("remote_model")
+                and not entry.get("remote_host")
+                and isinstance(manifest, str)
+                and len(manifest) == 64
+                and all(char in "0123456789abcdef" for char in manifest)
+            ):
+                digests[name] = manifest
+        return digests
 
     async def _list_models(self) -> set[str]:
         body = await self._model_catalog()
