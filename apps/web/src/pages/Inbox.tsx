@@ -3,6 +3,9 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { ShieldAlert } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { PlanningOutput } from '../components/PlanningOutput'
+import { InboxActivity } from '../components/InboxActivity'
+import { InboxBriefing } from '../components/InboxBriefing'
+import { InboxReminders } from '../components/InboxReminders'
 import { useLocalPrefs } from '../state/preferences'
 import { useAppStore } from '../state/AppStore'
 import { projectTitle } from '../state/projectVisual'
@@ -186,15 +189,30 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
 
 export function Inbox() {
   const { prefs } = useLocalPrefs()
-  const [searchParams] = useSearchParams()
-  const { results, system, tasks, approvals, agents, selectTask, refresh } = useAppStore()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const { results, system, tasks, approvals, agents, reminders, selectTask, refresh } = useAppStore()
+  const view = searchParams.get('view')
+  const executionQuery = searchParams.get('exec')
+  const reloadReminders = reminders?.reload
+  useEffect(() => {
+    if (!reloadReminders) return
+    void reloadReminders()
+    const interval = window.setInterval(() => { if (!document.hidden) void reloadReminders() }, 30_000)
+    const onFocus = () => void reloadReminders()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.clearInterval(interval)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [reloadReminders])
+  const overdueCount = reminders?.data?.items.filter(item => item.state === 'active' &&
+    Date.parse(item.snoozedUntil ?? item.dueAt) <= Date.parse(reminders.data!.asOf)).length
   const { refresh: refreshResults } = results
   useEffect(() => { void refreshResults() }, [refreshResults])
 
-  const [selectedExecId, setSelectedExecId] = useState<string>(() => searchParams.get('exec') ?? '')
   const available = Boolean(results.loaded && results.actorId && !results.loading)
   const count = available ? results.items.length : results.loading ? 'Loading' : 'Unavailable'
-  const selectedItem = available ? results.items.find(i => i.execution.executionId === selectedExecId) ?? results.items[0] ?? null : null
+  const selectedItem = available ? results.items.find(i => i.execution.executionId === executionQuery) ?? results.items[0] ?? null : null
 
   const completedCount = tasks.filter(t => t.status === 'completed').length
   const activeCount = tasks.filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status)).length
@@ -225,7 +243,14 @@ export function Inbox() {
         </div>
       </header>
 
-      <div className="inbox-workspace-grid">
+      <nav className="inbox-productivity-actions" aria-label="Inbox views">
+        <Link to="/inbox" aria-current={!view ? 'page' : undefined}>Reviews</Link>
+        <Link to="/inbox?view=reminders" aria-current={view === 'reminders' ? 'page' : undefined}>Reminders{overdueCount ? ` (${overdueCount} due)` : ''}</Link>
+        <Link to="/inbox?view=briefing" aria-current={view === 'briefing' ? 'page' : undefined}>Briefing</Link>
+        <Link to="/inbox?view=activity" aria-current={view === 'activity' ? 'page' : undefined}>Activity</Link>
+      </nav>
+
+      <div className="inbox-workspace-grid" data-productivity={view || undefined}>
         {/* Left Briefing & Triage Queue Rail */}
         <aside className="inbox-left-rail" aria-label="Briefing pulse and triage queue">
           <section className="inbox-briefing-card" aria-label="Workspace briefing">
@@ -284,7 +309,7 @@ export function Inbox() {
                       type="button"
                       className="triage-queue-btn"
                       aria-current={active ? 'true' : undefined}
-                      onClick={() => setSelectedExecId(item.execution.executionId)}
+                      onClick={() => setSearchParams({ exec: item.execution.executionId })}
                     >
                       <div className="triage-queue-top">
                         <AgentAvatar id={item.execution.targetAgentId} name={agent?.name} size="sm" active={active} />
@@ -312,6 +337,11 @@ export function Inbox() {
 
         {/* Right Review & Sticky Decision Studio */}
         <div className="inbox-detail-stage">
+          {system?.emergencyStop && <p className="result-error" role="status" style={{ margin: 0 }}>Emergency stop is active. Review decisions are blocked.</p>}
+          {view === 'reminders' ? <div className="inbox-productivity-scroll"><InboxReminders /></div>
+            : view === 'briefing' ? <div className="inbox-productivity-scroll"><InboxBriefing /></div>
+              : view === 'activity' ? <div className="inbox-productivity-scroll"><InboxActivity /></div>
+                : <>
           {results.error && <p className="result-error" role="alert" style={{ margin: 0 }}>{results.error}</p>}
           {results.operatorMissing && !results.loading && (
             <section className="reviewer-setup">
@@ -320,7 +350,6 @@ export function Inbox() {
               <button className="primary" disabled={results.busy} onClick={() => void results.setup()}>Enable local result review</button>
             </section>
           )}
-          {system?.emergencyStop && <p className="result-error" role="status" style={{ margin: 0 }}>Emergency stop is active. Review decisions are blocked.</p>}
           {results.awaitingReviewer && !results.loading && (
             <p role="status">A decision is awaiting confirmation. Refresh results with the original reviewer to retry it.</p>
           )}
@@ -357,6 +386,7 @@ export function Inbox() {
           )}
 
           {selectedItem && <ReviewCard key={selectedItem.execution.executionId} item={selectedItem} compact={prefs.briefingCompact} />}
+                </>}
         </div>
       </div>
     </div>

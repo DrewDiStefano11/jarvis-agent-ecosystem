@@ -278,6 +278,7 @@ export function Projects() {
               Directory
             </button>
           </div>
+          {id && groups.has(id) && <Link className="secondary" to={`/inbox?view=briefing&project=${encodeURIComponent(id)}`}>Project briefing</Link>}
           <button
             type="button"
             className="primary projects-new-btn"

@@ -83,6 +83,7 @@
     "tests/test_goal_intake.py",
     "tests/test_home_conversations.py",
     "tests/test_personal_memory.py",
+    "tests/test_personal_reminders.py",
     "tests/test_stage_budgets.py",
     "tests/test_diagnostics_report.py",
     "tests/test_improvement_backlog.py",

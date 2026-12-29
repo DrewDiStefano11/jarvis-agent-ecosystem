@@ -96,6 +96,8 @@ from app.models.inference_capacity import InferenceCapacityStatus
 from app.office.router import router as office_router
 from app.office.service import OfficeService
 from app.personal_memory.router import router as personal_memory_router
+from app.productivity.router import router as reminder_router
+from app.productivity.service import ReminderService
 from app.provider_configuration.bootstrap import ProviderRuntimeControls, bootstrap_settings
 from app.remote_control.access import RemoteControlAccess
 from app.remote_control.gateway import RemoteGateway
@@ -125,7 +127,7 @@ from app.team_selection.router import router as team_selection_router
 from app.tool_execution.router import router as tool_execution_router
 from app.tool_execution.service import ToolExecutionService
 
-DATABASE_REVISION = "20261229_personal_memory"
+DATABASE_REVISION = "20261229_personal_reminders"
 IdempotencyKeyHeader = Annotated[
     str | None,
     Header(
@@ -462,6 +464,8 @@ def create_app(
     app.state.engine = engine
     app.state.task_leases = task_leases
     app.include_router(personal_memory_router)
+    app.state.reminders = ReminderService(session_factory)
+    app.include_router(reminder_router)
     app.state.identity_service = IdentityService(session_factory)
     app.state.improvement_scheduler = ImprovementScheduler(
         repository,
