@@ -1016,8 +1016,9 @@ files. It accepts the same optional expected-link snapshot.
 The conversation view returns visible `documents`, a
 `documentsUnavailable` indicator, and per-turn `documentGrounded` and
 `documentAnswer` fields. Answer blocks cite 1-based entries in the evidence
-array. Readback withholds grounded replies whose files are no longer linked
-or authorized. All routes retain existing response envelopes and local
-operator origin restrictions. The qualified hosted turn contract has no
-document fields. See [Library documents](document-library.md) for limits and
-acceptance checks.
+array. Identical excerpts from distinct worksheets, pages or sections remain
+eligible as separate sources within the evidence budget. Readback withholds
+grounded replies whose files are no longer linked or authorized. All routes
+retain existing response envelopes and local operator origin restrictions. The
+qualified hosted turn contract has no document fields. See
+[Library documents](document-library.md) for limits and acceptance checks.

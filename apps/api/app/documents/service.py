@@ -70,7 +70,9 @@ def select_evidence(groups, question, previous_question="", previously_cited=())
     for _, sources in groups:
         unique = {}
         for source in sources:
-            unique.setdefault(" ".join(source.text.split()).casefold(), source)
+            location = tuple(source.location.model_dump(exclude_none=True).items())
+            text = " ".join(source.text.split()).casefold()
+            unique.setdefault((text, location), source)
 
         def relevance(source):
             location = source.location.model_dump(exclude_none=True)

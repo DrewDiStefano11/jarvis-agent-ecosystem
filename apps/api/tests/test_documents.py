@@ -494,6 +494,46 @@ def home_model(app, answer=None):
     return prompts
 
 
+def test_home_document_comparison_keeps_identical_rows_from_both_worksheets(web, document_app):
+    book = Workbook()
+    book.active.title = "Budget"
+    book.active.append(["Equipment", 180])
+    book.create_sheet("Actual").append(["Equipment", 180])
+    output = io.BytesIO()
+    book.save(output)
+    book.close()
+    workbook = process(web, payload(upload(web, "equipment.xlsx", output.getvalue())))
+
+    lookup = payload(
+        web.post(
+            BASE + "/question",
+            json={"question": "Actual equipment", "documentIds": [workbook["id"]]},
+        )
+    )
+    assert lookup["evidence"][0]["location"]["worksheet"] == "Actual"
+
+    def compare(result):
+        result["message"]["content"] = json.dumps(
+            {"blocks": [{"text": "Both worksheets list 180.", "citations": [1, 2]}]}
+        )
+
+    prompts = home_model(document_app, answer=compare)
+    thread = home_question(web, "Compare Budget and Actual equipment", rows=[workbook])
+    sources = prompts[0]["sources"]
+    answer = thread["turns"][0]["documentAnswer"]
+    assert answer["blocks"][0]["citations"] == [1, 2]
+    assert sources[0]["text"] == sources[1]["text"]
+    locations = [source["location"] for source in sources]
+    assert locations == [
+        {"worksheet": "Budget", "rowStart": 1, "rowEnd": 1, "cells": "A1:B1"},
+        {"worksheet": "Actual", "rowStart": 1, "rowEnd": 1, "cells": "A1:B1"},
+    ]
+    assert [
+        {key: value for key, value in source["location"].items() if value is not None}
+        for source in answer["evidence"]
+    ] == locations
+
+
 def test_home_documents_restore_follow_up_and_hide_deleted_history(web, document_app):
     plain = process(
         web, payload(upload(web, "report.md", b"# Dates\nThe conference starts on 14 June."))
