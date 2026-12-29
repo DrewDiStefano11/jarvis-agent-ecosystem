@@ -23,6 +23,7 @@ const Evolution = lazy(() => import('./pages/Evolution').then(module => ({ defau
 const Approvals = lazy(() => import('./pages/Approvals').then(module => ({ default: module.Approvals })))
 const Inbox = lazy(() => import('./pages/Inbox').then(module => ({ default: module.Inbox })))
 const Library = lazy(() => import('./pages/Library').then(module => ({ default: module.Library })))
+const Documents = lazy(() => import('./pages/Documents').then(module => ({ default: module.Documents })))
 const System = lazy(() => import('./pages/System').then(module => ({ default: module.System })))
 const Models = lazy(() => import('./pages/Models').then(module => ({ default: module.Models })))
 const Runtime = lazy(() => import('./pages/Runtime').then(module => ({ default: module.Runtime })))
@@ -224,6 +225,7 @@ export default function App() {
                   <Route path="/work" element={<Tasks />} />
                   <Route path="/inbox" element={<Inbox />} />
                   <Route path="/library" element={<Library />} />
+                  <Route path="/library/documents" element={<Documents />} />
                   <Route path="/tasks" element={<Tasks />} />
                   <Route path="/agents" element={<Agents />} />
                   <Route path="/approvals" element={<Approvals />} />

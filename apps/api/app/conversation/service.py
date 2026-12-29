@@ -25,6 +25,8 @@ from app.model_providers.errors import BudgetExceededError, ModelProviderError, 
 from app.model_providers.http import is_loopback_endpoint
 from app.model_providers.ollama import OllamaProvider
 from app.model_providers.security import SECRET_KEY, redact_secrets
+from app.personal_memory.home_context import local_home_messages
+from app.personal_memory.repository import PersonalMemoryRepository, normalized
 
 # Fixed IDs created only by services.seed and simulator.engine. User-submitted
 # titles and generated task IDs do not establish demonstration provenance.
@@ -94,7 +96,9 @@ def _task_label(title):
 
 _PROMPT = """You are JARVIS, the Home assistant. Answer naturally and briefly.
 For a greeting, say hello warmly. Remember names and details in the conversation.
-Older messages are context. Do not claim current operational facts you haven't been given.
+Earlier exchanges are historical context and may contain errors or obsolete memory.
+Use the current user's corrections and current saved memory for current personal facts.
+Do not claim current operational facts you haven't been given.
 You cannot call tools, create work, change permissions or modify files.
 If asked to perform an action, direct the operator to the explicit Home request modes.
 """
@@ -105,11 +109,64 @@ For a next-step request, rank the best proposed next step first. Do not add pros
 _TIMEOUT = 70
 
 
+def _eligible_history(turns, *, window=None):
+    start = max(0, len(turns) - window) if window is not None else 0
+    prior = turns[start - 1].text if start else None
+    eligible = []
+    for turn in turns[start:]:
+        topic = operational_topic(turn.text, prior)
+        prior = turn.text
+        # Operational replies can contain workspace labels, including replies
+        # generated when earlier releases classified capabilities differently.
+        if topic is None:
+            eligible.append(turn)
+    return eligible
+
+
+_HISTORY_TERMS = re.compile(r"[^\W_]{5,}")
+_HISTORY_COMMON_WORDS = frozenset(
+    {
+        "about",
+        "again",
+        "could",
+        "earlier",
+        "please",
+        "remember",
+        "should",
+        "something",
+        "there",
+        "these",
+        "thing",
+        "those",
+        "which",
+        "would",
+    }
+)
+
+
+def _conversation_context(turns, text):
+    """Keep five recent exchanges and allow one older lexical match."""
+    recent = turns[-5:]
+    terms = set(_HISTORY_TERMS.findall(normalized(text))) - _HISTORY_COMMON_WORDS
+    if not terms or len(turns) <= 5:
+        return turns[-6:]
+
+    best = None
+    best_score = 0
+    # Rank only user statements. Model guesses cannot make an old turn relevant.
+    for turn in reversed(turns[:-5]):
+        score = len(terms.intersection(_HISTORY_TERMS.findall(normalized(turn.text))))
+        if score > best_score:
+            best, best_score = turn, score
+    return [best, *recent] if best is not None else turns[-6:]
+
+
 class ConversationService:
     def __init__(self, state, system_status):
         self.state = state
         self.system_status = system_status
         self.repository = ConversationRepository(state.task_leases)
+        self.memory = PersonalMemoryRepository(state.task_leases)
 
     def _require_clear_stop(self):
         with self.state.repository.session_factory() as session:
@@ -130,6 +187,7 @@ class ConversationService:
                     isinstance(provider, OllamaProvider)
                     and provider.name == settings.model_ollama_name
                     and provider.default_model == settings.model_ollama_model
+                    and not provider.default_model.casefold().endswith(("-cloud", ":cloud"))
                     and provider.execution_mode == settings.model_execution_mode
                     and provider.is_local
                     and is_loopback_endpoint(provider.base_url)
@@ -285,32 +343,35 @@ class ConversationService:
                 # Task labels are untrusted workspace content. Rank only
                 # observations and use the matching server-rendered lines.
                 prompt_facts = operational_facts(topic, snapshot, model, with_titles=False)
-            prompt = (
-                _FACT_PROMPT + json.dumps(dict(enumerate(prompt_facts)), ensure_ascii=False)
-                if topic
-                else _PROMPT
-            )
-            messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
-            # Classify the first turn in the prompt window using the same
-            # predecessor it had when the original answer was rendered.
-            prior = view.turns[-5].text if len(view.turns) >= 5 else None
-            for previous in view.turns[-4:]:
-                prior_topic = operational_topic(previous.text, prior)
-                prior = previous.text
-                # Do not feed earlier workspace labels into ordinary chat.
-                # Operational follow-ups use the current snapshot.
-                # Older releases could answer a capability question with
-                # task history. Do not infer a safe old reply from today's
-                # topic label, even if that topic never displays titles now.
-                if prior_topic is not None:
-                    continue
-                messages.extend(
-                    [
-                        ModelMessage(role=MessageRole.USER, content=previous.text[:600]),
-                        ModelMessage(role=MessageRole.ASSISTANT, content=previous.reply[:600]),
-                    ]
+            if topic:
+                prompt = _FACT_PROMPT + json.dumps(
+                    dict(enumerate(prompt_facts)), ensure_ascii=False
                 )
-            messages.append(ModelMessage(role=MessageRole.USER, content=turn.text))
+                messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
+                for previous in _eligible_history(view.turns, window=4):
+                    messages.extend(
+                        [
+                            ModelMessage(role=MessageRole.USER, content=previous.text[:600]),
+                            ModelMessage(role=MessageRole.ASSISTANT, content=previous.reply[:600]),
+                        ]
+                    )
+                messages.append(ModelMessage(role=MessageRole.USER, content=turn.text))
+            else:
+                # A truncated window lacks the original predecessor of its oldest turn.
+                window = len(view.turns) - int(view.historyTruncated)
+                history = _conversation_context(
+                    _eligible_history(view.turns, window=window), turn.text
+                )
+                messages = await asyncio.to_thread(
+                    local_home_messages,
+                    provider=provider,
+                    model=model,
+                    system_prompt=_PROMPT,
+                    user_message=turn.text,
+                    history=history,
+                    conversation_id=turn.conversationId,
+                    memory=self.memory,
+                )
             request = ModelExecutionRequest(
                 messages=messages,
                 model=model,

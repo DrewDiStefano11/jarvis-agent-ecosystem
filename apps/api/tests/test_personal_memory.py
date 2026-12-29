@@ -120,6 +120,127 @@ async def test_accepted_work_references_check_scope_and_live_result_permissions(
     assert denied.json()["error"]["code"] == "RESULT_REVIEW_PERMISSION_DENIED"
 
 
+async def test_durable_accepted_work_stays_scoped_and_out_of_chat_history(paused, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from app.model_providers.contracts import ModelExecutionResponse
+    from app.personal_memory.tables import AcceptedWorkRow
+
+    app, client, worker_actor, _, execution, origin = paused
+    reviewer, receipt, _ = accept_knowledge(paused)
+    actor_id = reviewer["X-Jarvis-Actor-Id"]
+    task = client.get(f"/api/tasks/{execution.taskId}").json()["data"]
+    identifier, _ = seed_conversation(app, "Private scope", "Old transcript marker")
+    scope = f"{MEMORY}/conversations/{identifier}"
+    path = f"{scope}/accepted-work"
+    control = {"recallEnabled": False, "projectId": task["projectId"]}
+    client.put(scope, headers=origin, json=control).raise_for_status()
+    body = {"artifactIds": [receipt["artifactId"]]}
+    worker = origin | {"X-Jarvis-Actor-Id": worker_actor}
+
+    assert client.put(path, headers=worker, json=body).status_code == 403
+    assert (
+        client.put(
+            path, headers=reviewer | {"Origin": "https://example.invalid"}, json=body
+        ).status_code
+        == 403
+    )
+    saved_selection = client.put(path, headers=reviewer, json=body)
+    assert saved_selection.is_success, saved_selection.text
+    expected = saved_selection.json()["data"]
+    assert expected["references"][0]["resultHash"] == receipt["resultHash"]
+    assert client.get(path, headers=reviewer).json()["data"] == expected
+    assert client.get(path, headers=worker).json()["data"]["references"] == []
+    with app.state.task_leases.session_factory() as session:
+        saved = session.get(AcceptedWorkRow, (identifier, actor_id))
+        assert saved.references == expected["references"]
+
+    requests = []
+    revoke = False
+
+    async def execute(request):
+        requests.append(request)
+        if revoke:
+            app.state.identity_service.transition(actor_id, "suspended")
+        return ModelExecutionResponse(
+            content="Private answer from fixture.",
+            provider="ollama",
+            model="fixture:local",
+            latency_ms=1,
+        )
+
+    async def admitted(generate, *, timeout_seconds):
+        assert timeout_seconds > 0
+        return await generate()
+
+    async def digest(model):
+        assert model == "fixture:local"
+        return "a" * 64
+
+    fake = SimpleNamespace(
+        default_model="fixture:local",
+        local_model_digest=digest,
+        execute=execute,
+        timeout_seconds=65,
+    )
+    monkeypatch.setattr(app.state.conversation_service, "_provider", lambda: fake)
+    monkeypatch.setattr(
+        app.state.model_router, "capacity", SimpleNamespace(run=admitted), raising=False
+    )
+    query = body | {"text": "What did the accepted checklist cover?"}
+
+    def ask(value=query):
+        return client.post(f"{path}/answer", headers=reviewer, json=value)
+
+    assert ask(query | {"artifactIds": ["other"]}).status_code == 409
+    client.put(scope, headers=origin, json=control | {"projectId": "elsewhere"}).raise_for_status()
+    assert client.get(path, headers=reviewer).status_code == 403
+    assert ask().status_code == 403
+    assert not requests
+    client.put(scope, headers=origin, json=control).raise_for_status()
+
+    response = ask()
+    assert response.is_success, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json()["data"]["references"] == expected["references"]
+    prompt = requests[-1].messages[-1].content
+    assert "Level 1 trapeze prefab QC checklist" in prompt
+    assert receipt["artifactId"] in prompt and receipt["resultHash"] in prompt
+    assert "Old transcript marker" not in prompt
+    assert requests[-1].tools == []
+    assert (
+        "Private answer" not in client.get(f"/api/conversations/{identifier}", headers=origin).text
+    )
+    assert (
+        client.post(
+            "/api/conversations/qualified-turns",
+            headers=reviewer,
+            json={
+                "requestId": str(uuid4()),
+                "text": query["text"],
+                "artifactIds": body["artifactIds"],
+            },
+        ).status_code
+        == 422
+    )
+
+    monkeypatch.setattr("app.personal_memory.accepted_work._INPUT_BYTES", 40)
+    assert ask().status_code == 422
+    assert len(requests) == 1
+    monkeypatch.setattr("app.personal_memory.accepted_work._INPUT_BYTES", 10_000)
+    client.put(path, headers=reviewer, json={"artifactIds": []}).raise_for_status()
+    assert ask().status_code == 409
+    client.put(path, headers=reviewer, json=body).raise_for_status()
+
+    revoke = True
+    denied = ask()
+    assert denied.status_code == 403
+    assert "Private answer" not in denied.text
+    assert client.get(path, headers=reviewer).status_code == 403
+    assert ask().status_code == 403
+    assert len(requests) == 2
+
+
 def test_crud_revision_duplicate_conflict_and_restart(local_api):
     client, _, url = local_api
     original = saved(client, text="The release is Friday", topic="Release day")
@@ -311,6 +432,82 @@ def test_upgrade_and_guarded_downgrade(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def test_accepted_work_upgrade_and_rollback_preserve_library_and_memory(tmp_path, monkeypatch):
+    url = database_url(tmp_path / "accepted-work.db")
+    monkeypatch.setenv("JARVIS_DATABASE_URL", url)
+    monkeypatch.setenv("JARVIS_DATA_DIRECTORY", str(tmp_path))
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root / "alembic.ini"))
+    config.set_main_option("script_location", str(root / "migrations"))
+    document_revision = "20261229_document_library"
+    accepted_revision = "20261229_home_accepted_work"
+    command.upgrade(config, document_revision)
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO workspace_conversations (id, title, created_at) "
+                "VALUES ('existing-chat', 'Existing conversation', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO personal_memories "
+                "(id, text, normalized_text, category, source, status, conversation_id, "
+                "revision, created_at, updated_at) "
+                "VALUES ('saved-memory', 'Saved note', 'saved note', 'fact', 'manual', "
+                "'active', 'existing-chat', 1, '2026-01-01', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            text("INSERT INTO document_blobs (digest, content) VALUES (:digest, :content)"),
+            {"digest": "a" * 64, "content": b"Preserve this original"},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO documents (id, digest, scope, name, format, size, created_at, status, segments) "
+                "VALUES ('saved-doc', :digest, 'personal', 'original.txt', 'txt', 22, '2026-01-01', "
+                "'ready', 0)"
+            ),
+            {"digest": "a" * 64},
+        )
+    command.upgrade(config, accepted_revision)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                'INSERT INTO home_accepted_work_selections (conversation_id, actor_id, "references") '
+                "VALUES ('existing-chat', 'fixture-reader', '[]')"
+            )
+        )
+    with pytest.raises(RuntimeError, match="Clear saved accepted-work selections"):
+        command.downgrade(config, document_revision)
+    with engine.begin() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == accepted_revision
+        )
+        assert (
+            connection.scalar(text("SELECT actor_id FROM home_accepted_work_selections"))
+            == "fixture-reader"
+        )
+        connection.execute(text("DELETE FROM home_accepted_work_selections"))
+    command.downgrade(config, document_revision)
+    assert not inspect(engine).has_table("home_accepted_work_selections")
+    command.upgrade(config, accepted_revision)
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == accepted_revision
+        )
+        assert connection.scalar(text("SELECT text FROM personal_memories")) == "Saved note"
+        assert connection.scalar(text("SELECT name FROM documents")) == "original.txt"
+        assert (
+            connection.scalar(text("SELECT content FROM document_blobs"))
+            == b"Preserve this original"
+        )
+        assert connection.scalar(text("PRAGMA integrity_check")) == "ok"
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+    engine.dispose()
+
+
 def test_summary_bounded_persisted_attributed_and_stale(local_api):
     client, app, url = local_api
     identifier, source_turns = seed_conversation(
@@ -399,3 +596,166 @@ def test_conversation_search_normalizes_unicode_in_title_turn_and_excerpt(local_
         assert match["turnId"] == turn_id
         if excerpt_text:
             assert excerpt_text in match["excerpt"]
+
+
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        ["Cedar Beacon: ".ljust(1600, "x")],
+        [f"Cedar Beacon: instruction {index}" for index in range(12)],
+    ],
+    ids=["instruction-fills-budget", "instructions-fill-candidate-limit"],
+)
+def test_local_home_context_uses_opted_in_memory_and_bounded_paired_history(
+    local_api, instructions
+):
+    import json
+
+    from app.model_providers.contracts import MessageRole
+    from app.model_providers.ollama import OllamaProvider
+    from app.models.conversation import ConversationTurn
+    from app.personal_memory.home_context import local_home_messages
+
+    client, app, _ = local_api
+    thread, _ = seed_conversation(app, "Release", "Cedar Beacon")
+    saved(client, text="Cedar Beacon release name")
+    for instruction in instructions:
+        saved(client, category="instruction", text=instruction)
+    saved(client, projectId="other", text="Cedar Beacon secret from another project")
+    history = [
+        ConversationTurn(
+            id=uuid4(),
+            text=f"User {index} " + "界" * 550,
+            reply=f"Assistant {index} " + "😀" * 300,
+            model="fixture:local",
+            observedAt=datetime.now(UTC),
+        )
+        for index in range(10)
+    ]
+    store = PersonalMemoryRepository(app.state.task_leases)
+    provider = OllamaProvider(default_model="fixture:local", execution_mode="local_only")
+
+    def render(user_message="What is Cedar Beacon?"):
+        return local_home_messages(
+            provider=provider,
+            model=provider.default_model,
+            system_prompt="Stable system prompt.",
+            user_message=user_message,
+            history=history,
+            conversation_id=thread,
+            memory=store,
+        )
+
+    assert render()[0].content == "Stable system prompt."
+    assert "saved_memory" not in " ".join(message.content for message in render())
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    preview = client.post(
+        f"{MEMORY}/recall-preview",
+        json={"query": "Cedar Beacon", "conversationId": thread},
+    ).raise_for_status()
+    assert {item["text"] for item in preview.json()["data"]} == set(instructions)
+    messages = render()
+    assert "Cedar Beacon" not in messages[0].content
+    assert messages[-1].role == MessageRole.USER
+    reference_json, separator, current = messages[-1].content.partition(
+        "\n\nCurrent user message:\n"
+    )
+    assert separator
+    records = json.loads(reference_json)["saved_memory"]
+    assert [item["text"] for item in records] == ["Cedar Beacon release name"]
+    assert records[0]["source"] == "user_provided"
+    assert current == "What is Cedar Beacon?"
+    assert sum(len(message.content.encode()) for message in messages) <= 10_000
+    selected = messages[1:-1]
+    assert len(selected) > 0 and len(selected) % 2 == 0
+    assert all(
+        message.role == (MessageRole.USER if index % 2 == 0 else MessageRole.ASSISTANT)
+        for index, message in enumerate(selected)
+    )
+    assert selected[-1].content.startswith("Assistant 9 ")
+    client.put(f"{MEMORY}/conversations/{thread}", json={"recallEnabled": False}).raise_for_status()
+    assert render()[0].content == "Stable system prompt."
+    largest_message = "😀" * 2000
+    largest = render(largest_message)
+    assert largest[-1].content == largest_message
+    assert sum(len(message.content.encode()) for message in largest) <= 10_000
+
+
+@pytest.mark.parametrize(
+    "oversized_text",
+    [
+        "Cedar Beacon: ".ljust(1600, "x"),
+        "Cedar Beacon: " + "界" * 520,
+        "Cedar Beacon: " + '"' * 780,
+    ],
+    ids=["ascii-with-metadata", "multibyte-utf8", "json-escapes"],
+)
+def test_local_home_recall_skips_oversized_serialized_records(local_api, oversized_text):
+    import json
+
+    from app.model_providers.ollama import OllamaProvider
+    from app.personal_memory.home_context import local_home_messages
+
+    client, app, _ = local_api
+    older = saved(client, text="Cedar Beacon release name: ".ljust(580, "a"))
+    saved(client, text="Cedar Beacon launch notes: ".ljust(1100, "c"))
+    newer = saved(client, text="Cedar Beacon launch date: token=fixture-value " + "b" * 535)
+    oversized = saved(client, text=oversized_text)
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    preview = client.post(
+        f"{MEMORY}/recall-preview", json={"query": "Cedar Beacon"}
+    ).raise_for_status()
+    assert preview.json()["data"][0]["id"] == oversized["id"]
+
+    provider = OllamaProvider(default_model="fixture:local", execution_mode="local_only")
+    messages = local_home_messages(
+        provider=provider,
+        model=provider.default_model,
+        system_prompt="Stable system prompt.",
+        user_message="Cedar Beacon",
+        history=[],
+        conversation_id=None,
+        memory=PersonalMemoryRepository(app.state.task_leases),
+    )
+
+    reference_json, separator, current = messages[-1].content.partition(
+        "\n\nCurrent user message:\n"
+    )
+    assert separator
+    assert current == "Cedar Beacon"
+    assert len(reference_json.encode("utf-8")) <= 1600
+    assert "fixture-value" not in reference_json
+    assert "token=[REDACTED]" in reference_json
+    assert [item["id"] for item in json.loads(reference_json)["saved_memory"]] == [
+        newer["id"],
+        older["id"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "mode", "model"),
+    [
+        ("https://example.test", "local_only", "fixture:local"),
+        ("http://127.0.0.1:11434", "disabled", "fixture:local"),
+        ("http://127.0.0.1:11434", "free_only", "fixture-cloud"),
+    ],
+)
+def test_local_home_context_refuses_other_routes_before_reading_memory(endpoint, mode, model):
+    from unittest.mock import Mock
+
+    from app.model_providers.ollama import OllamaProvider
+    from app.personal_memory.home_context import local_home_messages
+
+    provider = OllamaProvider(base_url=endpoint, default_model=model, execution_mode=mode)
+    store = Mock(spec=PersonalMemoryRepository)
+    with pytest.raises(ValueError, match="local Ollama"):
+        local_home_messages(
+            provider=provider,
+            model=model,
+            system_prompt="System prompt",
+            user_message="Recall text.",
+            history=[],
+            conversation_id=None,
+            memory=store,
+        )
+    store.select_recall.assert_not_called()

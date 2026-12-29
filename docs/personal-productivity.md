@@ -12,7 +12,7 @@
 | Conversational memory and saved summaries | Local personal memory and conversation scope controls are maintained in their own workstream. | Briefing uses workspace records available to the current dashboard session. |
 | Follow-up | Goal follow-ups already have a native flow. | An explicit follow-up reminder can link to an existing task. |
 
-Initial validation used main at `5fc11494`. Open work reviewed included #293 (Library and migration), #294 and #302 (Home recall), #297 (CI), #298–299 (results and planning), and #300–301 (layout). Final validation used main at `52fc363d`, including the CI registration updates from #297. The reminder migration appends to the personal memory head on this baseline. The planned order is #293 (Library documents), then #304 (Home accepted work), then #306 (Inbox reminders). Wait for each predecessor to merge before reconciling the next migration parent and advertised revision. Verify one head and rerun migration tests, required CI, and exact-head review.
+The reminder migration follows the accepted-work revision `20261229_home_accepted_work`, which follows the Library document revision. The reminder revision is the single Alembic head.
 
 ## Reminders
 
@@ -30,6 +30,6 @@ The **Activity** view uses existing notification records. Identical informationa
 
 ## Migration and host acceptance
 
-Alembic upgrades preserve existing tasks, reviews and notifications. Downgrading past the reminder migration drops reminder records. Export any needed reminder information before a downgrade.
+Alembic upgrades preserve existing tasks, reviews and notifications. The supported rollback returns to the accepted-work revision when the reminders table is empty. A database with saved reminders refuses the downgrade and preserves those records.
 
 After an approved host deployment, verify a reminder becomes due in the configured local zone, survives a process restart, and can be snoozed or resolved. Compare the briefing and project filter against current task, approval and Library records. Check that informational preferences persist in the operator browser and mandatory alerts remain visible.

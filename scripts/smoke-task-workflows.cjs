@@ -82,7 +82,19 @@ async function stop(child) {
       await page.setViewportSize({ width, height })
       await page.evaluate(() => window.scrollTo(0,0))
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth+1), `${label} Tasks overflows`)
+      const badgesFit = await page.locator('.tasks-bar-pills').evaluate(group => {
+        const header = group.closest('.tasks-command-bar').getBoundingClientRect()
+        return Array.from(group.children).every(badge => {
+          const bounds = badge.getBoundingClientRect()
+          return bounds.width > 0 && bounds.left >= header.left - 1 && bounds.right <= header.right + 1
+        })
+      })
+      assert.ok(badgesFit, `${label} Tasks summary badges escape the header`)
       await page.screenshot({path:path.join(output,`tasks-${label}.png`),fullPage:true})
+    }
+    if (process.argv.includes('--responsive-only')) {
+      console.log(`PASS: Tasks layout and summary badges fit at all eight viewports. Evidence: ${output}`)
+      return
     }
     await page.setViewportSize({width:1440,height:1000})
     const views=page.getByRole('group',{name:'Task view',exact:true})

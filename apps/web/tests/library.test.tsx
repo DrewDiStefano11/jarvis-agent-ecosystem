@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import * as client from '../src/api/client'
 import { useResultsState } from '../src/state/useResultsState'
 import { MemoryRouter } from 'react-router-dom'
@@ -87,7 +87,7 @@ describe('Library verified archive workspace', () => {
       selectTask,
     } as unknown as ReturnType<typeof useAppStore>)
 
-    render(<MemoryRouter><Library /></MemoryRouter>)
+    const view = render(<MemoryRouter><Library /></MemoryRouter>)
 
     expect(screen.getByRole('heading', { name: 'Library' })).toBeInTheDocument()
     expect(screen.getByText('2 of 2 outputs')).toBeInTheDocument()
@@ -113,6 +113,14 @@ describe('Library verified archive workspace', () => {
     expect(screen.getByText('Recorded SHA-256 Digest')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('heading', { name: 'fitcore-roadmap.md' }))
     expect(screen.getByText('Verified SHA-256 Digest')).toBeInTheDocument()
+    view.unmount()
+    preview.mockClear()
+
+    render(<MemoryRouter initialEntries={['/library?artifact=unavailable']}><Library /></MemoryRouter>)
+    expect(screen.getByText('The linked deliverable is unavailable in the loaded Library.')).toBeInTheDocument()
+    const inspector = screen.getByRole('region', { name: 'Deliverable preview inspector' })
+    expect(within(inspector).queryByRole('tab', { name: 'Provenance' })).not.toBeInTheDocument()
+    expect(preview).not.toHaveBeenCalled()
   })
 })
 

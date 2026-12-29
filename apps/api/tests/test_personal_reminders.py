@@ -4,11 +4,12 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 
 from app.db.models import TaskRow
-from app.main import create_app
+from app.main import DATABASE_REVISION, create_app
 from app.productivity.repository import ReminderRow
 from tests.test_persistence import database_url
 
@@ -150,15 +151,73 @@ def test_recurrence_dst_gap_fold_and_missed_occurrences(inbox):
 
 
 def test_migration_preserves_populated_workspace(inbox):
-    _, app, _, url = inbox
+    client, app, _, url = inbox
     sessions = app.state.repository.session_factory
-    with sessions() as session:
-        task_ids = session.scalars(select(TaskRow.id).order_by(TaskRow.id)).all()
+    engine = sessions.kw["bind"]
+    accepted_work = "20261229_home_accepted_work"
     config = Config("alembic.ini")
     config.set_main_option("sqlalchemy.url", url)
-    command.downgrade(config, "20261229_personal_memory")
-    assert "personal_reminders" not in inspect(sessions.kw["bind"]).get_table_names()
+    assert ScriptDirectory.from_config(config).get_heads() == [DATABASE_REVISION]
+
+    command.downgrade(config, accepted_work)
+    assert not inspect(engine).has_table("personal_reminders")
+    with sessions.begin() as session:
+        task_ids = session.scalars(select(TaskRow.id).order_by(TaskRow.id)).all()
+        session.execute(
+            text(
+                "INSERT INTO workspace_conversations (id, title, created_at) "
+                "VALUES ('migration-chat', 'Existing conversation', '2026-01-01')"
+            )
+        )
+        session.execute(
+            text(
+                "INSERT INTO personal_memories "
+                "(id, text, normalized_text, category, source, status, conversation_id, "
+                "revision, created_at, updated_at) "
+                "VALUES ('migration-memory', 'Saved note', 'saved note', 'fact', 'manual', "
+                "'active', 'migration-chat', 1, '2026-01-01', '2026-01-01')"
+            )
+        )
+        session.execute(
+            text("INSERT INTO document_blobs (digest, content) VALUES (:digest, :content)"),
+            {"digest": "a" * 64, "content": b"Preserved document"},
+        )
+        session.execute(
+            text(
+                'INSERT INTO home_accepted_work_selections (conversation_id, actor_id, "references") '
+                "VALUES ('migration-chat', 'fixture-reviewer', '[]')"
+            )
+        )
+
+    def verify_workspace(revision):
+        with sessions() as session:
+            assert session.scalars(select(TaskRow.id).order_by(TaskRow.id)).all() == task_ids
+            for statement, value in (
+                ("SELECT version_num FROM alembic_version", revision),
+                ("SELECT text FROM personal_memories WHERE id = 'migration-memory'", "Saved note"),
+                (
+                    "SELECT content FROM document_blobs WHERE digest = :digest",
+                    b"Preserved document",
+                ),
+                ("SELECT actor_id FROM home_accepted_work_selections", "fixture-reviewer"),
+                ("PRAGMA integrity_check", "ok"),
+            ):
+                assert session.scalar(text(statement), {"digest": "a" * 64}) == value
+            assert session.execute(text("PRAGMA foreign_key_check")).all() == []
+
     command.upgrade(config, "head")
-    assert "personal_reminders" in inspect(sessions.kw["bind"]).get_table_names()
-    with sessions() as session:
-        assert session.scalars(select(TaskRow.id).order_by(TaskRow.id)).all() == task_ids
+    verify_workspace(DATABASE_REVISION)
+    record = saved(client, reminder())
+    with pytest.raises(RuntimeError, match="Clear saved reminders"):
+        command.downgrade(config, accepted_work)
+    verify_workspace(DATABASE_REVISION)
+    assert client.get(PATH).json()["data"]["items"] == [record]
+
+    with sessions.begin() as session:
+        session.delete(session.get(ReminderRow, record["id"]))
+    command.downgrade(config, accepted_work)
+    assert not inspect(engine).has_table("personal_reminders")
+    verify_workspace(accepted_work)
+    command.upgrade(config, "head")
+    assert inspect(engine).has_table("personal_reminders")
+    verify_workspace(DATABASE_REVISION)

@@ -39,9 +39,12 @@ the configured browser Origin on a direct loopback request. Search terms are sen
 in request bodies to keep them out of request URLs. The recall repository selects
 bounded, relevant text from the current project plus workspace-wide records.
 Workspace recall defaults to off, and a conversation can independently opt out.
-The **Preview memory for a message** control shows the selected records and their
-source labels without invoking a model. Home continues to use its existing
-conversation prompt.
+The **Preview memory for a message** control shows manual matches and their source
+labels without invoking a model. In a saved Home thread, **Conversation memory**
+opens the project, recall and summary controls. [Automatic local recall](home-memory-context.md)
+excludes saved instructions and budgets the redacted JSON in UTF-8 so oversized
+records leave room for later matches. Hosted requests bypass automatic recall.
+
 
 Migration `20261229_personal_memory` adds memory records and scope controls. It
 preserves existing conversation and goal data. Downgrading an unused schema removes

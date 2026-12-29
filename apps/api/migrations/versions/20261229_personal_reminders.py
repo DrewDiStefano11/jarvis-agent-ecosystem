@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "20261229_personal_reminders"
-down_revision = "20261229_personal_memory"
+down_revision = "20261229_home_accepted_work"
 branch_labels = None
 depends_on = None
 
@@ -22,4 +22,6 @@ def upgrade():
 
 
 def downgrade():
+    if op.get_bind().execute(sa.text("SELECT 1 FROM personal_reminders LIMIT 1")).scalar():
+        raise RuntimeError("Clear saved reminders before downgrade.")
     op.drop_table("personal_reminders")

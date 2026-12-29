@@ -1,10 +1,23 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
+import { PlanningOutput } from '../src/components/PlanningOutput'
 import { Inbox } from '../src/pages/Inbox'
 import { useAppStore } from '../src/state/AppStore'
 
 vi.mock('../src/state/AppStore', () => ({ useAppStore: vi.fn() }))
+
+it('keeps missing inputs visible in a compact review of a partial planning result', () => {
+  render(<PlanningOutput compact result={{
+    summary: 'April totals are ready for review.',
+    analysis: 'The May dataset was unavailable.', recommendations: [], risks: [],
+    assumptions: ['April and May use the same identifiers.'],
+    missingInformation: ['Provide the approved May ledger to finish the comparison.'],
+    requiresHumanReview: true,
+  }}/>)
+  expect(screen.getByText('Provide the approved May ledger to finish the comparison.')).toBeVisible()
+  expect(screen.getByText('No recommendations were reported.')).toBeVisible()
+})
 
 describe('Inbox decision triage workspace', () => {
   it('switches review queue items, toggles revision textarea, and submits accept decision', async () => {
@@ -49,20 +62,22 @@ describe('Inbox decision triage workspace', () => {
     vi.mocked(useAppStore).mockReturnValue({
       results: { items, actorId: 'reviewer-1', loaded: true, busy: false, loading: false, error: null, pending: null, receipt: null, decide, refresh: refreshResults, setup: vi.fn(), retry: vi.fn() },
       system: { emergencyStop: false },
-      tasks: [{ id: 'task-1', status: 'under_review', blockedBy: [] }],
+      tasks: [{ id: 'task-1', status: 'under_review', blockedBy: [], request: 'Compare April and May with approved ledgers.' }],
       approvals: [{ id: 'ap-1', status: 'pending' }],
       agents: [{ id: 'scout', name: 'Scout' }, { id: 'atlas', name: 'Atlas' }],
       selectTask,
       refresh,
     } as unknown as ReturnType<typeof useAppStore>)
 
-    render(<MemoryRouter><Inbox /></MemoryRouter>)
+    const view = render(<MemoryRouter><Inbox /></MemoryRouter>)
 
     expect(screen.getByRole('heading', { name: 'Inbox' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Market synthesis draft' })).toBeInTheDocument()
+    expect(screen.getByText('Compare April and May with approved ledgers.')).toBeVisible()
 
     fireEvent.click(screen.getByRole('button', { name: /FitCore streak follow-up/ }))
     expect(screen.getByRole('heading', { name: 'FitCore streak follow-up' })).toBeInTheDocument()
+    expect(screen.queryByText('Compare April and May with approved ledgers.')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Request changes' }))
     expect(screen.getByLabelText('Full revised request')).toBeInTheDocument()
@@ -70,6 +85,21 @@ describe('Inbox decision triage workspace', () => {
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Verified scope and assumptions.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Accept result' }))
     await waitFor(() => expect(decide).toHaveBeenCalledTimes(1))
+    view.unmount()
+
+    function CurrentSearch() {
+      return <output aria-label="Inbox query">{useLocation().search}</output>
+    }
+    render(
+      <MemoryRouter initialEntries={['/inbox?exec=unavailable&project=cedar']}>
+        <Inbox /><CurrentSearch />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('The linked result is no longer in the loaded review queue.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Accept result' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /FitCore streak follow-up/ }))
+    expect(screen.getByRole('heading', { name: 'FitCore streak follow-up' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Inbox query')).toHaveTextContent('?project=cedar')
   })
 })
 

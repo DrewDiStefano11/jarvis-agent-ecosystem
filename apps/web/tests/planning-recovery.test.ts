@@ -52,9 +52,9 @@ test('malformed saved values never become executable submissions', async () => {
   expect(readPlanningRecovery().warning).toContain('unreadable')
 })
 
-test('reload preserves captured direct budget profile without upgrading legacy submissions', async () => {
-  const current = { ...submission, responseFormat: 'planning_review_json_v1' as const, budgetProfile: 'direct-v1' as const }
+test('reload preserves captured direct budget and assignment criteria profiles', async () => {
+  const current: PlanningSubmission = { ...submission, responseFormat: 'planning_review_json_v1', budgetProfile: 'direct-v1', criteriaProfile: 'assignment-v1' }
   await rememberPlanningSubmission(current)
   const saved = readPlanningRecovery().items[0]!
-  expect((await restorePlanningSubmission(saved, task)).budgetProfile).toBe('direct-v1')
+  expect(await restorePlanningSubmission(saved, task)).toEqual(current)
 })

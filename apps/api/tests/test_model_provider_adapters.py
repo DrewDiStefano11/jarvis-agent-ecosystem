@@ -300,6 +300,8 @@ async def test_ollama_success_health_and_availability(
         {"message": {"content": ""}},
         {"message": {"content": "ok"}, "eval_count": "two"},
         {"message": {"content": "ok"}, "done_reason": {"raw": "stop"}},
+        {"message": {"content": "ok"}, "done": False},
+        {"message": {"content": "ok"}, "done": 1},
     ],
 )
 async def test_ollama_rejects_malformed_content(
