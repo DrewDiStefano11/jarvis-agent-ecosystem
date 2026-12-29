@@ -46,6 +46,7 @@ export function Home() {
     error,
     resyncRequired,
     lastSync,
+    syncRevision,
     demoPulse,
     action,
     selectedAgentId,
@@ -94,7 +95,7 @@ export function Home() {
 
   useEffect(() => {
     void refreshResults()
-  }, [lastSync, refreshResults])
+  }, [lastSync, syncRevision, refreshResults])
 
   useEffect(() => {
     document.documentElement.dataset.homeImmersive = immersiveMode ? 'true' : 'false'
@@ -825,7 +826,9 @@ export function Home() {
                           type="button"
                           className="secondary"
                           onClick={() => {
-                            // Successful sync changes lastSync and already refreshes results.
+                            // Hide old content at once. A successful sync will
+                            // rediscover the reviewer even within the same millisecond.
+                            results.invalidate()
                             void refreshState(() => { void refreshResults() })
                             void inspect(goals.selected!.id)
                           }}

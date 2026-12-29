@@ -26,6 +26,10 @@ it.each([undefined, 'Implement the reviewed plan within approved scope.'])(
   vi.mocked(request).mockClear()
   const reloaded = renderHook(() => useResultsState())
   expect(request).not.toHaveBeenCalled()
+  expect(reloaded.result.current.pending).toBeNull()
+  await act(async () => { await expect(reloaded.result.current.retry()).rejects.toThrow(/reviewer/i) })
+  expect(request).not.toHaveBeenCalled()
+  await act(async () => { await reloaded.result.current.refresh() })
   expect(reloaded.result.current.pending?.decision).toBe('accept')
   expect(reloaded.result.current.pending?.development_request).toBe(developmentRequest)
   await act(async () => { await reloaded.result.current.retry().catch(() => undefined) })
@@ -157,4 +161,70 @@ it('keeps a late network failure scoped to one task and ignores superseded respo
   expect(hook.result.current.taskErrors.b).toMatch(/unavailable/i)
   expect(hook.result.current.taskExecutions.a?.[0]?.executionId).toBe('fresh')
   expect(hook.result.current.error).toBe('')
+})
+
+it.each([401, 403])('review_scope drops the queue and saved outputs after a denied decision (%s)', async status => {
+  const denied = Object.assign(new ApiError('RESULT_REVIEW_PERMISSION_DENIED', 'Denied', status), { status })
+  vi.mocked(request).mockImplementation(async path => {
+    if (path.endsWith('/operator')) return { actorId: 'owner' }
+    if (path.endsWith('/reviews')) return [item]
+    if (path.endsWith('/artifacts')) return [{ id: 'private' }]
+    if (path.endsWith('/review')) throw denied
+    return [item.execution]
+  })
+  const hook = renderHook(() => useResultsState())
+  await act(async () => { await hook.result.current.refresh() })
+  await act(async () => { await hook.result.current.loadTask('task-a') })
+  expect(hook.result.current.loaded).toBe(true)
+  expect(hook.result.current.taskExecutions['task-a']).toHaveLength(1)
+  const original = hook.result.current.decide
+  await act(async () => { await expect(original(item, 'reject', 'Unsupported')).rejects.toBe(denied) })
+  expect(hook.result.current.loaded).toBe(false)
+  expect(hook.result.current.items).toEqual([])
+  expect(hook.result.current.taskExecutions).toEqual({})
+  expect(hook.result.current.artifacts).toEqual([])
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.actorId).toBeNull()
+  expect(hook.result.current.loading).toBe(false)
+  await act(async () => { await expect(original(item, 'reject', 'Again')).rejects.toThrow(/Refresh/) })
+  expect(vi.mocked(request).mock.calls.filter(([path]) => path.endsWith('/review'))).toHaveLength(1)
+  await act(async () => { await hook.result.current.refresh() })
+  expect(hook.result.current.loaded).toBe(true)
+})
+
+it('review_scope preserves an uncertain command but requires the same rediscovered reviewer', async () => {
+  let actorId = 'owner'
+  const sent: unknown[] = []
+  vi.mocked(request).mockImplementation(async (path, options) => {
+    if (path.endsWith('/operator')) return { actorId }
+    if (path.endsWith('/reviews')) return [item]
+    if (path.endsWith('/review')) {
+      sent.push(options?.body)
+      if (sent.length === 1) throw new TypeError('ack lost')
+      if (sent.length === 2) throw Object.assign(new ApiError('DENIED', 'Denied', 403), { status: 403 })
+      return { actorId }
+    }
+    return []
+  })
+  const hook = renderHook(() => useResultsState())
+  await act(async () => { await hook.result.current.refresh() })
+  await act(async () => { await expect(hook.result.current.decide(item, 'accept', 'OK')).rejects.toThrow('ack lost') })
+  await act(async () => { await expect(hook.result.current.retry()).rejects.toThrow() })
+  expect(hook.result.current.actorId).toBeNull()
+  expect(hook.result.current.loaded).toBe(false)
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.awaitingReviewer).toBe(true)
+  expect(hook.result.current.items).toEqual([])
+  actorId = 'different'
+  await act(async () => { await hook.result.current.refresh() })
+  expect(hook.result.current.pending).toBeNull()
+  await act(async () => { await expect(hook.result.current.retry()).rejects.toThrow(/reviewer/i) })
+  expect(sent).toHaveLength(2)
+  actorId = 'owner'
+  await act(async () => { await hook.result.current.refresh() })
+  expect(hook.result.current.pending?.decision).toBe('accept')
+  await act(async () => { await hook.result.current.retry() })
+  expect(sent).toEqual([sent[0], sent[0], sent[0]])
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.awaitingReviewer).toBe(false)
 })

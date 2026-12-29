@@ -228,3 +228,48 @@ it('manual_snapshot marks a mismatched artifact digest as unverified and drops c
     expect(content).toHaveBeenCalledTimes(2)
   } finally { content.mockRestore(); read.mockRestore() }
 })
+
+it.each(['old success', 'old mismatch', 'old denial', 'old download'])(
+  'review_scope commits only the latest artifact read and always honors access withdrawal (%s)',
+  async order => {
+    const text = JSON.stringify({ summary: 'Fresh result' })
+    const artifact = { id: 'same-id', name: 'result.json', taskId: 't', resultHash: createHash('sha256').update(text).digest('hex'),
+      summary: 'Example', review: { id: 'r', actorId: 'reviewer', reviewedAt: '2026-11-10T00:00:00Z' } }
+    const read = vi.spyOn(client, 'request').mockImplementation(async path =>
+      path.endsWith('/operator') ? { actorId: 'reviewer' } : path.endsWith('/artifacts') ? [artifact] : [],
+    )
+    let finish!: () => void
+    const content = vi.spyOn(client, 'requestText')
+      .mockImplementationOnce(() => new Promise<string>((resolve, reject) => {
+        finish = () => {
+          if (order === 'old denial') reject(new client.ApiError('DENIED', 'Denied', 403))
+          else resolve(order === 'old mismatch' ? 'changed' : text)
+        }
+      })).mockResolvedValue(order === 'old success' || order === 'old download' ? 'changed' : text)
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    try {
+      const results = renderHook(() => useResultsState()).result
+      await act(async () => { await results.current.refresh() })
+      const selected = results.current.artifacts[0]!
+      let first!: Promise<void>
+      act(() => {
+        first = order === 'old download' ? results.current.download(selected) : results.current.preview(selected)
+      })
+      await act(async () => { await results.current.preview(selected) })
+      await act(async () => { finish(); await first })
+      expect(content).toHaveBeenCalledTimes(2)
+      expect(click).not.toHaveBeenCalled()
+      if (order === 'old mismatch') {
+        expect(results.current.error).toBe('')
+        expect(results.current.previews['same-id']).toMatchObject({ summary: 'Fresh result' })
+      } else if (order === 'old denial') {
+        expect(results.current.loaded).toBe(false)
+        expect(results.current.artifacts).toEqual([])
+        expect(results.current.previews).toEqual({})
+      } else {
+        expect(results.current.previews).toEqual({})
+        expect(results.current.error).toMatch(/hash did not match/)
+      }
+    } finally { click.mockRestore(); content.mockRestore(); read.mockRestore() }
+  },
+)

@@ -3,6 +3,10 @@ import { ApiError, request, requestText } from '../api/client'
 import type { ResultReviewItem, ReviewCommand, ReviewDecision, ReviewedArtifact, ReviewReceipt } from '../types/results'
 import type { ModelExecution, PlanningResult } from '../types/runtime'
 
+function denied(cause: unknown) {
+  return cause instanceof ApiError && (cause.status === 401 || cause.status === 403)
+}
+
 const storageKey = 'jarvis.result-review.pending.v1'
 function restored(): ReviewCommand | null {
   try {
@@ -27,6 +31,7 @@ export function useResultsState() {
   const [previews, setPreviews] = useState<Record<string, PlanningResult>>({})
   const [taskExecutions, setTaskExecutions] = useState<Record<string, ModelExecution[]>>({})
   const [taskErrors, setTaskErrors] = useState<Record<string, string>>({})
+  const artifactReads = useRef(new Map<string, symbol>())
   const taskReads = useRef(new Map<string, symbol>())
   const [pending, setPending] = useState(restored)
   const captured = useRef(pending)
@@ -43,6 +48,8 @@ export function useResultsState() {
   const clearReviewer = useCallback(() => {
     generation.current += 1
     setScope(null)
+    setLoading(false)
+    artifactReads.current.clear()
     setActorId(null)
     setOperatorMissing(false)
     setItems([])
@@ -88,7 +95,7 @@ export function useResultsState() {
     finally { inflight.current = false; setBusy(false) }
   }, [refresh])
 
-  const send = useCallback(async (command: ReviewCommand) => {
+  const send = useCallback(async (command: ReviewCommand, retrying = false) => {
     if (inflight.current) throw new Error('A review decision is already pending')
     inflight.current = true; setBusy(true); setError('')
     try {
@@ -99,13 +106,20 @@ export function useResultsState() {
       await refresh()
       return result
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500 && caught.status !== 423) {
+      // A denial invalidates cached output even if discovery overlapped this
+      // decision. When retrying it cannot settle the original uncertain POST.
+      if (denied(caught)) {
+        clearReviewer()
+        setReceipt(null)
+      }
+      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500
+        && caught.status !== 423 && !(retrying && denied(caught))) {
         sessionStorage.removeItem(storageKey); captured.current = null; setPending(null)
       }
       setError(caught instanceof Error ? caught.message : 'Decision acknowledgement was not confirmed')
       throw caught
     } finally { inflight.current = false; setBusy(false) }
-  }, [refresh])
+  }, [refresh, clearReviewer])
 
   const decide = useCallback(async (item: ResultReviewItem, decision: ReviewDecision, reason: string, revisedRequest?: string, developmentRequest?: string) => {
     if (captured.current || inflight.current) throw new Error('Resolve the captured decision before starting another review')
@@ -119,8 +133,11 @@ export function useResultsState() {
 
   const retry = useCallback(async () => {
     if (!captured.current) throw new Error('No captured decision to retry')
-    return send(captured.current)
-  }, [send])
+    if (!actorId || actorId !== captured.current.actor_reference || scope !== generation.current) {
+      throw new Error('Refresh results with the original reviewer before retrying')
+    }
+    return send(captured.current, true)
+  }, [actorId, scope, send])
 
   const artifactText = useCallback(async (artifact: ReviewedArtifact) => {
     if (!actorId || scope !== generation.current) throw new Error('Refresh local result review first')
@@ -131,37 +148,43 @@ export function useResultsState() {
     if (digest !== artifact.resultHash) throw new Error('Result artifact hash did not match its saved evidence')
     return text
   }, [actorId, scope])
-  const artifactFailure = useCallback((artifact: ReviewedArtifact, cause: unknown) => {
-    if (scope !== generation.current) return
-    if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
-      // Content access can be withdrawn between discovery and preview.
-      // Require a manual refresh so a denied auto-preview cannot loop.
-      clearReviewer()
-    } else {
-      setPreviews(previous => {
-        const next = { ...previous }
-        delete next[artifact.id]
-        return next
-      })
-    }
-    setError(cause instanceof Error ? cause.message : 'Result artifact unavailable')
-  }, [scope, clearReviewer])
-  const preview = useCallback(async (artifact: ReviewedArtifact) => {
-    try {
-      const value = JSON.parse(await artifactText(artifact)) as PlanningResult
-      if (scope === generation.current) { setPreviews(current => ({ ...current, [artifact.id]: value })); setError('') }
-    }
-    catch (caught) { artifactFailure(artifact, caught) }
-  }, [artifactFailure, artifactText, scope])
-  const download = useCallback(async (artifact: ReviewedArtifact) => {
+  const readArtifact = useCallback(async (artifact: ReviewedArtifact, mode: 'preview' | 'download') => {
+    if (!actorId || scope !== generation.current) return
+    const read = Symbol()
+    artifactReads.current.set(artifact.id, read)
+    const current = () => scope === generation.current && artifactReads.current.get(artifact.id) === read
     try {
       const text = await artifactText(artifact)
-      if (scope !== generation.current) return
+      if (!current()) return
+      if (mode === 'preview') {
+        const value = JSON.parse(text) as PlanningResult
+        setPreviews(previous => ({ ...previous, [artifact.id]: value }))
+        setError('')
+        return
+      }
       const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
       const link = document.createElement('a'); link.href = url; link.download = `${artifact.id}.json`; link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (caught) { artifactFailure(artifact, caught) }
-  }, [artifactFailure, artifactText, scope])
+    } catch (caught) {
+      if (scope !== generation.current) return
+      if (denied(caught)) {
+        // Even an older read can report that this reviewer's access was
+        // withdrawn. Avoid automatic retries until explicit rediscovery.
+        clearReviewer()
+      } else if (current()) {
+        setPreviews(previous => {
+          const next = { ...previous }
+          delete next[artifact.id]
+          return next
+        })
+      } else return
+      setError(caught instanceof Error ? caught.message : 'Result artifact unavailable')
+    } finally {
+      if (current()) artifactReads.current.delete(artifact.id)
+    }
+  }, [actorId, artifactText, clearReviewer, scope])
+  const preview = useCallback((artifact: ReviewedArtifact) => readArtifact(artifact, 'preview'), [readArtifact])
+  const download = useCallback((artifact: ReviewedArtifact) => readArtifact(artifact, 'download'), [readArtifact])
   const loadTask = useCallback(async (taskId: string) => {
     if (!actorId || scope !== generation.current) return
     const read = Symbol()
@@ -175,17 +198,20 @@ export function useResultsState() {
       setTaskExecutions(previous => ({ ...previous, [taskId]: executions }))
       setTaskErrors(previous => ({ ...previous, [taskId]: '' }))
     } catch (caught) {
-      if (!current()) return
-      if (caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) {
+      if (scope !== generation.current) return
+      if (denied(caught)) {
         // A denied task can also signal reviewer suspension. Drop the old
         // generation and check both collections before displaying anything.
         await discover({ taskId, actorId })
-      } else {
+      } else if (current()) {
         setTaskErrors(previous => ({ ...previous, [taskId]: 'Saved output is unavailable for this task.' }))
       }
     } finally {
       if (current()) taskReads.current.delete(taskId)
     }
   }, [actorId, scope, discover])
-  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors, pending, receipt: actorId && receipt?.actorId === actorId ? receipt : null, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
+  const visiblePending = actorId && pending?.actor_reference === actorId ? pending : null
+  const awaitingReviewer = Boolean(pending && !visiblePending)
+  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors,
+    invalidate: clearReviewer, pending: visiblePending, awaitingReviewer, receipt: actorId && receipt?.actorId === actorId ? receipt : null, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
 }

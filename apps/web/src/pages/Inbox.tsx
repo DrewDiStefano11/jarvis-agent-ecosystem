@@ -20,7 +20,7 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
   const agent = agents?.find(a => a.id === execution.targetAgentId)
   const linkedTask = tasks.find(t => t.id === execution.taskId)
   const canOpenAgent = typeof selectAgent === 'function'
-  const disabled = results.busy || Boolean(results.pending) || !system || system.emergencyStop
+  const disabled = results.busy || results.awaitingReviewer || Boolean(results.pending) || !system || system.emergencyStop
 
   const decide = async (decision: ReviewDecision, development?: string) => {
     try {
@@ -321,11 +321,14 @@ export function Inbox() {
             </section>
           )}
           {system?.emergencyStop && <p className="result-error" role="status" style={{ margin: 0 }}>Emergency stop is active. Review decisions are blocked.</p>}
+          {results.awaitingReviewer && !results.loading && (
+            <p role="status">A decision is awaiting confirmation. Refresh results with the original reviewer to retry it.</p>
+          )}
           {results.pending && (
             <section className="result-pending" role="status">
               <h2>Decision acknowledgement pending</h2>
               <p>Your captured {results.pending.decision.replaceAll('_', ' ')} decision for {results.pending.execution_id} is retained. Retry sends the exact same command.</p>
-              <button disabled={results.busy || Boolean(system?.emergencyStop)} onClick={async () => { try { await results.retry(); await refresh() } catch { /* Error remains visible. */ } }}>
+              <button disabled={!available || results.busy || !system || system.emergencyStop} onClick={async () => { try { await results.retry(); await refresh() } catch { /* Error remains visible. */ } }}>
                 Retry captured decision
               </button>
             </section>
