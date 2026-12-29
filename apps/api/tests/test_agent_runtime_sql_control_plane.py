@@ -526,3 +526,89 @@ def test_concurrent_different_create_commands_return_run_already_exists(tmp_path
             outcomes = sorted(executor.map(submit, ["cmd-race-a", "cmd-race-b"]))
         assert outcomes == ["created", "run_already_exists"]
         assert app.state.agent_runtime_repository.load_run("run-create-race").version == 1
+
+
+def test_sql_checkpoint_reads_are_current_and_independent(tmp_path, monkeypatch):
+    import json
+
+    from pydantic import ValidationError
+
+    from app.agent_runtime import sqlalchemy_repository as storage
+    from app.models.agent_runtime import AgentRunCheckpoint
+
+    app = create_app(delay_ms=1, database_url=database_url(tmp_path / "runtime-reads.db"))
+    with TestClient(app) as client:
+        actor = grant_runtime_permissions(app, "checkpoint-observer")
+        headers = {"X-Jarvis-Actor-Id": actor}
+        path = "/api/agent-runtime/runs/run-1/checkpoints"
+        runtime = app.state.agent_runtime_service
+        prepare_running_run(runtime)
+        runtime.record_checkpoint(
+            RecordCheckpointCommand(
+                run_id="run-1",
+                command_id="cmd-read",
+                expected_run_version=6,
+                timestamp=ts(5),
+                actor_reference="worker-1",
+                checkpoint_id="checkpoint-read",
+                state_reference="checkpoint://state/a",
+                integrity_digest="sha256:aaaaaaaaaaaaaaaa",
+                checkpoint_metadata={"nested": [{"index": 1}]},
+            )
+        )
+        original = storage.load
+        reads = []
+
+        def counted(raw, cls):
+            if cls is AgentRunCheckpoint:
+                reads.append(raw)
+            return original(raw, cls)
+
+        monkeypatch.setattr(storage, "load", counted)
+        # Use a fresh repository to exclude any earlier materializations.
+        repo = storage.SqlAlchemyAgentRuntimeRepository(runtime.repository.sessions)
+        first = repo.list_checkpoints("run-1")
+        first[0].metadata["nested"][0]["index"] = 99
+        again = repo.list_checkpoints("run-1")
+        assert again[0].metadata == {"nested": [{"index": 1}]}
+        assert first[0] is not again[0]
+        assert len(reads) == 1
+        assert (
+            storage.SqlAlchemyAgentRuntimeRepository(repo.sessions).list_checkpoints("run-1")
+            == again
+        )
+        assert len(reads) == 2
+
+        assert client.get(path, headers=headers).status_code == 200
+        app.state.identity_service.transition(actor, "suspended")
+        denied = client.get(path, headers=headers)
+        assert denied.status_code == 403 and "data" not in denied.json()
+
+        def store(value):
+            with repo.sessions.begin() as session:
+                session.execute(
+                    text("UPDATE agent_runtime_checkpoints SET contract_json=:value"),
+                    {"value": value},
+                )
+
+        # Large contracts take the original path even on a repeated read.
+        long_contract = reads[0].ljust(4097)
+        store(long_contract)
+        assert repo.list_checkpoints("run-1") == repo.list_checkpoints("run-1") == again
+        assert reads.count(long_contract) == 2
+        data = json.loads(reads[0])
+        data["metadata"]["nested"][0]["index"] = 2
+        store(json.dumps(data))
+        assert repo.list_checkpoints("run-1")[0].metadata == {"nested": [{"index": 2}]}
+        data["metadata"]["password"] = "invalid"
+        store(json.dumps(data))
+        with pytest.raises(ValidationError):
+            repo.list_checkpoints("run-1")
+        store("{")
+        with pytest.raises(json.JSONDecodeError):
+            repo.list_checkpoints("run-1")
+        store(reads[0])
+        assert repo.list_checkpoints("run-1") == again
+        with repo.sessions.begin() as session:
+            session.execute(text("DELETE FROM agent_runtime_checkpoints"))
+        assert repo.list_checkpoints("run-1") == []
