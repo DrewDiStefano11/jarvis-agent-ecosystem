@@ -1106,3 +1106,35 @@
   .lib-workspace-grid { grid-template-columns: minmax(0, 1fr); }
   .lib-receipt-dock { padding-bottom: 14px; }
 }
+
+.inbox-productivity h2 { margin: 0; font-size: 1rem; }
+.inbox-productivity-header,
+.inbox-productivity-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.inbox-productivity-header { justify-content: space-between; }
+.inbox-productivity-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.6rem;
+  margin-block: 0.75rem;
+}
+.inbox-productivity-form label { display: grid; gap: 0.25rem; min-width: 0; }
+.inbox-productivity-form :is(input, select) { min-width: 0; width: 100%; }
+.inbox-productivity-actions { margin-block: 0.35rem; }
+.inbox-productivity-list { list-style: none; margin: 0.5rem 0 0; padding: 0; }
+.inbox-productivity-list li { border-top: 1px solid var(--border); padding: 0.5rem 0; overflow-wrap: anywhere; }
+.inbox-productivity-scroll { min-height: 0; overflow-y: auto; }
+.inbox-productivity-actions [aria-current="page"] { font-weight: 700; text-decoration: underline; }
+.inbox-productivity details { margin-block: 0.45rem; }
+@media (max-width: 1120px) {
+  .inbox-workspace-grid { flex: 0 0 auto; display: flex; flex-direction: column; }
+  .inbox-workspace-grid[data-productivity] .inbox-detail-stage { order: -1; }
+  .inbox-queue-box,
+  .inbox-queue-scroll,
+  .inbox-workspace .result-review-card.inbox-review-shell { flex: 0 0 auto; }
+  .inbox-productivity-scroll { overflow: visible; }
+}

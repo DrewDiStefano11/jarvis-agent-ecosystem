@@ -18,6 +18,7 @@ from app.goal_planning import repository as goal_planning_models  # noqa: F401
 from app.goals import repository as goal_models  # noqa: F401
 from app.model_evaluation import screening_history as screening_models  # noqa: F401
 from app.personal_memory import tables as memory_models  # noqa: F401
+from app.productivity import repository as reminder_models  # noqa: F401
 from app.provider_configuration import groq_repository as groq_capacity_models  # noqa: F401
 from app.provider_configuration import repository as provider_configuration_models  # noqa: F401
 from app.self_improvement import repository as improvement_models  # noqa: F401

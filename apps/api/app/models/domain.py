@@ -261,7 +261,7 @@ class SystemStatus(ContractModel):
     lastSynchronizedAt: datetime
     storageBackend: str = "sqlite"
     databaseHealthy: bool = True
-    databaseRevision: str = "20261229_home_accepted_work"
+    databaseRevision: str = "20261229_personal_reminders"
     schemaCurrent: bool = True
     eventSessionId: str
     outboxPendingCount: int = 0

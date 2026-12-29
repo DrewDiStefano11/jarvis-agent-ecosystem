@@ -7,12 +7,16 @@ export interface LocalPrefs {
   density: 'comfortable' | 'compact'
   defaultMode: 'auto' | 'goal' | 'draft'
   briefingCompact: boolean
+  inboxGroupActivity: boolean
+  inboxShowInformational: boolean
 }
 
 export const defaultPrefs: LocalPrefs = {
   density: 'comfortable',
   defaultMode: 'auto',
   briefingCompact: true,
+  inboxGroupActivity: true,
+  inboxShowInformational: true,
 }
 
 export function readPrefs(): LocalPrefs {
@@ -22,6 +26,8 @@ export function readPrefs(): LocalPrefs {
       density: raw.density === 'compact' ? 'compact' : 'comfortable',
       defaultMode: raw.defaultMode === 'goal' || raw.defaultMode === 'draft' ? raw.defaultMode : 'auto',
       briefingCompact: raw.briefingCompact !== false,
+      inboxGroupActivity: raw.inboxGroupActivity !== false,
+      inboxShowInformational: raw.inboxShowInformational !== false,
     }
   } catch {
     return defaultPrefs
