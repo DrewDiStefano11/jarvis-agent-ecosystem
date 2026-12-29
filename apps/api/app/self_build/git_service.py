@@ -15,7 +15,9 @@ from app.models.git_inspection import (
     RepositoryInspectionPlan,
     RepositoryObservation,
 )
+from app.operating_cancellation import guard_commit, require_active
 from app.operating_development import decision_sponsor
+from app.operating_sponsor import native_control, recheck_control
 from app.runtime_supervisor import windows_job as job_module
 from app.self_build import git_image as image_module
 from app.self_build import git_namespace_watch as namespace_watch_module
@@ -105,10 +107,9 @@ class GitInspectionService:
             return self.plan_in_session(actor, workspace_id, session)[1]
 
     def operator(self, actor, row, session):
-        access = getattr(self.app.state, "remote_control_service", None)
-        if access is None:
+        operator_id = native_control(self.app, session, row.id, actor)
+        if operator_id is None:
             self.fail("SELF_BUILD_APPROVAL_UNAVAILABLE", "Configure authenticated operator access.")
-        access.access.authorize_in_session(actor, "control", session)
         self.workspace.authorize(actor, row.task_id, session, write=True)
         self.permission(actor, row.task_id, session)
         run = self.repository.runtime(session, row.runtime_run_id)
@@ -118,6 +119,7 @@ class GitInspectionService:
                 "The implementation actor cannot approve repository inspection.",
                 403,
             )
+        return operator_id
 
     def event(self, session, row, actor, event_type, payload):
         self.repository.leases._add_event(
@@ -196,8 +198,22 @@ class GitInspectionService:
                 "Current operator approval of the exact Git inspection plan is required.",
                 403,
             )
-        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
-        return row, plan, self.workspace.policies.get(row.repository_id)
+        sponsor = decision_sponsor(self.app, session, actor, row, event)
+        self.operator(sponsor, row, session)
+        # The installed sponsor challenge may block past an executor permission,
+        # lease or decision deadline. Only local checks follow that challenge.
+        policy = self.workspace.policies.get(row.repository_id)
+        recheck_control(self.app, session, row.id, sponsor)
+        self.workspace.authorize(actor, row.task_id, session, write=True)
+        self.permission(actor, row.task_id, session)
+        now = datetime.now(UTC)
+        self.repository.leases._require_lease(
+            session, row.task_id, request.worker_id, request.lease_token, now
+        )
+        if now >= expires:
+            raise DomainError("SELF_BUILD_APPROVAL_REQUIRED", "The exact approval expired.", 403)
+        guard_commit(session)
+        return row, plan, policy
 
     def inspect(self, actor, workspace_id, request):
         with self.repository.leases._write() as session:
@@ -209,9 +225,11 @@ class GitInspectionService:
         def guard():
             with self.repository.leases._write() as session:
                 self.fence(actor, workspace_id, request, session)
+            require_active()
 
         observer = self.tool()
         observer.authority_check = guard
+        require_active()
         observation = RepositoryObservation(**observer.inspect(policy, plan.base_sha))
         finished = datetime.now(UTC)
         with self.repository.leases._write() as session:
