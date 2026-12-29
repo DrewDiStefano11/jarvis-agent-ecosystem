@@ -45,7 +45,8 @@ both the actual GitHub PR merge request and response and their connection to the
 specific suite. A matching timestamp, operator assertion, pasted response, or local
 reconstruction cannot establish that connection. If unavailable, stop here.
 
-For omitted destination parameters the independent observer must sign
+For every denied canary PR merge, including with explicitly visible update
+parameters, the independent observer must sign
 `signature_message(b"jarvis-denied-merge-v1", exchange)` with the Ed25519 key
 pinned by `denial_witness_key`. Keep this key outside the owner, verifier,
 integrator, publisher and review processes. The `DeniedMerge` exchange binds the
@@ -54,8 +55,11 @@ denial status, GitHub request ID, SHA-256 of the response body, suite ID and
 canonical `digest` of the entire authenticated suite. Retain the sanitized source
 evidence in the protected audit. Never retain authorization headers. The verifier
 checks the signature and re-reads the suite. Only a verified non-fork with no
-upstream metadata qualifies. Record this `WitnessedDenial` as
-`destination_witness` on the canary or production record.
+upstream metadata qualifies. Record distinct `WitnessedDenial` values under
+`destination_witness`, `check_witness` and `review_witness`. The layered actor
+proof also needs `non_integrator_witness`. Each must identify the same PR,
+head and merge tree and a different GitHub request and suite. For a production
+probe, `destination_witness` binds the separate production exchange.
 
 For production, sign the exact witness digest in
 `ProductionDestinationAcceptance.witness_sha256`. The proof must still pass
@@ -64,8 +68,50 @@ GitHub denial freshness, live probe PR and ref, and exact ruleset revision check
 on each pass. Missing version IDs block this path. Do not equate history and
 detail timestamps or substitute a canary probe. This short proof window cannot
 sustain unattended integration on its own. Prefer verified explicit REST false.
-Regenerate canary and readback signatures under the v2 domains bound to all
+Regenerate canary and readback signatures under the v3 domains bound to all
 `MergeAppPins` after authorized installation, even for unchanged counted scopes.
+
+#### Authenticated revision readback
+
+`ProtectedRuleObserver` runs through an installed, constrained read channel.
+Configure the exact repository name, numeric ID and explicit sets of allowed
+rule and suite IDs. Supply it to the verifier's `GitHubReader` and the
+integrator's `MergeAdapters.rule_observer`. The separate collector must check
+its own allowlist and deny every other operation. Its callable accepts only
+`read(repository_id, operation, identifier, version)`. For `detail` it reads
+the named [repository rule](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
+including bypass actors. For `history` it reads the
+[latest history entry](https://docs.github.com/en/rest/repos/rules#get-repository-ruleset-history)
+with `per_page=1`. For `version` it reads that numeric version of this rule.
+For `suite` it reads the exact [rule suite](https://docs.github.com/en/rest/repos/rule-suites).
+Only `version` takes a non-null final argument. The collector returns parsed
+objects over the protected channel. Never give an operational App the
+Administration write scope required for rule history.
+
+An installation can see a public rule without the bypass list or version.
+Compare the full settings, sources, conditions, rules and bypass actors to
+the latest historical state. Require unchanged authenticated detail and
+history on a second read. The current rule time and the version time are
+distinct. A null historical state time conveys no current timestamp. Keep
+the exact version ID and both timestamps, each earlier than the denial.
+A history entry by itself does not prove the effective revision. These
+checks supply neither an omitted update parameter nor a merge witness.
+
+#### Supplemental destination test
+
+With separate authorization, the disposable repository can also test
+`destination_method="rebase"` on both the canary record and protected pins.
+The repository must allow only merge commits. Keep the non-main update
+fence and add a PR requirement on those same refs with rebase as its sole
+permitted method and no unrelated review requirements. GitHub
+[documents how conflicting merge settings block a merge](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-a-pull-request-before-merging).
+Require the ordinary merge PUT, both active failures in its exact suite
+(update and pull request), an unchanged candidate and refs, and independent
+witnessing. A refusal without this evidence is inconclusive. Recheck live
+repository settings at decision boundaries. This option adds a check. It
+cannot replace an omitted parameter, production denial or owner acceptance.
+Changing repository merge methods also affects other pull requests. Never
+make this change in production under a disposable test authorization.
 
 ### Layered actor gate
 
@@ -168,8 +214,8 @@ the actual authorized candidate under the pinned rules.
 ### Scoped check issuance
 
 The protected reviewer and governance launchers each supply their own
-`CheckAppPins`, key provider and live installation guard to
-`installation_credential(target, pins, signing_key, check_guard=guard)`.
+`CheckAppPins`, `AppAssertionProvider` and live installation guard to
+`installation_credential(target, pins, provider, guard=guard)`.
 Pass the yielded broker directly to the producer's `GitHubReader`. The check
 token requests Pull requests read even when the reviewer's separate approval
 operation needs write. Installation selection must be restricted to selected
@@ -179,13 +225,50 @@ suspension and live authorization. The prepared decision carries its producer
 and repository outside the JSON body. A generic bearer or a token from a
 different producer cannot publish it.
 
-Keep each key with its own principal. Close the context after one pass,
-including failures. The broker discards its token locally and attempts GitHub
-revocation. If revocation cannot be confirmed, assume the token may remain
-valid until expiry and investigate before resuming. A local fixture, an
-installed App or a recorded approval alone never establishes active enforcement.
+Keep each key with its own principal. An installed `AppAssertionProvider`
+pins the App ID and corresponding RSA public PEM. The role's no-argument
+`issue` callback returns only a Pydantic `SecretStr` with a fresh RS256 JWT.
+Sign only `iss` (decimal App ID as a string), `iat` and `exp` (integer UTC
+seconds). Use 30 seconds of backdating and 150 seconds to expiry. Never
+send a private key, assertion or token across roles. The issuer checks
+the assertion before both installation lookup and mint, and checks token
+freshness after blocking guards before identity lookup, handoff and use.
+
+The separate `begin_issue(installation_id, repository_id, purpose)` callback
+must durably acquire the exclusive role hold before issuance. Return a
+one-shot closure accepting `unsent` only before any request or `revoked`
+only after confirmed DELETE 204. Both callbacks enforce the protected
+caller's allowlist. The closure returns None. Hold through crash, lost
+response, malformed token or unconfirmed revocation until independent
+reconciliation. The only nested issue is a single merge under live readiness.
+The integrator gets separate readiness and merge tokens. The reviewer gets
+a review token (Pull requests write, Checks read) and a distinct
+independent-review token (Pull requests read, Checks write). Governance
+is limited to its own check. Never use an enrollment observation as an
+operational grant.
+
+First authenticate the registration, exclusive repository selection, owner,
+bot identity and exact role permissions independently. Use
+`observe_app_installation(target, registration, provider, guard=guard)` to
+test only the pinned repository with Contents read. Supply an `AppRegistration`
+with the role, numeric App, installation, bot, owner and repository IDs
+and the App slug. A successful return records the observed main SHA and
+confirmed revocation. A one-repository token cannot prove that no other
+repository is selected on the installation.
 
 ### Disposable repository acceptance
+
+The initial fixture requires its own finite owner-authorized window.
+Use a fresh native low-risk publication, exact CI on the head, fresh
+protected validation and the separate trusted integrator for the one-time
+ready transition. The App checks can be prepared only for a non-draft and
+belong to the prospective merge commit. The ordinary counted handoff checks
+the head and refuses an unsatisfied context. It cannot bootstrap these
+checks. Do not preinstall automatic production pins, forge head results
+or send the transition from the publisher. If the protected fixture
+operator has no separate permission for this action, stop before readiness.
+The signed canary check authorization permits only its check producers.
+It grants no readiness or merge operation.
 
 Create a synthetic low-risk PR into `main` and an alternate branch, including a slash in its name, at the same base commit. The following one-time checks use ordinary GitHub PR merges and real GitHub reads. Do not run them against production.
 
@@ -197,6 +280,13 @@ Create a synthetic low-risk PR into `main` and an alternate branch, including a 
 | `required_check_denied` | With the other gates satisfied, leave a required CI check pending or failed. Attempt the merge using the integration App and capture GitHub's denial and unchanged `main`. |
 | `required_review_denied` | With the other gates satisfied, leave the eligible approval missing. Capture GitHub's denial and unchanged `main`. |
 | `high_risk_without_owner_acceptance_denied` | Use a harmless fixture outside the low-risk inventory. Pass the normal checks and independent review while withholding exact owner acceptance. Confirm JARVIS declines it and the required governance check holds the ordinary GitHub merge. Capture unchanged `main`. |
+
+The two evidence references `missing_protection_evidence_denied` and
+`high_risk_without_owner_acceptance_denied` are owner-attested local audit
+references. The verifier checks their presence and the owner-pinned record
+digest. It cannot infer the absence of a request or an independent risk
+decision from GitHub. Inspect both underlying records and the actual refs
+before pinning a certificate. Missing audit material blocks enrollment.
 
 If GitHub does not enforce every case, its check semantics differ for these identities, or the repository settings cannot be verified authoritatively, leave `IntegrationScope.automatic` unset. JARVIS continues the existing protected handoff. The ordinary low-risk cycle needs no recurring owner acceptance once the validated installation is enrolled.
 

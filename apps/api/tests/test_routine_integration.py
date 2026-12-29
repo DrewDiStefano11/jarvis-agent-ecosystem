@@ -464,7 +464,7 @@ def test_github_history_requires_consistent_distinct_complete_pages(repo, fault)
         reader.close()
 
 
-@pytest.mark.parametrize("fault", [None, "wrong_commit", "unchanged_after_patch"])
+@pytest.mark.parametrize("fault", [None, "wrong_commit", "unchanged_after_patch", "issuer_revoked"])
 def test_independent_review_transport_reads_exact_history_and_verifies_withdrawal(repo, fault):
     reviewer = repo.target.reviewer_app
     subject = governance_subject(repo, 12)
@@ -491,22 +491,36 @@ def test_independent_review_transport_reads_exact_history_and_verifies_withdrawa
                 check.update(update)
         return httpx.Response(200, json=check)
 
+    active = True
+
+    def guard():
+        if not active:
+            raise DomainError("REVOKED", "Issuer revoked", 409)
+
+    def before_patch():
+        nonlocal active
+        active = fault != "issuer_revoked"
+
     reader = GitHubReader(
         repo.target,
-        check_grant(repo, reviewer=True),
+        check_grant(repo, reviewer=True, guard=guard),
         transport=httpx.MockTransport(transport),
     )
     assert reader.checks(subject.merge_commit, include_history=True) == [check]
     if fault is None:
         reader.invalidate_independent_review_check(
-            630, reviewer.app_id, lambda: None, expected=payload
+            630, reviewer.app_id, before_patch, expected=payload
         )
     else:
         with pytest.raises(DomainError):
             reader.invalidate_independent_review_check(
-                630, reviewer.app_id, lambda: None, expected=payload
+                630, reviewer.app_id, before_patch, expected=payload
             )
-    assert calls == (["GET", "GET"] if fault == "wrong_commit" else ["GET", "GET", "PATCH", "GET"])
+    assert calls == (
+        ["GET", "GET"]
+        if fault in {"wrong_commit", "issuer_revoked"}
+        else ["GET", "GET", "PATCH", "GET"]
+    )
 
 
 def check_pins(repo, *, reviewer=False):
@@ -523,7 +537,7 @@ def check_pins(repo, *, reviewer=False):
     )
 
 
-@pytest.mark.parametrize("reviewer", [True, False])
+@pytest.mark.parametrize("reviewer,review", [(True, False), (False, False), (True, True)])
 @pytest.mark.parametrize(
     "case",
     [
@@ -542,7 +556,7 @@ def check_pins(repo, *, reviewer=False):
         "exit_error",
     ],
 )
-def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, case, monkeypatch):
+def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, review, case, monkeypatch):
     from app import routine_merge_authority as authority
 
     target = repo.target
@@ -558,6 +572,8 @@ def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, case, monkeypa
         "metadata": "read",
         "pull_requests": "write" if reviewer else "read",
     }
+    if review:
+        permissions.update(checks="read", pull_requests="write")
     requests = []
     cancelled = False
 
@@ -575,7 +591,7 @@ def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, case, monkeypa
         path = request.url.path
         requests.append((request.method, path))
         if path == f"/repos/{target.owner}/{target.name}/installation":
-            assert request.headers["Authorization"] == "Bearer assertion"
+            assert request.headers["Authorization"].startswith("Bearer ey")
             if case == "installation_scope":
                 installed["administration"] = "write"
             return httpx.Response(
@@ -591,8 +607,8 @@ def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, case, monkeypa
                 },
             )
         if path == f"/app/installations/{pins.installation_id}/access_tokens":
-            assert (
-                request.method == "POST" and request.headers["Authorization"] == "Bearer assertion"
+            assert request.method == "POST" and request.headers["Authorization"].startswith(
+                "Bearer ey"
             )
             assert json.loads(request.content) == {
                 "repository_ids": [target.repository_id],
@@ -633,11 +649,22 @@ def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, case, monkeypa
         "Client",
         lambda **kw: client(**kw, transport=httpx.MockTransport(handler)),
     )
-    monkeypatch.setattr(authority.jwt, "encode", lambda *a, **kw: "assertion")
-    mint = authority.installation_credential(target, pins, key, check_guard=guard)
+    from tests.test_routine_merge_authority import fixture_assertion
+
+    provider = fixture_assertion(pins.app_id)
+    if case == "key_unavailable":
+        provider = replace(provider, issue=key)
+    mint = authority.installation_credential(target, pins, provider, guard=guard, review=review)
     if case == "ok":
         with mint as grant:
-            grant.require_check(target, pins.app_id, pins.context)
+            if review:
+                grant.require_review(target)
+                with pytest.raises(DomainError):
+                    grant.require_check(target, pins.app_id, pins.context)
+            else:
+                grant.require_check(target, pins.app_id, pins.context)
+                with pytest.raises(DomainError):
+                    grant.require_review(target)
             with pytest.raises(DomainError):
                 grant.require_check(
                     replace(target, repository_id=target.repository_id + 1),
@@ -670,7 +697,7 @@ def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, case, monkeypa
         assert [method for method, _ in requests] == ([] if case == "key_unavailable" else ["GET"])
 
 
-def check_grant(repo, *, reviewer=False):
+def check_grant(repo, *, reviewer=False, guard=lambda: None):
     from app.routine_merge_authority import InstallationCredential
 
     return InstallationCredential(
@@ -678,7 +705,7 @@ def check_grant(repo, *, reviewer=False):
         datetime.now(UTC) + timedelta(minutes=4),
         check_target=repo.target,
         check_pins=check_pins(repo, reviewer=reviewer),
-        guard=lambda: None,
+        guard=guard,
     )
 
 
@@ -858,7 +885,9 @@ class Provider:
         return {}
 
     def checks(self, sha, *, include_history=False):
-        return self.check_runs
+        # Actions reports the PR head. The two App checks are published on
+        # the prospective merge commit and cannot satisfy a head query.
+        return [row for row in self.check_runs if row["head_sha"] == sha]
 
     def statuses(self, sha):
         return []
@@ -937,6 +966,42 @@ def repo(tmp_path):
     return Provider(tmp_path)
 
 
+@pytest.mark.parametrize("draft", [False, True])
+def test_ordinary_handoff_cannot_bootstrap_preview_only_app_checks(repo, draft):
+    from app.routine_merge_authority import GOVERNANCE_CHECK, REVIEW_CHECK
+
+    original = repo.rules
+    contexts = [(GOVERNANCE_CHECK, 210), (REVIEW_CHECK, repo.target.reviewer_app.app_id)]
+
+    def rules():
+        items = original()
+        items[1]["parameters"]["required_status_checks"].extend(
+            {"context": name, "integration_id": app} for name, app in contexts
+        )
+        return items
+
+    repo.rules = rules
+    repo.pr.update(draft=draft, mergeable_state="draft" if draft else "clean")
+    for i, (name, app) in enumerate(contexts, 101):
+        repo.check_runs.append(
+            dict(
+                id=i,
+                name=name,
+                app={"id": app},
+                head_sha=TRIAL,
+                check_suite={"id": i + 1},
+                conclusion="success",
+                status="completed",
+            )
+        )
+    assert {r["name"] for r in repo.checks(HEAD)} == CI_JOBS
+    assert {r["name"] for r in repo.checks(TRIAL)} == {GOVERNANCE_CHECK, REVIEW_CHECK}
+    with pytest.raises(DomainError) as refused:
+        repo.advance()
+    assert refused.value.code == "ROUTINE_PR_NOT_READY"
+    assert not repo.events and not repo.claims
+
+
 @pytest.fixture
 def protected(tmp_path, repo, monkeypatch):
     from types import SimpleNamespace as NS
@@ -975,6 +1040,7 @@ def protected(tmp_path, repo, monkeypatch):
             ),
             target=repo.target,
             hosted_ci_guard=lambda: None,
+            validation=NS(boundary_guard=lambda: None),
         )
         host = integration.ProtectedIntegration(
             service, repo.scope, installation_guard=lambda: None
@@ -1127,7 +1193,8 @@ def test_rejection_during_final_remote_checks_blocks_write(protected, repo, phas
 
 
 @pytest.mark.parametrize("phase", ["ready", "merge"])
-def test_local_rejection_during_post_claim_reads_prevents_write(request, repo, phase):
+@pytest.mark.parametrize("veto", ["owner", "isolation"])
+def test_local_rejection_during_post_claim_reads_prevents_write(request, repo, phase, veto):
     protected = request.getfixturevalue("unattended" if phase == "merge" else "protected")
     if phase == "ready":
         repo.pr.update(draft=True, mergeable_state="draft")
@@ -1144,7 +1211,10 @@ def test_local_rejection_during_post_claim_reads_prevents_write(request, repo, p
     def cancel(number):
         nonlocal cancelled
         if claimed and not cancelled:
-            protected.cancel()
+            if veto == "isolation":
+                protected.host.service.validation.boundary_guard = lambda: False
+            else:
+                protected.cancel()
             cancelled = True
         return pull(number)
 
@@ -1152,7 +1222,12 @@ def test_local_rejection_during_post_claim_reads_prevents_write(request, repo, p
     repo.pull_request = cancel
     with pytest.raises(DomainError) as held:
         protected.host.advance(protected.ref)
-    assert claimed and cancelled and held.value.code == "ROUTINE_HANDOFF_REQUIRED"
+    assert (
+        claimed
+        and cancelled
+        and held.value.code
+        == ("ROUTINE_VALIDATION_CHANGED" if veto == "isolation" else "ROUTINE_HANDOFF_REQUIRED")
+    )
     assert len(repo.events) == (0 if phase == "ready" else 1)
 
 
@@ -1568,6 +1643,16 @@ def unattended(protected, repo, monkeypatch):
         pull_request=lambda _: canary_pr,
         base_ref=lambda: MERGED,
     )
+    canary = canary.model_copy(
+        update={
+            "destination_witness": _signed_exchange(repo, denial, name="canary", pr=2),
+            "check_witness": _signed_exchange(repo, check_denial, name="canary", pr=2),
+            "review_witness": _signed_exchange(repo, review_denial, name="canary", pr=2),
+        }
+    )
+    pins = pins.model_copy(update={"canary_sha256": digest(canary.model_dump(mode="json"))})
+    repo.scope = replace(repo.scope, automatic=pins)
+    protected.host.scope = repo.scope
     certified = certify_github_canary(canary_reader, repo.target, pins, canary, key)
     subject = GovernanceSubject(
         repository_id=1,
@@ -1592,7 +1677,12 @@ def unattended(protected, repo, monkeypatch):
     repo.mint_attempts = []
 
     @contextmanager
-    def token(_target, _pins, _key, *, merge=False):
+    def token(_target, _pins, _key, *, merge=False, guard, before_issue=None):
+        if merge and hasattr(repo, "during_installation_lookup"):
+            repo.during_installation_lookup()
+        guard()
+        if merge:
+            before_issue()
         repo.mint_attempts.append(merge)
         yield None
 
@@ -1664,6 +1754,50 @@ def test_counted_canary_requires_an_isolated_provider_denial(unattended, repo, f
         certify_github_canary(
             repo.canary_reader, repo.target, repo.scope.automatic, record, repo.rules_key
         )
+    assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
+@pytest.mark.parametrize(
+    "name,case",
+    [
+        ("destination_witness", "retarget_denied_with_both_refs_unchanged"),
+        ("check_witness", "required_check_denied"),
+        ("review_witness", "required_review_denied"),
+    ],
+)
+@pytest.mark.parametrize(
+    "fault", ["absent", "ref-update", "other-pr", "other-tree", "digest", "request-id"]
+)
+def test_canary_requires_distinct_authenticated_merge_exchanges(
+    unattended, repo, name, case, fault
+):
+    from app.routine_merge_authority import certify_github_canary
+    from app.self_build.policy import digest
+
+    record = repo.legacy_canary.observed
+    suite = repo.canary_reader._get("/rulesets/rule-suites/" + record.github_evidence[case])
+    other = record.review_witness if name != "review_witness" else record.check_witness
+    overrides = {
+        "absent": {},
+        "ref-update": {"path": "/repos/operator/canary/git/refs/heads/main"},
+        "other-tree": {"tree": T0},
+        "other-pr": {},
+        "digest": {"suite_sha256": "9" * 64},
+        "request-id": {"request_id": other.exchange.request_id.lower()},
+    }[fault]
+    changed = (
+        None
+        if fault == "absent"
+        else _signed_exchange(
+            repo, suite, name="canary", pr=3 if fault == "other-pr" else 2, **overrides
+        )
+    )
+    record = record.model_copy(update={name: changed})
+    pins = repo.scope.automatic.model_copy(
+        update={"canary_sha256": digest(record.model_dump(mode="json"))}
+    )
+    with pytest.raises(DomainError) as refused:
+        certify_github_canary(repo.canary_reader, repo.target, pins, record, repo.rules_key)
     assert refused.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
 
 
@@ -1913,6 +2047,18 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
         return original_get(path)
 
     repo.canary_reader._get = get
+    canary = canary.model_copy(
+        update={
+            "review_witness": _signed_exchange(repo, get(denial_path), name="canary", pr=2),
+            "check_witness": _signed_exchange(
+                repo,
+                get("/rulesets/rule-suites/" + canary.github_evidence["required_check_denied"]),
+                name="canary",
+                pr=2,
+            ),
+        }
+    )
+    pins = pins.model_copy(update={"canary_sha256": digest(canary.model_dump(mode="json"))})
     if fault and fault not in {
         "expired",
         "dismissed",
@@ -2053,7 +2199,7 @@ def _signed_exchange(repo, denial, *, name="repository", pr=99, **overrides):
         head=HEAD,
         tree=T1,
         response_status=405,
-        request_id="AA:BB:CC",
+        request_id=f"AA:BB:CC:{denial['id']}",
         response_sha256="8" * 64,
         suite_id=denial["id"],
         suite_sha256=digest(denial),
@@ -2918,6 +3064,27 @@ def test_automatic_merge_refuses_missing_or_unsuitable_evidence(unattended, repo
     assert [event[0] for event in repo.events] == ["POST"]
 
 
+@pytest.mark.parametrize("fault", ["rejection", "validation", "review", "stop"])
+def test_credential_lookup_cannot_outlive_authority(unattended, repo, monkeypatch, fault):
+    p = unattended
+
+    def change():
+        if fault == "rejection":
+            p.cancel()
+        elif fault == "validation":
+            p.host.service.validation.boundary_guard = lambda: False
+        elif fault == "review":
+            repo.bot_reviews[0]["state"] = "DISMISSED"
+        else:
+            monkeypatch.setattr(p.integration, "admission_closed", lambda session: True)
+
+    repo.during_installation_lookup = change
+    with pytest.raises(DomainError):
+        p.host.advance(p.ref)
+    assert p.event(p.integration.MERGE_CLAIM)
+    assert True not in repo.mint_attempts and [event[0] for event in repo.events] == ["POST"]
+
+
 def test_automatic_claim_is_never_replayed_after_local_rejection(unattended, repo):
     p = unattended
     send = repo._request
@@ -3483,9 +3650,20 @@ def test_review_expires_during_paginated_check_history(repo, monkeypatch):
 
 @pytest.mark.parametrize("history", [1, 2])
 @pytest.mark.parametrize(
-    "change", ["dismissed", "superseded", "preview", "retarget", "publisher", "branch", "reviewer"]
+    "change",
+    [
+        "dismissed",
+        "superseded",
+        "preview",
+        "retarget",
+        "publisher",
+        "branch",
+        "reviewer",
+        "issuer",
+        "issuer_clock",
+    ],
 )
-def test_review_history_cannot_publish_after_evidence_changes(repo, history, change):
+def test_review_history_cannot_publish_after_evidence_changes(repo, history, change, monkeypatch):
     app = repo.target.reviewer_app
     scope = replace(
         repo.scope,
@@ -3510,16 +3688,24 @@ def test_review_history_cannot_publish_after_evidence_changes(repo, history, cha
                 repo.pr["user"]["id"] = app.bot_id
             elif change == "branch":
                 repo.pr["head"]["ref"] = "another-branch"
-            else:
+            elif change == "reviewer":
                 repo.target = replace(repo.target, reviewer_app=scope.second_reviewer)
         return []
+
+    def issuer():
+        if len(pages) == history:
+            if change == "issuer":
+                raise DomainError("REVOKED", "Issuer revoked", 409)
+            if change == "issuer_clock":
+                issued = int(app.proof_path.read_text().split(":")[0])
+                monkeypatch.setattr(time, "time", lambda: issued + 61)
 
     def unexpected(request):
         sent.append(request.method)
         pytest.fail("withdrawn review reached the GitHub write transport")
 
     repo.checks = checks
-    broker = check_grant(repo, reviewer=True)
+    broker = check_grant(repo, reviewer=True, guard=issuer)
     reader = GitHubReader(repo.target, broker, transport=httpx.MockTransport(unexpected))
     try:
         with pytest.raises(DomainError):
@@ -3580,7 +3766,21 @@ def test_governance_rejects_review_expiring_during_check_pagination(repo, monkey
 
 @pytest.mark.parametrize("canary", [False, True])
 @pytest.mark.parametrize(
-    "fault", ["cancel", "validation", "stop", "scope", "proof", "issuer", "none"]
+    "fault",
+    [
+        "cancel",
+        "validation",
+        "stop",
+        "scope",
+        "proof",
+        "issuer",
+        "none",
+        "isolation",
+        "grant_revoked",
+        "grant_wait",
+        "branch",
+        "reviewer",
+    ],
 )
 def test_governance_check_rechecks_native_authority_in_second_preparation(
     protected, repo, monkeypatch, canary, fault
@@ -3623,6 +3823,13 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
 
     def prepare():
         attempts.append(True)
+        if len(attempts) == 2 and fault == "branch":
+            p.host._publication(p.ref, repo)[0].plan.branch = "codex/jarvis-" + "f" * 32
+        if len(attempts) == 2 and fault == "reviewer":
+            p.host.service.target = replace(
+                repo.target,
+                reviewer_app=replace(app, proof_path=app.proof_path.with_name("foreign.proof")),
+            )
         if canary:
             return p.host.canary_governance_check(
                 p.ref, repo, approval, key, revoked=lambda _: False
@@ -3638,6 +3845,8 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
             altered = True
             if fault == "cancel":
                 p.cancel()
+            elif fault == "isolation":
+                p.host.service.validation.boundary_guard = lambda: False
             elif fault == "validation":
                 validation = p.host._publication(p.ref, repo)[1]
                 validation.steps[0].receipt.measurement.finished_at -= timedelta(hours=2)
@@ -3668,7 +3877,18 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
             201, json={**json.loads(request.content), "id": 123, "app": {"id": 210}}
         )
 
-    client = GitHubReader(repo.target, check_grant(repo), transport=httpx.MockTransport(transport))
+    def delayed_guard():
+        if altered and fault == "grant_revoked":
+            raise DomainError("REVOKED", "Issuer revoked", 409)
+        if altered and fault == "grant_wait":
+            issued = int(app.proof_path.read_text().split(":")[0])
+            monkeypatch.setattr(time, "time", lambda: issued + 61)
+
+    client = GitHubReader(
+        repo.target,
+        check_grant(repo, guard=delayed_guard),
+        transport=httpx.MockTransport(transport),
+    )
     try:
         if fault == "none":
             assert client.publish_integration_check(prepare, 210) == 123 and sent == ["POST"]
@@ -3679,7 +3899,7 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
         if fault == "issuer":
             assert len(attempts) == 1
         else:
-            assert altered and len(attempts) == 2
+            assert (altered or fault in {"branch", "reviewer"}) and len(attempts) == 2
     finally:
         client.close()
 
@@ -3713,3 +3933,142 @@ def test_governance_refuses_changed_evidence_after_review_check(repo, fault):
     repo.checks = changed
     with pytest.raises(DomainError):
         prepare_routine_check(repo, scope, subject, repo.code)
+
+
+@pytest.mark.parametrize("action", ["withdraw", "replace"])
+def test_governance_holds_the_same_independent_check_across_final_ci(repo, action):
+    app = repo.target.reviewer_app
+    pins = SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203)
+    scope = replace(repo.scope, automatic=pins)
+    subject = governance_subject(repo, 12)
+    payload = prepare_independent_review_check(repo, scope, 12)
+    check = dict(payload, id=690, app={"id": app.app_id}, check_suite={"id": 9000})
+    repo.check_runs.append(check)
+    original = repo.checks
+    ci = []
+
+    def lookup(sha, *, include_history=False):
+        if sha == HEAD:
+            ci.append(sha)
+            if len(ci) == 2:
+                if action == "withdraw":
+                    check["conclusion"] = "failure"
+                else:
+                    check["id"] = 691
+        return original(sha, include_history=include_history)
+
+    repo.checks = lookup
+    with pytest.raises(DomainError) as refused:
+        prepare_routine_check(repo, scope, subject, repo.code)
+    assert len(ci) == 2
+    assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "only_update",
+        "only_pr",
+        "wrong_source",
+        "bypass",
+        "rebase",
+        "squash",
+        "auto",
+        "missing",
+        "rules",
+        "count",
+        "reviewer",
+        "method",
+        "version",
+        "unstated",
+        "other_ref",
+        "fork",
+    ],
+)
+def test_supplemental_method_gate_needs_both_real_failures_and_cannot_replace_production_proof(
+    unattended, repo, case
+):
+    from app.routine_merge_authority import certify_github_canary, seal_ruleset_readback
+    from app.self_build.policy import digest
+
+    reader = repo.canary_reader
+    original = repo.legacy_canary.observed
+    suite = reader._get(
+        "/rulesets/rule-suites/"
+        + original.github_evidence["retarget_denied_with_both_refs_unchanged"]
+    )
+    update = suite["rule_evaluations"][0]
+    update["rule_source"]["type"] = "ruleset"
+    pr = {**update, "rule_type": "pull_request"}
+    if case == "wrong_source":
+        pr["rule_source"] = {"id": 999, "type": "ruleset"}
+    suite["rule_evaluations"] = (
+        [update] if case == "only_update" else [pr] if case == "only_pr" else [pr, update]
+    )
+    candidate = original.model_copy(
+        update={
+            "destination_witness": _signed_exchange(repo, suite, name="canary", pr=2),
+            "destination_method": None if case == "unstated" else "rebase",
+        }
+    )
+    pins = repo.scope.automatic.model_copy(
+        update={
+            "destination_method": "rebase",
+            "canary_sha256": digest(candidate.model_dump(mode="json")),
+        }
+    )
+    state = {
+        "default_branch": "main",
+        "allow_auto_merge": case == "auto",
+        "allow_merge_commit": True,
+        "allow_squash_merge": case == "squash",
+        "allow_rebase_merge": case == "rebase",
+        "delete_branch_on_merge": False,
+        "fork": case == "fork",
+    }
+    old = reader.repository()
+    reader.repository = lambda: {**old, **state}
+    if case == "missing":
+        state.pop("allow_rebase_merge")
+    prior = reader.ruleset
+
+    def policy(identifier):
+        rule = prior(identifier)
+        if identifier != 43:
+            return rule
+        params = {
+            "allowed_merge_methods": ["merge" if case == "method" else "rebase"],
+            "required_approving_review_count": int(case == "count"),
+            "require_code_owner_review": False,
+            "require_last_push_approval": False,
+            "required_review_thread_resolution": False,
+            "dismiss_stale_reviews_on_push": False,
+            "required_reviewers": [{}] if case == "reviewer" else [],
+        }
+        rule["rules"] = [{"type": "update"}, {"type": "pull_request", "parameters": params}]
+        if case == "version":
+            rule.pop("version_id")
+        if case == "rules":
+            rule["rules"].append({"type": "deletion"})
+        if case == "other_ref":
+            rule["conditions"]["ref_name"]["exclude"].append("refs/heads/release")
+        if case == "bypass":
+            rule["bypass_actors"].append(
+                {"actor_id": pins.app_id, "actor_type": "Integration", "bypass_mode": "always"}
+            )
+        return rule
+
+    reader.ruleset = repo.ruleset = policy
+    if case != "ok":
+        with pytest.raises(DomainError) as result:
+            certify_github_canary(reader, repo.target, pins, candidate, repo.rules_key)
+        assert result.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+        return
+    certified = certify_github_canary(reader, repo.target, pins, candidate, repo.rules_key)
+    assert certified.observed.destination_method == "rebase"
+    production = repo.repository()
+    repo.repository = lambda: {**production, **state}
+    with pytest.raises(DomainError) as blocked:
+        seal_ruleset_readback(repo, pins, certified, repo.rules_key)
+    assert blocked.value.code == "ROUTINE_DESTINATION_UNVERIFIED"

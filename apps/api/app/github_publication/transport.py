@@ -87,7 +87,19 @@ class GitHubRetry(DomainError):
 
 
 class GitHubReader:
-    def __init__(self, target: RepositoryTarget, broker: CredentialBroker, *, transport=None):
+    def __init__(
+        self,
+        target: RepositoryTarget,
+        broker: CredentialBroker,
+        *,
+        transport=None,
+        rule_observer=None,
+    ):
+        from app.github_publication.rule_observation import ProtectedRuleObserver
+
+        if rule_observer is not None and type(rule_observer) is not ProtectedRuleObserver:
+            raise DomainError("ROUTINE_DESTINATION_UNVERIFIED", "Invalid rule observer.", 409)
+        self._rule_observer = rule_observer
         self.target = target
         self._broker = broker
         # No inherited proxy, netrc, environment credentials, cookies or redirects.
@@ -104,6 +116,10 @@ class GitHubReader:
         self._client.close()
 
     def _get(self, suffix, *, params=None):
+        if self._rule_observer is not None and suffix.startswith("/rulesets/rule-suites/"):
+            if params is not None:
+                raise DomainError("GITHUB_RULESET_INVALID", "Invalid rule suite request.")
+            return self._rule_observer.suite(self.target, suffix)
         return self._request("GET", self._prefix + suffix, params=params)
 
     def _request(
@@ -319,7 +335,10 @@ class GitHubReader:
     def ruleset(self, identifier):
         if type(identifier) is not int or identifier <= 0:
             raise DomainError("GITHUB_RULESET_INVALID", "Invalid repository ruleset.")
-        return self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
+        raw = self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
+        if self._rule_observer is None:
+            return raw
+        return self._rule_observer.ruleset(self.target, identifier, raw)
 
     def publish_integration_check(self, prepare, expected_app_id):
         from app.routine_merge_authority import GOVERNANCE_CHECK
@@ -361,12 +380,16 @@ class GitHubReader:
                 raise DomainError(
                     "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check binding.", 409
                 )
-            return dict(value)
+            self._check_issuer(expected_app_id, check_name)
+            require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            return value
 
         payload = decision()
 
         def before_send():
-            if decision() != payload:
+            final = decision()
+            require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            if dict(final) != dict(payload):
                 raise DomainError(
                     "ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409
                 )
@@ -374,7 +397,7 @@ class GitHubReader:
         result = self._request(
             "POST",
             self._prefix + "/check-runs",
-            body=payload,
+            body=dict(payload),
             before_send=before_send,
             expected_status=201,
         )
@@ -434,6 +457,7 @@ class GitHubReader:
         def authorized():
             self._check_issuer(expected_app_id, check_name)
             require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            self._check_issuer(expected_app_id, check_name)
 
         self._request(
             "PATCH",

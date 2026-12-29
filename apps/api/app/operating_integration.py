@@ -454,6 +454,7 @@ class ProtectedIntegration:
     def _after_reads(self, ref, snapshot, validation, *, kind=None, evidence=None, reviews=()):
         """Re-read local authority and validation after remote waits without holding the writer."""
         require_guard(self.service.hosted_ci_guard, "GITHUB_HOSTED_CI_COST_UNVERIFIED")
+        require_guard(self.service.validation.boundary_guard, "ROUTINE_VALIDATION_CHANGED")
         with self.leases.session_factory() as current:
             approved = self.authorized(current, ref)
             require(not admission_closed(current), "ROUTINE_MAINTENANCE_ACTIVE")
@@ -472,21 +473,37 @@ class ProtectedIntegration:
             self._handoff(current, actor, row, snapshot)
             self._fresh(kind, evidence, snapshot, validation, reviews)
 
+    def _check_target(self, independent_reader, snapshot):
+        require(
+            independent_reader.target == self.service.target
+            and snapshot.plan.repository_id == self.service.target.repository_id,
+            "ROUTINE_DRAFT_CHANGED",
+        )
+
+    def _check_source(self, ref, independent_reader, snapshot, validation):
+        self._after_reads(ref, snapshot, validation)
+        self._check_target(independent_reader, snapshot)
+
     def governance_check(self, ref, independent_reader):
         """Run under the separate check producer's identity after native validation."""
+        require(independent_reader.target == self.service.target, "ROUTINE_DRAFT_CHANGED")
         snapshot, validation = self._publication(ref, independent_reader)
+        self._check_target(independent_reader, snapshot)
         subject = governance_subject(independent_reader, snapshot.pr_number)
         return prepare_routine_check(
             independent_reader,
             self.scope,
             subject,
             validation.intent.plan.code_state,
-            final_guard=lambda: self._after_reads(ref, snapshot, validation),
+            expected_branch=snapshot.plan.branch,
+            final_guard=lambda: self._check_source(ref, independent_reader, snapshot, validation),
         )
 
     def canary_governance_check(self, ref, independent_reader, acceptance, owner_key, *, revoked):
         """Bind a disposable check to the same acknowledged native publication."""
+        require(independent_reader.target == self.service.target, "ROUTINE_DRAFT_CHANGED")
         snapshot, validation = self._publication(ref, independent_reader)
+        self._check_target(independent_reader, snapshot)
         subject = governance_subject(independent_reader, snapshot.pr_number)
         return prepare_canary_routine_check(
             independent_reader,
@@ -496,7 +513,8 @@ class ProtectedIntegration:
             acceptance,
             owner_key,
             revoked=revoked,
-            final_guard=lambda: self._after_reads(ref, snapshot, validation),
+            expected_branch=snapshot.plan.branch,
+            final_guard=lambda: self._check_source(ref, independent_reader, snapshot, validation),
         )
 
     def _defer(self, ref, error, attempts):
@@ -548,15 +566,31 @@ class ProtectedIntegration:
                     and callable(adapters.ruleset_readback),
                     "ROUTINE_APP_INSTALLATION_REQUIRED",
                 )
+
+                def installed():
+                    require(self.service.target == target and self.scope.automatic == pins)
+                    require_guard(
+                        self.service.validation.boundary_guard, "ROUTINE_VALIDATION_CHANGED"
+                    )
+                    with self.leases.session_factory() as session:
+                        self.authorized(session, ref)
+                        if pending is None:
+                            require(not admission_closed(session), "ROUTINE_MAINTENANCE_ACTIVE")
+
                 credential = stack.enter_context(
-                    installation_credential(target, pins, adapters.signing_key)
+                    installation_credential(target, pins, adapters.signing_key, guard=installed)
                 )
 
                 def merge_transport(number, head, before_send):
                     # The merge credential cannot change the PR's destination or
                     # create approval/check evidence. Mint after the durable claim.
                     with installation_credential(
-                        target, pins, adapters.signing_key, merge=True
+                        target,
+                        pins,
+                        adapters.signing_key,
+                        merge=True,
+                        guard=installed,
+                        before_issue=before_send,
                     ) as merge_credential:
                         transport = GitHubReader(target, merge_credential)
                         try:
@@ -576,7 +610,10 @@ class ProtectedIntegration:
                     owner_key=adapters.owner_key,
                     owner_acceptance_revoked=adapters.owner_acceptance_revoked,
                 )
-            reader = GitHubReader(target, credential)
+            reader_options = {}
+            if pins is not None and adapters.rule_observer is not None:
+                reader_options["rule_observer"] = adapters.rule_observer
+            reader = GitHubReader(target, credential, **reader_options)
             stack.callback(reader.close)
             engine = RoutineIntegrator(reader, self.scope, **engine_kwargs)
             snapshot, validation = self._publication(ref, reader)

@@ -18,6 +18,7 @@ from app.routine_merge_authority import (
     REVIEW_CHECK,
     GovernanceSubject,
     MergeAppPins,
+    OwnerAcceptance,
     PreparedCheck,
     check_payload,
     owner_acceptance_check,
@@ -145,13 +146,31 @@ def _governance_candidate(reader, number):
     return subject, pr
 
 
+def _prepared(target, app_id, payload, issued_times=(), *, approval=None):
+    # Capture the verified inputs by value. Only clocks run after the last
+    # installation read. A renewed proof cannot replace one that aged out.
+    times = tuple(issued_times)
+    window = None if approval is None else (approval.issued_at, approval.expires_at)
+
+    def check_clocks():
+        if window is not None:
+            require(window[0] <= datetime.now(UTC) < window[1], "ROUTINE_OWNER_ACCEPTANCE_REQUIRED")
+        if times:
+            _require_fresh_reviews(times)
+
+    check_clocks()
+    return PreparedCheck(target, app_id, payload, check_clocks)
+
+
 def prepare_owner_check(reader, number, approval, owner_key, *, revoked, governance_app_id):
     """Protected check producer for changes outside automatic integration scope."""
     subject = governance_subject(reader, number)
     payload = owner_acceptance_check(
         approval, owner_key, subject, now=datetime.now(UTC), revoked=revoked
     )
-    return PreparedCheck(reader.target, governance_app_id, payload)
+    return _prepared(
+        reader.target, governance_app_id, payload, approval=OwnerAcceptance.model_validate(approval)
+    )
 
 
 def _canary_check_pins(scope, subject, acceptance, owner_key, revoked):
@@ -168,35 +187,45 @@ def _canary_check_pins(scope, subject, acceptance, owner_key, revoked):
 
 
 def prepare_canary_routine_check(
-    reader, scope, subject, code, acceptance, owner_key, *, revoked, final_guard=None
+    reader,
+    scope,
+    subject,
+    code,
+    acceptance,
+    owner_key,
+    *,
+    revoked,
+    final_guard=None,
+    expected_branch=None,
 ):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    payload, issued_times = _prepare_routine_check(reader, scope, subject, code, pins)
+    payload, issued_times = _prepare_routine_check(
+        reader, scope, subject, code, pins, expected_branch
+    )
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
     if final_guard is not None:
         require(final_guard() is None, "ROUTINE_AUTHORITY_CHANGED")
-    require(
-        pins.issued_at <= datetime.now(UTC) < pins.expires_at, "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
-    )
-    _require_fresh_reviews(issued_times)
-    return payload
+    return _prepared(reader.target, pins.governance_app_id, payload, issued_times, approval=pins)
 
 
-def prepare_routine_check(reader, scope, subject, code, *, final_guard=None):
+def prepare_routine_check(reader, scope, subject, code, *, final_guard=None, expected_branch=None):
     """Independently reconstruct the low-risk path, checks and review on the check host."""
-    require(scope.automatic is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
-    payload, issued_times = _prepare_routine_check(reader, scope, subject, code, scope.automatic)
+    pins = scope.automatic
+    require(pins is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
+    payload, issued_times = _prepare_routine_check(
+        reader, scope, subject, code, pins, expected_branch
+    )
     if final_guard is not None:
         require(final_guard() is None, "ROUTINE_AUTHORITY_CHANGED")
-    _require_fresh_reviews(issued_times)
-    return payload
+    return _prepared(reader.target, pins.governance_app_id, payload, issued_times)
 
 
-def _prepare_routine_check(reader, scope, subject, code, pins):
+def _prepare_routine_check(reader, scope, subject, code, pins, expected_branch):
     current, pr = _governance_candidate(reader, subject.pr)
     branch, publisher = pr["head"]["ref"], pr["user"]["id"]
     require(
         subject == current
+        and (expected_branch is None or branch == expected_branch)
         and subject.base == code.base_sha
         and subject.head == code.head_sha
         and code.repository_identity
@@ -212,11 +241,17 @@ def _prepare_routine_check(reader, scope, subject, code, pins):
     run = _ci(reader, scope, subject.pr, branch, code)
     issued_times = []
     review_ids = _reviews(reader, scope, subject.pr, code, risk, issued_times=issued_times)
+    review_check = None
     if pins.review_app_id is not None:
-        _review_check(reader, pins, subject, review_ids[0])
+        review_check = _review_check(reader, pins, subject, review_ids[0])
     # Paginated check reads may span a rerun, a dismissal or a retarget.
     # Retain the original signed times even if a newer proof arrives meanwhile.
     require(_ci(reader, scope, subject.pr, branch, code) == run, "ROUTINE_CHECKS_CHANGED")
+    if review_check is not None:
+        require(
+            _review_check(reader, pins, subject, review_ids[0]) == review_check,
+            "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+        )
     require(
         _reviews(reader, scope, subject.pr, code, risk, issued_times=issued_times) == review_ids,
         "ROUTINE_REVIEWS_CHANGED",
@@ -226,9 +261,7 @@ def _prepare_routine_check(reader, scope, subject, code, pins):
         final == subject and pull["head"]["ref"] == branch and pull["user"]["id"] == publisher,
         "ROUTINE_REVISION_CHANGED",
     )
-    return PreparedCheck(
-        reader.target, pins.governance_app_id, check_payload(subject, "routine-low")
-    ), issued_times
+    return check_payload(subject, "routine-low"), issued_times
 
 
 def _changes(reader, code, allowed):
@@ -487,8 +520,7 @@ def prepare_canary_independent_review_check(
         reader, scope, number, pins, authorized_subject=subject, issued_times=issued_times
     )
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
-    _require_fresh_reviews(issued_times)
-    return payload
+    return _prepared(reader.target, pins.review_app_id, dict(payload), issued_times, approval=pins)
 
 
 def _prepare_review_check(
@@ -540,7 +572,7 @@ def _prepare_review_check(
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
     _require_fresh_reviews(issued_times)
-    return PreparedCheck(reader.target, pins.review_app_id, payload)
+    return _prepared(reader.target, pins.review_app_id, payload, issued_times)
 
 
 def _bound_review_checks(reader, app_id, payload):
@@ -665,6 +697,7 @@ def _review_check(reader, pins, subject, review_id):
         and _bound_review_checks(reader, app.app_id, expected) == checks,
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
+    return checks[0]["id"]
 
 
 def confirmed_reviews(target, scope, number, code, risk, reviews, *, issued_times=None):

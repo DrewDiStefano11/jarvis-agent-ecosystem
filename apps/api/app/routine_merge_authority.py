@@ -2,9 +2,10 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from urllib.parse import quote
@@ -12,6 +13,8 @@ from urllib.parse import quote
 import httpx
 import jwt
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import Field, SecretStr, model_serializer
 
@@ -58,6 +61,67 @@ class WitnessedDenial(Contract):
     signature: Signature
 
 
+class AppRegistration(Contract):
+    """Non-secret enrollment. It never represents an approval or integration grant."""
+
+    role: Literal["integrator", "governance", "reviewer", "publisher"]
+    app_id: PositiveID
+    installation_id: PositiveID
+    bot_id: PositiveID
+    owner_id: PositiveID
+    repository_id: PositiveID
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,38}$")
+
+    def installed_permissions(self):
+        permissions = {"contents": "read", "pull_requests": "read", "metadata": "read"}
+        if self.role in {"integrator", "publisher"}:
+            permissions.update(
+                contents="write", pull_requests="write", checks="read", statuses="read"
+            )
+        if self.role in {"governance", "reviewer"}:
+            permissions["checks"] = "write"
+        if self.role == "reviewer":
+            permissions.update(pull_requests="write", statuses="read")
+        if self.role in {"governance", "integrator"}:
+            permissions["actions"] = "read"
+        return permissions
+
+
+def observe_app_installation(target, registration, provider, *, guard):
+    """One guarded Contents read and confirmed revocation. No operation credentials escape."""
+    from app.github_publication.transport import GitHubReader, RepositoryTarget
+    from app.github_publication.validation_consumer import require_guard
+
+    _require(
+        type(target) is RepositoryTarget
+        and type(registration) is AppRegistration
+        and registration.repository_id == target.repository_id
+        and target.base_branch == "main"
+        and target.branch_prefix == "codex/"
+        and registration.bot_id != registration.owner_id
+        and registration.app_id != 15368,
+        "ROUTINE_APP_INSTALLATION_CHANGED",
+    )
+    with installation_credential(
+        target, registration, provider, guard=guard, observation=True
+    ) as grant:
+        reader = GitHubReader(target, grant)
+        try:
+            repository = reader.repository()
+            _require(
+                repository["full_name"] == f"{target.owner}/{target.name}"
+                and type(repository["owner"]["id"]) is int
+                and repository["owner"]["id"] == registration.owner_id
+                and repository["default_branch"] == target.base_branch,
+                "ROUTINE_APP_INSTALLATION_CHANGED",
+            )
+            head = _commit_sha(reader.base_ref())
+            require_guard(guard, "ROUTINE_INSTALLATION_CHANGED")
+        finally:
+            reader.close()
+    return {**registration.model_dump(mode="json"), "head_sha": head, "revoked": True}
+
+
 class CheckAppPins(Contract):
     """Protected enrollment for a single producer. No merge or publisher rights."""
 
@@ -86,7 +150,15 @@ class CheckAppPins(Contract):
         )
         _require(all(same) if self.context == REVIEW_CHECK else not any(same), code)
 
-    def permissions(self):
+    def permissions(self, *, review=False):
+        if review:
+            _require(self.context == REVIEW_CHECK, "ROUTINE_APP_INSTALLATION_CHANGED")
+            return {
+                "checks": "read",
+                "contents": "read",
+                "pull_requests": "write",
+                "statuses": "read",
+            }
         permissions = {"checks": "write", "contents": "read", "pull_requests": "read"}
         permissions["actions" if self.context == GOVERNANCE_CHECK else "statuses"] = "read"
         return permissions
@@ -99,6 +171,7 @@ class PreparedCheck(Mapping):
     target: object
     app_id: int
     payload: dict
+    recheck: Callable[[], None] = dataclass_field(repr=False)
 
     def __getitem__(self, key):
         return self.payload[key]
@@ -118,6 +191,9 @@ class MergeAppPins(Contract):
     slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,38}$")
     destination_ruleset_id: PositiveID
     destination_bypass_app_ids: tuple[PositiveID, ...] = Field(default=(), max_length=16)
+    # A supplemental, pinned server barrier. This never substitutes for the
+    # independent production proof required when GitHub omits update parameters.
+    destination_method: Literal["rebase"] | None = None
     governance_app_id: PositiveID
     review_app_id: PositiveID | None = None
     main_actor_ruleset_id: PositiveID | None = None
@@ -130,7 +206,7 @@ class MergeAppPins(Contract):
         value = handler(self)
         if self.review_app_id is None:
             value.pop("review_app_id", None)
-        for field in ("main_actor_ruleset_id", "denial_witness_key"):
+        for field in ("main_actor_ruleset_id", "denial_witness_key", "destination_method"):
             if value.get(field) is None:
                 value.pop(field, None)
         return value
@@ -172,6 +248,9 @@ class GitHubCanary(Contract):
     final_main: Commit
     merge_commit: Commit
     destination_witness: WitnessedDenial | None = None
+    destination_method: Literal["rebase"] | None = None
+    check_witness: WitnessedDenial | None = None
+    review_witness: WitnessedDenial | None = None
     main_actor_ruleset_id: PositiveID | None = None
     non_integrator_witness: WitnessedDenial | None = None
     # GitHub request or rule-evaluation identifiers kept in the owner audit record.
@@ -187,14 +266,29 @@ class GitHubCanary(Contract):
             value.pop("review_app_id", None)
         if self.destination_version_id is None:
             value.pop("destination_version_id", None)
-        for field in ("main_actor_ruleset_id", "destination_witness", "non_integrator_witness"):
+        for field in (
+            "main_actor_ruleset_id",
+            "destination_witness",
+            "non_integrator_witness",
+            "check_witness",
+            "review_witness",
+            "destination_method",
+        ):
             if value.get(field) is None:
                 value.pop(field, None)
         return value
 
     def validate_for(self, target, pins):
+        witnesses = [self.destination_witness, self.check_witness, self.review_witness]
+        if self.non_integrator_witness is not None:
+            witnesses.append(self.non_integrator_witness)
         _require(
-            (self.main_actor_ruleset_id is None) == (pins.main_actor_ruleset_id is None)
+            pins.denial_witness_key not in {None, pins.rules_verifier_key}
+            and all(type(w) is WitnessedDenial for w in witnesses)
+            and len({w.exchange.suite_id for w in witnesses}) == len(witnesses)
+            and len({w.exchange.request_id.casefold() for w in witnesses}) == len(witnesses)
+            and self.destination_method == pins.destination_method
+            and (self.main_actor_ruleset_id is None) == (pins.main_actor_ruleset_id is None)
             and (self.non_integrator_witness is None) == (pins.main_actor_ruleset_id is None)
             and self.repository_id != target.repository_id
             and self.denied_destination != "refs/heads/main"
@@ -329,6 +423,9 @@ def _ruleset_shape(item):
     version = _version_id(item)
     if version is not None:
         shape["version_id"] = version
+    if "history_updated_at" in item:
+        _require(version is not None)
+        shape["history_updated_at"] = _github_time(item["history_updated_at"])
     return shape
 
 
@@ -363,6 +460,11 @@ def _ruleset_revision(ruleset, denial, recorded=None):
     marker = _revision_marker(ruleset)
     pushed = _github_time(denial["pushed_at"])
     _require(marker["updated_at"] < pushed)
+    if "history_updated_at" in ruleset:
+        _require(
+            marker["version_id"] is not None
+            and _github_time(ruleset["history_updated_at"]) < pushed
+        )
     if recorded is not None:
         # Absence is not a match once a version_id was previously observed.
         _require(
@@ -430,6 +532,7 @@ def _nonfork(reader, pins):
         and "parent" not in repository
         and "source" not in repository
     )
+    return repository
 
 
 def _witness(reader, pins, witness, denial, suite_id, *, head, tree, pr=None, owner_key=None):
@@ -487,6 +590,64 @@ def _production_probe(reader, pins, record, denial, owner_key):
         and "refs/heads/" + probe["base"]["ref"] == record.denied_destination
         and probe["base"]["sha"] == alternate["commit"]["sha"] == record.before_sha
     )
+
+
+def _method_barrier(reader, pins, destination, denial=None):
+    """Observe a second, explicit server control on a separately authorized fixture."""
+    if pins.destination_method is None:
+        return
+    repository = _nonfork(reader, pins)
+    _require(
+        repository["id"] == reader.target.repository_id
+        and repository["default_branch"] == "main"
+        and repository["allow_merge_commit"] is True
+        and repository["allow_rebase_merge"] is False
+        and repository["allow_squash_merge"] is False
+        and repository["allow_auto_merge"] is False
+        and repository["delete_branch_on_merge"] is False
+        and pins.destination_method == "rebase"
+        and _version_id(destination) is not None
+        and sorted(item["type"] for item in destination["rules"]) == ["pull_request", "update"]
+    )
+    # No approval, conversation or reviewer gate may explain this PR denial.
+    rule = next(row for row in destination["rules"] if row["type"] == "pull_request")
+    settings = rule["parameters"]
+    _require(
+        type(settings["required_approving_review_count"]) is int
+        and settings["required_approving_review_count"] == 0
+        and settings["allowed_merge_methods"] == ["rebase"]
+        and settings.get("required_reviewers", []) == []
+        and set(settings)
+        <= {
+            "required_approving_review_count",
+            "allowed_merge_methods",
+            "required_reviewers",
+            "require_code_owner_review",
+            "require_last_push_approval",
+            "required_review_thread_resolution",
+            "require_extra_approval_for_unattributed_changes",
+            "dismiss_stale_reviews_on_push",
+        }
+        and settings.get("require_extra_approval_for_unattributed_changes", False) is False
+        and settings["dismiss_stale_reviews_on_push"] is False
+        and settings["require_code_owner_review"] is False
+        and settings["require_last_push_approval"] is False
+        and settings["required_review_thread_resolution"] is False
+    )
+    if denial is not None:
+        failures = [
+            r
+            for r in denial["rule_evaluations"]
+            if r["result"] == "fail" and r["enforcement"] == "active"
+        ]
+        _require(
+            sorted(r["rule_type"] for r in failures) == ["pull_request", "update"]
+            and all(
+                r["rule_source"]["id"] == destination["id"]
+                and r["rule_source"]["type"] == "ruleset"
+                for r in failures
+            )
+        )
 
 
 def _destination(destination, pins, *, allow_unobserved_update_flag=False):
@@ -676,9 +837,9 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             and reader.target.base_branch == "main"
             and signing_key.public_key().public_bytes_raw().hex() == pins.rules_verifier_key
         )
-        _require(reader.repository()["owner"]["id"] == pins.owner_id)
+        _nonfork(reader, pins)
         destination = reader.ruleset(record.destination_ruleset_id)
-        # Missing parameters additionally require an independent endpoint witness below.
+        # A ref-update suite alone cannot establish which endpoint denied an effect.
         _destination(destination, pins, allow_unobserved_update_flag=True)
         base = reader.base_details()
         main_rules = reader.rules()
@@ -746,6 +907,7 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
                 for item in denial["rule_evaluations"]
             )
         )
+        _method_barrier(reader, pins, destination, denial)
         # Actor/ref/before_sha alone can match an unrelated failed update.
         # Require GitHub's denied candidate SHA and its parents/head/tree.
         _require(
@@ -770,18 +932,17 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
         if any(
             rule["type"] == "update" and "parameters" not in rule for rule in destination["rules"]
         ):
-            _nonfork(reader, pins)
             _require(record.destination_version_id is not None)
-            _witness(
-                reader,
-                pins,
-                record.destination_witness,
-                denial,
-                number,
-                head=record.approved_head,
-                tree=merge_tree,
-                pr=record.pr,
-            )
+        _witness(
+            reader,
+            pins,
+            record.destination_witness,
+            denial,
+            number,
+            head=record.approved_head,
+            tree=merge_tree,
+            pr=record.pr,
+        )
         check_denial_id = int(record.github_evidence["required_check_denied"])
         _require(check_denial_id > 0 and check_denial_id != number)
         check_denial = reader._get(f"/rulesets/rule-suites/{check_denial_id}")
@@ -795,6 +956,16 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             and check_denial["result"] == "fail"
         )
         _isolated_failure(check_denial, main_rules, "required_status_checks")
+        _witness(
+            reader,
+            pins,
+            record.check_witness,
+            check_denial,
+            check_denial_id,
+            head=record.approved_head,
+            tree=merge_tree,
+            pr=record.pr,
+        )
         for identifier in sources:
             _ruleset_revision(reader.ruleset(identifier), check_denial)
         _denied_candidate(
@@ -822,6 +993,16 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             "required_status_checks" if pins.review_app_id is not None else "pull_request",
             review_app_id=pins.review_app_id,
         )
+        _witness(
+            reader,
+            pins,
+            record.review_witness,
+            review_denial,
+            review_denial_id,
+            head=record.approved_head,
+            tree=merge_tree,
+            pr=record.pr,
+        )
         for identifier in sources:
             _ruleset_revision(reader.ruleset(identifier), review_denial)
         _denied_candidate(
@@ -838,7 +1019,7 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
     return CertifiedCanary(
         observed=record,
         signature=signing_key.sign(
-            signature_message(_bound_domain(b"jarvis-github-canary-v2", pins), record)
+            signature_message(_bound_domain(b"jarvis-github-canary-v3", pins), record)
         ).hex(),
     )
 
@@ -900,6 +1081,7 @@ def certify_production_destination(
             )
             == record.after_sha
         )
+        _method_barrier(reader, pins, destination, denial)
         _production_probe(reader, pins, record, denial, owner_key)
         _verify_production_acceptance(
             record.owner_acceptance,
@@ -943,6 +1125,7 @@ def _production_destination_proof(reader, pins, signed, now, *, destination, own
     # snapshot against live shape, revision and any visible bypass list.
     denial = reader._get(f"/rulesets/rule-suites/{evidence.denial_suite_id}")
     pushed = _github_denial_time(denial, now)
+    _method_barrier(reader, pins, destination, denial)
     _production_probe(reader, pins, evidence, denial, owner_key)
     _require(
         evidence.observed_at == pushed <= approval.issued_at
@@ -1006,7 +1189,7 @@ def verify_rules(
         _verify_signature(
             pins.rules_verifier_key,
             signed.signature,
-            _bound_domain(b"jarvis-ruleset-readback-v2", pins),
+            _bound_domain(b"jarvis-ruleset-readback-v3", pins),
             evidence,
             "ROUTINE_DESTINATION_UNVERIFIED",
         )
@@ -1097,6 +1280,7 @@ def verify_rules(
             _require(timedelta(0) <= current_time - evidence.observed_at <= timedelta(seconds=60))
 
         def check_freshness():
+            _method_barrier(reader, pins, destination)
             if proof is not None:
                 _verify_production_acceptance(
                     proof.owner_acceptance,
@@ -1136,7 +1320,7 @@ def seal_ruleset_readback(
     _verify_signature(
         pins.rules_verifier_key,
         certified.signature,
-        _bound_domain(b"jarvis-github-canary-v2", pins),
+        _bound_domain(b"jarvis-github-canary-v3", pins),
         canary,
         "ROUTINE_DESTINATION_UNVERIFIED",
     )
@@ -1161,7 +1345,7 @@ def seal_ruleset_readback(
     receipt = SignedRulesetReadback(
         evidence=record,
         signature=signing_key.sign(
-            signature_message(_bound_domain(b"jarvis-ruleset-readback-v2", pins), record)
+            signature_message(_bound_domain(b"jarvis-ruleset-readback-v3", pins), record)
         ).hex(),
     )
     verify_rules(
@@ -1262,6 +1446,65 @@ def owner_acceptance_check(acceptance, owner_key, current, *, now, revoked):
         raise DomainError(code, "Exact owner acceptance is required.", 409) from None
 
 
+@dataclass(frozen=True, slots=True)
+class AppAssertionProvider:
+    """A fixed App signer in the isolated issuer. No export of private key material."""
+
+    app_id: int
+    public_key_pem: bytes = dataclass_field(repr=False)
+    issue: Callable[[], SecretStr] = dataclass_field(repr=False)
+    begin_issue: Callable[[int, int, str], Callable[[str], None]] = dataclass_field(repr=False)
+
+    def __call__(self):
+        return self._validated(None, issue=True)
+
+    def verify(self, signed):
+        self._validated(signed, issue=False)
+
+    def _validated(self, signed, *, issue):
+        code = "ROUTINE_APP_TOKEN_REQUIRED"
+        try:
+            _require(
+                type(self.app_id) is int
+                and self.app_id > 0
+                and type(self.public_key_pem) is bytes
+                and len(self.public_key_pem) <= 8192
+                and callable(self.issue)
+                and callable(self.begin_issue),
+                code,
+            )
+            public = serialization.load_pem_public_key(self.public_key_pem)
+            _require(
+                isinstance(public, rsa.RSAPublicKey) and public.key_size in {2048, 3072, 4096}, code
+            )
+            if issue:
+                signed = self.issue()
+            _require(type(signed) is SecretStr, code)
+            compact = signed.get_secret_value()
+            _require(0 < len(compact) <= 8192 and compact.isascii(), code)
+            claims = jwt.decode(
+                compact,
+                public,
+                algorithms=["RS256"],
+                issuer=str(self.app_id),
+                options={"require": ["iss", "iat", "exp"]},
+            )
+            issued, expires = claims["iat"], claims["exp"]
+            now = int(datetime.now(UTC).timestamp())
+            _require(
+                set(claims) == {"iss", "iat", "exp"}
+                and type(issued) is int
+                and type(expires) is int
+                and now - 90 <= issued <= now
+                and now + 20 < expires <= now + 180,
+                code,
+            )
+            return signed
+        except Exception:
+            # Never retain diagnostics or headers from an external signer.
+            raise DomainError(code, "GitHub App assertion unavailable.", 409) from None
+
+
 @dataclass(frozen=True)
 class MergeAdapters:
     """Process-local protected providers. No API request can select either provider."""
@@ -1271,14 +1514,18 @@ class MergeAdapters:
     production_destination_proof: object = None
     owner_key: object = None
     owner_acceptance_revoked: object = None
+    rule_observer: object = None
 
 
 class InstallationCredential:
-    def __init__(self, secret, expires, *, check_target=None, check_pins=None, guard=None):
+    def __init__(
+        self, secret, expires, *, check_target=None, check_pins=None, review_pins=None, guard=None
+    ):
         self._secret = secret
         self._expires = expires
         self._target = check_target
         self._check_pins = check_pins
+        self._review_pins = review_pins
         self._guard = guard
 
     def require_check(self, target, app_id, name):
@@ -1289,6 +1536,19 @@ class InstallationCredential:
             and type(app_id) is int
             and pins.app_id == app_id
             and pins.context == name
+            and callable(self._guard),
+            "ROUTINE_APP_INSTALLATION_CHANGED",
+        )
+        pins.verify(target)
+        self.resolve()
+
+    def require_review(self, target):
+        pins = self._review_pins
+        _require(
+            type(pins) is CheckAppPins
+            and pins.context == REVIEW_CHECK
+            and self._target == target
+            and self._check_pins is None
             and callable(self._guard),
             "ROUTINE_APP_INSTALLATION_CHANGED",
         )
@@ -1326,18 +1586,47 @@ def _request_json(client, method, path, status, **kwargs):
 
 
 @contextmanager
-def installation_credential(target, pins, signing_key, *, merge=False, check_guard=None):
+def installation_credential(
+    target,
+    pins,
+    signing_key,
+    *,
+    guard,
+    merge=False,
+    review=False,
+    observation=False,
+    before_issue=None,
+):
     """Mint a selected-repo token for one pass or one merge, and revoke on exit."""
     from app.github_publication.validation_consumer import require_guard
 
     producer = type(pins) is CheckAppPins
-    _require(producer == (check_guard is not None) and (producer or type(pins) is MergeAppPins))
+    _require(type(observation) is bool and observation == (type(pins) is AppRegistration))
+    _require(observation or producer or type(pins) is MergeAppPins)
+    if observation:
+        _require(not (merge or review) and pins.repository_id == target.repository_id)
+    _require(type(review) is bool and (not review or producer and pins.context == REVIEW_CHECK))
+    _require(
+        type(signing_key) is AppAssertionProvider and signing_key.app_id == pins.app_id,
+        "ROUTINE_APP_INSTALLATION_CHANGED",
+    )
+    if observation:
+        purpose = "observation"
+    elif producer:
+        purpose = (
+            "review"
+            if review
+            else ("independent-review" if pins.context == REVIEW_CHECK else "governance")
+        )
+    else:
+        purpose = "merge" if merge else "readiness"
+    _require(type(merge) is bool and merge == (before_issue is not None))
     if producer:
         _require(not merge, "ROUTINE_APP_INSTALLATION_CHANGED")
         pins.verify(target)
-        require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
-    now = datetime.now(UTC)
-    token = None
+    require_guard(guard, "ROUTINE_INSTALLATION_CHANGED")
+    token = finish = None
+    attempted = False
     with httpx.Client(
         base_url=HOST,
         timeout=15,
@@ -1346,24 +1635,10 @@ def installation_credential(target, pins, signing_key, *, merge=False, check_gua
         headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
     ) as client:
         try:
-            try:
-                key = signing_key().get_secret_value()
-            except Exception:
-                # Provider diagnostics may include key material or a protected path.
-                raise DomainError(
-                    "ROUTINE_APP_TOKEN_REQUIRED", "GitHub App token unavailable.", 409
-                ) from None
-            assertion = jwt.encode(
-                {
-                    "iss": str(pins.app_id),
-                    "iat": now - timedelta(seconds=30),
-                    "exp": now + timedelta(minutes=3),
-                },
-                key,
-                algorithm="RS256",
-            )
-            del key
-            headers = {"Authorization": "Bearer " + assertion}
+            assertion = signing_key()
+            require_guard(guard, "ROUTINE_INSTALLATION_CHANGED")
+            signing_key.verify(assertion)
+            headers = {"Authorization": "Bearer " + assertion.get_secret_value()}
             installation = _request_json(
                 client,
                 "GET",
@@ -1379,28 +1654,59 @@ def installation_credential(target, pins, signing_key, *, merge=False, check_gua
                 and installation["suspended_at"] is None,
                 "ROUTINE_APP_INSTALLATION_CHANGED",
             )
-            if producer:
-                permissions = pins.permissions()
-                installed = {**permissions, "metadata": "read"}
-                if pins.context == REVIEW_CHECK:
-                    installed["pull_requests"] = "write"
-                require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
+            if observation:
+                role = pins.role
+                permissions = {"contents": "read"}
+            elif producer:
+                role = "reviewer" if pins.context == REVIEW_CHECK else "governance"
+                permissions = pins.permissions(review=review)
             else:
-                readiness = {
-                    "contents": "read",
-                    "actions": "read",
-                    "checks": "read",
-                    "pull_requests": "write",
-                    "statuses": "read",
-                }
-                permissions = {"contents": "write"} if merge else readiness
-                installed = {**readiness, "contents": "write", "metadata": "read"}
+                role = "integrator"
+                permissions = (
+                    {"contents": "write"}
+                    if merge
+                    else {
+                        "contents": "read",
+                        "actions": "read",
+                        "checks": "read",
+                        "pull_requests": "write",
+                        "statuses": "read",
+                    }
+                )
+            installed = AppRegistration(
+                role=role,
+                app_id=pins.app_id,
+                installation_id=pins.installation_id,
+                owner_id=pins.owner_id,
+                bot_id=pins.bot_id,
+                slug=pins.slug,
+                repository_id=target.repository_id,
+            ).installed_permissions()
             _require(
                 all(type(installation[k]) is int for k in ("id", "app_id", "target_id"))
                 and installation["repository_selection"] == "selected"
                 and installation["permissions"] == installed,
                 "ROUTINE_APP_INSTALLATION_CHANGED",
             )
+            # Exclusive durable hold in the protected role, before the last
+            # authorization check. A lost response cannot permit a second mint.
+            try:
+                finish = signing_key.begin_issue(
+                    pins.installation_id, target.repository_id, purpose
+                )
+                _require(callable(finish), "ROUTINE_APP_ISSUER_HELD")
+            except Exception:
+                raise DomainError(
+                    "ROUTINE_APP_ISSUER_HELD", "GitHub App issuer unavailable.", 409
+                ) from None
+            # The provider and installation GET can wait longer than a claim.
+            # Do not issue a token under stale authority, even if PUT would fail.
+            require_guard(guard, "ROUTINE_INSTALLATION_CHANGED")
+            if merge:
+                require_guard(before_issue, "ROUTINE_AUTHORITY_CHANGED")
+            signing_key.verify(assertion)
+            now = datetime.now(UTC)
+            attempted = True
             data = _request_json(
                 client,
                 "POST",
@@ -1427,23 +1733,28 @@ def installation_credential(target, pins, signing_key, *, merge=False, check_gua
                 and now < expires <= now + timedelta(minutes=61),
                 "ROUTINE_APP_TOKEN_REQUIRED",
             )
-            if producer:
-                require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
-                identity = _request_json(
-                    client,
-                    "GET",
-                    f"/users/{pins.slug}%5Bbot%5D",
-                    200,
-                    headers={"Authorization": "Bearer " + raw},
-                )
-                _require(
-                    identity["type"] == "Bot"
-                    and type(identity["id"]) is int
-                    and identity["id"] == pins.bot_id
-                    and identity["login"] == pins.slug + "[bot]",
-                    "ROUTINE_APP_INSTALLATION_CHANGED",
-                )
-                require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
+            require_guard(guard, "ROUTINE_INSTALLATION_CHANGED")
+            _require(
+                datetime.now(UTC) + timedelta(seconds=20) < expires, "ROUTINE_APP_TOKEN_EXPIRED"
+            )
+            identity = _request_json(
+                client,
+                "GET",
+                f"/users/{pins.slug}%5Bbot%5D",
+                200,
+                headers={"Authorization": "Bearer " + raw},
+            )
+            _require(
+                identity["type"] == "Bot"
+                and type(identity["id"]) is int
+                and identity["id"] == pins.bot_id
+                and identity["login"] == pins.slug + "[bot]",
+                "ROUTINE_APP_INSTALLATION_CHANGED",
+            )
+            require_guard(guard, "ROUTINE_INSTALLATION_CHANGED")
+            _require(
+                datetime.now(UTC) + timedelta(seconds=20) < expires, "ROUTINE_APP_TOKEN_EXPIRED"
+            )
         except (ValueError, TypeError, KeyError, AttributeError, jwt.PyJWTError, httpx.HTTPError):
             raise DomainError(
                 "ROUTINE_APP_TOKEN_REQUIRED", "GitHub App token unavailable.", 409
@@ -1453,22 +1764,36 @@ def installation_credential(target, pins, signing_key, *, merge=False, check_gua
                 token,
                 expires,
                 check_target=target if producer else None,
-                check_pins=pins if producer else None,
-                guard=check_guard,
+                check_pins=pins if producer and not review else None,
+                review_pins=pins if review else None,
+                guard=guard if producer or observation else None,
             )
             try:
                 yield grant
             finally:
                 grant.close()
         finally:
+            confirmed = False
             if token is not None:
                 try:
                     with client.stream(
                         "DELETE",
                         "/installation/token",
                         headers={"Authorization": "Bearer " + token.get_secret_value()},
-                    ):
-                        pass
+                    ) as response:
+                        confirmed = response.status_code == 204
                 except httpx.HTTPError:
-                    # The token is discarded locally and GitHub enforces its expiry.
-                    pass
+                    confirmed = False
+            if callable(finish):
+                try:
+                    if not attempted or confirmed:
+                        result = finish("revoked" if confirmed else "unsent")
+                        _require(result is None)
+                    else:
+                        raise ValueError
+                except Exception:
+                    raise DomainError(
+                        "ROUTINE_APP_REVOCATION_UNCONFIRMED",
+                        "Issuance or revocation unconfirmed. Suspend the issuer and reconcile before retrying.",
+                        503,
+                    ) from None
