@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAppStore } from '../state/AppStore'
 import { acknowledgeTaskCreation, prepareTaskCreation, submitTaskCreation, type TaskCreationAttempt } from '../state/taskCreation'
+import { taskTemplates } from '../state/taskTemplates'
 import type { Task } from '../types/contracts'
 
 export function TaskCreateForm({ source, projectId, onCreated }: { source?: Task; projectId?: string; onCreated: (task: Task, warning: string) => void }) {
@@ -34,6 +35,16 @@ export function TaskCreateForm({ source, projectId, onCreated }: { source?: Task
   }
   return <form className="panel task-create-form" onSubmit={event => void create(event)}>
     {source && <><h2>Correct task input</h2><p>Use the review findings to revise this request. The new task keeps a link to <strong>{source.title}</strong>. Its original input, result and review remain in history.</p></>}
+    {!source && <label>Start from a template<select aria-label="Start from a template" value="" disabled={busy || Boolean(pending) || Boolean(title || description)} onChange={event => {
+      const template = taskTemplates.find(item => item.title === event.target.value)
+      if (template) {
+        setTitle(template.title)
+        setDescription(template.description)
+      }
+    }}>
+      <option value="">Choose a template</option>
+      {taskTemplates.map(template => <option key={template.title}>{template.title}</option>)}
+    </select></label>}
     <label>Title<input name="title" minLength={3} maxLength={160} required value={title} disabled={busy || Boolean(pending)} onChange={event => setTitle(event.target.value)}/></label>
     <label className="task-description">Description<textarea aria-label="Description" name="description" minLength={3} maxLength={2000} required value={description} disabled={busy || Boolean(pending)} onChange={event => setDescription(event.target.value)}/></label>
     <label>Priority<select name="priority" value={priority} disabled={busy || Boolean(pending)} onChange={event => setPriority(event.target.value as Task['priority'])}>{['medium', 'high', 'urgent', 'low'].map(value => <option key={value}>{value}</option>)}</select></label>
