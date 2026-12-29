@@ -60,10 +60,11 @@ describe('Inbox decision triage workspace', () => {
     ]
 
     vi.mocked(useAppStore).mockReturnValue({
-      results: { items, actorId: 'reviewer-1', loaded: true, busy: false, loading: false, error: null, pending: null, receipt: null, decide, refresh: refreshResults, setup: vi.fn(), retry: vi.fn() },
+      results: { items, artifacts: [], actorId: 'reviewer-1', loaded: true, busy: false, loading: false, error: null, pending: null, receipt: null, decide, refresh: refreshResults, setup: vi.fn(), retry: vi.fn() },
       system: { emergencyStop: false },
       tasks: [{ id: 'task-1', status: 'under_review', blockedBy: [], request: 'Compare April and May with approved ledgers.' }],
       approvals: [{ id: 'ap-1', status: 'pending' }],
+      notifications: [],
       agents: [{ id: 'scout', name: 'Scout' }, { id: 'atlas', name: 'Atlas' }],
       selectTask,
       refresh,
@@ -90,7 +91,7 @@ describe('Inbox decision triage workspace', () => {
     function CurrentSearch() {
       return <output aria-label="Inbox query">{useLocation().search}</output>
     }
-    render(
+    const linked = render(
       <MemoryRouter initialEntries={['/inbox?exec=unavailable&project=cedar']}>
         <Inbox /><CurrentSearch />
       </MemoryRouter>,
@@ -100,6 +101,28 @@ describe('Inbox decision triage workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: /FitCore streak follow-up/ }))
     expect(screen.getByRole('heading', { name: 'FitCore streak follow-up' })).toBeInTheDocument()
     expect(screen.getByLabelText('Inbox query')).toHaveTextContent('?project=cedar')
+    linked.unmount()
+
+    for (const [panel, linkedExec] of [
+      ['Reminders', 'exec-2'], ['Briefing', 'exec-1'], ['Activity', null],
+    ] as const) {
+      const query = new URLSearchParams({ view: panel.toLowerCase(), project: 'cedar' })
+      if (linkedExec) query.set('exec', linkedExec)
+      const productivity = render(
+        <MemoryRouter initialEntries={[`/inbox?${query}`]}>
+          <Inbox /><CurrentSearch />
+        </MemoryRouter>,
+      )
+      expect(screen.getByRole('link', { name: panel })).toHaveAttribute('aria-current', 'page')
+      expect(screen.queryByRole('heading', { name: 'FitCore streak follow-up' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: /FitCore streak follow-up/ }))
+      expect(screen.getByRole('heading', { name: 'FitCore streak follow-up' })).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'Reviews' })).toHaveAttribute('aria-current', 'page')
+      expect(screen.getByLabelText('Inbox query').textContent).toBe(
+        linkedExec === 'exec-2' ? '?project=cedar&exec=exec-2' : '?project=cedar',
+      )
+      productivity.unmount()
+    }
   })
 })
 

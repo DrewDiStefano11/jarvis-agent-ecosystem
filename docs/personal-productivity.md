@@ -28,6 +28,8 @@ Open **Inbox → Briefing** for current overdue and upcoming reminders, pending 
 
 The **Activity** view uses existing notification records. Identical informational records can be expanded individually, including their read state and linked task. Project and unread filters and informational visibility apply to informational and completed activity. Warnings, errors and emergency stop remain visible. Marking a record read updates acknowledgment state.
 
+Selecting a queue item from Reminders, Briefing, or Activity opens that item in Reviews.
+
 ## Migration and host acceptance
 
 Alembic upgrades preserve existing tasks, reviews and notifications. The supported rollback returns to the accepted-work revision when the reminders table is empty. A database with saved reminders refuses the downgrade and preserves those records.

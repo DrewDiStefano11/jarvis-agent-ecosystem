@@ -222,9 +222,11 @@ export function Inbox() {
     : results.items.find(item => item.execution.executionId === selectedExecId) ?? results.items[0] : undefined
   const chooseReview = (id: string) => {
     setSelectedExecId(id)
-    if (linkedExecId && linkedExecId !== id) {
+    const clearLink = linkedExecId !== null && linkedExecId !== id
+    if (view || clearLink) {
       const next = new URLSearchParams(searchParams)
-      next.delete('exec')
+      next.delete('view')
+      if (clearLink) next.delete('exec')
       setSearchParams(next)
     }
   }
