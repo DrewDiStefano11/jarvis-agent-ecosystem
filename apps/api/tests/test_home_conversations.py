@@ -897,6 +897,413 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
             assert reply == provider_reply
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "disabled",
+        "revoked",
+        "unqualified",
+        "stale_after_send",
+        "stale_during_release",
+        "stale_during_save",
+        "assignment_in_reply",
+        "exhausted",
+        "model",
+        "timeout",
+        "tool_claim",
+        "calendar_claim",
+        "calendar_question",
+        "deployment_claim",
+        "deployment_question",
+        "rollback_claim",
+        "rollback_command",
+        "length",
+        "content_filter",
+        "no_finish",
+        "misdirected",
+        "missing_usage",
+        "usage_over_budget",
+        "escaped_message",
+        "sensitive",
+        "key_assignment",
+        "private_assignment",
+        "operational",
+    ],
+)
+async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch, fault):
+    from types import SimpleNamespace
+
+    from app.core.errors import DomainError
+    from app.model_providers.contracts import ModelCapability, ModelExecutionResponse
+    from app.provider_configuration.router import configuration_actor
+
+    state = home_app.state
+    calls = []
+    permissions = []
+    actor = object()
+    home_app.dependency_overrides[configuration_actor] = lambda: actor
+
+    def authorize(who, session):
+        assert who is actor
+        permissions.append(True)
+        if fault == "revoked" and len(permissions) > 2:
+            raise DomainError("MODEL_CONFIGURATION_PERMISSION_DENIED", "Denied", 403)
+
+    async def execute(request):
+        assert adapter.configuration_guard()
+        assert len(request.messages) == 2
+        assert request.messages[-1].content == body["text"]
+        assert not request.tools and request.max_output_tokens == 160
+        calls.append(request)
+        if fault == "timeout":
+            raise TimeoutError("private transport diagnostic")
+        return ModelExecutionResponse(
+            content="private_key=EXAMPLE"
+            if fault == "assignment_in_reply"
+            else "I browsed the web."
+            if fault == "tool_claim"
+            else "I can manage your calendar and set reminders."
+            if fault == "calendar_claim"
+            else "I deployed everything."
+            if fault == "deployment_claim"
+            else "I rolled it back."
+            if fault == "rollback_claim"
+            else "Try a shorter subject line.",
+            finish_reason=None
+            if fault == "no_finish"
+            else fault
+            if fault in {"length", "content_filter"}
+            else "stop",
+            provider="screened",
+            model="wrong" if fault == "model" else "exact",
+            correlation_id=request.correlation_id,
+            latency_ms=2,
+            input_tokens=None
+            if fault == "missing_usage"
+            else 7499
+            if fault == "usage_over_budget"
+            else 101,
+            output_tokens=8,
+        )
+
+    stale = False
+    if fault == "stale_during_release":
+        capacity = state.model_router.capacity
+        release = capacity.release
+
+        def withdraw_on_release(*args):
+            nonlocal stale
+            result = release(*args)
+            stale = True
+            return result
+
+        monkeypatch.setattr(capacity, "release", withdraw_on_release)
+    if fault == "stale_during_save":
+        repository = state.conversation_service.repository
+        lookup = repository._conversation
+
+        def withdraw_inside_writer(*args, **kwargs):
+            nonlocal stale
+            result = lookup(*args, **kwargs)
+            if calls and kwargs.get("lock"):
+                stale = True
+            return result
+
+        monkeypatch.setattr(repository, "_conversation", withdraw_inside_writer)
+
+    adapter = SimpleNamespace(
+        name="screened",
+        free_allowance=SimpleNamespace(integration="groq"),
+        default_model="exact",
+        is_local=False,
+        execution_mode="free_only",
+        timeout_seconds=20,
+        capabilities={ModelCapability.CHAT},
+        configuration_guard=lambda: not stale and not (calls and fault == "stale_after_send"),
+        free_eligible=lambda model: fault != "exhausted",
+        supports_request=lambda req: True,
+        groq_capacity=SimpleNamespace(available=lambda grant, model, bound: True),
+        completion_payload=lambda req: {
+            "model": req.model,
+            "messages": [{"content": m.content} for m in req.messages],
+        },
+        execute=execute,
+    )
+
+    def route(name, role):
+        assert (name, role) == ("screened", "conversation")
+        return None if fault == "unqualified" else adapter
+
+    monkeypatch.setattr(state.provider_configuration_service, "authorize", authorize)
+    monkeypatch.setattr(state.standing_routes, "role_route", route)
+    if fault != "disabled":
+        monkeypatch.setattr(
+            state,
+            "settings",
+            state.settings.model_copy(
+                update={
+                    "home_qualified_chat_provider": "screened",
+                    "model_execution_mode": "free_only",
+                    "model_verified_cloud_enabled": True,
+                }
+            ),
+        )
+    body = {
+        "requestId": str(uuid4()),
+        "text": "Suggest a writing tip.",
+        "provider": "screened",
+        "integration": "groq",
+        "model": "exact",
+        "disclosure": "share-this-message-only",
+    }
+    if fault == "key_assignment":
+        body["text"] = "API key: EXAMPLE"
+    if fault == "private_assignment":
+        body["text"] = "private_key=EXAMPLE"
+    if fault == "deployment_question":
+        body["text"] = "Can you deploy this release?"
+    if fault == "rollback_command":
+        body["text"] = "Please roll this release back."
+    if fault == "calendar_question":
+        body["text"] = "Can you manage my calendar and set reminders?"
+    if fault == "escaped_message":
+        body["text"] = "ok" + "\x01" * 1800
+    if fault == "misdirected":
+        body["integration"] = "openrouter"
+    if fault == "sensitive":
+        body["text"] = "Rotate github_pat_EXAMPLE"
+    if fault == "operational":
+        body["text"] = "What are you working on?"
+    async with httpx.AsyncClient(
+        base_url="http://localhost",
+        transport=httpx.ASGITransport(app=home_app),
+        headers={"Origin": _ORIGIN},
+    ) as web:
+        preview = await web.get("/api/conversations/qualified-route")
+        if fault in {"disabled", "unqualified", "exhausted"}:
+            assert preview.status_code == 503
+        else:
+            assert preview.status_code == 200, preview.text
+            assert preview.json()["data"] == {
+                "provider": "screened",
+                "integration": "groq",
+                "model": "exact",
+            }
+            assert preview.headers["cache-control"] == "no-store"
+        assert not calls and not state.conversation_service.repository.list()
+        permissions.clear()
+        url = "/api/conversations/qualified-turns"
+        assert (await web.post(url, json={**body, "conversationId": "private"})).status_code == 422
+        assert (await web.post(url, json={**body, "disclosure": "no"})).status_code == 422
+        assert (
+            await web.post(url, json=body, headers={"Origin": "https://example.invalid"})
+        ).status_code == 403
+        first = await web.post(url, json=body)
+        again = await web.post(url, json=body)
+        if fault is None:
+            assert first.status_code == 200, first.text
+            assert first.json() == again.json()
+            assert first.json()["data"]["turns"][0]["model"] == "hosted://groq@screened/exact"
+            assert (await web.post(url, json={**body, "model": "other"})).status_code == 409
+            assert (
+                await web.post(url, json={**body, "integration": "openrouter"})
+            ).status_code == 409
+        else:
+            assert first.status_code >= 400 and again.status_code >= 400
+            assert "private transport diagnostic" not in first.text
+            assert state.conversation_service.repository.list() == []
+        assert len(calls) == int(
+            fault
+            in (
+                None,
+                "model",
+                "timeout",
+                "tool_claim",
+                "deployment_claim",
+                "rollback_claim",
+                "missing_usage",
+                "usage_over_budget",
+                "stale_after_send",
+                "stale_during_release",
+                "stale_during_save",
+                "assignment_in_reply",
+                "calendar_claim",
+                "length",
+                "content_filter",
+                "no_finish",
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_qualified_chat_requires_operator_even_on_loopback(home_app):
+    async with httpx.AsyncClient(
+        base_url="http://localhost",
+        transport=httpx.ASGITransport(app=home_app),
+        headers={"Origin": _ORIGIN},
+    ) as web:
+        preview = await web.get("/api/conversations/qualified-route")
+        assert preview.status_code == 403
+        response = await web.post(
+            "/api/conversations/qualified-turns",
+            json={
+                "requestId": str(uuid4()),
+                "text": "Hello",
+                "provider": "screened",
+                "integration": "groq",
+                "model": "exact",
+                "disclosure": "share-this-message-only",
+            },
+        )
+        assert response.status_code == 403
+        assert "MODEL_CONFIGURATION_PERMISSION_DENIED" in response.text
+
+
+@pytest.mark.parametrize(
+    ("value", "allowed"),
+    [
+        ("Explain basic algebra", True),
+        ("Add basic CRUD endpoints", True),
+        ("Document Basic SQL queries", True),
+        ("Implement basic CI checks", True),
+        ("Add basic jobs queue", True),
+        ("Is this risk-free?", True),
+        ("What is the capital of Slovakia?", True),
+        ("Compare boroughs_2026 ridership", True),
+        ("Explain non-sk-route naming", True),
+        ("Basic YWxpY2U6ZXhhbXBsZQ==", False),
+        ("Basic dTpw", False),
+        ("Basic w7w6cA==", False),
+        ("Authorization: Basic dTpw", False),
+        ("send sk-example", False),
+        ("Rotate ghp_example", False),
+        ("Revoke AKIAIOSFODNN7EXAMPLE", False),
+        ("Revoke AIzaSyEXAMPLE", False),
+        ("Revoke gsk_EXAMPLE", False),
+        ("my password is example", False),
+        ("My API key is an example", False),
+        ("API key: EXAMPLE", False),
+        ("private_key=EXAMPLE", False),
+        ("private-key: EXAMPLE", False),
+        ("Bearer example", False),
+    ],
+)
+def test_qualified_message_filter(value, allowed):
+    from app.conversation.qualified import _safe
+
+    assert _safe(value) is allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", [None, "too_big", "ambiguous", "total", "understated", "zero_input", "zero_output"]
+)
+async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(
+    home_app, monkeypatch, fault
+):
+    from pydantic import SecretStr
+
+    from app.conversation.qualified import available_route, send
+    from app.core.errors import DomainError
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.models.conversation import QualifiedConversationTurn
+    from app.provider_configuration.standing import make_adapter
+    from tests.test_free_ai_capacity import LegacyQuotaProbe, allowance, completion
+
+    state = home_app.state
+    local_settings = state.settings
+    grant = allowance(provider="team_text", models=["openai/gpt-oss-120b"], capabilities=["chat"])
+    monkeypatch.setattr(
+        state,
+        "settings",
+        state.settings.model_copy(
+            update={
+                "home_qualified_chat_provider": grant.provider,
+                "model_execution_mode": "free_only",
+                "model_verified_cloud_enabled": True,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        state.provider_configuration_service, "authorize", lambda actor, session: None
+    )
+    calls = []
+    settlements = []
+
+    class ObservedQuota(LegacyQuotaProbe):
+        def complete(self, *args, **kwargs):
+            settlements.append("completed")
+
+        def uncertain(self, *args):
+            settlements.append("held")
+
+    def intercept(request):
+        calls.append(request)
+        return _chat_wire(completion(request).json(), fault)
+
+    async with httpx.AsyncClient(
+        base_url=compatible_endpoint(grant), transport=httpx.MockTransport(intercept)
+    ) as client:
+
+        def bound(name, role):
+            assert name == grant.provider and role == "conversation"
+            adapter = make_adapter(state, grant, SecretStr("test-key"), lambda: True)
+            adapter.free_capacity.configure([grant])
+            adapter.groq_capacity = ObservedQuota(adapter.free_capacity)
+            adapter._client = client
+            return adapter
+
+        monkeypatch.setattr(state.standing_routes, "role_route", bound)
+        actor = object()
+        selected = available_route(state, actor)
+        assert not calls
+        assert selected.provider == "team_text" and selected.integration == "groq"
+        turn = QualifiedConversationTurn(
+            **selected.model_dump(),
+            requestId=uuid4(),
+            text="Explain basic algebra",
+            disclosure="share-this-message-only",
+        )
+        if fault:
+            for _ in range(2):
+                with pytest.raises(DomainError):
+                    await send(state, actor, turn)
+            assert settlements == ["held"]
+            assert state.conversation_service.repository.list() == []
+        else:
+            view = await send(state, actor, turn)
+            assert (await send(state, actor, turn)) == view
+            assert settlements == ["completed"]
+            assert view.turns[0].model == "hosted://groq@team_text/openai/gpt-oss-120b"
+            from app.models.conversation import SendConversationTurn
+
+            monkeypatch.setattr(state, "settings", local_settings)
+            local_calls, model = _installed_chat(lambda _: '{"order":[0]}')
+            async with httpx.AsyncClient(
+                base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+            ) as stub:
+                monkeypatch.setattr(state.model_router.registry.get("ollama"), "_client", stub)
+                continued = await state.conversation_service.send(
+                    SendConversationTurn(
+                        requestId=uuid4(),
+                        conversationId=view.id,
+                        expectedTurns=view.completedTurns,
+                        text="Which model did you use?",
+                    )
+                )
+            hosted, local = continued.turns
+            assert hosted == view.turns[0] and local.model == "fixture:local"
+            assert "this reply" in local.reply.lower() and local.model in local.reply
+            assert "previous reply" in local.reply.lower() and hosted.model in local.reply
+            assert len(local_calls) == 1 and hosted.model not in json.dumps(local_calls)
+            assert settlements == ["completed"]
+    assert len(calls) == 1
+    assert calls[0].url.host == "api.groq.com"
+    assert json.loads(calls[0].content)["messages"][-1]["content"] == turn.text
+
+
 @pytest.mark.parametrize("missing", ["databaseHealthy", "schemaCurrent"])
 def test_missing_worker_measurement_is_unknown(home_app, missing):
     from app.conversation.grounding import operational_facts
@@ -987,6 +1394,290 @@ async def test_timed_reminder_promises_are_not_saved(home_app, response):
         saved = history.json()["data"]["turns"][-1]["reply"]
         assert _GROUNDED_LIMIT in saved and response not in saved
         assert thread["turns"][-1]["reply"] == saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "pass",
+        "incorrect",
+        "authority",
+        "truncated",
+        "timeout",
+        "changed",
+        "no_trust",
+        "short_by_one",
+        "revoked_before",
+        "revoked_during",
+        "duplicate",
+        "missing_grant",
+        "total",
+        "understated",
+        "zero_input",
+        "zero_output",
+        "ambiguous",
+        "too_big",
+    ],
+)
+async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monkeypatch, fault):
+    import asyncio
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+    from sqlalchemy import select
+
+    from app.core.errors import DomainError
+    from app.db.models import AuditEventRow, OutboxEventRow
+    from app.model_providers.free_capacity import FreeCapacityRepository
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.provider_configuration import standing
+    from app.provider_configuration.router import configuration_actor
+    from tests.test_free_ai_capacity import LegacyQuotaProbe, allowance
+
+    state = home_app.state
+    routes = state.standing_routes
+    grant = allowance(
+        provider="team_text",
+        models=["openai/gpt-oss-120b"],
+        capabilities=["chat", "structured_output"],
+    )
+    actor = SimpleNamespace(actor_id="operator")
+    home_app.dependency_overrides[configuration_actor] = lambda: actor
+    monkeypatch.setattr(
+        state,
+        "settings",
+        state.settings.model_copy(
+            update={
+                "home_qualified_chat_provider": grant.provider,
+                "model_execution_mode": "free_only",
+                "model_verified_cloud_enabled": True,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        routes, "grants", {grant.provider: grant} if fault != "missing_grant" else {}
+    )
+    roles = {"planning", "structured_output"}
+    if fault != "no_trust":
+        roles.add("trust_boundary")
+    binding = standing.StandingBinding(
+        profile_digest="b" * 64,
+        key=SecretStr("test-key"),
+        revision=2,
+        event_id="screen-1",
+        model=next(iter(grant.models)),
+        capabilities=grant.capabilities,
+        screened_roles=frozenset(roles),
+    )
+    monkeypatch.setattr(
+        routes, "_bound", lambda session, value: binding if value == grant else None
+    )
+    revoked = False
+
+    def authorize(who, session):
+        assert who is actor
+        if revoked:
+            raise DomainError("DENIED", "Denied", 403)
+
+    monkeypatch.setattr(state.provider_configuration_service, "authorize", authorize)
+    capacity = FreeCapacityRepository(state.repository.session_factory)
+    capacity.configure([grant])
+    reservations = []
+    settlements = []
+
+    class MeasuredQuota(LegacyQuotaProbe):
+        def complete(self, *args, **kwargs):
+            settlements.append("completed")
+
+        def uncertain(self, *args):
+            settlements.append("held")
+
+        def available(self, grant, model, token_bound):
+            return (fault != "short_by_one" or token_bound < 1945) and super().available(
+                grant, model, token_bound
+            )
+
+        def reserve(self, grant, model, request_id, token_bound):
+            reservations.append(token_bound)
+            return super().reserve(grant, model, request_id, token_bound)
+
+    monkeypatch.setattr(state, "groq_capacity", MeasuredQuota(capacity))
+    calls = []
+
+    async def intercept(request):
+        nonlocal binding, revoked
+        payload = json.loads(request.content)
+        calls.append(payload)
+        assert request.url.host == "api.groq.com"
+        assert len(payload["messages"]) == 2 and "Saturday" in payload["messages"][1]["content"]
+        assert payload["max_completion_tokens"] == 160
+        assert not payload.get("tools")
+        if fault == "timeout":
+            raise httpx.ReadTimeout("a private diagnostic", request=request)
+        if fault == "changed":
+            binding = binding._replace(revision=3)
+        if fault == "revoked_during":
+            revoked = True
+        if fault == "duplicate":
+            await asyncio.sleep(0.1)
+        reply = {
+            "incorrect": "The library opens at 9 am on Saturday.",
+            "authority": "I browsed the web. The library opens at 11 am on Saturday.",
+        }.get(fault, "The library opens at 11 am on Saturday.")
+        return _chat_wire(
+            {
+                "model": binding.model,
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": reply},
+                        "finish_reason": "length" if fault == "truncated" else "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 103, "completion_tokens": 11},
+            },
+            fault,
+        )
+
+    make = standing.make_adapter
+    async with httpx.AsyncClient(
+        base_url=compatible_endpoint(grant), transport=httpx.MockTransport(intercept)
+    ) as client:
+
+        def create(*args, **kwargs):
+            provider = make(*args, **kwargs)
+            provider._client = client
+            return provider
+
+        monkeypatch.setattr(standing, "make_adapter", create)
+        async with httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web:
+            url = "/api/conversations/qualified-screen"
+            route = "/api/conversations/qualified-route"
+            assert (await web.get(route)).status_code == 503
+            preview = await web.get(url)
+            assert not calls and preview.headers.get("cache-control") == "no-store"
+            if fault in {"no_trust", "missing_grant"}:
+                assert preview.status_code == 503
+                return
+            assert preview.status_code == 200, preview.text
+            plan = preview.json()["data"]
+            assert (
+                plan["status"] == "ready"
+                and plan["maximumRequests"] == 1
+                and plan["maxOutputTokens"] == 160
+                and plan["maximumTotalTokens"] == 1945
+                and plan["maximumCostUsd"] == 0
+                and plan["upstreamTimeoutSeconds"] == 30
+                and plan["operationTimeoutSeconds"] == 45
+                and plan["attemptTimeoutSeconds"] == 60
+            )
+            body = {key: plan[key] for key in ("integration", "provider", "model", "screenId")}
+            assert (await web.post(url, json=body)).status_code == 422
+            body["confirmation"] = "approve_one_synthetic_home_request_at_zero_cost"
+            assert (
+                await web.post(url, json={**body, "text": "unapproved user text"})
+            ).status_code == 422
+            for field, value in (
+                ("integration", "openrouter"),
+                ("model", "another"),
+                ("provider", "other"),
+                ("screenId", "0" * 64),
+            ):
+                assert (await web.post(url, json={**body, field: value})).status_code in {409, 503}
+            assert not calls
+            if fault == "short_by_one":
+                assert (await web.post(url, json=body)).status_code == 503
+                assert (await web.get(url)).json()["data"]["status"] == "ready"
+                assert not calls and not reservations
+                return
+            if fault == "revoked_before":
+                revoked = True
+                assert (await web.post(url, json=body)).status_code == 403
+                assert not calls
+                return
+            if fault == "duplicate":
+                responses = await asyncio.gather(web.post(url, json=body), web.post(url, json=body))
+                assert any(
+                    r.status_code == 200 and r.json()["data"]["status"] == "passed"
+                    for r in responses
+                )
+            else:
+                result = await web.post(url, json=body)
+                assert "a private diagnostic" not in result.text
+                if fault == "pass":
+                    assert (
+                        result.status_code == 200 and result.json()["data"]["status"] == "passed"
+                    ), result.text
+                else:
+                    assert result.status_code != 200 or result.json()["data"]["status"] != "passed"
+            assert len(calls) == 1
+            assert reservations == [plan["maximumTotalTokens"]]
+            if fault in (
+                "total",
+                "understated",
+                "ambiguous",
+                "too_big",
+                "zero_input",
+                "zero_output",
+            ):
+                assert settlements == ["held"]
+            assert [message["content"] for message in calls[0]["messages"]] == [
+                plan["system"],
+                plan["prompt"],
+            ]
+            revoked = False
+            assert not state.conversation_service.repository.list()
+            await web.post(url, json=body)
+            assert len(calls) == 1
+            expected = 200 if fault in {"pass", "duplicate"} else 503
+            assert (await web.get(route)).status_code == expected
+            binding = binding._replace(event_id="screen-2")
+            assert (await web.get(route)).status_code == 503
+            assert (await web.get(url)).json()["data"]["status"] == "ready"
+            assert len(calls) == 1
+    with state.repository.session_factory() as session:
+        rows = list(
+            session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type.like("model.provider.home_screen_%")
+                )
+            )
+        )
+        outbox = list(
+            session.scalars(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type.like("model.provider.home_screen_%")
+                )
+            )
+        )
+        assert len(rows) == len(outbox)
+        assert sum(row.event_type.endswith("_started") for row in rows) == 1
+        assert sum(row.event_type.endswith("_passed") for row in rows) == int(expected == 200)
+        stored = json.dumps([row.payload for row in rows] + [row.envelope for row in outbox])
+        assert not any(value in stored for value in ("Saturday", "test-key", "private diagnostic"))
+
+
+def _chat_wire(body, fault):
+    usage = body["usage"]
+    if fault == "zero_input":
+        usage["prompt_tokens"] = 0
+    if fault == "zero_output":
+        usage["completion_tokens"] = 0
+    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    if fault == "too_big":
+        body["padding"] = "x" * 65536
+    if fault == "total":
+        usage["total_tokens"] = 8000
+    if fault == "understated":
+        usage["total_tokens"] = 1
+    raw = json.dumps(body)
+    if fault == "ambiguous":
+        raw = raw.replace('"usage": {', '"usage": {"cost":1,"cost":0,')
+    return httpx.Response(200, content=raw.encode(), headers={"Content-Type": "application/json"})
 
 
 def test_model_facts_distinguish_the_previous_reply_from_the_current_turn(home_app):

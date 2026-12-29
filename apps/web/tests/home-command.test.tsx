@@ -1,9 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as client from '../src/api/client'
 import { Home } from '../src/pages/Home'
 import { useResultsState } from '../src/state/useResultsState'
-import * as client from '../src/api/client'
 import { useAppStore } from '../src/state/AppStore'
 
 vi.mock('../src/state/AppStore', () => ({ useAppStore: vi.fn() }))
@@ -449,6 +449,89 @@ describe('Home Command Interface', () => {
     await waitFor(() => expect(store.chat.send).toHaveBeenCalledWith('Hello, JARVIS.'))
     expect(store.goals.submit).not.toHaveBeenCalled()
     expect(store.action).not.toHaveBeenCalled()
+  })
+
+  it('never labels a pending hosted reply as a local conversation', () => {
+    const store = makeStore()
+    store.chat = { ...store.chat, busy: true, sendingHosted: true }
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText(/Waiting for the hosted reply/)).toBeInTheDocument()
+    expect(screen.queryByText(/Local conversation/)).not.toBeInTheDocument()
+    expect(screen.getByText(/Hosted conversation · One message only/)).toBeInTheDocument()
+    expect(screen.getByText('Hosted message')).toBeInTheDocument()
+    expect(screen.queryByText(/Local \/ draft|Router paused/)).not.toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Request mode' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Attach text or code file' })).toBeDisabled()
+    expect(document.querySelector('#goal-form input[type=file]')).toBeDisabled()
+  })
+
+  it('blocks alternate submissions during a pending chat even if the active context changes', () => {
+    const store = makeStore()
+    vi.mocked(useAppStore).mockReturnValue(store)
+    const page = () => <MemoryRouter><Home /></MemoryRouter>
+    const view = render(page())
+    const composer = screen.getByLabelText('Describe your goal') as HTMLTextAreaElement
+    fireEvent.change(composer, { target: { value: 'Create a task to document the release checklist' } })
+    store.chat = { ...store.chat, busy: true, sendingHosted: true }
+    view.rerender(page())
+    const form = composer.form
+    if (!form) throw new Error('Missing composer form')
+    const submit = vi.spyOn(form, 'requestSubmit')
+    try {
+      fireEvent.keyDown(composer, { key: 'Enter' })
+      fireEvent.submit(form)
+      expect(submit).not.toHaveBeenCalled()
+      expect(store.goals.submit).not.toHaveBeenCalled()
+      expect(store.chat.send).not.toHaveBeenCalled()
+      expect(store.action).not.toHaveBeenCalled()
+    } finally {
+      submit.mockRestore()
+    }
+  })
+
+  it('offers only the exact checked hosted model and requires a separate click for this text', async () => {
+    const store = makeStore()
+    store.runtime = { ...store.runtime, actorId: 'operator' }
+    vi.mocked(useAppStore).mockReturnValue(store)
+    const preview = vi.spyOn(client, 'request').mockResolvedValue({ provider: 'screened', integration: 'groq', model: 'exact' })
+    try {
+      render(<MemoryRouter><Home /></MemoryRouter>)
+      const composer = screen.getByLabelText('Describe your goal')
+      fireEvent.change(composer, { target: { value: 'Why is the sky blue?' } })
+      const check = () => fireEvent.click(screen.getByRole('button', { name: 'Check hosted option' }))
+      const send = () => screen.findByRole('button', { name: 'Send only this message to groq / exact' })
+      expect(preview).not.toHaveBeenCalled()
+      check()
+      await send()
+      expect(preview).toHaveBeenCalledWith('/api/conversations/qualified-route', {
+        cache: 'no-store', redirect: 'error', headers: { 'X-Jarvis-Actor-Id': 'operator' },
+      })
+      expect(store.chat.send).not.toHaveBeenCalled()
+      expect(screen.getByText(/no history or attachments/i)).toBeInTheDocument()
+      fireEvent.change(composer, { target: { value: 'How do clouds form?' } })
+      expect(screen.queryByRole('button', { name: /send only this message/i })).not.toBeInTheDocument()
+      check()
+      fireEvent.click(await send())
+      await waitFor(() => expect(store.chat.send).toHaveBeenCalledWith('How do clouds form?', {
+        provider: 'screened', integration: 'groq', model: 'exact', actorId: 'operator',
+      }))
+      expect(store.chat.send).toHaveBeenCalledTimes(1)
+      expect(store.goals.submit).not.toHaveBeenCalled()
+    } finally {
+      preview.mockRestore()
+    }
+  })
+
+  it('keeps workspace questions local and holds hosted selection without a model operator', () => {
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    const composer = screen.getByLabelText('Describe your goal')
+    fireEvent.change(composer, { target: { value: 'What are you working on?' } })
+    expect(screen.queryByRole('button', { name: 'Check hosted option' })).not.toBeInTheDocument()
+    fireEvent.change(composer, { target: { value: 'Why is the sky blue?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Check hosted option' }))
+    expect(screen.getByText(/select a local model operator/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled()
   })
 
   it('shows a saved reply and sends a contextual follow-up to that thread', async () => {
