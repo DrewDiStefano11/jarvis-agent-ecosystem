@@ -31,6 +31,9 @@ export function Library() {
   const { preview, refresh } = results
   useEffect(() => { void refresh() }, [refresh])
   const requestedPreviewsRef = useRef<Set<string>>(new Set())
+  // The guarded preview callback belongs to one reviewer discovery.
+  // An ignored callback from the old scope cannot consume the new read.
+  useEffect(() => { requestedPreviewsRef.current.clear() }, [preview])
 
   const [query, setQuery] = useState('')
   const [order, setOrder] = useState('newest')

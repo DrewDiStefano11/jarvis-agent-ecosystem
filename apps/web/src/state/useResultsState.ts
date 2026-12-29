@@ -26,6 +26,8 @@ export function useResultsState() {
   const [artifacts, setArtifacts] = useState<ReviewedArtifact[]>([])
   const [previews, setPreviews] = useState<Record<string, PlanningResult>>({})
   const [taskExecutions, setTaskExecutions] = useState<Record<string, ModelExecution[]>>({})
+  const [taskErrors, setTaskErrors] = useState<Record<string, string>>({})
+  const taskReads = useRef(new Map<string, symbol>())
   const [pending, setPending] = useState(restored)
   const captured = useRef(pending)
   const [receipt, setReceipt] = useState<ReviewReceipt | null>(null)
@@ -38,7 +40,7 @@ export function useResultsState() {
   const inflight = useRef(false)
   const generation = useRef(0)
 
-  const refresh = useCallback(async () => {
+  const discover = useCallback(async (denied?: { taskId: string; actorId: string }) => {
     const current = ++generation.current
     setLoading(true)
     setScope(null)
@@ -48,6 +50,8 @@ export function useResultsState() {
     setArtifacts([])
     setPreviews({})
     setTaskExecutions({})
+    taskReads.current.clear()
+    setTaskErrors({})
     try {
       const operator = await request<{ actorId: string } | null>('/api/results/operator')
       if (current !== generation.current) return
@@ -57,12 +61,17 @@ export function useResultsState() {
       const [reviews, library] = await Promise.all([request<ResultReviewItem[]>('/api/results/reviews', { headers }), request<ReviewedArtifact[]>('/api/results/artifacts', { headers })])
       if (current === generation.current) {
         if (!Array.isArray(reviews) || !Array.isArray(library)) throw new Error('Saved results are unavailable')
+        if (denied?.actorId === operator.actorId) {
+          setTaskErrors({ [denied.taskId]: 'Saved output is unavailable for this task.' })
+        }
         setActorId(operator.actorId); setItems(reviews); setArtifacts(library); setScope(current); setError('')
       }
     } catch (caught) {
       if (current === generation.current) { setActorId(null); setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
     } finally { if (current === generation.current) setLoading(false) }
   }, [])
+
+  const refresh = useCallback(() => discover(), [discover])
 
   const setup = useCallback(async () => {
     if (inflight.current) return
@@ -135,10 +144,28 @@ export function useResultsState() {
   }, [artifactText, scope])
   const loadTask = useCallback(async (taskId: string) => {
     if (!actorId || scope !== generation.current) return
+    const read = Symbol()
+    taskReads.current.set(taskId, read)
+    const current = () => scope === generation.current && taskReads.current.get(taskId) === read
+    setTaskExecutions(previous => ({ ...previous, [taskId]: [] }))
     try {
-      const executions = await request<ModelExecution[]>(`/api/results/tasks/${encodeURIComponent(taskId)}/executions`, { headers: { 'X-Jarvis-Actor-Id': actorId } })
-      if (scope === generation.current) setTaskExecutions(current => ({ ...current, [taskId]: executions }))
-    } catch (caught) { if (scope === generation.current) { setTaskExecutions(current => ({ ...current, [taskId]: [] })); setError(caught instanceof Error ? caught.message : 'Saved task output is unavailable') } }
-  }, [actorId, scope])
-  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
+      const executions = await request<ModelExecution[]>('/api/results/tasks/' + encodeURIComponent(taskId) + '/executions', { headers: { 'X-Jarvis-Actor-Id': actorId } })
+      if (!current()) return
+      if (!Array.isArray(executions)) throw new Error('Invalid saved output')
+      setTaskExecutions(previous => ({ ...previous, [taskId]: executions }))
+      setTaskErrors(previous => ({ ...previous, [taskId]: '' }))
+    } catch (caught) {
+      if (!current()) return
+      if (caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) {
+        // A denied task can also signal reviewer suspension. Drop the old
+        // generation and check both collections before displaying anything.
+        await discover({ taskId, actorId })
+      } else {
+        setTaskErrors(previous => ({ ...previous, [taskId]: 'Saved output is unavailable for this task.' }))
+      }
+    } finally {
+      if (current()) taskReads.current.delete(taskId)
+    }
+  }, [actorId, scope, discover])
+  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
 }

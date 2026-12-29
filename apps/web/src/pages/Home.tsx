@@ -147,18 +147,19 @@ export function Home() {
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
   const selectedId = goals.selected?.id
   const plannedTask = goals.selected?.planning ? goals.selected.taskId : undefined
+  const taskReadError = plannedTask ? results.taskErrors?.[plannedTask] : undefined
   const updatedAt = selectedTask?.updatedAt
 
   useEffect(() => {
-    if (plannedTask && results.actorId && !results.loading && results.loaded !== false) void loadTask(plannedTask)
-  }, [plannedTask, updatedAt, results.actorId, results.loading, results.loaded, loadTask])
+    if (plannedTask && !taskReadError && results.actorId && !results.loading && results.loaded !== false) void loadTask(plannedTask)
+  }, [plannedTask, taskReadError, updatedAt, results.actorId, results.loading, results.loaded, loadTask])
 
   useEffect(() => {
     if (plannedTask && selectedId) void inspect(selectedId)
   }, [plannedTask, selectedId, updatedAt, inspect])
 
   const admission = selectedId ? goals.planning.admissions[selectedId] : undefined
-  const execution = plannedTask && results.actorId && !results.loading && !results.error && results.loaded !== false ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
+  const execution = plannedTask && !taskReadError && results.actorId && !results.loading && !results.error && results.loaded !== false ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
   const linkedApprovals = selectedTask ? approvals.filter(item => item.taskId === selectedTask.id && item.status === 'pending') : []
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
@@ -907,7 +908,7 @@ export function Home() {
                           </button>
                         </section>
                       )}
-                      {results.error && <p role="alert">{results.error}{' '}<button type="button" className="link-button" disabled={results.loading} onClick={() => void refreshResults()}>Refresh results</button></p>}
+                      {(results.error || taskReadError) && <p role="alert">{results.error || taskReadError}{' '}<button type="button" className="link-button" disabled={results.loading} onClick={() => void refreshResults()}>Refresh results</button></p>}
                       {execution?.result && (
                         <>
                           <h3 style={{ margin: 0, fontSize: '0.96rem' }}>Saved planning output</h3>

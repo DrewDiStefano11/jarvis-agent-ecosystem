@@ -72,3 +72,15 @@ describe('Inbox decision triage workspace', () => {
     await waitFor(() => expect(decide).toHaveBeenCalledTimes(1))
   })
 })
+
+
+it.each([true, false])('offers reviewer setup only after confirmed absence (%s)', operatorMissing => {
+  vi.mocked(useAppStore).mockReturnValue({
+    results: { items: [], actorId: null, operatorMissing, busy: false, loading: false,
+      error: operatorMissing ? '' : 'Access denied', refresh: vi.fn(), setup: vi.fn() },
+    system: { emergencyStop: false }, tasks: [], approvals: [], agents: [], refresh: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><Inbox /></MemoryRouter>)
+  expect(Boolean(screen.queryByRole('button', { name: 'Enable local result review' }))).toBe(operatorMissing)
+  if (!operatorMissing) expect(screen.getByText('Access denied')).toBeVisible()
+})

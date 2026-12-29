@@ -309,7 +309,7 @@ export function Inbox() {
         {/* Right Review & Sticky Decision Studio */}
         <div className="inbox-detail-stage">
           {results.error && <p className="result-error" role="alert" style={{ margin: 0 }}>{results.error}</p>}
-          {!results.actorId && !results.loading && (
+          {results.operatorMissing && !results.loading && (
             <section className="reviewer-setup">
               <h2>Enable local result review</h2>
               <p>Create a dedicated local reviewer with permission to read and decide saved results. This grants no model, workspace or execution permission.</p>
