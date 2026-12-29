@@ -1,202 +1,64 @@
-# Production GitHub Integration Architecture & Standing Authorization Design Handoff
+# GitHub integration and standing authority
 
-- Date: 2026-12-27
-- Author: Gemini (Independent Research & Architecture Workstream)
-- Baseline `main`: `5a4dc8b7c8eea7d6ef04b9446356c0410b385e39`
-Related active PRs: PR #269 (`cursor/app-review-integration-d538`, Grok-owned), PR #267 (`codex/protected-worker-1227`, Codex-owned)
+Gemini research from 2026-12-27, reconciled with main `c48c9e14` and the December 29 candidates for [#269](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/269) and [#278](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/278). The status and signed review services below are separate follow-up work. This document records findings and proposed acceptance criteria. It grants no permission to change settings, exercise credentials, merge or install.
 
-This is a proposed architecture. Preserve existing protections and counted approvals until the exact implementation, enforcement evidence and owner acceptance are verified. A missing parameter alone never proves denial.
+## What can proceed
 
----
+Use the protected ordinary pull request process under [CONTRIBUTING](../../CONTRIBUTING.md). On December 29 the production main policy required a pull request, strict checks and resolved conversations, with a GitHub approval count of **zero**. The disposable main policy required **one**. A zero count does not waive repository review, independent assessment or owner acceptance. Leave both policies unchanged. The production policy does not establish autonomous integration authority.
 
-## 1. Executive Summary: Why Current Production Automatic Integration Remains Blocked
+Two observations limit what the current installation can prove.
 
-Even after PR #269 lands its canary destination-denial fallback, **two architectural blockers prevent unattended automatic integration (`IntegrationScope.automatic`) on `DrewDiStefano11/jarvis-agent-ecosystem`**:
+- The disposable reviewer App submitted an approval but did not satisfy the counted collaborator gate. The observed collaborator permission was `none`. GitHub describes [required reviews by users with write access](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-a-pull-request-before-merging). Treat the actual requirement, attribution and resulting rule evaluation as separate evidence. Do not grant review software source write access to make a count change.
+- The disposable non-main update rule was returned as `{"type":"update"}`. In a previous experiment REST omitted the parameter after writes of either value. A GraphQL result that stayed false across those writes cannot resolve that ambiguity. GitHub describes [restricting updates](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-updates) and [repository rule data](https://docs.github.com/en/rest/repos/rules). Neither a missing field nor the fact that the repository is not a fork proves enforcement. Do not invent a query parameter or generalize these observations to every repository.
 
-1. **Non-fork `update_allows_fetch_and_merge` omission permanently blocks production `seal_ruleset_readback` and `verify_rules`:**
-   - In GitHub's OpenAPI specification (`RepositoryRuleUpdate`) and backend implementation, `parameters.update_allows_fetch_and_merge` (*"Branch can pull changes from its upstream repository"*) controls fork-to-upstream synchronization (`POST /repos/{owner}/{repo}/merge-upstream`, UI *"Sync fork"*) and **applies exclusively to forked repositories (`repository.fork == true`)**.
-   - GitHub documents the update parameter as controlling upstream fetch and merge. In the December 27 canary (ruleset `30604568`), REST omitted the update parameters after explicit writes of both values, and GraphQL returned `false` for both. Current production readback also omits the parameter. Treat these as observations for the tested repositories and API responses.
-   - [PR #269](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/269) keeps counted approvals and adds a separate owner-accepted production denial proof. The candidate remains blocked on production enrollment while readback omits explicit `false` and cannot supply the evidence required by that proof. Check the live ruleset revision, including its version, inside the protected window.
+A merge queue would still need the approval, actor and destination protections. A shared owner account loses attribution. A workflow environment gate leaves ordinary Git ref updates outside that workflow. No paid review service or new owner-equivalent account is needed for this proposal.
 
-2. **Counted collaborator approvals (`required_approving_review_count >= 1`) require recurring human intervention by Drew on every routine PR:**
-   - `verify_main_rules` (`apps/api/app/routine_integration.py`) currently requires `required_approving_review_count >= 1` on `refs/heads/main`.
-   - The tested independent reviewer App (App `6200342`) returned collaborator permission `none`. Its `APPROVED` review did not satisfy the canary’s counted collaborator review requirement.
-   - Because Drew (`owner_id = 128870501`) is the sole human collaborator on `DrewDiStefano11/jarvis-agent-ecosystem`, keeping `required_approving_review_count >= 1` forces Drew to manually approve every routine PR — violating Requirement 8 (*"No recurring human approval for eligible routine changes"*).
-   - Conversely, setting `required_approving_review_count: 0` **without** restricting who may execute `PUT /repos/{owner}/{repo}/pulls/{number}/merge` on `main` is unsafe: once `jarvis/independent-review` and `jarvis/integration-authority` Check Runs succeed on `merge_commit_sha`, those Check Runs remain `"success"` on GitHub after JARVIS's 60-second RSA review receipt expires (or after local SQLite `POLICY_REVOKED` / emergency stop, or before `reconcile_independent_review_check` runs), which would allow another `contents: write` token (such as a standing draft publisher token) to merge the PR directly via GitHub's API.
+## Separate the callers
 
----
+The following table describes the maximum candidate installation scopes for one explicitly selected disposable repository. Every row includes Metadata read. Require distinct App, installation, slug, bot, signer and protected caller identities. Refuse suspended installations, unexpected selections, extra permissions, stale enrollment and ambiguous custody. Re-read the actual account before deciding whether an existing registration is usable. [GitHub documents permissions by endpoint](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps).
 
-## 2. Primary-Source Evaluation of Candidate GitHub Architectures
-
-All candidate GitHub mechanisms were evaluated against the eight mandatory properties:
-1. Genuine independent automated review
-2. Exact reviewer App identity verification
-3. Exact candidate and destination binding
-4. Required CI enforcement
-5. Review withdrawal and expiration enforcement
-6. Denial of unauthorized merges
-7. Protected integration
-8. No recurring human approval for eligible routine changes
-
-| Candidate Architecture | Supported on `DrewDiStefano11/jarvis-agent-ecosystem`? | Satisfies All 8 Properties + $0 Cost? | Primary Failure / Verdict |
+| Actor | Read | Write | Narrow each operation |
 | --- | --- | --- | --- |
-| **A. GitHub Merge Queue (`merge_queue` ruleset)** | **No** | No | Merge queues are restricted to **organization-owned** public repositories or GitHub Enterprise Cloud private org repositories; unavailable on user-owned repositories (`owner.type == "User"`). Does not resolve counted App approvals or non-fork `update` parameter omission. |
-| **B. Copilot Code Review Auto-Approval** (*Allow Copilot approvals to count toward merge requirements*) | Yes (paid plans only) | **No** | Requires paid GitHub Copilot plan + AI credits (violates `$0.00` usage mandate). Platform privilege is hardcoded exclusively to `copilot-pull-request-reviewer[bot]`, not self-hosted `ReviewerApp` (`6200342`), and cannot emit JARVIS's offline RSA `jarvis-review-v1` receipt. |
-| **C. Machine-User Collaborator Account (2nd human/bot GitHub user with write access)** | Yes | **No (degraded custody & recurring maintenance)** | User accounts cannot hold `checks: write` (only GitHub Apps can publish `integration_id`-pinned Check Runs) and require fine-grained PAT lifecycle renewal rather than 1-hour ephemeral RS256 installation tokens. |
-| **D. Custom Deployment Protection Rules (`deployment_protection_rule` webhook App on Actions Environments)** | Yes | **No** | Gates GitHub Actions workflow jobs targeting an Environment, **not** Git ref updates or `PUT /pulls/{number}/merge` calls by `contents: write` credentials. |
-| **E. Recommended: Layered Three-Ruleset + Attributed Production Destination-Denial Architecture (`L3R-APD`)** | Ruleset primitives documented | Proposed, pending protected canary and production evidence | Uses GitHub ruleset layering on `refs/heads/main` (empty-bypass policy ruleset + single-purpose `update` ruleset with `Integration` `bypass_mode: "pull_request"` only for the Integrator App) plus an attributed two-parent merge Rule-Suite denial on a non-`main` probe ref in the **production** repository bound to the live ruleset revision and exact candidate. |
+| Draft publisher | Metadata | Contents, pull requests | One exact source branch and draft operation under current native approval. No settings access. |
+| Independent reviewer | Contents, commit statuses | Pull requests, checks | Review delivery gets pull requests write and checks read. Publishing its check gets checks write and pull requests read. Keep those passes separate. |
+| Governance verifier | Contents, pull requests, Actions | Checks | Only the enrolled governance context on the tested merge candidate. |
+| Integrator | Actions, checks, commit statuses | Contents, pull requests | Readiness gets contents read and pull requests write. A later merge grant requests only contents write. |
+| Status observer | Contents, pull requests, checks, commit statuses, Actions | None | Use statuses for draft readback and Actions for release readback. Keep the unused permission out of each grant. |
 
-### Authoritative Primary Sources
+The worker receives no App key, installation token or generic signing channel. A separate protected reader verifies current settings, bypass lists and history. A status token cannot stand in for that reader. Enrollment observation asks only for Contents read. Confirm the selected repository, installation and bot, then require a confirmed token deletion. Preserve a durable hold across restart on uncertain issuance or deletion. A successful observation proves neither a write nor an operational launch.
 
-- **Rulesets & `Restrict updates` (`update` rule):** [Available rules for rulesets — GitHub Docs](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
-- **REST OpenAPI `RepositoryRuleUpdate` & `update_allows_fetch_and_merge`:** [REST API endpoints for rules — GitHub Docs](https://docs.github.com/en/rest/repos/rules) and [Terraform `github_repository_ruleset` specification](https://registry.terraform.io/providers/integrations/github/latest/docs/resources/repository_ruleset#update_allows_fetch_and_merge-1) (*"Branch can pull changes from its upstream repository. This is only applicable to forked repositories."*)
-- **Upstream fork sync (`merge-upstream` unavailable on non-forks):** [Sync a fork branch with the upstream repository (`POST /repos/{owner}/{repo}/merge-upstream`) — GitHub Docs](https://docs.github.com/en/rest/branches/branches#sync-a-fork-branch-with-the-upstream-repository)
-- **Rule layering & intersection of bypass lists:** [About rulesets: Rule layering — GitHub Docs](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets#about-rule-layering) (*"If multiple rulesets target the same branch... the most restrictive version of the rule applies"*; an actor must hold bypass permission on every blocking ruleset)
-- **Pull-request-only bypass (`bypass_mode: "pull_request"`):** [Creating rulesets for a repository: Granting bypass permissions — GitHub Docs](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository#granting-bypass-permissions-for-your-branch-or-tag-ruleset)
-- **Required status checks on head SHA vs. test merge SHA (`refs/pull/{n}/merge`):** [Troubleshooting required status checks — GitHub Docs](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) (*"Test merge commit has a status: The test merge commit must pass. Test merge commit has no status: The head commit must pass."*)
-- **Merge queue organization-only restriction:** [Managing a merge queue — GitHub Docs](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-a-merge-queue/managing-a-merge-queue)
-- **Copilot Code Review counted approval plan & billing requirements:** [Configuring automatic code review by Copilot — GitHub Docs](https://docs.github.com/en/copilot/using-github-copilot/code-review/configuring-automatic-code-review-by-copilot)
-- **GitHub App installation token permissions (`checks: write`, `contents: write`, `pull_requests: write`):** [Permissions required for GitHub Apps — GitHub Docs](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps)
+A short-lived Contents write token is technically capable of more than one intended operation. Logical role names and narrower token lifetimes cannot enforce the destination. Prove the server controls below before trusting the split.
 
----
+## Layered three-ruleset design with attributed production destination denial (L3R-APD)
 
-## 3. Proposed Architecture (`L3R-APD`)
+Use a separately authorized disposable test first. Follow [GitHub's rule layering model](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets#about-rule-layering) and examine every effective source, including inherited rules.
 
-The rulesets below are a design proposal. Keep counted approvals and automatic integration disabled during evaluation. Before relying on the actor gate, capture protected canary evidence that only the intended Integrator App can merge a compliant candidate and that other actors are denied even with green checks. Repeat the required readbacks and obtain the exact production evidence before enrollment.
+1. **Main policy** applies strict, source-pinned Actions jobs, both independent App contexts, stale review dismissal, thread resolution, merge commits only, deletion and force-push protection. No actor bypasses it. Bind the candidate to repository, PR, base, head, preview commit, exact tree and workflow attempt. Recheck the [test merge and head status requirements](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+2. **Main actor restriction** targets only `refs/heads/main` with a single update rule. Its sole exception is the pinned integrator App in [pull-request-only mode](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository#granting-bypass-permissions-for-your-branch-or-tag-ruleset). Refuse an owner exception, broad bypass or extra rule. The #269 collector accepts this update rule only for the explicitly pinned source. Ordinary callers still refuse an unconfirmed additional rule.
+3. **Other destinations** cover all branches except literal `refs/heads/main`. Keep the integrator, reviewer and governance App out of bypass lists. Do not install a publisher bypass by default. Separately test branch creation, revision, ordinary maintenance and the absence of a path to merge into an alternate destination. If revisions are blocked, report the conflict and preserve protection.
 
-### 3.1 Four Separated GitHub App / Credential Principals
+The #269 verifier requires a counted review by default. Its alternative for a count of zero requires both the review App and main actor gate, merge-only methods and the exact update source alongside the other checks. The verifier still requires an independent, current signed approval. This alternative is disabled until certified and accepted. A green GitHub check can remain visible after a local withdrawal.
 
-To ensure no automated process ever shares `User(owner_id)` identity or merge capability:
+## What would constitute proof
 
-| Role | Principal Type | Required Repository Permissions | May Merge to `main`? | May Push `codex/jarvis-*`? |
-| --- | --- | --- | --- | --- |
-| **Publisher** (`Jarvis/GitHub/standing-draft`) | Dedicated GitHub App (recommended over owner PAT so `owner_id not in publisher_ids`) | `contents: write`, `pull_requests: write` (`metadata: read`) | **Denied server-side** by Ruleset B (`update` on `main`) | Yes (listed in Ruleset C `destination_bypass_app_ids`) |
-| **Independent Reviewer** (App `6200342`) | GitHub App + offline RSA receipt signer | `pull_requests: write`, `checks: write`, `contents: read` | **Denied** (no `contents: write` + blocked by Ruleset B) | No |
-| **Governance Verifier** (App `6366293`) | GitHub App | `checks: write`, `contents: read`, `pull_requests: read`, `actions: read` | **Denied** (no `contents: write` + blocked by Ruleset B) | No |
-| **Routine Integrator** (App `6366235`) | GitHub App (mints read/PR-ready token first; mints `contents: write` token only after SQLite `MERGE_CLAIM`) | `contents: write`, `pull_requests: write`, `actions: read`, `checks: read` | **Yes — sole PR-merge actor on `main`**, still bound by Ruleset A (`bypass_actors: []`) | **Denied server-side** by Ruleset C (`update` on `~ALL` except `main`) |
-| **Rules Verifier** | Read-only settings reader + offline Ed25519 key (`rules_verifier_key`) | `administration: read` (to read ruleset `bypass_actors` and `/rulesets/rule-suites/{id}`) | **Denied** (read-only) | No |
+1. Capture protected settings and matching public readback before and after the operation. Pin repository and actor IDs, all effective sources, conditions, parameters, bypasses, current revision and latest history ID. Match history to its full detail. Keep the current update time and history creation time separate. A null timestamp in the nested historical state supplies neither. Omission of private bypass data on an anonymous read is inconclusive.
+2. Require signed evidence from a reviewer independent of development and publication. Match its approval ID, submission, installation, author, source, scope and exact head. Validate every page and newest state. Withdraw invalid checks and refuse missing, dismissed, replaced or expired proofs. Recheck the original 60-second review and rules evidence, underlying validation deadlines and any owner decision after blocking reads, immediately before issuance and again before sending. Do not extend an earlier decision with a later proof.
+3. Use a fresh authorized fixture. Prove missing CI, missing required review, wrong source, wrong head, revised head, pending checks, expired review, withdrawal, high risk and revoked operation each prevent progress. For an actor test, the non-integrator must be denied by the actor rule alone with all other requirements satisfied. Record the [actual rule suite](https://docs.github.com/en/rest/repos/rule-suites#get-a-repository-rule-suite), offending rule ID, precise failure, actor and ref. A generic rejection or combined failures cannot establish this result.
+4. Separately witness a real PR merge request against a non-main destination. Bind the exact method and endpoint, response, authenticated actor, PR, requested head, before and after refs, two-parent candidate, base, tree, suite and ruleset version. Require unchanged refs and the exact update denial. A direct ref update, even of that same commit, cannot prove which operation was attempted. Preserve the old canary evidence and branches.
+5. The optional disposable-only method check requires merge commits at repository level, no squash, rebase, auto-merge or branch deletion, and a rebase-only PR rule on the alternate destinations in addition to the update fence. The ordinary merge request must show both relevant failures. This supplemental experiment cannot establish an isolated actor denial or replace the destination proof. Changing repository methods affects other PRs.
+6. Prove the integrator alone can merge the exact eligible candidate under intact controls. Verify the final two parents, tree, merger, destination and successful push workflow. A lost response requires readback before any further action. Record branch movement separately from release approval.
+7. For production, require the production repository's own signed, current settings and independently attributed denial plus exact owner acceptance. The implementation distinguishes an explicit false from a missing field under this separate proof path. A canary certificate cannot substitute for production evidence. Hold if any evidence cannot be obtained or verified.
 
-### 3.2 Three Layered Active Branch Rulesets
+## Recurring decisions
 
-#### Ruleset A — `main-policy-gate`
-- **Target:** `branch`, `enforcement: "active"`, `conditions: {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}`
-- **Bypass list:** **`[]` (STRICTLY EMPTY — zero bypass actors, including Integrator and Owner)**
-- **Rules:**
-  1. `deletion`
-  2. `non_fast_forward`
-  3. `pull_request`:
-     - `required_approving_review_count: 0` *(permitted in JARVIS verifier **only** when Ruleset B + `review_app_id` + `governance_app_id` are active and verified; JARVIS's internal `RepositoryTarget.minimum_approvals = 1` remains enforced via `ReviewerApp.confirms()`!)*
-     - `dismiss_stale_reviews_on_push: true`
-     - `required_review_thread_resolution: true`
-     - `allowed_merge_methods: ["merge"]` *(prevents squash/rebase from altering the verified two-parent `merge_commit` tree)*
-  4. `required_status_checks`:
-     - `strict_required_status_checks_policy: true`
-     - All 11 `CI_JOBS` pinned to `integration_id: 15368` (GitHub Actions)
-     - `jarvis/independent-review` pinned to `integration_id: <review_app_id>` (`6200342`)
-     - `jarvis/integration-authority` pinned to `integration_id: <governance_app_id>` (`6366293`)
+| Boundary | What the operator can delegate | When to stop |
+| --- | --- | --- |
+| Provider and model | A time-bounded grant for a current approved profile, role, context and capacity | Credential, account, suite, digest, data scope, cost or policy changes |
+| Scheduled planning | Admission of eligible work under an enabled current schedule and scoped task rights | Missing authority, occupied slot, stale source, denied task or duplicate selection |
+| Reviewed child | Exact independently reviewed proposal, allowed risk and current repository base | Missing reviewer, high priority, prohibited paths or stale parent evidence |
+| Native execution | Installed worker, separate sponsor, finite grant renewals and independent containment | Lost lease, expired grant, changed source, emergency stop or unsupported validation |
+| Publication | A separately approved, verified journal and isolated publisher | The supervisor's verification-only worker refuses draft scope. No issuer is installed by these PRs. |
+| Review and integration | Proven routine policy and independently verified actors | Higher-risk changes require the applicable exact decision. Ordinary protected PR handoff remains available. |
+| Release | A qualified rollout with its own approval, exact artifact and rollback evidence | Merge alone cannot install software or change trust. |
 
-#### Ruleset B — `main-merge-actor-gate`
-- **Target:** `branch`, `enforcement: "active"`, `conditions: {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}`
-- **Rules:** **Exactly `[ {"type": "update"} ]`** (no other rules)
-- **Bypass list:**
-  - `[{"actor_type": "Integration", "actor_id": <integrator_app_id>, "bypass_mode": "pull_request"}]`
-  - No owner bypass. Owner acceptance records a decision on a specific candidate. Only the integrator may send a merge after rechecking live authority. If the installed integrator cannot process that decision, keep the change blocked.
-
-#### Ruleset C — `non-main-destination-fence`
-- **Target:** `branch`, `enforcement: "active"`, `conditions: {"ref_name": {"include": ["~ALL"], "exclude": ["refs/heads/main"]}}`
-- **Rules:** `[ {"type": "update"} ]`
-- **Bypass list:** Publisher App(s) in `destination_bypass_app_ids`, with **Integrator App (`pins.app_id`), Reviewer App (`pins.review_app_id`), and Governance App (`pins.governance_app_id`) strictly absent**.
-
-### 3.3 Proposed Controls for Check Freshness and Destination Verification
-
-1. **Closing the 60-second RSA proof expiry / withdrawal window without human counted reviews:**
-   - When `required_approving_review_count == 0` on Ruleset A, GitHub evaluates `jarvis/independent-review` and `jarvis/integration-authority` on `pr.merge_commit_sha`.
-   - Because Ruleset B enforces `{"type": "update"}` on `refs/heads/main` and grants `bypass_mode: "pull_request"` **only** to the Integrator App (`6366235`), **every other credential (including the Publisher App) receives a server-side GitHub ruleset denial if it attempts `PUT /pulls/{n}/merge`**, even while both Check Runs remain green!
-   - The sole permitted caller (`ProtectedIntegration`) executes `before_send()` immediately prior to `PUT /pulls/{n}/merge` (`apps/api/app/routine_integration.py`), re-verifying:
-     - `ReviewerApp.confirms()` (60-second RSA timestamp `0 <= time.time() - issued <= 60`, exact `base`, `head`, `pr`, `review_id`, and `APPROVED` state not superseded by `CHANGES_REQUESTED` or `DISMISSED`),
-     - `authorized()` (local SQLite `POLICY_REVOKED` absent, emergency stop off, live installation guard valid, 1-hour validation receipts unexpired), and
-     - `self.strict()` (60-second signed `RulesetReadback` matching live rulesets A, B, and C).
-   - Meanwhile, `reconcile_independent_review_check` flips withdrawn/superseded `jarvis/independent-review` Check Runs to `conclusion: "failure"`, enforcing dual defense-in-depth at both GitHub Ruleset A and the protected integrator.
-
-2. **Certifying production Ruleset C without interpreting omitted `update_allows_fetch_and_merge`:**
-   - Never infer `false` from REST omission and never assume canary enforcement proves production enforcement.
-   - Instead, require **both**:
-     1. **Authenticated non-fork verification (`reader.repository()`):** `repo["id"] == target.repository_id`, `repo["fork"] is False`, `"parent" not in repo`, and `"source" not in repo`. (If `repo["fork"] is True`, continue to require explicit REST `parameters == {"update_allows_fetch_and_merge": False}` and fail closed on omission.)
-     2. **Attributed Production Rule-Suite Merge Denial (`ProductionDestinationProof`) bound to ruleset immutability:**
-        - One-time during production ruleset enrollment (and after any edit to Ruleset C), run one denied PR-merge probe using the production Integrator App (`pins.bot_id`) against a dedicated non-`main` probe PR targeting `refs/heads/jarvis/destination-fence-probe` (a branch with no other matching rulesets).
-        - Require a denial attributed to production Ruleset C (`pins.destination_ruleset_id`), unchanged refs, and a corresponding numeric Rule-Suite evaluation on the **production repository** (`GET /repos/{owner}/{repo}/rulesets/rule-suites/{denial_id}`).
-        - `seal_ruleset_readback` and `verify_rules` verify:
-          - `denial["repository_id"] == reader.target.repository_id` (production repo ID, not canary),
-          - `denial["actor_id"] == pins.bot_id`,
-          - `denial["ref"] == proof.denied_destination != "refs/heads/main"`,
-          - `denial["before_sha"] == proof.before_sha` and live branch `proof.denied_destination` still equals `proof.before_sha`,
-          - `denial["after_sha"]` resolves to the exact two-parent candidate. The [Rule Suite](https://docs.github.com/en/rest/repos/rule-suites#get-a-repository-rule-suite) records candidate and rule evaluation details. A denied direct ref update can produce the same actor, ref, ancestry and rule result.
-          - Independently authenticate evidence of the exact PR merge API request and its denial. Bind that evidence to the repository, PR, actor, ref, candidate and the corresponding rule suite. Keep production enrollment blocked if the suite cannot be tied to that specific request. An operator signature over the suite and candidate fields alone cannot establish the endpoint used.
-          - `rule_evaluations` contains `rule_source.id == pins.destination_ruleset_id`, `rule_type == "update"`, `enforcement == "active"`, `result == "fail"`, and
-          - **Revision binding:** Use GitHub’s denial timestamp and require it to follow the live ruleset revision. Preserve #269’s full ID, timestamp and version checks and the owner signature over the exact production proof. A missing, different or ambiguous required revision field blocks enrollment pending fresh evidence.
-
----
-
-## 4. Crucial Repository Compatibility Catch: `collector.py` & `RoutineIntegrator`
-
-During codebase audit against `L3R-APD`, three exact code paths were identified that **must** be updated together when Grok implements `L3R-APD` after PR #269:
-
-1. **`apps/api/app/github_publication/collector.py:75-78` (`required_policy`):**
-   - Today:
-     ```python
-     elif kind in {"deletion", "creation", "non_fast_forward"}:
-         continue
-     else:
-         blockers.append("additional_repository_rule_unconfirmed:" + kind)
-     ```
-   - Adding Ruleset B (`{"type": "update"}` on `refs/heads/main`) causes `GET /repos/{owner}/{repo}/rules/branches/main` (`reader.rules()`) to include `{"type": "update", "ruleset_id": pins.main_actor_ruleset_id}`.
-   - `required_policy()` will emit `"additional_repository_rule_unconfirmed:update"`, causing `RoutineIntegrator._advance -> gates()` to raise `ROUTINE_PR_NOT_READY`!
-   - **Required adjustment:** Keep `collector.py` fail-closed by default for unpinned callers! In `RoutineIntegrator._advance -> gates()`, **only** when `scope.automatic` has `main_actor_ruleset_id` and every `rule["type"] == "update"` in `reader.rules()` has `rule["ruleset_id"] == scope.automatic.main_actor_ruleset_id` (already verified by `self.strict()`), strip `"additional_repository_rule_unconfirmed:update"` from `observed.policy_blockers` before calling `assess(observed)`. Any unpinned `update` ruleset on `main` continues to block!
-
-2. **`apps/api/app/routine_merge_authority.py` (`verify_rules` bypass check on `sources`):**
-   - Today `verify_rules` asserts `if identifier in sources: _require(snapshot["bypass_actors"] == [])` for **every** ruleset matching `main`.
-   - **Required adjustment:** Partition `sources` on `main` into:
-     - Policy rulesets (`sources - {pins.main_actor_ruleset_id}`): must be non-empty and every one must still have `snapshot["bypass_actors"] == []`.
-     - Pinned `pins.main_actor_ruleset_id` (when configured): must have `conditions == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}`, `rules` containing **only** `[{"type": "update"}]` (no parameters on non-fork; explicit `update_allows_fetch_and_merge: False` on fork), and `bypass_actors` equal strictly to `[{"actor_type": "Integration", "actor_id": pins.app_id, "bypass_mode": "pull_request"}]`. Reject all additional actors.
-
-3. **`apps/api/app/routine_integration.py` (`verify_main_rules`):**
-   - Keep `required_approving_review_count >= 1` mandatory whenever `review_app_id is None` or `main_actor_ruleset_id is None`.
-   - Permit `required_approving_review_count == 0` **only** when `review_app_id is not None`, `governance_app_id is not None`, `main_actor_ruleset_id is not None`, `dismiss_stale_reviews_on_push is True`, `required_review_thread_resolution is True`, and `allowed_merge_methods == ["merge"]`.
-   - Keep `RepositoryTarget.minimum_approvals = 1` unchanged so `collect()` + `assess()` + `confirmed_reviews()` still require an RSA-verified `ReviewerApp` `APPROVED` review on `head_sha`.
-
-### Proposed Contract Additions
-
-Extend the existing `MergeAppPins` only for the pinned main actor ruleset and any separately approved owner PR lane. Preserve the existing counted-review encoding when these fields are unset. Reuse #269’s `ProductionDestinationProof` and detached owner acceptance with exact repository, ruleset revision, candidate, and denial bindings.
-
-### Required Regression Tests for `L3R-APD` Follow-Up PR
-
-1. Reject `required_approving_review_count == 0` if any of `review_app_id`, `governance_app_id`, `main_actor_ruleset_id`, or `allowed_merge_methods == ["merge"]` is missing.
-2. Reject `main_actor_ruleset_id` if `bypass_mode` is `"always"` or `"exempt"` or if any extra rule or actor is present, including an owner.
-3. Reject `additional_repository_rule_unconfirmed:update` when an unpinned `update` ruleset targets `main`, and accept when the sole `update` rule on `main` comes from `pins.main_actor_ruleset_id`.
-4. Reject `ProductionDestinationProof` if `repository["fork"] is True` without explicit REST `false`, if `denial["repository_id"] != target.repository_id`, if `after_sha` is not a two-parent merge commit `[before_sha, probe_head_sha]`, if the probe ref moved, or if the denial did not postdate the live ruleset revision, a required revision field is missing or different, or owner acceptance fails verification.
-5. Reject a direct-ref-update denial of the identical two-parent commit when no authenticated evidence of the exact PR merge request is present.
-6. Prove end-to-end routine low-risk `advance()` succeeds with `required_approving_review_count == 0` + RSA-confirmed `ReviewerApp` approval + passing `jarvis/independent-review` + passing `jarvis/integration-authority` + 11 passing Actions jobs, while expired 60s RSA proof or dismissed review still halts `before_send()` before `PUT /pulls/{n}/merge`.
-
----
-
-## 5. Priority 5 Audit: Standing Authorization & Eliminating Unnecessary Recurring Owner Interaction
-
-Drew is the sole human owner. Below is the complete audit of every authorization checkpoint across the autonomous lifecycle, distinguishing **one-time / high-risk owner gates** (preserve) from **avoidable recurring human loops** (eliminate via supported standing mechanisms):
-
-| Lifecycle Checkpoint | Current Behavior on `main` (+ #267 / #269) | Cause of Owner Interaction | Supported Unattended Resolution (Preserving Least Privilege) |
-| --- | --- | --- | --- |
-| **1. Provider & model activation** | One-time DPAPI key save, nonbillable evidence, Groq acceptance / 6-case native qualification; 30-day local profile freshness (`PROFILE_MAX_AGE = 30d`). | Legitimate zero-cost & model-drift safeguard; Groq receipts renew automatically on expiry/429 (`4fb27f4a`). | **Keep 30-day qualification TTL**; run scheduled read-only reminder diagnostics 5 days before `valid_until` / `PROFILE_MAX_AGE` so Drew only re-confirms monthly or when model digests change. |
-| **2. Scheduled discovery & planning** | `ImprovementScheduler` -> `queue_scheduled_planning` -> `AutonomousWorkerService` pauses at `model_result_review_required`. | Legitimate separation between planner output and code mutation. | Provision the existing distinct **`local-result-reviewer`** RBAC agent + automated host review worker (see §5.1 below) for low-risk routine items; escalate medium/high-risk plans to Drew's Inbox. |
-| **3. Child task admission (`accept_review`)** | `operating_standing.accept_review(auth, task_id, signature)` requires an Ed25519 detached signature from `standing.reviewer_public_key` (`L4` in Dec 27 audit). | **Missing host producer process** (repository deliberately excludes signing keys from the API/worker). | **Host-side automated reviewer daemon** running under a separate Windows local account holding the `reviewer_public_key` private key: polls paused low-risk scheduled planning runs, runs deterministic + independent qualified reviewer model checks, records `ResultReviewRow` as `local-result-reviewer`, signs `review_message(...)`, and invokes `accept_review`. Zero recurring Drew action for low-risk items; high/critical priority or hard-gate items already fail closed in `review_message()` (`operating_standing.py:39-46`)! |
-| **4. Worker installation & sponsor checks** | Failed on stock supervisor (`L2`, `L3`). | Implementation gap in stock supervisor launch/IPC. | **Owned by Codex PR #267** (`InstalledWorker` pipe + `standing_sponsor` check without operator credentials in worker). |
-| **5. Standing operating policy & runtime grant renewal** | `operating_standing.issue` issues 1-hour task policy (`decision_lifetime_seconds=300`); `operating_installation` attests installed artifacts via `readback-installed.ps1`; worker renews live grant within policy window (`PR #257`). | Already automated once `python -I -m app.operating_installation` runs as its separate Windows scheduled task! | **No recurring owner interaction** once Codex registers the `operating_installation` task under its separate verifier SID. |
-| **6. Draft PR publication** | Refused by supervisor worker launcher in #267 to preserve credential separation; runs via dedicated `InstalledWorker` publisher pass with `Jarvis/GitHub/standing-draft`. | Intentional credential custody separation. | Keep App publication blocked until the publisher can mint short-lived installation tokens and verify the pinned installation, repository and App identity for both Git and API operations. The current static credential broker and `/user` checks cannot establish that identity. |
-| **7. GitHub PR review & merge (`integrate_once`)** | Blocked by GitHub counted human approval (`required_approving_review_count >= 1`) and non-fork `update_allows_fetch_and_merge` REST omission. | **Platform limitation + verifier omission requirement.** | Adopt **`L3R-APD`** (§3–§4 above): Reviewer App `6200342` + Governance App `6366293` + Integrator App `6366235` with ephemeral RS256 installation tokens. Would remove recurring human approvals and PAT rotations after a verified rollout for low-risk routine paths (`scope.allowed_paths`), while holding `Risk.MODERATE` and `Risk.HIGH` for Drew's explicit `OwnerAcceptance` (`prepare_owner_check`). |
-| **8. Application rollout (`rollout_once`)** | `WindowsRollout.advance` verifies two-parent merge, merged `main` CI, backup, settlement guard, and startup measurement (`startup_digest`). | Only compatible low-risk releases qualify after live checks. | Python and TypeScript logic is at least moderate risk even in allowed paths. Ordinary documentation or catalog label edits may qualify after classification. Keep dependency, wrapper, migration and Hyper-V changes under explicit owner review. |
-
-### 5.1 Unavoidable One-Time Owner Enrollments (Exact Scope Summary)
-
-Drew only needs to perform **one-time** setup (and rare high-risk approvals):
-1. **GitHub Rulesets & App Installations (One-Time):** Install dedicated Publisher, Reviewer (`6200342`), Governance (`6366293`), Integrator (`6366235`), and read-only Rules Verifier Apps; configure Rulesets A, B, and C; authorize the one-time disposable canary certification and one-time production non-`main` destination denial probe.
-2. **Windows Service / Task Principals (One-Time, Codex Host Scope):** Separate local Windows accounts/tasks for (a) Supervisor + Installed Worker, (b) `operating_installation` artifact verifier, (c) Independent Reviewer signer (`local-result-reviewer` + `ReviewerApp` proof producer), (d) Standing Draft Publisher, and (e) Integrator / Service-Owner Rollout (`routine_host`).
-3. **High-Risk / Trust-Boundary Changes (Event-Driven Only):** Any PR outside `scope.allowed_paths` or classified `Risk.MODERATE` / `Risk.HIGH` automatically holds for Drew's cryptographic `OwnerAcceptance` (1-hour expiry, single exact `GovernanceSubject` tree/parents).
+See [routine operation](../routine-operation.md), [worker launch](../protected-worker-launch.md) and [operating acceptance](../operating-release-acceptance.md). Setting up roles once does not remove time limits, cancellation, independent evidence or future approval for authority changes.

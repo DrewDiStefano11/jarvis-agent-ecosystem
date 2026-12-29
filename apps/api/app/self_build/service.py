@@ -13,6 +13,7 @@ from app.models.self_build import (
     WorkspaceApproval,
     WorkspacePlan,
 )
+from app.operating_cancellation import guard_commit
 from app.self_build.policy import RepositoryPolicies, digest
 from app.self_build.repository import ACTIVE_RUNTIME_STATES, WorkspaceRepository
 
@@ -252,10 +253,20 @@ class WorkspaceService:
                     "The generated namespace already belongs to another reservation.",
                     409,
                 )
+            policy_json = (
+                self.policies.get(plan.repository_id).model_dump() if row is None else None
+            )
+            if policy_json is not None and digest(policy_json) != plan.policy_digest:
+                raise DomainError("SELF_BUILD_PLAN_CHANGED", "The workspace policy changed.", 409)
             if policy_authorization and request.runtime_grant_id is not None:
                 self.app.state.operating_runtime_grants.require(
                     session, actor, request, request.runtime_grant_id, "workspace.reserve"
                 )
+                # The last independent challenge can span an executor grant or lease expiry.
+                self._authorize_workspace_effect(actor, run.task_id, session)
+                now = datetime.now(UTC)
+                self._reservation_owner(request, plan, run, session, now)
+                guard_commit(session)
             if row is not None:
                 existing = self.repository.contract(row)
                 if existing.plan != plan or row.state != "reserved":
@@ -277,7 +288,7 @@ class WorkspaceService:
                 repository_id=plan.repository_id,
                 repository_identity=plan.repository_identity,
                 policy_digest=plan.policy_digest,
-                policy_json=self.policies.get(plan.repository_id).model_dump(),
+                policy_json=policy_json,
                 runtime_run_id=plan.runtime_run_id,
                 task_id=plan.task_id,
                 actor_id=actor.actor_id,

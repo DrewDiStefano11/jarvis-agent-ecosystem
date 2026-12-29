@@ -14,6 +14,63 @@ import uvicorn
 
 from app.runtime_supervisor.remote_listener import ListenerSurface, RemoteListener
 
+if sys.platform == "win32":
+    import _overlapped
+    import socket
+    import struct
+    from asyncio.windows_events import IocpProactor
+
+    class _ApiProactor(IocpProactor):
+        """Keep a failed pending client separate from the supervising listener."""
+
+        def accept(self, listener):
+            return asyncio.get_running_loop().create_task(self._accept_client(listener))
+
+        async def _accept_client(self, listener):
+            # CPython 3.12 closes the listener on any failed accept (gh-93821).
+            # Own just this IOCP operation so cancellation and a queued disconnect
+            # both release the unaccepted socket, with no detached helper task.
+            self._register_with_iocp(listener)
+            while True:
+                client = self._get_accept_socket(listener.family)
+                try:
+                    operation = _overlapped.Overlapped(0)
+                    operation.AcceptEx(listener.fileno(), client.fileno())
+                    await self._register(operation, listener, _accept_result)
+                    client.setsockopt(
+                        socket.SOL_SOCKET,
+                        _overlapped.SO_UPDATE_ACCEPT_CONTEXT,
+                        struct.pack("@P", listener.fileno()),
+                    )
+                    client.settimeout(listener.gettimeout())
+                    return client, client.getpeername()
+                except OSError as error:
+                    client.close()
+                    if (
+                        getattr(error, "winerror", None) != _overlapped.ERROR_NETNAME_DELETED
+                        or listener.fileno() < 0
+                    ):
+                        raise
+                    # An already completed AcceptEx can fail synchronously. Yield
+                    # before rearming so shutdown and other listeners can run.
+                    await asyncio.sleep(0)
+                except BaseException:
+                    client.close()
+                    raise
+
+    def _accept_result(_bytes, _key, operation):
+        operation.getresult()
+
+    def _api_loop():
+        return asyncio.ProactorEventLoop(_ApiProactor())
+
+
+def _run_api(coro):
+    if sys.platform != "win32":
+        return asyncio.run(coro)
+    with asyncio.Runner(loop_factory=_api_loop) as runner:
+        return runner.run(coro)
+
 
 class _OwnedServer(uvicorn.Server):
     @contextlib.contextmanager
@@ -81,7 +138,7 @@ def _run_shared(host: str, port: int, listener: RemoteListener) -> None:
             value = getattr(signal, name, None)
             if value is not None:
                 registrations[value] = signal.signal(value, stop)
-        asyncio.run(_serve_shared(app, servers))
+        _run_api(_serve_shared(app, servers))
     finally:
         for value, previous in registrations.items():
             signal.signal(value, previous)
@@ -120,7 +177,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     server = uvicorn.Server(uvicorn.Config("app.main:app", host=args.host, port=args.port))
     registration = _install_break_handler(server)
     try:
-        server.run()
+        if sys.platform == "win32":
+            _run_api(server.serve())
+        else:
+            server.run()
     finally:
         _restore_break_handler(registration)
     return 0

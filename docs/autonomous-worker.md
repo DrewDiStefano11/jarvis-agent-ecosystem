@@ -1,5 +1,7 @@
 # Local autonomous planning/review worker
 
+Standing development renews the task lease and then the exact runtime grant in separate transactions. They share a finite retry budget for SQLite writer contention at transaction entry. An expired grant, an uncertain commit, or a failure after entry cannot trigger a replay through this path. Inspect the durable lease and grant history before recovery.
+
 ## Current provider and concurrency support
 
 The local-only behavior described below remains available with Ollama and loopback

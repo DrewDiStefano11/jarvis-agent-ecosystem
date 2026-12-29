@@ -186,7 +186,11 @@ class AutonomousWorkerService:
         try:
             self._recover_cancelled_before_dispatch(actor, task_id)
             if self.development_executor is not None and task_id is None:
+                from app.development_agent.execution import REVIEW_HANDOFF_CONFIRMED
+
                 development = await self.development_executor.run_once(worker_id, actor)
+                if development is REVIEW_HANDOFF_CONFIRMED:
+                    return None
                 if development is not None:
                     return development
             if self.tool_executor is not None and task_id is None:
