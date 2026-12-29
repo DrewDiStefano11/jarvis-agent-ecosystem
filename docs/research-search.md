@@ -57,3 +57,6 @@ with bounded public discovery, durable approved intents and pinned evaluation.
 See [native public repository metadata research](research-retrieval.md#native-public-repository-metadata-research)
 for its distinct disabled-by-default authority and acceptance limits. The general
 `SearchProvider` protocol still does not authorize arbitrary providers or queries.
+
+See [the public research adapter and activation boundaries](public-research-adapters.md)
+for the fixed-loopback SearXNG adapter, provider comparison and pending native binding.

@@ -233,3 +233,6 @@ workspace. The endpoint makes no GitHub requests and writes no files into the
 development workspace. The protected source-plan workflow still controls any
 adaptation, validation or publication. Full repository cloning, automatic ZIP
 extraction and starting imported programs remain outside this operation.
+
+See [public research adapters](public-research-adapters.md#implemented-contracts)
+for bounded orchestration over an injected pinned transport and extraction from verified receipts.
