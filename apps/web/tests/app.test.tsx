@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { BrowserRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import App from '../src/App'
-import { AppStoreProvider } from '../src/state/AppStore'
+import { AppStoreProvider, useAppStore } from '../src/state/AppStore'
 import type { Approval, Task } from '../src/types/contracts'
 import officeCatalog from '../../api/app/office/catalog.json'
 
@@ -346,4 +346,31 @@ test('lost reset acknowledgement latches shared reconciliation across navigation
  holdStatus = false
  await userEvent.click(screen.getAllByRole('button', {name: 'Refresh state'})[0]!)
  await waitFor(() => expect(screen.getByRole('button', {name: 'Reset demo'})).toBeEnabled())
+})
+
+
+test.each(['http', 'snapshot', 'socket-error'])('observation_boundary recovers only with a healthy socket after %s', async recovery => {
+  function Probe() {
+    const state = useAppStore()
+    return <button onClick={() => void state.refresh()}>{state.connection} / {state.error ? 'failed' : state.lastSync ? 'synced' : 'pending'}</button>
+  }
+  render(<BrowserRouter><AppStoreProvider><Probe /></AppStoreProvider></BrowserRouter>)
+  const button = await screen.findByRole('button', { name: 'connected / synced' })
+  const socket = FakeWebSocket.instances[0]!
+  vi.mocked(fetch).mockRejectedValueOnce(new Error('temporary HTTP read failure'))
+  act(() => button.click())
+  await screen.findByRole('button', { name: 'error / failed' })
+  if (recovery === 'snapshot') {
+    act(() => socket.emit({
+      eventId: 'trusted-1', schemaVersion: '1', eventType: 'system.snapshot',
+      timestamp: now, sequenceNumber: 1, eventSessionId: 'session', correlationId: 'c',
+      taskId: null, agentId: null, source: 'test',
+      payload: { snapshot: { departments, agents, tasks, approvals, artifacts, auditEvents, notifications }, system },
+    }))
+  } else {
+    if (recovery === 'socket-error') act(() => socket.onerror?.())
+    act(() => button.click())
+  }
+  await waitFor(() => expect(button).toHaveTextContent(recovery === 'socket-error' ? 'error / synced' : 'connected / synced'))
+  expect(FakeWebSocket.instances).toHaveLength(1)
 })

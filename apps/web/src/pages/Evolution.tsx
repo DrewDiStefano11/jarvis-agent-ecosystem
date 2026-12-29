@@ -113,7 +113,7 @@ function radarVertex(angleDeg: number, ratio: number, cx = 64, cy = 56, maxR = 3
 
 export function Evolution() {
   const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, lastSync, connection, resyncRequired, error, demoPulse, selectTask, selectAgent } = useAppStore()
-  const stale = Boolean(error || resyncRequired || (connection && connection !== 'connected'))
+  const stale = Boolean(error || resyncRequired || (!import.meta.env?.VITE_SHOWCASE && connection && connection !== 'connected'))
   const si = useSelfImprovementState(runtime?.actorId, lastSync, stale)
   const hasBaselines = si.baselinesAvailable ?? (!si.loading && !si.error)
   const hasCandidates = si.available?.candidates ?? si.authorized

@@ -15,6 +15,19 @@ describe('Evolution trajectory workspace', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
+  it('observation_boundary keeps demonstration records separate without a live socket', async () => {
+    vi.stubEnv('VITE_SHOWCASE', 'true')
+    try {
+      vi.mocked(useAppStore).mockReturnValue({
+        runtime: { actorId: 'demo' }, system: { environment: 'showcase' }, connection: 'connecting',
+      } as unknown as ReturnType<typeof useAppStore>)
+      render(<MemoryRouter><Evolution /></MemoryRouter>)
+      await waitFor(() => expect(screen.getByText('Refill scheduler').nextElementSibling).toHaveTextContent('Disabled'))
+      expect(fetch).not.toHaveBeenCalled()
+      expect(screen.getByText('Demonstration records')).toBeVisible()
+      expect(screen.queryByText(/until workspace sync recovers/)).not.toBeInTheDocument()
+    } finally { vi.unstubAllEnvs() }
+  })
   it('clears evidence on identity switches and ignores late scheduler responses', async () => {
     let release!: () => void
     const pending = new Promise<void>(resolve => { release = resolve })

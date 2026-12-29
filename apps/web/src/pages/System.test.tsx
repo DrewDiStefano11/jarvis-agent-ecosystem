@@ -179,3 +179,41 @@ it.each([
   expect(screen.queryByText(/0 running/i)).not.toBeInTheDocument()
   if (!enabled) expect(screen.getByText(/Autonomous worker execution is disabled/)).toBeVisible()
 })
+
+
+it.each([
+  [true, true],
+  [true, false],
+  [false, false],
+])('observation_boundary distinguishes real zeroes from unavailable storage (%s/%s)', (databaseHealthy, schemaCurrent) => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: {
+      databaseHealthy, schemaCurrent, status: 'degraded', simulator: { state: 'idle' },
+      storageBackend: 'sqlite', activeWorkerCount: 0, staleWorkerCount: 0,
+      activeLeaseCount: 0, expiredLeaseCount: 0, outboxPendingCount: 0, outboxExhaustedCount: 0,
+      autonomousWorker: { enabled: false, status: 'disabled', activeExecutionCount: 0 },
+    },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(Boolean(screen.queryAllByText(/0 active .*0 stale/).length)).toBe(databaseHealthy && schemaCurrent)
+  expect(Boolean(screen.queryAllByText(/0 active .*0 expired/).length)).toBe(databaseHealthy && schemaCurrent)
+  expect(Boolean(screen.queryAllByText(/0 pending .*0 exhausted/).length)).toBe(databaseHealthy)
+  expect(Boolean(screen.queryAllByText(/0 queued/).length)).toBe(databaseHealthy)
+  expect(screen.getByText('Active workers').nextElementSibling).toHaveTextContent(databaseHealthy && schemaCurrent ? '0' : 'Unavailable')
+  expect(screen.getByText('Pending outbox').nextElementSibling).toHaveTextContent(databaseHealthy ? '0' : 'Unavailable')
+})
+
+it('observation_boundary keeps hard failures visible independently of a disabled worker', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: {
+      databaseHealthy: true, schemaCurrent: true, status: 'degraded', simulator: { state: 'idle' },
+      autonomousWorker: { enabled: false, status: 'degraded', reasonCode: 'model_result_corrupt', activeExecutionCount: 0 },
+    },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByText('Local execution is degraded. model result corrupt')).toBeVisible()
+  expect(screen.getByText('Autonomous worker execution is disabled.')).toBeVisible()
+  expect(screen.queryByText(/disabled \(model result corrupt\)/)).not.toBeInTheDocument()
+})
