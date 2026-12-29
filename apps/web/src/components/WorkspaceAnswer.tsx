@@ -3,12 +3,13 @@ import { Link } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
 import { projectGroups } from '../state/projects'
 import { projectTitle } from '../state/projectVisual'
-import { matchesQuestion, recordedCompletions, type Question } from '../state/workspaceQuestions'
+import { matchesQuestion, recordedCompletions, taskLabel, type Question } from '../state/workspaceQuestions'
 import { AgentAvatar } from './AgentAvatar'
 
 const labels: Record<Exclude<Question, object>, string> = {
   completed: 'Completed tasks',
   approvals: 'Pending approvals',
+  attention: 'Needs attention',
   active: 'Active task records',
   queued: 'Queued task records',
   blocked: 'Tasks blocked by dependencies',
@@ -31,15 +32,31 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
   const note = demo ? 'Demonstration data.' : 'Loaded task records exclude built-in demos.'
   const freshness = stale && !demo ? 'Last-known data may be outdated. ' : ''
   const ids = new Set(scoped.map(task => task.id))
-  const reviewedArtifacts = (results?.artifacts ?? []).filter(item => visible(item.taskId) && (!projectId || ids.has(item.taskId)))
+  const reviewStatus = results?.loading ? 'Loading' : !results?.actorId || results.loaded === false || results.error ? 'Unavailable' : null
+  const reviewedArtifacts = (reviewStatus ? [] : results?.artifacts ?? []).filter(item => visible(item.taskId) && (!projectId || ids.has(item.taskId)))
   const pending = approvals.filter(item => item.status === 'pending' && visible(item.taskId) && (!projectId || ids.has(item.taskId)))
+
+  if (question === 'attention') {
+    const outputs = (results?.items ?? []).filter(item =>
+      visible(item.execution.taskId) && (!projectId || ids.has(item.execution.taskId)))
+    return (
+      <section className="workspace-answer" aria-live="polite">
+        <strong>Needs attention</strong>
+        <p>{freshness}{note}</p>
+        <p>Pending approvals · {pending.length} · Output reviews · {reviewStatus ?? outputs.length}</p>
+        <p>Failed tasks · {scoped.filter(item => item.status === 'failed').length} · Waiting on dependencies · {scoped.filter(item => matchesQuestion(item, 'blocked')).length}</p>
+        <Link to="/inbox" onClick={close}>Open Inbox →</Link>
+        <Link to="/tasks" onClick={close}>Open Tasks →</Link>
+      </section>
+    )
+  }
 
   if (question === 'briefing') {
     const completed = completions.length
     const active = scoped.filter(t => matchesQuestion(t, 'active')).length
     const queued = scoped.filter(t => t.status === 'queued').length
     const pendingApprovals = pending.length
-    const blocked = scoped.filter(t => t.blockedBy.length > 0 || t.status === 'failed').length
+    const blocked = scoped.filter(t => matchesQuestion(t, 'blocked') || t.status === 'failed').length
     return (
       <section className="workspace-answer" aria-live="polite">
         <strong>{projectId && <>{projectId} · </>}Workspace briefing</strong>
@@ -95,8 +112,8 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
   if (question === 'deliverables') {
     return (
       <section className="workspace-answer" aria-live="polite">
-        <strong>Accepted deliverables · {reviewedArtifacts.length}</strong>
-        <p>{freshness}Results accepted in review and indexed in Library.</p>
+        <strong>Accepted deliverables · {reviewStatus ?? reviewedArtifacts.length}</strong>
+        <p>{freshness}{reviewStatus === 'Unavailable' ? 'Open Library to check reviewer access and refresh results.' : 'Results accepted in review and indexed in Library.'}</p>
         {reviewedArtifacts.slice(0, 5).map(item => (
           <Link key={item.id} to={'/library?artifact=' + encodeURIComponent(item.id)} onClick={close}>
             {item.name} · {item.summary} →
@@ -146,6 +163,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
       <strong>{projectId && <>{projectId} · </>}{typeof question === 'object' ? 'Matching tasks' : labels[question]} · {records.length}</strong>
       <p>
         {freshness}{search ? 'Search includes labeled demonstrations.' : note}{' '}
+        {question === 'blocked' && <>Runtime blocker · {system?.emergencyStop ? 'Emergency stop' : system?.autonomousWorker?.reasonCode?.replaceAll('_', ' ') ?? 'Check System for other limits'}. </>}
         {question === 'queued' && 'Saved drafts can be queued without execution.'}
         {question === 'active' && 'Includes planning, assigned, in-progress and retrying tasks.'}
         {question === 'completed' && 'Completion times alone do not verify autonomous execution or deployment.'}{' '}
@@ -162,9 +180,9 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
             selectTask('taskId' in item ? item.taskId : item.id)
           }}
         >
-          {item.title} <small>{isSeededGoal('taskId' in item ? item.taskId : item.id) && 'Demo · '}{item.status.replaceAll('_', ' ')}</small>
+          {taskLabel(item.title)} <small>{isSeededGoal('taskId' in item ? item.taskId : item.id) && 'Demo · '}{item.status.replaceAll('_', ' ')}</small>
           {question === 'completed' && 'completedAt' in item && item.completedAt && <time dateTime={item.completedAt}>{new Date(item.completedAt).toLocaleString()}</time>}
-          {typeof question === 'object' && 'statusMessage' in item && <span>{item.statusMessage}</span>}
+          {typeof question === 'object' && 'statusMessage' in item && <span>{taskLabel(item.statusMessage)}</span>}
         </button>
       ))}
       {searchAgents.slice(0, 3).map(agent => (

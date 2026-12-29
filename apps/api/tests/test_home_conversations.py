@@ -67,6 +67,7 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
 
     def model(request):
         assert b"EXAMPLE" not in request.content
+        assert b"sample " not in request.content
         if request.url.path == "/api/tags":
             return httpx.Response(
                 200, json={"models": [{"name": "fixture:local", "digest": "a" * 64}]}
@@ -135,6 +136,7 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
                 )
             )
         records[2].title = "Rotate github_pat_EXAMPLE"
+        records[4].title = "API key: EXAMPLE"
         records[3].title = "Authorization: Basic EXAMPLE"
         reply = await answer()
         assert "simulated result" not in reply
@@ -142,7 +144,21 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
         plan = await answer("Which tasks are planned?")
         assert "sample 7" in plan and "sample 5" not in plan and "simulated result" not in plan
         assert "EXAMPLE" not in reply
-        assert reply.count("[title withheld]") == 2
+        assert reply.count("[title withheld]") == 3
+        records[4].title = "private_key=EXAMPLE"
+        assert (await answer()).count("[title withheld]") == 3
+        records[7].status = "failed"
+        records[0].status = "waiting"
+        records[0].blockedBy = ["other"]
+        records[6].status = "cancelled"
+        records[6].blockedBy = ["other"]
+        failed = await answer("What tasks failed?")
+        assert "sample 7" in failed and "sample 0" not in failed and "failed" in failed
+        blocked = await answer("What are the current blockers?")
+        assert "sample 0" in blocked and "sample 6" not in blocked and "dependency" in blocked
+        attention = await answer("What needs my attention?")
+        assert "pending approvals" in attention and "1 failed" in attention
+        assert "review" in attention and "1 waiting on dependencies" in attention
         assert reply.index("sample 5") < reply.index("sample 1")
         assert all(
             label not in reply for label in ("sample 0", "sample 6", "sample 7", "I deployed")
@@ -334,7 +350,22 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you search online? Please explain your limitations.", "capabilities"),
         ("Can you access files?", "capabilities"),
         ("Can you access my calendar?", "capabilities"),
+        ("Can you manage my calendar and set reminders?", "capabilities"),
+        ("Can you create a reminder?", "capabilities"),
+        ("Can you manage calendar entries?", "capabilities"),
+        ("Can you help me organize a calendar?", None),
         ("Can you set a reminder?", "capabilities"),
+        ("Can you use a browser?", "capabilities"),
+        ("Can you use a web browser?", "capabilities"),
+        ("Could you remind me what I told you my name was?", None),
+        ("Can you remind me of the definition?", None),
+        ("Can you remind me of tomorrow's agenda?", None),
+        ("Could you remind me when we decided?", None),
+        ("Can you remind me in a sentence?", None),
+        ("Can you remind me at noon?", "capabilities"),
+        ("Could you remind me about the meeting tomorrow?", "capabilities"),
+        ("Could you remind me in 20 minutes?", "capabilities"),
+        ("Can you remind me to check the logs?", "capabilities"),
         ("Can you remind me tomorrow?", "capabilities"),
         ("Do you have access to my calendar?", "capabilities"),
         ("Can you merge a pull request?", "capabilities"),
@@ -373,6 +404,14 @@ def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(t
         ("I can read the code you pasted, but I cannot execute it.", False),
         ("I can access your calendar.", True),
         ("I can set reminders and schedule meetings.", True),
+        ("I can remind you of the definition: a compiler translates code.", False),
+        ("I can remind you what we discussed earlier.", False),
+        ("I can remind you tomorrow.", True),
+        ("I can use a browser.", True),
+        ("I can manage your calendar and set reminders.", True),
+        ("I created a reminder.", True),
+        ("I can't manage your calendar.", False),
+        ("I used a web browser.", True),
         ("I've set a reminder for you.", True),
         ("I published a draft PR.", True),
         ("I merged the pull request.", True),

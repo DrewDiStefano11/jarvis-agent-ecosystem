@@ -31,6 +31,7 @@ export function useResultsState() {
   const [receipt, setReceipt] = useState<ReviewReceipt | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState(false)
   const inflight = useRef(false)
   const generation = useRef(0)
@@ -38,18 +39,22 @@ export function useResultsState() {
   const refresh = useCallback(async () => {
     const current = ++generation.current
     setLoading(true)
+    setLoaded(false)
     setPreviews({})
     setTaskExecutions({})
     try {
       const operator = await request<{ actorId: string } | null>('/api/results/operator')
       if (current !== generation.current) return
       setActorId(operator?.actorId ?? null)
-      if (!operator) { setItems([]); setArtifacts([]); return }
+      if (!operator) { setItems([]); setArtifacts([]); setError(''); return }
       const headers = { 'X-Jarvis-Actor-Id': operator.actorId }
       const [reviews, library] = await Promise.all([request<ResultReviewItem[]>('/api/results/reviews', { headers }), request<ReviewedArtifact[]>('/api/results/artifacts', { headers })])
-      if (current === generation.current) { setItems(reviews); setArtifacts(library); setError('') }
+      if (current === generation.current) {
+        if (!Array.isArray(reviews) || !Array.isArray(library)) throw new Error('Saved results are unavailable')
+        setItems(reviews); setArtifacts(library); setLoaded(true); setError('')
+      }
     } catch (caught) {
-      if (current === generation.current) { setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
+      if (current === generation.current) { setActorId(null); setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
     } finally { if (current === generation.current) setLoading(false) }
   }, [])
 
@@ -125,5 +130,5 @@ export function useResultsState() {
       if (currentScope === generation.current) setTaskExecutions(current => ({ ...current, [taskId]: executions }))
     } catch (caught) { if (currentScope === generation.current) { setTaskExecutions(current => ({ ...current, [taskId]: [] })); setError(caught instanceof Error ? caught.message : 'Saved task output is unavailable') } }
   }, [actorId])
-  return { actorId, items, artifacts, previews, taskExecutions, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
+  return { actorId, items, artifacts, loaded, previews, taskExecutions, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
 }

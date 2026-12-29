@@ -14,7 +14,7 @@ import { readHomePrefs } from '../state/homePreferences'
 import { subjectFor } from '../state/projects'
 import { projectTitle, projectVisual } from '../state/projectVisual'
 import { isSeededGoal } from '../state/goalProvenance'
-import { matchesQuestion, recordedCompletions, type SteeringAction } from '../state/workspaceQuestions'
+import { matchesQuestion, recordedCompletions, taskLabel, type SteeringAction } from '../state/workspaceQuestions'
 import '../styles/results.css'
 import '../styles/home.css'
 
@@ -45,6 +45,7 @@ export function Home() {
     connection,
     error,
     resyncRequired,
+    lastSync,
     demoPulse,
     action,
     selectedAgentId,
@@ -89,8 +90,11 @@ export function Home() {
   useEffect(() => {
     void refresh()
     if (!import.meta.env?.VITE_SHOWCASE) void refreshChats?.()
+  }, [refresh, refreshChats])
+
+  useEffect(() => {
     void refreshResults()
-  }, [refresh, refreshChats, refreshResults])
+  }, [lastSync, refreshResults])
 
   useEffect(() => {
     document.documentElement.dataset.homeImmersive = immersiveMode ? 'true' : 'false'
@@ -146,8 +150,8 @@ export function Home() {
   const updatedAt = selectedTask?.updatedAt
 
   useEffect(() => {
-    if (plannedTask && results.actorId) void loadTask(plannedTask)
-  }, [plannedTask, updatedAt, results.actorId, loadTask])
+    if (plannedTask && results.actorId && !results.loading && results.loaded !== false) void loadTask(plannedTask)
+  }, [plannedTask, updatedAt, results.actorId, results.loading, results.loaded, loadTask])
 
   useEffect(() => {
     if (plannedTask && selectedId) void inspect(selectedId)
@@ -162,7 +166,7 @@ export function Home() {
 
   const handleSteerTask = async (steering: SteeringAction) => {
     if (!selectedTask || steeringDisabled) return
-    if (steering === 'cancel' && !window.confirm(`Cancel task "${selectedTask.title}"? Preserved history remains intact.`)) return
+    if (steering === 'cancel' && !window.confirm(`Cancel task "${taskLabel(selectedTask.title)}"? Preserved history remains intact.`)) return
     setSteerBusy(true)
     setSteerFeedback('')
     setSteerError('')
@@ -234,8 +238,8 @@ export function Home() {
   const work = tasks.filter(task => visibleTask(task.id))
   const activeTasks = work.filter(task => matchesQuestion(task, 'active'))
   const pendingApprovals = approvals.filter(a => a.status === 'pending' && visibleTask(a.taskId))
-  const reviewItems = (results?.items ?? []).filter(item => visibleTask(item.execution.taskId))
-  const attentionTask = work.find(t => t.status === 'failed' || t.blockedBy.length > 0)
+  const reviewItems = (results?.loading || results?.error || results?.loaded === false || !results?.actorId ? [] : results.items).filter(item => visibleTask(item.execution.taskId))
+  const attentionTask = work.find(t => t.status === 'failed' || matchesQuestion(t, 'blocked'))
   const recentCompleted = recordedCompletions(work)[0]
   const primaryAssignedId = selectedTask?.assignedAgentIds?.[0]
   const assignedAgent = primaryAssignedId ? agents.find(a => a.id === primaryAssignedId) : undefined
@@ -273,7 +277,7 @@ export function Home() {
     proactiveSignal = {
       tone: 'review',
       label: `${reviewItems.length} output${reviewItems.length === 1 ? '' : 's'} awaiting review`,
-      detail: firstExec.taskTitle,
+      detail: taskLabel(firstExec.taskTitle),
       actionLabel: 'Review in Inbox',
       onAction: () => navigate(`/inbox?exec=${encodeURIComponent(firstExec.execution.executionId)}`),
     }
@@ -282,7 +286,7 @@ export function Home() {
     proactiveSignal = {
       tone: 'approval',
       label: `${pendingApprovals.length} approval gate${pendingApprovals.length === 1 ? '' : 's'}`,
-      detail: firstApproval.title,
+      detail: taskLabel(firstApproval.title),
       actionLabel: 'Review gates',
       onAction: () => navigate(`/approvals?id=${encodeURIComponent(firstApproval.id)}`),
     }
@@ -290,7 +294,7 @@ export function Home() {
     proactiveSignal = {
       tone: 'warning',
       label: 'Attention needed',
-      detail: attentionTask.title,
+      detail: taskLabel(attentionTask.title),
       actionLabel: 'Inspect task',
       onAction: () => selectTask(attentionTask.id),
     }
@@ -298,7 +302,7 @@ export function Home() {
     proactiveSignal = {
       tone: 'info',
       label: `${activeTasks.length} active task record${activeTasks.length === 1 ? '' : 's'}`,
-      detail: activeTasks[0]!.title,
+      detail: taskLabel(activeTasks[0]!.title),
       actionLabel: 'Open Orbit',
       onAction: () => setOrbitOpen(true),
     }
@@ -306,7 +310,7 @@ export function Home() {
     proactiveSignal = {
       tone: 'success',
       label: isShowcase ? 'Demo task completion' : 'Latest recorded task completion',
-      detail: recentCompleted.title,
+      detail: taskLabel(recentCompleted.title),
       actionLabel: 'Inspect',
       onAction: () => selectTask(recentCompleted.id),
     }
@@ -426,7 +430,7 @@ export function Home() {
                   }}
                 >
                   <span className="chat-rail-item-body">
-                    <strong>{goal.title}</strong>
+                    <strong>{taskLabel(goal.title)}</strong>
                     <span className="chat-rail-item-meta">
                       {projectId && (
                         <span className="chat-topic-pill">
@@ -604,7 +608,7 @@ export function Home() {
                 />
               </div>
               <div className="chat-thread-title">
-                <h2 id="conversation-heading">{goals.selected.title}</h2>
+                <h2 id="conversation-heading">{taskLabel(goals.selected.title)}</h2>
                 <div className="chat-thread-badges">
                   {railCollapsed && !immersiveMode && (
                     <button
@@ -795,7 +799,7 @@ export function Home() {
                   {linkedApprovals.map(approval => (
                     <div className="chat-inline-approval" key={approval.id}>
                       <div>
-                        <strong>Pending approval · {approval.title} ({approval.riskLevel} risk)</strong>
+                        <strong>Pending approval · {taskLabel(approval.title)} ({approval.riskLevel} risk)</strong>
                         <small>{approval.description}</small>
                       </div>
                       <Link className="secondary" to={`/approvals?id=${encodeURIComponent(approval.id)}`}>Review in Approvals →</Link>
@@ -998,7 +1002,7 @@ export function Home() {
                     >
                       <div className="chat-orbit-task-top">
                         <AgentAvatar id={ownerId} name={owner?.name ?? ownerId} size="xs" active={task.status === 'in_progress'} />
-                        <span className="chat-orbit-task-title">{task.title}</span>
+                        <span className="chat-orbit-task-title">{taskLabel(task.title)}</span>
                         <span className="chat-orbit-task-pct">{pct}%</span>
                       </div>
                       <div className="chat-orbit-progress" aria-hidden="true">
@@ -1017,7 +1021,7 @@ export function Home() {
               <div className="chat-orbit-approval">
                 <div>
                   <strong>{reviewItems.length} output review{reviewItems.length === 1 ? '' : 's'} ready</strong>
-                  <p>{reviewItems[0]?.taskTitle}</p>
+                  <p>{taskLabel(reviewItems[0]?.taskTitle ?? '')}</p>
                 </div>
                 <Link className="secondary" to={`/inbox?exec=${encodeURIComponent(reviewItems[0]!.execution.executionId)}`}>
                   Review in Inbox →
@@ -1029,7 +1033,7 @@ export function Home() {
               <div className="chat-orbit-approval">
                 <div>
                   <strong>{pendingApprovals.length} pending approval{pendingApprovals.length === 1 ? '' : 's'}</strong>
-                  <p>{pendingApprovals[0]?.title}</p>
+                  <p>{taskLabel(pendingApprovals[0]?.title ?? '')}</p>
                 </div>
                 <Link className="secondary" to={`/approvals?id=${encodeURIComponent(pendingApprovals[0]!.id)}`}>Review gates →</Link>
               </div>

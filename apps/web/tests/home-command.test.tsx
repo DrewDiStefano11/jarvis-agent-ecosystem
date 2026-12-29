@@ -174,6 +174,64 @@ describe('Home Command Interface', () => {
     expect(store.goals.submit).not.toHaveBeenCalled()
   })
 
+  it.each(['Rotate github_pat_EXAMPLE', 'API key: EXAMPLE', 'private_key=EXAMPLE', 'Authorization: Basic EXAMPLE'])('withholds sensitive task labels on Home and in answers for %s', title => {
+    const store = makeStore()
+    store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
+    store.approvals = []
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText('Latest recorded task completion')).toBeInTheDocument()
+    expect(document.body).not.toHaveTextContent('EXAMPLE')
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')
+    expect(document.body).not.toHaveTextContent('EXAMPLE')
+  })
+
+  it.each([
+    ['missing', 'Unavailable'],
+    ['denied', 'Unavailable'],
+    ['loading', 'Loading'],
+    ['empty', '0'],
+  ])('distinguishes %s accepted deliverables from an observed zero', (status, label) => {
+    const store = makeStore()
+    store.results.actorId = status === 'missing' ? null : 'reviewer'
+    store.results.loading = status === 'loading'
+    store.results.error = status === 'denied' ? 'Access denied' : ''
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What deliverables are ready?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(screen.getByText(`Accepted deliverables · ${label}`)).toBeInTheDocument()
+  })
+
+  it.each([
+    ['What tasks failed?', 'Failed tasks · 1'],
+    ['What are the current blockers?', 'Tasks blocked by dependencies · 1'],
+    ['What needs my attention?', 'Pending approvals · 1 · Output reviews · 1'],
+  ])('includes the relevant saved work for %s', (text, expected) => {
+    const store = makeStore()
+    const task = store.tasks[0]!
+    store.tasks = [
+      task,
+      { ...task, status: 'failed', id: 'broken' },
+      { ...task, status: 'waiting', id: 'dependent', blockedBy: ['broken'] },
+      { ...task, status: 'cancelled', id: 'dropped', blockedBy: ['broken'] },
+    ]
+    store.results.actorId = 'reviewer'
+    store.results.items = [{ execution: { taskId: task.id }, taskTitle: 'Draft ready' }] as typeof store.results.items
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent(expected)
+    if (text === 'What needs my attention?') {
+      expect(document.querySelector('.workspace-answer')).toHaveTextContent('Failed tasks · 1 · Waiting on dependencies · 1')
+    }
+    expect(store.chat.send).not.toHaveBeenCalled()
+    expect(store.goals.submit).not.toHaveBeenCalled()
+  })
+
   it('keeps the Home and briefing counts in agreement for assigned, retrying and queued tasks', () => {
     const store = makeStore()
     const task = store.tasks[0]!

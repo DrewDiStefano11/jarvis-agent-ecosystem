@@ -56,7 +56,7 @@ def _task_label(title):
         SECRET_KEY.search(label)
         or redact_secrets(label) != label
         or re.search(
-            r"gh[pousr]_|github_pat_|sk-|AKIA|AIza|gsk_|\b(?:basic|bearer)\s|private key",
+            r"gh[pousr]_|github_pat_|sk-|AKIA|AIza|gsk_|\b(?:basic|bearer)\s|(?:api|private)[ _-]*key",
             label,
             re.I,
         )
@@ -129,6 +129,11 @@ class ConversationService:
         ranked = sorted(
             tasks, key=lambda task: (task.status in active_states, task.updatedAt), reverse=True
         )
+        dependencies = [
+            task
+            for task in ranked
+            if task.status not in {"completed", "cancelled", "failed"} and task.blockedBy
+        ]
         visible_states = active_states | {
             "queued",
             "waiting",
@@ -177,6 +182,11 @@ class ConversationService:
             ),
             "active_task_count": sum(task.status in active_states for task in tasks),
             "task_counts": Counter(task.status for task in tasks),
+            "failed_titles": [
+                _task_label(task.title) for task in ranked if task.status == "failed"
+            ][:4],
+            "dependency_count": len(dependencies),
+            "dependency_titles": [_task_label(task.title) for task in dependencies[:4]],
             "queued_titles": [
                 _task_label(task.title) for task in ranked if task.status == "queued"
             ][:4],
@@ -243,13 +253,23 @@ class ConversationService:
                 snapshot = await asyncio.to_thread(self._workspace_facts, installed or ())
                 observed = datetime.fromisoformat(snapshot["observed_at"])
                 facts = operational_facts(topic, snapshot, model)
+                # Task labels are untrusted workspace content. Rank only
+                # observations and use the matching server-rendered lines.
+                prompt_facts = operational_facts(topic, snapshot, model, with_titles=False)
             prompt = (
-                _FACT_PROMPT + json.dumps(dict(enumerate(facts)), ensure_ascii=False)
+                _FACT_PROMPT + json.dumps(dict(enumerate(prompt_facts)), ensure_ascii=False)
                 if topic
                 else _PROMPT
             )
             messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
+            prior = None
             for previous in view.turns[-4:]:
+                prior_topic = operational_topic(previous.text, prior)
+                prior = previous.text
+                # Do not feed earlier workspace labels into ordinary chat.
+                # Operational follow-ups use the current snapshot.
+                if prior_topic in {"completed", "failed", "work", "plans", "next", "authorization"}:
+                    continue
                 messages.extend(
                     [
                         ModelMessage(role=MessageRole.USER, content=previous.text[:600]),

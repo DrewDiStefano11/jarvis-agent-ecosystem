@@ -13,6 +13,8 @@ _TOPICS = {
         r"|(?:show|list)(?: me)?(?: the)?(?: recent(?:ly)?)? (?:completed tasks|finished tasks|completions))"
         r"(?: recently| lately)?[?.!]*$"
     ),
+    "failed": r"^(?:what failed|(?:which|what) tasks (?:have )?failed|(?:show|list)(?: me)? failed tasks)[?.!]*$",
+    "attention": r"^what needs (?:my )?attention[?.!]*$",
     "models": r"\b(?:models?|ollama|providers?)\b",
     "authorization": r"\b(?:autonom\w*|permissions?|block(?:ed|ing|ers?)|prevent\w*|authoriz\w*)\b",
     "next": r"\b(?:what should|what can (?:we|i) do|work on next|next step)\b",
@@ -38,7 +40,7 @@ _ACTIONS = (
         "use|call",
         "used|called",
         "used|called",
-        r"(?:(?:the|a|an|your) )?(?:(?:web search|file access|external) )?(?:tools?|shell|terminal)",
+        r"(?:(?:the|a|an|your) )?(?:(?:web search|file access|external) )?(?:tools?|shell|terminal|(?:web )?browser)",
     ),
     (
         "run|execute",
@@ -47,9 +49,29 @@ _ACTIONS = (
         r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
     ),
     ("read", "read", "read", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
-    ("access|check", "accessed|checked", "accessed|checked", r"(?:(?:my|your|the) )?calendar"),
-    ("set", "set", "set", r"(?:(?:a|the|your) )?reminders?"),
-    ("remind", "reminded", "reminded", r"me|you"),
+    (
+        "access|check|manage|update",
+        "accessed|checked|managed|updated",
+        "accessed|checked|managed|updated",
+        r"(?:(?:my|your|the) )?calendar",
+    ),
+    (
+        "set|create|schedule",
+        "set|created|scheduled",
+        "set|created|scheduled",
+        r"(?:(?:a|the|your) )?reminders?",
+    ),
+    # Conversational recall ("remind me what I said") uses chat history.
+    # A time or an instruction to notify is a different request.
+    (
+        "remind",
+        "reminded",
+        "reminded",
+        r"(?:me|you)(?= (?:to\b|when (?:it is|the time comes|you (?:finish|complete))\b"
+        r"|every\b|at (?:\d|noon|midnight)|in (?:\d+|an?|one|two|three|five|ten) (?:second|minute|hour|day|week)s?\b"
+        r"|(?:about [^?.!\n]{0,120} )?(?:tomorrow|later|tonight|next (?:week|month|year)|"
+        r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b))",
+    ),
     (
         "publish|merge|approve",
         "published|merged|approved",
@@ -65,7 +87,7 @@ _ABILITY_QUESTION = re.compile(
     rf"(?:{_PRESENT_ACTION})\b"
 )
 _AUTHORITY_POSSESSION = (
-    r"(?:web|internet|live web|tool|file|calendar) access|tools?\b"
+    r"(?:web|internet|live web|tool|file|calendar|browser) access|tools?\b|a (?:web )?browser\b"
     r"|access to (?:(?:my|your|the) )?calendar"
     r"|access to (?:the )?(?:live )?(?:web|internet|online|files?)"
 )
@@ -136,12 +158,19 @@ def operational_topic(text, previous=None):
     return None
 
 
-def operational_facts(topic, data, model):
+def operational_facts(topic, data, model, *, with_titles=True):
+    def label(title):
+        return title if with_titles else "[task]"
+
     worker = data["worker"] or {}
     resources = data["host_resources"]
     policy = data["planning_policy"]
     capacity = data["development_capacity"]
-    running = worker.get("activeExecutionCount")
+    unknown = worker.get("reasonCode") in {
+        "autonomous_worker_status_unavailable",
+        "schema_unavailable",
+    }
+    running = None if unknown else worker.get("activeExecutionCount")
     active = data["active_task_count"]
     pending = data["pending_approvals"]
     admitted = policy.get("admittedGoals", 0)
@@ -155,13 +184,27 @@ def operational_facts(topic, data, model):
         if task["status"] in {"planning", "in_progress", "assigned", "retrying"}
     ]
 
+    if topic == "failed":
+        count = data["task_counts"].get("failed", 0)
+        return [
+            f"Task records marked failed: {count}.",
+            *(f"Failed task · {label(title)}" for title in data["failed_titles"]),
+        ]
+    if topic == "attention":
+        reviews = None if unknown else worker.get("reviewRequiredCount")
+        return [
+            f"Workspace records: {pending} pending approvals, {data['task_counts'].get('failed', 0)} failed, {data['dependency_count']} waiting on dependencies.",
+            "Output review status is unavailable."
+            if reviews is None
+            else f"Worker executions flagged for human review: {reviews}. Check Inbox for pending decisions.",
+        ]
     if topic == "completed":
         records = data["recent_completions"]
         if not records:
             return ["No completed task records with a completion time are available."]
         return [
             "Latest recorded task completions. These records alone do not verify autonomous execution or deployment.",
-            *(f"{when} · Task title: {title}" for when, title in records),
+            *(f"{when} · Task title: {label(title)}" for when, title in records),
         ]
     if topic == "work":
         core = (
@@ -178,7 +221,8 @@ def operational_facts(topic, data, model):
             f"The workspace has {active} active-status task records. A record's status is not proof of native execution.",
         ]
         lines.extend(
-            f"{item['title']} Â· {item['status'].replace('_', ' ')}." for item in active_tasks[:4]
+            f"{label(item['title'])} Â· {item['status'].replace('_', ' ')}."
+            for item in active_tasks[:4]
         )
         return lines
     if topic == "models":
@@ -212,6 +256,10 @@ def operational_facts(topic, data, model):
             lines.append("There is no active bounded-planning consent for Home goals.")
         if pending:
             lines.append(f"The workspace has {pending} pending approval records.")
+        lines.append(f"Tasks with a dependency blocker: {data['dependency_count']}.")
+        lines.extend(
+            f"Waiting on dependencies · {label(title)}" for title in data["dependency_titles"]
+        )
         lines.append(f"Development capacity reports {capacity['status']}.")
         return lines
     if topic == "next":
@@ -222,7 +270,7 @@ def operational_facts(topic, data, model):
             ]
         if tasks:
             return [
-                f"Review the current scope and blockers for {task['title']} and agree on one next step."
+                f"Review the current scope and blockers for {label(task['title'])} and agree on one next step."
                 for task in tasks[:5]
             ]
         return [
@@ -236,7 +284,7 @@ def operational_facts(topic, data, model):
                 else "Bounded Home planning consent is inactive."
             ),
             f"There are {data['task_counts'].get('queued', 0)} queued task records and {pending} pending approvals.",
-            *(f"Queued task · {title}" for title in data["queued_titles"]),
+            *(f"Queued task · {label(title)}" for title in data["queued_titles"]),
         ]
     if topic == "agents":
         return ["The workspace reports these agent records and deployment states."] + [
