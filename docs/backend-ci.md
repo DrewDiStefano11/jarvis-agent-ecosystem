@@ -4,8 +4,12 @@ Backend CI runs four **serial pytest processes on independent Windows runners**.
 Ruff/collection, blank-database migrations, and each shard run as separate jobs.
 The existing required `backend` check aggregates their outcomes and verifies
 that the exact union of collected node IDs equals full-suite collection once.
-The fixed four-shard matrix uses `fail-fast: false`; existing per-branch/PR
-concurrency still cancels superseded workflow runs.
+The fixed four-shard matrix uses `fail-fast: false`. Automatic updates to the
+same PR cancel its superseded automatic run. Re-running an older revision
+uses a separate concurrency group and leaves current PR validation in place.
+Pushes to `main` and tags and manually dispatched runs keep independent
+evidence. For a feature branch without a PR, use the workflow's manual
+dispatch when hosted validation is needed.
 
 ## Reproduce locally
 
@@ -250,3 +254,68 @@ Python setup has ten minutes and dependency installation fifteen minutes. These
 steps do not run the helper watchdog. The serial pytest step retains output
 inactivity and per-test supervision, with no extra accumulated-runtime deadline.
 GitHub's platform job ceiling remains the outer limit.
+
+## December 29, 2026 throughput baseline
+
+The following medians are from five successful `main` pushes and seven
+successful PR runs. Wall time runs from workflow creation to its final update.
+Time to first job start is a lower bound on queue delay. Individual jobs can
+start later, and the backend aggregate waits for its dependencies. Runner time
+is the sum of job durations without platform billing multipliers or rounding.
+
+| Metric | Main median | PR median |
+| --- | ---: | ---: |
+| Workflow wall time | 70m 23s | 77m 55s |
+| Time to first job start | 3s | 20s |
+| Slowest Windows backend shard | 69m 49s | 68m 22s |
+| Python and pnpm dependency installs, sum across jobs | 2m 58s | 2m 57s |
+| Frontend validation | 2m 59s | 2m 40s |
+| Runtime and browser validation | 2m 52s | 3m 08s |
+| Runner minutes per successful workflow | 206.7 | 213.9 |
+
+The backend aggregate completed last. In the sampled [PR run 52527138930](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/52527138930),
+the first job started after 7m 38s and the slowest shard started after
+15m 07s. The slowest shard spent 62m 29s in pytest. The Linux browser job
+took 4m 22s, including 1m 48s installing Chromium and its dependencies and
+14s building the UI. The Windows frontend build took 22s. The available
+job logs show pip and pnpm cache hits on their respective runner platforms.
+Cache misses and runner CPU or memory saturation could not be quantified
+across the sample. Keep the existing caches, frozen pnpm install, frontend
+checks and browser build on their existing platforms.
+
+The timing reports identify real native Git workflows as the largest file
+costs. The sampled PR's `test_development_execution.py` publication case alone
+took about 16 minutes. The two largest runtime files in
+[main run 52438308564](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/actions/runs/52438308564)
+were workspace creation and standing native workflows. Their costs varied
+across runs, so the manifest moves three whole files using reported pytest
+setup, call and teardown totals across five runs. All four shards still run
+serially on Windows. The separate Linux native-Git selections and full
+collection and exact-once gates still run.
+
+| Historical run | Observed slowest shard | Projected with new assignments | Projected saving |
+| --- | ---: | ---: | ---: |
+| PR `52527138930` | 63m 09s | 49m 57s | 13m 12s (20.9%) |
+| Main `52438308564` | 70m 07s | 63m 37s | 6m 30s (9.3%) |
+| PR `52523463641` | 61m 21s | 51m 47s | 9m 34s (15.6%) |
+| PR `52523443182` | 78m 08s | 63m 30s | 14m 38s (18.7%) |
+| Main `52428165905` | 71m 22s | 65m 14s | 6m 08s (8.6%) |
+
+These projections transfer only the observed file durations between jobs.
+Replaying the observed start times and backend aggregate delay projects
+1m 35s to 15m 25s shorter workflow wall time, with a median of 6m 30s.
+Sharding alone has essentially the same aggregate runner demand. Real
+queue conditions, file timing and Windows runner contention vary, so use
+the optimization PR's exact-head hosted run to measure the candidate.
+
+In a snapshot of 70 recent workflow runs, 30 feature-branch push runs had
+a matching PR run for the same head and branch. All 30 push runs were
+canceled, but 56 jobs reached a step, accumulating about 619 runner minutes.
+Four longer runs account for almost all of that time. PR open/update now
+provides the validation entry point for feature branches. The workflow
+continues to use the default PR events without a target-branch filter and
+keeps all existing job and aggregate check names. GitHub's protected-branch
+listing identified `main` as the protected branch at the time of the audit.
+Preserve push coverage for any future protected branch when configuring it.
+Existing feature refs carrying the old trigger may still enqueue push runs
+until they incorporate the new workflow.

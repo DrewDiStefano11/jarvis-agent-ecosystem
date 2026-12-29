@@ -89,3 +89,7 @@ New classifications require current `results.read` and `results.review`, a
 reviewer distinct from the producing identity, and an inactive emergency stop.
 The native audit and outbox carry identifiers only. Feedback makes no change to
 the saved decision, result, task status, model routing or execution authority.
+
+## Inspecting a task result
+
+Task details link to the exact Inbox execution or accepted Library artifact for the current reviewer. Opening a saved model result directly from Tasks triggers reviewer discovery when needed. The drawer shows the lookup state before reporting whether an accepted artifact is available. Unavailable links show an explicit status and wait for the operator to select another record. Inbox displays the loaded original request alongside the generated output, and compact reviews keep model-reported missing information visible. Runtime history shows the saved stage and failure code for attempts without a saved output.

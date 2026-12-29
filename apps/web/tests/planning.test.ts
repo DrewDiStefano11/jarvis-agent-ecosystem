@@ -26,16 +26,25 @@ test('workspace proposals retain their explicit mode and never invoke tools whil
   expect(calls.some(([path]) => path.includes('tool-executions'))).toBe(false)
 })
 
-test.each([true, false])('planning replays captured output format without upgrading old submissions: %s', async current => {
+test.each(['assignment', 'prior-direct', 'legacy'])('planning replays captured criteria and format for %s submissions', async profile => {
   const submission = newPlanningSubmission(task, 'actor-test', 'actor-test')
-  if (!current) { delete submission.responseFormat; delete submission.budgetProfile }
+  if (profile !== 'assignment') delete submission.criteriaProfile
+  if (profile === 'legacy') { delete submission.responseFormat; delete submission.budgetProfile }
   const captured = JSON.parse(JSON.stringify(submission))
   await submitPlanning(captured)
   await submitPlanning(captured)
   const calls = vi.mocked(request).mock.calls
   expect(calls.slice(0, 3)).toEqual(calls.slice(3, 6))
   const command = JSON.parse(calls[1]![1]!.body as string)
-  expect(command.specification.autonomous_execution.response_format).toBe(current ? 'planning_review_json_v1' : undefined)
+  expect(command.specification.autonomous_execution.response_format).toBe(profile === 'legacy' ? undefined : 'planning_review_json_v1')
+  const context = JSON.parse(calls[0]![1]!.body as string)
+  if (profile === 'assignment') {
+    expect(context.completionCriteria).toContain('prerequisites and a completion check')
+    expect(context.completionCriteria).toContain('missingInformation for essential unanswered questions')
+  } else {
+    expect(context.completionCriteria).toBe('Produce a bounded local planning review with recommendations, risks and explicit assumptions.')
+  }
+  expect(context.sources[0].content).toBe(task.description)
 })
 
 test('submitPlanning sends the selected planning actor ID in X-Jarvis-Actor-Id header for context assembly', async () => {

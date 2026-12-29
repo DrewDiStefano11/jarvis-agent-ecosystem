@@ -95,15 +95,15 @@ class FakeProvider:
 
 
 @pytest.mark.parametrize(
-    "request_model,preferred_model,expected",
+    "request_model,preferred_model,expected,source",
     [
-        (None, None, "assigned-model"),
-        ("request-model", None, "request-model"),
-        ("request-model", "explicit-model", "explicit-model"),
+        (None, None, "assigned-model", "capability_assignment"),
+        ("request-model", None, "request-model", "request_model"),
+        ("request-model", "explicit-model", "explicit-model", "preferred_model"),
     ],
 )
 async def test_task_category_assignment_preserves_explicit_model_choices(
-    request_model, preferred_model, expected
+    request_model, preferred_model, expected, source
 ):
     provider = FakeProvider("configured")
     router = ModelRouter(
@@ -119,6 +119,8 @@ async def test_task_category_assignment_preserves_explicit_model_choices(
         budget=TaskBudget(maximum_requests=1),
     )
     assert response.model == expected
+    assert response.routing_metadata["model_selection_source"] == source
+    assert response.routing_metadata["routed_model"] == expected
     assert provider.availability_calls == [expected]
     assert provider.execute_calls == [expected]
 
@@ -544,6 +546,8 @@ async def test_exact_bounded_fallback_uses_each_provider_default_model() -> None
     assert result.routing_metadata == {
         "selected_provider": "second",
         "selected_model": "second-default",
+        "routed_model": "second-default",
+        "model_selection_source": "provider_default",
         "is_local": True,
         "fallback_count": 1,
         "attempted_providers": ["first", "second"],
@@ -800,3 +804,32 @@ def test_qualified_routes_cannot_be_impersonated_by_static_providers() -> None:
     assert [item.name for item in registry.list()] == ["ollama", "gemini"]
     registry.qualified_routes = lambda: []
     assert registry.get("gemini") is impostor
+
+
+@pytest.mark.parametrize(
+    "target,installed,expected_probes",
+    [("default", "default", 1), ("default", "other", 1), ("alternate", "alternate", 2)],
+)
+async def test_loopback_catalog_probe_is_reused_only_for_exact_default_model(
+    target, installed, expected_probes
+):
+    from app.model_providers.ollama import OllamaProvider
+
+    requests = []
+
+    def catalog(request):
+        requests.append((request.method, request.url.path))
+        return httpx.Response(200, json={"models": [{"name": installed}]})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(catalog)
+    ) as client:
+        provider = OllamaProvider(
+            default_model="default", execution_mode="local_only", client=client
+        )
+        eligible = await _router(provider).eligible(
+            ModelExecutionRequest(prompt="fixture", model=target), RoutingRequirements()
+        )
+
+    assert eligible == ([provider] if target == installed else [])
+    assert requests == [("GET", "/api/tags")] * expected_probes

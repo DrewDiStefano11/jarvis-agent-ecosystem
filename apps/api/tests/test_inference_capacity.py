@@ -647,3 +647,36 @@ async def test_minimum_operator_wait_allows_real_cpu_sampling(native):
     )
     assert await gate.run(lambda: asyncio.sleep(0, result="idle"), timeout_seconds=1) == "idle"
     assert len(samples) == 1 and gate.snapshot().occupiedSlots == 0
+
+
+async def test_slow_resource_sample_cannot_hold_admission_open(native, monkeypatch):
+    from threading import Event
+
+    sessions, _ = native
+    entered, finish = Event(), Event()
+    calls = []
+
+    def resources():
+        entered.set()
+        return finish.wait(5)
+
+    def acquire(*args, **kwargs):
+        calls.append("acquire")
+
+    async def operation():
+        calls.append("dispatch")
+
+    gate = InferenceCapacity(sessions, resources=resources, wait_seconds=0.3)
+    monkeypatch.setattr(gate, "try_acquire", acquire)
+    task = asyncio.create_task(gate.run(operation, timeout_seconds=1))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        with pytest.raises(BudgetExceededError) as failure:
+            await asyncio.wait_for(asyncio.shield(task), 2)
+        assert failure.value.metadata["reason"] == "inference_capacity_busy"
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert calls == []
+    assert gate.snapshot().occupiedSlots == 0

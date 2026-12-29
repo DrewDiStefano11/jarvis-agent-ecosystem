@@ -5,7 +5,6 @@ import math
 from contextlib import suppress
 from datetime import timedelta
 from functools import partial
-from time import monotonic
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -77,18 +76,26 @@ class InferenceCapacity(DurableProcessSlots):
     async def run(self, operation, *, timeout_seconds, before_dispatch=None):
         self._seconds(timeout_seconds)
         reservation_deadline = self.clock() + timedelta(seconds=self.wait_seconds)
-        deadline = monotonic() + self.wait_seconds
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.wait_seconds
         claim = None
-        while monotonic() < deadline:
+        while loop.time() < deadline:
             # Sampling/SQLite never blocks the API event loop; unknown resources
             # cannot turn into capacity or permit provider fallback.
-            if await asyncio.to_thread(self.resources) is True:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    resources_available = await asyncio.to_thread(self.resources)
+            except TimeoutError:
+                break
+            if loop.time() >= deadline:
+                break
+            if resources_available is True:
                 acquisition = SlotAcquisition(reservation_deadline)
-                pending = asyncio.get_running_loop().run_in_executor(
+                pending = loop.run_in_executor(
                     None, partial(self.try_acquire, timeout_seconds, acquisition=acquisition)
                 )
                 try:
-                    remaining = max(0.001, deadline - monotonic())
+                    remaining = max(0.001, deadline - loop.time())
                     claim = await asyncio.wait_for(asyncio.shield(pending), remaining)
                 except asyncio.CancelledError:
                     acquisition.cancelled.set()
@@ -104,11 +111,11 @@ class InferenceCapacity(DurableProcessSlots):
                     await asyncio.to_thread(self.release_abandoned, acquisition)
                     break
                 if claim is not None:
-                    if monotonic() >= deadline:
+                    if loop.time() >= deadline:
                         await asyncio.to_thread(self.release, claim)
                         claim = None
                     break
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(min(0.02, max(0, deadline - loop.time())))
         if claim is None:
             raise BudgetExceededError(
                 "Native inference capacity wait exceeded its bound",
