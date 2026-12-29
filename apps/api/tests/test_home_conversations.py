@@ -140,6 +140,11 @@ async def test_local_context_uses_current_approved_memory_and_project(
     assert [(row["id"], row["projectId"]) for row in _recalled(payloads[-1], question)] == [
         (original, None)
     ]
+    lookup = "Look up the Cedar color preference I shared earlier."
+    thread, _ = await _local_turn(web, lookup, thread)
+    assert [row["id"] for row in _recalled(payloads[-1], lookup)] == [original]
+    assert question in [message["content"] for message in payloads[-1]["messages"][:-1]]
+    assert "format" not in payloads[-1]
     scope = f"{memory}/conversations/{thread['id']}"
 
     async def save(**fields):
@@ -734,6 +739,15 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I've browsed the web for you.", True),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I have read the public page that you shared here.", False),
+        ("I checked the webpage from your message.", False),
+        ("I read the public article you've just pasted.", False),
+        ("I read the public article that you shared as a link.", True),
+        ("I read the public article online after you pasted its title.", True),
+        ("I read the public article and checked the latest prices.", True),
+        ("I read the public article I pasted.", True),
+        ("I fetched the public article that you shared.", True),
+        ("I read the webpage that you linked.", True),
         ("I can access your calendar.", True),
         ("I can set reminders and schedule meetings.", True),
         ("I can remind you of the definition: a compiler translates code.", False),
@@ -1097,6 +1111,174 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
     assert {row.id for row in app.state.repository.list_tasks_durable()} == existing_tasks
 
 
+@pytest.mark.parametrize(
+    ("text", "topic"),
+    [
+        ("Search the web for public comparisons of Cedar and Flint.", "research_availability"),
+        ("Could you search online for 2026 editions?", "research_availability"),
+        ("Look up the current price of Cedar.", "research_availability"),
+        ("Summarize https://example.invalid/product", "research_availability"),
+        ("Could you read this article: https://example.invalid/product?", "research_availability"),
+        (
+            "Compare https://example.invalid/cedar and https://example.invalid/flint",
+            "research_availability",
+        ),
+        ("What's the weather in Cedar today?", "research_availability"),
+        ("What is the latest release of Flint?", "research_availability"),
+        ("Can you search online? Please explain.", "capabilities"),
+        ("How do I search the web for a product?", None),
+        ("Explain how to compare current prices.", None),
+        ("Look up what I said about Cedar.", None),
+        ("Look up my name in our conversation history.", None),
+        ("Look up the preference I shared earlier.", None),
+        ("Look up what I've previously shared about Cedar.", None),
+        ("Look up the notes we previously discussed in this chat.", None),
+        ("Could you look up the color from our previous chat?", None),
+        ("Please look up the current prices I mentioned earlier.", None),
+        ("Look up Cedar.", "research_availability"),
+        ("Look up the preference I shared earlier online.", "research_availability"),
+        ("Look up the name I shared earlier on https://example.invalid.", "research_availability"),
+        ("Compare these pasted descriptions: Cedar costs 12 and Flint costs 18.", None),
+        ("Summarize this public article: Cedar opens a new library on Saturday.", None),
+        (
+            "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+            None,
+        ),
+        ("Could you compare the latest rates using the excerpts I shared? Cedar is 12%.", None),
+        ("Which current prices are listed in the pasted text? Cedar costs 12.", None),
+        ("Can you read the public article I pasted below? Cedar costs 12.", None),
+        ("Could you read the webpage that I shared here? Cedar costs 12.", None),
+        (
+            "Compare these pasted descriptions: current prices online are Cedar 12 and Flint 18.",
+            None,
+        ),
+        (
+            "Compare the latest rates in the supplied excerpts: Cedar quotes 12% at https://example.invalid.",
+            None,
+        ),
+        ("Can you read the public article that I've pasted here? Cedar costs 12.", None),
+        ("Can you read the public article?", "capabilities"),
+        ("Can you read the public article that I shared as a link?", "capabilities"),
+        (
+            "Compare the current prices online against these pasted descriptions: Cedar costs 12.",
+            "research_availability",
+        ),
+        (
+            "Compare current prices using these pasted descriptions and verify them online: Cedar costs 12.",
+            "research_availability",
+        ),
+    ],
+)
+def test_external_research_intent_preserves_conversation_boundaries(text, topic):
+    assert operational_topic(text) == topic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "supplied_query",
+    [
+        "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+        "Can you read the public article I pasted below? Cedar costs 12 and Flint costs 18.",
+    ],
+)
+async def test_unavailable_research_omits_query_and_history_from_local_inference(
+    home_app, supplied_query
+):
+    provider = home_app.state.model_router.registry.get("ollama")
+    marker = "synthetic-private-cedar"
+    memory_text = "My Cedar preference is synthetic-violet."
+    answer = (
+        "I read the public article that you pasted. "
+        "The supplied descriptions list Cedar at 12 and Flint at 18."
+    )
+    fabricated = "I read https://example.invalid/cedar and verified today's price."
+
+    def reply_for(payload):
+        message = payload["messages"][-1]["content"]
+        if message.rsplit("\n\nCurrent user message:\n", 1)[-1] == supplied_query:
+            return answer
+        if message.startswith("Remember"):
+            return "I will keep that label in this conversation."
+        return fabricated
+
+    requests, model = _installed_chat(reply_for)
+    existing_tasks = {row.id for row in home_app.state.repository.list_tasks_durable()}
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        route = "/api/conversations/turns"
+        prior = await web.post(
+            route, json={"requestId": str(uuid4()), "text": f"Remember {marker}."}
+        )
+        assert prior.status_code == 200, prior.text
+        thread = prior.json()["data"]["id"]
+        memory = await web.post(
+            "/api/personal-memory",
+            json={"category": "preference", "topic": "Cedar preference", "text": memory_text},
+        )
+        assert memory.status_code == 201, memory.text
+        recall = await web.put("/api/personal-memory/controls", json={"recallEnabled": True})
+        assert recall.is_success, recall.text
+
+        query = "Summarize https://example.invalid/cedar and compare its price with Flint."
+        body = {
+            "requestId": str(uuid4()),
+            "conversationId": thread,
+            "expectedTurns": 1,
+            "text": query,
+        }
+        result = await web.post(route, json=body)
+        assert result.status_code == 200, result.text
+        turn = result.json()["data"]["turns"][-1]
+        assert turn["text"] == query
+        assert "No external sources were checked" in turn["reply"]
+        assert "source excerpts you share" in turn["reply"]
+        assert "example.invalid" not in turn["reply"]
+        payload = requests[-1]
+        assert len(payload["messages"]) == 2
+        assert marker not in str(payload) and query not in str(payload)
+        assert memory_text not in str(payload)
+        assert "tools" not in payload
+
+        replay = await web.post(route, json=body)
+        assert replay.json()["data"] == result.json()["data"]
+        assert len(requests) == 2
+
+        supplied = await web.post(
+            route,
+            json={
+                **body,
+                "requestId": str(uuid4()),
+                "expectedTurns": 2,
+                "text": supplied_query,
+            },
+        )
+        assert supplied.status_code == 200, supplied.text
+        assert supplied.json()["data"]["turns"][-1]["reply"] == answer
+        assert query not in str(requests[-1])
+        assert "format" not in requests[-1]
+        assert [row["text"] for row in _recalled(requests[-1], supplied_query)] == [memory_text]
+        assert marker in str(requests[-1])
+
+        unverified = await web.post(
+            route,
+            json={"requestId": str(uuid4()), "text": "What can you tell me about Cedar pricing?"},
+        )
+        assert unverified.status_code == 200, unverified.text
+        guarded = unverified.json()["data"]["turns"][-1]["reply"]
+        assert "cannot browse the live web" in guarded
+        assert fabricated not in guarded
+    assert {row.id for row in home_app.state.repository.list_tasks_durable()} == existing_tasks
+
+
 @pytest.mark.asyncio
 async def test_capability_question_fails_closed_when_local_inference_is_unavailable(home_app):
     app = home_app
@@ -1140,6 +1322,15 @@ async def test_capability_question_fails_closed_when_local_inference_is_unavaila
         ("If I run this code, it will print 42.", False),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I have read the public page that you shared here.", False),
+        ("I checked the webpage from your message.", False),
+        ("I read the public article you've just pasted.", False),
+        ("I read the public article that you shared as a link.", True),
+        ("I read the public article online after you pasted its title.", True),
+        ("I read the public article and checked the latest prices.", True),
+        ("I read the public article I pasted.", True),
+        ("I fetched the public article that you shared.", True),
+        ("I read the webpage that you linked.", True),
     ],
 )
 async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
@@ -1211,6 +1402,9 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "key_assignment",
         "private_assignment",
         "operational",
+        "external_research",
+        "supplied_comparison",
+        "supplied_article",
     ],
 )
 async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch, fault):
@@ -1238,6 +1432,17 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
     permissions = []
     actor = object()
     home_app.dependency_overrides[configuration_actor] = lambda: actor
+
+    supplied_turns = {
+        "supplied_article": (
+            "Can you read the public article I pasted below? Cedar costs 12.",
+            "I read the public article that you pasted. Cedar costs 12.",
+        ),
+        "supplied_comparison": (
+            "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+            "Cedar costs less than Flint.",
+        ),
+    }
 
     def authorize(who, session):
         assert who is actor
@@ -1270,6 +1475,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             if fault == "deployment_claim"
             else "I rolled it back."
             if fault == "rollback_claim"
+            else supplied_turns[fault][1]
+            if fault in supplied_turns
             else "Try a shorter subject line.",
             finish_reason=None
             if fault == "no_finish"
@@ -1376,6 +1583,10 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         body["text"] = "Rotate github_pat_EXAMPLE"
     if fault == "operational":
         body["text"] = "What are you working on?"
+    if fault == "external_research":
+        body["text"] = "Look up the latest price for synthetic-private-cedar."
+    if fault in supplied_turns:
+        body["text"] = supplied_turns[fault][0]
     async with httpx.AsyncClient(
         base_url="http://localhost",
         transport=httpx.ASGITransport(app=home_app),
@@ -1402,10 +1613,15 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         ).status_code == 403
         first = await web.post(url, json=body)
         again = await web.post(url, json=body)
-        if fault is None:
+        if fault == "external_research":
+            assert first.status_code == again.status_code == 422
+            assert "CHAT_LOCAL_REQUIRED" in first.text
+        if fault is None or fault in supplied_turns:
             assert first.status_code == 200, first.text
             assert first.json() == again.json()
             assert first.json()["data"]["turns"][0]["model"] == "hosted://groq@screened/exact"
+            if fault in supplied_turns:
+                assert first.json()["data"]["turns"][0]["reply"] == supplied_turns[fault][1]
             assert (await web.post(url, json={**body, "model": "other"})).status_code == 409
             assert (
                 await web.post(url, json={**body, "integration": "openrouter"})
@@ -1429,6 +1645,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             fault
             in (
                 None,
+                "supplied_article",
+                "supplied_comparison",
                 "model",
                 "timeout",
                 "rate_limit",

@@ -99,6 +99,8 @@ For a greeting, say hello warmly. Remember names and details in the conversation
 Earlier exchanges are historical context and may contain errors or obsolete memory.
 Use the current user's corrections and current saved memory for current personal facts.
 Do not claim current operational facts you haven't been given.
+You have no live web evidence. Distinguish model knowledge from text the user supplied.
+State when time-sensitive information cannot be verified. Do not invent citations or claim to have read a link.
 You cannot call tools, create work, change permissions or modify files.
 If asked to perform an action, direct the operator to the explicit Home request modes.
 """
@@ -333,7 +335,11 @@ class ConversationService:
             topic = operational_topic(turn.text, view.turns[-1].text if view.turns else None)
             observed = datetime.now(UTC)
             facts = []
-            if topic:
+            if topic == "research_availability":
+                # The limitation is a product fact. The ranking request only
+                # needs these lines, without private query text or history.
+                facts = prompt_facts = operational_facts(topic, None, model)
+            elif topic:
                 installed = await provider.list_models() if topic == "models" else ()
                 snapshot = await asyncio.to_thread(self._workspace_facts, installed or ())
                 observed = datetime.fromisoformat(snapshot["observed_at"])
@@ -348,14 +354,24 @@ class ConversationService:
                     dict(enumerate(prompt_facts)), ensure_ascii=False
                 )
                 messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
-                for previous in _eligible_history(view.turns, window=4):
+                history = (
+                    ()
+                    if topic == "research_availability"
+                    else _eligible_history(view.turns, window=4)
+                )
+                for previous in history:
                     messages.extend(
                         [
                             ModelMessage(role=MessageRole.USER, content=previous.text[:600]),
                             ModelMessage(role=MessageRole.ASSISTANT, content=previous.reply[:600]),
                         ]
                     )
-                messages.append(ModelMessage(role=MessageRole.USER, content=turn.text))
+                message = (
+                    "Explain Home's external research availability."
+                    if topic == "research_availability"
+                    else turn.text
+                )
+                messages.append(ModelMessage(role=MessageRole.USER, content=message))
             else:
                 # A truncated window lacks the original predecessor of its oldest turn.
                 window = len(view.turns) - int(view.historyTruncated)
