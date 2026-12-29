@@ -423,6 +423,7 @@ def test_campaign_covers_first_day_and_requires_elapsed_time(
     home = tmp_path / "runtime"
     record_event(home, "supervisor.started", at=start)
     record_event(home, "supervisor.started", at=start + timedelta(minutes=10))
+    record_event(home, "process.startupTimeout", component="web", at=start + timedelta(minutes=10))
     record_event(home, "process.failure", component="api", at=start + timedelta(minutes=11))
     record_event(
         home,
@@ -456,11 +457,13 @@ def test_campaign_covers_first_day_and_requires_elapsed_time(
         "supervisorStarts": 2,
         "uncleanShutdownsDetected": 1,
         "processFailures": 1,
+        "startupTimeouts": 1,
         "workerLivenessRecoveries": 1,
     }
     markdown = next((tmp_path / "out").glob("*/acceptance.md")).read_text(encoding="utf-8")
     assert "2 supervisor starts" in markdown
     assert "1 process failure" in markdown
+    assert "1 startup timeout" in markdown
     assert "1 worker recovery" in markdown
     assert check["status"] == expected
     assert report["criteria"][0]["status"] == expected
@@ -508,6 +511,10 @@ def test_reject_invalid_campaign_start(tmp_path, value):
         "missing_component",
         "event_alias",
         "bad_detail",
+        "long_detail",
+        "multiline",
+        "malformed_event_offset",
+        "malformed_update_offset",
         "aliased_start",
         "lost_tail",
         "inflated",
@@ -564,6 +571,15 @@ def test_campaign_cannot_consume_ambiguous_ledger_or_launch_live_work(tmp_path, 
     if bad == "missing_component":
         document["recentEvents"][-1]["kind"] = "supervisor.failed"
         del document["recentEvents"][-1]["component"]
+    if bad == "long_detail":
+        document["recentEvents"][-1]["detail"] = "x" * 241
+    if bad == "multiline":
+        document["recentEvents"][-1]["detail"] = "first\nsecond"
+    if bad == "malformed_event_offset":
+        document["recentEvents"][-1]["at"] = last + "T12:00:00+11:60"
+    if bad == "malformed_update_offset":
+        stamp = datetime.fromisoformat(document["updatedAt"]).astimezone(UTC).replace(tzinfo=None)
+        document["updatedAt"] = (stamp + timedelta(minutes=99)).isoformat() + "+00:99"
     if bad == "bad_detail":
         document["recentEvents"][-1]["detail"] = {}
     if bad == "tail_failure":
@@ -735,3 +751,67 @@ def test_saturated_tail_proves_counts_for_newer_dates(tmp_path, monkeypatch, mod
     report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
     expected = "PASS" if mode == "rollover" else "BLOCKED"
     assert report["checks"][0]["status"] == report["criteria"][0]["status"] == expected
+
+
+@pytest.mark.parametrize(
+    "offset", ["+00:99", "-01:60", "+00:01:60", "+0:60", "-00:61", "+24:00", "+09:00:99"]
+)
+def test_campaign_offset_is_validated_before_normalization(tmp_path, monkeypatch, offset):
+    from datetime import UTC, datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 12, 12, tzinfo=UTC)
+
+    monkeypatch.setattr(host, "datetime", Clock)
+    monkeypatch.setattr(host, "run_check", lambda *_a, **_kw: pytest.fail("live dispatch"))
+    with pytest.raises(SystemExit) as error:
+        host.main(
+            [
+                "--out",
+                str(tmp_path / "out"),
+                "--reliability-runtime-home",
+                str(tmp_path),
+                "--campaign-start",
+                "2026-12-05T13:15:00" + offset,
+                "--local-model",
+                "--model",
+                "fixture",
+            ]
+        )
+    assert error.value.code == 2
+    assert not (tmp_path / "out").exists()
+
+
+def test_backup_counts_as_observation_without_an_active_day(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor.reliability import record_event
+
+    now = datetime.now(UTC)
+    home = tmp_path / "runtime"
+    record_event(home, "supervisor.started", at=now - timedelta(days=7))
+    for day in range(7, 0, -1):
+        record_event(home, "supervisor.activeDay", at=now - timedelta(days=day))
+    record_event(home, "backup.success", at=now)
+    out = tmp_path / "out"
+    assert (
+        host.main(
+            [
+                "--out",
+                str(out),
+                "--reliability-runtime-home",
+                str(home),
+                "--campaign-start",
+                (now - timedelta(days=7)).isoformat(),
+            ]
+        )
+        == 2
+    )
+    report = json.loads(next(out.glob("*/acceptance.json")).read_bytes())
+    check = report["checks"][0]
+    assert check["status"] == "BLOCKED" and check["observedDays"] == 8
+    assert check["activeDays"] == 7
+    markdown = next(out.glob("*/acceptance.md")).read_text(encoding="utf-8")
+    assert "Supervisor heartbeat on 7/8 UTC dates" in markdown

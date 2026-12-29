@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from datetime import UTC, date, datetime
@@ -172,10 +173,25 @@ def _ledger_snapshot(path: Path):
         return {}, "invalid"
 
 
+def _timestamp(value):
+    # fromisoformat normalizes offset minutes such as +00:99, changing
+    # both UTC date coverage and elapsed time. Reject them before conversion.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+        r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        value,
+    ):
+        raise ValueError(
+            "expected an ISO date and time with Z or a signed HH:MM offset"
+        )
+    return datetime.fromisoformat(value)
+
+
 def _ledger_integrity(document, summary, now):
     """Check the supervisor counter vocabulary and reconcile the retained event tail."""
     from app.runtime_supervisor.reliability import (
         COMPONENTS,
+        MAX_DETAIL_LENGTH,
         MAX_RECENT_EVENTS,
         SCHEMA_VERSION,
     )
@@ -222,7 +238,7 @@ def _ledger_integrity(document, summary, now):
     total = 0
     updated = None
     try:
-        stamp = datetime.fromisoformat(document["updatedAt"])
+        stamp = _timestamp(document["updatedAt"])
         if stamp.utcoffset() is None or stamp > now:
             valid = False
         else:
@@ -258,7 +274,7 @@ def _ledger_integrity(document, summary, now):
     first_day = previous_day = None
     for item in events if isinstance(events, list) else ():
         try:
-            at = datetime.fromisoformat(item["at"])
+            at = _timestamp(item["at"])
             if at.utcoffset() is None or at > now:
                 valid = False
                 continue
@@ -278,8 +294,21 @@ def _ledger_integrity(document, summary, now):
             previous_day = day
             first_day = first_day or day
             key = pairs[kind, item["component"]]
-            if item["detail"] is not None and not isinstance(item["detail"], str):
-                valid = False
+            detail = item["detail"]
+            if detail is not None:
+                if (
+                    not isinstance(detail, str)
+                    or not 1 <= len(detail) <= MAX_DETAIL_LENGTH
+                ):
+                    valid = False
+                else:
+                    # The writer collapses whitespace before truncating. An
+                    # exact-limit prefix can therefore end at a single space.
+                    normalized = " ".join(detail.split())
+                    if detail != normalized and not (
+                        len(detail) == MAX_DETAIL_LENGTH and detail == normalized + " "
+                    ):
+                        valid = False
             tail[day, key] = tail.get((day, key), 0) + 1
             count = days[day][key]
             if key not in permitted or type(count) is not int or count < tail[day, key]:
@@ -348,10 +377,12 @@ def evaluate_reliability(
             "supervisorStarts": summary["supervisorStarts"],
             "uncleanShutdownsDetected": summary["uncleanShutdownsDetected"],
             "processFailures": sum(summary["processFailures"].values()),
+            "startupTimeouts": sum(summary["startupTimeouts"].values()),
             "workerLivenessRecoveries": summary["workerLivenessRecoveries"],
         },
         "windowDays": summary["windowDays"],
         "observedDays": summary["observedDays"] if valid else None,
+        "activeDays": summary["activeDays"] if valid else None,
         "windowComplete": evidence == "complete",
         "summary": summary if valid else None,
     }
@@ -371,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     window = parser.add_mutually_exclusive_group()
     window.add_argument(
         "--campaign-start",
-        type=datetime.fromisoformat,
+        type=_timestamp,
         help="Reported start with UTC offset. Include every touched UTC date and require 168 elapsed hours.",
     )
     window.add_argument(
@@ -621,6 +652,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"- reliability window observed: {reliability_check['observedDays']}/"
                 f"{reliability_check['windowDays']} UTC days"
             )
+            lines.append(
+                f"- Supervisor heartbeat on {reliability_check['activeDays']}/"
+                f"{reliability_check['windowDays']} UTC dates."
+            )
         signals = reliability_check["recoverySignals"]
         if signals is None:
             lines.append(
@@ -641,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
                         "unclean shutdowns",
                     ),
                     ("processFailures", "process failure", "process failures"),
+                    ("startupTimeouts", "startup timeout", "startup timeouts"),
                     (
                         "workerLivenessRecoveries",
                         "worker recovery attempt",

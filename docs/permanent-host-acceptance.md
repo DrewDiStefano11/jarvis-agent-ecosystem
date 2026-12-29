@@ -61,7 +61,12 @@ in the window and a supervisor start, with no supervisor failure or unconfirmed 
 termination. It is `BLOCKED` when any required heartbeat or start is missing and `FAIL` when a
 failure or termination failure is recorded. A `FAIL` produces exit 1.
 Rolling dates alone leave Criterion A blocked even if the ledger check passes.
-For campaign acceptance, provide `--campaign-start` with the recorded UTC offset.
+For campaign acceptance, supply the recorded start using `--campaign-start`.
+Use an ISO date and time with `Z` or a signed `HH:MM` UTC offset. The
+wrapper checks numeric offset fields before time conversion. It reports
+heartbeat coverage separately from dates with any activity and lists
+process startup timeouts separately from exits. A backup alone cannot
+establish a heartbeat.
 The check must cover every UTC date touched and at least 168 elapsed hours.
 Use the actual start receipt and retain the offset. For example, if the recorded
 start was midnight UTC on December 1, run the following read-only command.
