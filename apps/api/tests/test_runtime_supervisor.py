@@ -2419,3 +2419,46 @@ def test_doctor_reports_uninstalled_or_unqueryable_autostart(
         else:
             assert autostart_check["status"] == "warning"
             assert "could not verify" in autostart_check["detail"]
+
+
+@pytest.mark.parametrize("damage", ["recursion", "surrogate", "oversize", "huge_totals"])
+def test_supervisor_state_survives_unreadable_reliability_data(tmp_path, monkeypatch, damage):
+    config = make_config(tmp_path)
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    path = config.runtime_home / "reliability.json"
+    raw = b'{"recentEvents": [{"at":"", "kind":"backup.success", "detail":"\\ud800"}]}'
+    if damage == "recursion":
+        raw = b'{"days":' + b"[" * 5000 + b"]" * 5000 + b"}"
+    if damage == "oversize":
+        raw = b"{}" + b" " * 1048576
+    if damage == "huge_totals":
+        from datetime import UTC, datetime, timedelta
+
+        today = datetime.now(UTC).date()
+        counter = b'{"event.supervisor.started":' + b"9" * 4300 + b"}"
+        raw = (
+            b'{"days":{'
+            + b",".join(
+                b'"' + (today - timedelta(days=day)).isoformat().encode() + b'":' + counter
+                for day in (0, 1)
+            )
+            + b"}}"
+        )
+    path.write_bytes(raw)
+    supervisor = RuntimeSupervisor(config)
+
+    class FakeJob:
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", FakeJob)
+    monkeypatch.setattr(supervisor, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(supervisor, "_probe_dependencies", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_ordered", lambda: None)
+    supervisor.stop_requested = True
+    assert supervisor.run() == 0
+    state = read_json(config.state_path)
+    assert state["supervisorState"] == "stopped"
+    assert state["reliability"]["status"] == "blocked"
+    assert not state["reliability"]["recentEvents"]
+    assert path.read_bytes() == raw

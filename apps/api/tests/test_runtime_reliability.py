@@ -36,7 +36,7 @@ def test_rolling_window_records_active_days_and_passes_complete_week(tmp_path: P
 
 def test_incomplete_window_blocks_reliability_assessment(tmp_path: Path) -> None:
     now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
-    record_event(tmp_path, "supervisor.started", at=now - timedelta(days=3))
+    record_event(tmp_path, "supervisor.started", at=now - timedelta(days=5))
     for offset in range(6):
         record_event(
             tmp_path,
@@ -136,7 +136,9 @@ def test_events_outside_window_are_ignored_and_retention_prunes_old_days(tmp_pat
 
 def test_reliability_bounds_recent_events_and_sanitizes_details(tmp_path: Path) -> None:
     now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
-    record_event(tmp_path, "process.failure", at=now, detail="line1\nline2\t" + "x" * 600)
+    record_event(
+        tmp_path, "process.failure", component="api", at=now, detail="line1\nline2\t" + "x" * 600
+    )
     for index in range(MAX_RECENT_EVENTS + 10):
         record_event(tmp_path, "supervisor.activeDay", at=now, detail=f"event {index}")
     summary = summarize(tmp_path, window_days=7, now=now)
@@ -147,7 +149,9 @@ def test_reliability_bounds_recent_events_and_sanitizes_details(tmp_path: Path) 
     assert len(first["detail"] or "") <= 20
 
     separate = tmp_path / "details"
-    record_event(separate, "process.failure", at=now, detail="line1\nline2\t" + "x" * 600)
+    record_event(
+        separate, "process.failure", component="api", at=now, detail="line1\nline2\t" + "x" * 600
+    )
     event = summarize(separate, window_days=7, now=now)["recentEvents"][0]
     assert "\n" not in event["detail"]
     assert "\t" not in event["detail"]

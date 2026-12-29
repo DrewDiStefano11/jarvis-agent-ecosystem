@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -149,187 +148,31 @@ def validate_production_evidence(
 
 
 def _ledger_snapshot(path: Path):
-    """Read a single bounded file. Reject ambiguous JSON and duplicate keys."""
+    from app.runtime_supervisor.reliability import ledger_snapshot
 
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate ledger key")
-        return result
-
-    try:
-        with path.open("rb") as stream:
-            data = stream.read(1_048_577)
-        if len(data) > 1_048_576:
-            raise ValueError("oversized ledger")
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
-        if not isinstance(value, dict):
-            return {}, "invalid"
-        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        return value, None
-    except FileNotFoundError:
-        return {}, "missing"
-    except (OSError, ValueError, RecursionError, OverflowError):
-        return {}, "invalid"
+    return ledger_snapshot(path)
 
 
 def _timestamp(value):
-    # fromisoformat normalizes offset minutes such as +00:99, changing
-    # both UTC date coverage and elapsed time. Reject them before conversion.
-    if not isinstance(value, str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
-        r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
-        value,
-    ):
-        raise ValueError(
-            "expected an ISO date and time with Z or a signed HH:MM offset"
-        )
-    return datetime.fromisoformat(value)
+    # Only acceptance runs that request reliability need the supervisor.
+    if str(ROOT / "apps/api") not in sys.path:
+        sys.path.insert(0, str(ROOT / "apps/api"))
+    from app.runtime_supervisor.reliability import ledger_timestamp
 
-
-def _ledger_integrity(document, summary, now):
-    """Check the supervisor counter vocabulary and reconcile the retained event tail."""
-    from app.runtime_supervisor.reliability import (
-        COMPONENTS,
-        MAX_DETAIL_LENGTH,
-        MAX_RECENT_EVENTS,
-        SCHEMA_VERSION,
-    )
-
-    names = {
-        "supervisor.activeDay",
-        "supervisor.started",
-        "supervisor.cleanShutdown",
-        "supervisor.uncleanShutdownDetected",
-        "supervisor.failed",
-        "ollama.unavailable",
-        "ollama.recovered",
-        "backup.success",
-        "backup.failure",
-    }
-    pairs = {(name, None): "event." + name for name in names}
-    pairs["worker.livenessRecovery", "autonomous_worker"] = (
-        "event.worker.livenessRecovery.autonomous_worker"
-    )
-    pairs.update(
-        {
-            (kind, name): f"event.{kind}.{name}"
-            for name in COMPONENTS
-            for kind in (
-                "process.started",
-                "process.startupTimeout",
-                "process.failure",
-                "process.terminationFailure",
-            )
-        }
-    )
-    permitted = set(pairs.values())
-    days = document.get("days")
-    events = document.get("recentEvents")
-    valid = (
-        type(document.get("schemaVersion")) is int
-        and document["schemaVersion"] == SCHEMA_VERSION
-        and isinstance(days, dict)
-        and bool(days)
-        and isinstance(events, list)
-        and 0 < len(events) <= MAX_RECENT_EVENTS
-    )
-    failed = False
-    total = 0
-    updated = None
-    try:
-        stamp = _timestamp(document["updatedAt"])
-        if stamp.utcoffset() is None or stamp > now:
-            valid = False
-        else:
-            updated = stamp.astimezone(UTC)
-    except (TypeError, ValueError, KeyError, OverflowError):
-        valid = False
-    for day, counters in days.items() if isinstance(days, dict) else ():
-        try:
-            bucket = date.fromisoformat(day)
-            if (
-                bucket.isoformat() != day
-                or updated is None
-                or bucket > updated.date()
-                or day > summary["windowEnd"]
-            ):
-                valid = False
-        except ValueError:
-            valid = False
-        if (
-            not isinstance(counters, dict)
-            or not counters
-            or any(
-                key not in permitted or type(value) is not int or not 0 < value < 2**63
-                for key, value in counters.items()
-            )
-        ):
-            valid = False
-        else:
-            total += sum(counters.values())
-    if not isinstance(events, list) or len(events) != min(MAX_RECENT_EVENTS, total):
-        valid = False
-    tail = {}
-    first_day = previous_day = None
-    for item in events if isinstance(events, list) else ():
-        try:
-            at = _timestamp(item["at"])
-            if at.utcoffset() is None or at > now:
-                valid = False
-                continue
-            if updated is None or at > updated:
-                valid = False
-            day = at.astimezone(UTC).date().isoformat()
-            kind = item["kind"]
-            if summary["windowStart"] <= day <= summary["windowEnd"] and kind in (
-                "supervisor.failed",
-                "process.terminationFailure",
-            ):
-                failed = True
-            # Identify a definite failure even if other fields are malformed.
-            # Retention can truncate the oldest UTC day, never a newer one.
-            if previous_day and day < previous_day:
-                valid = False
-            previous_day = day
-            first_day = first_day or day
-            key = pairs[kind, item["component"]]
-            detail = item["detail"]
-            if detail is not None:
-                if (
-                    not isinstance(detail, str)
-                    or not 1 <= len(detail) <= MAX_DETAIL_LENGTH
-                ):
-                    valid = False
-                else:
-                    # The writer collapses whitespace before truncating. An
-                    # exact-limit prefix can therefore end at a single space.
-                    normalized = " ".join(detail.split())
-                    if detail != normalized and not (
-                        len(detail) == MAX_DETAIL_LENGTH and detail == normalized + " "
-                    ):
-                        valid = False
-            tail[day, key] = tail.get((day, key), 0) + 1
-            count = days[day][key]
-            if key not in permitted or type(count) is not int or count < tail[day, key]:
-                valid = False
-        except (KeyError, ValueError, TypeError, OverflowError):
-            valid = False
-    if valid and first_day is not None:
-        for day, counters in days.items():
-            if day > first_day and any(
-                tail.get((day, key)) != count for key, count in counters.items()
-            ):
-                valid = False
-    return valid, failed
+    return ledger_timestamp(value)
 
 
 def evaluate_reliability(
     runtime_home: Path, window_days: int, *, now=None, start=None
 ) -> dict:
     """Aggregate the supervisor's durable runtime ledger into an acceptance check."""
-    sys.path.insert(0, str(ROOT / "apps/api"))
-    from app.runtime_supervisor.reliability import reliability_path, summarize_ledger
+    if str(ROOT / "apps/api") not in sys.path:
+        sys.path.insert(0, str(ROOT / "apps/api"))
+    from app.runtime_supervisor.reliability import (
+        ledger_integrity,
+        reliability_path,
+        summarize_ledger,
+    )
 
     document, problem = _ledger_snapshot(reliability_path(runtime_home))
     # Capture one observation after acquisition. The supervisor may update
@@ -361,7 +204,7 @@ def evaluate_reliability(
     summary = summarize_ledger(
         {"days": document.get("days")}, window_days=window_days, now=now
     )
-    valid, confirmed_failure = _ledger_integrity(document, summary, now)
+    valid, confirmed_failure = ledger_integrity(document, summary, now)
     if confirmed_failure or summary["status"] == "fail":
         status = "FAIL"
     elif valid and summary["status"] == "pass":

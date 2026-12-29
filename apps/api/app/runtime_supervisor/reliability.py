@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from app.runtime_supervisor.io import atomic_write_json, read_json, utc_now
+from app.runtime_supervisor.io import atomic_write_json, utc_now
 
 SCHEMA_VERSION = 1
 RELIABILITY_FILENAME = "reliability.json"
@@ -28,14 +29,179 @@ def _as_utc(value: datetime | None) -> datetime:
     return current.astimezone(UTC)
 
 
-def _valid_day(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
+def ledger_snapshot(path: Path) -> tuple[dict[str, Any], str | None]:
+    """Read a single bounded file. Reject ambiguous JSON and duplicate keys."""
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate ledger key")
+        return result
+
     try:
-        date.fromisoformat(value)
-    except ValueError:
-        return False
-    return True
+        with path.open("rb") as stream:
+            data = stream.read(1_048_577)
+        if len(data) > 1_048_576:
+            raise ValueError("oversized ledger")
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        if not isinstance(value, dict):
+            return {}, "invalid"
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return value, None
+    except FileNotFoundError:
+        return {}, "missing"
+    except (OSError, ValueError, RecursionError, OverflowError):
+        return {}, "invalid"
+
+
+def ledger_timestamp(value: object) -> datetime:
+    # fromisoformat normalizes offset minutes such as +00:99, changing
+    # both UTC date coverage and elapsed time. Reject them before conversion.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+        r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        value,
+    ):
+        raise ValueError("expected an ISO date and time with Z or a signed HH:MM offset")
+    return datetime.fromisoformat(value)
+
+
+def ledger_integrity(
+    document: dict[str, Any], summary: dict[str, Any], now: datetime
+) -> tuple[bool, bool]:
+    """Check the supervisor counter vocabulary and reconcile the retained event tail."""
+    names = {
+        "supervisor.activeDay",
+        "supervisor.started",
+        "supervisor.cleanShutdown",
+        "supervisor.uncleanShutdownDetected",
+        "supervisor.failed",
+        "ollama.unavailable",
+        "ollama.recovered",
+        "backup.success",
+        "backup.failure",
+    }
+    pairs = {(name, None): "event." + name for name in names}
+    pairs["worker.livenessRecovery", "autonomous_worker"] = (
+        "event.worker.livenessRecovery.autonomous_worker"
+    )
+    pairs.update(
+        {
+            (kind, name): f"event.{kind}.{name}"
+            for name in COMPONENTS
+            for kind in (
+                "process.started",
+                "process.startupTimeout",
+                "process.failure",
+                "process.terminationFailure",
+            )
+        }
+    )
+    permitted = set(pairs.values())
+    days = document.get("days")
+    events = document.get("recentEvents")
+    valid = (
+        set(document) == {"schemaVersion", "updatedAt", "days", "recentEvents"}
+        and type(document.get("schemaVersion")) is int
+        and document["schemaVersion"] == SCHEMA_VERSION
+        and isinstance(days, dict)
+        and bool(days)
+        and isinstance(events, list)
+        and 0 < len(events) <= MAX_RECENT_EVENTS
+    )
+    failed = False
+    total = 0
+    updated = None
+    try:
+        stamp = ledger_timestamp(document["updatedAt"])
+        if stamp.utcoffset() is None or stamp > now:
+            valid = False
+        else:
+            updated = stamp.astimezone(UTC)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        valid = False
+    for day, counters in days.items() if isinstance(days, dict) else ():
+        try:
+            bucket = date.fromisoformat(day)
+            if (
+                bucket.isoformat() != day
+                or updated is None
+                or bucket > updated.date()
+                or day > summary["windowEnd"]
+            ):
+                valid = False
+        except ValueError:
+            valid = False
+        if (
+            not isinstance(counters, dict)
+            or not counters
+            or any(
+                key not in permitted or type(value) is not int or not 0 < value < 2**63
+                for key, value in counters.items()
+            )
+        ):
+            valid = False
+        else:
+            total += sum(counters.values())
+    if not isinstance(events, list) or len(events) != min(MAX_RECENT_EVENTS, total):
+        valid = False
+    tail = {}
+    first_day = previous_day = None
+    for item in events if isinstance(events, list) else ():
+        try:
+            if not isinstance(item, dict) or set(item) != {"at", "kind", "component", "detail"}:
+                valid = False
+            at = ledger_timestamp(item["at"])
+            if at.utcoffset() is None or at > now:
+                valid = False
+                continue
+            if updated is None or at > updated:
+                valid = False
+            day = at.astimezone(UTC).date().isoformat()
+            kind = item["kind"]
+            if summary["windowStart"] <= day <= summary["windowEnd"] and kind in (
+                "supervisor.failed",
+                "process.terminationFailure",
+            ):
+                failed = True
+            # Identify a definite failure even if other fields are malformed.
+            # Retention can truncate the oldest UTC day, never a newer one.
+            if previous_day and day < previous_day:
+                valid = False
+            previous_day = day
+            first_day = first_day or day
+            key = pairs[kind, item["component"]]
+            detail = item["detail"]
+            if detail is not None:
+                if not isinstance(detail, str) or not 1 <= len(detail) <= MAX_DETAIL_LENGTH:
+                    valid = False
+                else:
+                    # The writer collapses whitespace before truncating. An
+                    # exact-limit prefix can therefore end at a single space.
+                    normalized = " ".join(detail.split())
+                    if detail != normalized and not (
+                        len(detail) == MAX_DETAIL_LENGTH and detail == normalized + " "
+                    ):
+                        valid = False
+            tail[day, key] = tail.get((day, key), 0) + 1
+            count = days[day][key]
+            if key not in permitted or type(count) is not int or count < tail[day, key]:
+                valid = False
+        except (KeyError, ValueError, TypeError, OverflowError):
+            valid = False
+    if valid and first_day is not None:
+        for day, counters in days.items():
+            if day > first_day and any(
+                tail.get((day, key)) != count for key, count in counters.items()
+            ):
+                valid = False
+    return valid, failed
+
+
+def _check_history(document: dict[str, Any], now: datetime) -> None:
+    window = {"windowStart": date.min.isoformat(), "windowEnd": now.date().isoformat()}
+    if not ledger_integrity(document, window, now)[0]:
+        raise ValueError("Invalid supervisor reliability ledger")
 
 
 def _sanitize_detail(detail: str | None) -> str | None:
@@ -69,50 +235,26 @@ def record_event(
     timestamp = _as_utc(at)
     day_key = timestamp.date().isoformat()
     path = reliability_path(runtime_home)
-    # Never turn a read failure into an apparently fresh, empty history.
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        document = {}
-    if not isinstance(document, dict):
+    # Never repair or truncate evidence as a side effect of appending.
+    # The same rules apply to the writer and to the acceptance reader.
+    document, problem = ledger_snapshot(path)
+    updated_at = utc_now()
+    current = ledger_timestamp(updated_at).astimezone(UTC)
+    if problem == "invalid":
         raise ValueError("Invalid supervisor reliability ledger")
-    raw_days = document.get("days")
-    days: dict[str, dict[str, int]] = {}
-    if isinstance(raw_days, dict):
-        for key, counters in raw_days.items():
-            if not _valid_day(key) or not isinstance(counters, dict):
-                continue
-            cleaned = {
-                name: value
-                for name, value in counters.items()
-                if isinstance(name, str)
-                and isinstance(value, int)
-                and not isinstance(value, bool)
-                and value >= 0
-            }
-            if cleaned:
-                days[key] = cleaned
+    if problem is None:
+        _check_history(document, current)
+    days = document.get("days", {})
     counters = days.setdefault(day_key, {})
     key = _counter_key(kind, component)
     counters[key] = counters.get(key, 0) + 1
     cutoff = timestamp.date() - timedelta(days=max(1, retention_days) - 1)
     days = {key: value for key, value in days.items() if date.fromisoformat(key) >= cutoff}
-    raw_events = document.get("recentEvents")
-    events = [
+    retained_events = [
         event
-        for event in (raw_events if isinstance(raw_events, list) else [])
-        if isinstance(event, dict)
+        for event in document.get("recentEvents", [])
+        if ledger_timestamp(event["at"]).astimezone(UTC).date() >= cutoff
     ]
-    retained_events = []
-    for event in events:
-        at_value = event.get("at")
-        if isinstance(at_value, str) and len(at_value) >= 10:
-            try:
-                if date.fromisoformat(at_value[:10]) < cutoff:
-                    continue
-            except ValueError:
-                pass
-        retained_events.append(event)
     events = retained_events[-(MAX_RECENT_EVENTS - 1) :] if MAX_RECENT_EVENTS > 1 else []
     events.append(
         {
@@ -124,10 +266,11 @@ def record_event(
     )
     updated = {
         "schemaVersion": SCHEMA_VERSION,
-        "updatedAt": utc_now(),
+        "updatedAt": updated_at,
         "days": dict(sorted(days.items())),
         "recentEvents": events,
     }
+    _check_history(updated, current)
     # A short concurrent read of the destination can block Windows
     # os.replace. Retry only this single-writer ledger, keeping the event
     # and counters fixed. Other supervisor writes keep their own fences.
@@ -159,9 +302,14 @@ def summarize(
 ) -> dict[str, Any]:
     """Aggregate bounded reliability counters over a rolling UTC-day window."""
 
-    return summarize_ledger(
-        read_json(reliability_path(runtime_home)) or {}, window_days=window_days, now=now
-    )
+    document, problem = ledger_snapshot(reliability_path(runtime_home))
+    summary = summarize_ledger(document, window_days=window_days, now=now)
+    # Partial counters can help diagnosis, but cannot prove success.
+    if summary["status"] == "pass" and (
+        problem or not ledger_integrity(document, summary, datetime.now(UTC))[0]
+    ):
+        summary["status"] = "blocked"
+    return summary
 
 
 def summarize_ledger(
@@ -190,7 +338,7 @@ def summarize_ledger(
                 isinstance(key, str)
                 and isinstance(value, int)
                 and not isinstance(value, bool)
-                and value >= 0
+                and 0 <= value < 2**63
             ):
                 totals[key] = totals.get(key, 0) + value
                 if key == heartbeat and value > 0:

@@ -956,3 +956,49 @@ def test_direct_observation_refuses_naive_time(tmp_path, invalid):
             start=start.replace(tzinfo=None) if invalid == "start" else start,
             now=end.replace(tzinfo=None) if invalid == "now" else end,
         )
+
+
+@pytest.mark.parametrize("damage", ["failure", "schema", "duplicate", "incompatible", "tail"])
+def test_supervisor_never_replaces_damaged_evidence_with_a_passing_history(tmp_path, damage):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor.reliability import (
+        MAX_RECENT_EVENTS,
+        record_event,
+        reliability_path,
+        summarize,
+    )
+
+    home = tmp_path / "runtime"
+    now = datetime.now(UTC)
+    start = now - timedelta(days=7)
+    record_event(home, "supervisor.started", at=start)
+    record_event(home, "supervisor.failed", at=start)
+    for offset in range(8):
+        record_event(home, "supervisor.activeDay", at=start + timedelta(days=offset))
+    doc = record_event(home, "backup.success", at=now)
+    doc["days"][now.date().isoformat()]["event.backup.success"] = MAX_RECENT_EVENTS
+    doc["recentEvents"] = [doc["recentEvents"][-1]] * MAX_RECENT_EVENTS
+    path = reliability_path(home)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    assert host.evaluate_reliability(home, 8)["status"] == "FAIL"
+
+    if damage == "failure":
+        doc["days"][start.date().isoformat()]["event.supervisor.failed"] = "1"
+    if damage == "schema":
+        doc["schemaVersion"] = True
+    if damage == "incompatible":
+        doc["extra"] = 1
+    if damage == "tail":
+        doc["recentEvents"][-1] = {**doc["recentEvents"][-1], "kind": "backup.failure"}
+    text = json.dumps(doc)
+    if damage == "duplicate":
+        text = '{"days":{},' + text[1:]
+    before = text.encode()
+    path.write_bytes(before)
+    assert host.evaluate_reliability(home, 8)["status"] != "PASS"
+    with pytest.raises(ValueError):
+        record_event(home, "backup.success")
+    assert path.read_bytes() == before
+    assert host.evaluate_reliability(home, 8)["status"] != "PASS"
+    assert summarize(home, window_days=8)["status"] != "pass"

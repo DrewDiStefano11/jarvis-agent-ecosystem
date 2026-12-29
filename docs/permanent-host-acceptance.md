@@ -88,8 +88,11 @@ reader can briefly block replacement of that file. The supervisor retries
 the same update up to four times for destination sharing or access errors,
 with 150 ms of combined delay. It records a daily heartbeat in memory only
 after persistence. Check supervisor logs for any remaining write failures
-and treat those intervals as evidence gaps. Preserve unreadable history
-for operator recovery.
+and treat those intervals as evidence gaps. The writer validates the same
+bounded snapshot and counters as the observer before appending. If the file
+is unreadable, ambiguous or inconsistent, the supervisor keeps its bytes
+intact and reports the write failure. Preserve the file and logs for operator
+recovery. A replacement history cannot prove coverage of the lost interval.
 The report separately counts supervisor starts, unclean shutdowns, process failures
 and worker recovery attempts. Verify actual restoration with the timestamped evidence.
 A `PASS` here attests only to the
