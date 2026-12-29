@@ -12,8 +12,6 @@ from app.db.models import (
     AgentRuntimeRunRow,
     AuditEventRow,
     IdentityAgentRow,
-    ModelExecutionRow,
-    ResultReviewRow,
     TaskAttemptRow,
     TaskLeaseRow,
     TaskRow,
@@ -34,10 +32,14 @@ def review_message(authorization, session, task_id, trust):
     scope = trust.standing
     if scope is None or trust != authorization.trust():
         deny("STANDING_AUTHORITY_CHANGED")
-    evidence = ImprovementBacklogRepository.development_evidence_in_session(session, task_id)
+    evidence, analysis, review_rows = ImprovementBacklogRepository.development_lineage_in_session(
+        session, task_id
+    )
     if (
         evidence is None
+        or analysis is None
         or evidence.reviewed_plan is None
+        or review_rows is None
         or evidence.reviewed_plan.development_task_id != task_id
         or evidence.entry.priority in {"critical", "high"}
         or evidence.proposal.risk == "high"
@@ -45,15 +47,13 @@ def review_message(authorization, session, task_id, trust):
         or any(item.hard_gate for item in evidence.observations)
     ):
         deny("STANDING_REVIEW_REQUIRED")
-    analysis, _ = ImprovementBacklogRepository.validate_lineage(session, evidence.entry)
     if analysis.baseline.repo_sha != scope.base_sha:
         deny("STANDING_BASE_CHANGED")
     # Reuse the result reviewer's existing provisioned identity and RBAC.
     # A dual-role worker must never convert its own review into authority.
-    review = session.get(ResultReviewRow, evidence.reviewed_plan.review_id)
-    execution = session.get(ModelExecutionRow, review.execution_id) if review else None
-    planner = session.get(AgentRuntimeRunRow, execution.runtime_run_id) if execution else None
-    reviewer = session.get(IdentityAgentRow, review.actor_id) if review else None
+    task, review, execution = review_rows
+    planner = session.get(AgentRuntimeRunRow, execution.runtime_run_id)
+    reviewer = session.get(IdentityAgentRow, review.actor_id)
     if (
         planner is None
         or reviewer is None
@@ -68,7 +68,6 @@ def review_message(authorization, session, task_id, trust):
     app.state.result_review_service.authorize(
         reviewer.id, execution.task_id, review=True, session=session
     )
-    task = session.get(TaskRow, task_id)
     binding = {
         "event_session": state.event_session_id,
         "trust_sha256": digest(trust.model_dump(mode="json")),
@@ -160,6 +159,21 @@ def _lineage(session, task_id, scope, app):
     ):
         deny("STANDING_REVIEW_INVALID")
     return digest(proof)
+
+
+def recheck_reviewer(session, task_id, app):
+    """Local veto after the final installation check in the same signed lineage."""
+    # _lineage already verified the signature and the reviewer's unique stable
+    # key. Time-based permission changes can take effect without a new write.
+    task = session.get(TaskRow, task_id)
+    reviewer = session.scalar(
+        select(IdentityAgentRow.id).where(IdentityAgentRow.stable_key == "local-result-reviewer")
+    )
+    if not reviewer or task is None or not task.parent_task_id:
+        deny("STANDING_REVIEW_REQUIRED")
+    app.state.result_review_service.authorize(
+        reviewer, task.parent_task_id, review=True, session=session
+    )
 
 
 def original_owner(session, task_id, *, live=None):
@@ -265,7 +279,7 @@ def issue(authorization, actor, request):
         original_owner(session, plan.task_id, live=run)
         workspace.authorize(actor, plan.task_id, session, write=True)
         sponsor = app.state.agent_runtime_service.authorizer.authenticate(scope.sponsor_id)
-        authorization.operator(sponsor, session)
+        authorization.standing_sponsor(sponsor, session)
         workspace.authorize(sponsor, plan.task_id, session, write=True)
         try:
             spec = AgentRunSnapshot.model_validate_json(run.snapshot_json).specification
@@ -328,5 +342,15 @@ def issue(authorization, actor, request):
             )
             approval = ApprovedOperatingPolicy(policy_id=identifier, **payload)
             require_scope(session, approval, trust, app)
+        # The signed scope and installation checks can span a change in effective
+        # permissions. Refuse inside this transaction, including on policy replay.
+        authorization.standing_sponsor(sponsor, session)
+        recheck_reviewer(session, plan.task_id, app)
+        workspace.authorize(sponsor, plan.task_id, session, write=True)
+        workspace.authorize(actor, plan.task_id, session, write=True)
+        now = datetime.now(UTC)
+        workspace._reservation_owner(request, plan, run, session, now)
+        if not approval.approved_at <= now < approval.policy.expires_at:
+            deny("OPERATING_POLICY_EXPIRED")
     authorization.leases.repository.refresh_event_cursor()
     return approval

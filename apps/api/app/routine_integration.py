@@ -471,46 +471,52 @@ def _prepare_review_check(
     reader, scope, number, pins, *, authorized_subject=None, issued_times=None
 ):
     issued_times = [] if issued_times is None else issued_times
-    payload = _current_review_payload(
-        reader,
-        scope,
-        number,
-        pins=pins,
-        authorized_subject=authorized_subject,
-        issued_times=issued_times,
-    )
-    require(
-        not _bound_review_checks(reader, pins.review_app_id, payload),
-        "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
-    )
-    _require_fresh_reviews(issued_times)
-    return payload
-
-
-def _current_review_payload(
-    reader, scope, number, *, pins=None, authorized_subject=None, issued_times
-):
-    pins = pins if pins is not None else scope.automatic
-    subject = governance_subject(reader, number)
+    subject, pr = _governance_candidate(reader, number)
     require(
         authorized_subject is None or authorized_subject == subject,
         "ROUTINE_OWNER_ACCEPTANCE_REQUIRED",
     )
-    app = reader.target.reviewer_app
-    pr = reader.pull_request(number)
+    reviewer = reader.target.reviewer_app
+    publisher, branch = pr["user"]["id"], pr["head"]["ref"]
     require(
         pins is not None
-        and app is not None
-        and app.app_id == pins.review_app_id
-        and app.app_id not in {ACTIONS, pins.governance_app_id, pins.app_id}
-        and app.bot_id not in (*scope.publisher_ids, scope.integrator_id, pr["user"]["id"]),
+        and reviewer is not None
+        and reviewer.app_id == pins.review_app_id
+        and reviewer.app_id not in {ACTIONS, pins.governance_app_id, pins.app_id}
+        and reviewer.bot_id not in (*scope.publisher_ids, scope.integrator_id, publisher),
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
-    review_id = _confirmed_review(
-        app, reader.target, number, subject.base, subject.head, reader.reviews(number), issued_times
+
+    def selected_review():
+        return _confirmed_review(
+            reviewer,
+            reader.target,
+            number,
+            subject.base,
+            subject.head,
+            reader.reviews(number),
+            issued_times,
+        )
+
+    review_id = selected_review()
+    payload = check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
+    require(
+        not _bound_review_checks(reader, pins.review_app_id, payload),
+        "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
     )
-    require(subject == governance_subject(reader, number), "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
-    return check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
+    # Check history can take several pages. Select the decisive review again,
+    # keeping both proof timestamps, then re-read the exact prospective merge.
+    require(selected_review() == review_id, "ROUTINE_REVIEWS_CHANGED")
+    current, pull = _governance_candidate(reader, number)
+    require(
+        current == subject
+        and reader.target.reviewer_app == reviewer
+        and pull["user"]["id"] == publisher
+        and pull["head"]["ref"] == branch,
+        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+    )
+    _require_fresh_reviews(issued_times)
+    return payload
 
 
 def _bound_review_checks(reader, app_id, payload):

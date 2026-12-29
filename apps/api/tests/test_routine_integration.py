@@ -2937,6 +2937,56 @@ def test_review_expires_during_paginated_check_history(repo, monkeypatch):
     assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
 
 
+@pytest.mark.parametrize("history", [1, 2])
+@pytest.mark.parametrize(
+    "change", ["dismissed", "superseded", "preview", "retarget", "publisher", "branch", "reviewer"]
+)
+def test_review_history_cannot_publish_after_evidence_changes(repo, history, change):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    pages = []
+    sent = []
+
+    def checks(sha, *, include_history=False):
+        assert include_history and sha == TRIAL
+        pages.append(sha)
+        if len(pages) == history:
+            if change == "dismissed":
+                repo.bot_reviews[0]["state"] = "DISMISSED"
+            elif change == "superseded":
+                repo.bot_reviews.append(dict(repo.bot_reviews[0], id=3, state="CHANGES_REQUESTED"))
+            elif change == "preview":
+                repo.pr["merge_commit_sha"] = MERGED
+            elif change == "retarget":
+                repo.pr["base"]["ref"] = "elsewhere"
+            elif change == "publisher":
+                repo.pr["user"]["id"] = app.bot_id
+            elif change == "branch":
+                repo.pr["head"]["ref"] = "another-branch"
+            else:
+                repo.target = replace(repo.target, reviewer_app=scope.second_reviewer)
+        return []
+
+    def unexpected(request):
+        sent.append(request.method)
+        pytest.fail("withdrawn review reached the GitHub write transport")
+
+    repo.checks = checks
+    broker = SimpleNamespace(resolve=lambda: SecretStr("fixture"))
+    reader = GitHubReader(repo.target, broker, transport=httpx.MockTransport(unexpected))
+    try:
+        with pytest.raises(DomainError):
+            reader.publish_independent_review_check(
+                lambda: prepare_independent_review_check(repo, scope, 12), app.app_id
+            )
+        assert len(pages) == history and not sent
+    finally:
+        reader.close()
+
+
 @pytest.mark.parametrize("phase", ["prepare", "send"])
 def test_governance_rejects_review_expiring_during_check_pagination(repo, monkeypatch, phase):
     app = repo.target.reviewer_app
