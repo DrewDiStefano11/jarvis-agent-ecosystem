@@ -243,6 +243,10 @@ export function Evolution() {
   const confirmedItems = useMemo<EvolutionItem[]>(() => {
     const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
     const seenTaskIds = new Set<string>()
+    // Task artifact IDs can reference the very same loaded rows. Count
+    // distinct evidence available for inspection, once per task.
+    const loadedArtifacts = (taskId: string) =>
+      new Set(artifacts.filter(item => item.taskId === taskId).map(item => item.id)).size
     const mapped: EvolutionItem[] = platformTasks.map(task => {
       seenTaskIds.add(task.id)
       return {
@@ -257,7 +261,7 @@ export function Evolution() {
         taskStatus: task.status,
         demonstration: isShowcase || isSeededGoal(task.id),
         agentIds: task.assignedAgentIds ?? [],
-        artifactCount: (task.artifactIds?.length ?? 0) + artifacts.filter(a => a.taskId === task.id).length,
+        artifactCount: loadedArtifacts(task.id),
         eventCount: auditEvents.filter(e => e.taskId === task.id).length,
       }
     })
@@ -278,7 +282,7 @@ export function Evolution() {
         taskStatus: item.task_status,
         demonstration: isShowcase || isSeededGoal(item.entry.task_id),
         agentIds: linked?.assignedAgentIds ?? [],
-        artifactCount: artifacts.filter(a => a.taskId === item.entry.task_id).length,
+        artifactCount: loadedArtifacts(item.entry.task_id),
         eventCount: auditEvents.filter(e => e.taskId === item.entry.task_id).length,
       })
     }
@@ -625,7 +629,7 @@ export function Evolution() {
                 {selectedItem.taskId && (
                   <div className="evo-kv-row">
                     <span>Loaded evidence</span>
-                    <strong>{selectedItem.artifactCount ?? 0} artifacts · {selectedItem.eventCount ?? 0} audit events</strong>
+                    <strong>{selectedItem.artifactCount ?? 0} {selectedItem.artifactCount === 1 ? 'artifact' : 'artifacts'} · {selectedItem.eventCount ?? 0} audit {selectedItem.eventCount === 1 ? 'event' : 'events'}</strong>
                   </div>
                 )}
                 <div className="evo-kv-row"><span>Cost policy</span><strong>$0.00 / mo ceiling</strong></div>

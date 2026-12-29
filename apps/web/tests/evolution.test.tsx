@@ -57,6 +57,36 @@ describe('Evolution trajectory workspace', () => {
       .toHaveTextContent(loading ? 'Platform only · loading backlog' : 'Platform only · backlog unavailable')
   })
 
+
+  it.each([
+    { platform: true, loaded: true },
+    { platform: false, loaded: true },
+    { platform: true, loaded: false },
+  ])('unique_evidence counts each loaded artifact once ($platform, $loaded)', ({ platform, loaded }) => {
+    const taskId = 'draft-6'
+    const artifact = { id: 'artifact-demo-2', taskId }
+    vi.spyOn(selfImprovementModule, 'useSelfImprovementState').mockReturnValue({
+      loading: false, error: null, authorized: true, available: { backlog: true, candidates: false },
+      baselines: [], candidates: [], schedule: null, refresh: vi.fn(),
+      backlog: [{
+        entry: {
+          id: 'admission-2', task_id: taskId, baseline_id: 'base-1', proposal_id: 'p', weakness_id: 'w',
+          work_kind: 'gather_evidence', priority: 'medium', selected_by: 'operator', selected_at: '2026-12-28T00:00:00Z',
+        },
+        task_status: 'completed',
+      }],
+    })
+    vi.mocked(useAppStore).mockReturnValue({
+      tasks: [{ id: taskId, projectId: platform ? 'jarvis-platform' : null, title: 'Review work',
+        status: 'completed', progress: 100, artifactIds: [artifact.id] }],
+      artifacts: loaded ? [artifact, { ...artifact }] : [],
+      system: { environment: 'local' }, connection: 'connected',
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(screen.getByText('Loaded evidence').nextElementSibling)
+      .toHaveTextContent(loaded ? /^1 artifact · 0 audit events$/ : /^0 artifacts · 0 audit events$/)
+  })
+
   it.each([
     { system: null, connection: 'error', error: 'First refresh failed' },
     { system: null, connection: 'connected', error: null },
