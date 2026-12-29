@@ -77,6 +77,7 @@ class PublicationEntry(Contract):
         "push_intent",
         "pushed",
         "pr_intent",
+        "pr_identified",
         "pr_created",
         "observation",
         "blocked",
@@ -99,7 +100,8 @@ class PublicationEntry(Contract):
             raise ValueError("publication entry requires timezone")
         if (
             (self.kind == "prepared") != (self.plan is not None)
-            or (self.kind in {"push_intent", "pr_intent"}) != (self.request_digest is not None)
+            or (self.kind in {"push_intent", "pr_intent", "pr_identified"})
+            != (self.request_digest is not None)
             or (self.kind == "pr_created")
             != (self.pr_number is not None and self.pr_url is not None)
             or (
@@ -135,11 +137,19 @@ class PublicationSnapshot(Contract):
     push_request_digest: Digest | None = None
     branch_published: bool = False
     pr_request_digest: Digest | None = None
+    pr_identity_digest: Digest | None = None
     pr_number: int | None = None
     pr_url: str | None = None
     observation: PullRequestObservation | None = None
     error_code: str | None = None
     retry_not_before: datetime | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_existing_snapshot(self, handler):
+        payload = handler(self)
+        if self.pr_identity_digest is None:
+            payload.pop("pr_identity_digest", None)
+        return payload
 
 
 class PublicationRequest(Contract):

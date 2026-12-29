@@ -91,17 +91,36 @@ digests before their network effects. Acknowledgement validates checkpoint run,
 attempt, digest, cursor, state reference and metadata. An audit row alone is not
 an acknowledged effect. Original source/metadata pins remain held during effects.
 
+The first prepared entry binds an approval to the task's command in the same
+write transaction as its audit and outbox records. Recovery uses that command,
+including after approval renewal. Another command cannot spend the same
+approval or restart the same task's repository, branch and commit. A changed
+commit still needs its own exact plan and authority.
+
 Each advancement is bounded. Before a push, remote API and Git advertisement
 must agree on the approved previous ref. Only one exact generated feature ref is
 sent, without force. A remote ref already at the exact commit is adopted only
 when protected acknowledged write intent proves this operation attempted it.
 Fresh remote state confirms publication after the response.
 
-Draft PR creation uses a stable task/workspace/repository/branch marker and exact
-metadata digest. Existing matching PRs are independently fetched and reconciled
-before creation or update. Foreign, ambiguous, closed, merged, non-draft or
-changed-head PRs refuse. Lost creation acknowledgement recovers the known PR;
-metadata updates are restricted to title/body on that exact owned PR.
+Draft creation binds the exact base, head, metadata, allowed authors and a
+stable task/workspace/repository/branch marker. The publisher rejects multiple
+matches, forks, unexpected authors, changed refs, non-drafts and closed PRs.
+It re-reads both live refs before writing. A metadata update also re-reads the
+exact PR and binds its number and author before changing only title and body.
+GitHub's [create](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+and [update](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request)
+requests have no expected-head SHA condition. A ref can still change between
+the checks and GitHub applying the request. Keep other writers off the generated
+branch and inspect any conflicting draft before permitting further effects.
+
+A journaled PR write allows only readback on retry. A returned creation number
+and author bind a provisional identity even when the reported refs conflict.
+A known number with no verifiable author stays blocked. If the entire reply
+was lost, recovery requires a single owned match for the original intent.
+Only an independent fresh read of the same destination, exact metadata and
+refs, followed by successful credential revocation and current authority
+checks, can record draft completion. Older incompatible intents stay held.
 
 Rate-limit failures persist bounded retry deadlines. No retry occurs before the
 deadline, and there is no internal polling loop. Authentication, stale base,

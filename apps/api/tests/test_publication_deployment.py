@@ -206,7 +206,7 @@ def test_stock_observer_startup_only_exposes_scoped_metadata(tmp_path, monkeypat
         return (NS(task_id=frozen.plan.task_id, publication=frozen),)
 
     def collect(configured, number, base, guard, *, expected_branch, expected_head):
-        guard()
+        assert guard() is None
         assert configured is read_profile
         assert expected_branch == frozen.plan.branch and expected_head == frozen.plan.commit_sha
         configured.broker.resolve()

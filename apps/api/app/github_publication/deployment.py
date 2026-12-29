@@ -9,6 +9,7 @@ from app.github_publication.observation_profile import (
     GitHubObservationProfileSettings,
     ReadOnlyObservationProfile,
 )
+from app.github_publication.publisher_app import PublisherBroker
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.source_link import DeploymentSourceReader
 from app.github_publication.validation_consumer import PublicationValidationConsumer
@@ -44,8 +45,12 @@ def observation_profile(app) -> ReadOnlyObservationProfile | PublicationService 
     profile = getattr(app.state, "github_observation_profile", None)
     if profile is not None:
         return profile
-    # Retain explicitly composed publication profiles as observer inputs.
-    return getattr(app.state, "github_publication_service", None)
+    # Legacy credential profiles can supply a reader. A publisher App
+    # must never mint write authority on behalf of an observation.
+    publication = getattr(app.state, "github_publication_service", None)
+    if getattr(publication, "publisher_app", None) is not None:
+        return None
+    return publication
 
 
 class ConfiguredNativeConsumer:
@@ -100,6 +105,8 @@ def configure(
     target,
     publisher_ids,
     credential_target=None,
+    publisher_app=None,
+    publisher_session=None,
     validation_service=None,
     verified_boundary_guard=None,
     hosted_ci_guard=None,
@@ -117,7 +124,19 @@ def configure(
     consumer = PublicationValidationConsumer(
         service=validation_service, verified_boundary_guard=verified_boundary_guard
     )
-    broker = WindowsCredentialBroker(credential_target) if credential_target is not None else None
+    if credential_target is not None and (
+        publisher_app is not None or publisher_session is not None
+    ):
+        fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
+    if publisher_session is not None and (
+        publisher_app is None or type(publisher_session) is not PublisherBroker
+    ):
+        fail("GITHUB_PUBLISHER_AUTHORITY_REQUIRED", 403)
+    broker = (
+        WindowsCredentialBroker(credential_target)
+        if credential_target is not None
+        else publisher_session
+    )
     slots = getattr(app.state, "github_publication_slots", None)
     if slots is None:
         maximum = getattr(
@@ -135,6 +154,7 @@ def configure(
         publisher_ids=publisher_ids,
         validation=consumer,
         broker=broker,
+        publisher_app=publisher_app,
         hosted_ci_guard=hosted_ci_guard,
         configuration_guard=current,
         slots=slots,

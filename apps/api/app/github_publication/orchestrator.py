@@ -8,8 +8,10 @@ from app.agent_runtime.authorization import ScopedRuntimeEvidenceActor
 from app.core.errors import DomainError
 from app.github_publication.branch_publication import publish_branch
 from app.github_publication.git_https import GitHubPushHTTPS
-from app.github_publication.journal import PublicationJournal
+from app.github_publication.journal import PublicationJournal, publication_id
+from app.github_publication.lifecycle import update_intent
 from app.github_publication.publisher_api import GitHubPublisherAPI
+from app.github_publication.publisher_app import publication_pass
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.transport import GitHubRetry
 from app.self_build.native_validation_state import state_from_recovery
@@ -52,9 +54,7 @@ def advance_publication(
     if isinstance(service, PublicationService):
         actor = service.execution_actor(actor, request, plan)
     journal = PublicationJournal(service)
-    operation_id = "publication-" + digest(
-        dict(task=plan.task_id, workspace=plan.workspace_id, command=request.command_id)
-    )
+    operation_id = publication_id(plan, request.command_id)
 
     def extra_authority():
         if additional_guard is not None:
@@ -149,15 +149,44 @@ def advance_publication(
             return True
 
         class Fence:
+            create_digest = None
+
+            def confirm_draft(self, value):
+                # The listing is needed to resolve a previous update. Require the
+                # actual receipt to reconstruct its exact journaled destination.
+                if self.create_digest is None or snapshot.pr_request_digest is None:
+                    fail("GITHUB_PR_INTENT_REQUIRED")
+                if (snapshot.pr_identity_digest or snapshot.pr_request_digest) != update_intent(
+                    self.create_digest, value["number"], value["user"]["id"]
+                ):
+                    fail("GITHUB_PR_INTENT_CHANGED")
+
             def check(self, operation, request_digest):
                 require()
                 if operation == "branch_push":
                     if request_digest != snapshot.push_request_digest:
                         fail("GITHUB_PUSH_INTENT_CHANGED")
                 elif operation == "pr_reconcile":
-                    if snapshot.pr_request_digest is None:
-                        transition("pr_intent", request_digest=request_digest)
-                    elif request_digest != snapshot.pr_request_digest:
+                    if request_digest is None or self.create_digest not in (None, request_digest):
+                        fail("GITHUB_PR_INTENT_CHANGED")
+                    self.create_digest = request_digest
+                elif operation == "pr_write":
+                    # The one-shot claim is durable before sending POST/PATCH.
+                    # A prior uncertain outcome permits only exact readback.
+                    if snapshot.pr_request_digest is not None:
+                        fail("GITHUB_PR_WRITE_UNCONFIRMED")
+                    transition("pr_intent", request_digest=request_digest)
+                elif operation == "pr_identify":
+                    if self.create_digest is None or snapshot.pr_request_digest is None:
+                        fail("GITHUB_PR_INTENT_REQUIRED")
+                    if (
+                        snapshot.pr_request_digest == self.create_digest
+                        and snapshot.pr_identity_digest is None
+                    ):
+                        transition("pr_identified", request_digest=request_digest)
+                    elif (
+                        snapshot.pr_identity_digest or snapshot.pr_request_digest
+                    ) != request_digest:
                         fail("GITHUB_PR_INTENT_CHANGED")
                 elif (
                     operation not in {"git_advertisement", "branch_observation", "base_observation"}
@@ -173,15 +202,15 @@ def advance_publication(
                 value_digest = sha256(value.body).hexdigest()
                 if snapshot.push_request_digest is None:
                     transition("push_intent", request_digest=value_digest)
-                elif snapshot.push_request_digest != value_digest:
-                    fail("GITHUB_PUSH_INTENT_CHANGED")
+                else:
+                    fail("GITHUB_PUSH_UNCONFIRMED")
 
             def require_reconciliation(self):
                 require()
                 if snapshot.push_request_digest is None:
                     fail("GITHUB_PUSH_INTENT_REQUIRED")
 
-        async def work():
+        async def work(broker):
             if snapshot.state == "blocked":
                 require()
                 if (
@@ -193,10 +222,10 @@ def advance_publication(
             require()
             fence = Fence()
             api = GitHubPublisherAPI(
-                service.target, service.broker, fence, publisher_ids=service.publisher_ids
+                service.target, broker, fence, publisher_ids=service.publisher_ids
             )
             git = GitHubPushHTTPS(
-                service.target, service.broker, fence, publisher_ids=service.publisher_ids
+                service.target, broker, fence, publisher_ids=service.publisher_ids
             )
             if await api.base_head() != plan.approved_base_sha:
                 fail("GITHUB_BASE_ADVANCED")
@@ -206,10 +235,12 @@ def advance_publication(
                     git,
                     branch=plan.branch,
                     parent_sha=plan.parent_sha,
+                    approved_base_sha=plan.approved_base_sha,
                     commit_sha=plan.commit_sha,
                     expected_remote_sha=plan.expected_remote_sha,
                     objects=program.objects,
                     intent=Intent(),
+                    reconcile_only=snapshot.push_request_digest is not None,
                 )
                 transition("pushed")
             if snapshot.pr_number is None:
@@ -223,8 +254,16 @@ def advance_publication(
                         branch=plan.branch,
                     )
                 )
-                value = await api.ensure_draft(plan.branch, plan.commit_sha, marker, title, body)
-                transition("pr_created", pr_number=value["number"], pr_url=value["html_url"])
+                value = await api.ensure_draft(
+                    plan.branch,
+                    plan.commit_sha,
+                    marker,
+                    title,
+                    body,
+                    approved_base=plan.approved_base_sha,
+                )
+                fence.confirm_draft(value)
+                return value["number"], value["html_url"]
 
         if replay_without_io():
             return snapshot
@@ -247,7 +286,14 @@ def advance_publication(
                 )
             snapshot = journal.acknowledge(actor, request, snapshot, source_guard)
             try:
-                asyncio.run(work())
+                receipt = None
+                with publication_pass(service.broker, require) as broker:
+                    receipt = asyncio.run(work(broker))
+                # A confirmed draft alone must not release the queue. A failed
+                # close or a crash leaves only an intent for reconciliation.
+                if receipt is not None:
+                    require()
+                    transition("pr_created", pr_number=receipt[0], pr_url=receipt[1])
             except DomainError as error:
                 if snapshot.state not in {"blocked", "completed"}:
                     deadline = (

@@ -75,9 +75,9 @@ class AppRegistration(Contract):
     def installed_permissions(self):
         permissions = {"contents": "read", "pull_requests": "read", "metadata": "read"}
         if self.role in {"integrator", "publisher"}:
-            permissions.update(
-                contents="write", pull_requests="write", checks="read", statuses="read"
-            )
+            permissions.update(contents="write", pull_requests="write")
+        if self.role == "integrator":
+            permissions.update(checks="read", statuses="read")
         if self.role in {"governance", "reviewer"}:
             permissions["checks"] = "write"
         if self.role == "reviewer":
@@ -1538,13 +1538,22 @@ class MergeAdapters:
 
 class InstallationCredential:
     def __init__(
-        self, secret, expires, *, check_target=None, check_pins=None, review_pins=None, guard=None
+        self,
+        secret,
+        expires,
+        *,
+        check_target=None,
+        check_pins=None,
+        review_pins=None,
+        publisher_pins=None,
+        guard=None,
     ):
         self._secret = secret
         self._expires = expires
         self._target = check_target
         self._check_pins = check_pins
         self._review_pins = review_pins
+        self._publisher_pins = publisher_pins
         self._guard = guard
 
     def require_check(self, target, app_id, name):
@@ -1560,6 +1569,22 @@ class InstallationCredential:
         )
         pins.verify(target)
         self.resolve()
+
+    def publication(self, target, pins, guard):
+        from app.github_publication.publisher_app import PublisherApp
+
+        _require(
+            type(pins) is PublisherApp
+            and self._target == target
+            and self._publisher_pins == pins
+            and self._guard is guard
+            and callable(guard)
+            and self._check_pins is None
+            and self._review_pins is None,
+            "GITHUB_PUBLISHER_IDENTITY_CHANGED",
+        )
+        pins.check(target, (pins.bot_id,))
+        return self.resolve()
 
     def require_review(self, target):
         pins = self._review_pins
@@ -1617,11 +1642,16 @@ def installation_credential(
     before_issue=None,
 ):
     """Mint a selected-repo token for one pass or one merge, and revoke on exit."""
+    from app.github_publication.publisher_app import PublisherApp
     from app.github_publication.validation_consumer import require_guard
 
+    publisher = type(pins) is PublisherApp
     producer = type(pins) is CheckAppPins
     _require(type(observation) is bool and observation == (type(pins) is AppRegistration))
-    _require(observation or producer or type(pins) is MergeAppPins)
+    _require(observation or producer or publisher or type(pins) is MergeAppPins)
+    if publisher:
+        _require(not (review or merge or observation), "ROUTINE_APP_INSTALLATION_CHANGED")
+        pins.check(target, (pins.bot_id,))
     if observation:
         _require(not (merge or review) and pins.repository_id == target.repository_id)
     _require(type(review) is bool and (not review or producer and pins.context == REVIEW_CHECK))
@@ -1631,6 +1661,8 @@ def installation_credential(
     )
     if observation:
         purpose = "observation"
+    elif publisher:
+        purpose = "publication"
     elif producer:
         purpose = (
             "review"
@@ -1676,6 +1708,9 @@ def installation_credential(
             if observation:
                 role = pins.role
                 permissions = {"contents": "read"}
+            elif publisher:
+                role = "publisher"
+                permissions = {"contents": "write", "pull_requests": "write"}
             elif producer:
                 role = "reviewer" if pins.context == REVIEW_CHECK else "governance"
                 permissions = pins.permissions(review=review)
@@ -1782,7 +1817,8 @@ def installation_credential(
             grant = InstallationCredential(
                 token,
                 expires,
-                check_target=target if producer else None,
+                check_target=target if producer or publisher else None,
+                publisher_pins=pins if publisher else None,
                 check_pins=pins if producer and not review else None,
                 review_pins=pins if review else None,
                 # Even read-only requests after issuance require a current

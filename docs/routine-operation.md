@@ -333,7 +333,9 @@ For standing local development follow the [protected Windows worker procedure](p
 
 Confirm the selected coding role before starting a reviewed child. Leave the child queued if its model, profile or signed role is unavailable. After protected validation, a worker without draft authority must pause for independent review and release its lease. Check the recorded journal and commit before accepting any result. A recovered pause requires no new model request.
 
-Draft publication requires its own separately verified launcher. Supply an `InstalledWorker` to `app.autonomous_worker.__main__.run(installation=...)` with a verification-only receipt client, live installation guard, trusted RepositoryTarget, exact publisher IDs and hosted CI cost guard. Enroll the limited draft credential under `Jarvis/GitHub/standing-draft` only. The measured publisher digest must match the standing draft scope. Use one slot and recheck the boundary on each poll and at validation consumption. The supervisor's verification-only launcher rejects draft scope. No HTTP, environment or model input can choose an arbitrary adapter.
+Draft publication requires its own separately verified launcher. An [App publisher](github-push-authentication.md) requires a dedicated factory and a fresh session for each pass. PR and CI observation must use a separately configured read-only profile. The protected verification-only launcher cannot publish.
+
+For the legacy user credential deployment only, supply an `InstalledWorker` to `app.autonomous_worker.__main__.run(installation=...)` with a verification-only receipt client, live installation guard, trusted RepositoryTarget, exact publisher IDs and hosted CI cost guard. Enroll the limited draft credential under `Jarvis/GitHub/standing-draft` only. The measured publisher digest must match the standing draft scope. Use one slot and recheck the boundary on each poll and at validation consumption. The supervisor's verification-only launcher rejects draft scope. No HTTP, environment or model input can choose an arbitrary adapter.
 
 ### Which processes can act
 

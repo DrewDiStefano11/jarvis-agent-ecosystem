@@ -67,6 +67,7 @@ async def publish(provider, intent):
         provider,
         branch="codex/job",
         parent_sha="a" * 40,
+        approved_base_sha="a" * 40,
         commit_sha=child.sha,
         expected_remote_sha=None,
         objects=(tree, child),
@@ -117,3 +118,22 @@ async def test_revoked_scope_never_reads_or_pushes():
     with pytest.raises(DomainError):
         await publish(provider, intent)
     assert provider.pushes == provider.advertisements == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", [None, "c" * 40])
+async def test_advertised_main_must_match_before_push_intent(base):
+    intent = Intent()
+    provider = Provider(intent)
+
+    async def advertised():
+        refs = {"refs/heads/other": "e" * 40}
+        if base:
+            refs["refs/heads/main"] = base
+        return synthetic_advertisement(refs=refs)
+
+    provider.advertise = advertised
+    with pytest.raises(DomainError, match="Branch publication") as error:
+        await publish(provider, intent)
+    assert error.value.code == "GITHUB_BASE_ADVANCED"
+    assert intent.request_digest is None and provider.pushes == 0
