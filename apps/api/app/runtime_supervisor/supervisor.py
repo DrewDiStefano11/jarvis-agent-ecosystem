@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -377,7 +377,7 @@ class RuntimeSupervisor:
                 detail=safe_detail,
             )
             return True
-        except (OSError, ValueError, TypeError, RecursionError) as exc:
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
             if self.logger is not None:
                 component_logger(self.logger, "reliability").warning(
                     "could not update reliability ledger: %s", exc
@@ -413,10 +413,21 @@ class RuntimeSupervisor:
             self.config.log_backup_count,
         )
         log = component_logger(self.logger, "supervisor")
-        lock = SingletonLock(self.config.lock_path)
-        if not lock.acquire():
-            log.error("startup refused: another supervisor owns this installation")
-            return 2
+        # A custom runtime home can be shared by different coordination
+        # directories. Hold both lifetime locks before reading or appending
+        # evidence, launching a child, or changing the control state.
+        with ExitStack() as owners:
+            for path in dict.fromkeys(
+                (self.config.lock_path, self.config.runtime_home / "supervisor.lock")
+            ):
+                lock = SingletonLock(path)
+                if not lock.acquire():
+                    log.error("startup refused: another supervisor owns this installation")
+                    return 2
+                owners.callback(lock.release)
+            return self._run_locked(log)
+
+    def _run_locked(self, log) -> int:
         supervisor_failure: str | None = None
         exit_code = 0
         try:
@@ -499,8 +510,6 @@ class RuntimeSupervisor:
             except BaseException as exc:
                 log.exception("could not close Windows Job Object: %s", exc)
                 exit_code = 1
-            finally:
-                lock.release()
             if supervisor_failure is None:
                 log.info("supervisor stopped cleanly")
             else:

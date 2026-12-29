@@ -1002,3 +1002,79 @@ def test_supervisor_never_replaces_damaged_evidence_with_a_passing_history(tmp_p
     assert path.read_bytes() == before
     assert host.evaluate_reliability(home, 8)["status"] != "PASS"
     assert summarize(home, window_days=8)["status"] != "pass"
+
+
+@pytest.mark.parametrize(
+    ("kind", "component"), [("supervisor.failed", None), ("process.terminationFailure", "api")]
+)
+def test_lost_critical_event_blocks_campaign_after_restart(tmp_path, monkeypatch, kind, component):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor import reliability
+    from app.runtime_supervisor.reliability import record_event
+
+    home = tmp_path / "runtime"
+    start = datetime.now(UTC) - timedelta(days=7)
+    _write_reliability_window(home, days=8)
+    path = reliability.reliability_path(home)
+    prior = path.read_bytes()
+    assert host.evaluate_reliability(home, 8, start=start)["status"] == "PASS"
+
+    attempts = []
+
+    def sharing_error(destination, _value):
+        attempts.append(destination)
+        error = PermissionError("sharing")
+        error.winerror = 32
+        error.filename2 = str(destination)
+        raise error
+
+    with monkeypatch.context() as outage:
+        outage.setattr(reliability, "atomic_write_json", sharing_error)
+        with pytest.raises(PermissionError):
+            record_event(home, kind, component=component)
+    assert attempts == [path] * 5 and path.read_bytes() == prior
+    # Successful writes after restart cannot repair this earlier gap.
+    record_event(home, "supervisor.started")
+    record_event(home, "supervisor.activeDay")
+    monkeypatch.setattr(host, "run_check", lambda *a, **kw: pytest.fail("unexpected live dispatch"))
+    code = host.main(
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "--reliability-runtime-home",
+            str(home),
+            "--campaign-start",
+            start.isoformat(),
+            "--local-model",
+            "--model",
+            "fixture",
+        ]
+    )
+    report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
+    check, live = report["checks"]
+    assert code == 2 and check["status"] == report["criteria"][0]["status"] == "BLOCKED"
+    assert check["ledgerEvidence"] == "write_gap" and check["summary"] is None
+    assert live["reason"] == "requested_preflight_not_passing"
+    assert reliability.summarize(home)["status"] == "blocked"
+
+
+def test_gap_detection_covers_only_observed_dates_and_unreadable_markers(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    home = tmp_path / "runtime"
+    _write_reliability_window(home, days=8)
+    first = datetime.now(UTC).date() - timedelta(days=7)
+    marker = home / f"reliability-gap-{first.isoformat()}.flag"
+    marker.touch()
+    assert host.evaluate_reliability(home, 8)["status"] == "BLOCKED"
+    assert host.evaluate_reliability(home, 7)["ledgerEvidence"] == "complete"
+    original = Path.lstat
+
+    def inaccessible(path):
+        if path.name.startswith("reliability-gap-"):
+            raise PermissionError("unreadable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", inaccessible)
+    assert host.evaluate_reliability(home, 7)["ledgerEvidence"] == "write_gap"

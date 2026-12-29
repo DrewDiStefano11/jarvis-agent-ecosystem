@@ -169,6 +169,7 @@ def evaluate_reliability(
     if str(ROOT / "apps/api") not in sys.path:
         sys.path.insert(0, str(ROOT / "apps/api"))
     from app.runtime_supervisor.reliability import (
+        has_write_gap,
         ledger_integrity,
         reliability_path,
         summarize_ledger,
@@ -205,6 +206,9 @@ def evaluate_reliability(
         {"days": document.get("days")}, window_days=window_days, now=now
     )
     valid, confirmed_failure = ledger_integrity(document, summary, now)
+    if valid and has_write_gap(runtime_home, summary):
+        problem = "write_gap"
+        valid = False
     if confirmed_failure or summary["status"] == "fail":
         status = "FAIL"
     elif valid and summary["status"] == "pass":

@@ -215,6 +215,24 @@ def _counter_key(kind: str, component: str | None) -> str:
     return f"event.{kind}.{component}" if component else f"event.{kind}"
 
 
+def _gap_path(runtime_home: Path, day: date) -> Path:
+    return runtime_home / f"reliability-gap-{day.isoformat()}.flag"
+
+
+def has_write_gap(runtime_home: Path, summary: dict[str, Any]) -> bool:
+    """Check only covered dates. A marker needs no contents or read access."""
+    start = date.fromisoformat(summary["windowStart"])
+    for offset in range(summary["windowDays"]):
+        try:
+            _gap_path(runtime_home, start + timedelta(days=offset)).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
 def record_event(
     runtime_home: Path,
     kind: str,
@@ -233,6 +251,23 @@ def record_event(
     """
 
     timestamp = _as_utc(at)
+    try:
+        return _append_event(runtime_home, kind, component, detail, timestamp, retention_days)
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        # An older complete ledger can survive even a lost fatal event.
+        # Create a separate presence-only marker without touching previous
+        # evidence. Later successful appends must never clear it.
+        try:
+            with _gap_path(runtime_home, timestamp.date()).open("xb"):
+                pass
+        except FileExistsError:
+            pass
+        except OSError as error:
+            raise OSError("Reliability event and write-gap marker both failed") from error
+        raise
+
+
+def _append_event(runtime_home, kind, component, detail, timestamp, retention_days):
     day_key = timestamp.date().isoformat()
     path = reliability_path(runtime_home)
     # Never repair or truncate evidence as a side effect of appending.
@@ -306,7 +341,9 @@ def summarize(
     summary = summarize_ledger(document, window_days=window_days, now=now)
     # Partial counters can help diagnosis, but cannot prove success.
     if summary["status"] == "pass" and (
-        problem or not ledger_integrity(document, summary, datetime.now(UTC))[0]
+        problem
+        or not ledger_integrity(document, summary, datetime.now(UTC))[0]
+        or has_write_gap(runtime_home, summary)
     ):
         summary["status"] = "blocked"
     return summary

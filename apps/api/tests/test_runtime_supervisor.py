@@ -2302,11 +2302,11 @@ def test_supervisor_run_releases_lock_when_job_close_fails(
     config = make_config(tmp_path)
     ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
     supervisor = RuntimeSupervisor(config)
-    released: list[bool] = []
+    released: list[Path] = []
     original_release = SingletonLock.release
 
     def track_release(self: SingletonLock) -> None:
-        released.append(True)
+        released.append(self.path)
         original_release(self)
 
     class FailingJob:
@@ -2321,7 +2321,7 @@ def test_supervisor_run_releases_lock_when_job_close_fails(
     supervisor.stop_requested = True
 
     assert supervisor.run() == 1
-    assert released == [True]
+    assert released == [config.runtime_home / "supervisor.lock", config.lock_path]
     state = read_json(config.state_path)
     assert state is not None
     assert state["supervisorState"] == "stopped"
@@ -2462,3 +2462,19 @@ def test_supervisor_state_survives_unreadable_reliability_data(tmp_path, monkeyp
     assert state["reliability"]["status"] == "blocked"
     assert not state["reliability"]["recentEvents"]
     assert path.read_bytes() == raw
+
+
+def test_runtime_home_lock_prevents_conflicting_supervisors(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    assert config.coordination_home != config.runtime_home
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    supervisor = RuntimeSupervisor(config)
+    monkeypatch.setattr(
+        "app.runtime_supervisor.supervisor.WindowsJob", lambda: pytest.fail("child launch")
+    )
+    with SingletonLock(config.runtime_home / "supervisor.lock"):
+        assert supervisor.run() == 2
+        assert not config.state_path.exists()
+        assert not (config.runtime_home / "reliability.json").exists()
+        with SingletonLock(config.lock_path):
+            pass

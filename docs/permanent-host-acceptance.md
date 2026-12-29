@@ -93,6 +93,15 @@ bounded snapshot and counters as the observer before appending. If the file
 is unreadable, ambiguous or inconsistent, the supervisor keeps its bytes
 intact and reports the write failure. Preserve the file and logs for operator
 recovery. A replacement history cannot prove coverage of the lost interval.
+
+The supervisor locks the runtime home as well as the coordination directory
+when they differ. An unsuccessful event write creates an empty
+`reliability-gap-YYYY-MM-DD.flag` in the runtime home for the affected UTC
+date. A covered gap blocks acceptance even after restart or a later successful
+write. Preserve those markers and use a new, independently corroborated
+window that excludes affected dates. If storage also refuses the marker, the
+supervisor logs both failures. Review the logs independently before accepting
+a campaign, including any period of unavailable storage.
 The report separately counts supervisor starts, unclean shutdowns, process failures
 and worker recovery attempts. Verify actual restoration with the timestamped evidence.
 A `PASS` here attests only to the
