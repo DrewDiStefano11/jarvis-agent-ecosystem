@@ -140,6 +140,11 @@ async def test_local_context_uses_current_approved_memory_and_project(
     assert [(row["id"], row["projectId"]) for row in _recalled(payloads[-1], question)] == [
         (original, None)
     ]
+    lookup = "Look up the Cedar color preference I shared earlier."
+    thread, _ = await _local_turn(web, lookup, thread)
+    assert [row["id"] for row in _recalled(payloads[-1], lookup)] == [original]
+    assert question in [message["content"] for message in payloads[-1]["messages"][:-1]]
+    assert "format" not in payloads[-1]
     scope = f"{memory}/conversations/{thread['id']}"
 
     async def save(**fields):
@@ -1124,6 +1129,15 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
         ("How do I search the web for a product?", None),
         ("Explain how to compare current prices.", None),
         ("Look up what I said about Cedar.", None),
+        ("Look up my name in our conversation history.", None),
+        ("Look up the preference I shared earlier.", None),
+        ("Look up what I've previously shared about Cedar.", None),
+        ("Look up the notes we previously discussed in this chat.", None),
+        ("Could you look up the color from our previous chat?", None),
+        ("Please look up the current prices I mentioned earlier.", None),
+        ("Look up Cedar.", "research_availability"),
+        ("Look up the preference I shared earlier online.", "research_availability"),
+        ("Look up the name I shared earlier on https://example.invalid.", "research_availability"),
         ("Compare these pasted descriptions: Cedar costs 12 and Flint costs 18.", None),
         ("Summarize this public article: Cedar opens a new library on Saturday.", None),
         (

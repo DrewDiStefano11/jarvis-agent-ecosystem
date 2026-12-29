@@ -38,13 +38,21 @@ _TOPICS = {
 # Match action requests at the start, so discussion of research and quoted
 # examples stay conversational. Bare "current" is also used for workspace facts.
 _REQUEST = r"^(?:please[ ,]+)?(?:(?:can|could|would|will) you (?:please )?)?"
+_RECALL_LOOKUP = re.compile(
+    _REQUEST + r"look up (?:what (?:i|we) (?:said|discussed|shared|mentioned)\b|"
+    r"[^\n]{1,160}\b(?:from|in) (?:this|our|my|the) "
+    r"(?:(?:earlier|previous|current) )?(?:conversation(?: history)?|chat(?: history)?|messages)\b|"
+    r"[^\n]{1,160}\b(?:i|we)(?: have|[\'’]ve)? (?:(?:previously|earlier) "
+    r"(?:shared|mentioned|provided|wrote|said|told you)\b|"
+    r"(?:shared|mentioned|provided|wrote|said|told you) (?:earlier|before|above|previously)\b))"
+)
 _RESEARCH_REQUEST = re.compile(
     _REQUEST + r"(?:search (?:online|the (?:live )?(?:web|internet))"
     r"|browse (?:online|the (?:live )?(?:web|internet))"
     r"|(?:look up|research|find|verify|check|compare) [^\n]{0,160}"
     r"\b(?:online|on the (?:live )?(?:web|internet)|(?:live|current|latest|today['’]s) "
     r"(?:sources?|prices?|rates?|versions?|releases?|availability|news|forecasts?))"
-    r"|look up (?!(?:what (?:i|we) (?:said|discussed)|(?:the |my |our )?(?:saved|uploaded|attached|pasted)\b))\w+"
+    r"|look up (?!(?:the |my |our )?(?:saved|uploaded|attached|pasted)\b)\w+"
     r"|research (?:the|a) (?:public |current )?(?:topic|market|release|company|product)\b"
     r"|(?:open|fetch|retrieve|read|summari[sz]e|compare|check) "
     r"(?:(?:the|this|these|following|both) )?(?:(?:public )?(?:article|page|website|links?):? +)?https?://"
@@ -69,10 +77,11 @@ _SUPPLIED_ANALYSIS = re.compile(
     r"|(?:text|excerpts?|descriptions?|articles?|pages?|notes?|information|data) "
     rf"(?:that )?i{_OPTIONAL_HAVE} (?:just )?{_SHARING_VERB}\b)"
 )
-_EXPLICIT_RETRIEVAL = re.compile(
+_EXPLICIT_WEB_TARGET = re.compile(
     r"https?://|\b(?:online|on the (?:live )?(?:web|internet)|search (?:the (?:live )?)?"
-    r"(?:web|internet)|browse (?:the (?:live )?)?(?:web|internet)|look up|fetch|retrieve)\b"
+    r"(?:web|internet)|browse (?:the (?:live )?)?(?:web|internet))\b"
 )
+_EXPLICIT_RETRIEVAL = re.compile(_EXPLICIT_WEB_TARGET.pattern + r"|\b(?:look up|fetch|retrieve)\b")
 _RESEARCH_LIMIT = (
     "Home has no live web search or webpage retrieval. No external sources were checked for this reply.",
     "I can analyze source excerpts you share here. "
@@ -279,6 +288,12 @@ def operational_topic(text, previous=None):
         not capability_question
         and _SUPPLIED_ANALYSIS.match(instruction)
         and not _EXPLICIT_RETRIEVAL.search(instruction)
+    ):
+        return None
+    if (
+        not capability_question
+        and _RECALL_LOOKUP.match(instruction)
+        and not _EXPLICIT_WEB_TARGET.search(query)
     ):
         return None
     research = _RESEARCH_REQUEST.match(query)
