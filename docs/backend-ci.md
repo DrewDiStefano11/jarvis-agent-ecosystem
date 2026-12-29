@@ -4,10 +4,12 @@ Backend CI runs four **serial pytest processes on independent Windows runners**.
 Ruff/collection, blank-database migrations, and each shard run as separate jobs.
 The existing required `backend` check aggregates their outcomes and verifies
 that the exact union of collected node IDs equals full-suite collection once.
-The fixed four-shard matrix uses `fail-fast: false`. Updates to the same PR
-cancel its superseded run. Pushes to `main` and tags and manually dispatched
-runs keep independent evidence. For a feature branch without a PR, use the
-workflow's manual dispatch when hosted validation is needed.
+The fixed four-shard matrix uses `fail-fast: false`. Automatic updates to the
+same PR cancel its superseded automatic run. Re-running an older revision
+uses a separate concurrency group and leaves current PR validation in place.
+Pushes to `main` and tags and manually dispatched runs keep independent
+evidence. For a feature branch without a PR, use the workflow's manual
+dispatch when hosted validation is needed.
 
 ## Reproduce locally
 
