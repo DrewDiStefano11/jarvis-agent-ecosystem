@@ -542,7 +542,6 @@ class ImprovementScheduler:
             self.repository.idempotency_abandon(key, COMMAND, claim.lease_expires_at)
 
     def status(self, actor_id):
-        expected = policy_digest(self.policy)
         capture, completed, refills, pending_refill = None, None, (), None
         with self.sessions() as session:
             # sqlite3 legacy mode does not start a transaction for SELECT.
@@ -563,6 +562,7 @@ class ImprovementScheduler:
                     "Scheduled evidence read is denied.",
                     403,
                 )
+            expected = policy_digest(self.policy)
             capacity = (
                 self.admission_capacity(session)
                 if self.policy.enabled and self.policy.auto_admit

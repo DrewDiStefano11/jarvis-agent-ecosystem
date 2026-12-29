@@ -16,6 +16,36 @@ describe('Evolution trajectory workspace', () => {
     vi.unstubAllGlobals()
   })
   it.each([
+    { system: null, connection: 'error', error: 'First refresh failed' },
+    { system: null, connection: 'connected', error: null },
+    { system: { environment: 'local' }, connection: 'offline', error: null },
+  ])('snapshot_boundary excludes missing and stale measurements from estimates ($connection)', state => {
+    vi.mocked(useAppStore).mockReturnValue({
+      tasks: [], goals: { items: [] }, runtime: { identities: [] }, ...state,
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(screen.getByText('Record counts unavailable')).toBeVisible()
+    expect(screen.getByText('Illustrative estimate across 0 of 6 subsystems')).toBeVisible()
+    expect(screen.queryByText(/0 completed records|0 goals|0\/0 platform tasks/)).not.toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'HOME AI · Unavailable' })).toBeVisible()
+    fireEvent.click(screen.getByRole('tab', { name: 'AGENTS · Unavailable' }))
+    expect(screen.queryByText(/0 active runtime identities/)).not.toBeInTheDocument()
+  })
+
+  it.each([false, true])('snapshot_boundary distinguishes direct entry from a measured empty collection (%s)', loaded => {
+    vi.mocked(useAppStore).mockReturnValue({
+      tasks: [], system: { environment: 'local', schemaCurrent: true, databaseHealthy: true }, connection: 'connected',
+      runtime: { identities: [], identityLoaded: loaded }, goals: { items: [], historyLoaded: loaded },
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(screen.getByText('0 completed records · 0 active')).toBeVisible()
+    expect(screen.getByText(loaded ? /0 loaded goals/ : /Goal history unavailable/)).toBeVisible()
+    fireEvent.click(screen.getByRole('tab', { name: /^AGENTS ·/ }))
+    expect(screen.getByText(loaded ? /0 active runtime identities/ : /Runtime identities unavailable/)).toBeVisible()
+    if (!loaded) expect(screen.getByRole('tab', { name: 'AGENTS · Unavailable' })).toBeVisible()
+  })
+
+  it.each([
     ['offline', 'offline', true, true, 8, false],
     ['unreachable', 'connected', false, false, 0, false],
     ['unknown database', 'connected', undefined, true, 0, false],
@@ -197,6 +227,7 @@ describe('Evolution trajectory workspace', () => {
           projectId: 'jarvis-platform',
         },
       ],
+      runtime: { identities: [], identityLoaded: true },
       system: {
         environment: 'showcase', databaseHealthy: true, schemaCurrent: true, status: 'healthy',
         outboxPendingCount: 0, outboxExhaustedCount: 0, emergencyStop: false,

@@ -133,6 +133,11 @@ export function Evolution() {
   const [activeTrackIdx, setActiveTrackIdx] = useState(0)
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE || system?.environment === 'showcase')
 
+  const hasSnapshot = system != null && !stale
+  const goalCount = hasSnapshot && goals?.historyLoaded && !goals.loading && !goals.historyError
+    ? goals.items.length : null
+  const registryLoaded = hasSnapshot && runtime?.identityLoaded && !runtime.identityLoading && !runtime.identityError
+
   const capabilityTracks = useMemo<CapabilityTrack[]>(() => {
     const observedTasks = tasks.filter(t => !isSeededGoal(t.id))
     const platformTasks = observedTasks.filter(t => t.projectId === 'jarvis-platform')
@@ -165,7 +170,7 @@ export function Evolution() {
         + (outbox.emergencyStop === false && outbox.outboxExhaustedCount === 0 ? 15 : 0)
       : null
 
-    const linkedEntities = tasks.length + agents.length + approvals.length + artifacts.length + (goals?.items?.length ?? 0)
+    const linkedEntities = tasks.length + agents.length + approvals.length + artifacts.length + (goalCount ?? 0)
     const memoryPct = linkedEntities > 0 ? Math.min(68, 28 + Math.round(Math.min(40, linkedEntities * 0.8))) : 0
 
     const worker = !current || system?.schemaCurrent !== true || system?.databaseHealthy !== true
@@ -179,24 +184,28 @@ export function Evolution() {
         id: 'home',
         shortLabel: 'HOME AI',
         name: 'Conversational AI OS',
-        pct: Math.min(100, platformAvg),
-        detail: `${goals?.items?.length ?? 0} goals · ${platformDone}/${platformTasks.length} platform tasks completed`,
-        basis: isShowcase ? 'Showcase snapshot' : 'Derived from goals & platform tasks',
+        pct: hasSnapshot ? Math.min(100, platformAvg) : null,
+        detail: hasSnapshot
+          ? `${goalCount == null ? 'Goal history unavailable' : `${goalCount} loaded goals`} · ${platformDone}/${platformTasks.length} platform tasks completed`
+          : 'Workspace snapshot unavailable',
+        basis: isShowcase ? 'Showcase snapshot' : 'Derived from platform task progress',
       },
       {
         id: 'projects',
         shortLabel: 'PROJECTS',
         name: 'Projects Studio',
-        pct: Math.min(100, projectsPct),
-        detail: `${allDone}/${observedTasks.length} tasks completed across ${new Set(observedTasks.map(t => t.projectId).filter(Boolean)).size} project(s)`,
+        pct: hasSnapshot ? Math.min(100, projectsPct) : null,
+        detail: !hasSnapshot ? 'Workspace snapshot unavailable' : `${allDone}/${observedTasks.length} tasks completed across ${new Set(observedTasks.map(t => t.projectId).filter(Boolean)).size} project(s)`,
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from task progress',
       },
       {
         id: 'workforce',
         shortLabel: 'AGENTS',
         name: 'Workforce Mesh',
-        pct: agentsPct,
-        detail: `${activeIdentities} active runtime identities · ${agents.length} demonstration agents`,
+        pct: registryLoaded ? agentsPct : null,
+        detail: registryLoaded
+          ? `${activeIdentities} active runtime identities · ${agents.length} demonstration agents`
+          : 'Runtime identities unavailable',
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from registry & roster',
       },
       {
@@ -213,9 +222,9 @@ export function Evolution() {
         id: 'memory',
         shortLabel: 'MEMORY',
         name: 'Knowledge Graph',
-        pct: memoryPct,
-        detail: `${linkedEntities} indexed entities · Projected (no vector DB connected yet)`,
-        basis: 'Projected entity graph (vector DB pending)',
+        pct: hasSnapshot ? memoryPct : null,
+        detail: hasSnapshot ? `${linkedEntities} loaded records · Projected (no vector DB connected yet)` : 'Workspace snapshot unavailable',
+        basis: 'Projection from loaded records',
       },
       {
         id: 'routing',
@@ -226,7 +235,7 @@ export function Evolution() {
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from worker & inference metrics',
       },
     ]
-  }, [tasks, goals?.items, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase, stale, connection])
+  }, [tasks, hasSnapshot, goalCount, registryLoaded, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase, stale, connection])
 
   const confirmedItems = useMemo<EvolutionItem[]>(() => {
     const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
@@ -346,7 +355,7 @@ export function Evolution() {
         </nav>
 
         <div className="evo-bar-right">
-          <span className="evo-chip">{isShowcase ? 'Demonstration records' : `${completedCount} completed records · ${activeCount} active`}</span>
+          <span className="evo-chip">{isShowcase ? 'Demonstration records' : !hasSnapshot ? 'Record counts unavailable' : `${completedCount} completed records · ${activeCount} active`}</span>
           <Link to="/projects?id=jarvis-platform" className="evo-project-link">Platform →</Link>
         </div>
       </header>

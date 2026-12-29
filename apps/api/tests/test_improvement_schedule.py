@@ -370,6 +370,22 @@ def test_api_lifecycle_default_has_no_scheduler_task(schedule_app):
     assert not app.state.improvement_scheduler.policy.enabled
 
 
+def test_denied_schedule_read_never_measures_private_policy_sources(schedule_app, monkeypatch):
+    from app.core.errors import DomainError
+    from app.self_improvement import schedule
+
+    _, actor, scheduler, *_ = schedule_app
+
+    def unreadable(_):
+        raise OSError("unavailable policy source")
+
+    monkeypatch.setattr(schedule, "policy_digest", unreadable)
+    with pytest.raises(DomainError) as denied:
+        scheduler.status(actor.actor_id)
+    assert denied.value.code == "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED"
+    assert denied.value.status_code == 403
+
+
 @pytest.mark.asyncio
 async def test_schedule_status_requires_explicit_read_grant(schedule_app):
     from fastapi.testclient import TestClient

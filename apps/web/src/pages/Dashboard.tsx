@@ -49,7 +49,14 @@ export function Dashboard() {
 
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
   const outbox = measuredOutbox(system)
-  const worker = system?.databaseHealthy && system.schemaCurrent ? system.autonomousWorker : undefined
+  const configuration = system?.autonomousWorker
+  const worker = system?.databaseHealthy && system.schemaCurrent
+    && configuration?.reasonCode !== 'autonomous_worker_status_unavailable'
+    && configuration?.reasonCode !== 'schema_unavailable' ? configuration : undefined
+  const execution = configuration?.enabled === false ? 'Disabled'
+    : worker ? worker.status.replaceAll('_', ' ') : 'Unknown'
+  const provider = configuration?.providerReady == null ? 'Unknown'
+    : configuration.providerReady ? 'Configured' : 'Not configured'
   const registryValue = runtime.identityError ? 'Unavailable' : runtime.identityLoaded ? runtime.identities.length : runtime.identityLoading ? 'Loading...' : 'Not loaded'
   const pending = approvals.filter(approval => approval.status === 'pending')
   const roots = tasks.filter(task => !task.parentTaskId)
@@ -131,7 +138,7 @@ export function Dashboard() {
         </button>
         <button type="button" className="dashboard-kpi" onClick={() => setInspector('planning')}>
           <span className="kpi-icon"><NavIcon name="planning" /></span>
-          <span><small>Local execution</small><strong className="kpi-state">{!worker ? 'Unknown' : worker.enabled ? worker.status.replaceAll('_', ' ') : 'Disabled'}</strong><small>{!worker ? 'Provider unavailable' : worker.providerReady ? 'Provider configured' : 'Provider not ready'}</small></span>
+          <span><small>Local execution</small><strong className="kpi-state">{execution}</strong><small>{provider === 'Unknown' ? 'Provider configuration unknown' : `Provider ${provider.toLowerCase()}`}</small></span>
         </button>
       </div>
 
@@ -277,13 +284,13 @@ export function Dashboard() {
               <div className="runtime-readiness-banner">
                 <NavIcon name="provider" />
                 <div>
-                  <strong>{!worker ? 'Execution status unavailable' : worker.enabled ? worker.status.replaceAll('_', ' ') : 'Local execution is disabled'}</strong>
-                  <p>{worker?.providerReady ? 'Provider configured; a task plan still requires approval.' : 'Prepare a plan to inspect the available setup.'}</p>
+                  <strong>{execution === 'Disabled' ? 'Local execution is disabled' : execution === 'Unknown' ? 'Execution status unavailable' : execution}</strong>
+                  <p>{configuration?.providerReady ? 'Provider configured. Verify qualification and capacity before dispatch.' : 'Prepare a plan to inspect the available setup.'}</p>
                 </div>
               </div>
               <div className="readiness-path">
                 <div><NavIcon name="agents" /><span><small>Registered identities</small><strong>{registryValue}</strong></span></div>
-                <div><NavIcon name="provider" /><span><small>Local provider</small><strong>{worker ? (worker.providerReady ? 'Configured' : 'Not configured') : 'Unknown'}</strong></span></div>
+                <div><NavIcon name="provider" /><span><small>Provider setup</small><strong>{provider}</strong></span></div>
                 <div><NavIcon name="approvals" /><span><small>Workspace execution</small><strong>Separate approval</strong></span></div>
               </div>
               {runtime.identityError && <p role="alert">{runtime.identityError}</p>}
