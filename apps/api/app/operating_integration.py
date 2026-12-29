@@ -451,12 +451,37 @@ class ProtectedIntegration:
         require(datetime.now(UTC) >= datetime.fromisoformat(value["retry_at"]), "ROUTINE_DEFERRED")
         return value["attempt"]
 
+    def _after_reads(self, ref, snapshot, validation, *, kind=None, evidence=None, reviews=()):
+        """Re-read local authority and validation after remote waits without holding the writer."""
+        require_guard(self.service.hosted_ci_guard, "GITHUB_HOSTED_CI_COST_UNVERIFIED")
+        with self.leases.session_factory() as current:
+            approved = self.authorized(current, ref)
+            require(not admission_closed(current), "ROUTINE_MAINTENANCE_ACTIVE")
+            if kind is not None:
+                prior = self.auth.linked_event(current, approved, kind)
+                require(
+                    prior is not None
+                    and prior.event_session_id == self.auth.system(current).event_session_id,
+                    "ROUTINE_RELEASE_RECORD_INVALID",
+                )
+            actor = self.app.state.agent_runtime_service.authenticate_actor(
+                approved.policy.runtime_actor_id
+            )
+            row = self.service.native.repository.lookup(current, ref.workspace_id)
+            require(row.task_id == approved.policy.task_id, "ROUTINE_HANDOFF_CHANGED")
+            self._handoff(current, actor, row, snapshot)
+            self._fresh(kind, evidence, snapshot, validation, reviews)
+
     def governance_check(self, ref, independent_reader):
         """Run under the separate check producer's identity after native validation."""
         snapshot, validation = self._publication(ref, independent_reader)
         subject = governance_subject(independent_reader, snapshot.pr_number)
         return prepare_routine_check(
-            independent_reader, self.scope, subject, validation.intent.plan.code_state
+            independent_reader,
+            self.scope,
+            subject,
+            validation.intent.plan.code_state,
+            final_guard=lambda: self._after_reads(ref, snapshot, validation),
         )
 
     def canary_governance_check(self, ref, independent_reader, acceptance, owner_key, *, revoked):
@@ -471,6 +496,7 @@ class ProtectedIntegration:
             acceptance,
             owner_key,
             revoked=revoked,
+            final_guard=lambda: self._after_reads(ref, snapshot, validation),
         )
 
     def _defer(self, ref, error, attempts):
@@ -581,25 +607,9 @@ class ProtectedIntegration:
                     return receipt
 
                 def after_reads():
-                    # No database writer spans GitHub reads. A local stop,
-                    # rejection, replacement or expiry during those reads wins.
-                    require_guard(self.service.hosted_ci_guard, "GITHUB_HOSTED_CI_COST_UNVERIFIED")
-                    with self.leases.session_factory() as current:
-                        approved = self.authorized(current, ref)
-                        require(not admission_closed(current), "ROUTINE_MAINTENANCE_ACTIVE")
-                        prior = self.auth.linked_event(current, approved, kind)
-                        require(
-                            prior is not None
-                            and prior.event_session_id
-                            == self.auth.system(current).event_session_id,
-                            "ROUTINE_RELEASE_RECORD_INVALID",
-                        )
-                        actor = self.app.state.agent_runtime_service.authenticate_actor(
-                            approved.policy.runtime_actor_id
-                        )
-                        row = self.service.native.repository.lookup(current, ref.workspace_id)
-                        self._handoff(current, actor, row, snapshot)
-                        self._fresh(kind, evidence, snapshot, validation, reviews)
+                    self._after_reads(
+                        ref, snapshot, validation, kind=kind, evidence=evidence, reviews=reviews
+                    )
 
                 return after_reads
 

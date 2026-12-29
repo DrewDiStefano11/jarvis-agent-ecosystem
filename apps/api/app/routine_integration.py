@@ -18,6 +18,7 @@ from app.routine_merge_authority import (
     REVIEW_CHECK,
     GovernanceSubject,
     MergeAppPins,
+    PreparedCheck,
     check_payload,
     owner_acceptance_check,
     verify_canary_check_acceptance,
@@ -144,12 +145,13 @@ def _governance_candidate(reader, number):
     return subject, pr
 
 
-def prepare_owner_check(reader, number, approval, owner_key, *, revoked):
+def prepare_owner_check(reader, number, approval, owner_key, *, revoked, governance_app_id):
     """Protected check producer for changes outside automatic integration scope."""
     subject = governance_subject(reader, number)
-    return owner_acceptance_check(
+    payload = owner_acceptance_check(
         approval, owner_key, subject, now=datetime.now(UTC), revoked=revoked
     )
+    return PreparedCheck(reader.target, governance_app_id, payload)
 
 
 def _canary_check_pins(scope, subject, acceptance, owner_key, revoked):
@@ -165,18 +167,27 @@ def _canary_check_pins(scope, subject, acceptance, owner_key, revoked):
     return pins
 
 
-def prepare_canary_routine_check(reader, scope, subject, code, acceptance, owner_key, *, revoked):
+def prepare_canary_routine_check(
+    reader, scope, subject, code, acceptance, owner_key, *, revoked, final_guard=None
+):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
     payload, issued_times = _prepare_routine_check(reader, scope, subject, code, pins)
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
+    if final_guard is not None:
+        require(final_guard() is None, "ROUTINE_AUTHORITY_CHANGED")
+    require(
+        pins.issued_at <= datetime.now(UTC) < pins.expires_at, "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+    )
     _require_fresh_reviews(issued_times)
     return payload
 
 
-def prepare_routine_check(reader, scope, subject, code):
+def prepare_routine_check(reader, scope, subject, code, *, final_guard=None):
     """Independently reconstruct the low-risk path, checks and review on the check host."""
     require(scope.automatic is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
     payload, issued_times = _prepare_routine_check(reader, scope, subject, code, scope.automatic)
+    if final_guard is not None:
+        require(final_guard() is None, "ROUTINE_AUTHORITY_CHANGED")
     _require_fresh_reviews(issued_times)
     return payload
 
@@ -215,7 +226,9 @@ def _prepare_routine_check(reader, scope, subject, code, pins):
         final == subject and pull["head"]["ref"] == branch and pull["user"]["id"] == publisher,
         "ROUTINE_REVISION_CHANGED",
     )
-    return check_payload(subject, "routine-low"), issued_times
+    return PreparedCheck(
+        reader.target, pins.governance_app_id, check_payload(subject, "routine-low")
+    ), issued_times
 
 
 def _changes(reader, code, allowed):
@@ -527,7 +540,7 @@ def _prepare_review_check(
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
     _require_fresh_reviews(issued_times)
-    return payload
+    return PreparedCheck(reader.target, pins.review_app_id, payload)
 
 
 def _bound_review_checks(reader, app_id, payload):
@@ -648,7 +661,8 @@ def _review_check(reader, pins, subject, review_id):
         len(checks) == 1
         and type(checks[0]["id"]) is int
         and checks[0]["id"] > 0
-        and all(checks[0].get(key) == value for key, value in expected.items()),
+        and all(checks[0].get(key) == value for key, value in expected.items())
+        and _bound_review_checks(reader, app.app_id, expected) == checks,
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
 
@@ -865,9 +879,15 @@ class RoutineIntegrator:
         )
         guards = []
 
-        def check_guards():
-            for guard in guards:
-                guard()
+        def check_guards(local=None):
+            # Finish all potentially blocking revocation reads before the
+            # final local check. Then recheck every clock without more I/O.
+            clocks = [guard() for guard in guards]
+            if local is not None:
+                require(callable(local) and local() is None, "ROUTINE_AUTHORITY_CHANGED")
+            for clock in clocks:
+                if clock is not None:
+                    require(callable(clock) and clock() is None, "ROUTINE_AUTHORITY_CHANGED")
 
         def current_candidate():
             current = self._current(number, branch, code)
@@ -906,9 +926,7 @@ class RoutineIntegrator:
                 require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
                 require(_tree(reader, preview, parents) == tree)
                 current_candidate()
-                if local is not None:
-                    require(callable(local) and local() is None, "ROUTINE_AUTHORITY_CHANGED")
-                check_guards()
+                check_guards(local)
 
             response = reader._request(
                 "POST",
@@ -1004,9 +1022,7 @@ class RoutineIntegrator:
             # Review responses are detached snapshots. A claim can wait behind
             # another writer. Never re-verify only the old response after it.
             merge_evidence()
-            if local is not None:
-                require(callable(local) and local() is None, "ROUTINE_AUTHORITY_CHANGED")
-            check_guards()
+            check_guards(local)
             _require_fresh_reviews(claim_times)
 
         response = self.merge_transport(number, code.head_sha, before_send)

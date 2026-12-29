@@ -29,7 +29,7 @@ The protected integrator also rechecks the live signed review at its merge bound
 
 ## One-time GitHub App setup
 
-1. **Register and install identities.** In GitHub Developer settings, the owner registers a private integration App and installs it on selected repositories. Begin with a fresh, disposable repository for synthetic fixtures. Add the production repository only after the live tests below. Grant repository Contents write, Pull requests write, Actions read, Checks read and the implicit Metadata read. Give the integration App no Administration, Rulesets write, Checks write, Workflows write or bypass privileges. Use a separately controlled governance App with Checks write and the read access needed to verify evidence. The independent reviewer App remains separate from the integrator. Keep every signing key in its respective protected process and outside source workspaces, GitHub comments, and the runtime API.
+1. **Register and install identities.** In GitHub Developer settings, the owner registers a private integration App and installs it on selected repositories. Begin with a fresh, disposable repository for synthetic fixtures. Add the production repository only after the live tests below. Grant repository Contents write, Pull requests write, Actions read, Checks read, Commit statuses read and the implicit Metadata read. The readiness reader collects both Checks and commit statuses. The final merge token requests only Contents write. Give the integration App no Administration, Rulesets write, Checks write, Workflows write or bypass privileges. Give the separately controlled governance App Checks write, Actions read, Contents read, Pull requests read and implicit Metadata read. The independent reviewer App remains separate from the integrator. Keep every signing key in its respective protected process and outside source workspaces, GitHub comments, and the runtime API.
 2. **Prepare both rulesets in the disposable repository.** On literal `refs/heads/main`, enable an active ruleset with an empty bypass list, a pull request requirement, one or more eligible independent approvals, stale-review dismissal, resolved conversations, strict base freshness, the eleven existing GitHub Actions contexts, and `jarvis/integration-authority` tied to the governance App. Preserve deletion and non-fast-forward protection. Configure ordinary merge commits and leave native auto-merge and branch auto-deletion off. Create a second active branch ruleset with ref inclusion `~ALL`, exact exclusion `refs/heads/main`, and the `update` rule with `update_allows_fetch_and_merge: false`. Limit bypass on this second ruleset to the exact repository owner as a User actor and explicitly enrolled publisher Apps that need branch updates. The integration App must be absent. Owner edits to either ruleset require pausing credential issuance and revoking outstanding installations before the edit.
 3. **Install the separate evidence producers.** The governance App uses `ProtectedIntegration.governance_check(ref, independent_reader)` for an exact low-risk native handoff and `prepare_owner_check` for an independently signed, unrevoked owner acceptance of a high-risk candidate. Both produce an exact prospective-merge check payload. Only the governance App publishes it with `GitHubReader.publish_integration_check`. Keep protected check identities and acceptance revocations in that host's durable audit and use `invalidate_integration_check` to turn a revoked success into a failure. An unattended merge can consume only a low-risk success. High-risk acceptance permits only the ordinary owner-controlled path. Independently verify that GitHub evaluates the governance check on the prospective merge commit and all eleven CI jobs on the accepted candidate. The repository settings verifier must have authoritative visibility into every effective bypass list and uses `seal_ruleset_readback` with its separate Ed25519 key. If GitHub hides any list, keep the protected handoff. Give the merge App no access to settings-verifier credentials.
 4. **Run the disposable-repository acceptance below using the actual integration App.** The owner reviews the raw GitHub evidence, records the `GitHubCanary` and pins its canonical digest. The independent verifier runs `certify_github_canary` with its authenticated disposable-repository reader. It re-reads the successful App merge, exact parents, both final refs, and the destination denial from GitHub rule-suite insights. REST omission of `update_allows_fetch_and_merge` is unobserved, not `false`. GraphQL `false` is not a distinguishable configured value. Canary certification requires [independent attribution](#destination-evidence) for an omitted REST destination flag together with a numeric GitHub rule-suite denial of the integrator App's update on the exact alternate destination, and only when that denial's `after_sha` parents, head and tree match the recorded retarget attempt. Production `seal_ruleset_readback` still requires an explicit REST `update_allows_fetch_and_merge: false` unless a fresh owner-signed production destination proof is supplied, and `RoutineIntegrator.strict()` must re-obtain that same proof on every pass. Omitted production parameters stay fail-closed otherwise. The result is the signed canary passed to `seal_ruleset_readback`. Keep GitHub request and rule-evaluation IDs and observed refs with the record. The retarget denial reference must be the numeric rule-suite ID. Keep repository-scoped test tokens out of the audit record.
@@ -97,7 +97,7 @@ production change. No branch protection changes are made by the verifier.
 The counted approval path remains the default. For a separately accepted App-based
 review installation, pin `MergeAppPins.review_app_id` to the already enrolled
 primary `ReviewerApp`. Give the reviewer installation Pull requests write, Checks
-write and the read access needed for exact PR review. Keep its credentials distinct
+write, Contents read, Commit statuses read and implicit Metadata read. Keep its credentials distinct
 from the publisher, integrator and governance App. Give it no Contents write or
 ruleset bypass. The reviewer still submits a signed App approval for the exact PR
 and head, with the approval evidence checked against the current base.
@@ -164,6 +164,26 @@ so it cannot certify missing CI or review. A summary count, unknown
 wording or a different policy source leaves the gate unproved.
 These examples establish response shape only. Obtain fresh suites on
 the actual authorized candidate under the pinned rules.
+
+### Scoped check issuance
+
+The protected reviewer and governance launchers each supply their own
+`CheckAppPins`, key provider and live installation guard to
+`installation_credential(target, pins, signing_key, check_guard=guard)`.
+Pass the yielded broker directly to the producer's `GitHubReader`. The check
+token requests Pull requests read even when the reviewer's separate approval
+operation needs write. Installation selection must be restricted to selected
+repositories. Each issued token is limited to the one pinned repository.
+The issuer checks installation, exact role permissions, App slug, bot ID,
+suspension and live authorization. The prepared decision carries its producer
+and repository outside the JSON body. A generic bearer or a token from a
+different producer cannot publish it.
+
+Keep each key with its own principal. Close the context after one pass,
+including failures. The broker discards its token locally and attempts GitHub
+revocation. If revocation cannot be confirmed, assume the token may remain
+valid until expiry and investigate before resuming. A local fixture, an
+installed App or a recorded approval alone never establishes active enforcement.
 
 ### Disposable repository acceptance
 

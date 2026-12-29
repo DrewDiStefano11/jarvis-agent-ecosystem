@@ -39,7 +39,13 @@ def test_selected_repository_short_lived_app_tokens_are_revoked(purpose, monkeyp
     permissions = (
         {"contents": "write"}
         if merge
-        else {"contents": "read", "actions": "read", "checks": "read", "pull_requests": "write"}
+        else {
+            "contents": "read",
+            "actions": "read",
+            "checks": "read",
+            "pull_requests": "write",
+            "statuses": "read",
+        }
     )
     requests = []
 
@@ -52,6 +58,15 @@ def test_selected_repository_short_lived_app_tokens_are_revoked(purpose, monkeyp
                     "id": 4,
                     "app_id": 3,
                     "app_slug": "integrator",
+                    "repository_selection": "selected",
+                    "permissions": {
+                        "contents": "write",
+                        "actions": "read",
+                        "checks": "read",
+                        "metadata": "read",
+                        "statuses": "read",
+                        "pull_requests": "write",
+                    },
                     "target_id": 8,
                     "suspended_at": None,
                 },
@@ -91,6 +106,8 @@ def test_selected_repository_short_lived_app_tokens_are_revoked(purpose, monkeyp
             target, pins, lambda: SecretStr("fixture"), merge=merge
         ) as grant:
             assert grant.resolve().get_secret_value() == "ghs_fixture"
+        with pytest.raises(DomainError):
+            grant.resolve()
     assert [(request.method, request.url.path) for request in requests] == [
         ("GET", "/repos/operator/repo/installation"),
         ("POST", "/app/installations/4/access_tokens"),

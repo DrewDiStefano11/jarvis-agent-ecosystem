@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -55,6 +56,58 @@ class DeniedMerge(Contract):
 class WitnessedDenial(Contract):
     exchange: DeniedMerge
     signature: Signature
+
+
+class CheckAppPins(Contract):
+    """Protected enrollment for a single producer. No merge or publisher rights."""
+
+    app_id: PositiveID
+    installation_id: PositiveID
+    bot_id: PositiveID
+    owner_id: PositiveID
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,38}$")
+    context: Literal["jarvis/integration-authority", "jarvis/independent-review"]
+
+    def verify(self, target):
+        reviewer = target.reviewer_app
+        code = "ROUTINE_APP_INSTALLATION_CHANGED"
+        _require(
+            self.bot_id != self.owner_id
+            and self.app_id != 15368
+            and reviewer is not None
+            and self.owner_id == reviewer.owner_id,
+            code,
+        )
+        same = (
+            self.app_id == reviewer.app_id,
+            self.installation_id == reviewer.installation_id,
+            self.slug == reviewer.slug,
+            self.bot_id == reviewer.bot_id,
+        )
+        _require(all(same) if self.context == REVIEW_CHECK else not any(same), code)
+
+    def permissions(self):
+        permissions = {"checks": "write", "contents": "read", "pull_requests": "read"}
+        permissions["actions" if self.context == GOVERNANCE_CHECK else "statuses"] = "read"
+        return permissions
+
+
+@dataclass(frozen=True, eq=False)
+class PreparedCheck(Mapping):
+    """Identity travels with the internal decision, outside GitHub's request body."""
+
+    target: object
+    app_id: int
+    payload: dict
+
+    def __getitem__(self, key):
+        return self.payload[key]
+
+    def __iter__(self):
+        return iter(self.payload)
+
+    def __len__(self):
+        return len(self.payload)
 
 
 class MergeAppPins(Contract):
@@ -149,6 +202,7 @@ class GitHubCanary(Contract):
             and self.review_app_id == pins.review_app_id
             and digest(self.model_dump(mode="json")) == pins.canary_sha256
             and self.approved_head == self.denied_head
+            and self.alternate_before_denial == self.main_before_denial
             and self.main_before_denial == self.main_after_denial
             and self.alternate_before_denial == self.alternate_after_denial
             and self.final_main == self.merge_commit != self.main_after_denial
@@ -1031,22 +1085,28 @@ def verify_rules(
                 actor_ruleset_id=pins.main_actor_ruleset_id,
             )
 
-        def check_freshness():
+        def check_clocks():
             current_time = max(now, datetime.now(UTC))
+            if proof is not None:
+                _require(
+                    proof.owner_acceptance.issued_at
+                    <= current_time
+                    < proof.owner_acceptance.expires_at
+                    and timedelta(0) <= current_time - proof.observed_at <= timedelta(seconds=60)
+                )
+            _require(timedelta(0) <= current_time - evidence.observed_at <= timedelta(seconds=60))
+
+        def check_freshness():
             if proof is not None:
                 _verify_production_acceptance(
                     proof.owner_acceptance,
                     owner_key,
                     proof,
-                    now=current_time,
+                    now=max(now, datetime.now(UTC)),
                     revoked=owner_acceptance_revoked,
                 )
-                current_time = max(current_time, datetime.now(UTC))
-                _require(
-                    current_time < proof.owner_acceptance.expires_at
-                    and timedelta(0) <= current_time - proof.observed_at <= timedelta(seconds=60)
-                )
-            _require(timedelta(0) <= current_time - evidence.observed_at <= timedelta(seconds=60))
+            check_clocks()
+            return check_clocks
 
         check_freshness()
         if boundary_guards is not None:
@@ -1214,15 +1274,45 @@ class MergeAdapters:
 
 
 class InstallationCredential:
-    def __init__(self, secret, expires):
+    def __init__(self, secret, expires, *, check_target=None, check_pins=None, guard=None):
         self._secret = secret
         self._expires = expires
+        self._target = check_target
+        self._check_pins = check_pins
+        self._guard = guard
+
+    def require_check(self, target, app_id, name):
+        pins = self._check_pins
+        _require(
+            type(pins) is CheckAppPins
+            and self._target == target
+            and type(app_id) is int
+            and pins.app_id == app_id
+            and pins.context == name
+            and callable(self._guard),
+            "ROUTINE_APP_INSTALLATION_CHANGED",
+        )
+        pins.verify(target)
+        self.resolve()
+
+    def require_open(self, token):
+        _require(
+            self._secret is not None
+            and self._secret is token
+            and datetime.now(UTC) + timedelta(seconds=20) < self._expires,
+            "ROUTINE_APP_TOKEN_EXPIRED",
+        )
 
     def resolve(self):
-        _require(
-            datetime.now(UTC) + timedelta(seconds=20) < self._expires, "ROUTINE_APP_TOKEN_EXPIRED"
-        )
+        if self._guard is not None:
+            from app.github_publication.validation_consumer import require_guard
+
+            require_guard(self._guard, "ROUTINE_INSTALLATION_CHANGED")
+        self.require_open(self._secret)
         return self._secret
+
+    def close(self):
+        self._secret = None
 
 
 def _request_json(client, method, path, status, **kwargs):
@@ -1236,8 +1326,16 @@ def _request_json(client, method, path, status, **kwargs):
 
 
 @contextmanager
-def installation_credential(target, pins, signing_key, *, merge=False):
+def installation_credential(target, pins, signing_key, *, merge=False, check_guard=None):
     """Mint a selected-repo token for one pass or one merge, and revoke on exit."""
+    from app.github_publication.validation_consumer import require_guard
+
+    producer = type(pins) is CheckAppPins
+    _require(producer == (check_guard is not None) and (producer or type(pins) is MergeAppPins))
+    if producer:
+        _require(not merge, "ROUTINE_APP_INSTALLATION_CHANGED")
+        pins.verify(target)
+        require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
     now = datetime.now(UTC)
     token = None
     with httpx.Client(
@@ -1248,15 +1346,23 @@ def installation_credential(target, pins, signing_key, *, merge=False):
         headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
     ) as client:
         try:
+            try:
+                key = signing_key().get_secret_value()
+            except Exception:
+                # Provider diagnostics may include key material or a protected path.
+                raise DomainError(
+                    "ROUTINE_APP_TOKEN_REQUIRED", "GitHub App token unavailable.", 409
+                ) from None
             assertion = jwt.encode(
                 {
                     "iss": str(pins.app_id),
                     "iat": now - timedelta(seconds=30),
                     "exp": now + timedelta(minutes=3),
                 },
-                signing_key().get_secret_value(),
+                key,
                 algorithm="RS256",
             )
+            del key
             headers = {"Authorization": "Bearer " + assertion}
             installation = _request_json(
                 client,
@@ -1273,15 +1379,27 @@ def installation_credential(target, pins, signing_key, *, merge=False):
                 and installation["suspended_at"] is None,
                 "ROUTINE_APP_INSTALLATION_CHANGED",
             )
-            permissions = (
-                {"contents": "write"}
-                if merge
-                else {
+            if producer:
+                permissions = pins.permissions()
+                installed = {**permissions, "metadata": "read"}
+                if pins.context == REVIEW_CHECK:
+                    installed["pull_requests"] = "write"
+                require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
+            else:
+                readiness = {
                     "contents": "read",
                     "actions": "read",
                     "checks": "read",
                     "pull_requests": "write",
+                    "statuses": "read",
                 }
+                permissions = {"contents": "write"} if merge else readiness
+                installed = {**readiness, "contents": "write", "metadata": "read"}
+            _require(
+                all(type(installation[k]) is int for k in ("id", "app_id", "target_id"))
+                and installation["repository_selection"] == "selected"
+                and installation["permissions"] == installed,
+                "ROUTINE_APP_INSTALLATION_CHANGED",
             )
             data = _request_json(
                 client,
@@ -1305,15 +1423,43 @@ def installation_credential(target, pins, signing_key, *, merge=False):
             _require(
                 data["permissions"] == {**permissions, "metadata": "read"}
                 and [item["id"] for item in data["repositories"]] == [target.repository_id]
+                and type(data["repositories"][0]["id"]) is int
                 and now < expires <= now + timedelta(minutes=61),
                 "ROUTINE_APP_TOKEN_REQUIRED",
             )
+            if producer:
+                require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
+                identity = _request_json(
+                    client,
+                    "GET",
+                    f"/users/{pins.slug}%5Bbot%5D",
+                    200,
+                    headers={"Authorization": "Bearer " + raw},
+                )
+                _require(
+                    identity["type"] == "Bot"
+                    and type(identity["id"]) is int
+                    and identity["id"] == pins.bot_id
+                    and identity["login"] == pins.slug + "[bot]",
+                    "ROUTINE_APP_INSTALLATION_CHANGED",
+                )
+                require_guard(check_guard, "ROUTINE_INSTALLATION_CHANGED")
         except (ValueError, TypeError, KeyError, AttributeError, jwt.PyJWTError, httpx.HTTPError):
             raise DomainError(
                 "ROUTINE_APP_TOKEN_REQUIRED", "GitHub App token unavailable.", 409
             ) from None
         else:
-            yield InstallationCredential(token, expires)
+            grant = InstallationCredential(
+                token,
+                expires,
+                check_target=target if producer else None,
+                check_pins=pins if producer else None,
+                guard=check_guard,
+            )
+            try:
+                yield grant
+            finally:
+                grant.close()
         finally:
             if token is not None:
                 try:

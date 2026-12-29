@@ -123,7 +123,11 @@ class GitHubReader:
                 "GITHUB_CREDENTIAL_UNAVAILABLE", "Operator credential unavailable.", 503
             ) from None
         if before_send is not None:
+            from app.routine_merge_authority import InstallationCredential
+
             require_guard(before_send, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+            if type(self._broker) is InstallationCredential:
+                self._broker.require_open(token)
         try:
             with self._client.stream(
                 method,
@@ -327,20 +331,42 @@ class GitHubReader:
 
         return self._publish_protected_check(prepare, expected_app_id, REVIEW_CHECK)
 
-    def _publish_protected_check(self, prepare, expected_app_id, check_name):
-        """Independent check host only. Rebuild the check after resolving credentials."""
-        payload = prepare()
-        if (
-            payload["name"] != check_name
-            or payload["status"] != "completed"
-            or payload["conclusion"] != "success"
-        ):
+    def _check_issuer(self, app_id, name):
+        from app.routine_merge_authority import InstallationCredential
+
+        if type(self._broker) is not InstallationCredential:
             raise DomainError(
-                "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid integration check.", 409
+                "ROUTINE_APP_INSTALLATION_CHANGED",
+                "A protected check installation is required.",
+                409,
             )
+        self._broker.require_check(self.target, app_id, name)
+
+    def _publish_protected_check(self, prepare, expected_app_id, check_name):
+        """Bind the producer to the decision before either write preparation."""
+        from app.routine_merge_authority import PreparedCheck
+
+        def decision():
+            self._check_issuer(expected_app_id, check_name)
+            value = prepare()
+            if (
+                type(value) is not PreparedCheck
+                or value.target != self.target
+                or type(value.app_id) is not int
+                or value.app_id != expected_app_id
+                or value["name"] != check_name
+                or value["status"] != "completed"
+                or value["conclusion"] != "success"
+            ):
+                raise DomainError(
+                    "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check binding.", 409
+                )
+            return dict(value)
+
+        payload = decision()
 
         def before_send():
-            if prepare() != payload:
+            if decision() != payload:
                 raise DomainError(
                     "ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409
                 )
@@ -395,6 +421,7 @@ class GitHubReader:
     ):
         if type(identifier) is not int or identifier <= 0:
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check ID.", 409)
+        self._check_issuer(expected_app_id, check_name)
         path = f"/check-runs/{identifier}"
         check = self._get(path)
         if (
@@ -403,11 +430,16 @@ class GitHubReader:
             or any(check.get(key) != value for key, value in (binding or {}).items())
         ):
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
+
+        def authorized():
+            self._check_issuer(expected_app_id, check_name)
+            require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+
         self._request(
             "PATCH",
             self._prefix + path,
             body={"status": "completed", "conclusion": "failure"},
-            before_send=lambda: require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED"),
+            before_send=authorized,
         )
 
     def review_threads(self, number):
