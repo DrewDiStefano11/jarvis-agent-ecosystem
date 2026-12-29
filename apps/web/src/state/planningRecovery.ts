@@ -18,6 +18,7 @@ export interface SavedPlanningSubmission {
   inputHash: string
   budgetProfile?: PlanningSubmission['budgetProfile']
   responseFormat?: PlanningSubmission['responseFormat']
+  criteriaProfile?: PlanningSubmission['criteriaProfile']
 }
 export interface PlanningRecoveryList { items: SavedPlanningSubmission[]; warning: string }
 const identifier = (value: unknown): value is string => typeof value === 'string'
@@ -32,11 +33,13 @@ function parseSaved(value: string): SavedPlanningSubmission | null {
     || typeof record.timestamp !== 'string' || !Number.isFinite(Date.parse(record.timestamp))
     || typeof record.inputHash !== 'string' || !/^[a-f0-9]{64}$/.test(record.inputHash)
     || (record.budgetProfile !== undefined && (record.budgetProfile !== 'direct-v1' || record.responseFormat !== 'planning_review_json_v1'))
-    || (record.responseFormat !== undefined && record.responseFormat !== 'planning_review_json_v1' && record.responseFormat !== 'workspace_plan_json_v1')) return null
+    || (record.responseFormat !== undefined && record.responseFormat !== 'planning_review_json_v1' && record.responseFormat !== 'workspace_plan_json_v1')
+    || (record.criteriaProfile !== undefined && (record.criteriaProfile !== 'assignment-v1' || record.budgetProfile !== 'direct-v1'))) return null
   return { version: 1, id: record.id, timestamp: record.timestamp, actorId: record.actorId,
     targetId: record.targetId, taskId: record.taskId, inputHash: record.inputHash,
     ...(record.budgetProfile === undefined ? {} : { budgetProfile: record.budgetProfile }),
-    ...(record.responseFormat === undefined ? {} : { responseFormat: record.responseFormat }) }
+    ...(record.responseFormat === undefined ? {} : { responseFormat: record.responseFormat }),
+    ...(record.criteriaProfile === undefined ? {} : { criteriaProfile: record.criteriaProfile }) }
 }
 
 export function readPlanningRecovery(): PlanningRecoveryList {
@@ -67,7 +70,8 @@ export async function rememberPlanningSubmission(submission: PlanningSubmission)
     timestamp: submission.timestamp, actorId: submission.actorId, targetId: submission.targetId,
     taskId: submission.task.id, inputHash: await inputHash(submission.task),
     ...(submission.budgetProfile === undefined ? {} : { budgetProfile: submission.budgetProfile }),
-    ...(submission.responseFormat === undefined ? {} : { responseFormat: submission.responseFormat }) }
+    ...(submission.responseFormat === undefined ? {} : { responseFormat: submission.responseFormat }),
+    ...(submission.criteriaProfile === undefined ? {} : { criteriaProfile: submission.criteriaProfile }) }
   try { localStorage.setItem(`${PREFIX}${record.id}`, JSON.stringify(record)); return '' }
   catch { return 'Browser retry storage is unavailable. Keep this page open while submitting and inspect history after a reload.' }
 }
@@ -82,5 +86,7 @@ export async function restorePlanningSubmission(saved: SavedPlanningSubmission, 
     throw new Error('The task input changed. Inspect the original run in history; this submission cannot be replayed with different input.')
   }
   return { id: saved.id, timestamp: saved.timestamp, actorId: saved.actorId, targetId: saved.targetId,
-    task: structuredClone(task), ...(saved.budgetProfile === undefined ? {} : { budgetProfile: saved.budgetProfile }), ...(saved.responseFormat === undefined ? {} : { responseFormat: saved.responseFormat }) }
+    task: structuredClone(task), ...(saved.budgetProfile === undefined ? {} : { budgetProfile: saved.budgetProfile }),
+    ...(saved.responseFormat === undefined ? {} : { responseFormat: saved.responseFormat }),
+    ...(saved.criteriaProfile === undefined ? {} : { criteriaProfile: saved.criteriaProfile }) }
 }

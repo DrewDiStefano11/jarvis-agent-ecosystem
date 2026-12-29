@@ -1,8 +1,15 @@
 name: Phase 2A durable control-plane checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  pull_request:
+  workflow_dispatch:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  # Automatic PR runs supersede one another. Re-running an older revision
+  # must not cancel or replace the current PR's automatic validation.
+  group: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' && format('jarvis-validation-pr-{0}', github.event.pull_request.number) || format('jarvis-validation-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 env:
   JARVIS_CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 jobs:

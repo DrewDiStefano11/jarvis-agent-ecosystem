@@ -21,7 +21,7 @@ export function PlanningOutput({ result, compact = false }: { result: PlanningRe
     <>
       <section><h3>Analysis</h3>{renderText(result.analysis)}</section>
       <section><h3>Risks</h3>{result.risks.length ? result.risks.map((risk, index) => <article key={index}><h4>{risk.title} · {risk.severity}</h4>{renderText(risk.description)}<p><strong>Mitigation:</strong> {risk.mitigation}</p></article>) : <p>No risks were reported by this result.</p>}</section>
-      <div className="result-evidence"><section><h3>Assumptions</h3>{result.assumptions.length ? <ul>{result.assumptions.map((text, index) => <li key={index}>{text}</li>)}</ul> : <p>No assumptions were reported.</p>}</section><section><h3>Missing information</h3>{result.missingInformation.length ? <ul>{result.missingInformation.map((text, index) => <li key={index}>{text}</li>)}</ul> : <p>No missing information was reported.</p>}</section></div>
+      <div className="result-evidence"><section><h3>Model assumptions</h3>{result.assumptions.length ? <ul>{result.assumptions.map((text, index) => <li key={index}>{text}</li>)}</ul> : <p>No assumptions were reported.</p>}</section></div>
     </>
   )
   return <div className="planning-output">
@@ -34,7 +34,13 @@ export function PlanningOutput({ result, compact = false }: { result: PlanningRe
     </div>
     {formatted && <p>Formatted preview hides destinations and images. Check original text before review.</p>}
     <div className="result-summary">{renderText(result.summary)}</div>
-    <section><h3>Recommendations <span>{result.recommendations.length}</span></h3><ol className="result-recommendations">{result.recommendations.map((item, index) => <li key={index}><div><h4>{item.title}</h4><span>{item.priority} priority</span></div>{renderText(item.description)}</li>)}</ol></section>
+    {result.missingInformation.length > 0 && <section>
+      <h3>Missing information reported by the model</h3>
+      <ul>{result.missingInformation.map((text, index) => <li key={index}>{text}</li>)}</ul>
+    </section>}
+    <section><h3>Recommendations <span>{result.recommendations.length}</span></h3>{result.recommendations.length
+      ? <ol className="result-recommendations">{result.recommendations.map((item, index) => <li key={index}><div><h4>{item.title}</h4><span>{item.priority} priority</span></div>{renderText(item.description)}</li>)}</ol>
+      : <p>No recommendations were reported.</p>}</section>
     {compact
       ? (
         <details className="result-provenance">

@@ -45,7 +45,6 @@ the answer or allowing edits. Unavailable references clear the answer. Switching
 conversations or losing the current reader closes the panel. Ordinary
 conversation history and qualified hosted chat use their existing separate paths.
 
-Migration \`20261229_home_accepted_work\` adds the selection table. Clear saved
-selections before downgrading. If the document library migration is integrated
-first, reparent this revision to it and revalidate the resulting single-head
-migration graph before integrating this follow-up.
+Migration `20261229_home_accepted_work` follows `20261229_document_library`
+and adds the selection table. Clear saved selections before downgrading to the
+document revision. That rollback preserves Library documents and personal memory.

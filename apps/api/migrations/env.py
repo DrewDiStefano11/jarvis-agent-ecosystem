@@ -13,6 +13,7 @@ from app.db.base import Base
 from app.development_agent import baseline_repository as baseline_models  # noqa: F401
 from app.development_agent import lineage_repository as lineage_models  # noqa: F401
 from app.development_agent import repository as development_models  # noqa: F401
+from app.documents import repository as document_models  # noqa: F401
 from app.goal_planning import repository as goal_planning_models  # noqa: F401
 from app.goals import repository as goal_models  # noqa: F401
 from app.model_evaluation import screening_history as screening_models  # noqa: F401
