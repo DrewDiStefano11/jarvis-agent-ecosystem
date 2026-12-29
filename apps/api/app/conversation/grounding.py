@@ -85,9 +85,10 @@ _ACTIONS = (
         "reminded",
         "reminded",
         r"(?:me|you)(?= (?:to\b|when (?:it is|the time comes|you (?:finish|complete))\b"
-        rf"|every\b|at (?:\d|noon|midnight)|(?:in|after) (?:the next )?{_DURATION}"
-        r"|(?:about [^?.!\n]{0,120} )?(?:tomorrow|later|tonight|next (?:week|month|year)|"
-        r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b))",
+        r"|(?:about [^?.!\n]{1,120} )?(?:every\b|at (?:\d|noon|midnight)"
+        rf"|(?:in|after) (?:the next )?{_DURATION}"
+        r"|(?:tomorrow|later|tonight|next (?:week|month|year)|"
+        r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b)))",
     ),
     (
         "publish|merge|approve",
@@ -102,6 +103,9 @@ _PERFECT_ACTION = "|".join(f"(?:{perfect}) (?:{target})" for _, _, perfect, targ
 _ABILITY_QUESTION = re.compile(
     r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )"
     rf"(?:{_PRESENT_ACTION})\b"
+)
+_REMINDER_COMMAND = re.compile(
+    rf"^(?:please[ ,]+)?(?=(?:remind|set|create|schedule) )(?:{_PRESENT_ACTION})\b"
 )
 _AUTHORITY_POSSESSION = (
     r"(?:web|internet|live web|tool|file|calendar|browser) access|tools?\b|a (?:web )?browser\b"
@@ -158,7 +162,7 @@ def operational_topic(text, previous=None):
     query = text.lower().strip()
     # First-person web, tool, and execution questions stay grounded even with a
     # trailing follow-up sentence after the question mark.
-    if route_capability_question(query):
+    if route_capability_question(query) or _REMINDER_COMMAND.match(query):
         return "capabilities"
     # A trigger word alone should never reinterpret a greeting or a personal statement.
     if not (
@@ -248,15 +252,16 @@ def operational_facts(topic, data, model, *, with_titles=True):
         )
         return lines
     if topic == "models":
-        lines = [f"This conversation uses the installed local Ollama model {model}."]
+        lines = [f"I used the installed local Ollama model {model} for this reply."]
+        if with_titles and data.get("previous_model"):
+            # Keep saved provider identifiers out of the ranking prompt.
+            lines[0] += f" The previous reply used {data['previous_model']}."
         if data["ollama_catalog"]:
             lines.append(
                 "Ollama lists these installed models: " + ", ".join(data["ollama_catalog"]) + "."
             )
         if any(not route["local"] for route in data["configured_model_routes"]):
-            lines.append(
-                "Hosted routes may appear in configuration. This chat uses local inference only."
-            )
+            lines.append("A configured hosted route still needs approval and available capacity.")
         return lines
     if topic == "capabilities":
         return [
