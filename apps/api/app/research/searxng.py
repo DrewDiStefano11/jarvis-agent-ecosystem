@@ -3,9 +3,11 @@
 import asyncio
 import json
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from typing import Literal
 from urllib.parse import urlsplit
 
+import h11
 import httpx
 from pydantic import ValidationError
 
@@ -15,7 +17,8 @@ from app.models.research_search import SearchBudget, SearchCandidate, SearchQuer
 from app.research.url_policy import normalize_url
 from app.research_search import validate_provider_policy
 
-_ENDPOINT = "http://127.0.0.1:8888/search"
+_HOST = "127.0.0.1"
+_PORT = 8888
 _MAX_BYTES = 262_144
 _MAX_PROVIDER_RESULTS = 100
 
@@ -117,6 +120,69 @@ class SearxngSearch:
                 decision.close()
             raise _error("AUTHORITY_DENIED", "Search requires current operator authority.", 403)
 
+    @asynccontextmanager
+    async def _post(self, value: str, deadline: float):
+        url = httpx.URL(f"http://{_HOST}:{_PORT}/search")
+        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+        data = {"q": value, "format": "json", "categories": "general"}
+        self._check_authority()
+        if self._transport is not None:
+            # Injection is for in-process fixtures. Real requests use the
+            # guarded one-shot loopback connection below.
+            async with (
+                httpx.AsyncClient(
+                    trust_env=False,
+                    follow_redirects=False,
+                    transport=self._transport,
+                    timeout=self._budget.timeoutSeconds,
+                ) as client,
+                client.stream("POST", url, data=data, headers=headers) as response,
+            ):
+                yield response.status_code, response.headers, response.aiter_raw()
+            return
+
+        request = httpx.Request("POST", url, data=data, headers=headers)
+        connection = h11.Connection(h11.CLIENT)
+        wire = b"".join(
+            connection.send(event)
+            for event in (
+                h11.Request(
+                    method=b"POST", target=request.url.raw_path, headers=request.headers.raw
+                ),
+                h11.Data(data=request.content),
+                h11.EndOfMessage(),
+            )
+        )
+        reader, writer = await asyncio.open_connection(_HOST, _PORT)
+        try:
+            # No await between the fresh decision and the write of the
+            # complete, bounded request. Connection setup discloses no query.
+            self._check_authority()
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError
+            writer.write(wire)
+            await writer.drain()
+
+            async def next_event():
+                while (event := connection.next_event()) is h11.NEED_DATA:
+                    connection.receive_data(await reader.read(16_384))
+                return event
+
+            async def chunks():
+                while isinstance(event := await next_event(), h11.Data):
+                    yield event.data
+                if not isinstance(event, h11.EndOfMessage):
+                    raise _invalid()
+
+            event = await next_event()
+            while isinstance(event, h11.InformationalResponse) and event.status_code != 101:
+                event = await next_event()
+            if not isinstance(event, (h11.Response, h11.InformationalResponse)):
+                raise _invalid()
+            yield event.status_code, httpx.Headers(event.headers.raw_items()), chunks()
+        finally:
+            writer.close()
+
     async def search(
         self, query: SearchQuery, *, maximum_results: int
     ) -> tuple[SearchCandidate, ...]:
@@ -139,59 +205,44 @@ class SearxngSearch:
             raise _error("QUERY_INVALID", "Search query may contain credentials.", 422)
 
         body = bytearray()
+        deadline = asyncio.get_running_loop().time() + self._budget.timeoutSeconds
         try:
             async with (
-                asyncio.timeout(self._budget.timeoutSeconds),
-                httpx.AsyncClient(
-                    trust_env=False,
-                    follow_redirects=False,
-                    transport=self._transport,
-                    timeout=self._budget.timeoutSeconds,
-                ) as client,
+                asyncio.timeout_at(deadline),
+                self._post(value, deadline) as (status, headers, chunks),
             ):
                 self._check_authority()
-                async with client.stream(
-                    "POST",
-                    _ENDPOINT,
-                    data={"q": value, "format": "json", "categories": "general"},
-                    headers={"Accept": "application/json", "Accept-Encoding": "identity"},
-                ) as response:
+                if status == 429:
+                    raise _error("RATE_LIMITED", "Search sidecar is rate limited.", 429)
+                if status in {401, 403, 404}:
+                    raise _error("UNAVAILABLE", "Search sidecar JSON access is unavailable.", 503)
+                if status != 200:
+                    raise _error("UNAVAILABLE", "Search sidecar is unavailable.", 503)
+                content_type = headers.get_list("content-type")
+                encoding = headers.get_list("content-encoding")
+                lengths = headers.get_list("content-length")
+                if (
+                    len(content_type) != 1
+                    or content_type[0].partition(";")[0].strip().lower() != "application/json"
+                    or encoding not in ([], ["identity"])
+                    or len(lengths) > 1
+                    or (lengths and (not lengths[0].isascii() or not lengths[0].isdecimal()))
+                ):
+                    raise _invalid()
+                if lengths and (len(lengths[0]) > 6 or int(lengths[0]) > _MAX_BYTES):
+                    raise _error("RESPONSE_LIMIT", "Search response exceeds its size limit.", 502)
+                async for chunk in chunks:
                     self._check_authority()
-                    if response.status_code == 429:
-                        raise _error("RATE_LIMITED", "Search sidecar is rate limited.", 429)
-                    if response.status_code in {401, 403, 404}:
-                        raise _error(
-                            "UNAVAILABLE", "Search sidecar JSON access is unavailable.", 503
-                        )
-                    if response.status_code != 200:
-                        raise _error("UNAVAILABLE", "Search sidecar is unavailable.", 503)
-                    content_type = response.headers.get_list("content-type")
-                    encoding = response.headers.get_list("content-encoding")
-                    lengths = response.headers.get_list("content-length")
-                    if (
-                        len(content_type) != 1
-                        or content_type[0].partition(";")[0].strip().lower() != "application/json"
-                        or encoding not in ([], ["identity"])
-                        or len(lengths) > 1
-                        or (lengths and (not lengths[0].isascii() or not lengths[0].isdecimal()))
-                    ):
-                        raise _invalid()
-                    if lengths and (len(lengths[0]) > 6 or int(lengths[0]) > _MAX_BYTES):
+                    if len(body) + len(chunk) > _MAX_BYTES:
                         raise _error(
                             "RESPONSE_LIMIT", "Search response exceeds its size limit.", 502
                         )
-                    async for chunk in response.aiter_raw():
-                        self._check_authority()
-                        if len(body) + len(chunk) > _MAX_BYTES:
-                            raise _error(
-                                "RESPONSE_LIMIT", "Search response exceeds its size limit.", 502
-                            )
-                        body.extend(chunk)
-                    if lengths and int(lengths[0]) != len(body):
-                        raise _invalid()
+                    body.extend(chunk)
+                if lengths and int(lengths[0]) != len(body):
+                    raise _invalid()
         except (TimeoutError, httpx.TimeoutException):
             raise _error("TIMEOUT", "Search sidecar timed out.", 504) from None
-        except httpx.RequestError:
+        except (h11.ProtocolError, httpx.RequestError, OSError):
             raise _error("UNAVAILABLE", "Search sidecar is unavailable.", 503) from None
         candidates = _results(body, maximum_results)
         self._check_authority()
