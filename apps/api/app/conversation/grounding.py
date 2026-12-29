@@ -35,6 +35,33 @@ _TOPICS = {
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
+# Match action requests at the start, so discussion of research and quoted
+# examples stay conversational. Bare "current" is also used for workspace facts.
+_REQUEST = r"^(?:please[ ,]+)?(?:(?:can|could|would|will) you (?:please )?)?"
+_RESEARCH_REQUEST = re.compile(
+    _REQUEST + r"(?:search (?:online|the (?:live )?(?:web|internet))"
+    r"|browse (?:online|the (?:live )?(?:web|internet))"
+    r"|(?:look up|research|find|verify|check|compare) [^\n]{0,160}"
+    r"\b(?:online|on the (?:live )?(?:web|internet)|(?:live|current|latest|today['’]s) "
+    r"(?:sources?|prices?|rates?|versions?|releases?|availability|news|forecasts?))"
+    r"|look up (?!(?:what (?:i|we) (?:said|discussed)|(?:the |my |our )?(?:saved|uploaded|attached|pasted)\b))\w+"
+    r"|research (?:the|a) (?:public |current )?(?:topic|market|release|company|product)\b"
+    r"|(?:open|fetch|retrieve|read|summari[sz]e|compare|check) "
+    r"(?:(?:the|this|these|following|both) )?(?:(?:public )?(?:article|page|website|links?):? +)?https?://"
+    r"|(?:open|fetch|retrieve|read|summari[sz]e|compare) (?:the |this |these )?"
+    r"(?:public (?:articles?|pages?)|webpages?|websites?)(?=[?.!]*$))\b"
+)
+_CURRENT_EXTERNAL_QUESTION = re.compile(
+    r"^(?:what(?:['’]s| is| are)|which|who|how much|tell me|show me) [^?\n]{0,100}"
+    r"\b(?:(?:latest|current|live|today['’]s) (?:prices?|rates?|versions?|releases?|"
+    r"availability|news|forecasts?|scores?|exchange rates?|weather)"
+    r"|(?:weather|forecast|exchange rate|price|stock price) [^?\n]{0,60}\b(?:today|right now))\b"
+)
+_RESEARCH_LIMIT = (
+    "Home has no live web search or webpage retrieval. No external sources were checked for this reply.",
+    "I can analyze source excerpts you share here. "
+    "For time-sensitive facts, include when the information was published or retrieved.",
+)
 _UNIT_COUNT = r"one|two|three|four|five|six|seven|eight|nine"
 _DURATION = (
     r"(?:\d+(?:\.\d+)?|an?|a few|(?:a )?couple of|half (?:an?|of an?)|a quarter of an?"
@@ -73,6 +100,21 @@ _ACTIONS = (
         "run|executed",
         "running|executing",
         r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
+    ),
+    (
+        "read|check|open|fetch|retrieve",
+        "read|checked|opened|fetched|retrieved",
+        "read|checked|opened|fetched|retrieved",
+        "reading|checking|opening|fetching|retrieving",
+        r"(?:(?:the|this|these) )?(?:(?:webpages?|public (?:articles?|pages?))\b"
+        r"(?! (?:you (?:pasted|provided|shared|supplied)|from your message)\b)|https?://)",
+    ),
+    (
+        "look up",
+        "looked up",
+        "looked up",
+        "looking up",
+        r"[^.!?\n]{1,120}\b(?:online|on the web)",
     ),
     ("read", "read", "read", "reading", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
     (
@@ -198,7 +240,15 @@ def operational_topic(text, previous=None):
     query = text.lower().strip()
     # First-person web, tool, and execution questions stay grounded even with a
     # trailing follow-up sentence after the question mark.
-    if route_capability_question(query) or _OPERATION_COMMAND.match(query):
+    capability_question = route_capability_question(query)
+    research = _RESEARCH_REQUEST.match(query)
+    if research and (
+        not capability_question
+        or "://" in research.group()
+        or re.match(r" (?:for|about|to find)\b", query[research.end() :])
+    ):
+        return "research_availability"
+    if capability_question or _OPERATION_COMMAND.match(query):
         return "capabilities"
     # A trigger word alone should never reinterpret a greeting or a personal statement.
     if not (
@@ -208,14 +258,21 @@ def operational_topic(text, previous=None):
     for name, pattern in _TOPICS.items():
         if re.search(pattern, query) and not (name == "work" and "working on next" in query):
             return name
+    if _CURRENT_EXTERNAL_QUESTION.match(query):
+        return "research_availability"
     if previous and re.match(
         r"^(?:and|what about|tell me more|why is that|which ones|what is its)\b", query
     ):
-        return operational_topic(previous)
+        previous_topic = operational_topic(previous)
+        if previous_topic != "research_availability":
+            return previous_topic
     return None
 
 
 def operational_facts(topic, data, model, *, with_titles=True):
+    if topic == "research_availability":
+        return list(_RESEARCH_LIMIT)
+
     def label(title):
         return title if with_titles else "[task]"
 

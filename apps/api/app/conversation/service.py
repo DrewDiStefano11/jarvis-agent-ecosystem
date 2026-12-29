@@ -95,6 +95,8 @@ def _task_label(title):
 _PROMPT = """You are JARVIS, the Home assistant. Answer naturally and briefly.
 For a greeting, say hello warmly. Remember names and details in the conversation.
 Older messages are context. Do not claim current operational facts you haven't been given.
+You have no live web evidence. Distinguish model knowledge from text the user supplied.
+State when time-sensitive information cannot be verified. Do not invent citations or claim to have read a link.
 You cannot call tools, create work, change permissions or modify files.
 If asked to perform an action, direct the operator to the explicit Home request modes.
 """
@@ -275,7 +277,11 @@ class ConversationService:
             topic = operational_topic(turn.text, view.turns[-1].text if view.turns else None)
             observed = datetime.now(UTC)
             facts = []
-            if topic:
+            if topic == "research_availability":
+                # The limitation is a product fact. The ranking request only
+                # needs these lines, without private query text or history.
+                facts = prompt_facts = operational_facts(topic, None, model)
+            elif topic:
                 installed = await provider.list_models() if topic == "models" else ()
                 snapshot = await asyncio.to_thread(self._workspace_facts, installed or ())
                 observed = datetime.fromisoformat(snapshot["observed_at"])
@@ -294,7 +300,8 @@ class ConversationService:
             # Classify the first turn in the prompt window using the same
             # predecessor it had when the original answer was rendered.
             prior = view.turns[-5].text if len(view.turns) >= 5 else None
-            for previous in view.turns[-4:]:
+            history = () if topic == "research_availability" else view.turns[-4:]
+            for previous in history:
                 prior_topic = operational_topic(previous.text, prior)
                 prior = previous.text
                 # Do not feed earlier workspace labels into ordinary chat.
@@ -310,7 +317,12 @@ class ConversationService:
                         ModelMessage(role=MessageRole.ASSISTANT, content=previous.reply[:600]),
                     ]
                 )
-            messages.append(ModelMessage(role=MessageRole.USER, content=turn.text))
+            message = (
+                "Explain Home's external research availability."
+                if topic == "research_availability"
+                else turn.text
+            )
+            messages.append(ModelMessage(role=MessageRole.USER, content=message))
             request = ModelExecutionRequest(
                 messages=messages,
                 model=model,

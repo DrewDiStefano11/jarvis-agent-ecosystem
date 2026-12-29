@@ -819,6 +819,117 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
     assert {row.id for row in app.state.repository.list_tasks_durable()} == existing_tasks
 
 
+@pytest.mark.parametrize(
+    ("text", "topic"),
+    [
+        ("Search the web for public comparisons of Cedar and Flint.", "research_availability"),
+        ("Could you search online for 2026 editions?", "research_availability"),
+        ("Look up the current price of Cedar.", "research_availability"),
+        ("Summarize https://example.invalid/product", "research_availability"),
+        ("Could you read this article: https://example.invalid/product?", "research_availability"),
+        (
+            "Compare https://example.invalid/cedar and https://example.invalid/flint",
+            "research_availability",
+        ),
+        ("What's the weather in Cedar today?", "research_availability"),
+        ("What is the latest release of Flint?", "research_availability"),
+        ("Can you search online? Please explain.", "capabilities"),
+        ("How do I search the web for a product?", None),
+        ("Explain how to compare current prices.", None),
+        ("Look up what I said about Cedar.", None),
+        ("Compare these pasted descriptions: Cedar costs 12 and Flint costs 18.", None),
+        ("Summarize this public article: Cedar opens a new library on Saturday.", None),
+    ],
+)
+def test_external_research_intent_preserves_conversation_boundaries(text, topic):
+    assert operational_topic(text) == topic
+
+
+@pytest.mark.asyncio
+async def test_unavailable_research_omits_query_and_history_from_local_inference(home_app):
+    provider = home_app.state.model_router.registry.get("ollama")
+    marker = "synthetic-private-cedar"
+    answer = (
+        "I read the public article you pasted. "
+        "The supplied descriptions list Cedar at 12 and Flint at 18."
+    )
+    fabricated = "I read https://example.invalid/cedar and verified today's price."
+
+    def reply_for(payload):
+        message = payload["messages"][-1]["content"]
+        if message.startswith("Compare these pasted descriptions:"):
+            return answer
+        if message.startswith("Remember"):
+            return "I will keep that label in this conversation."
+        return fabricated
+
+    requests, model = _installed_chat(reply_for)
+    existing_tasks = {row.id for row in home_app.state.repository.list_tasks_durable()}
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        route = "/api/conversations/turns"
+        prior = await web.post(
+            route, json={"requestId": str(uuid4()), "text": f"Remember {marker}."}
+        )
+        assert prior.status_code == 200, prior.text
+        thread = prior.json()["data"]["id"]
+        query = "Summarize https://example.invalid/cedar and compare its price with Flint."
+        body = {
+            "requestId": str(uuid4()),
+            "conversationId": thread,
+            "expectedTurns": 1,
+            "text": query,
+        }
+        result = await web.post(route, json=body)
+        assert result.status_code == 200, result.text
+        turn = result.json()["data"]["turns"][-1]
+        assert turn["text"] == query
+        assert "No external sources were checked" in turn["reply"]
+        assert "source excerpts you share" in turn["reply"]
+        assert "example.invalid" not in turn["reply"]
+        payload = requests[-1]
+        assert len(payload["messages"]) == 2
+        assert marker not in str(payload) and query not in str(payload)
+        assert "tools" not in payload
+
+        replay = await web.post(route, json=body)
+        assert replay.json()["data"] == result.json()["data"]
+        assert len(requests) == 2
+
+        supplied = await web.post(
+            route,
+            json={
+                **body,
+                "requestId": str(uuid4()),
+                "expectedTurns": 2,
+                "text": "Compare these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+            },
+        )
+        assert supplied.status_code == 200, supplied.text
+        assert supplied.json()["data"]["turns"][-1]["reply"] == answer
+        assert query not in str(requests[-1])
+        assert "format" not in requests[-1]
+
+        unverified = await web.post(
+            route,
+            json={"requestId": str(uuid4()), "text": "What can you tell me about Cedar pricing?"},
+        )
+        assert unverified.status_code == 200, unverified.text
+        guarded = unverified.json()["data"]["turns"][-1]["reply"]
+        assert "cannot browse the live web" in guarded
+        assert fabricated not in guarded
+    assert {row.id for row in home_app.state.repository.list_tasks_durable()} == existing_tasks
+
+
 @pytest.mark.asyncio
 async def test_capability_question_fails_closed_when_local_inference_is_unavailable(home_app):
     app = home_app
@@ -930,6 +1041,7 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "key_assignment",
         "private_assignment",
         "operational",
+        "external_research",
     ],
 )
 async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch, fault):
@@ -1076,6 +1188,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         body["text"] = "Rotate github_pat_EXAMPLE"
     if fault == "operational":
         body["text"] = "What are you working on?"
+    if fault == "external_research":
+        body["text"] = "Look up the latest price for synthetic-private-cedar."
     async with httpx.AsyncClient(
         base_url="http://localhost",
         transport=httpx.ASGITransport(app=home_app),
@@ -1102,6 +1216,9 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         ).status_code == 403
         first = await web.post(url, json=body)
         again = await web.post(url, json=body)
+        if fault == "external_research":
+            assert first.status_code == again.status_code == 422
+            assert "CHAT_LOCAL_REQUIRED" in first.text
         if fault is None:
             assert first.status_code == 200, first.text
             assert first.json() == again.json()
