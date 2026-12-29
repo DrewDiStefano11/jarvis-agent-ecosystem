@@ -4,6 +4,7 @@ import { ArrowRight, ChevronDown, GitBranch } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
+import { measuredOutbox } from '../state/outbox'
 import { isSeededGoal } from '../state/goalProvenance'
 import { useSelfImprovementState } from '../state/useSelfImprovementState'
 import '../styles/evolution.css'
@@ -154,19 +155,20 @@ export function Evolution() {
       ? Math.min(100, Math.round(agentAvgRel * 0.75 + (activeIdentities > 0 ? 20 : 5)))
       : activeIdentities > 0 ? 60 : 0
 
-    let sysScore = 0
-    if (system) {
-      if (system.status === 'healthy') sysScore += 40
-      else if (system.status === 'degraded') sysScore += 20
-      if (system.databaseHealthy) sysScore += 25
-      if (system.schemaCurrent) sysScore += 20
-      if (!system.emergencyStop && !system.outboxExhaustedCount) sysScore += 15
-    }
+    // The failed storage probe also returns zeros. Exclude it from
+    // the tab and the aggregate rather than scoring a missing reading.
+    const current = !stale && (isShowcase || connection === 'connected')
+    const outbox = current ? measuredOutbox(system) : null
+    const sysScore = outbox
+      ? (outbox.status === 'healthy' ? 40 : outbox.status === 'degraded' ? 20 : 0)
+        + 25 + (outbox.schemaCurrent ? 20 : 0)
+        + (outbox.emergencyStop === false && outbox.outboxExhaustedCount === 0 ? 15 : 0)
+      : null
 
     const linkedEntities = tasks.length + agents.length + approvals.length + artifacts.length + (goals?.items?.length ?? 0)
     const memoryPct = linkedEntities > 0 ? Math.min(68, 28 + Math.round(Math.min(40, linkedEntities * 0.8))) : 0
 
-    const worker = stale || system?.schemaCurrent === false || system?.databaseHealthy === false
+    const worker = !current || system?.schemaCurrent !== true || system?.databaseHealthy !== true
       || system?.autonomousWorker?.reasonCode === 'autonomous_worker_status_unavailable'
       || system?.autonomousWorker?.reasonCode === 'schema_unavailable' ? undefined : system?.autonomousWorker
     const infRate = worker?.inferenceMetrics?.successfulExecutionRate
@@ -202,8 +204,10 @@ export function Evolution() {
         shortLabel: 'SYSTEM',
         name: 'Outbox & Recovery',
         pct: sysScore,
-        detail: system ? `Backend ${system.status} · DB ${system.databaseHealthy ? 'healthy' : 'unavailable'} · Outbox ${system.outboxPendingCount} pending` : 'System snapshot unavailable',
-        basis: isShowcase ? 'Showcase snapshot' : 'Derived from live system health',
+        detail: outbox
+          ? `Backend ${outbox.status} · DB healthy · Outbox ${outbox.outboxPendingCount} pending · ${outbox.outboxExhaustedCount} exhausted`
+          : 'Outbox measurement unavailable. Check workspace sync and database connectivity.',
+        basis: isShowcase ? 'Showcase snapshot' : outbox ? 'Derived from system health' : 'System snapshot unavailable',
       },
       {
         id: 'memory',
@@ -222,7 +226,7 @@ export function Evolution() {
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from worker & inference metrics',
       },
     ]
-  }, [tasks, goals?.items, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase, stale])
+  }, [tasks, goals?.items, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase, stale, connection])
 
   const confirmedItems = useMemo<EvolutionItem[]>(() => {
     const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')

@@ -4,6 +4,7 @@ import { motion } from 'motion/react'
 import { Bot, Cloud, Cpu, Database, Network, Radio, Server, type LucideIcon } from 'lucide-react'
 import { NavIcon } from '../components/NavIcon'
 import { useAppStore } from '../state/AppStore'
+import { measuredOutbox } from '../state/outbox'
 import '../styles/system-health.css'
 
 interface TopoNode {
@@ -72,8 +73,8 @@ export function System() {
   const setSelectedNodeId = (id: string) => setPickedNodeState({ param: requestedNode, id })
   // The API only reads the outbox if storage is reachable. It can only
   // count leases and active workers with a current schema as well.
-  const outbox = system?.databaseHealthy ? system : null
-  const leases = outbox?.schemaCurrent ? outbox : null
+  const outbox = measuredOutbox(system)
+  const leases = system?.databaseHealthy === true && system.schemaCurrent === true ? system : null
   const worker = system?.autonomousWorker
   const workerMissing = worker?.reasonCode === 'autonomous_worker_unavailable'
   const workerUnknown = Boolean(worker && (system?.databaseHealthy === false || system?.schemaCurrent === false

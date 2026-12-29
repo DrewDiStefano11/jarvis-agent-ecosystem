@@ -15,6 +15,35 @@ describe('Evolution trajectory workspace', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
+  it.each([
+    ['offline', 'offline', true, true, 8, false],
+    ['unreachable', 'connected', false, false, 0, false],
+    ['unknown database', 'connected', undefined, true, 0, false],
+    ['unknown count', 'connected', true, true, undefined, false],
+    ['real zero', 'connected', true, true, 0, true],
+    ['old schema', 'connected', true, false, 3, true],
+  ] as const)('outbox_measurement distinguishes %s in the system track', (_, connection, databaseHealthy, schemaCurrent, pending, measured) => {
+    vi.mocked(useAppStore).mockReturnValue({
+      connection, system: {
+        status: 'healthy', databaseHealthy, schemaCurrent, outboxPendingCount: pending,
+        outboxExhaustedCount: 0, emergencyStop: false,
+        autonomousWorker: { inferenceMetrics: { successfulExecutionRate: 0.5 } },
+      },
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+    const system = screen.getByRole('tab', { name: /^SYSTEM ·/ })
+    fireEvent.click(system)
+    expect(system.textContent?.includes('Unavailable')).toBe(!measured)
+    if (measured) expect(screen.getByText(new RegExp('Outbox ' + pending + ' pending'))).toBeVisible()
+    else {
+      expect(screen.queryByText(/Outbox [0-9]+ pending/)).not.toBeInTheDocument()
+      expect(screen.getByText(/Outbox measurement unavailable/)).toBeVisible()
+    }
+    expect(screen.getByRole('tab', { name: /^ROUTING ·/ }).textContent?.includes('50%')).toBe(
+      connection === 'connected' && databaseHealthy === true && schemaCurrent,
+    )
+  })
+
   it('observation_boundary keeps demonstration records separate without a live socket', async () => {
     vi.stubEnv('VITE_SHOWCASE', 'true')
     try {
@@ -119,7 +148,7 @@ describe('Evolution trajectory workspace', () => {
       return { ok: true, json: async () => ({ data }) }
     }))
     const store = (lastSync: string) => vi.mocked(useAppStore).mockReturnValue({
-      runtime: { actorId: 'same' }, lastSync, system: { environment: 'production', autonomousWorker: {
+      runtime: { actorId: 'same' }, lastSync, connection: 'connected', system: { environment: 'production', databaseHealthy: true, schemaCurrent: true, autonomousWorker: {
         inferenceMetrics: { successfulExecutionRate: 0 },
       } },
     } as unknown as ReturnType<typeof useAppStore>)
@@ -168,7 +197,10 @@ describe('Evolution trajectory workspace', () => {
           projectId: 'jarvis-platform',
         },
       ],
-      system: { environment: 'showcase' },
+      system: {
+        environment: 'showcase', databaseHealthy: true, schemaCurrent: true, status: 'healthy',
+        outboxPendingCount: 0, outboxExhaustedCount: 0, emergencyStop: false,
+      },
       demoPulse: false,
       selectTask,
     } as unknown as ReturnType<typeof useAppStore>)
@@ -226,8 +258,9 @@ describe('Evolution trajectory workspace', () => {
       ],
       artifacts: [],
       auditEvents: [],
+      connection: 'connected',
       system: {
-        environment: 'local',
+        environment: 'local', databaseHealthy: true, schemaCurrent: true,
         autonomousWorker: { providerReady: true },
       },
       demoPulse: false,
