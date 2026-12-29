@@ -4614,7 +4614,8 @@ def test_review_decision_through_final_issuer_wait(repo, monkeypatch, change):
 
 
 @pytest.mark.parametrize("reviewer", [False, True])
-def test_check_rejects_local_issuer_loss_during_final_remote_evidence(repo, reviewer):
+@pytest.mark.parametrize("loss", ["issuer", "proof", "replacement", "final_guard"])
+def test_check_rejects_local_issuer_loss_during_final_remote_evidence(repo, reviewer, loss):
     app = repo.target.reviewer_app
     scope = replace(
         repo.scope,
@@ -4636,12 +4637,20 @@ def test_check_rejects_local_issuer_loss_during_final_remote_evidence(repo, revi
         result = original(suffix, **kw)
         if len(decisions) == 2 and suffix.startswith("/git/commits/"):
             active = False
+            if loss == "proof":
+                app.proof_path.unlink(missing_ok=True)
+            if loss == "replacement":
+                # Same timestamp prefix with different, unverified evidence.
+                app.proof_path.write_text(str(int(time.time())) + ":1:invalid")
         return result
 
     repo._get = delayed
+    repo.reviews = lambda _: copy.deepcopy(repo.bot_reviews)
 
     def issuer():
-        if not active:
+        if not active and loss == "final_guard":
+            app.proof_path.unlink(missing_ok=True)
+        if not active and loss == "issuer":
             raise DomainError("REVOKED", "Issuer revoked", 409)
 
     def decide():
@@ -4763,3 +4772,35 @@ def test_guarded_withdrawal_requires_local_issuer_and_exact_failure(repo, review
         )
     finally:
         client.close()
+
+
+def test_withdrawn_local_proof_during_merge_claim_prevents_readiness_result(repo):
+    def claim(phase, evidence, *, reviews=(), before_send=False):
+        assert phase == "merge" and not before_send and reviews
+        repo.target.reviewer_app.proof_path.unlink()
+        return readiness_identity(evidence)
+
+    with pytest.raises(DomainError) as stopped:
+        RoutineIntegrator(repo, repo.scope).advance(
+            12, BRANCH, repo.code, revalidate=lambda: repo.code, claim=claim
+        )
+    assert stopped.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+    assert not repo.events
+
+
+def test_withdrawn_local_proof_after_final_writer_wait_prevents_put(unattended, repo):
+    host = unattended.host
+    original = host._after_reads
+    changed = []
+
+    def after(*args, **kwargs):
+        original(*args, **kwargs)
+        if True in repo.mint_attempts and kwargs.get("kind") == unattended.integration.MERGE_CLAIM:
+            changed.append(True)
+            repo.target.reviewer_app.proof_path.unlink(missing_ok=True)
+
+    host._after_reads = after
+    with pytest.raises(DomainError) as stopped:
+        host.advance(unattended.ref)
+    assert changed and stopped.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+    assert [event[0] for event in repo.events] == ["POST"]

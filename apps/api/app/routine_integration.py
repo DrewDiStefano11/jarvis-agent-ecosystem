@@ -166,7 +166,7 @@ def _prepared(
     target,
     app_id,
     payload,
-    issued_times=(),
+    review_proofs=(),
     *,
     evidence,
     identity,
@@ -177,13 +177,13 @@ def _prepared(
 ):
     # Freeze the reviewed decision's clocks and owner grant. A second
     # preparation cannot substitute a fresh grant for an expired one.
-    times = tuple(issued_times)
-    final_times = []
+    original_proofs = tuple(review_proofs)
+    final_proofs = []
 
     def refresh():
         # Keep original times immutable. A fresh proof cannot extend an
         # earlier decision, and the final proof must also survive local reads.
-        evidence(final_times)
+        evidence(final_proofs)
 
     validated = tuple(validation_times)
     window = None if approval is None else (approval.issued_at, approval.expires_at)
@@ -205,6 +205,11 @@ def _prepared(
             require_guard(final_guard, "ROUTINE_AUTHORITY_CHANGED")
 
     def check_clocks():
+        # The last remote read or local issuer/owner lookup can coincide
+        # with withdrawal of a previously valid signed proof. Check its
+        # exact bytes again, then sample every deadline after these reads.
+        if original_proofs:
+            _require_current_reviews((*original_proofs, *final_proofs))
         now = datetime.now(UTC)
         if window is not None:
             require(window[0] <= now < window[1], "ROUTINE_OWNER_ACCEPTANCE_REQUIRED")
@@ -213,8 +218,6 @@ def _prepared(
                 all(timedelta(0) <= now - finished <= timedelta(hours=1) for finished in validated),
                 "ROUTINE_VALIDATION_EXPIRED",
             )
-        if times:
-            _require_fresh_reviews((*times, *final_times))
 
     check_clocks()
     return PreparedCheck(
@@ -284,7 +287,7 @@ def prepare_canary_routine_check(
     expected_branch=None,
 ):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    payload, issued_times, refresh, identity = _prepare_routine_check(
+    payload, review_proofs, refresh, identity = _prepare_routine_check(
         reader, scope, subject, code, pins, expected_branch
     )
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
@@ -294,7 +297,7 @@ def prepare_canary_routine_check(
         reader.target,
         pins.governance_app_id,
         payload,
-        issued_times,
+        review_proofs,
         evidence=refresh,
         identity=identity,
         approval=pins,
@@ -310,7 +313,7 @@ def prepare_routine_check(
     """Independently reconstruct the low-risk path, checks and review on the check host."""
     pins = scope.automatic
     require(pins is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
-    payload, issued_times, refresh, identity = _prepare_routine_check(
+    payload, review_proofs, refresh, identity = _prepare_routine_check(
         reader, scope, subject, code, pins, expected_branch
     )
     if final_guard is not None:
@@ -319,7 +322,7 @@ def prepare_routine_check(
         reader.target,
         pins.governance_app_id,
         payload,
-        issued_times,
+        review_proofs,
         evidence=refresh,
         identity=identity,
         final_guard=final_guard,
@@ -346,8 +349,8 @@ def _prepare_routine_check(reader, scope, subject, code, pins, expected_branch):
     _, tree, risk = _changes(reader, code, scope.allowed_paths)
     require(risk == Risk.LOW and tree == subject.tree, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
     run = _ci(reader, scope, subject.pr, branch, code)
-    issued_times = []
-    review_ids = _reviews(reader, scope, subject.pr, code, risk, issued_times=issued_times)
+    review_proofs = []
+    review_ids = _reviews(reader, scope, subject.pr, code, risk, review_proofs=review_proofs)
     review_check = None
     if pins.review_app_id is not None:
         review_check = _review_check(reader, pins, subject, review_ids[0])
@@ -355,7 +358,7 @@ def _prepare_routine_check(reader, scope, subject, code, pins, expected_branch):
     # Reuse these same checks after the final installation wait.
     target = reader.target
 
-    def refresh(times):
+    def refresh(proofs):
         require(_ci(reader, scope, subject.pr, branch, code) == run, "ROUTINE_CHECKS_CHANGED")
         if review_check is not None:
             require(
@@ -363,7 +366,7 @@ def _prepare_routine_check(reader, scope, subject, code, pins, expected_branch):
                 "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
             )
         require(
-            _reviews(reader, scope, subject.pr, code, risk, issued_times=times) == review_ids,
+            _reviews(reader, scope, subject.pr, code, risk, review_proofs=proofs) == review_ids,
             "ROUTINE_REVIEWS_CHANGED",
         )
         final, pull = _governance_candidate(reader, subject.pr)
@@ -375,9 +378,9 @@ def _prepare_routine_check(reader, scope, subject, code, pins, expected_branch):
             "ROUTINE_REVISION_CHANGED",
         )
 
-    refresh(issued_times)
+    refresh(review_proofs)
     identity = (branch, publisher, run, tuple(review_ids), review_check)
-    return check_payload(subject, "routine-low"), issued_times, refresh, identity
+    return check_payload(subject, "routine-low"), review_proofs, refresh, identity
 
 
 def _changes(reader, code, allowed):
@@ -580,9 +583,15 @@ def _ci(reader, scope, number, branch, code, *, merged=None):
     return run["id"], run["run_attempt"]
 
 
-def _reviews(reader, scope, number, code, risk, *, issued_times=None):
+def _reviews(reader, scope, number, code, risk, *, review_proofs=None):
     return confirmed_reviews(
-        reader.target, scope, number, code, risk, reader.reviews(number), issued_times=issued_times
+        reader.target,
+        scope,
+        number,
+        code,
+        risk,
+        reader.reviews(number),
+        review_proofs=review_proofs,
     )
 
 
@@ -614,11 +623,19 @@ def _require_fresh_reviews(issued_times):
     )
 
 
-def _confirmed_review(app, target, number, base, head, reviews, issued_times):
+def _require_current_reviews(review_proofs):
+    # One bounded local read per distinct verified proof. Never substitute
+    # a new file or use its later timestamp to extend an earlier decision.
+    proofs = set(review_proofs)
+    require(proofs and all(item.current() for item in proofs), "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
+    _require_fresh_reviews(tuple(item.issued_at for item in proofs))
+
+
+def _confirmed_review(app, target, number, base, head, reviews, review_proofs):
     latest = _latest_decisive_review(app, reviews)
     require(
         latest is not None
-        and app.confirms(target, number, base, head, latest, issued_times=issued_times),
+        and app.confirms(target, number, base, head, latest, review_proofs=review_proofs),
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
     return latest["id"]
@@ -641,7 +658,7 @@ def prepare_canary_independent_review_check(
 
 
 def _prepare_review_check(reader, scope, number, pins, *, approval=None, revoked=None):
-    issued_times = []
+    review_proofs = []
     subject, pr = _governance_candidate(reader, number)
     require(
         approval is None or approval.subject == subject,
@@ -658,7 +675,7 @@ def _prepare_review_check(reader, scope, number, pins, *, approval=None, revoked
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
 
-    def selected_review(times):
+    def selected_review(proofs):
         return _confirmed_review(
             reviewer,
             reader.target,
@@ -666,20 +683,20 @@ def _prepare_review_check(reader, scope, number, pins, *, approval=None, revoked
             subject.base,
             subject.head,
             reader.reviews(number),
-            times,
+            proofs,
         )
 
-    review_id = selected_review(issued_times)
+    review_id = selected_review(review_proofs)
     payload = check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
 
-    def refresh(times):
+    def refresh(proofs):
         require(
             not _bound_review_checks(reader, pins.review_app_id, payload),
             "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
         )
         # The check history can span multiple pages. Verify the decisive
         # review and prospective merge after those reads, including at send.
-        require(selected_review(times) == review_id, "ROUTINE_REVIEWS_CHANGED")
+        require(selected_review(proofs) == review_id, "ROUTINE_REVIEWS_CHANGED")
         current, pull = _governance_candidate(reader, number)
         require(
             current == subject
@@ -689,12 +706,12 @@ def _prepare_review_check(reader, scope, number, pins, *, approval=None, revoked
             "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
         )
 
-    refresh(issued_times)
+    refresh(review_proofs)
     return _prepared(
         reader.target,
         pins.review_app_id,
         payload,
-        issued_times,
+        review_proofs,
         identity=(branch, publisher, review_id),
         evidence=refresh,
         approval=approval,
@@ -834,7 +851,9 @@ def _review_check(reader, pins, subject, review_id):
     return checks[0]["id"]
 
 
-def confirmed_reviews(target, scope, number, code, risk, reviews, *, issued_times=None):
+def confirmed_reviews(
+    target, scope, number, code, risk, reviews, *, review_proofs=None, issued_times=None
+):
     """Offline check of the exact approvals selected from one remote response."""
     first = target.reviewer_app
     require(first is not None, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
@@ -851,16 +870,20 @@ def confirmed_reviews(target, scope, number, code, risk, reviews, *, issued_time
             "ROUTINE_SECOND_REVIEW_REQUIRED",
         )
         apps.append(second)
-    issued_times = [] if issued_times is None else issued_times
+    review_proofs = [] if review_proofs is None else review_proofs
+    start = len(review_proofs)
     confirmed = []
     for app in apps:
         require(app.bot_id not in (*scope.publisher_ids, scope.integrator_id))
         confirmed.append(
             _confirmed_review(
-                app, target, number, code.base_sha, code.head_sha, reviews, issued_times
+                app, target, number, code.base_sha, code.head_sha, reviews, review_proofs
             )
         )
-    _require_fresh_reviews(issued_times)
+    _require_current_reviews(review_proofs)
+    if issued_times is not None:
+        issued_times.extend(p.issued_at for p in review_proofs[start:])
+        _require_fresh_reviews(issued_times)
     return confirmed
 
 
@@ -1142,9 +1165,9 @@ class RoutineIntegrator:
             claim("ready_confirmed", {**evidence, "ready_claim_id": request_id})
             return Result("ready_for_review", tree, risk)
         protection = self.strict(boundary_guards=guards)
-        claim_times = []
+        claim_proofs = []
         evidence["review_ids"] = _reviews(
-            reader, scope, number, code, risk, issued_times=claim_times
+            reader, scope, number, code, risk, review_proofs=claim_proofs
         )
         require(revalidate() == code)
         require(self.strict(boundary_guards=guards) == protection, "ROUTINE_PROTECTION_CHANGED")
@@ -1152,7 +1175,7 @@ class RoutineIntegrator:
         reviews = reader.reviews(number)
         require(
             confirmed_reviews(
-                reader.target, scope, number, code, risk, reviews, issued_times=claim_times
+                reader.target, scope, number, code, risk, reviews, review_proofs=claim_proofs
             )
             == evidence["review_ids"],
             "ROUTINE_REVIEWS_CHANGED",
@@ -1170,13 +1193,13 @@ class RoutineIntegrator:
                 "canary_sha256": scope.automatic.canary_sha256,
             }
         check_guards()
-        _require_fresh_reviews(claim_times)
+        _require_current_reviews(claim_proofs)
         require(
             claim("merge", evidence, reviews=reviews) == readiness_identity(evidence),
             "ROUTINE_READINESS_REQUIRED",
         )
         check_guards()
-        _require_fresh_reviews(claim_times)
+        _require_current_reviews(claim_proofs)
         if scope.automatic is None:
             return Result("awaiting_protected_merge", tree, risk)
 
@@ -1192,25 +1215,25 @@ class RoutineIntegrator:
             current_reviews = reader.reviews(number)
             require(
                 confirmed_reviews(
-                    target, scope, number, code, risk, current_reviews, issued_times=claim_times
+                    target, scope, number, code, risk, current_reviews, review_proofs=claim_proofs
                 )
                 == evidence["review_ids"],
                 "ROUTINE_REVIEWS_CHANGED",
             )
             check_guards()
-            _require_fresh_reviews(claim_times)
+            _require_current_reviews(claim_proofs)
             return current_reviews
 
         def before_send():
             current_reviews = merge_evidence()
             local = claim("merge", evidence, reviews=current_reviews, before_send=True)
             check_guards()
-            _require_fresh_reviews(claim_times)
+            _require_current_reviews(claim_proofs)
             # Review responses are detached snapshots. A claim can wait behind
             # another writer. Never re-verify only the old response after it.
             merge_evidence()
             check_guards(local)
-            _require_fresh_reviews(claim_times)
+            _require_current_reviews(claim_proofs)
 
         response = self.merge_transport(number, code.head_sha, before_send)
         require(response["merged"] is True, "ROUTINE_MERGE_UNCONFIRMED")
@@ -1235,22 +1258,22 @@ class RoutineIntegrator:
             )
             _, tree, risk = _changes(self.reader, code, self.scope.allowed_paths)
             require(tree == result.tree and risk == result.risk)
-            issued_times = []
+            review_proofs = []
             require(
                 _reviews(
-                    self.reader, self.scope, evidence["pr"], code, risk, issued_times=issued_times
+                    self.reader, self.scope, evidence["pr"], code, risk, review_proofs=review_proofs
                 )
                 == evidence["review_ids"]
             )
             run = _ci(self.reader, self.scope, None, "main", code, merged=result.commit)
             require(
                 _reviews(
-                    self.reader, self.scope, evidence["pr"], code, risk, issued_times=issued_times
+                    self.reader, self.scope, evidence["pr"], code, risk, review_proofs=review_proofs
                 )
                 == evidence["review_ids"],
                 "ROUTINE_REVIEWS_CHANGED",
             )
-            _require_fresh_reviews(issued_times)
+            _require_current_reviews(review_proofs)
             return run
         except (
             AttributeError,

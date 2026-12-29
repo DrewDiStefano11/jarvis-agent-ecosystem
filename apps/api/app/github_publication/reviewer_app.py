@@ -3,13 +3,31 @@
 import base64
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+
+@dataclass(frozen=True)
+class VerifiedReviewProof:
+    """Local identity of the exact signed bytes verified for one decision."""
+
+    issued_at: int
+    path: Path = field(repr=False)
+    fingerprint: bytes = field(repr=False)
+
+    def current(self) -> bool:
+        try:
+            with self.path.open("rb") as stream:
+                raw = stream.read(2049)
+            return len(raw) <= 2048 and sha256(raw).digest() == self.fingerprint
+        except OSError:
+            return False
 
 
 @dataclass(frozen=True)
@@ -43,7 +61,7 @@ class ReviewerApp:
     def login(self):
         return self.slug + "[bot]"
 
-    def confirms(self, target, number, base, head, item, *, issued_times=None):
+    def confirms(self, target, number, base, head, item, *, issued_times=None, review_proofs=None):
         """Verify a fresh installation check bound to this exact GitHub approval."""
         try:
             user = item["user"]
@@ -84,6 +102,10 @@ class ReviewerApp:
                 padding.PKCS1v15(),
                 hashes.SHA256(),
             )
+            if review_proofs is not None:
+                review_proofs.append(
+                    VerifiedReviewProof(int(issued), self.proof_path, sha256(raw).digest())
+                )
             if issued_times is not None:
                 issued_times.append(int(issued))
             return True
