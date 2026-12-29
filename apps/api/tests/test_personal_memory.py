@@ -1,6 +1,6 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -290,3 +290,52 @@ def test_summary_bounded_persisted_attributed_and_stale(local_api):
         assert reopened.post(path).json()["data"]["completedTurns"] == 10
         assert reopened.delete(path).status_code == 200
         assert reopened.get(path).json()["data"] is None
+
+
+def test_non_utc_expiration_preserves_instant_on_create_and_correction(local_api):
+    client, app, _ = local_api
+    offset = timezone(timedelta(hours=-7))
+    instant = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
+    original = saved(client, text="Cedar expiry", expiresAt=instant.astimezone(offset).isoformat())
+    path = f"{MEMORY}/{original['id']}"
+    assert datetime.fromisoformat(original["expiresAt"]) == instant
+    assert client.get(path).json()["data"] == original
+    assert client.post(f"{MEMORY}/search", json={"query": "cedar"}).json()["data"] == [original]
+
+    updated_instant = instant + timedelta(minutes=10)
+    response = client.patch(
+        path,
+        json={
+            "text": "Cedar corrected expiry",
+            "revision": 1,
+            "expiresAt": updated_instant.astimezone(offset).isoformat(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    correction = response.json()["data"]
+    assert datetime.fromisoformat(correction["expiresAt"]) == updated_instant
+    assert client.get(f"{MEMORY}/{correction['id']}").json()["data"] == correction
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    assert [
+        item.id
+        for item in PersonalMemoryRepository(app.state.task_leases).recall(
+            "cedar", conversation_id=None, character_budget=200
+        )
+    ] == [UUID(correction["id"])]
+
+
+def test_conversation_search_normalizes_unicode_in_title_turn_and_excerpt(local_api):
+    client, app, _ = local_api
+    identifier, (turn_id,) = seed_conversation(
+        app, "ÉTÉ project", "Background " * 30 + "Straße release"
+    )
+    with app.state.task_leases._write() as session:
+        session.get(ConversationTurnRow, turn_id).reply = "Background " * 30 + "ＡＢＣ code"
+    for query, excerpt_text in (("été", None), ("STRASSE", "Straße"), ("ABC", "ＡＢＣ")):
+        response = client.post(f"{MEMORY}/conversations/search", json={"query": query})
+        assert response.status_code == 200, response.text
+        (match,) = response.json()["data"]
+        assert match["conversationId"] == identifier
+        assert match["turnId"] == turn_id
+        if excerpt_text:
+            assert excerpt_text in match["excerpt"]

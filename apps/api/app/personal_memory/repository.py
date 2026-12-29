@@ -23,8 +23,8 @@ from app.models.personal_memory import (
 from app.personal_memory.tables import ConversationMemoryRow, MemoryRow, WorkspaceMemoryRow
 
 
-def normalized(text):
-    return " ".join(normalize("NFKC", text).casefold().split())
+def normalized(text: str | None) -> str:
+    return " ".join(normalize("NFKC", text or "").casefold().split())
 
 
 def keywords(query):
@@ -172,7 +172,7 @@ class PersonalMemoryRepository:
             revision=1,
             created_at=now,
             updated_at=now,
-            expires_at=draft.expiresAt,
+            expires_at=draft.expiresAt.astimezone(UTC) if draft.expiresAt is not None else None,
         )
 
     @staticmethod
@@ -356,7 +356,11 @@ class PersonalMemoryRepository:
         turn = ConversationTurnRow
         scope = ConversationMemoryRow
         predicate, relevance = matching(
-            (func.lower(ConversationRow.title), func.lower(turn.text), func.lower(turn.reply)),
+            (
+                func.jarvis_memory_normalize(ConversationRow.title),
+                func.jarvis_memory_normalize(turn.text),
+                func.jarvis_memory_normalize(turn.reply),
+            ),
             terms,
         )
         query = (
@@ -384,6 +388,10 @@ class PersonalMemoryRepository:
             query = query.where(scope.project_id == filters.projectId)
         matches = query.subquery()
         with self.leases.session_factory() as session:
+            # Use the same Unicode normalization as the query, including for
+            # saved turns that predate personal memory.
+            sqlite = session.connection().connection.driver_connection
+            sqlite.create_function("jarvis_memory_normalize", 1, normalized, deterministic=True)
             rows = session.execute(
                 select(matches)
                 .where(matches.c.position == 1)
@@ -406,9 +414,18 @@ class PersonalMemoryRepository:
 
 
 def excerpt(text, reply, terms):
-    for value in (text, reply):
-        # Locate the earliest match in the displayed text, not the normalized search projection.
-        match = re.search("|".join(map(re.escape, terms)), value, re.IGNORECASE)
+    pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
+    for value in (text, reply or ""):
+        # Prefer original offsets. A folded match may need to anchor to
+        # the original word, for instance "strasse" within "Straße".
+        match = pattern.search(value) or next(
+            (
+                word
+                for word in re.finditer(r"\S+", value)
+                if pattern.search(normalized(word.group()))
+            ),
+            None,
+        )
         if match:
             start = max(0, match.start() - 60)
             end = start + 220

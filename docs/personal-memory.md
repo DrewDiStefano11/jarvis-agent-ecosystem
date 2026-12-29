@@ -10,7 +10,8 @@ It ranks matching terms first and uses update time to break ties. Filter by proj
 category, source, status, or update date. Workspace-only filtering excludes project
 memories. Conversation search looks through completed Home exchanges, including
 exchanges older than the thread's display window, and returns one excerpt per
-matching conversation. Open results with the existing Home conversation viewer.
+matching conversation. Conversation search uses Unicode normalization and case
+folding for both the query and saved text. Open results with the existing Home conversation viewer.
 Use **Project and summary** on a conversation result to associate it with a
 workspace project. The same card can save, refresh, and delete an extractive
 summary. It keeps up to six recent completed exchanges with separate user and
@@ -25,7 +26,7 @@ operator to correct the existing record. **Save correction** retains the previou
 version in **Corrected records**. **Delete memory** erases the selected version's
 content and source association. Each earlier corrected version is a separate
 record and can also be deleted. Expired records are excluded from search and
-retrieval. Edits, approvals, and deletions require the record's current revision.
+retrieval. Expiration timestamps are stored in UTC. Edits, approvals, and deletions require the record's current revision.
 
 The API keeps user-provided, inferred, and model-generated provenance distinct.
 Inferred and model-generated suggestions require a completed source turn from the
