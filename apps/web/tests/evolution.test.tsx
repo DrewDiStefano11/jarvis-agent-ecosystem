@@ -15,6 +15,48 @@ describe('Evolution trajectory workspace', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
+
+  it.each([
+    { linked: false, status: 'in_progress', pct: null, report: '0 completed records · 1 active' },
+    { linked: true, status: 'completed', pct: null, report: '1 completed records · 0 active' },
+    { linked: true, status: 'queued', pct: 0, report: '0 completed records · 0 active' },
+  ])('backlog_scope distinguishes missing and mismatched progress from measured zero ($status)', ({ linked, status, pct, report }) => {
+    vi.spyOn(selfImprovementModule, 'useSelfImprovementState').mockReturnValue({
+      loading: false, error: null, authorized: true,
+      available: { backlog: true, candidates: false },
+      baselines: [], candidates: [], schedule: null, refresh: vi.fn(),
+      backlog: [{
+        entry: {
+          id: 'admission-1', task_id: 'fresh-task-1', baseline_id: 'base-1', proposal_id: 'p', weakness_id: 'w',
+          work_kind: 'gather_evidence', priority: 'medium', selected_by: 'operator', selected_at: '2026-12-28T00:00:00Z',
+        },
+        task_status: status,
+      }],
+    })
+    vi.mocked(useAppStore).mockReturnValue({
+      system: { environment: 'local' }, connection: 'connected',
+      tasks: linked ? [{ id: 'fresh-task-1', title: 'Queued work', status: 'queued', progress: 0 }] : [],
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(screen.getByText('Completion').nextElementSibling).toHaveTextContent(pct == null ? 'Unavailable' : '0%')
+    const node = screen.getByRole('button', { name: /Inspect evolution milestone (Queued work|Improvement backlog)/ })
+    expect(node.querySelector('circle[pathLength]') != null).toBe(pct != null)
+    expect(screen.getByText(report).parentElement).toHaveTextContent('Loaded platform and backlog')
+  })
+
+  it.each([false, true])('backlog_scope labels the partial platform count while backlog is unavailable (loading %s)', loading => {
+    vi.spyOn(selfImprovementModule, 'useSelfImprovementState').mockReturnValue({
+      loading, error: null, authorized: true, available: { backlog: false, candidates: true },
+      baselines: [], backlog: [], candidates: [], schedule: null, refresh: vi.fn(),
+    })
+    vi.mocked(useAppStore).mockReturnValue({
+      system: { environment: 'local' }, connection: 'connected', tasks: [],
+    } as unknown as ReturnType<typeof useAppStore>)
+    render(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(screen.getByText('0 completed records · 0 active').parentElement)
+      .toHaveTextContent(loading ? 'Platform only · loading backlog' : 'Platform only · backlog unavailable')
+  })
+
   it.each([
     { system: null, connection: 'error', error: 'First refresh failed' },
     { system: null, connection: 'connected', error: null },

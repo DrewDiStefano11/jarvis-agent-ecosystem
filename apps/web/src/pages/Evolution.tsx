@@ -18,7 +18,7 @@ interface EvolutionItem {
   title: string
   detail: string
   evidence: string
-  pct: number
+  pct: number | null
   source: string
   taskId?: string
   taskStatus?: string
@@ -117,6 +117,9 @@ export function Evolution() {
   const stale = Boolean(error || resyncRequired || (!import.meta.env?.VITE_SHOWCASE && connection && connection !== 'connected'))
   const si = useSelfImprovementState(runtime?.actorId, lastSync, stale)
   const hasBaselines = si.baselinesAvailable ?? (!si.loading && !si.error)
+  const hasBacklog = !si.loading && (si.available?.backlog ?? si.authorized)
+  const countScope = hasBacklog ? 'Loaded platform and backlog'
+    : si.loading ? 'Platform only · loading backlog' : 'Platform only · backlog unavailable'
   const hasCandidates = si.available?.candidates ?? si.authorized
   const refillAdmissions = new Set(si.schedule?.refills?.flatMap(({ selection }) =>
     selection.entry && selection.entry.task_id !== si.schedule?.result?.task_id ? [selection.entry.task_id] : [],
@@ -258,7 +261,7 @@ export function Evolution() {
         eventCount: auditEvents.filter(e => e.taskId === task.id).length,
       }
     })
-    for (const item of si.backlog) {
+    for (const item of hasBacklog ? si.backlog : []) {
       if (seenTaskIds.has(item.entry.task_id)) continue
       seenTaskIds.add(item.entry.task_id)
       const linked = tasks.find(t => t.id === item.entry.task_id)
@@ -268,7 +271,8 @@ export function Evolution() {
         title: linked?.title ?? `Improvement backlog ${item.entry.work_kind.replaceAll('_', ' ')}`,
         detail: linked?.description ?? `Admitted self-improvement backlog item (${item.entry.priority} priority) from baseline ${item.entry.baseline_id.slice(0, 10)}.`,
         evidence: `Backlog task record · ${item.task_status.replaceAll('_', ' ')}`,
-        pct: linked?.progress ?? (item.task_status === 'completed' ? 100 : 0),
+        // The schedule and task snapshots refresh independently.
+        pct: linked?.status === item.task_status ? linked.progress ?? null : null,
         source: 'Self-improvement backlog API',
         taskId: item.entry.task_id,
         taskStatus: item.task_status,
@@ -279,7 +283,7 @@ export function Evolution() {
       })
     }
     return mapped
-  }, [tasks, si.backlog, artifacts, auditEvents, isShowcase])
+  }, [tasks, hasBacklog, si.backlog, artifacts, auditEvents, isShowcase])
 
   const dynamicProposals = useMemo<EvolutionItem[]>(() => {
     const fromBaselines: EvolutionItem[] = (si.baselines[0]?.proposals ?? []).slice(0, 2).map(prop => ({
@@ -355,7 +359,12 @@ export function Evolution() {
         </nav>
 
         <div className="evo-bar-right">
-          <span className="evo-chip">{isShowcase ? 'Demonstration records' : !hasSnapshot ? 'Record counts unavailable' : `${completedCount} completed records · ${activeCount} active`}</span>
+          <span className="evo-chip">
+            {isShowcase ? 'Demonstration records' : !hasSnapshot ? 'Record counts unavailable' : <>
+              <span>{completedCount} completed records · {activeCount} active</span>
+              <small>{countScope}</small>
+            </>}
+          </span>
           <Link to="/projects?id=jarvis-platform" className="evo-project-link">Platform →</Link>
         </div>
       </header>
@@ -450,7 +459,8 @@ export function Evolution() {
                   const isSelected = selectedItem?.id === item.id
                   const accent = item.kind === 'completed' ? '#34d399' : item.kind === 'proposed' ? '#fbbf24' : '#a78bfa'
                   const shortTitle = item.title.length > 26 ? `${item.title.slice(0, 24)}…` : item.title
-                  const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${item.pct}% · ${item.taskStatus?.replaceAll('_', ' ') ?? item.kind}`
+                  const progress = item.pct == null ? 'Unavailable' : `${item.pct}%`
+                  const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${progress} · ${item.taskStatus?.replaceAll('_', ' ') ?? item.kind}`
                   return (
                     <g
                       key={item.id}
@@ -481,7 +491,7 @@ export function Evolution() {
                       {/* Status/Progress Mini Ring */}
                       <g transform="translate(27 32)">
                         <circle r="15" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="3.2" strokeDasharray={item.kind === 'proposed' ? '3 3' : undefined} />
-                        {item.kind !== 'proposed' && (
+                        {item.kind !== 'proposed' && item.pct != null && (
                           <circle
                             r="15"
                             fill="none"
@@ -494,7 +504,7 @@ export function Evolution() {
                           />
                         )}
                         <text x="0" y="3.5" textAnchor="middle" fill="#eef0f6" fontSize="8.8" fontWeight="700" fontFamily="var(--font-mono)">
-                          {item.kind === 'proposed' ? 'PLAN' : `${item.pct}%`}
+                          {item.kind === 'proposed' ? 'PLAN' : item.pct == null ? '—' : progress}
                         </text>
                       </g>
 
@@ -611,7 +621,7 @@ export function Evolution() {
               <div className="evo-evidence-card">
                 <div className="evo-kv-row"><span>Evidence</span><strong>{selectedItem.evidence}</strong></div>
                 <div className="evo-kv-row"><span>Source</span><strong>{selectedItem.source}</strong></div>
-                <div className="evo-kv-row"><span>Completion</span><strong>{selectedItem.kind === 'proposed' ? 'Unstarted' : `${selectedItem.pct}%`}</strong></div>
+                <div className="evo-kv-row"><span>Completion</span><strong>{selectedItem.kind === 'proposed' ? 'Unstarted' : selectedItem.pct == null ? 'Unavailable' : `${selectedItem.pct}%`}</strong></div>
                 {selectedItem.taskId && (
                   <div className="evo-kv-row">
                     <span>Loaded evidence</span>
@@ -665,7 +675,7 @@ export function Evolution() {
               {si.loading && <small className="muted">Querying /api/self-improvement endpoints…</small>}
               {si.error && <small className="muted">Backend baselines unavailable: {si.error}</small>}
               <div className="evo-kv-row"><span>Baselines loaded</span><strong>{hasBaselines ? si.baselines.length : 'Unavailable'}</strong></div>
-              <div className="evo-kv-row"><span>Admitted backlog loaded</span><strong>{(si.available?.backlog ?? si.authorized) ? si.backlog.length : 'Unavailable'}</strong></div>
+              <div className="evo-kv-row"><span>Admitted backlog loaded</span><strong>{hasBacklog ? si.backlog.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row"><span>Unselected candidates loaded</span><strong>{hasCandidates ? si.candidates.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row">
                 <span>Refill scheduler</span>
