@@ -254,6 +254,28 @@ async def test_public_page_preserves_exact_provenance_and_extracts_bounded_untru
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "skipped",
+    [
+        b"<nav><ul><li>First<li>Second</ul></nav>",
+        b"<aside><table><tbody><tr><td>First<td>Second</table></aside>",
+        b"<div hidden><p>Hidden paragraph</div>",
+    ],
+)
+async def test_extraction_recovers_after_skipped_optional_end_tags(skipped):
+    body = b"<p>Initial claim.</p>" + skipped + b"<p>Later evidence.</p>"
+    page = PageResponse(200, PUBLIC_IP, body=body, media_type="text/html", encoding="utf-8")
+
+    result = await retrieve_fixture(FixturePageTransport(page))
+
+    assert [passage.text for passage in result.evidence.passages] == [
+        "Initial claim.",
+        "Later evidence.",
+    ]
+    assert not result.evidence.truncated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("location", "code"),
     [
         ("http://example.org/path", "RESEARCH_REDIRECT_DENIED"),
