@@ -12,9 +12,7 @@ MAX_TICKET_BYTES = 512
 
 
 def invalid():
-    raise DomainError(
-        "GITHUB_DRAFT_TICKET_INVALID", "Draft publication ticket unavailable.", 409
-    )
+    raise DomainError("GITHUB_DRAFT_TICKET_INVALID", "Draft publication ticket unavailable.", 409)
 
 
 class DraftTicket(Contract):
@@ -39,8 +37,12 @@ def decode_ticket(raw: bytes, *, binding: str) -> DraftTicket:
         ticket = DraftTicket.model_validate_json(raw, strict=True)
     except ValueError:
         ticket = None
-    if (ticket is None or type(binding) is not str or ticket.binding != binding
-            or ticket.encode() != raw):
+    if (
+        ticket is None
+        or type(binding) is not str
+        or ticket.binding != binding
+        or ticket.encode() != raw
+    ):
         invalid()
     return ticket
 
