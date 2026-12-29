@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { Maximize2, Minimize2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { ConversationMemoryScope } from '../components/ConversationMemoryScope'
 import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
 import { HomeAcceptedWork } from '../components/HomeAcceptedWork'
 import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
@@ -60,6 +61,7 @@ export function Home() {
 
   const initialPrefs = readHomePrefs()
   const motionLevel = initialPrefs.motionLevel
+  const [memoryThreadId, setMemoryThreadId] = useState<string | null>(null)
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
@@ -545,12 +547,30 @@ export function Home() {
                 <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="xs" motionLevel={motionLevel} />
                 <h2 id="conversation-heading">{chatThread.title}</h2>
               </div>
-              {railCollapsed && (
-                <button type="button" className="secondary" onClick={() => setRailCollapsed(false)}>
-                  Show conversations
-                </button>
-              )}
+              <div className="chat-thread-badges">
+                {!isShowcase && (
+                  <button type="button" className="secondary" disabled={chat.busy || chat.loading}
+                    onClick={() => setMemoryThreadId(chatThread.id)}>
+                    Conversation memory
+                  </button>
+                )}
+                {railCollapsed && (
+                  <button type="button" className="secondary" onClick={() => setRailCollapsed(false)}>
+                    Show conversations
+                  </button>
+                )}
+              </div>
             </div>
+            {memoryThreadId === chatThread.id && (
+              <ConversationMemoryScope
+                key={chatThread.id}
+                id={chatThread.id}
+                projects={[...new Set(tasks.flatMap(task => task.projectId ? [task.projectId] : []))]
+                  .sort().map(id => ({ id, title: projectTitle(id) }))}
+                onClose={() => setMemoryThreadId(null)}
+                onSaved={() => setMemoryThreadId(null)}
+              />
+            )}
             <div className="chat-scroll-region">
               <section className="chat-stream" aria-labelledby="conversation-heading" aria-live="polite">
                 {chatThread.historyTruncated && <p className="muted">Showing the 40 most recent turns.</p>}
