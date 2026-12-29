@@ -120,9 +120,22 @@ def governance_subject(reader, number):
     return _governance_candidate(reader, number)[0]
 
 
+def _no_auto_merge(repository, pull):
+    # A successful check must not trigger an unrelated pending merge.
+    # Read-only App responses can omit the administrative repository flag.
+    # Require explicit absence of a pending merge on the actual pull.
+    require(
+        repository.get("allow_auto_merge", False) is False
+        and "auto_merge" in pull
+        and pull["auto_merge"] is None,
+        "ROUTINE_REVISION_CHANGED",
+    )
+
+
 def _governance_candidate(reader, number):
-    reader.repository()
+    repository = reader.repository()
     pr = reader.pull_request(number)
+    _no_auto_merge(repository, pr)
     require(
         reader.target.base_branch == "main"
         and pr["number"] == number
@@ -154,6 +167,8 @@ def _prepared(
     payload,
     issued_times=(),
     *,
+    evidence,
+    identity,
     approval=None,
     revoked=None,
     final_guard=None,
@@ -162,6 +177,13 @@ def _prepared(
     # Freeze the reviewed decision's clocks and owner grant. A second
     # preparation cannot substitute a fresh grant for an expired one.
     times = tuple(issued_times)
+    final_times = []
+
+    def refresh():
+        # Keep original times immutable. A fresh proof cannot extend an
+        # earlier decision, and the final proof must also survive local reads.
+        evidence(final_times)
+
     validated = tuple(validation_times)
     window = None if approval is None else (approval.issued_at, approval.expires_at)
     binding = (
@@ -188,17 +210,34 @@ def _prepared(
                 "ROUTINE_VALIDATION_EXPIRED",
             )
         if times:
-            _require_fresh_reviews(times)
+            _require_fresh_reviews((*times, *final_times))
 
     check_clocks()
     return PreparedCheck(
-        target, app_id, payload, (binding, validated), check_authority, check_clocks
+        target,
+        app_id,
+        payload,
+        (binding, validated, identity),
+        refresh,
+        check_authority,
+        check_clocks,
     )
 
 
 def prepare_owner_check(reader, number, approval, owner_key, *, revoked, governance_app_id):
     """Protected check producer for changes outside automatic integration scope."""
-    subject = governance_subject(reader, number)
+    subject, pr = _governance_candidate(reader, number)
+    branch, publisher = pr["head"]["ref"], pr["user"]["id"]
+
+    def refresh(_):
+        current, pull = _governance_candidate(reader, number)
+        require(
+            current == subject
+            and pull["head"]["ref"] == branch
+            and pull["user"]["id"] == publisher,
+            "ROUTINE_REVISION_CHANGED",
+        )
+
     payload = owner_acceptance_check(
         approval, owner_key, subject, now=datetime.now(UTC), revoked=revoked
     )
@@ -206,6 +245,8 @@ def prepare_owner_check(reader, number, approval, owner_key, *, revoked, governa
         reader.target,
         governance_app_id,
         payload,
+        evidence=refresh,
+        identity=(branch, publisher),
         approval=OwnerAcceptance.model_validate(approval),
         revoked=revoked,
     )
@@ -238,7 +279,7 @@ def prepare_canary_routine_check(
     expected_branch=None,
 ):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    payload, issued_times = _prepare_routine_check(
+    payload, issued_times, refresh, identity = _prepare_routine_check(
         reader, scope, subject, code, pins, expected_branch
     )
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
@@ -249,6 +290,8 @@ def prepare_canary_routine_check(
         pins.governance_app_id,
         payload,
         issued_times,
+        evidence=refresh,
+        identity=identity,
         approval=pins,
         revoked=revoked,
         final_guard=final_guard,
@@ -262,7 +305,7 @@ def prepare_routine_check(
     """Independently reconstruct the low-risk path, checks and review on the check host."""
     pins = scope.automatic
     require(pins is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
-    payload, issued_times = _prepare_routine_check(
+    payload, issued_times, refresh, identity = _prepare_routine_check(
         reader, scope, subject, code, pins, expected_branch
     )
     if final_guard is not None:
@@ -272,6 +315,8 @@ def prepare_routine_check(
         pins.governance_app_id,
         payload,
         issued_times,
+        evidence=refresh,
+        identity=identity,
         final_guard=final_guard,
         validation_times=validation_times,
     )
@@ -302,23 +347,32 @@ def _prepare_routine_check(reader, scope, subject, code, pins, expected_branch):
     if pins.review_app_id is not None:
         review_check = _review_check(reader, pins, subject, review_ids[0])
     # Paginated check reads may span a rerun, a dismissal or a retarget.
-    # Retain the original signed times even if a newer proof arrives meanwhile.
-    require(_ci(reader, scope, subject.pr, branch, code) == run, "ROUTINE_CHECKS_CHANGED")
-    if review_check is not None:
+    # Reuse these same checks after the final installation wait.
+    target = reader.target
+
+    def refresh(times):
+        require(_ci(reader, scope, subject.pr, branch, code) == run, "ROUTINE_CHECKS_CHANGED")
+        if review_check is not None:
+            require(
+                _review_check(reader, pins, subject, review_ids[0]) == review_check,
+                "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+            )
         require(
-            _review_check(reader, pins, subject, review_ids[0]) == review_check,
-            "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+            _reviews(reader, scope, subject.pr, code, risk, issued_times=times) == review_ids,
+            "ROUTINE_REVIEWS_CHANGED",
         )
-    require(
-        _reviews(reader, scope, subject.pr, code, risk, issued_times=issued_times) == review_ids,
-        "ROUTINE_REVIEWS_CHANGED",
-    )
-    final, pull = _governance_candidate(reader, subject.pr)
-    require(
-        final == subject and pull["head"]["ref"] == branch and pull["user"]["id"] == publisher,
-        "ROUTINE_REVISION_CHANGED",
-    )
-    return check_payload(subject, "routine-low"), issued_times
+        final, pull = _governance_candidate(reader, subject.pr)
+        require(
+            reader.target == target
+            and final == subject
+            and pull["head"]["ref"] == branch
+            and pull["user"]["id"] == publisher,
+            "ROUTINE_REVISION_CHANGED",
+        )
+
+    refresh(issued_times)
+    identity = (branch, publisher, run, tuple(review_ids), review_check)
+    return check_payload(subject, "routine-low"), issued_times, refresh, identity
 
 
 def _changes(reader, code, allowed):
@@ -424,13 +478,13 @@ def verify_main_rules(rules, *, governance_app_id, review_app_id=None, actor_rul
         params = rule.get("parameters") or {}
         if rule["type"] == "required_status_checks":
             strict |= params.get("strict_required_status_checks_policy") is True
-            contexts.update(
-                item["context"]
-                for item in params["required_status_checks"]
-                if item.get("integration_id") == ACTIONS
-            )
             for item in params["required_status_checks"]:
                 source = item.get("integration_id")
+                if item["context"] in CI_JOBS:
+                    require(
+                        type(source) is int and source == ACTIONS, "ROUTINE_STRICT_BASE_REQUIRED"
+                    )
+                    contexts.add(item["context"])
                 if governance_app_id is not None and item["context"] == GOVERNANCE_CHECK:
                     require(
                         type(source) is int and source == governance_app_id,
@@ -575,28 +629,17 @@ def prepare_canary_independent_review_check(
 ):
     subject = governance_subject(reader, number)
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    issued_times = []
-    payload = _prepare_review_check(
-        reader, scope, number, pins, authorized_subject=subject, issued_times=issued_times
-    )
+    payload = _prepare_review_check(reader, scope, number, pins, approval=pins, revoked=revoked)
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
-    return _prepared(
-        reader.target,
-        pins.review_app_id,
-        dict(payload),
-        issued_times,
-        approval=pins,
-        revoked=revoked,
-    )
+    payload.recheck()
+    return payload
 
 
-def _prepare_review_check(
-    reader, scope, number, pins, *, authorized_subject=None, issued_times=None
-):
-    issued_times = [] if issued_times is None else issued_times
+def _prepare_review_check(reader, scope, number, pins, *, approval=None, revoked=None):
+    issued_times = []
     subject, pr = _governance_candidate(reader, number)
     require(
-        authorized_subject is None or authorized_subject == subject,
+        approval is None or approval.subject == subject,
         "ROUTINE_OWNER_ACCEPTANCE_REQUIRED",
     )
     reviewer = reader.target.reviewer_app
@@ -610,7 +653,7 @@ def _prepare_review_check(
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
 
-    def selected_review():
+    def selected_review(times):
         return _confirmed_review(
             reviewer,
             reader.target,
@@ -618,28 +661,40 @@ def _prepare_review_check(
             subject.base,
             subject.head,
             reader.reviews(number),
-            issued_times,
+            times,
         )
 
-    review_id = selected_review()
+    review_id = selected_review(issued_times)
     payload = check_payload(subject, f"independent-review-{review_id}", name=REVIEW_CHECK)
-    require(
-        not _bound_review_checks(reader, pins.review_app_id, payload),
-        "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
+
+    def refresh(times):
+        require(
+            not _bound_review_checks(reader, pins.review_app_id, payload),
+            "ROUTINE_AUTOMATED_REVIEW_CHECK_ALREADY_RECORDED",
+        )
+        # The check history can span multiple pages. Verify the decisive
+        # review and prospective merge after those reads, including at send.
+        require(selected_review(times) == review_id, "ROUTINE_REVIEWS_CHANGED")
+        current, pull = _governance_candidate(reader, number)
+        require(
+            current == subject
+            and reader.target.reviewer_app == reviewer
+            and pull["user"]["id"] == publisher
+            and pull["head"]["ref"] == branch,
+            "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+        )
+
+    refresh(issued_times)
+    return _prepared(
+        reader.target,
+        pins.review_app_id,
+        payload,
+        issued_times,
+        identity=(branch, publisher, review_id),
+        evidence=refresh,
+        approval=approval,
+        revoked=revoked,
     )
-    # Check history can take several pages. Select the decisive review again,
-    # keeping both proof timestamps, then re-read the exact prospective merge.
-    require(selected_review() == review_id, "ROUTINE_REVIEWS_CHANGED")
-    current, pull = _governance_candidate(reader, number)
-    require(
-        current == subject
-        and reader.target.reviewer_app == reviewer
-        and pull["user"]["id"] == publisher
-        and pull["head"]["ref"] == branch,
-        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
-    )
-    _require_fresh_reviews(issued_times)
-    return _prepared(reader.target, pins.review_app_id, payload, issued_times)
 
 
 def _bound_review_checks(reader, app_id, payload):
@@ -886,6 +941,7 @@ class RoutineIntegrator:
         )
         current = reader.base_details()
         pr = reader.pull_request(number)
+        _no_auto_merge(repo, pr)
         require(
             current["protected"] is True
             and current["sha"] == code.base_sha
@@ -939,6 +995,13 @@ class RoutineIntegrator:
                 actor_ruleset_id=scope.automatic.main_actor_ruleset_id if scope.automatic else None,
             )
             require(observed.head_sha == code.head_sha and observed.draft == draft)
+            require(
+                all(
+                    item.context not in CI_JOBS or item.app_id == ACTIONS
+                    for item in observed.required_checks
+                ),
+                "ROUTINE_STRICT_BASE_REQUIRED",
+            )
             if scope.automatic is not None:
                 # Only the enrolled pairs are evaluated on the prospective
                 # merge commit. Refuse ambiguous sources on this read too.

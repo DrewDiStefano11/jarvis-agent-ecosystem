@@ -756,6 +756,7 @@ class Provider:
         self.pr = dict(
             number=12,
             node_id="PR_12",
+            auto_merge=None,
             user={"id": 10},
             state="open",
             draft=False,
@@ -838,6 +839,7 @@ class Provider:
             fork=False,
             owner={"id": 201},
             allow_merge_commit=True,
+            allow_auto_merge=False,
             delete_branch_on_merge=False,
             permissions={"admin": False, "push": True},
         )
@@ -4121,9 +4123,10 @@ def test_supplemental_method_gate_needs_both_real_failures_and_cannot_replace_pr
     [
         ("jarvis/independent-review", "ROUTINE_AUTOMATED_REVIEW_REQUIRED"),
         ("jarvis/integration-authority", "ROUTINE_GOVERNANCE_CHECK_REQUIRED"),
+        ("frontend", "ROUTINE_STRICT_BASE_REQUIRED"),
     ],
 )
-@pytest.mark.parametrize("source", [None, -1, 216, 210.0])
+@pytest.mark.parametrize("source", [None, -1, 216, 210.0, 15368.0])
 def test_conflicting_check_sources_across_effective_rules_are_refused(repo, context, code, source):
     from app.routine_merge_authority import GOVERNANCE_CHECK, REVIEW_CHECK
 
@@ -4293,3 +4296,250 @@ def test_draft_cannot_discard_a_conflicting_collected_source(unattended, repo, m
         host.advance(12, BRANCH, repo.code, revalidate=lambda: repo.code, claim=claim)
     assert refused.value.code == "ROUTINE_STRICT_BASE_REQUIRED"
     assert observed and not calls and not repo.events
+
+
+@pytest.mark.parametrize("case", ["armed", "missing", "enabled", "unknown"])
+def test_prearmed_automatic_merge_refused_by_producer_and_integrator(repo, case):
+    if case == "armed":
+        repo.pr["auto_merge"] = {"merge_method": "merge"}
+    elif case == "missing":
+        del repo.pr["auto_merge"]
+    else:
+        record = repo.repository()
+        repo.repository = lambda: {
+            **record,
+            "allow_auto_merge": True if case == "enabled" else None,
+        }
+    with pytest.raises(DomainError):
+        governance_subject(repo, 12)
+    with pytest.raises(DomainError):
+        RoutineIntegrator(repo, repo.scope)._current(12, BRANCH, repo.code)
+    assert not repo.claims
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "rerun",
+        "between_runs",
+        "withdrawn",
+        "dismissal",
+        "preview",
+        "different_check",
+        "between_checks",
+        "auto_merge",
+        "other_branch",
+    ],
+)
+def test_governance_retains_original_decision_through_last_issuer_read(repo, change):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    subject = governance_subject(repo, 12)
+    payload = prepare_independent_review_check(repo, scope, 12)
+    check = dict(payload, id=630, app={"id": app.app_id}, check_suite={"id": 9000})
+    repo.check_runs.append(check)
+    decisions, sent = [], []
+
+    def decide():
+        if decisions and change == "between_runs":
+            repo.run["run_attempt"] += 1
+        if decisions and change == "between_checks":
+            check["id"] += 1
+        result = prepare_routine_check(repo, scope, subject, repo.code)
+        decisions.append(result)
+        return result
+
+    def issuer():
+        if len(decisions) != 2:
+            return
+        if change == "rerun":
+            repo.run["run_attempt"] += 1
+        elif change == "withdrawn":
+            check["conclusion"] = "failure"
+        elif change == "different_check":
+            check["id"] += 1
+        elif change == "dismissal":
+            repo.bot_reviews[0]["state"] = "DISMISSED"
+        elif change == "preview":
+            repo.pr["merge_commit_sha"] = MERGED
+        elif change == "auto_merge":
+            repo.pr["auto_merge"] = {"merge_method": "merge"}
+        elif change == "other_branch":
+            repo.pr["head"]["ref"] = "codex/jarvis-" + "2" * 32
+
+    def transport(request):
+        sent.append(request.method)
+        return httpx.Response(
+            201, json={**json.loads(request.content), "id": 123, "app": {"id": 210}}
+        )
+
+    client = GitHubReader(
+        repo.target, check_grant(repo, guard=issuer), transport=httpx.MockTransport(transport)
+    )
+    try:
+        with pytest.raises(DomainError):
+            client.publish_integration_check(decide, 210)
+        assert len(decisions) == 2 and not sent
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("outcome", ["clear", "withdrawn", "expired", "review_restored"])
+def test_canary_withdrawal_revalidates_after_final_issuer_wait(repo, monkeypatch, outcome):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    import app.routine_merge_authority as authority
+    from app.routine_integration import reconcile_canary_independent_review_check
+    from app.self_build.policy import digest
+
+    owner = Ed25519PrivateKey.generate()
+    scope = replace(repo.scope, automatic=None)
+    subject = governance_subject(repo, 12)
+    now = datetime.now(UTC)
+    reviewer = repo.target.reviewer_app.app_id
+    approval = authority.CanaryCheckAcceptance(
+        subject=subject,
+        production_repository_id=2,
+        app_id=203,
+        integrator_bot_id=scope.integrator_id,
+        governance_app_id=210,
+        review_app_id=reviewer,
+        issued_at=now - timedelta(minutes=1),
+        expires_at=now + timedelta(minutes=1),
+        signature="0" * 128,
+    )
+    binding = digest(approval.model_dump(mode="json", exclude={"signature"}))
+    approval = approval.model_copy(
+        update={
+            "signature": owner.sign(
+                b"jarvis-owner-canary-checks-v1\0" + binding.encode("ascii")
+            ).hex()
+        }
+    )
+    key = owner.public_key().public_bytes_raw().hex()
+    payload = prepare_canary_independent_review_check(
+        repo, scope, 12, approval, key, revoked=lambda _: False
+    )
+    check = dict(payload, id=630, app={"id": reviewer})
+    repo.check_runs = [check]
+    repo.bot_reviews[0]["state"] = "DISMISSED"
+    after_wait = False
+    sent, auth = [], []
+
+    def revoked(identity):
+        assert identity == binding
+        auth.append(after_wait)
+        return outcome == "withdrawn" and after_wait
+
+    def issuer():
+        nonlocal after_wait
+        # The first caller authority check inside the PATCH has returned,
+        # but the transport is still waiting on its installation guard.
+        if len(auth) < 5:
+            return
+        after_wait = True
+        if outcome == "expired":
+
+            class Later(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return approval.expires_at
+
+            monkeypatch.setattr(authority, "datetime", Later)
+        if outcome == "review_restored":
+            repo.bot_reviews[0]["state"] = "APPROVED"
+
+    def transport(request):
+        assert request.url.path.endswith("/check-runs/630")
+        if request.method == "PATCH":
+            sent.append(True)
+            check.update(json.loads(request.content))
+        return httpx.Response(200, json=check)
+
+    client = GitHubReader(
+        repo.target,
+        check_grant(repo, reviewer=True, guard=issuer),
+        transport=httpx.MockTransport(transport),
+    )
+    repo.invalidate_independent_review_check = client.invalidate_independent_review_check
+
+    def reconcile():
+        return reconcile_canary_independent_review_check(
+            repo,
+            scope,
+            subject,
+            1,
+            630,
+            approval,
+            key,
+            revoked=revoked,
+            installation_guard=lambda: None,
+        )
+
+    try:
+        if outcome == "clear":
+            assert reconcile() and sent == [True]
+        else:
+            with pytest.raises(DomainError):
+                reconcile()
+            assert not sent
+        assert after_wait
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("change", ["dismissed", "preview", "armed", "duplicate", "late_expiry"])
+def test_review_decision_through_final_issuer_wait(repo, monkeypatch, change):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    decisions, sent = [], []
+
+    def prepare():
+        result = prepare_independent_review_check(repo, scope, 12)
+        decisions.append(result)
+        return result
+
+    def issuer():
+        if len(decisions) != 2:
+            return
+        if change == "dismissed":
+            repo.bot_reviews[0]["state"] = "DISMISSED"
+        if change == "preview":
+            repo.pr["merge_commit_sha"] = MERGED
+        if change == "armed":
+            repo.pr["auto_merge"] = {"merge_method": "merge"}
+        if change == "duplicate":
+            repo.check_runs.append(dict(decisions[0], id=899, app={"id": app.app_id}))
+        if change == "late_expiry":
+            original = repo.base_ref
+            issued = int(app.proof_path.read_text().split(":")[0])
+
+            def delayed():
+                monkeypatch.setattr(time, "time", lambda: issued + 61)
+                return original()
+
+            repo.base_ref = delayed
+
+    def transport(request):
+        sent.append(request.method)
+        return httpx.Response(
+            201, json={**json.loads(request.content), "id": 123, "app": {"id": app.app_id}}
+        )
+
+    reader = GitHubReader(
+        repo.target,
+        check_grant(repo, reviewer=True, guard=issuer),
+        transport=httpx.MockTransport(transport),
+    )
+    try:
+        with pytest.raises(DomainError):
+            reader.publish_independent_review_check(prepare, app.app_id)
+        assert len(decisions) == 2 and not sent
+    finally:
+        reader.close()

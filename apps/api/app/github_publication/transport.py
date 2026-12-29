@@ -365,7 +365,7 @@ class GitHubReader:
         """Bind the producer to the decision before either write preparation."""
         from app.routine_merge_authority import PreparedCheck
 
-        def decision():
+        def decision(*, original=None):
             self._check_issuer(expected_app_id, check_name)
             value = prepare()
             if (
@@ -381,8 +381,13 @@ class GitHubReader:
                     "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check binding.", 409
                 )
             self._check_issuer(expected_app_id, check_name)
-            # The installation guard can block. Refresh local authority after
-            # it returns, then run only clocks and the token's open check.
+            # Refresh the exact remote decision after the last issuer
+            # lookup. Finish local revocation reads before checking clocks.
+            if original is not None:
+                # Do not start new evidence reads on a lapsed decision.
+                require_guard(original.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+                require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+                require_guard(value.evidence, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             require_guard(value.authority, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             return value
@@ -390,7 +395,8 @@ class GitHubReader:
         payload = decision()
 
         def before_send():
-            final = decision()
+            require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            final = decision(original=payload)
             require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             if final.binding != payload.binding or dict(final) != dict(payload):
                 raise DomainError(
@@ -461,6 +467,9 @@ class GitHubReader:
             self._check_issuer(expected_app_id, check_name)
             require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             self._check_issuer(expected_app_id, check_name)
+            # Both callbacks are repeatable read-only guards. An owner
+            # withdrawal or review restoration during the issuer lookup wins.
+            require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
 
         self._request(
             "PATCH",

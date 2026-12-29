@@ -172,6 +172,7 @@ class PreparedCheck(Mapping):
     app_id: int
     payload: dict
     binding: tuple = dataclass_field(repr=False)
+    evidence: Callable[[], None] = dataclass_field(repr=False)
     authority: Callable[[], None] = dataclass_field(repr=False)
     recheck: Callable[[], None] = dataclass_field(repr=False)
 
