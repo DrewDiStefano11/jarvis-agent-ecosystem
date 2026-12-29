@@ -147,20 +147,113 @@ def validate_production_evidence(
     }
 
 
-def evaluate_reliability(runtime_home: Path, window_days: int) -> dict:
-    """Aggregate the supervisor's durable runtime ledger into an acceptance check."""
-    sys.path.insert(0, str(ROOT / "apps/api"))
-    from app.runtime_supervisor.reliability import summarize
+def _ledger_snapshot(path: Path):
+    from app.runtime_supervisor.reliability import ledger_snapshot
 
-    summary = summarize(runtime_home, window_days=window_days)
-    status = {"pass": "PASS", "fail": "FAIL"}.get(summary["status"], "BLOCKED")
+    return ledger_snapshot(path)
+
+
+def _timestamp(value):
+    # Only acceptance runs that request reliability need the supervisor.
+    if str(ROOT / "apps/api") not in sys.path:
+        sys.path.insert(0, str(ROOT / "apps/api"))
+    from app.runtime_supervisor.reliability import ledger_timestamp
+
+    return ledger_timestamp(value)
+
+
+def evaluate_reliability(
+    runtime_home: Path, window_days: int, *, now=None, start=None
+) -> dict:
+    """Aggregate the supervisor's durable runtime ledger into an acceptance check."""
+    if str(ROOT / "apps/api") not in sys.path:
+        sys.path.insert(0, str(ROOT / "apps/api"))
+    from app.runtime_supervisor.reliability import (
+        has_write_gap,
+        ledger_integrity,
+        reliability_path,
+        summarize_ledger,
+    )
+
+    document, problem = _ledger_snapshot(reliability_path(runtime_home))
+    # Capture one observation after acquisition. The supervisor may update
+    # the file while we start up, even across the UTC date boundary.
+    if now is None:
+        now = datetime.now(UTC)
+    try:
+        if now.utcoffset() is None or (start is not None and start.utcoffset() is None):
+            raise argparse.ArgumentTypeError(
+                "observation and start require a UTC offset"
+            )
+        now = now.astimezone(UTC)
+        if start is not None:
+            start = start.astimezone(UTC)
+    except OverflowError as error:
+        raise argparse.ArgumentTypeError(
+            "observation outside supported UTC range"
+        ) from error
+    if start is not None:
+        if start > now:
+            raise argparse.ArgumentTypeError("campaign start must be nonfuture")
+        window_days = (now.date() - start.date()).days + 1
+        if not 1 <= window_days <= 60:
+            raise argparse.ArgumentTypeError(
+                "reliability window must be between 1 and 60 days"
+            )
+    # The same immutable read backs every result. Never copy raw event details
+    # into a portable acceptance report.
+    summary = summarize_ledger(
+        {"days": document.get("days")}, window_days=window_days, now=now
+    )
+    valid, confirmed_failure = ledger_integrity(document, summary, now)
+    if valid and has_write_gap(runtime_home, summary):
+        problem = "write_gap"
+        valid = False
+    if confirmed_failure or summary["status"] == "fail":
+        status = "FAIL"
+    elif valid and summary["status"] == "pass":
+        status = "PASS"
+    else:
+        status = "BLOCKED"
+    evidence = problem or (
+        "invalid"
+        if not valid
+        else "complete"
+        if summary["activeDays"] == window_days
+        else "partial"
+    )
+    interval = {}
+    if start is not None:
+        elapsed = (now - start).total_seconds()
+        interval = {
+            "reportedStart": start.isoformat(),
+            "observedAt": now.isoformat(),
+            "elapsedSeconds": elapsed,
+            "minimumElapsed": elapsed >= 168 * 3600,
+        }
+        if not interval["minimumElapsed"] and status == "PASS":
+            status = "BLOCKED"
     return {
+        **interval,
         "name": "reliability-window",
         "status": status,
+        "windowMode": "elapsed_campaign" if start is not None else "rolling_dates",
+        "continuousUptimeEstablished": False,
+        "ledgerEvidence": evidence,
+        "recoverySignals": None
+        if not valid
+        else {
+            "supervisorStarts": summary["supervisorStarts"],
+            "uncleanShutdownsDetected": summary["uncleanShutdownsDetected"],
+            "processFailures": sum(summary["processFailures"].values()),
+            "startupTimeouts": sum(summary["startupTimeouts"].values()),
+            "workerLivenessRecoveries": summary["workerLivenessRecoveries"],
+        },
         "windowDays": summary["windowDays"],
-        "observedDays": summary["observedDays"],
-        "windowComplete": summary["windowComplete"],
-        "summary": summary,
+        "observedDays": summary["observedDays"] if valid else None,
+        "activeDays": summary["activeDays"] if valid else None,
+        "windowComplete": evidence == "complete",
+        "summary": summary if valid else None,
     }
 
 
@@ -175,10 +268,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Aggregate the supervisor reliability ledger from this runtime home",
     )
-    parser.add_argument(
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument(
+        "--campaign-start",
+        type=_timestamp,
+        help="Reported start with UTC offset. Include every touched UTC date and require 168 elapsed hours.",
+    )
+    window.add_argument(
         "--reliability-window-days",
         type=int,
-        default=7,
+        default=None,
         help="Rolling UTC-day window for reliability evidence (7 days by default)",
     )
     parser.add_argument(
@@ -223,20 +322,39 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--task-id requires --local-model and --worker-id")
     if args.worker_id and not args.task_id:
         parser.error("--worker-id requires --task-id")
+    start = args.campaign_start
+    if args.reliability_window_days is None:
+        args.reliability_window_days = 7
+    elif args.reliability_runtime_home is None:
+        parser.error("a rolling window requires a runtime home")
+    if start is not None:
+        if not args.reliability_runtime_home or start.utcoffset() is None:
+            parser.error(
+                "campaign start requires a runtime home and a nonfuture timestamp with offset"
+            )
+        try:
+            start = start.astimezone(UTC)
+        except OverflowError:
+            parser.error("campaign start outside supported UTC range")
     if not 1 <= args.reliability_window_days <= 60:
         parser.error("reliability window must be between 1 and 60 days")
+    checks = []
+    reliability_check = None
+    if args.reliability_runtime_home:
+        try:
+            reliability_check = evaluate_reliability(
+                args.reliability_runtime_home.resolve(),
+                args.reliability_window_days,
+                start=start,
+            )
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+        checks.append(reliability_check)
     # A new directory prevents a previous run's green artifact from satisfying this run.
     out = args.out / (
         datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
     )
     out.mkdir(parents=True, exist_ok=False)
-    checks = []
-    reliability_check = None
-    if args.reliability_runtime_home:
-        reliability_check = evaluate_reliability(
-            args.reliability_runtime_home.resolve(), args.reliability_window_days
-        )
-        checks.append(reliability_check)
     if args.discover:
         checks.append(
             run_check(
@@ -356,13 +474,14 @@ def main(argv: list[str] | None = None) -> int:
         if any(c["status"] == "BLOCKED" for c in checks)
         else "NOT TESTED"
     )
+    runtime_status = reliability_check["status"] if reliability_check else "NOT TESTED"
+    if runtime_status == "PASS" and start is None:
+        runtime_status = "BLOCKED"
     criteria = [
         {
             "id": key,
             "name": name,
-            "status": reliability_check["status"]
-            if reliability_check is not None and key == "A"
-            else "NOT TESTED",
+            "status": runtime_status if key == "A" else "NOT TESTED",
         }
         for key, name in CRITERIA.items()
     ]
@@ -377,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
             "Fixture controls cannot establish production readiness.",
             "Reboot recovery, separate-device TLS, isolation, sustained workload and controlled repair/improvement require separate host evidence.",
             "Reliability evidence is only PASS after the supervisor recorded every UTC day of the requested window without supervisor or termination failures.",
+            "Criterion A also requires a reported campaign start and at least 168 elapsed hours. Daily observations cannot establish continuous uptime.",
         ],
     }
     (out / "acceptance.json").write_text(
@@ -390,10 +510,60 @@ def main(argv: list[str] | None = None) -> int:
     ]
     lines += [f"- {check['name']}: {check['status']}" for check in checks]
     if reliability_check is not None:
-        lines.append(
-            f"- reliability window observed: {reliability_check['observedDays']}/"
-            f"{reliability_check['windowDays']} UTC days"
-        )
+        if reliability_check["observedDays"] is None:
+            lines.append("- UTC date coverage unavailable.")
+        else:
+            lines.append(
+                f"- reliability window observed: {reliability_check['observedDays']}/"
+                f"{reliability_check['windowDays']} UTC days"
+            )
+            lines.append(
+                f"- Supervisor heartbeat on {reliability_check['activeDays']}/"
+                f"{reliability_check['windowDays']} UTC dates."
+            )
+        signals = reliability_check["recoverySignals"]
+        if signals is None:
+            lines.append(
+                f"- Recovery counts unavailable. The reliability ledger is {reliability_check['ledgerEvidence']}."
+            )
+        else:
+            if reliability_check["ledgerEvidence"] == "partial":
+                lines.append(
+                    "- Partial UTC coverage. Counts apply only to recorded observations."
+                )
+            counts = [
+                f"{signals[key]} {singular if signals[key] == 1 else plural}"
+                for key, singular, plural in (
+                    ("supervisorStarts", "supervisor start", "supervisor starts"),
+                    (
+                        "uncleanShutdownsDetected",
+                        "unclean shutdown",
+                        "unclean shutdowns",
+                    ),
+                    ("processFailures", "process failure", "process failures"),
+                    ("startupTimeouts", "startup timeout", "startup timeouts"),
+                    (
+                        "workerLivenessRecoveries",
+                        "worker recovery attempt",
+                        "worker recovery attempts",
+                    ),
+                )
+            ]
+            lines.append("- The ledger recorded " + ", ".join(counts) + ".")
+        if start is None:
+            lines.append(
+                "- Rolling UTC dates cannot establish 168 elapsed hours or continuous uptime. "
+                "Supply --campaign-start with the recorded offset-aware start for Criterion A."
+            )
+        if start is not None:
+            lines.extend(
+                [
+                    f"- Reported start {start.isoformat()}, observed at {reliability_check['observedAt']}",
+                    f"- Elapsed seconds {reliability_check['elapsedSeconds']} of 604800 required",
+                    "- Whole UTC dates include boundary hours. Verify timestamped logs separately.",
+                    "- This check does not establish continuous uptime, productivity or improvement.",
+                ]
+            )
     lines += [
         "",
         *[f"- {item['id']}: {item['name']} — {item['status']}" for item in criteria],

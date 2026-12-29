@@ -15,9 +15,9 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import urlsplit
@@ -41,7 +41,12 @@ from app.runtime_supervisor.logging_utils import (
     configure_logging,
 )
 from app.runtime_supervisor.ownership import SingletonLock, process_identity
-from app.runtime_supervisor.reliability import record_event, summarize
+from app.runtime_supervisor.reliability import (
+    WriteGapHistory,
+    mark_write_gap,
+    record_event,
+    summarize,
+)
 from app.runtime_supervisor.windows_console import ensure_hidden_console
 from app.runtime_supervisor.windows_job import WindowsJob
 
@@ -317,13 +322,9 @@ class RuntimeSupervisor:
         self.git_sha = _git_sha(config.repository)
         self.stop_requested = False
         self.stopping = False
-        prior_state = read_json(config.state_path)
-        self.prior_state = prior_state
-        self.prior_unclean_shutdown = bool(
-            prior_state and prior_state.get("supervisorState") not in {None, "stopped", "failed"}
-        )
-        prior_shutdown = prior_state.get("lastCleanSupervisorShutdown") if prior_state else None
-        self.last_clean_shutdown = prior_shutdown if isinstance(prior_shutdown, str) else None
+        self._read_previous_shutdown()
+        self._gap_history: WriteGapHistory | None = None
+        self._missing_dates: set[date] = set()
         self._reliability_day: str | None = None
         self._ollama_available: bool | None = None
         self.last_api_health: HealthResult | None = None
@@ -356,15 +357,53 @@ class RuntimeSupervisor:
             )
         )
 
+    def _read_previous_shutdown(self) -> None:
+        prior_state = read_json(self.config.state_path)
+        self.prior_state = prior_state
+        self.prior_unclean_shutdown = bool(
+            prior_state and prior_state.get("supervisorState") not in {None, "stopped", "failed"}
+        )
+        prior_shutdown = prior_state.get("lastCleanSupervisorShutdown") if prior_state else None
+        self.last_clean_shutdown = prior_shutdown if isinstance(prior_shutdown, str) else None
+
+    def _record_gap(self, day: date) -> None:
+        self._missing_dates.add(day)
+        if self._gap_history is not None:
+            try:
+                self._gap_history.miss(day)
+            except (ValueError, OSError):
+                if self.logger is not None:
+                    component_logger(self.logger, "reliability").warning(
+                        "fallback write failed for %s, independent evidence required", day
+                    )
+
+    def _retry_gap_markers(self) -> None:
+        if self._missing_dates and verified_runtime_home(
+            self.config.runtime_home, self.config.repository
+        ):
+            for day in tuple(self._missing_dates):
+                try:
+                    mark_write_gap(self.config.runtime_home, day)
+                except OSError:
+                    continue
+                self._missing_dates.remove(day)
+
     def _record_reliability(
         self,
         kind: str,
         *,
         component: str | None = None,
         detail: str | None = None,
-    ) -> None:
+    ) -> bool:
+        observed = datetime.now(UTC)
+        self._retry_gap_markers()
         if not verified_runtime_home(self.config.runtime_home, self.config.repository):
-            return
+            self._record_gap(observed.date())
+            if self.logger is not None:
+                component_logger(self.logger, "reliability").warning(
+                    "runtime ownership unavailable, reliability event missed on %s", observed.date()
+                )
+            return False
         safe_detail = detail
         if safe_detail is not None:
             for secret in self.secret_values:
@@ -375,23 +414,31 @@ class RuntimeSupervisor:
                 kind,
                 component=component,
                 detail=safe_detail,
+                at=observed,
             )
-        except (OSError, ValueError, TypeError) as exc:
+            return True
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+            self._record_gap(observed.date())
             if self.logger is not None:
                 component_logger(self.logger, "reliability").warning(
                     "could not update reliability ledger: %s", exc
                 )
 
+            return False
+
     def _record_daily_heartbeat(self) -> None:
         today = datetime.now(UTC).date().isoformat()
         if self._reliability_day == today:
             return
-        self._reliability_day = today
-        self._record_reliability("supervisor.activeDay", detail=f"day={today}")
+        if self._record_reliability("supervisor.activeDay", detail=f"day={today}"):
+            self._reliability_day = today
 
     def _reliability_summary(self) -> dict[str, Any] | None:
         try:
-            return summarize(self.config.runtime_home)
+            summary = summarize(self.config.runtime_home)
+            if self._missing_dates and summary["status"] == "pass":
+                summary["status"] = "blocked"
+            return summary
         except (OSError, ValueError, TypeError):
             return None
 
@@ -410,10 +457,34 @@ class RuntimeSupervisor:
             self.config.log_backup_count,
         )
         log = component_logger(self.logger, "supervisor")
-        lock = SingletonLock(self.config.lock_path)
-        if not lock.acquire():
-            log.error("startup refused: another supervisor owns this installation")
-            return 2
+        # A custom runtime home can be shared by different coordination
+        # directories. Hold both lifetime locks before reading or appending
+        # evidence, launching a child, or changing the control state.
+        with ExitStack() as owners:
+            for path in dict.fromkeys(
+                (self.config.lock_path, self.config.runtime_home / "supervisor.lock")
+            ):
+                lock = SingletonLock(path)
+                if not lock.acquire():
+                    log.error("startup refused: another supervisor owns this installation")
+                    return 2
+                owners.callback(lock.release)
+            self._read_previous_shutdown()
+            if not verified_runtime_home(self.config.runtime_home, self.config.repository):
+                log.error("runtime ownership could not be confirmed")
+                return 2
+            try:
+                self._gap_history = WriteGapHistory(self.config.runtime_home)
+                owners.callback(self._gap_history.close)
+            except (OSError, ValueError):
+                log.warning("reliability fallback unavailable, independent evidence required")
+                self._record_gap(datetime.now(UTC).date())
+            try:
+                return self._run_locked(log)
+            finally:
+                self._retry_gap_markers()
+
+    def _run_locked(self, log) -> int:
         supervisor_failure: str | None = None
         exit_code = 0
         try:
@@ -476,31 +547,36 @@ class RuntimeSupervisor:
                 self._refresh_application_shutdown_metadata()
             except Exception as exc:
                 log.warning("could not refresh application shutdown metadata: %s", exc)
-            if supervisor_failure is None and cleanup_failure is not None:
-                supervisor_failure = cleanup_failure[:500]
-                exit_code = 1
             try:
-                if supervisor_failure is None:
-                    self.last_clean_shutdown = utc_now()
-                    self._record_reliability("supervisor.cleanShutdown")
-                    self._write_state("stopped")
-                else:
-                    self._record_reliability("supervisor.failed", detail=supervisor_failure)
-                    self._write_state("failed", supervisor_failure=supervisor_failure)
-            except BaseException as exc:
-                log.exception("could not persist final supervisor state: %s", exc)
-                exit_code = 1
-            try:
-                if self.job is not None:
-                    self.job.close()
+                if self.job is not None and self.job.close() is False:
+                    raise OSError("Windows Job Object close failed")
             except BaseException as exc:
                 log.exception("could not close Windows Job Object: %s", exc)
-                exit_code = 1
-            finally:
-                lock.release()
+                if cleanup_failure is None:
+                    cleanup_failure = "Windows Job Object close failed"
+            if supervisor_failure is None and cleanup_failure is not None:
+                supervisor_failure = cleanup_failure[:500]
             if supervisor_failure is None:
+                previous_clean = self.last_clean_shutdown
+                self.last_clean_shutdown = utc_now()
+                try:
+                    self._write_state("stopped")
+                except BaseException as exc:
+                    log.exception("could not persist final supervisor state: %s", exc)
+                    self.last_clean_shutdown = previous_clean
+                    supervisor_failure = "Final supervisor state persistence failed"
+            if supervisor_failure is None:
+                # Only classify a clean stop once process cleanup, Job
+                # closure and the stopped state have all succeeded.
+                self._record_reliability("supervisor.cleanShutdown")
                 log.info("supervisor stopped cleanly")
             else:
+                exit_code = 1
+                self._record_reliability("supervisor.failed", detail=supervisor_failure)
+                try:
+                    self._write_state("failed", supervisor_failure=supervisor_failure)
+                except BaseException as exc:
+                    log.exception("could not persist failed supervisor state: %s", exc)
                 log.error("supervisor stopped after failure")
         return exit_code
 
@@ -1061,6 +1137,7 @@ class RuntimeSupervisor:
         }
 
     def _write_state(self, supervisor_state: str, **extra: object) -> None:
+        self._retry_gap_markers()
         try:
             disk = shutil.disk_usage(self.config.runtime_home)
         except OSError:

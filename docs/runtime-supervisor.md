@@ -42,13 +42,18 @@ The supervisor is a separate Python process under `app.runtime_supervisor`; Fast
 itself. Process definitions are a small registry, so a future infrastructure PR can add another
 owned process without changing the monitoring loop. This PR registers no future component.
 
-One lifetime-held operating-system file lock owns an installation. The state file supplements that
-lock with a random instance ID, PID, and operating-system process creation identity. Status therefore
-distinguishes running, stale, and not-running state without treating a PID file as authority. A stop
-request is addressed to the current random instance ID; stale state never causes an unrelated reused
-PID to be terminated. Lock, state, and stop-request files stay in a repository-keyed coordination
-directory under local application data even when the configurable runtime home changes, so operator
-commands cannot lose or duplicate a running installation.
+A lifetime operating-system lock in the repository-keyed coordination directory
+serializes installation owners. A distinct runtime home has its own lifetime lock
+so two coordinators cannot write the same ledger. The supervisor reads the
+previous shutdown state again after acquiring both. Stop any legacy supervisor
+before upgrading or changing runtime or coordination directories. Older releases
+hold only the coordination lock.
+
+The state file records a random instance ID, PID and process creation identity.
+Status distinguishes a running instance from stale or absent state. Stop requests
+address the current instance ID. A reused PID cannot authorize termination.
+State, the coordination lock and stop requests stay in the same local application
+data directory across runtime home changes.
 
 A Windows boot task can run in session 0 while the operator uses an interactive desktop.
 If Windows denies a limited process handle, the supervisor reads one local Windows
@@ -210,12 +215,13 @@ By default, supervisor-owned state lives at:
 filesystem root, the repository, or a directory inside the repository. A repository-identity marker
 prevents cleanup from operating on another installation's directory.
 
-The override relocates logs, backups, and known-good metadata. Singleton coordination remains at the
+The override relocates logs, backups, known-good metadata and a second runtime lock. Installation coordination remains at the
 default repository-keyed location and is reported separately by `status` and `doctor`.
 
 Files include:
 
 - coordination `state.json`, the lifetime lock, and the authenticated stop-request file;
+- runtime-home `supervisor.lock`, `reliability-write-gaps.log` and any dated `reliability-gap-YYYY-MM-DD.flag` files
 - runtime-home `known-good.json`, `last-backup.json`, and `reliability.json`;
 - `logs\supervisor.log` for supervisor events;
 - `logs\api.log`, `logs\web.log`, and `logs\autonomous_worker.log` for child output;

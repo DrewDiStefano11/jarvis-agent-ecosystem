@@ -4,6 +4,7 @@ import { ArrowRight, ChevronDown, GitBranch } from 'lucide-react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { Status } from '../components/Status'
 import { useAppStore } from '../state/AppStore'
+import { measuredOutbox } from '../state/outbox'
 import { isSeededGoal } from '../state/goalProvenance'
 import { useSelfImprovementState } from '../state/useSelfImprovementState'
 import '../styles/evolution.css'
@@ -17,7 +18,7 @@ interface EvolutionItem {
   title: string
   detail: string
   evidence: string
-  pct: number
+  pct: number | null
   source: string
   taskId?: string
   taskStatus?: string
@@ -50,7 +51,7 @@ interface CapabilityTrack {
   id: string
   shortLabel: string
   name: string
-  pct: number
+  pct: number | null
   detail: string
   basis: string
 }
@@ -112,23 +113,45 @@ function radarVertex(angleDeg: number, ratio: number, cx = 64, cy = 56, maxR = 3
 }
 
 export function Evolution() {
-  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, demoPulse, selectTask, selectAgent } = useAppStore()
-  const si = useSelfImprovementState(runtime?.actorId)
+  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, lastSync, connection, resyncRequired, error, demoPulse, selectTask, selectAgent } = useAppStore()
+  const stale = Boolean(error || resyncRequired || (!import.meta.env?.VITE_SHOWCASE && connection && connection !== 'connected'))
+  const si = useSelfImprovementState(runtime?.actorId, lastSync, stale)
+  const hasBaselines = si.baselinesAvailable ?? (!si.loading && !si.error)
+  const hasBacklog = !si.loading && (si.available?.backlog ?? si.authorized)
+  const countScope = hasBacklog ? 'Loaded platform and backlog'
+    : si.loading ? 'Platform only · loading backlog' : 'Platform only · backlog unavailable'
+  const hasCandidates = si.available?.candidates ?? si.authorized
+  const refillAdmissions = new Set(si.schedule?.refills?.flatMap(({ selection }) =>
+    selection.entry && selection.entry.task_id !== si.schedule?.result?.task_id ? [selection.entry.task_id] : [],
+  )).size
+  const capacity = si.schedule?.admission_capacity
+  // A manual analysis can be newer than the last scheduled capture.
+  const analysis = si.baselines.find(item => item.baseline.id === si.schedule?.result?.baseline_id)
+  const sources = analysis?.baseline.sources
+  const outsideLimits = analysis?.proposals.filter(item =>
+    item.priority === 'high' || item.priority === 'critical' || item.risk === 'high',
+  ).length
   const [filter, setFilter] = useState<FilterKind>('all')
   const [selectedId, setSelectedId] = useState<string>('')
   const [activeTrackIdx, setActiveTrackIdx] = useState(0)
-  const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
+  const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE || system?.environment === 'showcase')
+
+  const hasSnapshot = system != null && !stale
+  const goalCount = hasSnapshot && goals?.historyLoaded && !goals.loading && !goals.historyError
+    ? goals.items.length : null
+  const registryLoaded = hasSnapshot && runtime?.identityLoaded && !runtime.identityLoading && !runtime.identityError
 
   const capabilityTracks = useMemo<CapabilityTrack[]>(() => {
-    const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
+    const observedTasks = tasks.filter(t => !isSeededGoal(t.id))
+    const platformTasks = observedTasks.filter(t => t.projectId === 'jarvis-platform')
     const platformDone = platformTasks.filter(t => t.status === 'completed').length
     const platformAvg = platformTasks.length
       ? Math.round(platformTasks.reduce((s, t) => s + (t.progress ?? (t.status === 'completed' ? 100 : 0)), 0) / platformTasks.length)
-      : (goals?.items?.length ? 65 : 40)
+      : 0
 
-    const allDone = tasks.filter(t => t.status === 'completed').length
-    const projectsPct = tasks.length
-      ? Math.round(tasks.reduce((s, t) => s + (t.status === 'completed' ? 100 : Math.max(15, t.progress ?? 0)), 0) / tasks.length)
+    const allDone = observedTasks.filter(t => t.status === 'completed').length
+    const projectsPct = observedTasks.length
+      ? Math.round(observedTasks.reduce((s, t) => s + (t.status === 'completed' ? 100 : t.progress ?? 0), 0) / observedTasks.length)
       : 0
 
     const identities = runtime?.identities ?? []
@@ -140,49 +163,52 @@ export function Evolution() {
       ? Math.min(100, Math.round(agentAvgRel * 0.75 + (activeIdentities > 0 ? 20 : 5)))
       : activeIdentities > 0 ? 60 : 0
 
-    let sysScore = 0
-    if (system) {
-      if (system.status === 'healthy') sysScore += 40
-      else if (system.status === 'degraded') sysScore += 20
-      if (system.databaseHealthy) sysScore += 25
-      if (system.schemaCurrent) sysScore += 20
-      if (!system.emergencyStop && !system.outboxExhaustedCount) sysScore += 15
-    }
+    // The failed storage probe also returns zeros. Exclude it from
+    // the tab and the aggregate rather than scoring a missing reading.
+    const current = !stale && (isShowcase || connection === 'connected')
+    const outbox = current ? measuredOutbox(system) : null
+    const sysScore = outbox
+      ? (outbox.status === 'healthy' ? 40 : outbox.status === 'degraded' ? 20 : 0)
+        + 25 + (outbox.schemaCurrent ? 20 : 0)
+        + (outbox.emergencyStop === false && outbox.outboxExhaustedCount === 0 ? 15 : 0)
+      : null
 
-    const linkedEntities = tasks.length + agents.length + approvals.length + artifacts.length + (goals?.items?.length ?? 0)
+    const linkedEntities = tasks.length + agents.length + approvals.length + artifacts.length + (goalCount ?? 0)
     const memoryPct = linkedEntities > 0 ? Math.min(68, 28 + Math.round(Math.min(40, linkedEntities * 0.8))) : 0
 
-    const worker = system?.autonomousWorker
+    const worker = !current || system?.schemaCurrent !== true || system?.databaseHealthy !== true
+      || system?.autonomousWorker?.reasonCode === 'autonomous_worker_status_unavailable'
+      || system?.autonomousWorker?.reasonCode === 'schema_unavailable' ? undefined : system?.autonomousWorker
     const infRate = worker?.inferenceMetrics?.successfulExecutionRate
-    let routingPct = 35
-    if (worker?.providerReady) routingPct += 30
-    if (worker?.enabled) routingPct += 10
-    if (infRate != null) routingPct += Math.round(infRate * 25)
-    else if (!system) routingPct = 0
+    const routingPct = infRate == null ? null : Math.min(100, Math.round(infRate * 100))
 
     return [
       {
         id: 'home',
         shortLabel: 'HOME AI',
         name: 'Conversational AI OS',
-        pct: Math.min(100, platformAvg),
-        detail: `${goals?.items?.length ?? 0} conversations · ${platformDone}/${platformTasks.length} platform tasks completed`,
-        basis: isShowcase ? 'Showcase snapshot' : 'Derived from goals & platform tasks',
+        pct: hasSnapshot ? Math.min(100, platformAvg) : null,
+        detail: hasSnapshot
+          ? `${goalCount == null ? 'Goal history unavailable' : `${goalCount} loaded goals`} · ${platformDone}/${platformTasks.length} platform tasks completed`
+          : 'Workspace snapshot unavailable',
+        basis: isShowcase ? 'Showcase snapshot' : 'Derived from platform task progress',
       },
       {
         id: 'projects',
         shortLabel: 'PROJECTS',
         name: 'Projects Studio',
-        pct: Math.min(100, projectsPct),
-        detail: `${allDone}/${tasks.length} tasks completed across ${new Set(tasks.map(t => t.projectId).filter(Boolean)).size} project(s)`,
+        pct: hasSnapshot ? Math.min(100, projectsPct) : null,
+        detail: !hasSnapshot ? 'Workspace snapshot unavailable' : `${allDone}/${observedTasks.length} tasks completed across ${new Set(observedTasks.map(t => t.projectId).filter(Boolean)).size} project(s)`,
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from task progress',
       },
       {
         id: 'workforce',
         shortLabel: 'AGENTS',
         name: 'Workforce Mesh',
-        pct: agentsPct,
-        detail: `${activeIdentities} active runtime identities · ${agents.length} demonstration agents`,
+        pct: registryLoaded ? agentsPct : null,
+        detail: registryLoaded
+          ? `${activeIdentities} active runtime identities · ${agents.length} demonstration agents`
+          : 'Runtime identities unavailable',
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from registry & roster',
       },
       {
@@ -190,31 +216,37 @@ export function Evolution() {
         shortLabel: 'SYSTEM',
         name: 'Outbox & Recovery',
         pct: sysScore,
-        detail: system ? `Backend ${system.status} · DB ${system.databaseHealthy ? 'healthy' : 'unavailable'} · Outbox ${system.outboxPendingCount} pending` : 'System snapshot unavailable',
-        basis: isShowcase ? 'Showcase snapshot' : 'Derived from live system health',
+        detail: outbox
+          ? `Backend ${outbox.status} · DB healthy · Outbox ${outbox.outboxPendingCount} pending · ${outbox.outboxExhaustedCount} exhausted`
+          : 'Outbox measurement unavailable. Check workspace sync and database connectivity.',
+        basis: isShowcase ? 'Showcase snapshot' : outbox ? 'Derived from system health' : 'System snapshot unavailable',
       },
       {
         id: 'memory',
         shortLabel: 'MEMORY',
         name: 'Knowledge Graph',
-        pct: memoryPct,
-        detail: `${linkedEntities} indexed entities · Projected (no vector DB connected yet)`,
-        basis: 'Projected entity graph (vector DB pending)',
+        pct: hasSnapshot ? memoryPct : null,
+        detail: hasSnapshot ? `${linkedEntities} loaded records · Projected (no vector DB connected yet)` : 'Workspace snapshot unavailable',
+        basis: 'Projection from loaded records',
       },
       {
         id: 'routing',
         shortLabel: 'ROUTING',
         name: 'Zero-Cost Router',
-        pct: Math.min(100, routingPct),
-        detail: worker ? `$0.00 ceiling · Provider ${worker.providerReady ? 'configured' : 'not configured'}${infRate != null ? ` · ${(infRate * 100).toFixed(0)}% recorded completion` : ''}` : 'Worker telemetry unavailable',
+        pct: routingPct,
+        detail: worker ? `Provider ${worker.providerReady ? 'configured' : 'not configured'} · ${infRate != null ? `${routingPct}% recorded execution success` : 'No execution rate reported'}. Verify role qualification and remaining capacity separately.` : 'Worker telemetry unavailable',
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from worker & inference metrics',
       },
     ]
-  }, [tasks, goals?.items, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase])
+  }, [tasks, hasSnapshot, goalCount, registryLoaded, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase, stale, connection])
 
   const confirmedItems = useMemo<EvolutionItem[]>(() => {
     const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
     const seenTaskIds = new Set<string>()
+    // Task artifact IDs can reference the very same loaded rows. Count
+    // distinct evidence available for inspection, once per task.
+    const loadedArtifacts = (taskId: string) =>
+      new Set(artifacts.filter(item => item.taskId === taskId).map(item => item.id)).size
     const mapped: EvolutionItem[] = platformTasks.map(task => {
       seenTaskIds.add(task.id)
       return {
@@ -229,11 +261,11 @@ export function Evolution() {
         taskStatus: task.status,
         demonstration: isShowcase || isSeededGoal(task.id),
         agentIds: task.assignedAgentIds ?? [],
-        artifactCount: (task.artifactIds?.length ?? 0) + artifacts.filter(a => a.taskId === task.id).length,
+        artifactCount: loadedArtifacts(task.id),
         eventCount: auditEvents.filter(e => e.taskId === task.id).length,
       }
     })
-    for (const item of si.backlog) {
+    for (const item of hasBacklog ? si.backlog : []) {
       if (seenTaskIds.has(item.entry.task_id)) continue
       seenTaskIds.add(item.entry.task_id)
       const linked = tasks.find(t => t.id === item.entry.task_id)
@@ -243,18 +275,19 @@ export function Evolution() {
         title: linked?.title ?? `Improvement backlog ${item.entry.work_kind.replaceAll('_', ' ')}`,
         detail: linked?.description ?? `Admitted self-improvement backlog item (${item.entry.priority} priority) from baseline ${item.entry.baseline_id.slice(0, 10)}.`,
         evidence: `Backlog task record · ${item.task_status.replaceAll('_', ' ')}`,
-        pct: linked?.progress ?? (item.task_status === 'completed' ? 100 : 25),
+        // The schedule and task snapshots refresh independently.
+        pct: linked?.status === item.task_status ? linked.progress ?? null : null,
         source: 'Self-improvement backlog API',
         taskId: item.entry.task_id,
         taskStatus: item.task_status,
         demonstration: isShowcase || isSeededGoal(item.entry.task_id),
         agentIds: linked?.assignedAgentIds ?? [],
-        artifactCount: artifacts.filter(a => a.taskId === item.entry.task_id).length,
+        artifactCount: loadedArtifacts(item.entry.task_id),
         eventCount: auditEvents.filter(e => e.taskId === item.entry.task_id).length,
       })
     }
     return mapped
-  }, [tasks, si.backlog, artifacts, auditEvents, isShowcase])
+  }, [tasks, hasBacklog, si.backlog, artifacts, auditEvents, isShowcase])
 
   const dynamicProposals = useMemo<EvolutionItem[]>(() => {
     const fromBaselines: EvolutionItem[] = (si.baselines[0]?.proposals ?? []).slice(0, 2).map(prop => ({
@@ -284,14 +317,15 @@ export function Evolution() {
   )
 
   const selectedItem = allItems.find(i => i.id === selectedId) ?? activeStage[0] ?? stageItems[0]
-  const completedCount = confirmedItems.filter(i => i.kind === 'completed').length
-  const activeCount = confirmedItems.filter(i => i.kind === 'active').length
+  const completedCount = confirmedItems.filter(i => !i.demonstration && i.kind === 'completed').length
+  const activeCount = confirmedItems.filter(i => !i.demonstration && i.kind === 'active').length
   const activeTrack = capabilityTracks[activeTrackIdx] ?? capabilityTracks[0]!
-  const avgMaturity = Math.round(capabilityTracks.reduce((s, t) => s + t.pct, 0) / capabilityTracks.length)
+  const scores = capabilityTracks.flatMap(track => track.pct == null ? [] : [track.pct])
+  const avgMaturity = scores.length ? Math.round(scores.reduce((sum, value) => sum + value, 0) / scores.length) : null
 
-  const radarPolygon = capabilityTracks
-    .map((track, idx) => {
-      const pt = radarVertex(idx * 60, track.pct / 100)
+  const radarPolygon = scores.length !== capabilityTracks.length ? null : scores
+    .map((score, idx) => {
+      const pt = radarVertex(idx * 60, score / 100)
       return `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`
     })
     .join(' ')
@@ -329,7 +363,12 @@ export function Evolution() {
         </nav>
 
         <div className="evo-bar-right">
-          <span className="evo-chip">{completedCount} completed records · {activeCount} active · $0.00</span>
+          <span className="evo-chip">
+            {isShowcase ? 'Demonstration records' : !hasSnapshot ? 'Record counts unavailable' : <>
+              <span>{completedCount} completed records · {activeCount} active</span>
+              <small>{countScope}</small>
+            </>}
+          </span>
           <Link to="/projects?id=jarvis-platform" className="evo-project-link">Platform →</Link>
         </div>
       </header>
@@ -424,7 +463,8 @@ export function Evolution() {
                   const isSelected = selectedItem?.id === item.id
                   const accent = item.kind === 'completed' ? '#34d399' : item.kind === 'proposed' ? '#fbbf24' : '#a78bfa'
                   const shortTitle = item.title.length > 26 ? `${item.title.slice(0, 24)}…` : item.title
-                  const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${item.pct}% · ${item.taskStatus?.replaceAll('_', ' ') ?? item.kind}`
+                  const progress = item.pct == null ? 'Unavailable' : `${item.pct}%`
+                  const subText = item.kind === 'proposed' ? 'Proposed · Not built' : `${progress} · ${item.taskStatus?.replaceAll('_', ' ') ?? item.kind}`
                   return (
                     <g
                       key={item.id}
@@ -455,7 +495,7 @@ export function Evolution() {
                       {/* Status/Progress Mini Ring */}
                       <g transform="translate(27 32)">
                         <circle r="15" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="3.2" strokeDasharray={item.kind === 'proposed' ? '3 3' : undefined} />
-                        {item.kind !== 'proposed' && (
+                        {item.kind !== 'proposed' && item.pct != null && (
                           <circle
                             r="15"
                             fill="none"
@@ -468,7 +508,7 @@ export function Evolution() {
                           />
                         )}
                         <text x="0" y="3.5" textAnchor="middle" fill="#eef0f6" fontSize="8.8" fontWeight="700" fontFamily="var(--font-mono)">
-                          {item.kind === 'proposed' ? 'PLAN' : `${item.pct}%`}
+                          {item.kind === 'proposed' ? 'PLAN' : item.pct == null ? '—' : progress}
                         </text>
                       </g>
 
@@ -505,8 +545,9 @@ export function Evolution() {
                   const pt = radarVertex(idx * 60, 1)
                   return <line key={idx} x1="64" y1="56" x2={pt.x} y2={pt.y} stroke="rgba(255,255,255,0.07)" strokeWidth="0.8" />
                 })}
-                <polygon points={radarPolygon} fill="rgba(139, 92, 246, 0.25)" stroke="#a78bfa" strokeWidth="1.6" />
+                {radarPolygon && <polygon points={radarPolygon} fill="rgba(139, 92, 246, 0.25)" stroke="#a78bfa" strokeWidth="1.6" />}
                 {capabilityTracks.map((track, idx) => {
+                  if (track.pct == null) return null
                   const pt = radarVertex(idx * 60, track.pct / 100)
                   const isHot = idx === activeTrackIdx
                   return (
@@ -523,9 +564,9 @@ export function Evolution() {
                 })}
               </svg>
               <div className="evo-radar-summary">
-                <span>Maturity Index</span>
-                <strong>{avgMaturity}%</strong>
-                <small>{isShowcase ? 'Showcase snapshot across 6 OS subsystems' : 'Derived live across 6 OS subsystems'}</small>
+                <span>Activity estimate</span>
+                <strong>{avgMaturity == null ? 'Unavailable' : `${avgMaturity}%`}</strong>
+                <small>{isShowcase ? 'Showcase snapshot' : 'Illustrative estimate'} across {scores.length} of {capabilityTracks.length} subsystems</small>
               </div>
             </div>
 
@@ -540,17 +581,17 @@ export function Evolution() {
                     className={`evo-cap-pill${idx === activeTrackIdx ? ' is-active' : ''}`}
                     onClick={() => setActiveTrackIdx(idx)}
                   >
-                    {track.shortLabel} · {track.pct}%
+                    {track.shortLabel} · {track.pct == null ? 'Unavailable' : `${track.pct}%`}
                   </button>
                 ))}
               </div>
               <div className="evo-cap-active-row">
                 <strong>{activeTrack.name}</strong>
-                <span>{activeTrack.pct}% mature · {activeTrack.basis}</span>
+                <span>{activeTrack.pct == null ? 'No rate reported' : `${activeTrack.pct}%`} · {activeTrack.basis}</span>
               </div>
-              <div className="evo-cap-track" aria-hidden="true">
+              {activeTrack.pct != null && <div className="evo-cap-track" aria-hidden="true">
                 <div className="evo-cap-fill" style={{ width: `${activeTrack.pct}%` }} />
-              </div>
+              </div>}
               <p className="evo-cap-desc">{activeTrack.detail}</p>
             </div>
           </section>
@@ -584,11 +625,11 @@ export function Evolution() {
               <div className="evo-evidence-card">
                 <div className="evo-kv-row"><span>Evidence</span><strong>{selectedItem.evidence}</strong></div>
                 <div className="evo-kv-row"><span>Source</span><strong>{selectedItem.source}</strong></div>
-                <div className="evo-kv-row"><span>Completion</span><strong>{selectedItem.kind === 'proposed' ? 'Unstarted' : `${selectedItem.pct}%`}</strong></div>
+                <div className="evo-kv-row"><span>Completion</span><strong>{selectedItem.kind === 'proposed' ? 'Unstarted' : selectedItem.pct == null ? 'Unavailable' : `${selectedItem.pct}%`}</strong></div>
                 {selectedItem.taskId && (
                   <div className="evo-kv-row">
                     <span>Loaded evidence</span>
-                    <strong>{selectedItem.artifactCount ?? 0} artifacts · {selectedItem.eventCount ?? 0} audit events</strong>
+                    <strong>{selectedItem.artifactCount ?? 0} {selectedItem.artifactCount === 1 ? 'artifact' : 'artifacts'} · {selectedItem.eventCount ?? 0} audit {selectedItem.eventCount === 1 ? 'event' : 'events'}</strong>
                   </div>
                 )}
                 <div className="evo-kv-row"><span>Cost policy</span><strong>$0.00 / mo ceiling</strong></div>
@@ -629,22 +670,71 @@ export function Evolution() {
 
           <details className="evo-boundaries-drawer">
             <summary>
-              <span>Self-Improvement Engine ({si.baselines.length} baselines · {si.candidates.length} candidates)</span>
+              <span>Self-Improvement Engine ({hasBaselines ? `${si.baselines.length} baselines` : 'Baselines unavailable'} · {hasCandidates ? `${si.candidates.length} candidates` : 'Candidates unavailable'})</span>
               <ChevronDown size={14} />
             </summary>
             <div className="evo-boundaries-list">
+              {stale && <small role="status">Scheduler readings are unavailable until workspace sync recovers.</small>}
+              {runtime?.actorId && <button type="button" className="link-button" disabled={si.loading || stale} onClick={() => void si.refresh()}>Refresh schedule</button>}
               {si.loading && <small className="muted">Querying /api/self-improvement endpoints…</small>}
               {si.error && <small className="muted">Backend baselines unavailable: {si.error}</small>}
-              <div className="evo-kv-row"><span>Baselines recorded</span><strong>{si.baselines.length}</strong></div>
-              <div className="evo-kv-row"><span>Admitted backlog</span><strong>{si.authorized || isShowcase ? si.backlog.length : 'Auth required'}</strong></div>
-              <div className="evo-kv-row"><span>Unselected candidates</span><strong>{si.authorized || isShowcase ? si.candidates.length : 'Auth required'}</strong></div>
+              <div className="evo-kv-row"><span>Baselines loaded</span><strong>{hasBaselines ? si.baselines.length : 'Unavailable'}</strong></div>
+              <div className="evo-kv-row"><span>Admitted backlog loaded</span><strong>{hasBacklog ? si.backlog.length : 'Unavailable'}</strong></div>
+              <div className="evo-kv-row"><span>Unselected candidates loaded</span><strong>{hasCandidates ? si.candidates.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row">
                 <span>Refill scheduler</span>
-                <strong>{si.schedule ? (si.schedule.enabled ? `Enabled (${si.schedule.interval_seconds}s)` : 'Disabled') : (si.authorized ? 'Unavailable' : 'Select identity')}</strong>
+                <strong>{si.schedule ? (si.schedule.enabled ? `Enabled (${si.schedule.interval_seconds}s)` : 'Disabled') : (runtime?.actorId ? 'Unavailable' : 'Select identity')}</strong>
               </div>
+              {si.schedule?.enabled && !si.schedule.auto_admit && <small>Automatic admission is disabled.</small>}
+              {si.schedule?.enabled && si.schedule.auto_admit && (
+                <div>
+                  {capacity && si.observedAt && <small>Schedule received {new Date(si.observedAt).toLocaleString()}</small>}
+                  {capacity && si.schedule.maximum_active_tasks != null
+                    ? <p>{capacity.work_slots_used} of {si.schedule.maximum_active_tasks} work slots occupied</p>
+                    : <small>Work slot measurements unavailable.</small>}
+                  {capacity?.drafts_pending_review != null && si.schedule.maximum_review_pending_drafts != null && (
+                    <p>{capacity.drafts_pending_review} of {si.schedule.maximum_review_pending_drafts} draft review slots occupied</p>
+                  )}
+                  {capacity?.blocker === 'draft_limit' && <small>Draft review limit reached. Review pending drafts before admitting more work.</small>}
+                  {capacity?.blocker === 'work_limit' && <small>Work limit reached. Active or retryable tasks hold the available slots.</small>}
+                  {si.schedule.pending_refill && <p>Refill {si.schedule.pending_refill.ordinal} awaits a recorded outcome.</p>}
+                </div>
+              )}
+              {si.schedule?.result && (
+                <div className="evo-kv-row">
+                  <span>Initial schedule outcome</span>
+                  <strong>{si.schedule.result.outcome}</strong>
+                </div>
+              )}
+              {si.schedule?.result && (
+                analysis ? (
+                  <div>
+                    <div className="evo-kv-row">
+                      <span>Scheduled proposals</span>
+                      <strong>{analysis.proposals.filter(item => item.status === 'needs_evidence').length} awaiting evidence · {analysis.proposals.filter(item => item.experiment != null).length} proposed experiments</strong>
+                    </div>
+                    {sources?.some(source => source.repo_sha === 'unknown')
+                      ? <small>Source revision is unknown. The scheduled baseline alone cannot establish which code produced these observations.</small>
+                      : !sources?.length || sources.some(source => !source.complete || source.repo_sha !== analysis.baseline.repo_sha)
+                        ? <small>Source evidence is incomplete or differs from the scheduled revision.</small>
+                        : null}
+                    {Boolean(outsideLimits) && <p>{outsideLimits} outside standing priority or risk limits.</p>}
+                    <small>Exact paths and independent review still determine which changes can proceed.</small>
+                  </div>
+                ) : <small>Scheduled analysis is outside the loaded records or unavailable.</small>
+              )}
+              {si.schedule?.result?.outcome === 'blocked' && (
+                <small>The initial cycle reported a planning or admission blocker.</small>
+              )}
+              {refillAdmissions > 0 && (
+                <div className="evo-kv-row">
+                  <span>Recorded refill admissions</span>
+                  <strong>{refillAdmissions}</strong>
+                </div>
+              )}
               {si.baselines[0]?.baseline.missing_metrics.length ? (
                 <small className="muted">
-                  Missing metrics: {si.baselines[0].baseline.missing_metrics.join(', ')}
+                  Latest loaded baseline lacks {si.baselines[0].baseline.missing_metrics.join(', ')}
                 </small>
               ) : null}
             </div>

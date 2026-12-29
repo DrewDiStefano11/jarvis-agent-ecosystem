@@ -64,7 +64,7 @@ def git_workspace(workspace, request, native_approval_window, native_test_source
                 path.write_bytes(source + b"x" * (size - len(source) - 1) + b"\n")
             git("add", "--all")
         else:
-            source_path.write_text("value = 1\n")
+            source_path.write_bytes(b"value = 1\n")
             git("add", native_test_source_path)
     git("commit", "--allow-empty", "-m", "base")
     if isinstance(inventory, int):
