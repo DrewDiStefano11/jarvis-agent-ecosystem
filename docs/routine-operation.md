@@ -275,6 +275,55 @@ and the App slug. A successful return records the observed main SHA and
 confirmed revocation. A one-repository token cannot prove that no other
 repository is selected on the installation.
 
+### Delivering an independent review
+
+Keep the read-only reviewer, App delivery process and worker separate. A
+qualified model, CI pass, approval emoji or successful local task supplies
+no signing authority. Enroll four distinct Apps for this repository and
+verify the single-owner eligibility and the reviewer's independence from
+author, implementer and publisher. Provide an independently protected
+Ed25519 decision key and pin its public half in `ReviewEnrollment`.
+The review process sees only the complete candidate and its evidence.
+It cannot call the App issuer, write the checkout, resolve threads or merge.
+
+Use `app.github_publication.review_delivery.deliver_review` only in the
+installed reviewer process after the exact ready transition. The independent
+reviewer must record findings, functional and security coverage, validation
+and remaining gaps. This bridge accepts only a clean, complete, low-risk
+data review whose limitations fit its fixed public text. Hold all other
+reports for ordinary review. Retain the full signed record privately.
+Sign `signature_message(DOMAIN, report)` for an `IndependentReview`
+bound to the enrollment digest, exact subject including preview commit,
+branch, code, CI run and attempt, native validation and retained report.
+Limit the lifetime to an hour. Renewal requires a fresh independent signature
+over the same substantive decision. A revised head needs a fresh review.
+
+Pass a separate read-only Actions observer, the pinned integration scope,
+enrollment and signed record. The installed `guard(report)` must verify
+current native validation, publication, isolation, standing authority
+and revocation, including the retained report's digest and eligibility.
+Return None on success or raise. Supply the reviewer App assertion provider
+and a separate operation-specific `sign_review(ReviewProofRequest)`.
+The latter must verify current protected readbacks and consume its own
+single-use authorization. Sign only the parsed request's canonical
+`message()` with RSA PKCS#1 v1.5 and SHA-256. Return the raw signature.
+Use the installation creation time rounded up to whole UTC seconds.
+No raw key, generic signing operation or App token belongs in the model,
+evidence directory, runtime settings or worker.
+
+Pre-create a protected `review-claims` directory next to the proof file.
+Only the delivery identity may modify this directory or proof. Give the
+other consumers read access to the proof only. Preserve the directory
+through upgrades and restart. A durable exclusive claim precedes submission.
+A lost reply permits reconciliation against exactly one matching approval
+on GitHub. An absent approval after a claim, different ID, changed body,
+dismissal or torn record requires independent reconciliation. Never remove
+a marker to force a retry. Revoke the review token before signing and
+recheck the PR, CI, threads and approval before atomically publishing the
+short-lived proof. Run withdrawal reconciliation for any now-ineligible
+review check. Neither this proof nor a successful local rehearsal establishes
+that GitHub counted an approval or enforced a protected merge.
+
 ### Disposable repository acceptance
 
 The initial fixture requires its own finite owner-authorized window.

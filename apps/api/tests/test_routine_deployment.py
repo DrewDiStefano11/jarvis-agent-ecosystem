@@ -457,9 +457,38 @@ def _journal_host(app, candidate):
         _boundary=lambda: None,
         _bound=lambda *args, **kwargs: (approval, None, None),
         owned="original",
+        _release_review=None,
     )
     host._recovery_binding = lambda *args: WindowsRollout._recovery_binding(host, *args)
     return host
+
+
+def _prepare_journal(host, candidate, tmp_path):
+    """Script only the external observation for local recovery tests."""
+    from time import time
+    from types import SimpleNamespace
+
+    from app.github_publication.reviewer_app import VerifiedReviewProof
+    from app.operating_rollout import WindowsRollout
+    from app.routine_integration import Result
+
+    host.ci = (19, 1)
+    host.window_initialized = False
+    host.checkout = SimpleNamespace(fetch=lambda _: None)
+    original = host._bound
+    result = Result("merged", candidate.tree, candidate.risk, candidate.revision)
+    host._bound = lambda *a, **kw: (original(*a, **kw)[0], {}, result)
+
+    def verified(*args, review_proofs):
+        issued = int(time())
+        raw = f"{issued}:fixture".encode()
+        path = tmp_path / "review-fixture"
+        path.write_bytes(raw)
+        review_proofs.append(VerifiedReviewProof(issued, path, sha256(raw).digest()))
+        return host.ci
+
+    host._remote = verified
+    WindowsRollout.guard(host, candidate)
 
 
 def test_forward_cutover_requires_enrolled_recovery():
@@ -480,6 +509,7 @@ def test_interrupted_backup_cannot_stop_healthy_service_on_recovery(tmp_path):
     try:
         candidate = release(change())
         host = _journal_host(app, candidate)
+        _prepare_journal(host, candidate, tmp_path)
         WindowsRollout.enter(host, candidate)
         assert WindowsRollout.recovery_guard(host, candidate) == ("closed", "original")
         WindowsRollout.record(host, candidate, "backup_verified", {"sha256": "7" * 64})
@@ -658,6 +688,7 @@ def test_replay_binds_current_owner_and_holds_window_on_last_read(tmp_path, verd
     try:
         candidate = release(change())
         host = _journal_host(app, candidate)
+        _prepare_journal(host, candidate, tmp_path)
         WindowsRollout.enter(host, candidate)
 
         def step(phase, **data):
@@ -736,6 +767,7 @@ def test_revocation_never_grants_forward_authority_and_settles_owned_cutover(tmp
         candidate = release(change())
         journal = _journal_host(app, candidate)
         host = Host()
+        _prepare_journal(journal, candidate, tmp_path)
         WindowsRollout.enter(journal, candidate)
         host.active = candidate
         steps = [

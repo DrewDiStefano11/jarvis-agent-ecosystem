@@ -41,6 +41,34 @@ def configure_observation(
     return profile
 
 
+def configure_status_observation(app, client) -> ReadOnlyObservationProfile:
+    """Install a credential-free caller for the separate status process."""
+    from app.github_publication.status_channel import StatusClient
+    from app.github_publication.validation_consumer import require_guard
+
+    remote = getattr(app.state, "remote_control_service", None)
+    if remote is None or type(client) is not StatusClient:
+        fail("GITHUB_OBSERVATION_OPERATOR_UNCONFIGURED", 503)
+
+    def current():
+        if (
+            getattr(app.state, "github_observation_profile", None) is not profile
+            or getattr(app.state, "remote_control_service", None) is not remote
+        ):
+            fail("NATIVE_PUBLICATION_OBSERVATION_PROFILE_CHANGED")
+        require_guard(client.channel_guard, "GITHUB_OBSERVER_HELD")
+
+    profile = ReadOnlyObservationProfile(
+        target=client.target,
+        publisher_ids=client.scope.publisher_ids,
+        broker=client,
+        configuration_guard=current,
+    )
+    require_guard(client.channel_guard, "GITHUB_OBSERVER_HELD")
+    app.state.github_observation_profile = profile
+    return profile
+
+
 def observation_profile(app) -> ReadOnlyObservationProfile | PublicationService | None:
     profile = getattr(app.state, "github_observation_profile", None)
     if profile is not None:

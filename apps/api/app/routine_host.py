@@ -149,7 +149,9 @@ def _release(session, event_session, active):
     return DraftReference(data["policy_id"], data["workspace_id"], data["operation_id"])
 
 
-def rollout_once(app, scope, config, pins, *, installation_guard, settlement_guard):
+def rollout_once(
+    app, scope, config, pins, *, installation_guard, settlement_guard, status_client=None
+):
     """Run under the limited registered service owner with a read-only GitHub identity."""
     host = _installed(app, scope, installation_guard)
     require(
@@ -163,4 +165,6 @@ def rollout_once(app, scope, config, pins, *, installation_guard, settlement_gua
     if ref is None and active is None:
         return None
     require_guard(settlement_guard, "ROUTINE_SETTLEMENT_REQUIRED")
-    return WindowsRollout(host, config, pins, ref, settlement_guard=settlement_guard).advance()
+    return WindowsRollout(
+        host, config, pins, ref, settlement_guard=settlement_guard, status_client=status_client
+    ).advance()

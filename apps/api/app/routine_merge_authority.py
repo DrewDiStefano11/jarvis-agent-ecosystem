@@ -1,6 +1,7 @@
 """Installed-only authorities for a protected, destination-restricted GitHub merge."""
 
 import json
+import math
 import re
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
@@ -64,7 +65,7 @@ class WitnessedDenial(Contract):
 class AppRegistration(Contract):
     """Non-secret enrollment. It never represents an approval or integration grant."""
 
-    role: Literal["integrator", "governance", "reviewer", "publisher"]
+    role: Literal["integrator", "governance", "reviewer", "publisher", "observer"]
     app_id: PositiveID
     installation_id: PositiveID
     bot_id: PositiveID
@@ -82,8 +83,10 @@ class AppRegistration(Contract):
             permissions["checks"] = "write"
         if self.role == "reviewer":
             permissions.update(pull_requests="write", statuses="read")
-        if self.role in {"governance", "integrator"}:
+        if self.role in {"governance", "integrator", "observer"}:
             permissions["actions"] = "read"
+        if self.role == "observer":
+            permissions.update(checks="read", statuses="read")
         return permissions
 
 
@@ -1546,6 +1549,7 @@ class InstallationCredential:
         check_pins=None,
         review_pins=None,
         publisher_pins=None,
+        installed_at=None,
         guard=None,
     ):
         self._secret = secret
@@ -1554,6 +1558,7 @@ class InstallationCredential:
         self._check_pins = check_pins
         self._review_pins = review_pins
         self._publisher_pins = publisher_pins
+        self._installed_at = installed_at
         self._guard = guard
 
     def require_check(self, target, app_id, name):
@@ -1593,11 +1598,14 @@ class InstallationCredential:
             and pins.context == REVIEW_CHECK
             and self._target == target
             and self._check_pins is None
+            and type(self._installed_at) is int
+            and self._installed_at > 0
             and callable(self._guard),
             "ROUTINE_APP_INSTALLATION_CHANGED",
         )
         pins.verify(target)
         self.resolve()
+        return self._installed_at
 
     def require_open(self, token):
         _require(
@@ -1638,8 +1646,10 @@ def installation_credential(
     guard,
     merge=False,
     review=False,
+    proof_only=False,
     observation=False,
     before_issue=None,
+    readback=None,
 ):
     """Mint a selected-repo token for one pass or one merge, and revoke on exit."""
     from app.github_publication.publisher_app import PublisherApp
@@ -1656,13 +1666,23 @@ def installation_credential(
         _require(not (merge or review) and pins.repository_id == target.repository_id)
     _require(type(review) is bool and (not review or producer and pins.context == REVIEW_CHECK))
     _require(
+        type(proof_only) is bool and (not proof_only or review), "ROUTINE_APP_INSTALLATION_CHANGED"
+    )
+    _require(
         type(signing_key) is AppAssertionProvider and signing_key.app_id == pins.app_id,
         "ROUTINE_APP_INSTALLATION_CHANGED",
     )
-    if observation:
+    if readback is not None:
+        from app.github_publication.observer_app import ReadbackPass
+
+        _require(observation and type(readback) is ReadbackPass, "ROUTINE_APP_INSTALLATION_CHANGED")
+        purpose, read_permissions = readback.authority(target, pins)
+    elif observation:
         purpose = "observation"
     elif publisher:
         purpose = "publication"
+    elif proof_only:
+        purpose = "review-proof"
     elif producer:
         purpose = (
             "review"
@@ -1705,15 +1725,26 @@ def installation_credential(
                 and installation["suspended_at"] is None,
                 "ROUTINE_APP_INSTALLATION_CHANGED",
             )
+            installed_at = None
+            if review:
+                created_at = installation["created_at"]
+                _require(type(created_at) is str, "ROUTINE_APP_INSTALLATION_CHANGED")
+                installed_at = math.ceil(_github_time(created_at).timestamp())
+                _require(
+                    0 < installed_at <= datetime.now(UTC).timestamp(),
+                    "ROUTINE_APP_INSTALLATION_CHANGED",
+                )
             if observation:
                 role = pins.role
-                permissions = {"contents": "read"}
+                permissions = {"contents": "read"} if readback is None else read_permissions
             elif publisher:
                 role = "publisher"
                 permissions = {"contents": "write", "pull_requests": "write"}
             elif producer:
                 role = "reviewer" if pins.context == REVIEW_CHECK else "governance"
-                permissions = pins.permissions(review=review)
+                permissions = (
+                    {"contents": "read"} if proof_only else pins.permissions(review=review)
+                )
             else:
                 role = "integrator"
                 permissions = (
@@ -1821,6 +1852,7 @@ def installation_credential(
                 publisher_pins=pins if publisher else None,
                 check_pins=pins if producer and not review else None,
                 review_pins=pins if review else None,
+                installed_at=installed_at,
                 # Even read-only requests after issuance require a current
                 # installation. Effect-specific checks remain separate.
                 guard=guard,
