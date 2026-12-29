@@ -11,6 +11,7 @@ from app.core.errors import DomainError
 from app.db.models import IdempotencyRecordRow, SystemStateRow
 from app.models.improvement_backlog import SelectImprovementRequest
 from app.models.improvement_schedule import (
+    ImprovementAdmissionCapacity,
     ImprovementScheduleCapture,
     ImprovementSchedulePolicy,
     ImprovementScheduleRefill,
@@ -138,23 +139,35 @@ class ImprovementScheduler:
                 409,
             )
         if admission:
-            draft_limit = self.policy.maximum_review_pending_drafts
-            if draft_limit:
-                count, pending = self.backlog.backlog.draft_aware_capacity(session)
-                if pending >= draft_limit:
-                    raise DomainError(
-                        "IMPROVEMENT_SCHEDULE_DRAFT_CAPACITY_BUSY",
-                        "The review-pending native draft limit is reached.",
-                        409,
-                    )
-            else:
-                count, _ = self.backlog.backlog.active_scopes_in_session(session)
-            if count >= self.policy.maximum_active_tasks:
+            capacity = self.admission_capacity(session)
+            if capacity.blocker == "draft_limit":
+                raise DomainError(
+                    "IMPROVEMENT_SCHEDULE_DRAFT_CAPACITY_BUSY",
+                    "The review-pending native draft limit is reached.",
+                    409,
+                )
+            if capacity.blocker == "work_limit":
                 raise DomainError(
                     "IMPROVEMENT_SCHEDULE_WORK_ACTIVE",
                     "The configured active improvement task limit is reached.",
                     409,
                 )
+
+    def admission_capacity(self, session):
+        draft_limit = self.policy.maximum_review_pending_drafts
+        if draft_limit:
+            count, pending = self.backlog.backlog.draft_aware_capacity(session)
+        else:
+            count, _ = self.backlog.backlog.active_scopes_in_session(session)
+            pending = None
+        blocker = None
+        if pending is not None and pending >= draft_limit:
+            blocker = "draft_limit"
+        elif count >= self.policy.maximum_active_tasks:
+            blocker = "work_limit"
+        return ImprovementAdmissionCapacity(
+            work_slots_used=count, drafts_pending_review=pending, blocker=blocker
+        )
 
     def _check(self, expected, **kwargs):
         with self.sessions() as session:
@@ -539,6 +552,11 @@ class ImprovementScheduler:
         expected = policy_digest(self.policy)
         capture, completed, refills, pending_refill = None, None, (), None
         with self.sessions() as session:
+            capacity = (
+                self.admission_capacity(session)
+                if self.policy.enabled and self.policy.auto_admit
+                else None
+            )
             row = session.scalar(
                 select(ImprovementRecordRow)
                 .where(
@@ -577,6 +595,7 @@ class ImprovementScheduler:
             maximum_review_pending_drafts=self.policy.maximum_review_pending_drafts,
             refills=refills,
             pending_refill=pending_refill,
+            admission_capacity=capacity,
         )
 
     def records(self):

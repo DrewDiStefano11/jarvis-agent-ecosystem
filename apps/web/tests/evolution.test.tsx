@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Evolution } from '../src/pages/Evolution'
 import * as selfImprovementModule from '../src/state/useSelfImprovementState'
 import { useAppStore } from '../src/state/AppStore'
@@ -8,7 +8,42 @@ import { useAppStore } from '../src/state/AppStore'
 vi.mock('../src/state/AppStore', () => ({ useAppStore: vi.fn() }))
 
 describe('Evolution trajectory workspace', () => {
-  afterEach(() => vi.restoreAllMocks())
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ data: [] }) }))
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+  it('clears evidence on identity switches and ignores late scheduler responses', async () => {
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const started = vi.fn()
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init: RequestInit) => {
+      const actor = new Headers(init.headers).get('X-Jarvis-Actor-Id')
+      if (path.endsWith('/schedule') && actor === 'old') {
+        started()
+        await pending
+      }
+      if (actor === 'new' && path.includes('/backlog')) throw new Error('Access denied')
+      const data = path.endsWith('/schedule') ? { capture_id: actor } : []
+      return { ok: true, json: async () => ({ data }) }
+    }))
+    const { result, rerender } = renderHook(
+      (actor: string) => selfImprovementModule.useSelfImprovementState(actor),
+      { initialProps: 'old' },
+    )
+    await waitFor(() => expect(started).toHaveBeenCalled())
+    rerender('new')
+    await waitFor(() => expect(result.current.schedule?.capture_id).toBe('new'))
+    await act(async () => { release(); await pending })
+    expect(result.current.schedule?.capture_id).toBe('new')
+    expect(result.current.available).toEqual({ backlog: false, candidates: true })
+    rerender('')
+    expect(result.current.schedule).toBeNull()
+    expect(result.current.authorized).toBe(false)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+  })
   it('renders capability trajectory, switches filters, inspects proposed horizon, and opens native task', () => {
     const selectTask = vi.fn()
     vi.mocked(useAppStore).mockReturnValue({
@@ -48,8 +83,8 @@ describe('Evolution trajectory workspace', () => {
     expect(screen.getByText('Proposed · Not Yet Built')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('tab', { name: /ROUTING/i }))
-    expect(screen.getByText(/35% mature/i)).toBeInTheDocument()
-    expect(screen.getByText(/Derived from worker & inference metrics/i)).toBeInTheDocument()
+    expect(screen.getByText(/No rate reported · Showcase snapshot/i)).toBeInTheDocument()
+    expect(screen.getByText('Demonstration records')).toBeInTheDocument()
     fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
     expect(screen.getByText(/Admitted backlog/i)).toBeInTheDocument()
   })
@@ -140,7 +175,7 @@ describe('Evolution trajectory workspace', () => {
 
     expect(screen.queryByText(/PR #19[89]/)).not.toBeInTheDocument()
     expect(screen.queryByText('Confirmed Verified')).not.toBeInTheDocument()
-    expect(screen.getByText('0 completed records · 0 active · $0.00')).toBeInTheDocument()
+    expect(screen.getByText('0 completed records · 0 active')).toBeInTheDocument()
   })
 
   it.each([
@@ -154,7 +189,28 @@ describe('Evolution trajectory workspace', () => {
         loading: false,
         error: null,
         authorized: true,
-        baselines: [],
+        baselines: [
+          {
+            baseline: {
+              id: 'unrelated', created_at: '2026-12-24T00:00:00Z', repo_sha: 'new',
+              observations: [], missing_metrics: [], sources: [{ repo_sha: 'new', complete: true }],
+            },
+            weaknesses: [], proposals: [],
+          },
+          {
+            baseline: {
+              id: 'base-1', created_at: '2026-12-23T00:00:00Z', repo_sha: 'observed',
+              observations: [], missing_metrics: [], sources: [{ repo_sha: 'unknown', complete: false }],
+            },
+            weaknesses: [],
+            proposals: [{
+              id: 'p', baseline_id: 'base-1', weakness_id: 'w', category: 'test_coverage',
+              target_subsystem: 'runtime', change_description: 'Gather coverage data',
+              expected_effect: 'Improve measurement', risk: 'medium', priority: 'high',
+              status: 'needs_evidence', experiment: null,
+            }],
+          },
+        ],
         backlog: [],
         candidates: [],
         schedule: {
@@ -162,6 +218,9 @@ describe('Evolution trajectory workspace', () => {
           auto_admit: true,
           queue_planning: true,
           interval_seconds: 300,
+          maximum_active_tasks: 2,
+          maximum_review_pending_drafts: 1,
+          admission_capacity: { work_slots_used: 0, drafts_pending_review: 1, blocker: 'draft_limit' },
           refills,
           result: {
             capture_id: 'cap-1',
@@ -184,12 +243,19 @@ describe('Evolution trajectory workspace', () => {
 
       expect(screen.queryByText(/PR #198 Verified Baseline Kernel/i)).not.toBeInTheDocument()
       expect(screen.queryByText(/PR #198 → PR #199 Active/i)).not.toBeInTheDocument()
-      expect(screen.getByText('0 completed records · 0 active · $0.00')).toBeInTheDocument()
+      expect(screen.getByText('0 completed records · 0 active')).toBeInTheDocument()
       expect(screen.queryByText('Scheduler blocked')).not.toBeInTheDocument()
+      expect(screen.getByText('0 of 2 work slots occupied')).toBeInTheDocument()
+      expect(screen.getByText('1 of 1 draft review slots occupied')).toBeInTheDocument()
+      expect(screen.getByText(/Draft review limit reached/)).toBeInTheDocument()
 
       fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
       expect(screen.getByText('blocked')).toBeInTheDocument()
       expect(screen.getByText('Initial schedule outcome')).toBeInTheDocument()
+      expect(screen.getByText('1 awaiting evidence · 0 proposed experiments')).toBeInTheDocument()
+      expect(screen.getByText(/source revision is unknown/i)).toBeInTheDocument()
+      expect(screen.getByText(/1 outside standing priority or risk limits/i)).toBeInTheDocument()
+      expect(screen.getByText(/Exact paths and independent review/i)).toBeInTheDocument()
       expect(screen.getByText(/initial cycle reported a planning or admission blocker/i)).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       if (refills.some(refill => refill.selection.entry)) {

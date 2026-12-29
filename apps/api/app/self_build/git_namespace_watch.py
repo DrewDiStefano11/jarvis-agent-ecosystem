@@ -15,7 +15,7 @@ def changed():
 
 
 @contextmanager
-def namespace_watch(path):
+def namespace_watch(path, *, include_writes=False):
     if os.name != "nt":
         yield lambda: None
         return
@@ -86,10 +86,11 @@ def namespace_watch(path):
         if not event:
             raise OSError(ctypes.get_last_error(), "Metadata watch event unavailable")
         pending.hEvent = event
-        # Observe file/directory names. Existing files are separately deny-write pinned;
-        # attribute/access notifications can be delayed by ordinary read handles.
+        # Git already deny-write pins existing files. Measured startup also watches
+        # attributes, size, last write, creation and ACLs. Neither watches read access.
+        flags = 0x15F if include_writes else 0x3
         if not read(
-            handle, buffer, ctypes.sizeof(buffer), True, 0x3, None, ctypes.byref(pending), None
+            handle, buffer, ctypes.sizeof(buffer), True, flags, None, ctypes.byref(pending), None
         ):
             raise OSError(ctypes.get_last_error(), "Cannot arm metadata namespace watch")
         armed = True

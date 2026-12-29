@@ -311,6 +311,7 @@ export function System() {
       {Boolean(system?.staleWorkerCount) && <p role="alert">{system?.staleWorkerCount} active worker heartbeat{system?.staleWorkerCount === 1 ? ' is' : 's are'} stale.</p>}
       {system && (!system.databaseHealthy || !system.schemaCurrent) && <p role="alert">Database connectivity or schema needs attention. Inspect the technical details and existing runtime diagnostics.</p>}
       {worker?.enabled && worker.status === 'degraded' && <p role="alert">Local execution is degraded. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Inspect worker and provider readiness in Planning.'}</p>}
+      {worker?.enabled && worker.status === 'unavailable' && <p role="alert">Worker unavailable. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Check the worker heartbeat in Runtime.'}</p>}
       {worker?.enabled === false && <p>Autonomous worker execution is disabled ({worker.reasonCode?.replaceAll('_', ' ') ?? 'enable worker execution to process queued runs'}).</p>}
     </section>
     {message && <p className="system-command-message" role="status">{message}</p>}
@@ -594,7 +595,7 @@ export function System() {
             <HealthRow label="Window start" value={date(inference?.windowStartedAt)}/>
             <HealthRow label="Observed" value={date(inference?.observedAt)}/>
           </dl></section>
-          <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider. Registration is not live model availability.</p><dl>
+          <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider. Role qualification and current capacity require separate checks.</p><dl>
             <HealthRow label="Worker" value={worker?.status ?? unknown} tone={worker?.enabled && worker.status === 'degraded' ? 'warning' : 'muted'}/>
             <HealthRow label="Provider" value={worker ? worker.providerReady ? 'Configured' : 'Not configured' : unknown} tone="muted"/>
             <HealthRow label="Mode" value={worker?.modelExecutionMode?.replaceAll('_', ' ') ?? unknown}/>

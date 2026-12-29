@@ -66,17 +66,13 @@ def execute(service, actor, workspace_id, request, validation_gate):
     def history_reader():
         return journal.history(actor, workspace_id, request.command_id)
 
-    def authority():
+    def authority(*, pinned_source=None):
         require_validation(validation_gate, actor, workspace_id, request)
-        with service.repository.sessions() as session:
+        with service.repository.leases._write() as session:
             row, current_attempt, current_policy, current_creation, current_nonce = (
                 service.preparation.live(actor, workspace_id, session, request=request)
             )
-            service.permission(actor, row, session)
-            journal.approval(actor, row, record.plan, request, session)
-            service.preparation.inspection_approval(
-                actor, row, record.plan.preparation.plan.inspection_plan, request, session
-            )
+            _, _, recheck = journal.effect_authority(actor, row, record.plan, request, session)
             if (current_attempt, current_policy, current_creation, current_nonce) != (
                 attempt,
                 policy,
@@ -84,8 +80,11 @@ def execute(service, actor, workspace_id, request, validation_gate):
                 nonce,
             ):
                 refuse("GIT_COMMIT_EXECUTION_OWNER_CHANGED")
-        if history_reader().current != record:
-            refuse("GIT_COMMIT_EXECUTION_PROGRESS_CONFLICT")
+            if history_reader().current != record:
+                refuse("GIT_COMMIT_EXECUTION_PROGRESS_CONFLICT")
+            if pinned_source is not None:
+                pinned_source(check_authority=False)
+            recheck()
 
     authority()
     checked = [float("-inf")]
@@ -104,8 +103,7 @@ def execute(service, actor, workspace_id, request, validation_gate):
             if current != record:
                 refuse("GIT_COMMIT_EXECUTION_PROGRESS_CONFLICT")
             source_guard(check_authority=False)
-            authority()
-            source_guard(check_authority=False)
+            authority(pinned_source=source_guard)
 
         process = NativeCommitProcess(service.preparation.git.tool(), guard)
 

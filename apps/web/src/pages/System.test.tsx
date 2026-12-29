@@ -117,6 +117,16 @@ it('does not invent a development task count when admission measurements are una
   expect(within(panel).queryByText('0 / 1')).not.toBeInTheDocument()
 })
 
+it('reports unavailable execution and distinguishes provider configuration from capacity', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'degraded', simulator: { state: 'idle' }, autonomousWorker: { enabled: true, status: 'unavailable', providerReady: true, reasonCode: 'missing_worker_heartbeat' } },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByText(/Worker unavailable. missing worker heartbeat/i)).toBeVisible()
+  expect(screen.getByText(/Role qualification and current capacity require separate checks/i)).toBeInTheDocument()
+})
+
 it('reports disabled autonomous worker execution in system attention instead of hiding the blocker', () => {
   vi.mocked(useAppStore).mockReturnValue({
     system: {

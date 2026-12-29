@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import socket
 import ssl
+import struct
 import subprocess
+import sys
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -207,6 +210,120 @@ def test_two_listeners_share_one_lifespan_and_failure_stops_both():
         asyncio.run(_serve_shared(app, servers))
     assert events == ["start", "listener stopped", "stop"]
     assert all(server.should_exit for server in servers)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows IOCP listener")
+@pytest.mark.parametrize("tls", [False, True])
+def test_api_loop_survives_queued_disconnect_and_keeps_subprocess_support(tls_files, tls):
+    from app.runtime_supervisor import api_child
+
+    server_context = client_context = None
+    if tls:
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(*tls_files)
+        client_context = ssl.create_default_context(cafile=str(tls_files[0]))
+
+    class Echo(asyncio.Protocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def data_received(self, data):
+            self.transport.write(data)
+            self.transport.close()
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, asyncio.ProactorEventLoop)
+        errors = []
+        loop.set_exception_handler(lambda _, context: errors.append(context["message"]))
+        server = await loop.create_server(Echo, "127.0.0.1", 0, ssl=server_context)
+        address = server.sockets[0].getsockname()
+
+        async def probe():
+            async with asyncio.timeout(3):
+                reader, writer = await asyncio.open_connection(*address, ssl=client_context)
+                try:
+                    writer.write(b"ok")
+                    await writer.drain()
+                    assert await reader.readexactly(2) == b"ok"
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+        async with server:
+            await probe()
+            for _ in range(3):
+                # Occupy the outstanding accept and reset a second client before
+                # yielding. Its failed AcceptEx must not close the listening socket.
+                with (
+                    socket.create_connection(address, timeout=2),
+                    socket.create_connection(address, timeout=2) as peer,
+                ):
+                    peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
+                await probe()
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-I", "-c", "print(42)", stdout=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await asyncio.wait_for(child.communicate(), timeout=10)
+            assert child.returncode == 0 and stdout.strip() == b"42"
+        await server.wait_closed()
+        assert "Accept failed on a socket" not in errors
+        assert "Task exception was never retrieved" not in errors
+
+    api_child._run_api(exercise())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows IOCP listener")
+@pytest.mark.parametrize("condition", ["other_error", "closed", "cancelled"])
+def test_api_accept_propagates_other_failures_and_closes_pending_client(monkeypatch, condition):
+    from app.runtime_supervisor import api_child
+
+    class Accept:
+        def AcceptEx(self, listener, client):
+            assert (listener, client) == (10, 11)
+
+    calls = []
+    error = OSError("fixture")
+    error.winerror = 64 if condition == "closed" else 10022
+    started = asyncio.Event()
+
+    async def complete(*args):
+        calls.append("accept")
+        started.set()
+        if condition == "cancelled":
+            await asyncio.Future()
+        raise error
+
+    listener = SimpleNamespace(
+        family=socket.AF_INET,
+        fileno=lambda: -1 if condition == "closed" and calls else 10,
+    )
+    client = SimpleNamespace(fileno=lambda: 11, close=lambda: calls.append("close"))
+    proactor = SimpleNamespace(
+        _register_with_iocp=lambda _: None,
+        _get_accept_socket=lambda _: client,
+        _register=complete,
+    )
+    monkeypatch.setattr(
+        api_child,
+        "_overlapped",
+        SimpleNamespace(Overlapped=lambda _: Accept(), ERROR_NETNAME_DELETED=64),
+    )
+
+    async def exercise():
+        work = asyncio.create_task(api_child._ApiProactor._accept_client(proactor, listener))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if condition == "cancelled":
+            work.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+        else:
+            with pytest.raises(OSError) as failed:
+                await asyncio.wait_for(work, timeout=2)
+            assert failed.value is error
+
+    asyncio.run(exercise())
+    assert calls == ["accept", "close"]
 
 
 def test_gateway_cannot_gain_local_authority_from_http_headers():

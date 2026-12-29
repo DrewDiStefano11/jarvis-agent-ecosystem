@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
 
 export interface SelfImprovementProposal {
@@ -12,6 +12,7 @@ export interface SelfImprovementProposal {
   risk: 'low' | 'medium' | 'high'
   priority: 'critical' | 'high' | 'medium' | 'low'
   status: string
+  experiment?: object | null
 }
 
 export interface SelfImprovementWeakness {
@@ -30,6 +31,7 @@ export interface SelfImprovementAnalysis {
     id: string
     created_at: string
     repo_sha: string
+    sources?: ReadonlyArray<{ repo_sha: string; complete: boolean }>
     observations: Array<{ id: string; metric: string; actual: number | null; expected: number | null; measured: boolean; category: string }>
     missing_metrics: string[]
   }
@@ -68,6 +70,14 @@ export interface ImprovementScheduleStatus {
   capture_id?: string | null
   window_end?: string | null
   refills?: ReadonlyArray<{ selection: { entry: { task_id: string } | null } }>
+  maximum_active_tasks?: number
+  maximum_review_pending_drafts?: number
+  pending_refill?: { ordinal: number } | null
+  admission_capacity?: {
+    work_slots_used: number
+    drafts_pending_review: number | null
+    blocker: 'work_limit' | 'draft_limit' | null
+  } | null
   result?: {
     capture_id: string
     baseline_id: string
@@ -80,6 +90,7 @@ export interface SelfImprovementState {
   loading: boolean
   error: string | null
   authorized: boolean
+  available?: { backlog: boolean; candidates: boolean }
   baselines: SelfImprovementAnalysis[]
   backlog: ImprovementBacklogItem[]
   candidates: ImprovementCandidate[]
@@ -90,21 +101,25 @@ export interface SelfImprovementState {
 export function useSelfImprovementState(actorId?: string): SelfImprovementState {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [authorized, setAuthorized] = useState(false)
+  const sequence = useRef(0)
+  const [owner, setOwner] = useState<string>()
+  const [available, setAvailable] = useState({ backlog: false, candidates: false })
   const [baselines, setBaselines] = useState<SelfImprovementAnalysis[]>([])
   const [backlog, setBacklog] = useState<ImprovementBacklogItem[]>([])
   const [candidates, setCandidates] = useState<ImprovementCandidate[]>([])
   const [schedule, setSchedule] = useState<ImprovementScheduleStatus | null>(null)
 
   const refresh = useCallback(async () => {
+    const generation = ++sequence.current
     setLoading(true)
     setError(null)
     try {
       const nextBaselines = await request<SelfImprovementAnalysis[]>('/api/self-improvement/baselines?limit=10')
+      if (generation !== sequence.current) return
       setBaselines(Array.isArray(nextBaselines) ? nextBaselines : [])
 
       if (!actorId) {
-        setAuthorized(false)
+        setOwner(undefined)
         setBacklog([])
         setCandidates([])
         setSchedule(null)
@@ -118,28 +133,41 @@ export function useSelfImprovementState(actorId?: string): SelfImprovementState 
         request<ImprovementScheduleStatus>('/api/self-improvement/schedule', { headers }),
       ])
 
-      const anySuccess =
-        backlogRes.status === 'fulfilled' ||
-        candidatesRes.status === 'fulfilled' ||
-        scheduleRes.status === 'fulfilled'
-      setAuthorized(anySuccess)
+      if (generation !== sequence.current) return
+      setOwner(actorId)
+      setAvailable({
+        backlog: backlogRes.status === 'fulfilled' && Array.isArray(backlogRes.value),
+        candidates: candidatesRes.status === 'fulfilled' && Array.isArray(candidatesRes.value),
+      })
       setBacklog(backlogRes.status === 'fulfilled' && Array.isArray(backlogRes.value) ? backlogRes.value : [])
       setCandidates(candidatesRes.status === 'fulfilled' && Array.isArray(candidatesRes.value) ? candidatesRes.value : [])
       setSchedule(scheduleRes.status === 'fulfilled' ? scheduleRes.value : null)
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Self-improvement records unavailable')
+    } catch {
+      if (generation !== sequence.current) return
+      setOwner(undefined)
+      setBaselines([])
+      setError('Self-improvement records unavailable')
     } finally {
-      setLoading(false)
+      if (generation === sequence.current) setLoading(false)
     }
   }, [actorId])
 
+  const invalidate = useCallback(() => { sequence.current++ }, [])
   useEffect(() => {
     let active = true
     Promise.resolve().then(() => {
       if (active) void refresh()
     })
-    return () => { active = false }
-  }, [refresh])
+    return () => { active = false; invalidate() }
+  }, [refresh, invalidate])
 
-  return { loading, error, authorized, baselines, backlog, candidates, schedule, refresh }
+  const current = Boolean(actorId && owner === actorId)
+  return {
+    loading, error, baselines, refresh,
+    authorized: current && (available.backlog || available.candidates || schedule !== null),
+    available: current ? available : { backlog: false, candidates: false },
+    backlog: current ? backlog : [],
+    candidates: current ? candidates : [],
+    schedule: current ? schedule : null,
+  }
 }

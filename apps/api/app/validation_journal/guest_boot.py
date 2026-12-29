@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.event import listen
 
 from app.db.models import AuditEventRow
 from app.models.development_validation import Contract, Digest
@@ -13,7 +14,7 @@ from app.models.validation_execution import Identifier
 from app.validation_journal.containment import OwnedVmContainmentService
 from app.validation_journal.guest_command import _native_deadline
 from app.validation_journal.guest_interlock import SETTLEMENT_SECONDS, STOP_RESERVE_SECONDS
-from app.validation_journal.native_delivery import NativeDeliveryJournal
+from app.validation_journal.native_delivery import NativeDeliveryJournal, pinned_delivery
 from app.validation_journal.service import fail
 
 
@@ -72,6 +73,10 @@ class GuestBootFence:
         self.enrollment, self.activation = enrollment_id, activation_digest
         self.guard = authority_check
 
+    def with_source(self, operation):
+        return self.delivery.with_source(operation)
+
+    @pinned_delivery
     def _check(self, intent, capsule, existing, *, recover_attachment=False):
         self.guard()
         delivery = self.delivery
@@ -129,6 +134,14 @@ class GuestBootFence:
             claims = self._claims(session, snapshot.intent.owner.task_id)
             seen = [previous for previous in claims if self._same_effect(previous, claim)]
             self.guard()
+
+            def require_time(transaction):
+                transaction.flush()
+                if datetime.now(UTC) >= deadline:
+                    refuse()
+
+            require_time(session)
+            listen(session, "before_commit", require_time, once=True)
             if existing is None:
                 if seen or len(claims) >= 512:
                     refuse()
@@ -170,6 +183,7 @@ class GuestBootFence:
             or previous.command_run_id == claim.command_run_id
         )
 
+    @pinned_delivery
     def recover_measurement(self, intent, *, allow_started_successor=False):
         """Reopen the measurement bound to the original persisted boot claim."""
         self.guard()
@@ -221,6 +235,8 @@ class GuestBootFence:
             refuse()
         self._check(intent, capsule, claim)
         self.guard()
+        if datetime.now(UTC) >= claim.deadline:
+            refuse()
 
     @contextmanager
     def running_gate(
@@ -354,6 +370,7 @@ class GuestBootFence:
         ):
             refuse()
 
+    @pinned_delivery
     def measured(self, intent, claim, *, allow_next_intent=False, allow_started_successor=False):
         journal = self.delivery
         service = journal.service

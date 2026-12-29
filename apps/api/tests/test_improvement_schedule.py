@@ -796,6 +796,10 @@ async def test_settled_draft_retains_scope_and_obeys_separate_review_capacity(
         total, scopes = backlog.active_scopes_in_session(session)
         assert total == len(scopes) == 1
         assert backlog.draft_aware_capacity(session) == (0, 1)
+        capacity = scheduler.admission_capacity(session)
+        assert capacity.work_slots_used == (0 if draft_limit else 1)
+        assert capacity.drafts_pending_review == (1 if draft_limit else None)
+        assert capacity.blocker == {0: "work_limit", 1: "draft_limit", 2: None}[draft_limit]
     next_result = await scheduler.tick(now + timedelta(seconds=1))
     assert (next_result.task_id != first.task_id) == (draft_limit == 2)
     assert len(backlog.entries()) == (2 if draft_limit == 2 else 1)
@@ -1006,7 +1010,23 @@ async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
         assert data["result"] == first.model_dump(mode="json")
         assert data["maximum_admissions_per_cycle"] == 2
         assert data["maximum_active_tasks"] == 1
+        assert data["admission_capacity"] == {
+            "work_slots_used": 1,
+            "drafts_pending_review": None,
+            "blocker": "work_limit",
+        }
         assert data["refills"][0]["selection"]["entry"]["task_id"] == second.task_id
+        finish_scheduled_task(app, second.task_id)
+        later = await client.get(
+            "/api/self-improvement/schedule", headers={"X-Jarvis-Actor-Id": actor.actor_id}
+        )
+        after = later.json()["data"]
+        assert after["admission_capacity"] == {
+            "work_slots_used": 0,
+            "drafts_pending_review": None,
+            "blocker": None,
+        }
+        assert after["result"] == data["result"] and after["refills"] == data["refills"]
         tasks = (await client.get("/api/tasks")).json()["data"]
         assert {first.task_id, second.task_id} <= {task["id"] for task in tasks}
     with app.state.repository.session_factory() as session:
