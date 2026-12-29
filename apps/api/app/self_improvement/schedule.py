@@ -1,7 +1,10 @@
 """Bounded advisory cycles; native idempotency and backlog own admission/recovery."""
 
+import asyncio
+from contextvars import ContextVar, copy_context
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 from sqlalchemy import exists, or_, select, text
@@ -77,6 +80,51 @@ def resources_available(directory):
     return sample_host_resources(directory).status == "available"
 
 
+_STOP: ContextVar[Event | None] = ContextVar("schedule_stop", default=None)
+
+
+def require_scheduling():
+    stopped = _STOP.get()
+    if stopped is not None and stopped.is_set():
+        raise DomainError("IMPROVEMENT_SCHEDULE_STOPPING", "Scheduling is stopping.", 409)
+
+
+async def schedule_stage(operation, /, *args, **kwargs):
+    """Run a blocking phase with its own sessions and drain it before releasing claims.
+
+    Keep broker emission, API cache updates and asynchronous provider calls on
+    their owning loop. Cancellation cannot interrupt a native thread. Notify
+    its write guards, then wait even across repeated shutdown requests.
+    """
+    stopped = Event()
+
+    def work():
+        token = _STOP.set(stopped)
+        try:
+            require_scheduling()
+            return operation(*args, **kwargs)
+        finally:
+            _STOP.reset(token)
+
+    # A separate asyncio Task can be cancelled by a global shutdown sweep
+    # even through shield, while the underlying worker is still writing.
+    pending = asyncio.get_running_loop().run_in_executor(None, copy_context().run, work)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        stopped.set()
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not pending.cancelled():
+            pending.exception()  # observe a guard refusal, retain caller cancellation
+        raise
+
+
 class ImprovementScheduler:
     def __init__(
         self, repository, broker, identity, policy, *, source_factory=None, resources=None
@@ -90,10 +138,55 @@ class ImprovementScheduler:
         )
         self.resources = resources or (lambda: False)
 
-    def authorize(self, session, expected, *, claim=None, admission=False):
+    def _current_policy(self, expected):
+        require_scheduling()
         policy = ImprovementSchedulePolicy.model_validate_json(self.policy.model_dump_json())
         if not policy.enabled or policy_digest(policy) != expected:
             raise DomainError("IMPROVEMENT_SCHEDULE_CHANGED", "Scheduled policy changed.", 409)
+        return policy
+
+    def _final_authorize(self, session, expected, claim):
+        # Recheck live authority after bounded reads under the same writer
+        # lock. Do not count this transaction's own admission a second time.
+        self._live(session, self._current_policy(expected), claim)
+
+    def authorize(self, session, expected, *, claim=None, admission=False):
+        policy = self._current_policy(expected)
+        self._live(session, policy, claim)
+        if not self.resources():
+            raise DomainError(
+                "IMPROVEMENT_SCHEDULE_RESOURCE_BUSY",
+                "Scheduled resource budget is unavailable.",
+                409,
+            )
+        require_scheduling()
+        if self.policy != policy:
+            raise DomainError("IMPROVEMENT_SCHEDULE_CHANGED", "Scheduled policy changed.", 409)
+        if admission:
+            draft_limit = self.policy.maximum_review_pending_drafts
+            if draft_limit:
+                count, pending = self.backlog.backlog.draft_aware_capacity(session)
+                if pending >= draft_limit:
+                    raise DomainError(
+                        "IMPROVEMENT_SCHEDULE_DRAFT_CAPACITY_BUSY",
+                        "The review-pending native draft limit is reached.",
+                        409,
+                    )
+            else:
+                count, _ = self.backlog.backlog.active_scopes_in_session(session)
+            if count >= self.policy.maximum_active_tasks:
+                raise DomainError(
+                    "IMPROVEMENT_SCHEDULE_WORK_ACTIVE",
+                    "The configured active improvement task limit is reached.",
+                    409,
+                )
+
+        # Resource probes and draft-capacity scans can wait well past a
+        # wall-clock grant or claim even while SQLite serializes writers.
+        self._live(session, policy, claim)
+
+    def _live(self, session, policy, claim):
+        require_scheduling()
         state = session.get(SystemStateRow, 1)
         if state is None or state.emergency_stop:
             raise DomainError("EMERGENCY_STOP_ACTIVE", "Scheduling is stopped.", 423)
@@ -125,36 +218,15 @@ class ImprovementScheduler:
                     IdempotencyRecordRow.expiration_at > datetime.now(UTC),
                 )
             )
-            if row is None:
+            if row is None or expiration <= datetime.now(UTC):
                 raise DomainError(
                     "IMPROVEMENT_SCHEDULE_LEASE_LOST",
                     "Scheduled cycle no longer owns its claim.",
                     409,
                 )
-        if not self.resources():
-            raise DomainError(
-                "IMPROVEMENT_SCHEDULE_RESOURCE_BUSY",
-                "Scheduled resource budget is unavailable.",
-                409,
-            )
-        if admission:
-            draft_limit = self.policy.maximum_review_pending_drafts
-            if draft_limit:
-                count, pending = self.backlog.backlog.draft_aware_capacity(session)
-                if pending >= draft_limit:
-                    raise DomainError(
-                        "IMPROVEMENT_SCHEDULE_DRAFT_CAPACITY_BUSY",
-                        "The review-pending native draft limit is reached.",
-                        409,
-                    )
-            else:
-                count, _ = self.backlog.backlog.active_scopes_in_session(session)
-            if count >= self.policy.maximum_active_tasks:
-                raise DomainError(
-                    "IMPROVEMENT_SCHEDULE_WORK_ACTIVE",
-                    "The configured active improvement task limit is reached.",
-                    409,
-                )
+        if self.policy != policy:
+            raise DomainError("IMPROVEMENT_SCHEDULE_CHANGED", "Scheduled policy changed.", 409)
+        require_scheduling()
 
     def _check(self, expected, **kwargs):
         with self.sessions() as session:
@@ -251,18 +323,24 @@ class ImprovementScheduler:
                 capture = ImprovementScheduleCapture.model_validate(row.payload)
         return capture
 
+    def _available_capture(self, now):
+        self.backlog.backlog.assert_supported()
+        expected = policy_digest(self.policy)
+        if not self.resources():
+            return None
+        self._check(expected)
+        return expected, self._capture(now, expected)
+
     async def tick(self, now=None):
         if not self.policy.enabled:
             return None
         now = now or datetime.now(UTC)
         if now.tzinfo is None:
             raise ValueError("schedule clock requires a timezone")
-        self.backlog.backlog.assert_supported()
-        expected = policy_digest(self.policy)
-        if not self.resources():
+        available = await schedule_stage(self._available_capture, now)
+        if available is None:
             return None
-        self._check(expected)
-        capture = self._capture(now, expected)
+        expected, capture = available
         key = "improvement-schedule-" + capture.id
         payload = {"capture_id": capture.id, "snapshot_digest": capture.snapshot_digest}
         claim = self.repository.idempotency_claim(key, COMMAND, payload)
@@ -278,7 +356,8 @@ class ImprovementScheduler:
                 def collect(self):
                     return capture.provenance, capture.observations
 
-            analysis = self.analyzer.analyze(
+            analysis = await schedule_stage(
+                self.analyzer.analyze,
                 [FrozenSource()],
                 repo_sha=self.policy.repo_sha,
                 configuration_fingerprint=self.policy.configuration_fingerprint,
@@ -288,13 +367,16 @@ class ImprovementScheduler:
             outcome, task_id = "analyzed", None
             if self.policy.auto_admit:
                 try:
-                    self._check(expected, claim=fence)
+                    await schedule_stage(self._check, expected, claim=fence)
                     selected = await self.backlog.select(
                         SimpleNamespace(actor_id=self.policy.actor_id),
                         SelectImprovementRequest(baseline_ids=(analysis.baseline.id,)),
                         capture.id,
                         additional_authorize=lambda session: scheduler.authorize(
                             session, expected, claim=fence, admission=True
+                        ),
+                        final_authorize=lambda session: self._final_authorize(
+                            session, expected, fence
                         ),
                     )
                     outcome = "selected" if selected.entry else selected.outcome
@@ -435,6 +517,23 @@ class ImprovementScheduler:
             task_id=entry.task_id if entry else None,
         )
 
+    def _refill_if_available(self, capture, original, ordinal, expected, fence):
+        with self.sessions() as session:
+            intent = self.refill_intent(session, capture, original, ordinal)
+        if intent is None:
+            value = ImprovementScheduleRefillIntent(
+                capture_id=capture.id, baseline_id=original.baseline_id, ordinal=ordinal
+            )
+            self.analyzer.repository._append(
+                digest(["schedule-refill-intent-v1", capture.id, ordinal]),
+                REFILL_INTENT,
+                capture.id,
+                value.model_dump(mode="json"),
+                authorize=lambda session: self.authorize(
+                    session, expected, claim=fence, admission=True
+                ),
+            )
+
     async def refill(self, capture, original, expected):
         if not self.policy.auto_admit or self.policy.maximum_admissions_per_cycle == 1:
             return original
@@ -461,23 +560,11 @@ class ImprovementScheduler:
         assert claim.owned and claim.lease_expires_at is not None
         fence = key, claim.lease_expires_at
         try:
-            self._check(expected, claim=fence)
+            await schedule_stage(self._check, expected, claim=fence)
             try:
-                with self.sessions() as session:
-                    intent = self.refill_intent(session, capture, original, ordinal)
-                if intent is None:
-                    value = ImprovementScheduleRefillIntent(
-                        capture_id=capture.id, baseline_id=original.baseline_id, ordinal=ordinal
-                    )
-                    self.analyzer.repository._append(
-                        digest(["schedule-refill-intent-v1", capture.id, ordinal]),
-                        REFILL_INTENT,
-                        capture.id,
-                        value.model_dump(mode="json"),
-                        authorize=lambda session: self.authorize(
-                            session, expected, claim=fence, admission=True
-                        ),
-                    )
+                await schedule_stage(
+                    self._refill_if_available, capture, original, ordinal, expected, fence
+                )
                 selection = await self.backlog.select(
                     SimpleNamespace(actor_id=self.policy.actor_id),
                     SelectImprovementRequest(baseline_ids=(original.baseline_id,)),
@@ -485,6 +572,7 @@ class ImprovementScheduler:
                     additional_authorize=lambda session: self.authorize(
                         session, expected, claim=fence, admission=True
                     ),
+                    final_authorize=lambda session: self._final_authorize(session, expected, fence),
                 )
             except DomainError as error:
                 if error.code not in CAPACITY_BLOCKERS:
@@ -503,6 +591,7 @@ class ImprovementScheduler:
                 if len(current) != len(history):
                     raise ValueError("Scheduled refill history changed")
                 self.validate_refill(session, value, capture, original, stored=False)
+                self._final_authorize(session, expected, fence)
                 session.add(
                     ImprovementRecordRow(
                         id=self.refill_id(capture.id, ordinal),

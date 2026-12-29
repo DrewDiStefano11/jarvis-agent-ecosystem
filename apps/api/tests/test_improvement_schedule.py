@@ -2043,3 +2043,466 @@ def test_planner_and_coder_execution_modes_are_independently_selectable():
     assert local_planner.queue_planning is False
     assert remote_coder.hosted_provider == "gemini"
     assert local_coder.coding_profile_pool == ()
+
+
+@pytest.mark.asyncio
+async def test_planning_page_applies_limit_after_distinct_receipts_and_handled_runs(
+    schedule_app, tmp_path
+):
+    from sqlalchemy import select
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.db.models import AgentRuntimeRunRow, TaskRow
+    from app.self_improvement.repository import ImprovementRecordRow
+    from app.self_improvement.schedule import REFILL, RESULT, policy_digest
+    from app.self_improvement.scheduled_planning import (
+        RUN_PREFIX,
+        _candidates,
+        queue_scheduled_planning,
+    )
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    _, profile_file, data = await prepare_planner_fixture(app, scheduler, policy, actor, tmp_path)
+    profile_file.write_bytes(data)
+    result = await scheduler.tick(datetime.now(UTC))
+    assert configure_task_actor(app, result.task_id, actor.stable_key) == actor.actor_id
+    await queue_scheduled_planning(app, scheduler)
+    expected = policy_digest(scheduler.policy)
+    with scheduler.sessions() as session:
+        first = session.get(TaskRow, result.task_id)
+        run = session.get(AgentRuntimeRunRow, RUN_PREFIX + first.id)
+        assert run.state == "queued"
+        # Only the local selection query sees these additional fixture rows.
+        # Roll back without dispatching synthetic work.
+        first.status = "queued"
+        receipt = session.scalar(
+            select(ImprovementRecordRow).where(
+                ImprovementRecordRow.kind == RESULT,
+                ImprovementRecordRow.payload["task_id"].as_string() == first.id,
+            )
+        )
+        assert receipt is not None
+        another = TaskRow(**{c.name: getattr(first, c.name) for c in TaskRow.__table__.columns})
+        another.id = "planning-page-next"
+        another.created_at = first.created_at + timedelta(seconds=1)
+        session.add(another)
+        for i, task in enumerate((first, another, another)):
+            session.add(
+                ImprovementRecordRow(
+                    id=str(i + 1) * 64,
+                    kind=REFILL,
+                    baseline_id=receipt.baseline_id,
+                    created_at=receipt.created_at,
+                    payload={"selection": {"entry": {"task_id": task.id}}},
+                )
+            )
+        session.flush()
+        page = _candidates(expected).order_by(TaskRow.created_at, TaskRow.id)
+        assert session.scalars(page.limit(1)).all() == [another]
+        assert session.scalars(page.limit(2)).all() == [another]
+        assert not session.scalars(_candidates("0" * 64)).all()
+        run.state = "created"
+        session.flush()
+        assert session.scalars(page.limit(2)).all() == [first, another]
+        another.status = "completed"
+        session.flush()
+        assert session.scalars(page).all() == [first]
+        session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_samples_yield_without_moving_the_broker(schedule_app, monkeypatch):
+    import asyncio
+    from threading import get_ident
+
+    app, _, scheduler, _, _, _ = schedule_app
+    owner = get_ident()
+    samples = []
+    broker_threads = []
+    emit = app.state.broker.emit
+    loop = asyncio.get_running_loop()
+
+    def sample():
+        samples.append(get_ident())
+        return True
+
+    async def publish(*args, **kwargs):
+        assert asyncio.get_running_loop() is loop
+        broker_threads.append(get_ident())
+        return await emit(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.broker, "emit", publish)
+    scheduler.resources = sample
+    now = datetime(2026, 10, 27, 12, tzinfo=UTC)
+    assert (await scheduler.tick(now)).outcome == "selected"
+    assert broker_threads == [owner]
+    # Only native task emission and final receipt touch the API's mutable
+    # repository cache. Preserve every resource sample at write boundaries.
+    assert len(samples) >= 7
+    assert samples.count(owner) <= 2
+    samples.clear()
+    assert (await scheduler.tick(now)).outcome == "selected"
+    assert samples and owner not in samples
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["capture", "analysis"])
+async def test_cancelling_blocked_schedule_drains_before_abandon(schedule_app, monkeypatch, during):
+    import asyncio
+    from threading import Event, get_ident
+
+    from sqlalchemy import select
+
+    from app.db.models import IdempotencyRecordRow
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    app, _, scheduler, _, _, _ = schedule_app
+    owner = get_ident()
+    loop = asyncio.get_running_loop()
+    reached = asyncio.Event()
+    unblock = Event()
+    exited = Event()
+    original = scheduler.analyzer.repository.save_analysis
+    in_analysis = False
+
+    def intercept(*args, **kwargs):
+        nonlocal in_analysis
+        in_analysis = True
+        return original(*args, **kwargs)
+
+    def sample():
+        if not exited.is_set() and (during == "capture" or in_analysis):
+            loop.call_soon_threadsafe(reached.set)
+            if owner == get_ident():
+                return False
+            try:
+                assert unblock.wait(10)
+            finally:
+                exited.set()
+        return True
+
+    monkeypatch.setattr(scheduler.analyzer.repository, "save_analysis", intercept)
+    scheduler.resources = sample
+    now = datetime(2026, 10, 27, 12, tzinfo=UTC)
+    pending = asyncio.create_task(scheduler.tick(now))
+    try:
+        await asyncio.wait_for(reached.wait(), 10)
+        for _ in range(2):
+            pending.cancel()
+            await asyncio.sleep(0)
+            assert not pending.done()
+    finally:
+        unblock.set()
+        await asyncio.gather(pending, return_exceptions=True)
+    assert pending.cancelled() and exited.is_set()
+    with app.state.repository.session_factory() as session:
+        assert not session.scalars(
+            select(IdempotencyRecordRow).where(IdempotencyRecordRow.response_status == 0)
+        ).all()
+        kinds = [row.kind for row in session.scalars(select(ImprovementRecordRow))]
+        assert kinds.count("analysis") == 1
+        assert "schedule_result" not in kinds
+        assert ("schedule_capture" in kinds) == (during == "analysis")
+    assert scheduler.backlog.backlog.entries() == []
+    assert (await scheduler.tick(now)).outcome == "selected"
+
+
+@pytest.mark.asyncio
+async def test_planning_denied_before_catalog_and_context(
+    schedule_app, tmp_path, monkeypatch, caplog
+):
+    from threading import get_ident
+
+    from app.self_improvement import scheduled_planning as planning
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    _, profile_path, data = await prepare_planner_fixture(app, scheduler, policy, actor, tmp_path)
+    profile_path.write_bytes(data)
+    scheduler.policy = scheduler.policy.model_copy(
+        update={
+            "planner_profile_pool": (scheduler.policy.planner_profile_sha256,),
+            "planner_profile_sha256": None,
+        }
+    )
+    app.state.settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    selected = await scheduler.tick(datetime.now(UTC))
+    assert selected.task_id
+    owner = get_ident()
+    samples = []
+
+    def sample():
+        samples.append(get_ident())
+        return True
+
+    scheduler.resources = sample
+
+    async def denied(*args):
+        pytest.fail("ranked an installed model without task permission")
+
+    monkeypatch.setattr(planning, "ranked_installed_planners", denied)
+    monkeypatch.setattr(
+        app.state.context_assembler,
+        "assemble",
+        lambda *a, **k: pytest.fail("read context without task permission"),
+    )
+    await planning.queue_scheduled_planning(app, scheduler)
+    assert "runtime_permission_denied" in caplog.text
+    assert samples and owner not in samples
+    assert (
+        app.state.agent_runtime_service.repository.load_run(planning.RUN_PREFIX + selected.task_id)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", ["improvement_schedule", "improvement_backlog", "claim"])
+@pytest.mark.parametrize("point", ["sample", "admit"])
+async def test_scheduled_admission_expiry_during_last_sample(
+    schedule_app, monkeypatch, expired, point
+):
+    from sqlalchemy import select
+
+    from app.core.errors import DomainError
+    from app.db.models import AgentPermissionAssignmentRow
+    from app.identity import service as identity
+    from app.self_improvement import schedule
+
+    app, actor, scheduler, _, _, _ = schedule_app
+    future = datetime.now(UTC) + timedelta(minutes=10)
+    if expired != "claim":
+        with scheduler.sessions.begin() as session:
+            assignment = session.scalar(
+                select(AgentPermissionAssignmentRow).where(
+                    AgentPermissionAssignmentRow.agent_id == actor.actor_id,
+                    AgentPermissionAssignmentRow.resource_id == expired,
+                )
+            )
+            assert assignment
+            assignment.expires_at = future
+    original = app.state.broker.emit
+    crossed = False
+
+    def sample():
+        nonlocal crossed
+        crossed = True
+        if expired == "claim":
+
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return future
+
+            monkeypatch.setattr(schedule, "datetime", Clock)
+        else:
+            monkeypatch.setattr(identity, "now", lambda: future)
+        return True
+
+    async def emit(*args, **kwargs):
+        scheduler.resources = sample
+        return await original(*args, **kwargs)
+
+    if point == "admit":
+        original_admit = scheduler.backlog.backlog.admit_in_session
+
+        def delayed_admit(*args, **kwargs):
+            result = original_admit(*args, **kwargs)
+            sample()
+            return result
+
+        monkeypatch.setattr(scheduler.backlog.backlog, "admit_in_session", delayed_admit)
+    else:
+        monkeypatch.setattr(app.state.broker, "emit", emit)
+    with pytest.raises(DomainError) as denied:
+        await scheduler.tick(datetime.now(UTC))
+    assert crossed
+    assert (
+        denied.value.code
+        == {
+            "claim": "IMPROVEMENT_SCHEDULE_LEASE_LOST",
+            "improvement_schedule": "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED",
+            "improvement_backlog": "IMPROVEMENT_BACKLOG_PERMISSION_DENIED",
+        }[expired]
+    )
+    assert scheduler.backlog.backlog.entries() == []
+
+
+@pytest.mark.asyncio
+async def test_refill_cancel_during_final_capacity_walk(schedule_app, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from sqlalchemy import select
+
+    from app.self_improvement.repository import ImprovementRecordRow
+    from app.self_improvement.schedule import REFILL_INTENT
+
+    app, _, scheduler, _, _ = configure_refill(schedule_app)
+    now = datetime.now(UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+    original = scheduler.backlog.backlog.active_scopes_in_session
+
+    def capacity(session):
+        value = original(session)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+        return value
+
+    monkeypatch.setattr(scheduler.backlog.backlog, "active_scopes_in_session", capacity)
+    pending = asyncio.create_task(scheduler.tick(now))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        pending.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+    assert pending.cancelled()
+    with scheduler.sessions() as session:
+        assert (
+            session.scalar(
+                select(ImprovementRecordRow).where(ImprovementRecordRow.kind == REFILL_INTENT)
+            )
+            is None
+        )
+    assert len(scheduler.backlog.backlog.entries()) == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_stage_drains_even_if_all_its_tasks_are_cancelled():
+    import asyncio
+    from contextvars import ContextVar
+    from threading import Event
+
+    from app.self_improvement.schedule import schedule_stage
+
+    loop = asyncio.get_running_loop()
+    before = asyncio.all_tasks()
+    entered = asyncio.Event()
+    release = Event()
+    finished = asyncio.Event()
+    context = ContextVar("request_marker")
+    context.set("retained")
+
+    def wait():
+        assert context.get() == "retained"
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(10)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    pending = asyncio.create_task(schedule_stage(wait))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        for task in asyncio.all_tasks() - before:
+            task.cancel()
+        done, _ = await asyncio.wait({pending}, timeout=0.05)
+        assert not done
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        await asyncio.wait_for(finished.wait(), 10)
+    assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_context_never_replays_old_team_after_reselection(
+    schedule_app, tmp_path, monkeypatch
+):
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.db.models import TaskRow
+    from app.models.domain import Task
+    from app.models.team_selection import TeamSelectionRecord
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    _, profile, data = await prepare_planner_fixture(app, scheduler, policy, actor, tmp_path)
+    profile.write_bytes(data)
+    now = datetime.now(UTC)
+    selected = await scheduler.tick(now)
+    task_id = selected.task_id
+    configure_task_actor(app, task_id, actor.stable_key)
+
+    def commit_selection(selection, status, agents):
+        with scheduler.sessions.begin() as session:
+            row = session.get(TaskRow, task_id)
+            task = Task.model_validate(row.payload)
+            task.teamSelection = TeamSelectionRecord(
+                selectionId=selection,
+                taskId=task_id,
+                status=status,
+                selectedAgentIds=agents,
+                workforceFingerprint="f" * 64,
+                createdAt=now,
+                updatedAt=now,
+            )
+            task.assignedAgentIds = agents
+            row.payload = task.model_dump(mode="json")
+
+    commit_selection("first", "completed", [actor.actor_id])
+    original = app.state.context_assembler.assemble
+
+    def reselect(*args, **kwargs):
+        assembly = original(*args, **kwargs)
+        commit_selection("second", "blocked_missing_capability", [])
+        return assembly
+
+    monkeypatch.setattr(app.state.context_assembler, "assemble", reselect)
+    await queue_scheduled_planning(app, scheduler)
+    with scheduler.sessions() as session:
+        task = Task.model_validate(session.get(TaskRow, task_id).payload)
+        assert task.teamSelection.selectionId == "second" and not task.assignedAgentIds
+    run = app.state.agent_runtime_service.repository.load_run(RUN_PREFIX + task_id)
+    assert run is None
+
+
+@pytest.mark.asyncio
+async def test_schedule_expiry_in_final_refill_validation(schedule_app, monkeypatch):
+    from sqlalchemy import select
+
+    from app.core.errors import DomainError
+    from app.self_improvement import schedule
+    from app.self_improvement.repository import ImprovementRecordRow
+
+    app, _, scheduler, _, _ = configure_refill(schedule_app)
+    now = datetime.now(UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    original = scheduler.validate_refill
+    crossed = False
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now + timedelta(minutes=10)
+
+    def delayed(*args, **kwargs):
+        nonlocal crossed
+        result = original(*args, **kwargs)
+        if kwargs.get("stored") is False:
+            crossed = True
+            monkeypatch.setattr(schedule, "datetime", Clock)
+        return result
+
+    monkeypatch.setattr(scheduler, "validate_refill", delayed)
+    with pytest.raises(DomainError) as denied:
+        await scheduler.tick(now)
+    assert crossed
+    assert denied.value.code == "IMPROVEMENT_SCHEDULE_LEASE_LOST"
+    with scheduler.sessions() as session:
+        assert (
+            session.scalar(
+                select(ImprovementRecordRow).where(ImprovementRecordRow.kind == schedule.REFILL)
+            )
+            is None
+        )
+    assert len(scheduler.backlog.backlog.entries()) == 2
+    monkeypatch.setattr(scheduler, "validate_refill", original)
+    monkeypatch.setattr(schedule, "datetime", datetime)
+    recovered = await scheduler.tick(now)
+    assert recovered.task_id and recovered.task_id != first.task_id
+    assert len(scheduler.backlog.backlog.entries()) == 2
