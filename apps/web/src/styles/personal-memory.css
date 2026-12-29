@@ -1,0 +1,65 @@
+.personal-memory {
+  display: grid;
+  gap: 1rem;
+}
+
+.personal-memory .panel {
+  padding: 1rem;
+}
+
+.personal-memory-form,
+.personal-memory-form label,
+.personal-memory-results,
+.personal-memory-results li {
+  display: grid;
+  gap: .55rem;
+}
+
+.personal-memory-filters,
+.personal-memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .75rem;
+}
+
+.personal-memory-form textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.personal-memory-form input,
+.personal-memory-form select,
+.personal-memory-form textarea {
+  min-width: 0;
+}
+
+.personal-memory-results {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.personal-memory-results li > button {
+  justify-items: start;
+  text-align: left;
+}
+
+.personal-memory-results li > button small {
+  grid-column: 1 / -1;
+}
+
+.personal-memory-results li > button {
+  display: grid;
+  gap: .25rem;
+}
+
+.personal-memory-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.personal-memory-form .personal-memory-check {
+  display: flex;
+  align-items: center;
+}
