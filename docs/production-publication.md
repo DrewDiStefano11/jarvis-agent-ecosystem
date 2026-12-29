@@ -157,6 +157,44 @@ The setting composes a separate observer. The publication APIs still require
 their trusted publication configuration and protected validation. The observer
 installs no approval, validation, push, PR modification, or hosted-CI authority.
 
+### Optional isolated status reader
+
+The stock profile above uses an enrolled credential target. Deployments that
+need a separate App can use `configure_status_observation(app, client)` with
+a trusted `StatusClient` instead. Keep one observation source per service.
+Use the optional `status_client` on `rollout_once` for a separately authorized
+release reader. The system does not infer either adapter from App IDs,
+request fields or environment credentials.
+
+Install a distinct observer with read-only Metadata, Contents, Pull requests,
+Checks, Commit statuses and Actions on the selected repository. Enrollment
+observation asks only for Contents read. For a draft, `publication-readback`
+omits Actions and checks the approved branch, owner, publisher, PR and head.
+For a main or release read, `release-readback` omits Commit statuses.
+The protected reader requires its own access to current public reviewer
+evidence for release validation. It never needs the review signing key.
+Require closure of the installation grant and fresh authorization before
+returning evidence. A live release also requires a current signed proof
+after that wait.
+
+The host supplies a dedicated authenticated local exchange. Establish
+caller and reader identities, launch measurements and the permitted subject
+before the 30-second client budget starts. Use one canonical `request_wire`
+and `reply_wire` per exchange, with `parse_request` and `parse_reply` at the
+receiving ends. The encoded limits are 1 MiB for requests and 8 MiB for
+responses, excluding any host framing. Reject extra bytes, stale or reused
+bindings, a wrong operation, caller exit, identity changes and expired
+deadlines. Recheck both peers and the independently authorized subject while
+the request is in flight. A nonce alone cannot authenticate a channel.
+
+The caller passes no URL, SQL, path, key or token. The reader accepts only
+the fixed draft, main or release query. Only the authorized database owner
+records local evidence. A failed or uncertain exchange cannot authorize an
+effect or a resend. Keep the enrollment probe separate from ongoing status
+readback and from privileged settings observation. Verify the actual OS
+identities, live endpoint permissions and revocation on an approved fixture
+before relying on this mode.
+
 ### Publication evidence
 
 One explicit observation request uses the existing bounded read-only collector
