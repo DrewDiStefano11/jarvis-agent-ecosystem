@@ -23,14 +23,15 @@ export function HostedChatChoice({ actorId, message, send }: Props) {
     setChecking(true)
     setNotice('')
     try {
-      const { provider, model } = await request<Pick<HostedChoice, 'provider' | 'model'>>(
+      const { integration, provider, model } = await request<Omit<HostedChoice, 'actorId'>>(
         '/api/conversations/qualified-route',
         { cache: 'no-store', redirect: 'error', headers: { 'X-Jarvis-Actor-Id': actorId } },
       )
-      if (typeof provider !== 'string' || typeof model !== 'string'
+      if (typeof integration !== 'string' || !/^[a-z][a-z0-9_]{0,39}$/.test(integration)
+        || typeof provider !== 'string' || typeof model !== 'string'
         || !/^[a-zA-Z0-9_.-]{1,120}$/.test(provider) || !/^[@a-zA-Z0-9_.:/+-]{1,200}$/.test(model)
-        || provider.length + model.length > 190) throw new Error()
-      setOffer({ route: { actorId, provider, model }, message })
+        || integration.length + provider.length + model.length > 189) throw new Error()
+      setOffer({ route: { actorId, integration, provider, model }, message })
     } catch (caught) {
       setNotice(caught instanceof ApiError && caught.status === 403
         ? 'Select a local model operator in Provider management first.'
@@ -43,11 +44,11 @@ export function HostedChatChoice({ actorId, message, send }: Props) {
   return route ? (
     <div className="draft-policy" style={{ overflowWrap: 'anywhere' }}>
       <span>
-        Share this text with {route.provider} using {route.model}. No history or attachments.
+        Share this text with {route.integration} using {route.model} (profile {route.provider}). No history or attachments.
         {' '}Leave out private information. The reply is saved locally. No automatic retry or fallback.
       </span>
       <button type="button" className="link-button" onClick={() => { setOffer(null); void send(route) }}>
-        Send only this message to {route.provider} / {route.model}
+        Send only this message to {route.integration} / {route.model}
       </button>
       <button type="button" className="link-button" onClick={() => setOffer(null)}>Keep local</button>
     </div>

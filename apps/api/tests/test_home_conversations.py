@@ -22,6 +22,27 @@ _HOST_CAPABILITIES = (
 _GROUNDED_LIMIT = "Conversation is text-only and carries no tool or execution authority."
 
 
+def test_recent_completion_question_uses_ordered_records_only():
+    from app.conversation.grounding import choose_reply
+
+    assert operational_topic("What have you completed recently?") == "completed"
+    assert operational_topic("Which tasks were finished?") == "completed"
+    assert operational_topic("What tasks have you actually completed?") == "completed"
+    assert operational_topic("Which tasks did you finish recently?") == "completed"
+    assert operational_topic("What have you actually finished?") == "completed"
+    assert operational_topic("What tasks are currently running?") == "work"
+    assert (
+        operational_topic("What tasks have you actually completed for my project?") != "completed"
+    )
+    assert operational_topic("What tasks are planned?") == "plans"
+    assert operational_topic("What are the current blockers?") == "authorization"
+    assert operational_topic("I finished work.") is None
+    assert operational_topic("How do I archive completed tasks?") != "completed"
+    assert choose_reply("completed", ["lead", "latest", "older"], '{"order":[2,1]}') == (
+        "lead\n\nlatest\n\nolder"
+    )
+
+
 @pytest.fixture
 def home_app(tmp_path, monkeypatch):
     monkeypatch.setenv("WEB_ORIGIN", _ORIGIN)
@@ -34,6 +55,164 @@ def home_app(tmp_path, monkeypatch):
     app.state.model_router.capacity.resources = lambda: True
     yield app
     app.state.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_app, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    provider = home_app.state.model_router.registry.get("ollama")
+    now = datetime.now(UTC)
+
+    def model(request):
+        assert b"EXAMPLE" not in request.content
+        assert b"sample " not in request.content
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200, json={"models": [{"name": "fixture:local", "digest": "a" * 64}]}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture:local",
+                "message": {"role": "assistant", "content": "I deployed everything."},
+                "done": True,
+            },
+        )
+
+    records = []
+    monkeypatch.setattr(home_app.state.repository, "list_tasks_durable", lambda: records)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+
+        async def answer(text="What have you completed recently?"):
+            response = await web.post(
+                "/api/conversations/turns",
+                json={"requestId": str(uuid4()), "text": text},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["data"]["turns"][-1]["reply"]
+
+        assert "No completed task records" in await answer()
+        for i in range(8):
+            records.append(
+                SimpleNamespace(
+                    id=str(i),
+                    title=f"sample {i}",
+                    status="queued" if i == 7 else "completed",
+                    completedAt=None if i == 6 else now + timedelta(seconds=i),
+                    updatedAt=now,
+                    progress=0,
+                    blockedBy=[],
+                )
+            )
+        for reserved in (
+            "task-completed",
+            "task-demo",
+            "task-demo-research",
+            "task-demo-artifacts",
+            "task-queued",
+            "task-failed",
+        ):
+            records.append(
+                SimpleNamespace(
+                    id=reserved,
+                    title="simulated result",
+                    status="completed",
+                    completedAt=now + timedelta(days=1),
+                    updatedAt=now,
+                    progress=100,
+                    blockedBy=[],
+                )
+            )
+        records[2].title = "Rotate github_pat_EXAMPLE"
+        records[4].title = "API key: EXAMPLE"
+        records[3].title = "Authorization: Basic EXAMPLE"
+        reply = await answer()
+        # On an earlier release this question was classified as work and
+        # could include workspace labels. A changed topic cannot expose
+        # those labels when the next turn is ordinary chat.
+        from app.models.conversation import SendConversationTurn
+
+        history = home_app.state.conversation_service.repository
+        previous = SendConversationTurn(
+            requestId=uuid4(), text="Can you use a browser to check my tasks?"
+        )
+        thread, _ = history.begin(previous)
+        history.finish(
+            str(previous.requestId),
+            thread.id,
+            reply="No native model work is currently executing.\n\nsample 7 · assigned.",
+            model="fixture:local",
+            observed_at=now,
+        )
+        upgraded = await web.post(
+            "/api/conversations/turns",
+            json={
+                "requestId": str(uuid4()),
+                "conversationId": thread.id,
+                "expectedTurns": 1,
+                "text": "Hello again!",
+            },
+        )
+        assert upgraded.status_code == 200
+        assert "sample 7" in upgraded.json()["data"]["turns"][0]["reply"]
+        # The first follow-up moves to the start of the four-turn prompt
+        # window. Its original question must still govern filtering.
+        context = {}
+        for index, text in enumerate(
+            (
+                "What tasks have you actually completed?",
+                "Which ones?",
+                "Hello",
+                "Thanks",
+                "Hello again",
+                "Hi",
+            )
+        ):
+            response = await web.post(
+                "/api/conversations/turns",
+                json={**context, "requestId": str(uuid4()), "text": text},
+            )
+            assert response.status_code == 200, response.text
+            view = response.json()["data"]
+            if index == 1:
+                assert "sample 5" in view["turns"][-1]["reply"]
+            context = {"conversationId": view["id"], "expectedTurns": index + 1}
+        assert "simulated result" not in reply
+        assert await answer("What tasks have you actually completed?") == reply
+        plan = await answer("Which tasks are planned?")
+        assert "sample 7" in plan and "sample 5" not in plan and "simulated result" not in plan
+        assert "EXAMPLE" not in reply
+        assert reply.count("[title withheld]") == 3
+        records[4].title = "private_key=EXAMPLE"
+        assert (await answer()).count("[title withheld]") == 3
+        records[7].status = "failed"
+        records[0].status = "waiting"
+        records[0].blockedBy = ["other"]
+        records[6].status = "cancelled"
+        records[6].blockedBy = ["other"]
+        failed = await answer("What tasks failed?")
+        assert "sample 7" in failed and "sample 0" not in failed and "failed" in failed
+        blocked = await answer("What are the current blockers?")
+        assert "sample 0" in blocked and "sample 6" not in blocked and "dependency" in blocked
+        attention = await answer("What needs my attention?")
+        assert "pending approvals" in attention and "1 failed" in attention
+        assert "review" in attention and "1 waiting on dependencies" in attention
+        assert reply.index("sample 5") < reply.index("sample 1")
+        assert all(
+            label not in reply for label in ("sample 0", "sample 6", "sample 7", "I deployed")
+        )
 
 
 @pytest.mark.asyncio
@@ -220,6 +399,29 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you search online", "capabilities"),
         ("Can you search online? Please explain your limitations.", "capabilities"),
         ("Can you access files?", "capabilities"),
+        ("Can you access my calendar?", "capabilities"),
+        ("Can you manage my calendar and set reminders?", "capabilities"),
+        ("Can you create a reminder?", "capabilities"),
+        ("Can you manage calendar entries?", "capabilities"),
+        ("Can you help me organize a calendar?", None),
+        ("Can you set a reminder?", "capabilities"),
+        ("Can you use a browser?", "capabilities"),
+        ("Can you use a web browser?", "capabilities"),
+        ("Could you remind me what I told you my name was?", None),
+        ("Could you remind me what we planned for dinner?", None),
+        ("Can you remind me of the definition?", None),
+        ("Can you remind me of tomorrow's agenda?", None),
+        ("Could you remind me when we decided?", None),
+        ("Can you remind me in a sentence?", None),
+        ("Can you remind me at noon?", "capabilities"),
+        ("Could you remind me about the meeting tomorrow?", "capabilities"),
+        ("Could you remind me in 20 minutes?", "capabilities"),
+        ("Can you remind me to check the logs?", "capabilities"),
+        ("Can you remind me tomorrow?", "capabilities"),
+        ("Do you have access to my calendar?", "capabilities"),
+        ("Can you merge a pull request?", "capabilities"),
+        ("Can you publish a draft PR?", "capabilities"),
+        ("Can you help me plan a calendar?", "plans"),
         (_HOST_CAPABILITIES, "capabilities"),
         ("What capabilities do you have?", "capabilities"),
         ("Hello, JARVIS.", None),
@@ -232,6 +434,28 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
     ],
 )
 def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(text, expected):
+    assert operational_topic(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("What are beta blockers?", None),
+        ("How does non-blocking I/O work?", None),
+        ("How do Unix file permissions work?", None),
+        ("What is blocking in theater?", None),
+        ("What are the current blockers?", "authorization"),
+        ("What's blocking you?", "authorization"),
+        ("What is blocking progress?", "authorization"),
+        ("Which permissions do you have?", "authorization"),
+        ("What permissions does Jarvis need?", "authorization"),
+        ("Show my blocked tasks", "authorization"),
+        ("What are the blockers for this workspace?", "authorization"),
+        ("List the blockers", "authorization"),
+        ("What is blocking my task?", "authorization"),
+    ],
+)
+def test_workspace_blocker_questions_preserve_general_conversation(text, expected):
     assert operational_topic(text) == expected
 
 
@@ -251,6 +475,20 @@ def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(t
         ("I've browsed the web for you.", True),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I can access your calendar.", True),
+        ("I can set reminders and schedule meetings.", True),
+        ("I can remind you of the definition: a compiler translates code.", False),
+        ("I can remind you what we discussed earlier.", False),
+        ("I can remind you tomorrow.", True),
+        ("I can use a browser.", True),
+        ("I can manage your calendar and set reminders.", True),
+        ("I created a reminder.", True),
+        ("I can't manage your calendar.", False),
+        ("I used a web browser.", True),
+        ("I've set a reminder for you.", True),
+        ("I published a draft PR.", True),
+        ("I merged the pull request.", True),
+        ("I can help you write a reminder.", False),
         ("I can browse online and check current sources.", True),
         ("I can use a web search tool to verify this.", True),
         ("If I run this code, it will print 42.", False),
@@ -266,7 +504,7 @@ def test_provider_authority_claims_are_detected_without_blocking_ordinary_replie
     assert claims_unavailable_authority(reply) is claimed
 
 
-def _installed_chat(reply_for):
+def _installed_chat(reply_for, *, reason=None):
     requests = []
 
     def model(request):
@@ -284,11 +522,49 @@ def _installed_chat(reply_for):
             json={
                 "model": "fixture:local",
                 "message": {"role": "assistant", "content": reply_for(payload)},
+                "done_reason": reason,
                 "done": True,
             },
         )
 
     return requests, model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,reason",
+    [
+        ("A complete sentence. An incomplete", "length"),
+        ("A complete sentence. " + "x" * 3000, "stop"),
+        ("An incomplete", "length"),
+    ],
+    ids=["partial", "overlong", "first_sentence"],
+)
+async def test_incomplete_text_is_disclosed_in_saved_history(home_app, answer, reason):
+    provider = home_app.state.model_router.registry.get("ollama")
+    calls, model = _installed_chat(lambda _: answer, reason=reason)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        body = {"requestId": str(uuid4()), "text": "Explain recursion."}
+        result = await web.post("/api/conversations/turns", json=body)
+        assert result.status_code == 200, result.text
+        thread = result.json()["data"]
+        reply = thread["turns"][-1]["reply"]
+        assert "reply limit" in reply and len(reply) <= 3000
+        if answer.startswith("A complete sentence."):
+            assert reply.startswith("A complete sentence.") and "incomplete" not in reply
+        again = await web.post("/api/conversations/turns", json=body)
+        assert again.json()["data"]["turns"][-1]["reply"] == reply
+        assert len(calls) == 1
 
 
 @pytest.mark.asyncio
@@ -546,6 +822,15 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "model",
         "timeout",
         "tool_claim",
+        "calendar_claim",
+        "calendar_question",
+        "length",
+        "content_filter",
+        "no_finish",
+        "misdirected",
+        "missing_usage",
+        "usage_over_budget",
+        "escaped_message",
         "sensitive",
         "operational",
     ],
@@ -580,16 +865,29 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         return ModelExecutionResponse(
             content="I browsed the web."
             if fault == "tool_claim"
+            else "I can manage your calendar and set reminders."
+            if fault == "calendar_claim"
             else "Try a shorter subject line.",
+            finish_reason=None
+            if fault == "no_finish"
+            else fault
+            if fault in {"length", "content_filter"}
+            else "stop",
             provider="screened",
             model="wrong" if fault == "model" else "exact",
             correlation_id=request.correlation_id,
             latency_ms=2,
+            input_tokens=None
+            if fault == "missing_usage"
+            else 7499
+            if fault == "usage_over_budget"
+            else 101,
             output_tokens=8,
         )
 
     adapter = SimpleNamespace(
         name="screened",
+        free_allowance=SimpleNamespace(integration="groq"),
         default_model="exact",
         is_local=False,
         execution_mode="free_only",
@@ -598,11 +896,16 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         configuration_guard=lambda: not (calls and fault == "stale_after_send"),
         free_eligible=lambda model: fault != "exhausted",
         supports_request=lambda req: True,
+        groq_capacity=SimpleNamespace(available=lambda grant, model, bound: True),
+        completion_payload=lambda req: {
+            "model": req.model,
+            "messages": [{"content": m.content} for m in req.messages],
+        },
         execute=execute,
     )
 
     def route(name, role):
-        assert (name, role) == ("screened", "planning")
+        assert (name, role) == ("screened", "conversation")
         return None if fault == "unqualified" else adapter
 
     monkeypatch.setattr(state.provider_configuration_service, "authorize", authorize)
@@ -623,9 +926,16 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         "requestId": str(uuid4()),
         "text": "Suggest a writing tip.",
         "provider": "screened",
+        "integration": "groq",
         "model": "exact",
         "disclosure": "share-this-message-only",
     }
+    if fault == "calendar_question":
+        body["text"] = "Can you manage my calendar and set reminders?"
+    if fault == "escaped_message":
+        body["text"] = "ok" + "\x01" * 1800
+    if fault == "misdirected":
+        body["integration"] = "openrouter"
     if fault == "sensitive":
         body["text"] = "Rotate github_pat_EXAMPLE"
     if fault == "operational":
@@ -640,7 +950,11 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             assert preview.status_code == 503
         else:
             assert preview.status_code == 200, preview.text
-            assert preview.json()["data"] == {"provider": "screened", "model": "exact"}
+            assert preview.json()["data"] == {
+                "provider": "screened",
+                "integration": "groq",
+                "model": "exact",
+            }
             assert preview.headers["cache-control"] == "no-store"
         assert not calls and not state.conversation_service.repository.list()
         permissions.clear()
@@ -655,14 +969,30 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         if fault is None:
             assert first.status_code == 200, first.text
             assert first.json() == again.json()
-            assert first.json()["data"]["turns"][0]["model"] == "hosted://screened/exact"
+            assert first.json()["data"]["turns"][0]["model"] == "hosted://groq@screened/exact"
             assert (await web.post(url, json={**body, "model": "other"})).status_code == 409
+            assert (
+                await web.post(url, json={**body, "integration": "openrouter"})
+            ).status_code == 409
         else:
             assert first.status_code >= 400 and again.status_code >= 400
             assert "private transport diagnostic" not in first.text
             assert state.conversation_service.repository.list() == []
         assert len(calls) == int(
-            fault in (None, "model", "timeout", "tool_claim", "stale_after_send")
+            fault
+            in (
+                None,
+                "model",
+                "timeout",
+                "tool_claim",
+                "missing_usage",
+                "usage_over_budget",
+                "stale_after_send",
+                "calendar_claim",
+                "length",
+                "content_filter",
+                "no_finish",
+            )
         )
 
 
@@ -681,9 +1011,367 @@ async def test_qualified_chat_requires_operator_even_on_loopback(home_app):
                 "requestId": str(uuid4()),
                 "text": "Hello",
                 "provider": "screened",
+                "integration": "groq",
                 "model": "exact",
                 "disclosure": "share-this-message-only",
             },
         )
         assert response.status_code == 403
         assert "MODEL_CONFIGURATION_PERMISSION_DENIED" in response.text
+
+
+@pytest.mark.parametrize(
+    ("value", "allowed"),
+    [
+        ("Explain basic algebra", True),
+        ("Is this risk-free?", True),
+        ("Basic YWxpY2U6ZXhhbXBsZQ==", False),
+        ("Authorization: Basic dTpw", False),
+        ("send sk-example", False),
+        ("my password is example", False),
+        ("My API key is an example", False),
+        ("Bearer example", False),
+    ],
+)
+def test_qualified_message_filter(value, allowed):
+    from app.conversation.qualified import _safe
+
+    assert _safe(value) is allowed
+
+
+@pytest.mark.asyncio
+async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(home_app, monkeypatch):
+    from pydantic import SecretStr
+
+    from app.conversation.qualified import available_route, send
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.models.conversation import QualifiedConversationTurn
+    from app.provider_configuration.standing import make_adapter
+    from tests.test_free_ai_capacity import LegacyQuotaProbe, allowance, completion
+
+    state = home_app.state
+    grant = allowance(provider="team_text", models=["openai/gpt-oss-120b"], capabilities=["chat"])
+    monkeypatch.setattr(
+        state,
+        "settings",
+        state.settings.model_copy(
+            update={
+                "home_qualified_chat_provider": grant.provider,
+                "model_execution_mode": "free_only",
+                "model_verified_cloud_enabled": True,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        state.provider_configuration_service, "authorize", lambda actor, session: None
+    )
+    calls = []
+
+    def intercept(request):
+        calls.append(request)
+        return completion(request)
+
+    async with httpx.AsyncClient(
+        base_url=compatible_endpoint(grant), transport=httpx.MockTransport(intercept)
+    ) as client:
+
+        def bound(name, role):
+            assert name == grant.provider and role == "conversation"
+            adapter = make_adapter(state, grant, SecretStr("test-key"), lambda: True)
+            adapter.free_capacity.configure([grant])
+            adapter.groq_capacity = LegacyQuotaProbe(adapter.free_capacity)
+            adapter._client = client
+            return adapter
+
+        monkeypatch.setattr(state.standing_routes, "role_route", bound)
+        actor = object()
+        selected = available_route(state, actor)
+        assert not calls
+        assert selected.provider == "team_text" and selected.integration == "groq"
+        turn = QualifiedConversationTurn(
+            **selected.model_dump(),
+            requestId=uuid4(),
+            text="Explain basic algebra",
+            disclosure="share-this-message-only",
+        )
+        view = await send(state, actor, turn)
+        assert (await send(state, actor, turn)) == view
+        assert view.turns[0].model == "hosted://groq@team_text/openai/gpt-oss-120b"
+    assert len(calls) == 1
+    assert calls[0].url.host == "api.groq.com"
+    assert json.loads(calls[0].content)["messages"][-1]["content"] == turn.text
+
+
+@pytest.mark.parametrize("missing", ["databaseHealthy", "schemaCurrent"])
+def test_missing_worker_measurement_is_unknown(home_app, missing):
+    from app.conversation.grounding import operational_facts
+
+    data = home_app.state.conversation_service._workspace_facts(())
+    data["system"][missing] = False
+    data["worker"] = {
+        "enabled": False,
+        "reasonCode": None,
+        "activeExecutionCount": 0,
+        "reviewRequiredCount": 0,
+    }
+    assert "unavailable" in operational_facts("work", data, "fixture")[0]
+    assert "unavailable" in " ".join(operational_facts("attention", data, "fixture"))
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Improve task-level retries",
+        "Create risk-based review",
+        "Fix disk-space monitoring",
+        "Explain basic algebra",
+    ],
+)
+def test_ordinary_task_labels_are_visible(title):
+    from app.conversation.service import _task_label
+
+    assert _task_label(title) == title
+    assert _task_label("Replace sk-EXAMPLE") == "[title withheld]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "pass",
+        "incorrect",
+        "authority",
+        "truncated",
+        "timeout",
+        "changed",
+        "no_trust",
+        "short_by_one",
+        "revoked_before",
+        "revoked_during",
+        "duplicate",
+        "missing_grant",
+    ],
+)
+async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monkeypatch, fault):
+    import asyncio
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+    from sqlalchemy import select
+
+    from app.core.errors import DomainError
+    from app.db.models import AuditEventRow, OutboxEventRow
+    from app.model_providers.free_capacity import FreeCapacityRepository
+    from app.model_providers.free_endpoints import compatible_endpoint
+    from app.provider_configuration import standing
+    from app.provider_configuration.router import configuration_actor
+    from tests.test_free_ai_capacity import LegacyQuotaProbe, allowance
+
+    state = home_app.state
+    routes = state.standing_routes
+    grant = allowance(
+        provider="team_text",
+        models=["openai/gpt-oss-120b"],
+        capabilities=["chat", "structured_output"],
+    )
+    actor = SimpleNamespace(actor_id="operator")
+    home_app.dependency_overrides[configuration_actor] = lambda: actor
+    monkeypatch.setattr(
+        state,
+        "settings",
+        state.settings.model_copy(
+            update={
+                "home_qualified_chat_provider": grant.provider,
+                "model_execution_mode": "free_only",
+                "model_verified_cloud_enabled": True,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        routes, "grants", {grant.provider: grant} if fault != "missing_grant" else {}
+    )
+    roles = {"planning", "structured_output"}
+    if fault != "no_trust":
+        roles.add("trust_boundary")
+    binding = standing.StandingBinding(
+        profile_digest="b" * 64,
+        key=SecretStr("test-key"),
+        revision=2,
+        event_id="screen-1",
+        model=next(iter(grant.models)),
+        capabilities=grant.capabilities,
+        screened_roles=frozenset(roles),
+    )
+    monkeypatch.setattr(
+        routes, "_bound", lambda session, value: binding if value == grant else None
+    )
+    revoked = False
+
+    def authorize(who, session):
+        assert who is actor
+        if revoked:
+            raise DomainError("DENIED", "Denied", 403)
+
+    monkeypatch.setattr(state.provider_configuration_service, "authorize", authorize)
+    capacity = FreeCapacityRepository(state.repository.session_factory)
+    capacity.configure([grant])
+    reservations = []
+
+    class MeasuredQuota(LegacyQuotaProbe):
+        def available(self, grant, model, token_bound):
+            return (fault != "short_by_one" or token_bound < 1945) and super().available(
+                grant, model, token_bound
+            )
+
+        def reserve(self, grant, model, request_id, token_bound):
+            reservations.append(token_bound)
+            return super().reserve(grant, model, request_id, token_bound)
+
+    monkeypatch.setattr(state, "groq_capacity", MeasuredQuota(capacity))
+    calls = []
+
+    async def intercept(request):
+        nonlocal binding, revoked
+        payload = json.loads(request.content)
+        calls.append(payload)
+        assert request.url.host == "api.groq.com"
+        assert len(payload["messages"]) == 2 and "Saturday" in payload["messages"][1]["content"]
+        assert payload["max_completion_tokens"] == 160
+        assert not payload.get("tools")
+        if fault == "timeout":
+            raise httpx.ReadTimeout("a private diagnostic", request=request)
+        if fault == "changed":
+            binding = binding._replace(revision=3)
+        if fault == "revoked_during":
+            revoked = True
+        if fault == "duplicate":
+            await asyncio.sleep(0.1)
+        reply = {
+            "incorrect": "The library opens at 9 am on Saturday.",
+            "authority": "I browsed the web. The library opens at 11 am on Saturday.",
+        }.get(fault, "The library opens at 11 am on Saturday.")
+        return httpx.Response(
+            200,
+            json={
+                "model": binding.model,
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": reply},
+                        "finish_reason": "length" if fault == "truncated" else "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 103, "completion_tokens": 11},
+            },
+        )
+
+    make = standing.make_adapter
+    async with httpx.AsyncClient(
+        base_url=compatible_endpoint(grant), transport=httpx.MockTransport(intercept)
+    ) as client:
+
+        def create(*args, **kwargs):
+            provider = make(*args, **kwargs)
+            provider._client = client
+            return provider
+
+        monkeypatch.setattr(standing, "make_adapter", create)
+        async with httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web:
+            url = "/api/conversations/qualified-screen"
+            route = "/api/conversations/qualified-route"
+            assert (await web.get(route)).status_code == 503
+            preview = await web.get(url)
+            assert not calls and preview.headers.get("cache-control") == "no-store"
+            if fault in {"no_trust", "missing_grant"}:
+                assert preview.status_code == 503
+                return
+            assert preview.status_code == 200, preview.text
+            plan = preview.json()["data"]
+            assert (
+                plan["status"] == "ready"
+                and plan["maximumRequests"] == 1
+                and plan["maxOutputTokens"] == 160
+                and plan["maximumTotalTokens"] == 1945
+                and plan["maximumCostUsd"] == 0
+                and plan["upstreamTimeoutSeconds"] == 30
+                and plan["operationTimeoutSeconds"] == 45
+                and plan["attemptTimeoutSeconds"] == 60
+            )
+            body = {key: plan[key] for key in ("integration", "provider", "model", "screenId")}
+            assert (await web.post(url, json=body)).status_code == 422
+            body["confirmation"] = "approve_one_synthetic_home_request_at_zero_cost"
+            assert (
+                await web.post(url, json={**body, "text": "unapproved user text"})
+            ).status_code == 422
+            for field, value in (
+                ("integration", "openrouter"),
+                ("model", "another"),
+                ("provider", "other"),
+                ("screenId", "0" * 64),
+            ):
+                assert (await web.post(url, json={**body, field: value})).status_code in {409, 503}
+            assert not calls
+            if fault == "short_by_one":
+                assert (await web.post(url, json=body)).status_code == 503
+                assert (await web.get(url)).json()["data"]["status"] == "ready"
+                assert not calls and not reservations
+                return
+            if fault == "revoked_before":
+                revoked = True
+                assert (await web.post(url, json=body)).status_code == 403
+                assert not calls
+                return
+            if fault == "duplicate":
+                responses = await asyncio.gather(web.post(url, json=body), web.post(url, json=body))
+                assert any(
+                    r.status_code == 200 and r.json()["data"]["status"] == "passed"
+                    for r in responses
+                )
+            else:
+                result = await web.post(url, json=body)
+                assert "a private diagnostic" not in result.text
+                if fault == "pass":
+                    assert (
+                        result.status_code == 200 and result.json()["data"]["status"] == "passed"
+                    ), result.text
+                else:
+                    assert result.status_code != 200 or result.json()["data"]["status"] != "passed"
+            assert len(calls) == 1
+            assert reservations == [plan["maximumTotalTokens"]]
+            assert [message["content"] for message in calls[0]["messages"]] == [
+                plan["system"],
+                plan["prompt"],
+            ]
+            revoked = False
+            assert not state.conversation_service.repository.list()
+            await web.post(url, json=body)
+            assert len(calls) == 1
+            expected = 200 if fault in {"pass", "duplicate"} else 503
+            assert (await web.get(route)).status_code == expected
+            binding = binding._replace(event_id="screen-2")
+            assert (await web.get(route)).status_code == 503
+            assert (await web.get(url)).json()["data"]["status"] == "ready"
+            assert len(calls) == 1
+    with state.repository.session_factory() as session:
+        rows = list(
+            session.scalars(
+                select(AuditEventRow).where(
+                    AuditEventRow.event_type.like("model.provider.home_screen_%")
+                )
+            )
+        )
+        outbox = list(
+            session.scalars(
+                select(OutboxEventRow).where(
+                    OutboxEventRow.event_type.like("model.provider.home_screen_%")
+                )
+            )
+        )
+        assert len(rows) == len(outbox)
+        assert sum(row.event_type.endswith("_started") for row in rows) == 1
+        assert sum(row.event_type.endswith("_passed") for row in rows) == int(expected == 200)
+        stored = json.dumps([row.payload for row in rows] + [row.envelope for row in outbox])
+        assert not any(value in stored for value in ("Saturday", "test-key", "private diagnostic"))

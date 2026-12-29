@@ -741,6 +741,7 @@ def create_app(
         if request.url.path.startswith(
             (
                 "/api/results",
+                "/api/conversations",
                 "/api/goal-planning",
                 "/api/context/assemblies",
                 "/api/research/github",

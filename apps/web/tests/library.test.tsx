@@ -1,4 +1,7 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { createHash } from 'node:crypto'
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import * as client from '../src/api/client'
+import { useResultsState } from '../src/state/useResultsState'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { Library } from '../src/pages/Library'
@@ -58,6 +61,7 @@ describe('Library verified archive workspace', () => {
 
     vi.mocked(useAppStore).mockReturnValue({
       results: {
+        actorId: 'reviewer-1', loaded: true,
         artifacts,
         previews: {
           'art-md': {
@@ -108,4 +112,61 @@ describe('Library verified archive workspace', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Provenance' }))
     expect(screen.getByText('Verified SHA-256 Digest')).toBeInTheDocument()
   })
+})
+
+
+it.each(['same', 'new', 'absent'])('rechecks the Home artifact after Library reviewer discovery (%s)', async outcome => {
+  const text = JSON.stringify({
+    summary: 'Approved sample', analysis: 'Measured outcome', recommendations: [],
+    risks: [], assumptions: [], missingInformation: [],
+  })
+  const artifact = {
+    id: 'shared', name: 'sample.json', taskId: 'accepted', resultHash: createHash('sha256').update(text).digest('hex'),
+    summary: 'Sample', review: { actorId: 'owner', id: 'decision', reviewedAt: '2026-01-15T10:05:00Z' },
+  }
+  const read = vi.spyOn(client, 'request').mockImplementation(async path => {
+    if (path === '/api/results/operator') return { actorId: 'first' }
+    return path === '/api/results/artifacts' ? [artifact] : []
+  })
+  const content = vi.spyOn(client, 'requestText').mockResolvedValue(text)
+  try {
+    const shared = renderHook(() => useResultsState())
+    await act(async () => { await shared.result.current.refresh() })
+    expect(shared.result.current.artifacts).toHaveLength(1)
+    let finish!: (value: unknown) => void
+    read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.mocked(useAppStore).mockImplementation(() => ({
+      results: shared.result.current, tasks: [], agents: [],
+    } as unknown as ReturnType<typeof useAppStore>))
+    const page = () => <MemoryRouter initialEntries={['/library?artifact=shared']}><Library /></MemoryRouter>
+    const view = render(page())
+    expect(shared.result.current.loading).toBe(true)
+    view.rerender(page())
+    expect(content).not.toHaveBeenCalled()
+    const actorId = outcome === 'same' ? 'first' : 'second'
+    await act(async () => { finish(outcome === 'absent' ? null : { actorId }) })
+    view.rerender(page())
+    if (outcome === 'absent') {
+      expect(content).not.toHaveBeenCalled()
+      expect(shared.result.current.artifacts).toEqual([])
+      return
+    }
+    await waitFor(() => expect(shared.result.current.previews.shared?.summary).toBe('Approved sample'))
+    view.rerender(page())
+    expect(content).toHaveBeenCalledTimes(1)
+    expect(content).toHaveBeenCalledWith('/api/results/artifacts/shared/content', { headers: { 'X-Jarvis-Actor-Id': actorId } })
+  } finally {
+    content.mockRestore()
+    read.mockRestore()
+  }
+})
+
+it.each([true, false])('result_discovery withholds unmeasured archive counts (loading %s)', loading => {
+  vi.mocked(useAppStore).mockReturnValue({
+    results: { loading, loaded: false, actorId: null, previews: {}, artifacts: [], refresh: vi.fn(), error: '' },
+    tasks: [], agents: [],
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><Library /></MemoryRouter>)
+  expect(screen.queryByText(/No accepted deliverables|0 Accepted|0 Verified|0 of 0 outputs|All \(0\)/)).not.toBeInTheDocument()
+  expect(screen.getByText(loading ? 'Loading accepted outputs…' : 'Accepted outputs unavailable.')).toBeVisible()
 })

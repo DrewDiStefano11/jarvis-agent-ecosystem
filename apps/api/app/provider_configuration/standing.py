@@ -42,10 +42,12 @@ _GRANT_CAPABILITIES = _TEXT_CAPABILITIES.union(_ROLE_CAPABILITIES.values())
 # Autonomous planning and coding need structured JSON plus the matching screen.
 # A chat pass, isolated benchmark or manual allowance cannot satisfy these gates.
 AUTONOMOUS_ROLE_GRANTS = {
+    "conversation": frozenset({"chat", "structured_output"}),
     "planning": frozenset({"chat", "structured_output"}),
     "coding": frozenset({"code_generation", "structured_output"}),
 }
 AUTONOMOUS_ROLE_SCREENS = {
+    "conversation": frozenset({"conversation", "planning", "structured_output", "trust_boundary"}),
     "planning": frozenset({"planning", "structured_output", "trust_boundary"}),
     "coding": frozenset({"coding", "structured_output"}),
 }
@@ -319,13 +321,28 @@ class StandingRoutes:
         except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
             return None
 
+    def _role_bound(self, session, grant, role):
+        binding = self._bound(session, grant)
+        if role != "conversation" or binding is None:
+            return binding
+        from app.conversation.screen import confirmed
+
+        # The diagnostic screen alone never qualifies plain-text Home chat.
+        if (
+            self.state.settings.home_qualified_chat_provider != grant.provider
+            or not autonomous_role_ready("planning", grant, binding)
+            or not confirmed(self.state, session, grant, binding)
+        ):
+            return None
+        return binding._replace(screened_roles=binding.screened_roles | {"conversation"})
+
     def role_binding(self, name, role, profile_digest=None):
         grant = self.grants.get(name)
         if grant is None or self.service.credential_vault is not None:
             return None
         try:
             with self.service.repository.sessions() as session:
-                binding = self._bound(session, grant)
+                binding = self._role_bound(session, grant, role)
             if (
                 binding is None
                 or (profile_digest is not None and binding.profile_digest != profile_digest)
@@ -364,7 +381,7 @@ class StandingRoutes:
     def _role_current(self, grant, binding, role):
         try:
             with self.service.repository.sessions() as session:
-                current = self._bound(session, grant)
+                current = self._role_bound(session, grant, role)
             return current == binding and autonomous_role_ready(role, grant, current)
         except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
             return False

@@ -56,6 +56,18 @@ class HealthCheckStrategy(StrEnum):
     CONFIGURATION = "configuration"
 
 
+def completion_token_bound(payload, request: ModelExecutionRequest) -> int:
+    """Match the Groq reservation using the serialized body and framing margins."""
+    if request.max_output_tokens is None:
+        raise ValueError("A bounded completion is required")
+    return (
+        len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        + 64 * len(request.messages)
+        + 1024
+        + request.max_output_tokens
+    )
+
+
 class OpenAICompatibleProvider(ProviderBase):
     provider_type = ProviderType.OPENAI_COMPATIBLE
 
@@ -385,12 +397,7 @@ class OpenAICompatibleProvider(ProviderBase):
         if groq_context is not None:
             # UTF-8 bytes bound byte-level tokenization; retain conservative
             # message framing and a fixed envelope margin in addition to output.
-            groq_context["bound"] = (
-                len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-                + 64 * len(request.messages)
-                + 1024
-                + request.max_output_tokens
-            )
+            groq_context["bound"] = completion_token_bound(payload, request)
             groq_context["model"] = model
         # Compatible servers have no shared switch for disabling reasoning.
         # This preference never authorizes extra requests or a larger token budget.

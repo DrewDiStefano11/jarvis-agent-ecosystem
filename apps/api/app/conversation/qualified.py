@@ -13,6 +13,7 @@ from app.model_providers.contracts import (
     ModelExecutionRequest,
     ModelMessage,
 )
+from app.model_providers.openai_compatible import completion_token_bound
 from app.model_providers.security import redact_secrets
 from app.models.conversation import QualifiedConversationRoute, SendConversationTurn
 
@@ -29,7 +30,9 @@ def _safe(text):
         and not redact_sensitive_data(text)[1]
         and not detect_injection(text)
         and not re.search(
-            r"gh[pousr]_|github_pat_|sk-|AKIA|AIza|gsk_|\b(?:basic|bearer)\s|private key",
+            r"gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s|private key"
+            r"|\bbasic\s+(?:[a-z0-9+/]+(?-i:[A-Z0-9+/=])[a-z0-9+/=]*|\S{16,})"
+            r"|\b(?:my |the )?(?:password|secret|api[ _-]*key|access[ _-]*token)\s+(?:is|was)\b",
             text,
             re.I,
         )
@@ -56,14 +59,14 @@ def _authorize(state, actor, name):
 
 def _approved(state, actor, name, model=None):
     _authorize(state, actor, name)
-    # Require the full planning screen including trust-boundary and JSON checks.
-    # The chat opt-in is independent of the existing planning permission.
-    provider = state.standing_routes.role_route(name, "planning")
+    # Requires the planning screen plus an exact synthetic Home check.
+    provider = state.standing_routes.role_route(name, "conversation")
     if (
         provider is None
         or provider.is_local
         or provider.execution_mode != "free_only"
         or provider.name != name
+        or getattr(provider, "free_allowance", None) is None
         or not provider.default_model
         or (model is not None and provider.default_model != model)
         or ModelCapability.CHAT not in provider.capabilities
@@ -75,31 +78,103 @@ def _approved(state, actor, name, model=None):
 
 def available_route(state, actor):
     provider = _approved(state, actor, state.settings.home_qualified_chat_provider)
-    label = f"hosted://{provider.name}/{provider.default_model}"
+    integration = provider.free_allowance.integration
+    label = f"hosted://{integration}@{provider.name}/{provider.default_model}"
     if len(label) > 200 or not _safe(label):
         _unavailable()
     try:
-        return QualifiedConversationRoute(provider=provider.name, model=provider.default_model)
+        return QualifiedConversationRoute(
+            integration=integration, provider=provider.name, model=provider.default_model
+        )
     except ValueError:
         _unavailable()
 
 
 def _provider(state, actor, turn):
     provider = _approved(state, actor, turn.provider, turn.model)
+
+    def disclosed():
+        if (
+            provider.name != turn.provider
+            or provider.default_model != turn.model
+            or provider.free_allowance.integration != turn.integration
+        ):
+            _unavailable()
+
+    disclosed()
     current = provider.configuration_guard
 
     def live():
         _authorize(state, actor, turn.provider)
-        return current()
+        valid = current()
+        disclosed()
+        return valid
 
     # StandingRoutes constructs a new adapter for this one invocation.
     provider.configuration_guard = live
     return provider
 
 
+def bounded_request(provider, key, text, model, ceiling):
+    """Apply the same wire budget to preview, admission and actual dispatch."""
+    request = ModelExecutionRequest(
+        messages=[
+            ModelMessage(role=MessageRole.SYSTEM, content=_PROMPT),
+            ModelMessage(role=MessageRole.USER, content=text),
+        ],
+        model=model,
+        correlation_id=key,
+        required_capability=ModelCapability.CHAT,
+        max_output_tokens=160,
+        timeout_seconds=min(30, provider.timeout_seconds),
+        temperature=0.2,
+    )
+    bound = completion_token_bound(provider.completion_payload(request), request)
+    if bound > ceiling or not provider.supports_request(request):
+        _unavailable()
+    return request, bound
+
+
+def require_capacity(provider, request, bound):
+    grant = provider.free_allowance
+    if not provider.free_eligible(request.model) or (
+        grant.integration == "groq"
+        and not provider.groq_capacity.available(grant, request.model, bound)
+    ):
+        _unavailable()
+
+
+async def checked_reply(provider, request, bound, expected):
+    """Apply identical completion and safety requirements to the probe and actual chat."""
+    result = await provider.execute(request)
+    reply = result.content.strip()
+    if (
+        result.provider != expected.provider
+        or result.model != expected.model
+        or result.correlation_id != request.correlation_id
+        or result.finish_reason != "stop"
+        or result.tool_requests
+        or result.estimated_cost_usd not in (None, 0)
+        or result.input_tokens is None
+        or result.input_tokens <= 0
+        or result.total_tokens is None
+        or result.total_tokens > bound
+        or result.output_tokens is None
+        or not 0 < result.output_tokens <= 160
+        or not reply
+        or len(reply) > 3000
+        or not _safe(reply)
+        or claims_unavailable_authority(reply)
+    ):
+        raise DomainError("CHAT_INVALID_REPLY", "The chat reply failed validation.", 502)
+    if not await asyncio.to_thread(provider.configuration_guard):
+        _unavailable()
+    return result
+
+
 async def send(state, actor, turn):
     await asyncio.to_thread(_authorize, state, actor, turn.provider)
-    label = f"hosted://{turn.provider}/{turn.model}"
+    label = f"hosted://{turn.integration}@{turn.provider}/{turn.model}"
     if (
         len(label) > 200
         or not _safe(label)
@@ -118,45 +193,26 @@ async def send(state, actor, turn):
     if replay:
         return view
 
-    async def generate():
+    prepared = None
+
+    async def prepare():
+        nonlocal prepared
         provider = await asyncio.to_thread(_provider, state, actor, turn)
-        request = ModelExecutionRequest(
-            messages=[
-                ModelMessage(role=MessageRole.SYSTEM, content=_PROMPT),
-                ModelMessage(role=MessageRole.USER, content=turn.text),
-            ],
-            model=turn.model,
-            correlation_id=key,
-            required_capability=ModelCapability.CHAT,
-            max_output_tokens=160,
-            timeout_seconds=min(30, provider.timeout_seconds),
-            temperature=0.2,
-        )
-        if not provider.supports_request(request):
+        request, bound = bounded_request(provider, key, turn.text, turn.model, 7500)
+        await asyncio.to_thread(require_capacity, provider, request, bound)
+        prepared = provider, request, bound
+
+    async def generate():
+        if prepared is None:
             _unavailable()
-        result = await provider.execute(request)
-        reply = result.content.strip()
-        if (
-            result.provider != turn.provider
-            or result.model != turn.model
-            or result.correlation_id != key
-            or result.tool_requests
-            or result.estimated_cost_usd not in (None, 0)
-            or result.output_tokens is None
-            or result.output_tokens > 160
-            or not reply
-            or len(reply) > 3000
-            or not _safe(reply)
-            or claims_unavailable_authority(reply)
-        ):
-            raise DomainError("CHAT_INVALID_REPLY", "The chat reply failed validation.", 502)
-        if not await asyncio.to_thread(provider.configuration_guard):
-            _unavailable()
-        return reply
+        result = await checked_reply(*prepared, turn)
+        return result.content.strip()
 
     try:
         async with asyncio.timeout(60):
-            reply = await state.model_router.capacity.run(generate, timeout_seconds=45)
+            reply = await state.model_router.capacity.run(
+                generate, timeout_seconds=45, before_dispatch=prepare
+            )
         await asyncio.to_thread(_authorize, state, actor, turn.provider)
     except (Exception, asyncio.CancelledError) as error:
         await asyncio.to_thread(repo.finish, key, view.id)

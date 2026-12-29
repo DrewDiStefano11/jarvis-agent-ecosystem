@@ -192,7 +192,9 @@ export function Inbox() {
   useEffect(() => { void refreshResults() }, [refreshResults])
 
   const [selectedExecId, setSelectedExecId] = useState<string>(() => searchParams.get('exec') ?? '')
-  const selectedItem = results.items.find(i => i.execution.executionId === selectedExecId) ?? results.items[0] ?? null
+  const available = Boolean(results.loaded && results.actorId && !results.loading)
+  const count = available ? results.items.length : results.loading ? 'Loading' : 'Unavailable'
+  const selectedItem = available ? results.items.find(i => i.execution.executionId === selectedExecId) ?? results.items[0] ?? null : null
 
   const completedCount = tasks.filter(t => t.status === 'completed').length
   const activeCount = tasks.filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status)).length
@@ -210,7 +212,7 @@ export function Inbox() {
           </div>
           <span className="inbox-pulse-pill">
             <i aria-hidden="true" />
-            {results.items.length} Pending Reviews · {pendingApprovals} Action Approvals · {totalRatio}% Done
+            {available ? `${count} Pending Reviews` : `Pending Reviews · ${count}`} · {pendingApprovals} Action Approvals · {totalRatio}% Done
           </span>
         </div>
 
@@ -253,7 +255,7 @@ export function Inbox() {
               </div>
             </div>
             <div className="inbox-briefing-stats">
-              <div className="inbox-stat-chip is-warn"><small>Pending reviews</small><strong>{results.items.length}</strong></div>
+              <div className="inbox-stat-chip is-warn"><small>Pending reviews</small><strong>{count}</strong></div>
               <div className="inbox-stat-chip"><small>Action approvals</small><strong>{pendingApprovals}</strong></div>
               <div className="inbox-stat-chip is-bad"><small>Blockers / failures</small><strong>{blockersCount}</strong></div>
               <div className="inbox-stat-chip is-ok"><small>Completed work</small><strong>{completedCount}</strong></div>
@@ -263,10 +265,12 @@ export function Inbox() {
           <section className="inbox-queue-box" aria-label="Review queue">
             <div className="triage-queue-head">
               <span>Queue</span>
-              <span>{results.items.length} awaiting decision</span>
+              {available && <span>{count} awaiting decision</span>}
             </div>
             <div className="inbox-queue-scroll">
-              {results.items.length === 0 ? (
+              {!available ? (
+                <p className="muted">{results.loading ? 'Loading review queue…' : 'Review queue unavailable.'}</p>
+              ) : results.items.length === 0 ? (
                 <p className="muted" style={{ fontSize: '0.76rem', margin: '8px 2px' }}>
                   No saved planning results awaiting decision.
                 </p>
@@ -309,7 +313,7 @@ export function Inbox() {
         {/* Right Review & Sticky Decision Studio */}
         <div className="inbox-detail-stage">
           {results.error && <p className="result-error" role="alert" style={{ margin: 0 }}>{results.error}</p>}
-          {!results.actorId && !results.loading && (
+          {results.operatorMissing && !results.loading && (
             <section className="reviewer-setup">
               <h2>Enable local result review</h2>
               <p>Create a dedicated local reviewer with permission to read and decide saved results. This grants no model, workspace or execution permission.</p>
@@ -341,7 +345,7 @@ export function Inbox() {
               </div>
             </section>
           )}
-          {results.actorId && !results.loading && !results.items.length && !results.error && (
+          {available && !results.items.length && !results.error && (
             <section className="results-empty">
               <h2>You’re up to date</h2>
               <p>No saved planning results are currently awaiting your review.</p>

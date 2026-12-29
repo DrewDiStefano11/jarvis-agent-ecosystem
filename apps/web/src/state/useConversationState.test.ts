@@ -9,12 +9,12 @@ vi.mock('../api/client', async importOriginal => ({
   post: vi.fn(),
 }))
 
-const choice = { actorId: 'local-operator', provider: 'screened', model: 'model/v1' }
+const choice = { actorId: 'local-operator', integration: 'groq', provider: 'screened', model: 'model/v1' }
 const text = 'How do clouds form?'
 const completed = {
   id: 'chat-hosted', title: 'Clouds', updatedAt: '2026-12-29T00:00:00Z',
   completedTurns: 1, historyTruncated: false,
-  turns: [{ id: 'one', text, model: 'hosted://screened/model/v1', reply: 'Water condenses.', observedAt: '2026-12-29T00:00:00Z' }],
+  turns: [{ id: 'one', text, model: 'hosted://groq@screened/model/v1', reply: 'Water condenses.', observedAt: '2026-12-29T00:00:00Z' }],
 }
 
 beforeEach(() => vi.resetAllMocks())
@@ -32,7 +32,7 @@ it('uses one explicit isolated request and resumes locally on the following turn
   expect(path).toBe('/api/conversations/qualified-turns')
   expect(init).toMatchObject({ method: 'POST', redirect: 'error', headers: { 'X-Jarvis-Actor-Id': choice.actorId } })
   expect(JSON.parse(String(init?.body))).toEqual({
-    requestId: expect.any(String), provider: choice.provider, model: choice.model, text,
+    requestId: expect.any(String), provider: choice.provider, integration: choice.integration, model: choice.model, text,
     disclosure: 'share-this-message-only',
   })
   expect(result.current.selected).toEqual(completed)
@@ -47,13 +47,13 @@ it('uses one explicit isolated request and resumes locally on the following turn
 it('retains an uncertain request ID only for the same operator, route and message', async () => {
   const { result } = renderHook(useConversationState)
   vi.mocked(request).mockRejectedValue(new Error('untrusted diagnostic'))
-  for (const selection of [choice, choice, { ...choice, model: 'other' }, { ...choice, actorId: 'changed' }]) {
+  for (const selection of [choice, choice, { ...choice, integration:'openrouter' }, { ...choice, model: 'other' }, { ...choice, actorId: 'changed' }]) {
     await act(async () => { expect(await result.current.send(text, selection)).toBe(false) })
   }
   const ids = vi.mocked(request).mock.calls.map(([, init]) => JSON.parse(String(init?.body)).requestId)
-  expect(ids).toHaveLength(4)
+  expect(ids).toHaveLength(5)
   expect(ids[0]).toBe(ids[1])
-  expect(new Set(ids).size).toBe(3)
+  expect(new Set(ids).size).toBe(4)
   expect(post).not.toHaveBeenCalled()
   expect(result.current.error).not.toContain('untrusted')
   expect(result.current.error).toMatch(/unconfirmed/i)

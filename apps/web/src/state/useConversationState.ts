@@ -15,6 +15,7 @@ export interface Conversation extends ConversationSummary {
 
 export interface HostedChoice {
   actorId: string
+  integration: string
   provider: string
   model: string
 }
@@ -95,16 +96,16 @@ export function useConversationState() {
     try {
       let thread: Conversation
       if (hosted) {
-        const { actorId, provider, model } = hosted
+        const { actorId, provider, model, integration } = hosted
         const previous = hostedRetry.current
         const requestId = previous && previous.text === text && previous.actorId === actorId
-          && previous.provider === provider && previous.model === model
+          && previous.integration === integration && previous.provider === provider && previous.model === model
           ? previous.requestId : crypto.randomUUID()
-        hostedRetry.current = { requestId, actorId, provider, model, text }
+        hostedRetry.current = { requestId, actorId, provider, model, integration, text }
         thread = await request<Conversation>('/api/conversations/qualified-turns', {
           method: 'POST', redirect: 'error', cache: 'no-store',
           headers: { 'X-Jarvis-Actor-Id': actorId },
-          body: JSON.stringify({ requestId, provider, model, text, disclosure: 'share-this-message-only' }),
+          body: JSON.stringify({ requestId, provider, model, integration, text, disclosure: 'share-this-message-only' }),
         })
         hostedRetry.current = null
       } else {

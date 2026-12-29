@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as client from '../src/api/client'
 import { Home } from '../src/pages/Home'
+import { useResultsState } from '../src/state/useResultsState'
 import { useAppStore } from '../src/state/AppStore'
 
 vi.mock('../src/state/AppStore', () => ({ useAppStore: vi.fn() }))
@@ -118,6 +119,30 @@ describe('Home Command Interface', () => {
     vi.mocked(useAppStore).mockReturnValue(makeStore())
   })
 
+  it('result_discovery reads the selected task once per reviewer refresh', async () => {
+    const store = makeStore()
+    store.goals.selected = {
+      id: 'goal-a', conversationId: 'conv-a', taskId: 'task-scout-1',
+      title: 'Plan release', messages: [], planning: true,
+    } as unknown as NonNullable<typeof store.goals.selected>
+    const read = vi.spyOn(client, 'request').mockImplementation(async path =>
+      path === '/api/results/operator' ? { actorId: 'reviewer' } : [],
+    )
+    function Page() {
+      store.results = useResultsState()
+      vi.mocked(useAppStore).mockReturnValue(store)
+      return <Home />
+    }
+    try {
+      render(<MemoryRouter><Page /></MemoryRouter>)
+      const reads = () => read.mock.calls.filter(([path]) => path.endsWith('/task-scout-1/executions'))
+      await act(async () => { await store.results.refresh() })
+      expect(reads()).toHaveLength(1)
+      await act(async () => { await store.results.refresh() })
+      expect(reads()).toHaveLength(2)
+    } finally { read.mockRestore() }
+  })
+
   it('renders living digital atmosphere with zero visible agent characters and reactive core state', () => {
     render(
       <MemoryRouter>
@@ -141,6 +166,141 @@ describe('Home Command Interface', () => {
     const textarea = screen.getByLabelText('Describe your goal')
     fireEvent.change(textarea, { target: { value: 'Check deployment readiness' } })
     expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'listening')
+  })
+
+  it('uses dated, non-demo completions and never upgrades a status to a verified delivery', () => {
+    const store = makeStore()
+    const task = store.tasks[0]!
+    const completed = { ...task, status: 'completed' as const, completedAt: '2026-12-29T01:00:00Z' }
+    store.tasks = [
+      { ...completed, id: 'task-completed', title: 'Seeded victory' },
+      { ...task, id: 'task-demo-research', title: 'Simulator research' },
+      { ...task, id: 'task-demo-artifacts', title: 'Simulator indexing' },
+      { ...completed, id: 'undated', title: 'Missing time', completedAt: null },
+      { ...completed, id: 'invalid', title: 'Broken time', completedAt: 'unknown' },
+      { ...completed, id: 'older', title: 'First task' },
+      { ...completed, id: 'newer', title: 'Latest task', completedAt: '2026-12-28T21:00:00-05:00' },
+    ]
+    store.approvals = [{ ...store.approvals[0]!, taskId: 'task-demo', title: 'Demo permission' }]
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText('Latest recorded task completion')).toBeInTheDocument()
+    expect(screen.queryByText(/Completed deliverable|Demo permission|Seeded victory/)).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(screen.getByText('Completed tasks · 2')).toBeInTheDocument()
+    expect(screen.getByText(/Completion times alone/)).toBeInTheDocument()
+    const cards = Array.from(document.querySelectorAll('.workspace-answer button'))
+    expect(cards.map(card => card.querySelector('time')?.dateTime)).toEqual([
+      '2026-12-28T21:00:00-05:00', '2026-12-29T01:00:00Z',
+    ])
+    expect(cards[0]).toHaveTextContent('Latest task')
+    expect(cards[1]).toHaveTextContent('First task')
+    expect(store.chat.send).not.toHaveBeenCalled()
+    expect(store.goals.submit).not.toHaveBeenCalled()
+  })
+
+  it.each(['Improve task-level retries', 'Create risk-based review', 'Fix disk-space monitoring', 'Explain basic algebra'])('retains ordinary task titles for %s', title => {
+    const store = makeStore()
+    store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
+    store.approvals = []
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent(title)
+  })
+
+  it.each(['Replace sk-EXAMPLE', 'Rotate github_pat_EXAMPLE', 'API key: EXAMPLE', 'private_key=EXAMPLE', 'Authorization: Basic EXAMPLE'])('withholds sensitive task labels on Home and in answers for %s', title => {
+    const store = makeStore()
+    store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
+    store.approvals = []
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText('Latest recorded task completion')).toBeInTheDocument()
+    expect(document.body).not.toHaveTextContent('EXAMPLE')
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')
+    expect(document.body).not.toHaveTextContent('EXAMPLE')
+  })
+
+  it.each(['What deliverables are ready?', 'Status of report'])('masks copied task titles in the result listing for %s', text => {
+    const store = makeStore()
+    store.results.actorId = 'reviewer'
+    store.results.artifacts = [{ id: 'report', taskId: 'task-scout-1', name: 'Report github_pat_EXAMPLE', summary: 'password: EXAMPLE' }] as typeof store.results.artifacts
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')
+    expect(document.body).not.toHaveTextContent('EXAMPLE')
+  })
+
+  it.each([
+    ['missing', 'Unavailable'],
+    ['denied', 'Unavailable'],
+    ['loading', 'Loading'],
+    ['empty', '0'],
+  ])('distinguishes %s accepted deliverables from an observed zero', (status, label) => {
+    const store = makeStore()
+    store.results.actorId = status === 'missing' ? null : 'reviewer'
+    store.results.loading = status === 'loading'
+    store.results.error = status === 'denied' ? 'Access denied' : ''
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What deliverables are ready?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(screen.getByText(`Accepted deliverables · ${label}`)).toBeInTheDocument()
+    if (status === 'empty') expect(screen.getByText(/up to 100/i)).toBeInTheDocument()
+  })
+
+  it.each([
+    ['What tasks failed?', 'Failed tasks · 1'],
+    ['What are the current blockers?', 'Tasks blocked by dependencies · 1'],
+    ['What needs my attention?', 'Pending approvals · 1 · Output reviews · 1'],
+  ])('includes the relevant saved work for %s', (text, expected) => {
+    const store = makeStore()
+    const task = store.tasks[0]!
+    store.tasks = [
+      task,
+      { ...task, status: 'failed', id: 'broken' },
+      { ...task, status: 'waiting', id: 'dependent', blockedBy: ['broken'] },
+      { ...task, status: 'cancelled', id: 'dropped', blockedBy: ['broken'] },
+    ]
+    store.results.actorId = 'reviewer'
+    store.results.items = [{ execution: { taskId: task.id }, taskTitle: 'Draft ready' }] as typeof store.results.items
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent(expected)
+    if (text === 'What needs my attention?') {
+      expect(document.querySelector('.workspace-answer')).toHaveTextContent('Failed tasks · 1 · Waiting on dependencies · 1')
+    }
+    expect(store.chat.send).not.toHaveBeenCalled()
+    expect(store.goals.submit).not.toHaveBeenCalled()
+  })
+
+  it('keeps the Home and briefing counts in agreement for assigned, retrying and queued tasks', () => {
+    const store = makeStore()
+    const task = store.tasks[0]!
+    store.tasks = [
+      { ...task, id: 'retry', status: 'retrying' },
+      { ...task, id: 'assigned', status: 'assigned' },
+      { ...task, id: 'saved', status: 'queued' },
+      { ...task, id: 'task-demo', status: 'assigned' },
+      { ...task, id: 'task-failed', status: 'failed' },
+      { ...task, id: 'task-queued', status: 'queued' },
+    ]
+    store.approvals = []
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText('2 active task records')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'Workspace summary' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(screen.getByText(/0 completed · 2 active · 1 queued · 0 pending approvals · 0 blocked/)).toBeInTheDocument()
+    expect(screen.getByText(/exclude built-in demos/)).toBeInTheDocument()
   })
 
   it('supports keyboard 3D rotation and zoom without exposing any Reset View control', () => {
@@ -218,13 +378,13 @@ describe('Home Command Interface', () => {
     const store = makeStore()
     store.runtime = { ...store.runtime, actorId: 'operator' }
     vi.mocked(useAppStore).mockReturnValue(store)
-    const preview = vi.spyOn(client, 'request').mockResolvedValue({ provider: 'screened', model: 'exact' })
+    const preview = vi.spyOn(client, 'request').mockResolvedValue({ provider: 'screened', integration: 'groq', model: 'exact' })
     try {
       render(<MemoryRouter><Home /></MemoryRouter>)
       const composer = screen.getByLabelText('Describe your goal')
       fireEvent.change(composer, { target: { value: 'Why is the sky blue?' } })
       const check = () => fireEvent.click(screen.getByRole('button', { name: 'Check hosted option' }))
-      const send = () => screen.findByRole('button', { name: 'Send only this message to screened / exact' })
+      const send = () => screen.findByRole('button', { name: 'Send only this message to groq / exact' })
       expect(preview).not.toHaveBeenCalled()
       check()
       await send()
@@ -238,7 +398,7 @@ describe('Home Command Interface', () => {
       check()
       fireEvent.click(await send())
       await waitFor(() => expect(store.chat.send).toHaveBeenCalledWith('How do clouds form?', {
-        provider: 'screened', model: 'exact', actorId: 'operator',
+        provider: 'screened', integration: 'groq', model: 'exact', actorId: 'operator',
       }))
       expect(store.chat.send).toHaveBeenCalledTimes(1)
       expect(store.goals.submit).not.toHaveBeenCalled()

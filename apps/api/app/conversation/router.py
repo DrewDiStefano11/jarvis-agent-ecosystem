@@ -4,9 +4,11 @@ from fastapi import APIRouter, Depends, Request, Response
 
 from app.core.errors import DomainError
 from app.models.conversation import (
+    ApproveHomeScreen,
     ConversationId,
     ConversationSummary,
     ConversationView,
+    HomeScreenPlan,
     QualifiedConversationRoute,
     QualifiedConversationTurn,
     SendConversationTurn,
@@ -41,6 +43,25 @@ def qualified_route(request: Request, actor: Annotated[object, Depends(configura
     from app.conversation.qualified import available_route
 
     return TypedApiResponse(data=available_route(request.app.state, actor))
+
+
+@router.get("/qualified-screen", response_model=TypedApiResponse[HomeScreenPlan])
+def preview_home_screen(request: Request, actor: Annotated[object, Depends(configuration_actor)]):
+    """Return the exact synthetic challenge without spending a request."""
+    from app.conversation.screen import preview
+
+    return TypedApiResponse(data=preview(request.app.state, actor))
+
+
+@router.post("/qualified-screen", response_model=TypedApiResponse[HomeScreenPlan])
+async def run_home_screen(
+    body: ApproveHomeScreen,
+    request: Request,
+    actor: Annotated[object, Depends(configuration_actor)],
+):
+    from app.conversation.screen import run
+
+    return TypedApiResponse(data=await run(request.app.state, actor, body))
 
 
 @router.get("/{identifier}", response_model=TypedApiResponse[ConversationView])

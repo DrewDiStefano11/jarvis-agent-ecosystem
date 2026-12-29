@@ -2,12 +2,13 @@ import type { Task } from '../types/contracts'
 
 export function workspaceQuestion(input: string) {
   const query = input.trim().toLowerCase().replaceAll('’', "'").replace(/[?.!]+$/, '').replace(/\s+/g, ' ')
-  if (/^(what needs (my )?(approval|attention)|what('s| is) (pending|awaiting) (my )?approval|show (me )?(my )?pending approvals)$/.test(query)) return 'approvals'
+  if (/^what needs (my )?attention$/.test(query)) return 'attention'
+  if (/^(what needs (my )?approval|what('s| is) (pending|awaiting) (my )?approval|show (me )?(my )?pending approvals)$/.test(query)) return 'approvals'
   if (/^(what are you (working on|doing)|what('s| is) (running|in progress|active)|show (me )?(my )?(active|running) tasks|which tasks are (running|active|in progress))( right now)?$/.test(query)) return 'active'
   if (/^(what('s| is) (queued|in the queue)|show (me )?(my )?queued tasks|which tasks are queued)$/.test(query)) return 'queued'
-  if (/^(what('s| is) blocked|show (me )?(my )?blocked tasks|which tasks are blocked)$/.test(query)) return 'blocked'
-  if (/^(what failed|show (me )?failed tasks|which tasks failed)$/.test(query)) return 'failed'
-  if (/^(what('s| is) (done|completed)|show (me )?completed tasks|which tasks are (done|completed))$/.test(query)) return 'completed'
+  if (/^(what are (the )?(current )?blockers|what('s| is) blocked|show (me )?(my )?blocked tasks|which tasks are blocked)$/.test(query)) return 'blocked'
+  if (/^(what failed|show (me )?failed tasks|(what|which) tasks (have )?failed)$/.test(query)) return 'failed'
+  if (/^(what('s| is) (done|completed)|show (me )?completed tasks|which tasks are (done|completed)|what tasks have you (actually )?completed)$/.test(query)) return 'completed'
   if (/^(daily briefing|give me a( daily)? briefing|summarize (today|work|workspace)|workspace summary|what happened|give me an update)$/.test(query)) return 'briefing'
   if (/^(which agents are active|show (me )?(the )?agents|agent status|who is working)$/.test(query)) return 'agents'
   if (/^(show (me )?(my )?projects|list projects|project status|how are my projects)$/.test(query)) return 'projects'
@@ -50,8 +51,23 @@ export function needsClarification(input: string) {
 }
 
 export function matchesQuestion(task: Pick<Task, 'status' | 'blockedBy'>, question: Exclude<Question, object>) {
-  if (question === 'blocked') return task.blockedBy.length > 0
-  if (question === 'active') return ['planning', 'in_progress', 'retrying'].includes(task.status)
-  if (question === 'briefing' || question === 'agents' || question === 'projects' || question === 'system' || question === 'deliverables') return false
+  if (question === 'blocked') return !['completed', 'cancelled', 'failed'].includes(task.status) && task.blockedBy.length > 0
+  if (question === 'active') return ['planning', 'in_progress', 'assigned', 'retrying'].includes(task.status)
+  if (question === 'attention' || question === 'briefing' || question === 'agents' || question === 'projects' || question === 'system' || question === 'deliverables') return false
   return task.status === question
+}
+
+// The completion flag alone does not establish when a task finished.
+export function recordedCompletions(tasks: readonly Task[]) {
+  return tasks
+    .filter(task => task.status === 'completed' && task.completedAt && Number.isFinite(Date.parse(task.completedAt)))
+    .sort((a, b) => Date.parse(b.completedAt!) - Date.parse(a.completedAt!) || b.id.localeCompare(a.id))
+}
+
+// Match the Home conversation boundary before showing user-supplied task
+// and approval labels in command answers, activity cards or review prompts.
+export function taskLabel(title: string) {
+  return /(?:api|private)[\s_-]*key|authorization|password|credential|secret|token|gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s/i.test(title)
+    || /\b[Bb][Aa][Ss][Ii][Cc]\s+(?:[A-Za-z0-9+/]+[A-Z0-9+/=][A-Za-z0-9+/=]*|\S{16,})/.test(title)
+    ? '[title withheld]' : title
 }
