@@ -330,7 +330,7 @@ async def test_searxng_checks_authority_and_deadline_after_loopback_connect(monk
         (200, {"content-encoding": "gzip"}, b"", "RESPONSE_INVALID"),
         (200, {"content-length": "262145"}, b"", "RESPONSE_LIMIT"),
         (200, {"content-length": "8"}, b"{}", "RESPONSE_INVALID"),
-        (200, {}, b"x" * 262145, "RESPONSE_LIMIT"),
+        pytest.param(200, {}, b"x" * 262145, "RESPONSE_LIMIT", id="oversized-body"),
         (200, {}, b'{"results":[],"results":[]}', "RESPONSE_INVALID"),
         (200, {}, b'{"results":[],"unresponsive_engines":[["test","timeout"]]}', "UNAVAILABLE"),
         (200, {}, b'{"results":[{"url":"https://localhost","title":"x"}]}', "RESPONSE_INVALID"),
