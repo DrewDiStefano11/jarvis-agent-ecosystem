@@ -413,6 +413,9 @@ def test_campaign_covers_first_day_and_requires_elapsed_time(
             return start + timedelta(seconds=seconds)
 
     monkeypatch.setattr(host, "datetime", Clock)
+    monkeypatch.setattr(
+        "app.runtime_supervisor.reliability.utc_now", lambda: Clock.now(UTC).isoformat()
+    )
     home = tmp_path / "runtime"
     record_event(home, "supervisor.started", at=start)
     record_event(home, "supervisor.started", at=start + timedelta(minutes=10))
@@ -498,6 +501,10 @@ def test_reject_invalid_campaign_start(tmp_path, value):
         "unknown",
         "deleted",
         "tail_failure",
+        "lost_tail",
+        "inflated",
+        "future",
+        "old",
         "both",
         "excess",
         "offset",
@@ -534,6 +541,14 @@ def test_campaign_cannot_consume_ambiguous_ledger_or_launch_live_work(tmp_path, 
         row["event.supervisor.activeDay"] = 0
     if bad == "offset":
         document["recentEvents"][-1]["at"] = last
+    if bad == "lost_tail":
+        document["recentEvents"].pop()
+    if bad == "inflated":
+        row["event.supervisor.activeDay"] += 1
+    if bad == "future":
+        document["updatedAt"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    if bad == "old":
+        document["updatedAt"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     if bad == "tail_failure":
         document["recentEvents"].append(
             {
@@ -584,9 +599,11 @@ def test_campaign_cannot_consume_ambiguous_ledger_or_launch_live_work(tmp_path, 
     assert check["status"] == report["criteria"][0]["status"] == expected
     assert check["ledgerEvidence"] in {"missing", "invalid"}
     assert check["recoverySignals"] is None
+    assert check["observedDays"] is None
     assert live["reason"] == "requested_preflight_not_passing"
     text = next((tmp_path / "out").glob("*/acceptance.md")).read_text(encoding="utf-8")
     assert "Recovery counts unavailable" in text
+    assert "UTC date coverage unavailable" in text
     assert "The ledger recorded" not in text
 
 
@@ -632,3 +649,15 @@ def test_acceptance_uses_a_single_snapshot_and_excludes_raw_event_details(tmp_pa
     assert result["ledgerEvidence"] == "complete"
     assert result["recoverySignals"]["processFailures"] == 1
     assert "private diagnostic" not in json.dumps(result)
+
+
+def test_acceptance_respects_normal_event_retention(tmp_path):
+    from app.runtime_supervisor.reliability import MAX_RECENT_EVENTS, record_event
+
+    home = tmp_path / "runtime"
+    _write_reliability_window(home, days=8)
+    for _ in range(MAX_RECENT_EVENTS + 2):
+        record_event(home, "backup.success")
+    result = host.evaluate_reliability(home, 8)
+    assert result["status"] == "PASS"
+    assert result["summary"]["backupSuccesses"] == MAX_RECENT_EVENTS + 2

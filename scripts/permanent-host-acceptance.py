@@ -216,10 +216,15 @@ def _ledger_integrity(document, summary, now):
         and 0 < len(events) <= MAX_RECENT_EVENTS
     )
     failed = False
+    total = 0
+    updated = None
     try:
-        if datetime.fromisoformat(document["updatedAt"]).utcoffset() is None:
+        stamp = datetime.fromisoformat(document["updatedAt"])
+        if stamp.utcoffset() is None or stamp > now:
             valid = False
-    except (TypeError, ValueError, KeyError):
+        else:
+            updated = stamp.astimezone(UTC)
+    except (TypeError, ValueError, KeyError, OverflowError):
         valid = False
     for day, counters in days.items() if isinstance(days, dict) else ():
         try:
@@ -236,6 +241,10 @@ def _ledger_integrity(document, summary, now):
             )
         ):
             valid = False
+        else:
+            total += sum(counters.values())
+    if not isinstance(events, list) or len(events) != min(MAX_RECENT_EVENTS, total):
+        valid = False
     tail = {}
     for item in events if isinstance(events, list) else ():
         try:
@@ -243,6 +252,8 @@ def _ledger_integrity(document, summary, now):
             if at.utcoffset() is None or at > now:
                 valid = False
                 continue
+            if updated is None or at > updated:
+                valid = False
             day = at.astimezone(UTC).date().isoformat()
             kind, component = item["kind"], item["component"]
             if summary["windowStart"] <= day <= summary["windowEnd"] and kind in (
@@ -316,7 +327,7 @@ def evaluate_reliability(
             "workerLivenessRecoveries": summary["workerLivenessRecoveries"],
         },
         "windowDays": summary["windowDays"],
-        "observedDays": summary["observedDays"],
+        "observedDays": summary["observedDays"] if valid else None,
         "windowComplete": evidence == "complete",
         "summary": summary if valid else None,
     }
@@ -579,10 +590,13 @@ def main(argv: list[str] | None = None) -> int:
     ]
     lines += [f"- {check['name']}: {check['status']}" for check in checks]
     if reliability_check is not None:
-        lines.append(
-            f"- reliability window observed: {reliability_check['observedDays']}/"
-            f"{reliability_check['windowDays']} UTC days"
-        )
+        if reliability_check["observedDays"] is None:
+            lines.append("- UTC date coverage unavailable.")
+        else:
+            lines.append(
+                f"- reliability window observed: {reliability_check['observedDays']}/"
+                f"{reliability_check['windowDays']} UTC days"
+            )
         signals = reliability_check["recoverySignals"]
         if signals is None:
             lines.append(
