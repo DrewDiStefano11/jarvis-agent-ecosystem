@@ -641,10 +641,13 @@ class RuntimeSupervisor:
             self.sleep(min(0.25, self.config.health_interval_seconds))
         if self.stop_requested:
             return False
+        self._record_startup_timeout(managed)
+        return False
+
+    def _record_startup_timeout(self, managed: ManagedProcess) -> None:
         if self._terminate(managed, reason="health startup timeout"):
             managed.process = None
         self._record_failure(managed, "health startup timeout", event="process.startupTimeout")
-        return False
 
     def _dependencies_ready(self, name: str) -> bool:
         api = self.processes["api"]
@@ -671,6 +674,8 @@ class RuntimeSupervisor:
         now = self.clock()
         if now < managed.next_restart_at:
             return
+        if managed.definition.name == "api":
+            self.last_api_health = None
         log = component_logger(self.logger, managed.definition.name)  # type: ignore[arg-type]
         environment = dict(self.config.environment)
         if managed.definition.name != "api" or self.config.remote_listener is None:
@@ -720,7 +725,7 @@ class RuntimeSupervisor:
                         managed.process = None
                     self._record_failure(managed, f"start failed: {reason}")
                     return
-            managed.state = "running"
+            managed.state = "starting" if managed.definition.health_url is not None else "running"
             managed.health = "starting"
             managed.health_detail = None
             managed.termination_failed = False
@@ -823,6 +828,18 @@ class RuntimeSupervisor:
                 self._record_failure(managed, f"process exited with code {exit_code}")
                 continue
             if managed.termination_failed:
+                continue
+            if managed.state == "starting":
+                health = self._probe_managed(managed)
+                managed.health_detail = health.detail
+                if health.available:
+                    managed.health = health.status
+                    managed.state = "running"
+                elif (
+                    managed.started_at is not None
+                    and self.clock() - managed.started_at >= self.config.startup_timeout_seconds
+                ):
+                    self._record_startup_timeout(managed)
                 continue
             if (
                 managed.started_at is not None
@@ -1110,6 +1127,8 @@ class RuntimeSupervisor:
             return "degraded"
         if any(item.health not in {"healthy", "starting"} for item in enabled):
             return "degraded"
+        if any(item.state == "starting" for item in enabled):
+            return "starting"
         if all(item.process is not None and item.process.poll() is None for item in enabled):
             return "running"
         return "starting"
@@ -1149,6 +1168,12 @@ class RuntimeSupervisor:
             emergency = self.last_system_status.get("emergencyStop")
             app_status = self.last_system_status.get("status")
             last_app_shutdown = self.last_system_status.get("lastCleanShutdown")
+        api = self.processes["api"]
+        api_probe = (
+            self.last_api_health
+            if api.process is not None and api.process.poll() is None and not api.termination_failed
+            else None
+        )
         state: dict[str, object] = {
             "schemaVersion": 1,
             "supervisorState": supervisor_state,
@@ -1167,8 +1192,8 @@ class RuntimeSupervisor:
                 name: self._process_payload(managed) for name, managed in self.processes.items()
             },
             "apiHealth": {
-                "available": self.last_api_health.available if self.last_api_health else False,
-                "status": self.last_api_health.status if self.last_api_health else "unknown",
+                "available": api_probe.available if api_probe is not None else False,
+                "status": api_probe.status if api_probe is not None else api.health,
                 "applicationStatus": app_status,
             },
             "webHealth": {"status": self.processes["web"].health},

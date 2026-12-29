@@ -164,8 +164,10 @@ Startup order is:
 The supervisor distinguishes an alive process, an available endpoint, the application's authoritative
 `healthy`/`degraded` response, and failure. Application-level degraded state does not by itself restart
 FastAPI: recovery-required state, emergency stop, a stale worker, or another authoritative application
-condition must remain inspectable. A crashed child is restarted. An unavailable required endpoint is
-restarted after three consecutive failed probes by default.
+condition must remain inspectable. After a crash, replacement API and web processes get the
+same configured startup window as their first launch. They remain starting until the endpoint
+responds and record a startup timeout if it stays unavailable. An endpoint that has already
+passed readiness is restarted after three consecutive failed probes by default.
 
 The autonomous worker has no HTTP health endpoint, so the supervisor also checks its application
 liveness record in `/api/system/status`. When `autonomousWorker.status` is `degraded` with
@@ -180,7 +182,8 @@ worker liveness failure.
 
 Each failure increments a bounded 20-entry history and schedules exponential backoff. Defaults begin
 at one second and cap at five minutes. A process that remains alive for five minutes resets its
-consecutive-failure backoff. Repeated failures remain visible as degraded/failed and retries never
+consecutive-failure backoff once its startup probe has passed, when applicable.
+Repeated failures remain visible as degraded/failed and retries never
 become a hot loop.
 
 The known-good record contains the repository, startup timestamp, current SHA, successful health
