@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+from pydantic import TypeAdapter
 from sqlalchemy import and_, or_, select
 
 from app.agent_runtime.repository import RuntimeExecutionFence
@@ -10,7 +11,10 @@ from app.db.models import AuditEventRow, TaskRow
 from app.github_publication.lifecycle import ZERO, fold
 from app.models.agent_runtime import RecordCheckpointCommand
 from app.models.publication_lifecycle import PublicationEntry
+from app.models.self_build import Identifier
 from app.self_build.policy import digest
+
+_COMMAND = TypeAdapter(Identifier)
 
 EVENT = "github.publication.entry"
 
@@ -51,7 +55,10 @@ def require_original_intent(session, plan, request, operation_id):
             ),
             or_(
                 data["operationId"].as_string().is_distinct_from(operation_id),
-                data["commandId"].as_string().is_distinct_from(request.command_id),
+                and_(
+                    data["entry"]["kind"].as_string().is_distinct_from("observation"),
+                    data["commandId"].as_string().is_distinct_from(request.command_id),
+                ),
             ),
         )
         .limit(1)
@@ -89,17 +96,25 @@ class PublicationJournal:
                 for event in events
             )
             snapshot = fold(entries)
+            # Historical manual observations selected the operation by
+            # URL and could use a separate valid command. They cannot
+            # establish effect identity. Every new append, including an
+            # observation, still goes through require_original_intent.
+            for event, entry in zip(events, entries, strict=True):
+                command = _COMMAND.validate_python(
+                    event.payload["payload"]["commandId"], strict=True
+                )
+                if (
+                    entry.kind != "observation"
+                    and publication_id(snapshot.plan, command) != operation_id
+                ):
+                    fail()
             if (
                 snapshot.operation_id != operation_id
                 or snapshot.plan.workspace_id != row.id
                 or snapshot.plan.task_id != row.task_id
                 or snapshot.plan.actor_id != row.actor_id
                 or snapshot.plan.runtime_run_id != row.runtime_run_id
-                or any(
-                    publication_id(snapshot.plan, event.payload["payload"]["commandId"])
-                    != operation_id
-                    for event in events
-                )
             ):
                 fail()
             return entries

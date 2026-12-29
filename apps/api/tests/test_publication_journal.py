@@ -332,3 +332,78 @@ def test_publication_claim_is_serialized_with_native_audit(ledger):
             )
             == 1
         )
+
+
+@pytest.mark.parametrize(
+    "different", ["observation", "pr_created", "prepared", "invalid_observation"]
+)
+def test_historical_manual_observation_is_readable_without_rebinding_effects(ledger, different):
+    from tests.test_github_publication_readiness import observation
+    from tests.test_publication_lifecycle import entry
+
+    c = ledger
+    op = operation(c, c.request)
+    legacy_command = "" if different == "invalid_observation" else "historical-observe"
+    changed_kind = "observation" if different == "invalid_observation" else different
+    measured = observation().model_dump(mode="json")
+    previous = None
+    # The original manual observation accepted a separate command on the
+    # operation URL. Reproduce its genuine envelope, audit and outbox rows.
+    with c.repository.leases._write() as session:
+        for kind, details in (
+            ("prepared", dict(plan=c.plan.model_dump(mode="json"))),
+            ("push_intent", dict(request_digest="a" * 64)),
+            ("pushed", {}),
+            ("pr_intent", dict(request_digest="b" * 64)),
+            (
+                "pr_created",
+                dict(pr_number=12, pr_url="https://github.com/example/repository/pull/12"),
+            ),
+            ("observation", dict(observation=measured)),
+        ):
+            previous = entry(kind, previous, operation_id=op, **details)
+            c.journal.service.native.preparation.git.event(
+                session,
+                c.row,
+                c.actor,
+                EVENT,
+                dict(
+                    operationId=op,
+                    commandId=legacy_command if kind == changed_kind else c.request.command_id,
+                    approvalId=c.request.approval_id,
+                    entry=previous.model_dump(mode="json"),
+                ),
+            )
+    if different != "observation":
+        with pytest.raises(DomainError):
+            c.journal.read(c.actor, c.row.id, op)
+        return
+
+    current = c.journal.read(c.actor, c.row.id, op)
+    assert current.digest == previous.entry_digest and current.pr_number == 12
+    for command in (legacy_command, "new-observation"):
+        with pytest.raises(DomainError):
+            c.journal.append(
+                c.actor,
+                c.request.model_copy(update={"command_id": command}),
+                op,
+                c.plan,
+                "observation",
+                pins,
+                expected=current,
+                observation=measured,
+                validation_confirmed_digest=c.plan.validation_journal_digest,
+            )
+    following = c.journal.append(
+        c.actor,
+        c.request,
+        op,
+        c.plan,
+        "observation",
+        pins,
+        expected=current,
+        observation=measured,
+        validation_confirmed_digest=c.plan.validation_journal_digest,
+    )
+    assert following.sequence == current.sequence + 1
+    assert c.journal.read(c.actor, c.row.id, op) == following
