@@ -44,10 +44,11 @@ export function Library() {
   const canOpenAgent = typeof selectAgent === 'function'
 
   const byTask = new Map(tasks.map(task => [task.id, task]))
+  const available = Boolean(results.loaded && results.actorId && !results.loading)
   const jsonCount = results.artifacts.filter(a => a.name.toLowerCase().endsWith('.json')).length
   const mdCount = results.artifacts.length - jsonCount
 
-  const filtered = results.artifacts
+  const filtered = (available ? results.artifacts : [])
     .filter(item => {
       const isJson = item.name.toLowerCase().endsWith('.json')
       if (formatFilter === 'json' && !isJson) return false
@@ -89,12 +90,12 @@ export function Library() {
             <p className="eyebrow">Knowledge Archive</p>
             <h1>Library</h1>
           </div>
-          <div className="lib-pill-strip" aria-label="Library archive summary">
-            <span className="lib-summary-pill is-emerald"><i aria-hidden="true" />{results.artifacts.length} Verified</span>
+          {available && <div className="lib-pill-strip" aria-label="Library archive summary">
+            <span className="lib-summary-pill is-emerald"><i aria-hidden="true" />{results.artifacts.length} Accepted</span>
             <span className="lib-summary-pill">{mdCount} MD</span>
             <span className="lib-summary-pill">{jsonCount} JSON</span>
             <span className="lib-summary-pill">SHA-256</span>
-          </div>
+          </div>}
         </div>
 
         <div className="lib-bar-controls">
@@ -128,24 +129,24 @@ export function Library() {
                 className={`lib-filter-tab ${formatFilter === 'all' ? 'is-active' : ''}`}
                 onClick={() => setFormatFilter('all')}
               >
-                All ({results.artifacts.length})
+                All ({available ? results.artifacts.length : '–'})
               </button>
               <button
                 type="button"
                 className={`lib-filter-tab ${formatFilter === 'md' ? 'is-active' : ''}`}
                 onClick={() => setFormatFilter('md')}
               >
-                Markdown ({mdCount})
+                Markdown ({available ? mdCount : '–'})
               </button>
               <button
                 type="button"
                 className={`lib-filter-tab ${formatFilter === 'json' ? 'is-active' : ''}`}
                 onClick={() => setFormatFilter('json')}
               >
-                JSON ({jsonCount})
+                JSON ({available ? jsonCount : '–'})
               </button>
             </div>
-            <span className="lib-count-badge">{filtered.length} of {results.artifacts.length} outputs</span>
+            {available && <span className="lib-count-badge">{filtered.length} of {results.artifacts.length} outputs</span>}
             <Link to="/inbox" className="lib-inbox-shortcut">Review Inbox →</Link>
           </div>
 
@@ -156,7 +157,9 @@ export function Library() {
           ) : null}
 
           <div className="lib-shelf-scroll">
-            {filtered.length === 0 ? (
+            {!available ? (
+              <div className="empty-box">{results.loading ? 'Loading accepted outputs…' : 'Accepted outputs unavailable.'}</div>
+            ) : filtered.length === 0 ? (
               <div className="empty-box">
                 {results.artifacts.length === 0
                   ? 'No accepted deliverables recorded yet. Accept reviewed model output in Inbox to archive it here.'

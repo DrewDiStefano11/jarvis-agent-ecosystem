@@ -1,7 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Home } from '../src/pages/Home'
+import { useResultsState } from '../src/state/useResultsState'
+import * as client from '../src/api/client'
 import { useAppStore } from '../src/state/AppStore'
 
 vi.mock('../src/state/AppStore', () => ({ useAppStore: vi.fn() }))
@@ -115,6 +117,30 @@ describe('Home Command Interface', () => {
     localStorage.clear()
     delete document.documentElement.dataset.homeImmersive
     vi.mocked(useAppStore).mockReturnValue(makeStore())
+  })
+
+  it('result_discovery reads the selected task once per reviewer refresh', async () => {
+    const store = makeStore()
+    store.goals.selected = {
+      id: 'goal-a', conversationId: 'conv-a', taskId: 'task-scout-1',
+      title: 'Plan release', messages: [], planning: true,
+    } as unknown as NonNullable<typeof store.goals.selected>
+    const read = vi.spyOn(client, 'request').mockImplementation(async path =>
+      path === '/api/results/operator' ? { actorId: 'reviewer' } : [],
+    )
+    function Page() {
+      store.results = useResultsState()
+      vi.mocked(useAppStore).mockReturnValue(store)
+      return <Home />
+    }
+    try {
+      render(<MemoryRouter><Page /></MemoryRouter>)
+      const reads = () => read.mock.calls.filter(([path]) => path.endsWith('/task-scout-1/executions'))
+      await act(async () => { await store.results.refresh() })
+      expect(reads()).toHaveLength(1)
+      await act(async () => { await store.results.refresh() })
+      expect(reads()).toHaveLength(2)
+    } finally { read.mockRestore() }
   })
 
   it('renders living digital atmosphere with zero visible agent characters and reactive core state', () => {

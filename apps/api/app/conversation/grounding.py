@@ -16,7 +16,15 @@ _TOPICS = {
     "failed": r"^(?:what failed|(?:which|what) tasks (?:have )?failed|(?:show|list)(?: me)? failed tasks)[?.!]*$",
     "attention": r"^what needs (?:my )?attention[?.!]*$",
     "models": r"\b(?:models?|ollama|providers?)\b",
-    "authorization": r"\b(?:autonom\w*|permissions?|block(?:ed|ing|ers?)|prevent\w*|authoriz\w*)\b",
+    "authorization": (
+        r"\b(?:autonom\w*|permission|blocked|prevent\w*|authoriz\w*)\b"
+        r"|\b(?:your|jarvis|workspace|worker|task|current) (?:blockers?|permissions)\b"
+        r"|\b(?:blocking|blockers? (?:in|for)) (?:(?:my|our|the|this) )?"
+        r"(?:you|us|jarvis|progress|execution|workspace|development|tasks?|work|goals?|worker)\b"
+        r"|\bpermissions (?:do you|does jarvis|are (?:missing|required|needed))\b"
+        r"|^(?:what(?:['’]s| is| are)|show|list)(?: me)?(?: the| my| our)? "
+        r"(?:blockers?|permissions)(?: right now)?[?.!]*$"
+    ),
     "next": r"\b(?:what should|what can (?:we|i) do|work on next|next step)\b",
     "agents": r"\b(?:agents?|specialists?|who is working)\b",
     "capabilities": r"\b(?:capabilities|what can you do|what do you support)\b",

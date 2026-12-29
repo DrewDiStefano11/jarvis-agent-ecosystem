@@ -147,7 +147,7 @@ export function Home() {
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
   const selectedId = goals.selected?.id
   const plannedTask = goals.selected?.planning ? goals.selected.taskId : undefined
-  const taskReadError = plannedTask ? results.taskErrors?.[plannedTask] : undefined
+  const taskReadError = plannedTask ? results.taskErrors?.[plannedTask] ?? '' : ''
   const updatedAt = selectedTask?.updatedAt
 
   useEffect(() => {

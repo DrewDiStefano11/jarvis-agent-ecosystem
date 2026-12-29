@@ -270,7 +270,10 @@ class ConversationService:
                 prior = previous.text
                 # Do not feed earlier workspace labels into ordinary chat.
                 # Operational follow-ups use the current snapshot.
-                if prior_topic in {"completed", "failed", "work", "plans", "next", "authorization"}:
+                # Older releases could answer a capability question with
+                # task history. Do not infer a safe old reply from today's
+                # topic label, even if that topic never displays titles now.
+                if prior_topic is not None:
                     continue
                 messages.extend(
                     [

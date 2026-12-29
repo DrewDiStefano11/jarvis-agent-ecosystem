@@ -139,6 +139,34 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
         records[4].title = "API key: EXAMPLE"
         records[3].title = "Authorization: Basic EXAMPLE"
         reply = await answer()
+        # On an earlier release this question was classified as work and
+        # could include workspace labels. A changed topic cannot expose
+        # those labels when the next turn is ordinary chat.
+        from app.models.conversation import SendConversationTurn
+
+        history = home_app.state.conversation_service.repository
+        previous = SendConversationTurn(
+            requestId=uuid4(), text="Can you use a browser to check my tasks?"
+        )
+        thread, _ = history.begin(previous)
+        history.finish(
+            str(previous.requestId),
+            thread.id,
+            reply="No native model work is currently executing.\n\nsample 7 · assigned.",
+            model="fixture:local",
+            observed_at=now,
+        )
+        upgraded = await web.post(
+            "/api/conversations/turns",
+            json={
+                "requestId": str(uuid4()),
+                "conversationId": thread.id,
+                "expectedTurns": 1,
+                "text": "Hello again!",
+            },
+        )
+        assert upgraded.status_code == 200
+        assert "sample 7" in upgraded.json()["data"]["turns"][0]["reply"]
         # The first follow-up moves to the start of the four-turn prompt
         # window. Its original question must still govern filtering.
         context = {}
@@ -406,6 +434,28 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
     ],
 )
 def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(text, expected):
+    assert operational_topic(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("What are beta blockers?", None),
+        ("How does non-blocking I/O work?", None),
+        ("How do Unix file permissions work?", None),
+        ("What is blocking in theater?", None),
+        ("What are the current blockers?", "authorization"),
+        ("What's blocking you?", "authorization"),
+        ("What is blocking progress?", "authorization"),
+        ("Which permissions do you have?", "authorization"),
+        ("What permissions does Jarvis need?", "authorization"),
+        ("Show my blocked tasks", "authorization"),
+        ("What are the blockers for this workspace?", "authorization"),
+        ("List the blockers", "authorization"),
+        ("What is blocking my task?", "authorization"),
+    ],
+)
+def test_workspace_blocker_questions_preserve_general_conversation(text, expected):
     assert operational_topic(text) == expected
 
 

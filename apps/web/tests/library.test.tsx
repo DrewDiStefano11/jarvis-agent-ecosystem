@@ -61,6 +61,7 @@ describe('Library verified archive workspace', () => {
 
     vi.mocked(useAppStore).mockReturnValue({
       results: {
+        actorId: 'reviewer-1', loaded: true,
         artifacts,
         previews: {
           'art-md': {
@@ -158,4 +159,14 @@ it.each(['same', 'new', 'absent'])('rechecks the Home artifact after Library rev
     content.mockRestore()
     read.mockRestore()
   }
+})
+
+it.each([true, false])('result_discovery withholds unmeasured archive counts (loading %s)', loading => {
+  vi.mocked(useAppStore).mockReturnValue({
+    results: { loading, loaded: false, actorId: null, previews: {}, artifacts: [], refresh: vi.fn(), error: '' },
+    tasks: [], agents: [],
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><Library /></MemoryRouter>)
+  expect(screen.queryByText(/No accepted deliverables|0 Accepted|0 Verified|0 of 0 outputs|All \(0\)/)).not.toBeInTheDocument()
+  expect(screen.getByText(loading ? 'Loading accepted outputs…' : 'Accepted outputs unavailable.')).toBeVisible()
 })
