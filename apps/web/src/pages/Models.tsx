@@ -1,3 +1,5 @@
+import { ModelPool } from './ModelPool'
+import { quotaObservationExpired } from './providerQuota'
 import { LocalQualificationReview } from './LocalQualificationReview'
 import { BenchmarkHistory } from './BenchmarkHistory'
 import { LiveScreeningApproval } from './LiveScreeningApproval'
@@ -187,11 +189,7 @@ function quotaName(quota: ProviderQuotaObservation) {
 }
 
 function currentPercent(quota: ProviderQuotaObservation, now: number) {
-  if (!quota.limit || quota.remaining == null || (quota.resets_at && Date.parse(quota.resets_at) <= now)
-    || (quota.valid_until && Date.parse(quota.valid_until) <= now)) return null
-  if (quota.source === 'provider' && !quota.resets_at && quota.observed_at
-    && ['second', 'minute', 'hour'].includes(quota.window)
-    && now - Date.parse(quota.observed_at) >= (quota.window === 'second' ? 1000 : quota.window === 'minute' ? 60_000 : 3_600_000)) return null
+  if (!quota.limit || quota.remaining == null || quotaObservationExpired(quota, now)) return null
   return Math.min(100, Math.max(0, Math.round(100 * quota.remaining / quota.limit)))
 }
 
@@ -1046,6 +1044,9 @@ export function Models() {
           )}
           {providers.error && <p role="alert" className="res-provider-message">{providers.error}</p>}
           {message && <p role="status" className="res-provider-message">{message}</p>}
+
+          {(!hostedResources || providers.hostedActorId) && !isShowcase &&
+            <ModelPool data={providers.data} loading={providers.loading} error={providers.error} now={quotaClock} />}
 
           <section className="res-provider-list" aria-label="Saved providers">
             <h3>Saved providers</h3>
