@@ -48,6 +48,18 @@ test('opening and selecting planning scope never prepares or queues work', async
   expect(submitPlanning).not.toHaveBeenCalled()
 })
 
+test('a failed model attempt with no saved output is never displayed as ongoing', async () => {
+  store.runtime.executions = [{
+    executionId: 'exec-failed', taskId: task.id, stage: 'failed', result: null,
+    failureCode: 'model_output_invalid', provider: null, model: null, requestCount: 1,
+  } as (typeof store.runtime.executions)[number]]
+  renderPlanning()
+  expect(screen.getByRole('heading', { name: 'No saved model output' })).toBeInTheDocument()
+  expect(screen.getByText('model_output_invalid')).toBeVisible()
+  expect(screen.queryByText('Execution in progress')).not.toBeInTheDocument()
+  await makeReady()
+})
+
 test('stale and emergency-stopped views disable preparation and queueing', async () => {
   const view = renderPlanning(); await makeReady()
   store.connection = 'offline'
