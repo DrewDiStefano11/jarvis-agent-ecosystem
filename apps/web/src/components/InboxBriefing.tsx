@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
-import { briefingPeriod, reminderTime, summarizeWorkspace } from '../state/productivityView'
+import { briefingPeriod, formatReminderTime, summarizeWorkspace } from '../state/productivityView'
 import { projectTitle } from '../state/projectVisual'
 import { projectGroups } from '../state/projects'
 import { reminderKinds } from '../state/useRemindersState'
@@ -32,7 +32,7 @@ export function InboxBriefing() {
       {' · '}{task.priority} · {task.status.replaceAll('_', ' ')}</li>) : null
   const reminderItems = (items: typeof summary.overdue) => reminders?.data ? items.map(item =>
     <li key={item.id}><Link to={`/inbox?view=reminders&reminder=${encodeURIComponent(item.id)}`}>{item.title}</Link>{' · '}{reminderKinds[item.kind]}{' · '}
-      {new Date(reminderTime(item)).toLocaleString(undefined, { timeZone: item.timeZone })} ({item.timeZone})</li>) : null
+      {formatReminderTime(item.snoozedUntil ?? item.dueAt, item.timeZone)}</li>) : null
 
   return <section className="inbox-briefing-card inbox-productivity" aria-label="Daily briefing">
     <div className="inbox-productivity-header">

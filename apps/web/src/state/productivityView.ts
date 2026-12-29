@@ -8,6 +8,26 @@ export function reminderTime(reminder: Reminder) {
   return Date.parse(reminder.snoozedUntil ?? reminder.dueAt)
 }
 
+function reminderFormatter(timeZone: string) {
+  try {
+    return new Intl.DateTimeFormat(undefined, { timeZone, dateStyle: 'medium', timeStyle: 'short' })
+  } catch (error) {
+    if (error instanceof RangeError) return null
+    throw error
+  }
+}
+
+export function supportsReminderZone(timeZone: string) {
+  return reminderFormatter(timeZone) !== null
+}
+
+export function formatReminderTime(date: string, timeZone: string) {
+  const formatter = reminderFormatter(timeZone)
+  const instant = new Date(date)
+  if (formatter) return `${formatter.format(instant)} (${timeZone})`
+  return `${reminderFormatter('UTC')!.format(instant)} (UTC · ${timeZone} unavailable)`
+}
+
 export function briefingPeriod(now: number, period: 'today' | 'yesterday' | 'week') {
   const start = new Date(now)
   start.setHours(0, 0, 0, 0)

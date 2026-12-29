@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
+import { formatReminderTime, supportsReminderZone } from '../state/productivityView'
 import { projectTitle } from '../state/projectVisual'
 import { projectGroups } from '../state/projects'
 import { reminderKinds, type Reminder, type ReminderInput } from '../state/useRemindersState'
@@ -38,6 +39,8 @@ export function InboxReminders() {
     })
   }
 
+  const invalidZone = Boolean(draft?.timeZone && !supportsReminderZone(draft.timeZone))
+
   return (
     <section className="inbox-briefing-card inbox-productivity" aria-label="Reminders and commitments">
       <div className="inbox-productivity-header">
@@ -49,14 +52,16 @@ export function InboxReminders() {
       {draft && (
         <form className="inbox-productivity-form" onSubmit={async event => {
           event.preventDefault()
-          if (identifier.current && await save(draft, identifier.current, editing?.version)) setDraft(null)
+          if (!invalidZone && identifier.current && await save(draft, identifier.current, editing?.version)) setDraft(null)
         }}>
           <label>Title<input required maxLength={200} value={draft.title} onChange={event => change({ title: event.target.value })} /></label>
           <label>Kind<select value={draft.kind} onChange={event => change({ kind: event.target.value as ReminderInput['kind'] })}>
             {Object.entries(reminderKinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
           </select></label>
           <label>Due date and time<input required type="datetime-local" step="1" value={draft.localTime} onChange={event => change({ localTime: event.target.value })} /></label>
-          <label>Time zone<input required maxLength={100} value={draft.timeZone} onChange={event => change({ timeZone: event.target.value })} /></label>
+          <label>Time zone<input required maxLength={100} value={draft.timeZone} aria-invalid={invalidZone} onChange={event => change({ timeZone: event.target.value })} />
+            {invalidZone && <small role="alert">Choose a time zone supported by this browser, such as UTC.</small>}
+          </label>
           <label>Repeat<select value={draft.recurrence} onChange={event => change({ recurrence: event.target.value as ReminderInput['recurrence'] })}>
             <option value="once">Once</option><option value="daily">Daily</option><option value="weekly">Weekly</option>
           </select></label>
@@ -74,7 +79,7 @@ export function InboxReminders() {
             {projects.map(id => <option key={id} value={id}>{projectTitle(id)}</option>)}
           </select></label>
           <div className="inbox-productivity-actions">
-            <button type="submit" className="primary" disabled={busy}>Save reminder</button>
+            <button type="submit" className="primary" disabled={busy || invalidZone}>Save reminder</button>
             <button type="button" className="secondary" disabled={busy} onClick={() => setDraft(null)}>Close editor</button>
           </div>
         </form>
@@ -99,13 +104,11 @@ export function InboxReminders() {
             const active = item.state === 'active'
             const pending = active || item.state === 'paused'
             const status = !active ? item.state : due <= now ? 'Overdue' : item.snoozedUntil ? 'Snoozed' : 'Upcoming'
-            const time = new Date(item.snoozedUntil ?? item.dueAt).toLocaleString(undefined, {
-              timeZone: item.timeZone, dateStyle: 'medium', timeStyle: 'short',
-            })
+            const time = formatReminderTime(item.snoozedUntil ?? item.dueAt, item.timeZone)
             return <li key={item.id}>
               <strong>{item.title}</strong>
-              <div>{reminderKinds[item.kind]} · {status} · {item.recurrence === 'once' ? '' : `${item.recurrence} · `}<time dateTime={item.snoozedUntil ?? item.dueAt}>{time}</time> ({item.timeZone})</div>
-              {item.snoozedUntil && <div>Original due time {new Date(item.dueAt).toLocaleString(undefined, { timeZone: item.timeZone })}</div>}
+              <div>{reminderKinds[item.kind]} · {status} · {item.recurrence === 'once' ? '' : `${item.recurrence} · `}<time dateTime={item.snoozedUntil ?? item.dueAt}>{time}</time></div>
+              {item.snoozedUntil && <div>Original due time {formatReminderTime(item.dueAt, item.timeZone)}</div>}
               <div className="inbox-productivity-actions">
                 {item.taskId && <button type="button" className="link-button" onClick={() => selectTask(item.taskId)}>Open linked task</button>}
                 {item.projectId && <Link to={`/projects?id=${encodeURIComponent(item.projectId)}`}>{projectTitle(item.projectId)}</Link>}

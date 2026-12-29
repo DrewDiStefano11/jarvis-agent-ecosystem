@@ -9,6 +9,7 @@ from sqlalchemy import inspect, select
 
 from app.db.models import TaskRow
 from app.main import create_app
+from app.productivity.repository import ReminderRow
 from tests.test_persistence import database_url
 
 ORIGIN = "http://localhost:5173"
@@ -59,7 +60,8 @@ def test_local_privacy_validation_and_links(inbox):
     response = client.get(PATH)
     assert response.headers["Cache-Control"] == "no-store"
     assert response.json()["data"]["items"] == []
-    assert client.post(PATH, json=reminder(timeZone="Mars/Nowhere")).status_code == 422
+    for zone in ("Mars/Nowhere", "Factory", "localtime", "posixrules", "right/UTC"):
+        assert client.post(PATH, json=reminder(timeZone=zone)).status_code == 422
     assert client.post(PATH, json=reminder(localTime="2026-03-07T09:00Z")).status_code == 422
     assert client.post(PATH, json=reminder(taskId="unknown")).status_code == 404
     assert client.post(PATH, json=reminder(projectId="unknown")).status_code == 404
@@ -76,6 +78,27 @@ def test_local_privacy_validation_and_links(inbox):
     assert client.post(PATH, json=reminder(taskId=task["id"], projectId="wrong")).status_code == 422
     linked = saved(client, reminder(kind="follow_up", taskId=task["id"]))
     assert (linked["taskId"], linked["projectId"]) == (task["id"], task["projectId"])
+
+
+def test_legacy_zone_can_be_read_and_corrected(inbox):
+    client, app, _, _ = inbox
+    body = reminder()
+    original = saved(client, body)
+    with app.state.repository.session_factory.begin() as session:
+        row = session.get(ReminderRow, body["id"])
+        assert row is not None
+        row.details = {**row.details, "timeZone": "Factory"}
+    listing = client.get(PATH)
+    assert listing.status_code == 200
+    legacy = listing.json()["data"]["items"][0]
+    assert legacy["timeZone"] == "Factory"
+    assert legacy["dueAt"] == original["dueAt"]
+    body.pop("id")
+    response = client.put(
+        f"{PATH}/{legacy['id']}", json={**body, "version": legacy["version"], "timeZone": "UTC"}
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["timeZone"] == "UTC"
 
 
 def test_create_edit_snooze_and_restart(inbox):

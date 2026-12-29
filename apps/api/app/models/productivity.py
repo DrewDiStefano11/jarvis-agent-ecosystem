@@ -12,7 +12,7 @@ ReminderKind = Literal["reminder", "commitment", "deadline", "follow_up"]
 ReminderState = Literal["active", "paused", "completed", "dismissed", "cancelled"]
 
 
-class ReminderInput(RequestContractModel):
+class ReminderDetails(RequestContractModel):
     title: str = Field(min_length=1, max_length=200)
     kind: ReminderKind = "reminder"
     localTime: NaiveDatetime
@@ -35,9 +35,15 @@ class ReminderInput(RequestContractModel):
             raise ValueError("Choose a date between 1970 and 9998.")
         return value
 
+
+class ReminderInput(ReminderDetails):
     @field_validator("timeZone")
     @classmethod
     def valid_zone(cls, value: str) -> str:
+        if value in {"Factory", "localtime", "posixrules"} or value.startswith(
+            ("posix/", "right/")
+        ):
+            raise ValueError("Choose a valid IANA time zone.")
         try:
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError):
@@ -59,7 +65,7 @@ class ReminderAction(RequestContractModel):
     snoozeMinutes: int = Field(default=60, ge=1, le=10080)
 
 
-class Reminder(ReminderInput):
+class Reminder(ReminderDetails):
     id: UUID
     version: int
     state: ReminderState

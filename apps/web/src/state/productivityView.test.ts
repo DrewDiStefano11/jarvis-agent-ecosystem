@@ -2,9 +2,22 @@ import { describe, expect, it } from 'vitest'
 import type { Approval, Notification, Task } from '../types/contracts'
 import type { ReviewedArtifact } from '../types/results'
 import type { Reminder } from './useRemindersState'
-import { briefingPeriod, groupNotifications, summarizeWorkspace } from './productivityView'
+import { briefingPeriod, formatReminderTime, groupNotifications, summarizeWorkspace, supportsReminderZone } from './productivityView'
 
 describe('Inbox productivity', () => {
+  it('renders persisted zones unsupported by the browser with a labeled UTC fallback', () => {
+    const due = '2026-03-07T14:00:00Z'
+    const utc = new Intl.DateTimeFormat(undefined, {
+      timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short',
+    }).format(new Date(due))
+    for (const zone of ['localtime', 'Unknown/Zone']) {
+      expect(supportsReminderZone(zone)).toBe(false)
+      expect(formatReminderTime(due, zone)).toBe(`${utc} (UTC · ${zone} unavailable)`)
+    }
+    expect(supportsReminderZone('America/New_York')).toBe(true)
+    expect(formatReminderTime(due, 'America/New_York')).toContain('(America/New_York)')
+  })
+
   it('scopes current attention and period outcomes to actual records', () => {
     const now = new Date(2026, 2, 8, 12).getTime()
     const recent = new Date(now - 60_000).toISOString()
