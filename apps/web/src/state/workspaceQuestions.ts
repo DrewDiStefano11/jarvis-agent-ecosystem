@@ -64,12 +64,28 @@ export function recordedCompletions(tasks: readonly Task[]) {
     .sort((a, b) => Date.parse(b.completedAt!) - Date.parse(a.completedAt!) || b.id.localeCompare(a.id))
 }
 
+function hasBasicCredential(title: string) {
+  for (const match of title.matchAll(/\bbasic\s+([^\s,;]+)/gi)) {
+    const token = (match[1] ?? '').replace(/[.,;!?)]+$/, '')
+    if (token.length >= 16 && /[A-Za-z]/.test(token) && /[0-9+/=_-]/.test(token)) return true
+    if (token.length >= 4 && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/.test(token)) {
+      try {
+        const decoded = atob(token)
+        if (decoded.includes(':') && /^[ -~]+$/.test(decoded)) return true
+      } catch {
+        /* Not a base64 Basic credential. */
+      }
+    }
+  }
+  return false
+}
+
 // Match the Home conversation boundary before showing user-supplied task
 // and approval labels in command answers, activity cards or review prompts.
 export function taskLabel(title: string) {
   return /(?:api|private)[\s_-]*key|authorization|password|credential|secret|token|\bbearer\s+\S+/i.test(title)
     || /(?<![A-Za-z0-9-])(?:gh[pousr]_|github_pat_|sk-|gsk_)[A-Za-z0-9_-]+/i.test(title)
     || /(?<![A-Za-z0-9-])(?:AKIA[0-9A-Z]+|AIza[0-9A-Za-z_-]+)/.test(title)
-    || /\b[Bb][Aa][Ss][Ii][Cc]\s+(?:[A-Za-z0-9+/]+[A-Z0-9+/=][A-Za-z0-9+/=]*|\S{16,})/.test(title)
+    || hasBasicCredential(title)
     ? '[title withheld]' : title
 }

@@ -240,6 +240,11 @@ describe('Home Command Interface', () => {
     'Create risk-based review',
     'Fix disk-space monitoring',
     'Explain basic algebra',
+    'Add basic CRUD endpoints',
+    'Document Basic SQL queries',
+    'Implement basic CI checks',
+    'Add basic HTTP health checks',
+    'Support basic internationalization',
     'Expand Slovakia regional pilot',
     'Summarize boroughs_2026 metrics',
     'Track weighs_tonnes schema',
@@ -251,8 +256,13 @@ describe('Home Command Interface', () => {
     store.approvals = []
     vi.mocked(useAppStore).mockReturnValue(store)
     render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText(title)).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
     fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent(title)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: `Status of ${title.split(' ')[2]}` } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent('Matching tasks · 1')
     expect(document.querySelector('.workspace-answer')).toHaveTextContent(title)
   })
 
@@ -267,6 +277,8 @@ describe('Home Command Interface', () => {
     'API key: EXAMPLE',
     'private_key=EXAMPLE',
     'Authorization: Basic EXAMPLE',
+    'Header Basic YWxpY2U6ZXhhbXBsZQ==',
+    'Header Basic dTpw',
   ])('withholds sensitive task labels on Home and in answers for %s', title => {
     const store = makeStore()
     store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
@@ -275,6 +287,8 @@ describe('Home Command Interface', () => {
     render(<MemoryRouter><Home /></MemoryRouter>)
     expect(screen.getByText('Latest recorded task completion')).toBeInTheDocument()
     expect(document.body).not.toHaveTextContent('EXAMPLE')
+    expect(document.body).not.toHaveTextContent('YWxpY2U6ZXhhbXBsZQ==')
+    expect(document.body).not.toHaveTextContent('dTpw')
     fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
     fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
     expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')

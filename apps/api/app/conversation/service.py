@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import re
 from collections import Counter
@@ -56,19 +57,37 @@ _CREDENTIAL_PREFIX = re.compile(
     r"|(?-i:AKIA[0-9A-Z]+|AIza[0-9A-Za-z_-]+)"
     r")"
     r"|\bbearer\s+\S+"
-    r"|\bbasic\s+(?:[a-z0-9+/]+(?-i:[A-Z0-9+/=])[a-z0-9+/=]*|\S{16,})"
     r"|(?:api|private)[ _-]*key",
     re.I,
 )
+_BASIC_CANDIDATE = re.compile(r"\bbasic\s+([^\s,;]+)", re.I)
+_BASE64_TOKEN = re.compile(
+    r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})\Z"
+)
+
+
+def _has_basic_credential(text: str) -> bool:
+    for match in _BASIC_CANDIDATE.finditer(text):
+        token = match.group(1).rstrip(".,;!?)")
+        if len(token) >= 16 and re.search(r"[A-Za-z]", token) and re.search(r"[0-9+/=_-]", token):
+            return True
+        if len(token) >= 4 and _BASE64_TOKEN.match(token):
+            try:
+                decoded = base64.b64decode(token, validate=True)
+            except ValueError:
+                continue
+            if b":" in decoded and all(32 <= byte <= 126 for byte in decoded):
+                return True
+    return False
+
+
+def has_credential_marker(text: str) -> bool:
+    return bool(_CREDENTIAL_PREFIX.search(text) or _has_basic_credential(text))
 
 
 def _task_label(title):
     label = " ".join(title.split())
-    if (
-        SECRET_KEY.search(label)
-        or redact_secrets(label) != label
-        or _CREDENTIAL_PREFIX.search(label)
-    ):
+    if SECRET_KEY.search(label) or redact_secrets(label) != label or has_credential_marker(label):
         return "[title withheld]"
     return label[:120]
 

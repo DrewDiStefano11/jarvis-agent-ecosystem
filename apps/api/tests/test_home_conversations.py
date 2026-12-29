@@ -920,6 +920,11 @@ def test_missing_worker_measurement_is_unknown(home_app, missing):
         "Create risk-based review",
         "Fix disk-space monitoring",
         "Explain basic algebra",
+        "Add basic CRUD endpoints",
+        "Document Basic SQL queries",
+        "Implement basic CI checks",
+        "Add basic HTTP health checks",
+        "Support basic internationalization",
         "Expand Slovakia regional pilot",
         "Summarize boroughs_2026 metrics",
         "Track weighs_tonnes schema",
@@ -939,6 +944,8 @@ def test_ordinary_task_labels_are_visible(title):
         "Revoke AKIAIOSFODNN7EXAMPLE",
         "Revoke AIzaSyEXAMPLE",
         "Revoke gsk_EXAMPLE",
+        "Use Basic YWxpY2U6ZXhhbXBsZQ==",
+        "Use Basic dTpw",
     ):
         assert _task_label(sensitive) == "[title withheld]"
 
