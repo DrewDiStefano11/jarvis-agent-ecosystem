@@ -383,3 +383,116 @@ async def test_page_rejects_invalid_result_binding_before_effects():
     assert caught.value.code == "RESEARCH_RESPONSE_INVALID"
     assert "../private" not in str(caught.value)
     assert not transport.resolutions and not transport.connections
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_reply", ['{"passages":[1]}', '{"passages":[42]}', '{"passages":[]}']
+)
+async def test_home_research_reports_partial_retrieval_and_only_cites_real_local_passages(
+    model_reply,
+):
+    import json
+
+    import httpx
+
+    from app.model_providers.ollama import OllamaProvider
+    from app.model_providers.registry import ProviderRegistry
+    from app.model_providers.retry import RetryExecutor, RetryPolicy
+    from app.model_providers.router import ModelRouter
+    from app.models.home_research import HomeResearchSelection
+    from app.models.research_search import SearchQuery
+    from app.research.home_workflow import answer, for_operator_review
+
+    question = SearchQuery(query="How heavy is Cedar?")
+    sources = (
+        RetrievalRequest(
+            requestId="request-1",
+            taskId="task-1",
+            runtimeRunId="run-1",
+            sourceUrl="https://example.com/a",
+        ),
+        RetrievalRequest(
+            requestId="request-2",
+            taskId="task-1",
+            runtimeRunId="run-1",
+            sourceUrl="https://example.org/b",
+        ),
+    )
+    scope = HomeResearchSelection(question=question, sources=sources)
+    seen = []
+
+    async def retrieve(source):
+        if source == sources[1]:
+            raise DomainError("RESEARCH_NETWORK_UNAVAILABLE", "Fixture source unavailable.", 502)
+        return await retrieve_fixture(
+            FixturePageTransport(replace(PAGE, body=b"<p>Cedar weighs 12 kg.</p>")),
+            url=source.sourceUrl,
+        )
+
+    def fixture(request):
+        assert request.url.host == "127.0.0.1"
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "fixture:local"}]})
+        assert request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        seen.append(payload)
+        assert "tools" not in payload
+        assert json.loads(payload["messages"][-1]["content"]) == {
+            "question": question.query,
+            "evidence": [{"id": 1, "text": "Cedar weighs 12 kg."}],
+        }
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture:local",
+                "message": {"role": "assistant", "content": model_reply},
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 64,
+                "eval_count": 8,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(fixture)
+    ) as client:
+        local = OllamaProvider(
+            default_model="fixture:local", execution_mode="local_only", client=client
+        )
+        router = ModelRouter(
+            ProviderRegistry([local]), RetryExecutor(RetryPolicy(maximum_attempts=3))
+        )
+        with pytest.raises(DomainError) as denied:
+            await answer(
+                scope,
+                authorize=lambda _: False,
+                retrieve=retrieve,
+                limits=RetrievalLimits(),
+                router=router,
+                local_provider=local.name,
+            )
+        assert denied.value.code == "RESEARCH_AUTHORITY_DENIED" and not seen
+        result = await answer(
+            scope,
+            authorize=lambda _: None,
+            retrieve=retrieve,
+            limits=RetrievalLimits(),
+            router=router,
+            local_provider=local.name,
+        )
+    assert len(seen) == 1
+    assert [source.status for source in result.sources] == ["retrieved", "unavailable"]
+    if model_reply == '{"passages":[1]}':
+        assert result.status == "answered"
+        assert result.citations[0].finalUrl == "https://example.com/a"
+        assert result.citations[0].text == "Cedar weighs 12 kg."
+        payload = for_operator_review(result)
+        assert payload.requiresHumanReview
+        assert "[1] Cedar weighs 12 kg." in payload.analysis
+        assert "Unavailable source: https://example.org/b" in payload.missingInformation
+    else:
+        assert not result.citations
+        with pytest.raises(DomainError) as missing:
+            for_operator_review(result)
+        assert missing.value.code == "RESEARCH_EVIDENCE_REQUIRED"
