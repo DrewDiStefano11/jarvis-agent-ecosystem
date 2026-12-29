@@ -4,6 +4,7 @@ import { Maximize2, Minimize2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
+import { HomeAcceptedWork } from '../components/HomeAcceptedWork'
 import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
 import { NavIcon } from '../components/NavIcon'
@@ -73,6 +74,7 @@ export function Home() {
   const [steerBusy, setSteerBusy] = useState(false)
   const [steerFeedback, setSteerFeedback] = useState('')
   const [steerError, setSteerError] = useState('')
+  const [acceptedWorkThread, setAcceptedWorkThread] = useState<string | null>(null)
   const [companionTime, setCompanionTime] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   )
@@ -569,7 +571,17 @@ export function Home() {
                 <div ref={chatTail} aria-hidden="true" />
               </section>
             </div>
+            {acceptedWorkThread === chatThread.id && results.actorId && !results.error && (
+              <HomeAcceptedWork key={chatThread.id + results.actorId} conversationId={chatThread.id}
+                actorId={results.actorId} onClose={() => setAcceptedWorkThread(null)} />
+            )}
             <div className="chat-composer-dock">
+              {results.actorId && !results.error && !isShowcase && (
+                <button type="button" className="secondary" disabled={chat.busy || chat.loading}
+                  onClick={() => setAcceptedWorkThread(chatThread.id)}>
+                  Accepted work
+                </button>
+              )}
               <GoalComposer
                 key={chatThread.id}
                 coreStateOverride={canonicalOrbState}

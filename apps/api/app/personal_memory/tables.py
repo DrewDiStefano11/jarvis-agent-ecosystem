@@ -58,3 +58,14 @@ class ConversationSummaryRow(Base):
     completed_turns: Mapped[int]
     excerpts: Mapped[list] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AcceptedWorkRow(Base):
+    __tablename__ = "home_accepted_work_selections"
+
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("workspace_conversations.id"), primary_key=True
+    )
+    actor_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    project_id: Mapped[str | None] = mapped_column(String(80))
+    references: Mapped[list] = mapped_column(JSON)

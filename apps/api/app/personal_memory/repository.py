@@ -110,6 +110,7 @@ class PersonalMemoryRepository:
                 workspace.recall_enabled = body.recallEnabled
                 return body
             self._conversation(session, identifier)
+            session.get(ConversationRow, identifier, with_for_update=True)
             row = session.get(ConversationMemoryRow, identifier)
             if row is None:
                 row = ConversationMemoryRow(conversation_id=identifier)
