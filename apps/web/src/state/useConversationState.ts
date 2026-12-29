@@ -43,7 +43,7 @@ function hostedError(caught: unknown) {
   return 'Hosted delivery is unconfirmed. Check saved conversations. No automatic retry or fallback was used.'
 }
 
-type Submission = { requestId: string; conversationId?: string; expectedTurns: number; text: string; documents?: DocumentSelection; expectedDocumentIds?: string[] }
+type Submission = { requestId: string; conversationId?: string; expectedTurns: number; text: string; documents?: DocumentSelection; expectedDocumentIds: string[] }
 
 export function useConversationState(syncRevision?: number, reader?: string | null) {
   const [items, setItems] = useState<ConversationSummary[]>([])
@@ -197,13 +197,13 @@ export function useConversationState(syncRevision?: number, reader?: string | nu
         const conversationId = selected?.id
         const expectedTurns = selected?.completedTurns ?? 0
         const selection = documents.visible.length ? documentSelection() : undefined
-        const expectedDocumentIds = selection ? selected?.documents?.map(item => item.id) ?? [] : undefined
+        const expectedDocumentIds = selected?.documents?.map(item => item.id) ?? []
         const previous = retry.current
         const submission = previous?.text === text && previous.conversationId === conversationId
           && previous.expectedTurns === expectedTurns
           && JSON.stringify(previous.documents) === JSON.stringify(selection)
           && JSON.stringify(previous.expectedDocumentIds) === JSON.stringify(expectedDocumentIds)
-          ? previous : { requestId: crypto.randomUUID(), conversationId, expectedTurns, text, ...(selection ? { documents: selection, expectedDocumentIds } : {}) }
+          ? previous : { requestId: crypto.randomUUID(), conversationId, expectedTurns, expectedDocumentIds, text, ...(selection ? { documents: selection } : {}) }
         retry.current = submission
         if (selection) {
           const controller = new AbortController()

@@ -82,7 +82,9 @@ def set_documents(identifier: ConversationId, body: ConversationDocuments, reque
 @router.post("/turns", response_model=TypedApiResponse[ConversationView])
 async def send_turn(body: SendConversationTurn, request: Request):
     service = request.app.state.conversation_service
-    if not body.documents:
+    # An omitted expectation may use saved links. An observed empty set
+    # either stays text-only or fails the repository's stale-link check.
+    if not body.documents and (body.conversationId is None or body.expectedDocumentIds == []):
         return TypedApiResponse(data=await service.send(body))
     task = asyncio.create_task(service.send(body))
     # FastAPI has already consumed the body. The remaining ASGI message is

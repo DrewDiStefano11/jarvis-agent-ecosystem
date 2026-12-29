@@ -40,7 +40,8 @@ it('uses one explicit isolated request and resumes locally on the following turn
   vi.mocked(post).mockResolvedValue(completed)
   await act(async () => { await result.current.send('Explain that locally.') })
   expect(post).toHaveBeenCalledWith('/api/conversations/turns', {
-    requestId: expect.any(String), conversationId: completed.id, expectedTurns: 1, text: 'Explain that locally.',
+    requestId: expect.any(String), conversationId: completed.id, expectedTurns: 1, expectedDocumentIds: [],
+    text: 'Explain that locally.',
   })
 })
 

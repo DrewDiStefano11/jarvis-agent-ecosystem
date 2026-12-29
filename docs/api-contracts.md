@@ -1006,8 +1006,10 @@ expiry, revocation, RBAC, emergency stop and review requirements remain.
 containing `projectId` and up to six `documentIds`. A request that omits the
 selection uses the conversation's authorized links if it has any. An optional
 `expectedDocumentIds` rejects stale link snapshots with
-`DOCUMENT_LINKS_CHANGED` before inference. A successful grounded turn saves
-its links and answer together. `PUT /api/conversations/{identifier}/documents`
+`DOCUMENT_LINKS_CHANGED` before inference. Home sends its observed IDs, including
+an empty list for text-only turns. The server monitors disconnection during
+document inference with either an explicit selection or saved links. A successful
+grounded turn saves its links and answer together. `PUT /api/conversations/{identifier}/documents`
 replaces the links without running a model, and an empty selection detaches all
 files. It accepts the same optional expected-link snapshot.
 

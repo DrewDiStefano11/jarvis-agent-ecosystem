@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 from datetime import timedelta
@@ -598,6 +599,19 @@ def test_home_document_links_reuse_library_and_project_scope(web, document_app):
         == 204
     )
     saved = payload(web.get(path))
+    stale = web.post(
+        "/api/conversations/turns",
+        json={
+            "requestId": str(uuid4()),
+            "conversationId": thread["id"],
+            "expectedTurns": thread["completedTurns"],
+            "expectedDocumentIds": [],
+            "text": "A text-only follow-up",
+        },
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "DOCUMENT_LINKS_CHANGED"
+    assert prompts == []
     result = home_question(web, "Summarize", thread=saved)
     assert result["turns"][-1]["documentAnswer"]["evidence"][0]["fileName"] == "project.txt"
     assert len(prompts) == 1
@@ -618,6 +632,76 @@ def test_home_document_links_reuse_library_and_project_scope(web, document_app):
     )
     assert home_question(web, "Follow up", thread=inaccessible, status=409) == "DOCUMENT_NOT_FOUND"
     assert len(prompts) == 1
+
+
+async def test_home_disconnect_cancels_inference_with_implicitly_linked_documents(
+    web, document_app, monkeypatch
+):
+    row = process(web, payload(upload(web, "fixture.txt", b"Local evidence")))
+    home_model(document_app)
+    thread = home_question(web, "What does the source say?", rows=[row])
+    entered = asyncio.Event()
+    disconnected = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def pending_answer(*args, **kwargs):
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(document_app.state.document_service, "answer", pending_answer)
+    body = json.dumps(
+        {
+            "requestId": str(uuid4()),
+            "conversationId": thread["id"],
+            "expectedTurns": thread["completedTurns"],
+            "text": "Can you elaborate?",
+        }
+    ).encode()
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/conversations/turns",
+        "client": ("127.0.0.1", 12345),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"origin", ORIGIN.encode()),
+            (b"content-type", b"application/json"),
+        ],
+    }
+    messages = []
+
+    async def receive():
+        nonlocal body
+        if body:
+            request_body, body = body, b""
+            return {"type": "http.request", "body": request_body}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    async def request_turn():
+        try:
+            await document_app(scope, receive, send)
+        finally:
+            entered.set()
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(request_turn())
+        await entered.wait()
+        assert not messages, messages
+        disconnected.set()
+    assert cancelled.is_set()
+    view = payload(web.get(f"/api/conversations/{thread['id']}"))
+    assert view["completedTurns"] == thread["completedTurns"]
 
 
 def test_home_documents_exclude_hosted_envelope_and_unsupported_upload(web, document_app):
