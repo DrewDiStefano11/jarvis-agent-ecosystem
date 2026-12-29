@@ -35,6 +35,13 @@ _TOPICS = {
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
+_UNIT_COUNT = r"one|two|three|four|five|six|seven|eight|nine"
+_DURATION = (
+    r"(?:\d+(?:\.\d+)?|an?|a few|(?:a )?couple of|half (?:an?|of an?)|a quarter of an?"
+    rf"|(?:{_UNIT_COUNT})|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
+    rf"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -](?:{_UNIT_COUNT}))?)"
+    r" (?:second|minute|hour|day|week|month|year)s?\b"
+)
 # Each object belongs to the adjacent verb. Mentioning code elsewhere in an
 # explanation does not turn "use an example" into a claim of execution.
 _ACTIONS = (
@@ -69,7 +76,7 @@ _ACTIONS = (
         "set|create|schedule",
         "set|created|scheduled",
         "set|created|scheduled",
-        r"(?:(?:a|the|your) )?reminders?",
+        r"(?:(?:me|you|us) )?(?:(?:a|the|your|my) )?reminders?",
     ),
     # Conversational recall ("remind me what I said") uses chat history.
     # A time or an instruction to notify is a different request.
@@ -78,7 +85,7 @@ _ACTIONS = (
         "reminded",
         "reminded",
         r"(?:me|you)(?= (?:to\b|when (?:it is|the time comes|you (?:finish|complete))\b"
-        r"|every\b|at (?:\d|noon|midnight)|in (?:\d+|an?|one|two|three|five|ten) (?:second|minute|hour|day|week)s?\b"
+        rf"|every\b|at (?:\d|noon|midnight)|(?:in|after) (?:the next )?{_DURATION}"
         r"|(?:about [^?.!\n]{0,120} )?(?:tomorrow|later|tonight|next (?:week|month|year)|"
         r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b))",
     ),

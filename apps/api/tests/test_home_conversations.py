@@ -416,6 +416,13 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you remind me at noon?", "capabilities"),
         ("Could you remind me about the meeting tomorrow?", "capabilities"),
         ("Could you remind me in 20 minutes?", "capabilities"),
+        ("Can you remind me in four hours?", "capabilities"),
+        ("Can you remind me in twenty-five minutes?", "capabilities"),
+        ("Can you remind me in half an hour?", "capabilities"),
+        ("Can you remind me in a few days?", "capabilities"),
+        ("Can you set me a reminder?", "capabilities"),
+        ("Could you remind me in a paragraph?", None),
+        ("Can you remind me in four words?", None),
         ("Can you remind me to check the logs?", "capabilities"),
         ("Can you remind me tomorrow?", "capabilities"),
         ("Do you have access to my calendar?", "capabilities"),
@@ -485,6 +492,10 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I can remind you of the definition: a compiler translates code.", False),
         ("I can remind you what we discussed earlier.", False),
         ("I can remind you tomorrow.", True),
+        ("I’ll remind you in four hours.", True),
+        ("I will remind you in thirty five minutes.", True),
+        ("I can set you a reminder.", True),
+        ("I can remind you in four sentences.", False),
         ("I can use a browser.", True),
         ("I can manage your calendar and set reminders.", True),
         ("I created a reminder.", True),
@@ -1137,6 +1148,38 @@ def test_ordinary_task_labels_are_visible(title):
 
     assert _task_label(title) == title
     assert _task_label("Replace sk-EXAMPLE") == "[title withheld]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response", ["I’ll remind you in four hours.", "I can set you a reminder."]
+)
+async def test_timed_reminder_promises_are_not_saved(home_app, response):
+    provider = home_app.state.model_router.registry.get("ollama")
+    calls, model = _installed_chat(lambda _: response)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        result = await web.post(
+            "/api/conversations/turns",
+            json={"requestId": str(uuid4()), "text": "What is worth checking this afternoon?"},
+        )
+        assert result.status_code == 200
+        thread = result.json()["data"]
+        history = await web.get(f"/api/conversations/{thread['id']}")
+        assert history.status_code == 200
+        assert len(calls) == 1
+        saved = history.json()["data"]["turns"][-1]["reply"]
+        assert _GROUNDED_LIMIT in saved and response not in saved
+        assert thread["turns"][-1]["reply"] == saved
 
 
 @pytest.mark.asyncio

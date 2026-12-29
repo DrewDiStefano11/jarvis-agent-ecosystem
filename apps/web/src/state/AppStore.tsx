@@ -46,6 +46,7 @@ interface AppState {
   loading: boolean
   error: string | null
   lastSync: string | null
+  syncRevision: number
   resyncRequired: boolean
 }
 
@@ -84,6 +85,7 @@ const initial: AppState = {
   loading: true,
   error: null,
   lastSync: null,
+  syncRevision: 0,
   resyncRequired: false,
 }
 
@@ -152,9 +154,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const runtimeSequences = useRef(new Map<string, number>())
   const reconnects = useRef(0)
   const refreshGeneration = useRef(0)
+  // A WebSocket update can supersede a manual read. Keep the user's
+  // recovery request until the newest read or a pushed snapshot settles.
+  const recoverRefresh = useRef<(() => void) | undefined>(undefined)
 
   const refresh = useCallback(async (onFailure?: () => void) => {
     const generation = ++refreshGeneration.current
+    if (onFailure) recoverRefresh.current = onFailure
     try {
       const [
         departments,
@@ -176,8 +182,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         request<SystemStatus>('/api/system/status'),
       ])
       if (generation !== refreshGeneration.current) return
+      recoverRefresh.current = undefined
       setState((current) => ({
         ...current,
+        syncRevision: generation,
         departments,
         agents,
         tasks,
@@ -199,7 +207,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         error: error instanceof Error ? error.message : 'Unable to synchronize',
         connection: navigator.onLine ? 'error' : 'offline',
       }))
-      onFailure?.()
+      const recover = recoverRefresh.current
+      recoverRefresh.current = undefined
+      recover?.()
     }
   }, [])
 
@@ -319,9 +329,11 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
         if (event.eventType === 'system.snapshot') {
           const { snapshot, system } = parsedSnapshot!
-          refreshGeneration.current += 1
+          const generation = ++refreshGeneration.current
+          recoverRefresh.current = undefined
           setState((current) => ({
             ...current,
+            syncRevision: generation,
             departments: snapshot.departments,
             agents: snapshot.agents,
             tasks: snapshot.tasks,
@@ -373,6 +385,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     window.addEventListener('online', online)
     return () => {
       closed = true
+      recoverRefresh.current = undefined
       refreshGeneration.current += 1
       if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
       clearInterval(poll)
