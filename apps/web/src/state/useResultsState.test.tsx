@@ -64,3 +64,33 @@ it('only exposes measured counts after the reviewer and both collections load', 
   expect(hook.result.current.actorId).toBeNull()
   expect(hook.result.current.artifacts).toEqual([])
 })
+
+
+it.each(['absent','denied','replaced'])('rejects manual reads during discovery when the reviewer is %s', async outcome => {
+  const hook = renderHook(() => useResultsState())
+  const mock = vi.mocked(request)
+  mock.mockImplementation(async path => path.endsWith('/operator') ? { actorId: 'old' } : [])
+  await act(async () => { await hook.result.current.refresh() })
+  const oldRead = hook.result.current.loadTask
+  let resolve!: (value: unknown) => void
+  let reject!: (error: Error) => void
+  mock.mockClear()
+  mock.mockImplementationOnce(() => new Promise((yes, no) => { resolve = yes; reject = no }))
+  let refresh!: Promise<void>
+  act(() => { refresh = hook.result.current.refresh() })
+  expect(hook.result.current.loading).toBe(true)
+  await act(async () => { await oldRead('prior'); await hook.result.current.loadTask('prior') })
+  await act(async () => {
+    if (outcome === 'denied') reject(new Error('denied'))
+    else resolve(outcome === 'absent' ? null : { actorId: 'new' })
+    await refresh
+  })
+  await act(async () => { await oldRead('prior') })
+  expect(mock.mock.calls.filter(([path]) => path.includes('/tasks/'))).toHaveLength(0)
+  expect(hook.result.current.taskExecutions).toEqual({})
+  expect(hook.result.current.operatorMissing).toBe(outcome === 'absent')
+  if (outcome === 'replaced') {
+    await act(async () => { await hook.result.current.loadTask('new-output') })
+    expect(mock).toHaveBeenLastCalledWith('/api/results/tasks/new-output/executions',{headers:{'X-Jarvis-Actor-Id':'new'}})
+  }
+})

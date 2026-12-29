@@ -44,6 +44,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
         <strong>Needs attention</strong>
         <p>{freshness}{note}</p>
         <p>Pending approvals · {pending.length} · Output reviews · {reviewStatus ?? outputs.length}</p>
+        {!reviewStatus && <p>Output reviews include up to 100 records visible to the current reviewer.</p>}
         <p>Failed tasks · {scoped.filter(item => item.status === 'failed').length} · Waiting on dependencies · {scoped.filter(item => matchesQuestion(item, 'blocked')).length}</p>
         <Link to="/inbox" onClick={close}>Open Inbox →</Link>
         <Link to="/tasks" onClick={close}>Open Tasks →</Link>
@@ -113,10 +114,10 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
     return (
       <section className="workspace-answer" aria-live="polite">
         <strong>Accepted deliverables · {reviewStatus ?? reviewedArtifacts.length}</strong>
-        <p>{freshness}{reviewStatus === 'Unavailable' ? 'Open Library to check reviewer access and refresh results.' : 'Results accepted in review and indexed in Library.'}</p>
+        <p>{freshness}{reviewStatus === 'Unavailable' ? 'Open Library to check reviewer access and refresh results.' : reviewStatus === 'Loading' ? 'Checking reviewer access and saved results.' : 'Includes up to 100 accepted records visible to the current reviewer in Library.'}</p>
         {reviewedArtifacts.slice(0, 5).map(item => (
           <Link key={item.id} to={'/library?artifact=' + encodeURIComponent(item.id)} onClick={close}>
-            {item.name} · {item.summary} →
+            {taskLabel(item.name)} · {taskLabel(item.summary)} →
           </Link>
         ))}
         <Link to="/library" onClick={close}>Open Library →</Link>
@@ -153,7 +154,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
     ? [...projectGroups(tasks).entries()].filter(([key]) => key && (key.toLowerCase().includes(question.search) || projectTitle(key).toLowerCase().includes(question.search)))
     : []
   const searchDeliverables = typeof question === 'object'
-    ? reviewedArtifacts.filter(item => item.name.toLowerCase().includes(question.search) || item.summary.toLowerCase().includes(question.search) || item.id.toLowerCase() === question.search)
+    ? reviewedArtifacts.filter(item => taskLabel(item.name).toLowerCase().includes(question.search) || taskLabel(item.summary).toLowerCase().includes(question.search) || item.id.toLowerCase() === question.search)
     : []
 
   const hasAnyMatches = records.length > 0 || searchAgents.length > 0 || searchProjects.length > 0 || searchDeliverables.length > 0
@@ -206,7 +207,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
       ))}
       {searchDeliverables.slice(0, 3).map(item => (
         <Link key={`deliv:${item.id}`} to={'/library?artifact=' + encodeURIComponent(item.id)} onClick={close}>
-          Deliverable: {item.name} →
+          Deliverable: {taskLabel(item.name)} →
         </Link>
       ))}
       {projectId && scoped.length > 0 && <Link to={'/projects?id=' + encodeURIComponent(projectId)} onClick={close}>Open project →</Link>}

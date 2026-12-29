@@ -56,7 +56,7 @@ def _task_label(title):
         SECRET_KEY.search(label)
         or redact_secrets(label) != label
         or re.search(
-            r"gh[pousr]_|github_pat_|sk-|AKIA|AIza|gsk_|\b(?:basic|bearer)\s|(?:api|private)[ _-]*key",
+            r"gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s|\bbasic\s+(?:[a-z0-9+/]+(?-i:[A-Z0-9+/=])[a-z0-9+/=]*|\S{16,})|(?:api|private)[ _-]*key",
             label,
             re.I,
         )
@@ -262,7 +262,9 @@ class ConversationService:
                 else _PROMPT
             )
             messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
-            prior = None
+            # Classify the first turn in the prompt window using the same
+            # predecessor it had when the original answer was rendered.
+            prior = view.turns[-5].text if len(view.turns) >= 5 else None
             for previous in view.turns[-4:]:
                 prior_topic = operational_topic(previous.text, prior)
                 prior = previous.text

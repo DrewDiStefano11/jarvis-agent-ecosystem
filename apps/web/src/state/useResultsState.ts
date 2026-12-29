@@ -31,7 +31,9 @@ export function useResultsState() {
   const [receipt, setReceipt] = useState<ReviewReceipt | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [loaded, setLoaded] = useState(false)
+  const [scope, setScope] = useState<number | null>(null)
+  const [operatorMissing, setOperatorMissing] = useState(false)
+  const loaded = scope !== null
   const [busy, setBusy] = useState(false)
   const inflight = useRef(false)
   const generation = useRef(0)
@@ -39,19 +41,23 @@ export function useResultsState() {
   const refresh = useCallback(async () => {
     const current = ++generation.current
     setLoading(true)
-    setLoaded(false)
+    setScope(null)
+    setActorId(null)
+    setOperatorMissing(false)
+    setItems([])
+    setArtifacts([])
     setPreviews({})
     setTaskExecutions({})
     try {
       const operator = await request<{ actorId: string } | null>('/api/results/operator')
       if (current !== generation.current) return
-      setActorId(operator?.actorId ?? null)
-      if (!operator) { setItems([]); setArtifacts([]); setError(''); return }
+      if (operator === null) { setOperatorMissing(true); setError(''); return }
+      if (!operator || typeof operator.actorId !== 'string' || !operator.actorId.trim()) throw new Error('Reviewer discovery is unavailable')
       const headers = { 'X-Jarvis-Actor-Id': operator.actorId }
       const [reviews, library] = await Promise.all([request<ResultReviewItem[]>('/api/results/reviews', { headers }), request<ReviewedArtifact[]>('/api/results/artifacts', { headers })])
       if (current === generation.current) {
         if (!Array.isArray(reviews) || !Array.isArray(library)) throw new Error('Saved results are unavailable')
-        setItems(reviews); setArtifacts(library); setLoaded(true); setError('')
+        setActorId(operator.actorId); setItems(reviews); setArtifacts(library); setScope(current); setError('')
       }
     } catch (caught) {
       if (current === generation.current) { setActorId(null); setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
@@ -89,13 +95,13 @@ export function useResultsState() {
 
   const decide = useCallback(async (item: ResultReviewItem, decision: ReviewDecision, reason: string, revisedRequest?: string, developmentRequest?: string) => {
     if (captured.current || inflight.current) throw new Error('Resolve the captured decision before starting another review')
-    if (!actorId || !item.execution.resultHash) throw new Error('Refresh reviewer and saved result before deciding')
+    if (!actorId || scope !== generation.current || !item.execution.resultHash) throw new Error('Refresh reviewer and saved result before deciding')
     const command: ReviewCommand = { command_type: 'review_result', run_id: item.execution.runtimeRunId, command_id: `review-${crypto.randomUUID()}`, timestamp: new Date().toISOString(), actor_reference: actorId, expected_run_version: item.runVersion, execution_id: item.execution.executionId, expected_result_hash: item.execution.resultHash, expected_checkpoint_id: item.checkpointId, expected_task_updated_at: item.taskUpdatedAt, decision, reason, ...(decision === 'request_changes' ? { revised_request: revisedRequest } : {}), ...(developmentRequest !== undefined ? { development_request: developmentRequest } : {}) }
     try { sessionStorage.setItem(storageKey, JSON.stringify(command)) }
     catch { setError('Browser recovery storage is unavailable. The review decision was not sent.'); throw new Error('Review recovery storage is unavailable') }
     captured.current = command; setPending(command)
     return send(command)
-  }, [actorId, send])
+  }, [actorId, scope, send])
 
   const retry = useCallback(async () => {
     if (!captured.current) throw new Error('No captured decision to retry')
@@ -103,32 +109,36 @@ export function useResultsState() {
   }, [send])
 
   const artifactText = useCallback(async (artifact: ReviewedArtifact) => {
-    if (!actorId) throw new Error('Enable local result review first')
+    if (!actorId || scope !== generation.current) throw new Error('Refresh local result review first')
     const text = await requestText(`/api/results/artifacts/${encodeURIComponent(artifact.id)}/content`, { headers: { 'X-Jarvis-Actor-Id': actorId } })
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
     const digest = [...new Uint8Array(hash)].map(value => value.toString(16).padStart(2, '0')).join('')
+    if (scope !== generation.current) throw new Error('Reviewer changed')
     if (digest !== artifact.resultHash) throw new Error('Result artifact hash did not match its saved evidence')
     return text
-  }, [actorId])
+  }, [actorId, scope])
   const preview = useCallback(async (artifact: ReviewedArtifact) => {
-    try { const value = JSON.parse(await artifactText(artifact)) as PlanningResult; setPreviews(current => ({ ...current, [artifact.id]: value })); setError('') }
-    catch (caught) { setError(caught instanceof Error ? caught.message : 'Preview failed') }
-  }, [artifactText])
+    try {
+      const value = JSON.parse(await artifactText(artifact)) as PlanningResult
+      if (scope === generation.current) { setPreviews(current => ({ ...current, [artifact.id]: value })); setError('') }
+    }
+    catch (caught) { if (scope === generation.current) setError(caught instanceof Error ? caught.message : 'Preview failed') }
+  }, [artifactText, scope])
   const download = useCallback(async (artifact: ReviewedArtifact) => {
     try {
       const text = await artifactText(artifact)
+      if (scope !== generation.current) return
       const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
       const link = document.createElement('a'); link.href = url; link.download = `${artifact.id}.json`; link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (caught) { setError(caught instanceof Error ? caught.message : 'Download failed') }
-  }, [artifactText])
+    } catch (caught) { if (scope === generation.current) setError(caught instanceof Error ? caught.message : 'Download failed') }
+  }, [artifactText, scope])
   const loadTask = useCallback(async (taskId: string) => {
-    if (!actorId) return
-    const currentScope = generation.current
+    if (!actorId || scope !== generation.current) return
     try {
       const executions = await request<ModelExecution[]>(`/api/results/tasks/${encodeURIComponent(taskId)}/executions`, { headers: { 'X-Jarvis-Actor-Id': actorId } })
-      if (currentScope === generation.current) setTaskExecutions(current => ({ ...current, [taskId]: executions }))
-    } catch (caught) { if (currentScope === generation.current) { setTaskExecutions(current => ({ ...current, [taskId]: [] })); setError(caught instanceof Error ? caught.message : 'Saved task output is unavailable') } }
-  }, [actorId])
-  return { actorId, items, artifacts, loaded, previews, taskExecutions, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
+      if (scope === generation.current) setTaskExecutions(current => ({ ...current, [taskId]: executions }))
+    } catch (caught) { if (scope === generation.current) { setTaskExecutions(current => ({ ...current, [taskId]: [] })); setError(caught instanceof Error ? caught.message : 'Saved task output is unavailable') } }
+  }, [actorId, scope])
+  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
 }

@@ -78,6 +78,25 @@ def prepare_reviewer(client, origin):
     return {**origin, "X-Jarvis-Actor-Id": response.json()["data"]["actorId"]}
 
 
+async def test_disabled_reviewer_is_unavailable_during_discovery(paused):
+    app, client, *_, origin = paused
+    assert client.get("/api/results/operator", headers=origin).json()["data"] is None
+    headers = prepare_reviewer(client, origin)
+    assert (
+        client.get("/api/results/operator", headers=origin).json()["data"]["actorId"]
+        == headers["X-Jarvis-Actor-Id"]
+    )
+    with app.state.result_review_service.sessions.begin() as session:
+        session.execute(
+            update(IdentityAgentRow)
+            .where(IdentityAgentRow.id == headers["X-Jarvis-Actor-Id"])
+            .values(is_enabled=False)
+        )
+    response = client.get("/api/results/operator", headers=origin)
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "RESULT_REVIEW_PERMISSION_DENIED"
+
+
 def decision_body(item, actor, decision="accept"):
     return {
         "command_type": "review_result",

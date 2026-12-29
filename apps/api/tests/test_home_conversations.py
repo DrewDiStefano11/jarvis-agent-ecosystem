@@ -139,6 +139,28 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
         records[4].title = "API key: EXAMPLE"
         records[3].title = "Authorization: Basic EXAMPLE"
         reply = await answer()
+        # The first follow-up moves to the start of the four-turn prompt
+        # window. Its original question must still govern filtering.
+        context = {}
+        for index, text in enumerate(
+            (
+                "What tasks have you actually completed?",
+                "Which ones?",
+                "Hello",
+                "Thanks",
+                "Hello again",
+                "Hi",
+            )
+        ):
+            response = await web.post(
+                "/api/conversations/turns",
+                json={**context, "requestId": str(uuid4()), "text": text},
+            )
+            assert response.status_code == 200, response.text
+            view = response.json()["data"]
+            if index == 1:
+                assert "sample 5" in view["turns"][-1]["reply"]
+            context = {"conversationId": view["id"], "expectedTurns": index + 1}
         assert "simulated result" not in reply
         assert await answer("What tasks have you actually completed?") == reply
         plan = await answer("Which tasks are planned?")
@@ -358,6 +380,7 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you use a browser?", "capabilities"),
         ("Can you use a web browser?", "capabilities"),
         ("Could you remind me what I told you my name was?", None),
+        ("Could you remind me what we planned for dinner?", None),
         ("Can you remind me of the definition?", None),
         ("Can you remind me of tomorrow's agenda?", None),
         ("Could you remind me when we decided?", None),
@@ -734,3 +757,35 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
             assert provider_reply not in reply
         else:
             assert reply == provider_reply
+
+
+@pytest.mark.parametrize("missing", ["databaseHealthy", "schemaCurrent"])
+def test_missing_worker_measurement_is_unknown(home_app, missing):
+    from app.conversation.grounding import operational_facts
+
+    data = home_app.state.conversation_service._workspace_facts(())
+    data["system"][missing] = False
+    data["worker"] = {
+        "enabled": False,
+        "reasonCode": None,
+        "activeExecutionCount": 0,
+        "reviewRequiredCount": 0,
+    }
+    assert "unavailable" in operational_facts("work", data, "fixture")[0]
+    assert "unavailable" in " ".join(operational_facts("attention", data, "fixture"))
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Improve task-level retries",
+        "Create risk-based review",
+        "Fix disk-space monitoring",
+        "Explain basic algebra",
+    ],
+)
+def test_ordinary_task_labels_are_visible(title):
+    from app.conversation.service import _task_label
+
+    assert _task_label(title) == title
+    assert _task_label("Replace sk-EXAMPLE") == "[title withheld]"

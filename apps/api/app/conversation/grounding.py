@@ -21,7 +21,7 @@ _TOPICS = {
     "agents": r"\b(?:agents?|specialists?|who is working)\b",
     "capabilities": r"\b(?:capabilities|what can you do|what do you support)\b",
     "resources": r"\b(?:resources|cpu|memory|storage)\b",
-    "plans": r"\b(?:plans?|planning|planned|queued|approval[s]?)\b",
+    "plans": r"\b(?:plans?|planning|queued|approvals?|(?:tasks?|work|goals?) (?:are |is |were |was )?planned|planned (?:work|tasks?|goals?))\b",
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
@@ -166,10 +166,15 @@ def operational_facts(topic, data, model, *, with_titles=True):
     resources = data["host_resources"]
     policy = data["planning_policy"]
     capacity = data["development_capacity"]
-    unknown = worker.get("reasonCode") in {
-        "autonomous_worker_status_unavailable",
-        "schema_unavailable",
-    }
+    unknown = (
+        data["system"].get("databaseHealthy") is not True
+        or data["system"].get("schemaCurrent") is not True
+        or worker.get("reasonCode")
+        in {
+            "autonomous_worker_status_unavailable",
+            "schema_unavailable",
+        }
+    )
     running = None if unknown else worker.get("activeExecutionCount")
     active = data["active_task_count"]
     pending = data["pending_approvals"]
@@ -221,7 +226,7 @@ def operational_facts(topic, data, model, *, with_titles=True):
             f"The workspace has {active} active-status task records. A record's status is not proof of native execution.",
         ]
         lines.extend(
-            f"{label(item['title'])} Â· {item['status'].replace('_', ' ')}."
+            f"{label(item['title'])} · {item['status'].replace('_', ' ')}."
             for item in active_tasks[:4]
         )
         return lines
@@ -288,7 +293,7 @@ def operational_facts(topic, data, model, *, with_titles=True):
         ]
     if topic == "agents":
         return ["The workspace reports these agent records and deployment states."] + [
-            f"{item['name']} Â· {item['status']} Â· {item['deployment']}."
+            f"{item['name']} · {item['status']} · {item['deployment']}."
             for item in data["agents"][:7]
         ]
     if topic == "resources":

@@ -174,7 +174,18 @@ describe('Home Command Interface', () => {
     expect(store.goals.submit).not.toHaveBeenCalled()
   })
 
-  it.each(['Rotate github_pat_EXAMPLE', 'API key: EXAMPLE', 'private_key=EXAMPLE', 'Authorization: Basic EXAMPLE'])('withholds sensitive task labels on Home and in answers for %s', title => {
+  it.each(['Improve task-level retries', 'Create risk-based review', 'Fix disk-space monitoring', 'Explain basic algebra'])('retains ordinary task titles for %s', title => {
+    const store = makeStore()
+    store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
+    store.approvals = []
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent(title)
+  })
+
+  it.each(['Replace sk-EXAMPLE', 'Rotate github_pat_EXAMPLE', 'API key: EXAMPLE', 'private_key=EXAMPLE', 'Authorization: Basic EXAMPLE'])('withholds sensitive task labels on Home and in answers for %s', title => {
     const store = makeStore()
     store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
     store.approvals = []
@@ -183,6 +194,18 @@ describe('Home Command Interface', () => {
     expect(screen.getByText('Latest recorded task completion')).toBeInTheDocument()
     expect(document.body).not.toHaveTextContent('EXAMPLE')
     fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')
+    expect(document.body).not.toHaveTextContent('EXAMPLE')
+  })
+
+  it.each(['What deliverables are ready?', 'Status of report'])('masks copied task titles in the result listing for %s', text => {
+    const store = makeStore()
+    store.results.actorId = 'reviewer'
+    store.results.artifacts = [{ id: 'report', taskId: 'task-scout-1', name: 'Report github_pat_EXAMPLE', summary: 'password: EXAMPLE' }] as typeof store.results.artifacts
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: text } })
     fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
     expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')
     expect(document.body).not.toHaveTextContent('EXAMPLE')
@@ -203,6 +226,7 @@ describe('Home Command Interface', () => {
     fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What deliverables are ready?' } })
     fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
     expect(screen.getByText(`Accepted deliverables · ${label}`)).toBeInTheDocument()
+    if (status === 'empty') expect(screen.getByText(/up to 100/i)).toBeInTheDocument()
   })
 
   it.each([

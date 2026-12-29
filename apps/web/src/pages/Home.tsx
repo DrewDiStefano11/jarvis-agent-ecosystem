@@ -158,7 +158,7 @@ export function Home() {
   }, [plannedTask, selectedId, updatedAt, inspect])
 
   const admission = selectedId ? goals.planning.admissions[selectedId] : undefined
-  const execution = plannedTask ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
+  const execution = plannedTask && results.actorId && !results.loading && !results.error && results.loaded !== false ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
   const linkedApprovals = selectedTask ? approvals.filter(item => item.taskId === selectedTask.id && item.status === 'pending') : []
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
@@ -826,7 +826,7 @@ export function Home() {
                           onClick={() => {
                             void refreshState()
                             void inspect(goals.selected!.id)
-                            if (results.actorId) void loadTask(plannedTask)
+                            void refreshResults()
                           }}
                         >
                           Refresh saved work
@@ -898,7 +898,7 @@ export function Home() {
                           Planning is blocked: {admission.errorCode.replaceAll('_', ' ')}. The saved request remains available.
                         </p>
                       )}
-                      {!results.actorId && selectedTask?.result && (
+                      {results.operatorMissing && selectedTask?.result && (
                         <section className="reviewer-setup">
                           <h3>Saved output is ready</h3>
                           <p>Enable the separate local reviewer to read and decide saved results. This does not grant execution permission.</p>
@@ -907,7 +907,7 @@ export function Home() {
                           </button>
                         </section>
                       )}
-                      {results.error && <p role="alert">{results.error}</p>}
+                      {results.error && <p role="alert">{results.error}{' '}<button type="button" className="link-button" disabled={results.loading} onClick={() => void refreshResults()}>Refresh results</button></p>}
                       {execution?.result && (
                         <>
                           <h3 style={{ margin: 0, fontSize: '0.96rem' }}>Saved planning output</h3>

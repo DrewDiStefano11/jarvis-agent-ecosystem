@@ -3,7 +3,7 @@ import { Mic } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { projectGroups, suggestProject } from '../state/projects'
 import type { HomeMotionLevel } from '../state/homePreferences'
-import { isActionableGoal, isExplicitDraft, needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
+import { isActionableGoal, isExplicitDraft, needsClarification, parseSteeringCommand, taskLabel, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
 import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
@@ -359,7 +359,7 @@ export function GoalComposer({
         {parentId && (
           <div className="followup-banner" role="status">
             <span>
-              Following up on: <strong>{parentTitle}</strong>. {scope && <>Project: {scope}. </>}
+              Following up on: <strong>{taskLabel(parentTitle ?? 'Previous request')}</strong>. {scope && <>Project: {scope}. </>}
               Creates linked work with its own planning consent.
             </span>
             {!goals.pending && (
