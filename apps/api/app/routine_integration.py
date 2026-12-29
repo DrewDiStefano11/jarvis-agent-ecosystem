@@ -113,6 +113,10 @@ def _blob(reader, entry):
 
 def governance_subject(reader, number):
     """Read the exact prospective tree for the independently installed check producer."""
+    return _governance_candidate(reader, number)[0]
+
+
+def _governance_candidate(reader, number):
     reader.repository()
     pr = reader.pull_request(number)
     require(
@@ -128,7 +132,7 @@ def governance_subject(reader, number):
     )
     base, head = _sha(pr["base"]["sha"]), _sha(pr["head"]["sha"])
     preview = _sha(pr["merge_commit_sha"])
-    return GovernanceSubject(
+    subject = GovernanceSubject(
         repository_id=reader.target.repository_id,
         pr=number,
         destination="refs/heads/main",
@@ -137,6 +141,7 @@ def governance_subject(reader, number):
         merge_commit=preview,
         tree=_tree(reader, preview, [base, head]),
     )
+    return subject, pr
 
 
 def prepare_owner_check(reader, number, approval, owner_key, *, revoked):
@@ -162,37 +167,55 @@ def _canary_check_pins(scope, subject, acceptance, owner_key, revoked):
 
 def prepare_canary_routine_check(reader, scope, subject, code, acceptance, owner_key, *, revoked):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
-    payload = _prepare_routine_check(reader, scope, subject, code, pins)
+    payload, issued_times = _prepare_routine_check(reader, scope, subject, code, pins)
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
+    _require_fresh_reviews(issued_times)
     return payload
 
 
 def prepare_routine_check(reader, scope, subject, code):
     """Independently reconstruct the low-risk path, checks and review on the check host."""
     require(scope.automatic is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
-    return _prepare_routine_check(reader, scope, subject, code, scope.automatic)
+    payload, issued_times = _prepare_routine_check(reader, scope, subject, code, scope.automatic)
+    _require_fresh_reviews(issued_times)
+    return payload
 
 
 def _prepare_routine_check(reader, scope, subject, code, pins):
-    pr = reader.pull_request(subject.pr)
+    current, pr = _governance_candidate(reader, subject.pr)
+    branch, publisher = pr["head"]["ref"], pr["user"]["id"]
     require(
-        subject == governance_subject(reader, subject.pr)
+        subject == current
         and subject.base == code.base_sha
         and subject.head == code.head_sha
         and code.repository_identity
         == f"github.com/{reader.target.owner}/{reader.target.name}".lower()
-        and pr["user"]["id"] in scope.publisher_ids
-        and reader.target.branch(pr["head"]["ref"])
-        and re.fullmatch(r"codex/jarvis-[a-f0-9]{32}", pr["head"]["ref"]),
+        and publisher in scope.publisher_ids
+        and publisher != scope.integrator_id
+        and reader.target.branch(branch) == branch
+        and re.fullmatch(r"codex/jarvis-[a-f0-9]{32}", branch),
         "ROUTINE_GOVERNANCE_CHECK_REQUIRED",
     )
     _, tree, risk = _changes(reader, code, scope.allowed_paths)
     require(risk == Risk.LOW and tree == subject.tree, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
-    _ci(reader, scope, subject.pr, pr["head"]["ref"], code)
-    review_ids = _reviews(reader, scope, subject.pr, code, risk)
+    run = _ci(reader, scope, subject.pr, branch, code)
+    issued_times = []
+    review_ids = _reviews(reader, scope, subject.pr, code, risk, issued_times=issued_times)
     if pins.review_app_id is not None:
         _review_check(reader, pins, subject, review_ids[0])
-    return check_payload(subject, "routine-low")
+    # Paginated check reads may span a rerun, a dismissal or a retarget.
+    # Retain the original signed times even if a newer proof arrives meanwhile.
+    require(_ci(reader, scope, subject.pr, branch, code) == run, "ROUTINE_CHECKS_CHANGED")
+    require(
+        _reviews(reader, scope, subject.pr, code, risk, issued_times=issued_times) == review_ids,
+        "ROUTINE_REVIEWS_CHANGED",
+    )
+    final, pull = _governance_candidate(reader, subject.pr)
+    require(
+        final == subject and pull["head"]["ref"] == branch and pull["user"]["id"] == publisher,
+        "ROUTINE_REVISION_CHANGED",
+    )
+    return check_payload(subject, "routine-low"), issued_times
 
 
 def _changes(reader, code, allowed):
@@ -392,8 +415,10 @@ def _ci(reader, scope, number, branch, code, *, merged=None):
     return run["id"], run["run_attempt"]
 
 
-def _reviews(reader, scope, number, code, risk):
-    return confirmed_reviews(reader.target, scope, number, code, risk, reader.reviews(number))
+def _reviews(reader, scope, number, code, risk, *, issued_times=None):
+    return confirmed_reviews(
+        reader.target, scope, number, code, risk, reader.reviews(number), issued_times=issued_times
+    )
 
 
 def _latest_decisive_review(app, reviews):
@@ -867,8 +892,11 @@ class RoutineIntegrator:
         require(self.strict() == protection, "ROUTINE_PROTECTION_CHANGED")
         require(gates() == (run, attempt), "ROUTINE_CHECKS_CHANGED")
         reviews = reader.reviews(number)
+        claim_times = []
         require(
-            confirmed_reviews(reader.target, scope, number, code, risk, reviews)
+            confirmed_reviews(
+                reader.target, scope, number, code, risk, reviews, issued_times=claim_times
+            )
             == evidence["review_ids"],
             "ROUTINE_REVIEWS_CHANGED",
         )
@@ -891,10 +919,12 @@ class RoutineIntegrator:
                 "installation_id": scope.automatic.installation_id,
                 "canary_sha256": scope.automatic.canary_sha256,
             }
+        _require_fresh_reviews(claim_times)
         require(
             claim("merge", evidence, reviews=reviews) == readiness_identity(evidence),
             "ROUTINE_READINESS_REQUIRED",
         )
+        _require_fresh_reviews(claim_times)
         if scope.automatic is None:
             return Result("awaiting_protected_merge", tree, risk)
 
@@ -970,11 +1000,16 @@ class RoutineIntegrator:
             )
             _, tree, risk = _changes(self.reader, code, self.scope.allowed_paths)
             require(tree == result.tree and risk == result.risk)
+            issued_times = []
             require(
-                _reviews(self.reader, self.scope, evidence["pr"], code, risk)
+                _reviews(
+                    self.reader, self.scope, evidence["pr"], code, risk, issued_times=issued_times
+                )
                 == evidence["review_ids"]
             )
-            return _ci(self.reader, self.scope, None, "main", code, merged=result.commit)
+            run = _ci(self.reader, self.scope, None, "main", code, merged=result.commit)
+            _require_fresh_reviews(issued_times)
+            return run
         except (
             AttributeError,
             IndexError,

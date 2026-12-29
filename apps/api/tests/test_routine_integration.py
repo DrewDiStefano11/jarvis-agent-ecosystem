@@ -27,6 +27,7 @@ from app.routine_integration import (
     prepare_canary_independent_review_check,
     prepare_canary_routine_check,
     prepare_independent_review_check,
+    prepare_routine_check,
     readiness_identity,
     reconcile_independent_review_check,
     verify_main_rules,
@@ -146,6 +147,24 @@ def test_first_canary_uses_only_exact_owner_authority_for_checks(repo, fault, mo
     )
     assert governance()["external_id"] == subject.external_id("routine-low")
     assert scope.automatic is None
+    # The second revocation lookup may outlast the independently signed
+    # review even when owner authority is still good for several minutes.
+    with monkeypatch.context() as clock:
+        lookups = []
+
+        def slow_revocation(digest):
+            lookups.append(digest)
+            if len(lookups) == 2:
+                issued = int(reviewer.proof_path.read_text().split(":")[0])
+                clock.setattr(time, "time", lambda: issued + 61)
+            return False
+
+        with pytest.raises(DomainError) as expired:
+            prepare_canary_routine_check(
+                repo, scope, subject, repo.code, approval, key, revoked=slow_revocation
+            )
+        assert len(lookups) == 2
+        assert expired.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
     repo.checks = revoke_during_read
     with pytest.raises(DomainError) as rejected:
         governance()
@@ -948,6 +967,80 @@ def test_exact_low_risk_pr_uses_one_review_normal_merge_and_postmerge_tree(repo,
         result.state == "awaiting_protected_merge" and result.commit is None and result.tree == T1
     )
     assert [entry[0] for entry in repo.claims] == ["merge"]
+    assert not repo.events
+
+
+@pytest.mark.parametrize("phase", ["claim", "release_ci", "governance_final", "review_final"])
+def test_signed_review_must_still_be_fresh_when_returning_a_decision(repo, monkeypatch, phase):
+    app = repo.target.reviewer_app
+    issued = int(app.proof_path.read_text().split(":")[0])
+    monkeypatch.setattr(time, "time", lambda: issued + 59)
+
+    def expire():
+        monkeypatch.setattr(time, "time", lambda: issued + 61)
+
+    if phase == "claim":
+
+        def delayed(*args, **kwargs):
+            expire()
+            return readiness_identity(args[1])
+
+        def decide():
+            return RoutineIntegrator(repo, repo.scope).advance(
+                12, BRANCH, repo.code, revalidate=lambda: repo.code, claim=delayed
+            )
+
+    elif phase == "release_ci":
+        repo.advance()
+        _, claim = repo.claims[0]
+        repo.protected_merge()
+        engine = RoutineIntegrator(repo, repo.scope)
+        result = engine.reconcile(claim, BRANCH)
+        repo.run.update(event="push", id=19, head_branch="main", head_sha=MERGED, pull_requests=[])
+        for check in repo.check_runs:
+            check["head_sha"] = MERGED
+        original = repo.checks
+
+        def delayed_checks(sha, **kwargs):
+            expire()
+            return original(sha, **kwargs)
+
+        repo.checks = delayed_checks
+
+        def decide():
+            return engine.validate_release(claim, BRANCH, repo.code, result)
+
+    else:
+        scope = replace(
+            repo.scope,
+            automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+        )
+        subject = governance_subject(repo, 12)
+        if phase == "governance_final":
+            payload = prepare_independent_review_check(repo, scope, 12)
+            repo.check_runs.append(
+                dict(payload, id=630, app={"id": app.app_id}, check_suite={"id": 9000})
+            )
+        original_get = repo._get
+        previews = []
+
+        def delayed_tree(path, **kwargs):
+            if path == "/git/commits/" + TRIAL:
+                previews.append(True)
+                if len(previews) == 2:
+                    expire()
+            return original_get(path, **kwargs)
+
+        repo._get = delayed_tree
+
+        def decide():
+            if phase == "review_final":
+                return prepare_independent_review_check(repo, scope, 12)
+            return prepare_routine_check(repo, scope, subject, repo.code)
+
+    with pytest.raises(DomainError) as refused:
+        decide()
+    assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
     assert not repo.events
 
 
@@ -2842,3 +2935,81 @@ def test_review_expires_during_paginated_check_history(repo, monkeypatch):
     with pytest.raises(DomainError) as refused:
         prepare_independent_review_check(repo, scope, 12)
     assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+
+
+@pytest.mark.parametrize("phase", ["prepare", "send"])
+def test_governance_rejects_review_expiring_during_check_pagination(repo, monkeypatch, phase):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    subject = governance_subject(repo, 12)
+    payload = prepare_independent_review_check(repo, scope, 12)
+    repo.check_runs.append(dict(payload, id=630, app={"id": app.app_id}, check_suite={"id": 9000}))
+    original = repo.checks
+    issued = int(app.proof_path.read_text().split(":")[0])
+    monkeypatch.setattr(time, "time", lambda: issued + 59)
+    preparations = []
+    sent = []
+
+    def delayed(sha, *, include_history=False):
+        rows = original(sha, include_history=include_history)
+        if sha == subject.merge_commit and (phase == "prepare" or len(preparations) == 2):
+            monkeypatch.setattr(time, "time", lambda: issued + 61)
+        return rows
+
+    def prepare():
+        preparations.append(True)
+        return prepare_routine_check(repo, scope, subject, repo.code)
+
+    repo.checks = delayed
+    broker = SimpleNamespace(resolve=lambda: SecretStr("fixture"))
+
+    def unexpected(request):
+        sent.append(request.method)
+        pytest.fail("an expired review reached the GitHub write transport")
+
+    reader = GitHubReader(repo.target, broker, transport=httpx.MockTransport(unexpected))
+    try:
+        with pytest.raises(DomainError) as refused:
+            if phase == "prepare":
+                prepare()
+            else:
+                reader.publish_integration_check(prepare, scope.automatic.governance_app_id)
+        assert refused.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+        assert len(preparations) == (1 if phase == "prepare" else 2)
+        assert not sent
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("fault", ["branch", "publisher", "preview", "rerun", "dismissed"])
+def test_governance_refuses_changed_evidence_after_review_check(repo, fault):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    subject = governance_subject(repo, 12)
+    payload = prepare_independent_review_check(repo, scope, 12)
+    repo.check_runs.append(dict(payload, id=630, app={"id": app.app_id}, check_suite={"id": 9000}))
+    original = repo.checks
+
+    def changed(sha, *, include_history=False):
+        if sha == subject.merge_commit:
+            if fault == "branch":
+                repo.pr["head"]["ref"] = "codex/jarvis-" + "1" * 32
+            elif fault == "publisher":
+                repo.pr["user"]["id"] = scope.integrator_id
+            elif fault == "preview":
+                repo.pr["merge_commit_sha"] = MERGED
+            elif fault == "rerun":
+                repo.run["run_attempt"] += 1
+            else:
+                repo.bot_reviews[0]["state"] = "DISMISSED"
+        return original(sha, include_history=include_history)
+
+    repo.checks = changed
+    with pytest.raises(DomainError):
+        prepare_routine_check(repo, scope, subject, repo.code)

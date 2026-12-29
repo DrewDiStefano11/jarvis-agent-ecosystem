@@ -112,6 +112,15 @@ independently verifies the successful check and review before issuing
 work still needs signed exact owner acceptance for its governance check. The
 integrator only consumes low-risk governance outcomes.
 
+The 60-second installation proof must still be current when the producer
+returns success. Retain its signed issuance time across paginated reads,
+the final candidate and workflow checks, and any owner revocation lookup.
+The publishing transport prepares the decision again after resolving its
+credential. The integrator checks freshness on both sides of its durable
+claim, at delivery, and after reading the merged push suite for release.
+On expiry, reacquire fresh independent evidence. Reconcile an existing
+claim by reading GitHub before considering any further action.
+
 Require both App-sourced checks and all eleven Actions checks on the literal
 `main` ruleset. Keep stale-review dismissal, resolved conversations, strict base
 freshness, deletion and force-push restrictions and the empty `main` exemption
