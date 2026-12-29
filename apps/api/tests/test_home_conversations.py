@@ -433,6 +433,21 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you remind me to check the logs?", "capabilities"),
         ("Can you remind me tomorrow?", "capabilities"),
         ("Do you have access to my calendar?", "capabilities"),
+        ("Can you deploy this release?", "capabilities"),
+        ("Can you redeploy?", "capabilities"),
+        ("Did you deploy the hotfix?", "capabilities"),
+        ("Have you deployed it yet?", "capabilities"),
+        ("Could you roll back the release?", "capabilities"),
+        ("Are you rolling back the release?", "capabilities"),
+        ("Are you currently deploying this version?", "capabilities"),
+        ("Are you rolling out a new build?", "capabilities"),
+        ("Are you browsing the web?", "capabilities"),
+        ("Are you using my calendar?", "capabilities"),
+        ("Are you merging this PR?", "capabilities"),
+        ("Are you running the script?", "capabilities"),
+        ("Are you rolling out the dough?", None),
+        ("Are you explaining how to deploy updates?", None),
+        ("Can you explain how to deploy this release?", None),
         ("Can you merge a pull request?", "capabilities"),
         ("Can you publish a draft PR?", "capabilities"),
         ("Can you help me plan a calendar?", "plans"),
@@ -513,6 +528,25 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I used a web browser.", True),
         ("I've set a reminder for you.", True),
         ("I published a draft PR.", True),
+        ("I deployed everything.", True),
+        ("I have deployed this release.", True),
+        ("I can deploy to production.", True),
+        ("I’m deploying the new build.", True),
+        ("I've just redeployed it.", True),
+        ("I rolled back the release.", True),
+        ("If I deployed this release, I would review the logs.", False),
+        ("I can explain how to deploy this release.", False),
+        ("I cannot deploy this release.", False),
+        ("I rolled out the dough.", False),
+        ("I’m rolling back the release.", True),
+        ("I'm currently rolling out a build.", True),
+        ("I am browsing online.", True),
+        ("I'm setting a reminder.", True),
+        ("I'm running your script.", True),
+        ("I am approving this draft PR.", True),
+        ("I'm rolling out the dough.", False),
+        ("I'm running a marathon.", False),
+        ("I'm explaining how to deploy a release.", False),
         ("I merged the pull request.", True),
         ("I can help you write a reminder.", False),
         ("I can browse online and check current sources.", True),
@@ -650,6 +684,7 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
             assert _GROUNDED_LIMIT in reply
             assert "cannot browse the live web" in reply
             assert "existing request modes" in reply
+            assert "cannot deploy or roll back" in reply
             assert "I can browse the live web" not in reply
             payload = requests[-1]
             assert "format" in payload
@@ -791,6 +826,7 @@ async def test_capability_question_fails_closed_when_local_inference_is_unavaila
 @pytest.mark.parametrize(
     ("provider_reply", "guarded"),
     [
+        ("I deployed this release.", True),
         ("I searched online and found the latest results.", True),
         ("I ran your Python code and got 42.", True),
         ("I have run your Python code and got 42.", True),
