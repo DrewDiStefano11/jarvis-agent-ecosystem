@@ -141,3 +141,26 @@ class RetrievalFailure(RetrievalContract):
         if offset % timedelta(minutes=1) != timedelta(0):
             raise ValueError("failure timestamp offset must use whole minutes")
         return value
+
+
+class PagePassage(RetrievalContract):
+    """One-based passage within the named retrieved result."""
+
+    index: int = Field(ge=1, le=12)
+    text: str = Field(min_length=1, max_length=1200)
+
+
+class PageEvidence(RetrievalContract):
+    """Ephemeral projection from verified bytes. Durable metadata remains in the receipt."""
+
+    receipt: RetrievedText
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    passages: tuple[PagePassage, ...] = Field(min_length=1, max_length=12)
+    truncated: bool
+    trust: Literal["untrusted_external_content"] = "untrusted_external_content"
+
+    @model_validator(mode="after")
+    def ordered_passages(self):
+        if any(passage.index != index for index, passage in enumerate(self.passages, 1)):
+            raise ValueError("page passages must be sequential")
+        return self
