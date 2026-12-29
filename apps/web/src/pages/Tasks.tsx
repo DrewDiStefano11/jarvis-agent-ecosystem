@@ -31,12 +31,13 @@ export function Tasks() {
   const source = tasks.find(task => task.id === correctionId)
   const canCorrect = source && ['under_review', 'failed', 'cancelled', 'completed'].includes(source.status)
   const creating = searchParams.get('create') === '1'
-  const activeEditorKey = canCorrect ? source.id : creating ? 'new' : null
-  const [editorKey, setEditorKey] = useState(activeEditorKey)
+  const activeEditor = canCorrect ? { key: `correction:${source.id}`, sourceId: source.id, projectId: undefined }
+    : creating ? { key: `new:${projectFilter}`, sourceId: undefined, projectId: projectFilter || undefined } : null
+  const [editor, setEditor] = useState(activeEditor)
   const [editorGeneration, setEditorGeneration] = useState(0)
   // The editor identity is view state: retain one in-memory draft when its URL closes.
-  if (activeEditorKey && editorKey !== activeEditorKey) setEditorKey(activeEditorKey)
-  const editorSource = editorKey && editorKey !== 'new' ? tasks.find(task => task.id === editorKey) : undefined
+  if (activeEditor && editor?.key !== activeEditor.key) setEditor(activeEditor)
+  const editorSource = editor?.sourceId ? tasks.find(task => task.id === editor.sourceId) : undefined
   const [createdId, setCreatedId] = useState('')
   const [warning, setWarning] = useState('')
   const [planning, setPlanning] = useState(false)
@@ -44,8 +45,15 @@ export function Tasks() {
   const stale = Boolean(loading || !system || error || resyncRequired || connection !== 'connected')
   const plan = (id: string) => { runtime.setTaskId(id); setPlanning(true) }
   const inspectFromDrawer = (id: string) => { setPlanning(false); setReviewing(false); requestAnimationFrame(() => selectTask(id)) }
-  const openCreation = () => { setPlanning(false); setSearchParams({ create: '1' }); setCreatedId('') }
-  const correct = (id: string) => { setPlanning(false); setSearchParams({ correct: id }); setCreatedId('') }
+  const setEditorParams = (field?: 'create' | 'correct', value?: string) => {
+    const next = new URLSearchParams(searchParams)
+    next.delete('create')
+    next.delete('correct')
+    if (field && value) next.set(field, value)
+    setSearchParams(next)
+  }
+  const openCreation = () => { setPlanning(false); setEditorParams('create', '1'); setCreatedId('') }
+  const correct = (id: string) => { setPlanning(false); setEditorParams('correct', id); setCreatedId('') }
 
   const roots = tasks.filter(task => !task.parentTaskId)
   const openCount = roots.filter(task => !terminalStatuses.has(task.status)).length
@@ -138,21 +146,22 @@ export function Tasks() {
         onClearProject={clearProjectFilter}
       />
 
-      <ActionDrawer open={creating || Boolean(canCorrect)} title={editorKey && editorKey !== 'new' ? 'Correct task input' : 'New task'} onClose={() => setSearchParams({})}>
-        {editorKey && (
+      <ActionDrawer open={creating || Boolean(canCorrect)} title={editor?.sourceId ? 'Correct task input' : 'New task'} onClose={() => setEditorParams()}>
+        {editor && (!editor.sourceId || editorSource) && (
           <>
             <h1>{canCorrect ? 'Revise the request' : 'Start with a clear request'}</h1>
             <p className="muted">Save your desired outcome. Planning and execution require separate authorization.</p>
             {stale && <p role="status">Reconnect and refresh state before creating work.</p>}
             <fieldset disabled={stale}>
               <TaskCreateForm
-                key={`${editorKey}:${editorGeneration}`}
+                key={`${editor.key}:${editorGeneration}`}
                 source={editorSource}
+                projectId={editor.projectId}
                 onCreated={(task, storageWarning) => {
                   setCreatedId(task.id)
                   setWarning(storageWarning)
                   setEditorGeneration(value => value + 1)
-                  setSearchParams({})
+                  setEditorParams()
                 }}
               />
             </fieldset>
