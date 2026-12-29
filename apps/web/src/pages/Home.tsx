@@ -74,7 +74,7 @@ export function Home() {
   const [steerBusy, setSteerBusy] = useState(false)
   const [steerFeedback, setSteerFeedback] = useState('')
   const [steerError, setSteerError] = useState('')
-  const [acceptedWorkThread, setAcceptedWorkThread] = useState<string | null>(null)
+  const [acceptedWork, setAcceptedWork] = useState<{ conversationId: string; actorId: string } | null>(null)
   const [companionTime, setCompanionTime] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   )
@@ -83,6 +83,10 @@ export function Home() {
   const { refresh } = goals
   const refreshChats = chat?.refresh
   const chatThread = chat?.selected
+  const acceptedWorkScope = results.reviewerScope
+  if (acceptedWork && (acceptedWork.conversationId !== chatThread?.id || acceptedWork.actorId !== acceptedWorkScope?.actorId)) {
+    setAcceptedWork(null)
+  }
   const hasThread = Boolean(goals.selected || chatThread)
   const chatTail = useRef<HTMLDivElement>(null)
   const finalTurn = chatThread?.turns.at(-1)?.id
@@ -571,14 +575,14 @@ export function Home() {
                 <div ref={chatTail} aria-hidden="true" />
               </section>
             </div>
-            {acceptedWorkThread === chatThread.id && results.actorId && !results.error && (
-              <HomeAcceptedWork key={chatThread.id + results.actorId} conversationId={chatThread.id}
-                actorId={results.actorId} onClose={() => setAcceptedWorkThread(null)} />
+            {acceptedWork?.conversationId === chatThread.id && acceptedWorkScope?.actorId === acceptedWork.actorId && (
+              <HomeAcceptedWork conversationId={chatThread.id} actorId={acceptedWork.actorId}
+                revision={acceptedWorkScope.revision} refreshing={results.loading} onClose={() => setAcceptedWork(null)} />
             )}
             <div className="chat-composer-dock">
-              {results.actorId && !results.error && !isShowcase && (
+              {acceptedWorkScope && results.actorId && !results.error && !isShowcase && (
                 <button type="button" className="secondary" disabled={chat.busy || chat.loading}
-                  onClick={() => setAcceptedWorkThread(chatThread.id)}>
+                  onClick={() => setAcceptedWork({ conversationId: chatThread.id, actorId: acceptedWorkScope.actorId })}>
                   Accepted work
                 </button>
               )}

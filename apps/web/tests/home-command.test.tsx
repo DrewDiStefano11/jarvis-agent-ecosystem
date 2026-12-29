@@ -551,6 +551,78 @@ describe('Home Command Interface', () => {
     expect(store.goals.submit).not.toHaveBeenCalled()
   })
 
+  it('keeps accepted-work drafts and an in-flight answer across workspace refreshes', async () => {
+    const store = makeStore()
+    const task = store.tasks[0]!
+    const thread = { id: 'chat-first', title: 'First chat', updatedAt: '2026-12-29T00:00:00Z', completedTurns: 0, historyTruncated: false, turns: [] }
+    store.chat.selected = thread
+    const references = [{
+      artifactId: 'saved-result', sourceTaskId: task.id, reviewId: 'review',
+      executionId: 'execution', resultHash: 'a'.repeat(64),
+    }]
+    const selection = { projectId: task.projectId, references }
+    let finishRefresh: ((value: unknown) => void) | undefined
+    let finishAnswer: ((value: unknown) => void) | undefined
+    let answerSignal: AbortSignal | null | undefined
+    let refreshPending = false
+    const read = vi.spyOn(client, 'request').mockImplementation(async (path, init) => {
+      if (path === '/api/results/operator') {
+        if (refreshPending) return new Promise(resolve => { finishRefresh = resolve })
+        return { actorId: 'reviewer' }
+      }
+      if (path === '/api/results/artifacts') return [
+        { id: 'saved-result', taskId: task.id, name: 'Saved checklist' },
+        { id: 'draft-result', taskId: task.id, name: 'Draft selection' },
+      ]
+      if (path.endsWith('/answer')) {
+        answerSignal = init?.signal
+        return new Promise(resolve => { finishAnswer = resolve })
+      }
+      if (path.endsWith('/accepted-work')) return path.includes('chat-first')
+        ? selection : { ...selection, references: [] }
+      return []
+    })
+    function Page() {
+      store.results = useResultsState()
+      vi.mocked(useAppStore).mockReturnValue(store)
+      return <Home />
+    }
+    const page = () => <MemoryRouter><Page /></MemoryRouter>
+    try {
+      const view = render(page())
+      fireEvent.click(await screen.findByRole('button', { name: 'Accepted work' }))
+      const question = await screen.findByLabelText('Question about selected work')
+      const draft = screen.getByRole<HTMLOptionElement>('option', { name: 'Draft selection' })
+      draft.selected = true
+      fireEvent.change(screen.getByRole('listbox'))
+      fireEvent.change(question, { target: { value: 'Summarize the saved checklist' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Ask about saved selection' }))
+
+      refreshPending = true
+      store.syncRevision = 1
+      view.rerender(page())
+      await waitFor(() => expect(finishRefresh).toBeDefined())
+      expect(screen.getByRole('dialog', { name: 'Accepted work' })).toBeInTheDocument()
+      expect(answerSignal?.aborted).toBe(false)
+      refreshPending = false
+      await act(async () => { finishRefresh?.({ actorId: 'reviewer' }) })
+      await act(async () => { finishAnswer?.({ reply: 'Private checklist answer', model: 'fixture:local', references }) })
+      expect(await screen.findByText('Private checklist answer')).toBeVisible()
+      expect(screen.getByLabelText('Question about selected work')).toHaveValue('Summarize the saved checklist')
+      expect(screen.getByRole<HTMLOptionElement>('option', { name: 'Draft selection' }).selected).toBe(true)
+      expect(store.chat.send).not.toHaveBeenCalled()
+
+      store.chat.selected = { ...thread, id: 'chat-second', title: 'Second chat' }
+      view.rerender(page())
+      expect(screen.queryByRole('dialog', { name: 'Accepted work' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Accepted work' }))
+      await screen.findByRole('option', { name: 'Saved checklist' })
+      expect(screen.queryByText('Private checklist answer')).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('Question about selected work')).not.toBeInTheDocument()
+      expect(read.mock.calls.some(([path]) => path.includes('/chat-second/accepted-work'))).toBe(true)
+    } finally { read.mockRestore() }
+  })
+
   it.each([
     ['What failed?', /^Failed tasks/],
     ['Show me projects', /^Projects ·/],

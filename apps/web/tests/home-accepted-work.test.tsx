@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { expect, test, vi } from 'vitest'
 import { HomeAcceptedWork } from '../src/components/HomeAcceptedWork'
+import { ApiError } from '../src/api/client'
 
 const request = vi.hoisted(() => vi.fn())
 vi.mock('../src/api/client', async importOriginal => ({
@@ -42,12 +43,13 @@ test('saves a scoped selection and answers privately from the restored reference
     return { projectId: 'north', references: selected }
   })
   const drawer = (
-    <MemoryRouter><HomeAcceptedWork conversationId="saved" actorId="reviewer" onClose={() => {}} /></MemoryRouter>
+    <MemoryRouter><HomeAcceptedWork conversationId="saved" actorId="reviewer" revision={1} refreshing={false} onClose={() => {}} /></MemoryRouter>
   )
   const first = render(drawer)
   const option = await screen.findByRole<HTMLOptionElement>('option', { name: 'North checklist' })
   expect(screen.queryByRole('option', { name: 'South checklist' })).toBeNull()
   option.selected = true
+  fireEvent.change(screen.getByRole('listbox'))
   fireEvent.click(screen.getByRole('button', { name: 'Save selection' }))
   await screen.findByRole('button', { name: 'Ask about saved selection' })
   first.unmount()
@@ -61,4 +63,42 @@ test('saves a scoped selection and answers privately from the restored reference
   expect(screen.getByRole('link', { name: 'North checklist' })).toHaveAttribute('href', '/library?artifact=north-result')
   reopened.unmount()
   expect(screen.queryByText('A private fixture answer.')).toBeNull()
+})
+
+test.each([403, 404])('drops the saved references and answer when revalidation returns %s', async status => {
+  const references = [{
+    artifactId: 'revoked-result', sourceTaskId: 'north-task', reviewId: 'review',
+    executionId: 'execution', resultHash: 'a'.repeat(64),
+  }]
+  let available = true
+  request.mockImplementation(async (path: string, init: RequestInit) => {
+    if (init.method === 'PUT') {
+      expect(JSON.parse(String(init.body))).toEqual({ artifactIds: [] })
+      return { projectId: 'north', references: [] }
+    }
+    if (!available) throw new ApiError('ARTIFACT_UNAVAILABLE', 'Saved work is unavailable.', status)
+    if (path.endsWith('/answer')) return { reply: 'Previously verified answer', model: 'fixture:local', references }
+    return { projectId: 'north', references }
+  })
+  const drawer = (revision: number, refreshing: boolean) => (
+    <MemoryRouter><HomeAcceptedWork conversationId="saved" actorId="reviewer"
+      revision={revision} refreshing={refreshing} onClose={() => {}} /></MemoryRouter>
+  )
+  const view = render(drawer(1, false))
+  const question = await screen.findByLabelText('Question about selected work')
+  fireEvent.change(question, { target: { value: 'Summarize the reference' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Ask about saved selection' }))
+  expect(await screen.findByText('Previously verified answer')).toBeVisible()
+
+  view.rerender(drawer(1, true))
+  expect(screen.queryByText('Previously verified answer')).not.toBeInTheDocument()
+  expect(screen.queryByRole('option', { name: 'revoked-result' })).not.toBeInTheDocument()
+  available = false
+  view.rerender(drawer(2, false))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Saved work is unavailable.')
+  expect(screen.queryByRole('button', { name: 'Ask about saved selection' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: 'revoked-result' })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Clear saved selection' }))
+  await screen.findByRole('option', { name: 'North checklist' })
+  expect(screen.queryByText('Previously verified answer')).not.toBeInTheDocument()
 })

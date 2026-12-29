@@ -26,6 +26,7 @@ function restored(): ReviewCommand | null {
 
 export function useResultsState() {
   const [actorId, setActorId] = useState<string | null>(null)
+  const [reviewerScope, setReviewerScope] = useState<{ actorId: string; revision: number } | null>(null)
   const [items, setItems] = useState<ResultReviewItem[]>([])
   const [artifacts, setArtifacts] = useState<ReviewedArtifact[]>([])
   const [previews, setPreviews] = useState<Record<string, PlanningResult>>({})
@@ -45,7 +46,7 @@ export function useResultsState() {
   const inflight = useRef(false)
   const generation = useRef(0)
 
-  const clearReviewer = useCallback(() => {
+  const resetDiscovery = useCallback(() => {
     generation.current += 1
     setScope(null)
     setLoading(false)
@@ -60,15 +61,24 @@ export function useResultsState() {
     setTaskErrors({})
   }, [])
 
+  const clearReviewer = useCallback(() => {
+    resetDiscovery()
+    setReviewerScope(null)
+  }, [resetDiscovery])
+
   const discover = useCallback(async (denied?: { taskId: string; actorId: string }) => {
-    clearReviewer()
+    if (denied) clearReviewer()
+    else resetDiscovery()
     const current = generation.current
     setLoading(true)
     try {
       const operator = await request<{ actorId: string } | null>('/api/results/operator')
       if (current !== generation.current) return
-      if (operator === null) { setOperatorMissing(true); setError(''); return }
+      if (operator === null) { setReviewerScope(null); setOperatorMissing(true); setError(''); return }
       if (!operator || typeof operator.actorId !== 'string' || !operator.actorId.trim()) throw new Error('Reviewer discovery is unavailable')
+      // This scope is only a render key. Existing result reads and writes still
+      // require the freshly discovered actor and matching generation.
+      setReviewerScope(previous => previous?.actorId === operator.actorId ? previous : null)
       const headers = { 'X-Jarvis-Actor-Id': operator.actorId }
       const [reviews, library] = await Promise.all([request<ResultReviewItem[]>('/api/results/reviews', { headers }), request<ReviewedArtifact[]>('/api/results/artifacts', { headers })])
       if (current === generation.current) {
@@ -76,12 +86,13 @@ export function useResultsState() {
         if (denied?.actorId === operator.actorId) {
           setTaskErrors({ [denied.taskId]: 'Saved output is unavailable for this task.' })
         }
+        setReviewerScope({ actorId: operator.actorId, revision: current })
         setActorId(operator.actorId); setItems(reviews); setArtifacts(library); setScope(current); setError('')
       }
     } catch (caught) {
-      if (current === generation.current) { setActorId(null); setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
+      if (current === generation.current) { setReviewerScope(null); setActorId(null); setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
     } finally { if (current === generation.current) setLoading(false) }
-  }, [clearReviewer])
+  }, [clearReviewer, resetDiscovery])
 
   const refresh = useCallback(() => discover(), [discover])
 
@@ -212,6 +223,6 @@ export function useResultsState() {
   }, [actorId, scope, discover])
   const visiblePending = actorId && pending?.actor_reference === actorId ? pending : null
   const awaitingReviewer = Boolean(pending && !visiblePending)
-  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors,
+  return { actorId, reviewerScope, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors,
     invalidate: clearReviewer, pending: visiblePending, awaitingReviewer, receipt: actorId && receipt?.actorId === actorId ? receipt : null, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
 }

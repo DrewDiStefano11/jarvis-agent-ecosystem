@@ -39,8 +39,11 @@ question, sources and system instruction share a 10,000-byte UTF-8 input budget.
 Choose fewer results or smaller results when a selection exceeds that budget.
 The request uses existing local inference admission and emergency stop checks.
 Current permissions and provenance are checked again before returning the
-answer. The Home panel holds the answer until closed. Ordinary conversation
-history and qualified hosted chat use their existing separate paths.
+answer. The Home panel retains drafts and in-flight questions during a workspace
+refresh for the same reader. It checks the saved references again before showing
+the answer or allowing edits. Unavailable references clear the answer. Switching
+conversations or losing the current reader closes the panel. Ordinary
+conversation history and qualified hosted chat use their existing separate paths.
 
 Migration \`20261229_home_accepted_work\` adds the selection table. Clear saved
 selections before downgrading. If the document library migration is integrated
