@@ -13,6 +13,16 @@ from app.github_publication.git_protocol import MAX_RESPONSE_BYTES, OID
 from app.github_publication.transport import GitHubRetry
 
 
+def update_intent(create_digest, number, publisher_id):
+    """An update to an existing draft has a known destination, even after a lost reply."""
+    return sha256(
+        json.dumps(
+            ["jarvis-draft-patch-v2", create_digest, number, publisher_id],
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+
+
 class GitHubPublisherAPI(GitHubPushHTTPS):
     async def base_head(self):
         async def read():
@@ -28,7 +38,7 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
 
         return await self._guarded("base_observation", None, read)
 
-    async def _api(self, method, suffix, *, params=None, body=None):
+    async def _api(self, method, suffix, *, params=None, body=None, patch_author=None):
         scope = self._scope.get()
         if scope is None:
             fail("GITHUB_PUBLICATION_FENCE_REQUIRED", 403)
@@ -44,7 +54,13 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                 fail("GITHUB_PUBLICATION_EFFECT_SCOPE_INVALID", 403)
             self.target.branch(body["head"])
         elif method == "PATCH":
-            if not number_path or not isinstance(body, dict) or set(body) != {"title", "body"}:
+            if (
+                not number_path
+                or not isinstance(body, dict)
+                or set(body) != {"title", "body"}
+                or type(patch_author) is not int
+                or patch_author not in self._publisher_ids
+            ):
                 fail("GITHUB_PUBLICATION_EFFECT_SCOPE_INVALID", 403)
         elif method == "GET":
             permitted = (
@@ -83,7 +99,12 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                 if method in ("POST", "PATCH"):
                     if scope[0] != "pr_reconcile" or scope[1] is None:
                         fail("GITHUB_PUBLICATION_EFFECT_SCOPE_INVALID", 403)
-                    self._check("pr_write", scope[1], token=token)
+                    intent = (
+                        update_intent(scope[1], int(suffix.rsplit("/", 1)[1]), patch_author)
+                        if method == "PATCH"
+                        else scope[1]
+                    )
+                    self._check("pr_write", intent, token=token)
                 self._check(*scope, token=token)
                 async with client.stream(
                     method,
@@ -222,7 +243,14 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
         )
         digest = sha256(
             json.dumps(
-                dict(metadata=metadata, head_sha=head), sort_keys=True, separators=(",", ":")
+                dict(
+                    purpose="jarvis-draft-post-v2",
+                    metadata=metadata,
+                    head_sha=head,
+                    publishers=sorted(self._publisher_ids),
+                ),
+                sort_keys=True,
+                separators=(",", ":"),
             ).encode()
         ).hexdigest()
 
@@ -259,7 +287,10 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                 number = self._verified_pr(value, branch, head, marker)
                 if value.get("title") != title or value["body"] != approved_body:
                     value = await self._api(
-                        "PATCH", f"/pulls/{number}", body={"title": title, "body": approved_body}
+                        "PATCH",
+                        f"/pulls/{number}",
+                        body={"title": title, "body": approved_body},
+                        patch_author=value["user"]["id"],
                     )
             else:
                 value = await self._api("POST", "/pulls", body=metadata)

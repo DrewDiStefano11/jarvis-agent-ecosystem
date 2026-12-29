@@ -9,7 +9,7 @@ from app.core.errors import DomainError
 from app.github_publication.branch_publication import publish_branch
 from app.github_publication.git_https import GitHubPushHTTPS
 from app.github_publication.journal import PublicationJournal
-from app.github_publication.publisher_api import GitHubPublisherAPI
+from app.github_publication.publisher_api import GitHubPublisherAPI, update_intent
 from app.github_publication.publisher_app import publication_pass
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.transport import GitHubRetry
@@ -150,14 +150,28 @@ def advance_publication(
             return True
 
         class Fence:
+            create_digest = None
+
+            def confirm_draft(self, value):
+                # The listing is needed to resolve a previous update. Require the
+                # actual receipt to reconstruct its exact journaled destination.
+                if self.create_digest is None or snapshot.pr_request_digest is None:
+                    fail("GITHUB_PR_INTENT_REQUIRED")
+                if snapshot.pr_request_digest not in (
+                    self.create_digest,
+                    update_intent(self.create_digest, value["number"], value["user"]["id"]),
+                ):
+                    fail("GITHUB_PR_INTENT_CHANGED")
+
             def check(self, operation, request_digest):
                 require()
                 if operation == "branch_push":
                     if request_digest != snapshot.push_request_digest:
                         fail("GITHUB_PUSH_INTENT_CHANGED")
                 elif operation == "pr_reconcile":
-                    if snapshot.pr_request_digest not in (None, request_digest):
+                    if request_digest is None or self.create_digest not in (None, request_digest):
                         fail("GITHUB_PR_INTENT_CHANGED")
+                    self.create_digest = request_digest
                 elif operation == "pr_write":
                     # The one-shot claim is durable before sending POST/PATCH.
                     # A prior uncertain outcome permits only exact readback.
@@ -230,8 +244,7 @@ def advance_publication(
                     )
                 )
                 value = await api.ensure_draft(plan.branch, plan.commit_sha, marker, title, body)
-                if snapshot.pr_request_digest is None:
-                    fail("GITHUB_PR_INTENT_REQUIRED")
+                fence.confirm_draft(value)
                 return value["number"], value["html_url"]
 
         if replay_without_io():

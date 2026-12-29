@@ -97,7 +97,12 @@ def draft(monkeypatch):
             and stage.fault == "read"
         ):
             raise httpx.ReadError("no listing", request=request)
-        return provider(request)
+        if request.url.path.endswith("/pulls/8") and request.method == "GET":
+            return httpx.Response(200, json=provider.prs[0])
+        response = provider(request)
+        if request.method == "PATCH" and stage.fault == "patch_ack":
+            raise httpx.ReadError("missing update acknowledgement", request=request)
+        return response
 
     def api(*args, **kwargs):
         return GitHubPublisherAPI(*args, transport=httpx.MockTransport(intercept), **kwargs)
@@ -164,6 +169,71 @@ def test_uncertain_draft_write_cannot_post_or_patch_again(draft, visibility):
         assert recovered.pr_number == 7
     else:
         assert recovered.pr_number is None and recovered.state == "blocked"
+
+
+@pytest.mark.parametrize("failure", ["patch_ack", "interrupt", "revoke"])
+@pytest.mark.parametrize("visibility", ["other_number", "absent", "stale", "exact"])
+def test_interrupted_draft_update_retains_the_exact_number(draft, failure, visibility):
+    # Get a provider-shaped, exact-marker fixture of an older revision, then
+    # start a fresh operation at the durable branch-published checkpoint.
+    assert draft.advance().pr_number == 7
+    draft.rows[:] = draft.rows[:3]
+    draft.effects.clear()
+    draft.provider.prs[0]["title"] = "Prior revision"
+    draft.fault = failure
+    if failure == "interrupt":
+        with pytest.raises(Interrupted):
+            draft.advance()
+    else:
+        assert draft.advance().state == "blocked"
+    pending = fold(draft.rows)
+    assert pending.pr_number is None and pending.pr_request_digest is not None
+    assert draft.provider.patches == 1
+    draft.fault = None
+    if visibility == "other_number":
+        draft.provider.prs[0].update(
+            number=8, html_url="https://github.com/example/repository/pull/8"
+        )
+    elif visibility == "absent":
+        draft.provider.prs.clear()
+    elif visibility == "stale":
+        draft.provider.prs[0]["title"] = "Prior revision"
+    recovered = draft.advance()
+    assert (draft.provider.posts, draft.provider.patches) == (1, 1)
+    assert recovered.pr_request_digest == pending.pr_request_digest
+    assert draft.effects.count("pr_intent") == 1
+    if visibility == "exact":
+        assert recovered.pr_number == 7
+        assert draft.effects[-2:] == ["close", "pr_created"]
+    else:
+        assert recovered.pr_number is None and recovered.state == "blocked"
+        assert "pr_created" not in draft.effects
+
+
+def test_unversioned_draft_intent_is_not_adopted_as_creation(draft):
+    import json
+    from hashlib import sha256
+
+    assert draft.advance().pr_number == 7
+    draft.rows[:] = draft.rows[:3]
+    draft.effects.clear()
+    pr = draft.provider.prs[0]
+    metadata = dict(
+        title=pr["title"], body=pr["body"], head=pr["head"]["ref"], base="main", draft=True
+    )
+    # The legacy digest cannot tell a create from an update to a different PR.
+    legacy = sha256(
+        json.dumps(
+            dict(metadata=metadata, head_sha=pr["head"]["sha"]),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    draft.rows.append(entry("pr_intent", draft.rows[-1], request_digest=legacy))
+    snapshot = draft.advance()
+    assert snapshot.pr_number is None and snapshot.state == "blocked"
+    assert "pr_created" not in draft.effects
+    assert (draft.provider.posts, draft.provider.patches) == (1, 0)
 
 
 def test_transient_preflight_read_does_not_consume_the_only_draft_write(draft):
