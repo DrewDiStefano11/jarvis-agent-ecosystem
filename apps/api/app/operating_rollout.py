@@ -1,11 +1,13 @@
 """External owner-side release runner. No model, HTTP or arbitrary command entry point."""
 
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import select
 
 from app.db.models import AuditEventRow
+from app.github_publication.reviewer_app import VerifiedReviewProof
 from app.github_publication.transport import GitHubReader
 from app.github_publication.validation_consumer import require_guard
 from app.github_publication.windows_credential_reader import WindowsCredentialBroker
@@ -19,7 +21,11 @@ from app.routine_deployment import (
     deploy,
     require_idle,
 )
-from app.routine_integration import RoutineIntegrator
+from app.routine_integration import (
+    RoutineIntegrator,
+    _require_current_reviews,
+    _require_fresh_reviews,
+)
 from app.runtime_supervisor.config import _sqlite_path
 from app.runtime_supervisor.release_checkout import deployment_backup
 from app.runtime_supervisor.release_windows import WindowsServices, exclusive
@@ -126,11 +132,45 @@ def _progress(session, closed, candidate):
     return phase, owner
 
 
+@dataclass(frozen=True)
+class _ReleaseReview:
+    """In-memory, one-use link from remote verification to the window transaction."""
+
+    binding: str
+    proofs: tuple[VerifiedReviewProof, ...]
+
+    @staticmethod
+    def subject(candidate, ci, evidence, result):
+        return digest(
+            [
+                candidate.model_dump(mode="json"),
+                ci,
+                evidence,
+                result.state,
+                result.tree,
+                result.risk,
+                result.commit,
+            ]
+        )
+
+    def check(self, host, candidate, evidence, result):
+        _check(
+            not host.window_initialized
+            and self.binding == self.subject(candidate, host.ci, evidence, result)
+            and len(self.proofs) == 1,
+            "ROUTINE_RELEASE_CONFLICT",
+        )
+        _require_current_reviews(self.proofs)
+        require_guard(host.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
+        _require_fresh_reviews([p.issued_at for p in self.proofs])
+
+
 class WindowsRollout(WindowsServices):
     def __init__(self, integration, config, pins, ref, *, settlement_guard, status_client=None):
         from app.github_publication.status_channel import StatusClient
 
         super().__init__(config, pins)
+        self._release_review = None
         self.settlement_guard = settlement_guard
         self.status_client = status_client
         if status_client is not None:
@@ -237,7 +277,7 @@ class WindowsRollout(WindowsServices):
             )
             return phase, owner
 
-    def _remote(self, candidate, evidence, result, *, measuring=False):
+    def _remote(self, candidate, evidence, result, *, measuring=False, review_proofs=None):
         if self.status_client is not None:
 
             def current():
@@ -262,7 +302,12 @@ class WindowsRollout(WindowsServices):
             if self.window_initialized:
                 return self.status_client.main(candidate.revision, current)
             return self.status_client.release(
-                "codex/" + self.ref.workspace_id, candidate, evidence, result, current
+                "codex/" + self.ref.workspace_id,
+                candidate,
+                evidence,
+                result,
+                current,
+                review_proofs=review_proofs,
             )
 
         reader = GitHubReader(self.integration.service.target, self.reader_credential)
@@ -276,19 +321,30 @@ class WindowsRollout(WindowsServices):
                 )
                 return None
             return RoutineIntegrator(reader, self.integration.scope).validate_release(
-                evidence, "codex/" + self.ref.workspace_id, candidate.code, result
+                evidence,
+                "codex/" + self.ref.workspace_id,
+                candidate.code,
+                result,
+                review_proofs=review_proofs,
             )
         finally:
             reader.close()
 
     def guard(self, candidate):
+        self._release_review = None
         _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
         self._boundary()
         with self.leases.session_factory() as session:
             require_idle(session)
             _, evidence, result = self._bound(session, candidate, fresh=True)
             _check(self.window.active(session) in (None, candidate))
-        passed = self._remote(candidate, evidence, result)
+        proofs = []
+        binding = (
+            None
+            if self.window_initialized
+            else _ReleaseReview.subject(candidate, self.ci, evidence, result)
+        )
+        passed = self._remote(candidate, evidence, result, review_proofs=proofs)
         if not self.window_initialized:
             _check(passed == self.ci, "ROUTINE_RELEASE_CI_CHANGED")
             self.checkout.fetch(candidate)
@@ -296,17 +352,27 @@ class WindowsRollout(WindowsServices):
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases.session_factory() as session:
             require_idle(session)
-            self._bound(session, candidate, fresh=True)
+            _, evidence, result = self._bound(session, candidate, fresh=True)
             expected = candidate if self.window_initialized else None
             _check(self.window.active(session) == expected)
+        if not self.window_initialized:
+            review = _ReleaseReview(binding, tuple(set(proofs)))
+            review.check(self, candidate, evidence, result)
+            self._release_review = review
 
     def enter(self, candidate):
+        # Local validation, checkout and health may have waited. Discard
+        # the pass on every attempt, including a failed boundary or rollback.
+        review = self._release_review
+        self._release_review = None
+        _check(type(review) is _ReleaseReview, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
         self._boundary()
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases._write() as session:
-            approval, _, _ = self._bound(session, candidate, fresh=True)
+            approval, evidence, result = self._bound(session, candidate, fresh=True)
             _check(_result(self.auth, session, approval, candidate) is None)
             _check(self.owned, "ROUTINE_SUPERVISOR_CHANGED")
+            review.check(self, candidate, evidence, result)
             self.window.enter(
                 session,
                 candidate,
@@ -314,6 +380,9 @@ class WindowsRollout(WindowsServices):
                 owner=self.owned,
                 recovery_scope=self.fingerprint,
             )
+            # A refusal here rolls back the uncommitted maintenance event.
+            _, evidence, result = self._bound(session, candidate, fresh=True)
+            review.check(self, candidate, evidence, result)
         self.window_initialized = True
         self.leases.repository.refresh_event_cursor()
 
@@ -377,6 +446,7 @@ class WindowsRollout(WindowsServices):
         self.leases.repository.refresh_event_cursor()
 
     def advance(self):
+        self._release_review = None
         with self.leases.session_factory() as session:
             active = self.window.active(session)
             self.window_initialized = active is not None

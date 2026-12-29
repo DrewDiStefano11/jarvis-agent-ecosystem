@@ -7,6 +7,7 @@ worker, release runner or publication service.
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal
 
@@ -16,7 +17,14 @@ from pydantic import Field
 from app.core.errors import DomainError
 from app.github_publication.collector import collect
 from app.github_publication.current_observation import OBSERVATION_SECONDS
-from app.github_publication.review_delivery import ReviewEnrollment
+from app.github_publication.review_delivery import (
+    ReviewEnrollment,
+    SignedReview,
+    _observed_approval,
+    _require_authorized_review,
+    _require_live_review,
+    _verified_source,
+)
 from app.github_publication.transport import REVIEW_THREADS_QUERY, GitHubReader, RepositoryTarget
 from app.github_publication.validation_consumer import require_guard
 from app.models.development_validation import CodeState
@@ -27,6 +35,8 @@ from app.routine_integration import (
     IntegrationScope,
     Result,
     RoutineIntegrator,
+    _changes,
+    _ci,
     _require_current_reviews,
     _require_fresh_reviews,
     require,
@@ -83,19 +93,19 @@ class ObserverEnrollment(Contract):
 class ReadbackPass:
     enrollment: ObserverEnrollment
     scope: IntegrationScope
-    purpose: Literal["publication-readback", "release-readback"]
+    purpose: Literal["publication-readback", "release-readback", "review-readback"]
 
     def authority(self, target, pins):
         require(
             type(self.enrollment) is ObserverEnrollment
             and pins == self.enrollment.observer
             and type(self.purpose) is str
-            and self.purpose in ("publication-readback", "release-readback"),
+            and self.purpose in ("publication-readback", "release-readback", "review-readback"),
             HELD,
         )
         self.enrollment.check(target, self.scope)
         permissions = {"contents": "read", "pull_requests": "read", "checks": "read"}
-        permissions["actions" if self.purpose == "release-readback" else "statuses"] = "read"
+        permissions["statuses" if self.purpose == "publication-readback" else "actions"] = "read"
         return self.purpose, permissions
 
 
@@ -175,6 +185,93 @@ class ReleaseRead(DraftRead):
         return evidence
 
 
+class ReviewRead(DraftRead):
+    """One signed independent decision, optionally for an already merged release."""
+
+    signed: SignedReview
+    release: ReleaseRead | None
+
+    def verify(self, target, scope, enrollment):
+        self.check(target, enrollment)
+        _require_authorized_review(target, scope, enrollment.roles, self.signed)
+        report = self.signed.review
+        subject = report.subject
+        require(
+            self.number == subject.pr
+            and self.base == subject.base
+            and self.head == subject.head
+            and self.branch == report.branch,
+            HELD,
+        )
+        release = self.release
+        if release is not None:
+            release.evidence(target, enrollment, scope)
+            require(
+                release.number == subject.pr
+                and release.head == self.head
+                and release.base == self.base
+                and release.branch == self.branch
+                and release.code == report.code
+                and release.tree == subject.tree,
+                HELD,
+            )
+
+
+class ReviewDecision(Contract):
+    review_id: PositiveID | None
+    submitted_at: float | None = Field(strict=True, gt=0, allow_inf_nan=False)
+
+
+def _review_evidence(reader, scope, enrollment, subject):
+    """Read-only. A postmerge check authenticates the original approval without using its expired proof."""
+    target = reader.target
+    subject.verify(target, scope, enrollment)
+    report = subject.signed.review
+    release = subject.release
+    if release is None:
+        _verified_source(reader, scope, report, enrollment.roles)
+        require(
+            _ci(reader, scope, subject.number, subject.branch, report.code)
+            == (report.ci_run, report.ci_attempt),
+            HELD,
+        )
+        approved = _observed_approval(reader, enrollment.roles, report)
+    else:
+        evidence = release.evidence(target, enrollment, scope)
+        merged = Result("merged", release.tree, Risk.LOW, release.revision)
+        integrator = RoutineIntegrator(reader, scope)
+        require(integrator.reconcile(evidence, release.branch) == merged, HELD)
+        _, tree, risk = _changes(reader, report.code, scope.allowed_paths)
+        require(tree == release.tree and risk == Risk.LOW, HELD)
+        _ci(reader, scope, None, "main", report.code, merged=release.revision)
+        approved = _observed_approval(reader, enrollment.roles, report, merged=True)
+        current = reader.pull_request(subject.number)
+        merged_at = datetime.fromisoformat(current["merged_at"])
+        actor = enrollment.roles.integrator
+        require(
+            approved is not None
+            and approved[0] == release.review_id
+            and current["state"] == "closed"
+            and current["merged"] is True
+            and current["draft"] is False
+            and current["node_id"] == release.node_id
+            and current["merge_commit_sha"] == release.revision
+            and current["merged_by"]["type"] == "Bot"
+            and current["merged_by"]["login"] == actor.slug + "[bot]"
+            and type(current["merged_by"]["id"]) is int
+            and current["merged_by"]["id"] == actor.bot_id
+            and merged_at.tzinfo is not None
+            and approved[1] <= merged_at.timestamp() <= datetime.now(UTC).timestamp(),
+            HELD,
+        )
+        state = reader.base_details()
+        require(state["protected"] is True and state["sha"] == release.revision, HELD)
+    _require_live_review(report)
+    if approved is None:
+        return ReviewDecision(review_id=None, submitted_at=None)
+    return ReviewDecision(review_id=approved[0], submitted_at=approved[1])
+
+
 class ReleaseReceipt(Contract):
     run: PositiveID
     attempt: PositiveID
@@ -185,14 +282,15 @@ class ReleaseReceipt(Contract):
         return self.run, self.attempt
 
 
-def _read_status(target, scope, enrollment, subject, provider, guard):
+def _read_status(target, scope, enrollment, subject, provider, guard, review_proofs):
     require(type(enrollment) is ObserverEnrollment, HELD)
     enrollment = ObserverEnrollment.model_validate_json(enrollment.model_dump_json())
     enrollment.check(target, scope)
     kind = type(subject)
-    require(kind in (DraftRead, ReleaseRead, MainRead), HELD)
+    require(kind in (DraftRead, ReleaseRead, MainRead, ReviewRead), HELD)
     subject = kind.model_validate_json(subject.model_dump_json())
     require(subject.repository_id == target.repository_id, HELD)
+    proofs = []
     publication = kind is DraftRead
     if publication:
         subject.check(target, enrollment)
@@ -200,11 +298,16 @@ def _read_status(target, scope, enrollment, subject, provider, guard):
         evidence = subject.evidence(target, enrollment, scope)
 
     purpose = "publication-readback" if publication else "release-readback"
+    if kind is ReviewRead:
+        subject.verify(target, scope, enrollment)
+        purpose = "review-readback"
     readback = ReadbackPass(enrollment, scope, purpose)
     deadline = monotonic() + OBSERVATION_SECONDS
 
     def current():
         require_guard(guard, HELD)
+        if kind is ReviewRead:
+            _require_live_review(subject.signed.review)
         require(monotonic() < deadline, "GITHUB_OBSERVATION_DEADLINE")
 
     class Reader(GitHubReader):
@@ -216,7 +319,7 @@ def _read_status(target, scope, enrollment, subject, provider, guard):
                     and (path == self._prefix or path.startswith(self._prefix + "/"))
                 )
                 or (
-                    publication
+                    (publication or kind is ReviewRead)
                     and method == "POST"
                     and path == "/graphql"
                     and body["query"] == REVIEW_THREADS_QUERY
@@ -294,14 +397,19 @@ def _read_status(target, scope, enrollment, subject, provider, guard):
     ) as grant:
         reader = Reader(target, grant)
         try:
-            if publication:
+            if kind is ReviewRead:
+                receipt = _review_evidence(reader, scope, enrollment, subject)
+            elif publication:
                 receipt = collect(
-                    reader, subject.number, subject.base, publisher_ids=scope.publisher_ids
+                    reader,
+                    subject.number,
+                    subject.base,
+                    publisher_ids=scope.publisher_ids,
+                    review_proofs=proofs,
                 )
             else:
                 reader.repository()
                 if kind is ReleaseRead:
-                    proofs = []
                     result = Result("merged", subject.tree, Risk.LOW, subject.revision)
                     run, attempt = RoutineIntegrator(reader, scope).validate_release(
                         evidence,
@@ -324,18 +432,29 @@ def _read_status(target, scope, enrollment, subject, provider, guard):
         finally:
             reader.close()
     current()
-    if kind is ReleaseRead:
-        # Neither the main read nor the token revocation wait may
-        # outlive the protected reviewer proof used for this decision.
+    if proofs:
+        # Both the independent draft verdict and the release rely on the
+        # original signed bytes, including across token revocation.
         _require_current_reviews(proofs)
+        # A proof reopen is filesystem I/O. Observe independent withdrawal
+        # after it, then check elapsed time without replacing the proof.
+        current()
+        _require_fresh_reviews([p.issued_at for p in proofs])
+        require(len(set(proofs)) == 1, HELD)
+        if review_proofs is not None:
+            review_proofs.append(proofs[0])
+    if kind is ReleaseRead:
+        require(proofs, HELD)
         receipt.current_ci()
+    require(monotonic() < deadline, "GITHUB_OBSERVATION_DEADLINE")
     return receipt
 
 
-def read_status(target, scope, enrollment, subject, *, provider, guard):
+def read_status(target, scope, enrollment, subject, *, provider, guard, review_proofs=None):
     """Run in the protected reader. Return evidence only after confirmed token deletion."""
     try:
-        return _read_status(target, scope, enrollment, subject, provider, guard)
+        require(review_proofs is None or (type(review_proofs) is list and not review_proofs), HELD)
+        return _read_status(target, scope, enrollment, subject, provider, guard, review_proofs)
     except DomainError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError):

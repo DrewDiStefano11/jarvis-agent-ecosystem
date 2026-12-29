@@ -20,29 +20,48 @@ from app.github_publication.observer_app import (
     ObserverEnrollment,
     ReleaseRead,
     ReleaseReceipt,
+    ReviewDecision,
+    ReviewRead,
     read_status,
 )
+from app.github_publication.review_delivery import SignedReview, _require_live_review
+from app.github_publication.reviewer_app import VerifiedReviewProof
 from app.github_publication.transport import RepositoryTarget
 from app.github_publication.validation_consumer import require_guard
 from app.models.github_publication import PullRequestObservation
 from app.models.self_build import Contract, Digest
 from app.routine_changes import Risk
-from app.routine_integration import IntegrationScope, Result, require
+from app.routine_integration import (
+    IntegrationScope,
+    Result,
+    _require_current_reviews,
+    _require_fresh_reviews,
+    require,
+)
+from app.routine_merge_authority import PositiveID
 from app.self_build.policy import digest
 
 
 class StatusRequest(Contract):
     nonce: Digest
     enrollment_sha256: Digest
-    subject: ReleaseRead | DraftRead | MainRead
+    subject: ReviewRead | ReleaseRead | DraftRead | MainRead
 
     def binding(self):
-        return digest(["jarvis-status-read-v1", self.model_dump(mode="json")])
+        return digest(["jarvis-status-read-v2", self.model_dump(mode="json")])
+
+
+class ProofIdentity(Contract):
+    """Only the identity of verified bytes. No path, signature or token on the wire."""
+
+    issued_at: PositiveID
+    sha256: Digest
 
 
 class StatusReply(Contract):
     binding: Digest
-    evidence: PullRequestObservation | ReleaseReceipt | MainRead
+    evidence: PullRequestObservation | ReleaseReceipt | MainRead | ReviewDecision
+    proof: ProofIdentity | None
 
 
 _REQUEST_MAX = 1 << 20
@@ -88,11 +107,26 @@ def parse_reply(data: bytes) -> StatusReply:
     return _frame(data, StatusReply, _REPLY_MAX)
 
 
-def answer_status(request, target, scope, enrollment, *, provider, guard):
+_CALLERS = {
+    DraftRead: "publication-monitor",
+    MainRead: "release-controller",
+    ReleaseRead: "release-controller",
+    ReviewRead: "review-delivery",
+}
+
+
+def _require_caller(caller, subject):
+    # Host-supplied authenticated peer identity, never a wire field.
+    require(type(caller) is str and caller == _CALLERS.get(type(subject)), HELD)
+
+
+def answer_status(request, target, scope, enrollment, *, caller, provider, guard):
     """Observer-side only. The guard rederives the subject from the protected owner."""
     require(type(request) is StatusRequest and type(enrollment) is ObserverEnrollment, HELD)
     request = parse_request(request_wire(request))
+    _require_caller(caller, request.subject)
     require(request.enrollment_sha256 == digest(enrollment.model_dump(mode="json")), HELD)
+    proofs = []
     value = read_status(
         target,
         scope,
@@ -100,8 +134,12 @@ def answer_status(request, target, scope, enrollment, *, provider, guard):
         request.subject,
         provider=provider,
         guard=guard,
+        review_proofs=proofs,
     )
-    return StatusReply(binding=request.binding(), evidence=value)
+    identity = None
+    if proofs:
+        identity = ProofIdentity(issued_at=proofs[0].issued_at, sha256=proofs[0].fingerprint.hex())
+    return StatusReply(binding=request.binding(), evidence=value, proof=identity)
 
 
 @dataclass(frozen=True)
@@ -113,17 +151,22 @@ class StatusClient:
     enrollment: ObserverEnrollment
     exchange: Callable[[StatusRequest], StatusReply] = field(repr=False)
     channel_guard: Callable[[], None] = field(repr=False)
+    caller: str
 
     def __post_init__(self):
         require(
             type(self.enrollment) is ObserverEnrollment
+            and type(self.caller) is str
+            and self.caller in _CALLERS.values()
             and callable(self.exchange)
             and callable(self.channel_guard),
             HELD,
         )
         self.enrollment.check(self.target, self.scope)
 
-    def _read(self, subject, guard):
+    def _read(self, subject, guard, *, review_proofs=None):
+        require(review_proofs is None or (type(review_proofs) is list and not review_proofs), HELD)
+        _require_caller(self.caller, subject)
         deadline = monotonic() + OBSERVATION_SECONDS
 
         def check():
@@ -149,9 +192,66 @@ class StatusClient:
         except Exception:
             raise DomainError(HELD, "Observer receipt unavailable.", 409) from None
         check()
-        return reply.evidence
+        # Reopen locally after both transport and caller-side guards. A
+        # receipt cannot name a path or substitute a later proof for this pass.
+        evidence, proof = reply.evidence, reply.proof
+        needs_proof = type(evidence) is ReleaseReceipt or (
+            type(evidence) is PullRequestObservation
+            and any(
+                review.independent and review.reviewer_id == self.enrollment.roles.reviewer.bot_id
+                for review in evidence.reviews
+            )
+        )
+        require(needs_proof == (proof is not None), HELD)
+        if proof is not None:
+            if type(evidence) is ReleaseReceipt:
+                require(evidence.oldest_review == proof.issued_at, HELD)
+            current = VerifiedReviewProof(
+                proof.issued_at,
+                self.target.reviewer_app.proof_path,
+                bytes.fromhex(proof.sha256),
+            )
+            _require_current_reviews([current])
+            check()
+            _require_fresh_reviews([current.issued_at])
+            if review_proofs is not None:
+                review_proofs.append(current)
+        return evidence
 
-    def publication(self, target, publisher_ids, number, base, branch, head, guard):
+    def review(self, signed, guard, *, release=None):
+        """Only the reviewer delivery caller may request this protected subject."""
+        require(
+            type(signed) is SignedReview and (release is None or type(release) is ReleaseRead), HELD
+        )
+        report = signed.review
+        subject = ReviewRead(
+            repository_id=self.target.repository_id,
+            publisher_id=self.enrollment.roles.publisher.bot_id,
+            branch=report.branch,
+            number=report.subject.pr,
+            base=report.subject.base,
+            head=report.subject.head,
+            signed=signed,
+            release=release,
+        )
+        subject.verify(self.target, self.scope, self.enrollment)
+        observed = self._read(subject, guard)
+        _require_live_review(report)
+        require(type(observed) is ReviewDecision, HELD)
+        if observed.review_id is None:
+            require(release is None and observed.submitted_at is None, HELD)
+            return None
+        require(
+            observed.submitted_at is not None
+            and observed.submitted_at <= datetime.now(UTC).timestamp()
+            and (release is None or release.review_id == observed.review_id),
+            HELD,
+        )
+        return observed.review_id, observed.submitted_at
+
+    def publication(
+        self, target, publisher_ids, number, base, branch, head, guard, *, review_proofs=None
+    ):
         require(
             target == self.target
             and publisher_ids == self.scope.publisher_ids
@@ -168,7 +268,7 @@ class StatusClient:
             head=head,
         )
         subject.check(target, self.enrollment)
-        result = self._read(subject, guard)
+        result = self._read(subject, guard, review_proofs=review_proofs)
         require(
             type(result) is PullRequestObservation
             and result.repository_id == subject.repository_id
@@ -186,7 +286,7 @@ class StatusClient:
         subject = MainRead(repository_id=self.target.repository_id, revision=revision)
         require(self._read(subject, guard) == subject, HELD)
 
-    def release(self, branch, candidate, evidence, result, guard):
+    def release(self, branch, candidate, evidence, result, guard, *, review_proofs=None):
         require(
             type(result) is Result
             and result.state == "merged"
@@ -220,6 +320,6 @@ class StatusClient:
             ),
         )
         subject.evidence(self.target, self.enrollment, self.scope)
-        receipt = self._read(subject, guard)
+        receipt = self._read(subject, guard, review_proofs=review_proofs)
         require(type(receipt) is ReleaseReceipt, HELD)
         return receipt.current_ci()

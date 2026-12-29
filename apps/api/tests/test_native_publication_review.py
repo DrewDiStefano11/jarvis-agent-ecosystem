@@ -136,7 +136,9 @@ def test_watch_window_durably_owns_metadata_even_after_lost_result(tmp_path, mon
     calls = []
     entered, release = Event(), Event()
 
-    def collect(profile, number, base, guard, *, expected_branch, expected_head=None):
+    def collect(
+        profile, number, base, guard, *, expected_branch, expected_head=None, review_proofs=None
+    ):
         guard()
         assert expected_head in (None, HEAD)
         calls.append((number, expected_branch))
@@ -730,7 +732,7 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     request = ObserveNativePublication(expected_delivery_digest=item.publication.digest)
     calls = []
 
-    def collect(profile, number, base, guard, *, expected_branch, expected_head):
+    def collect(profile, number, base, guard, *, expected_branch, expected_head, review_proofs):
         guard()
         assert expected_head == plan.commit_sha
         calls.append((profile, number, expected_branch))
@@ -821,7 +823,17 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     drift = "f" * 40 if plan.commit_sha != "f" * 40 else "e" * 40
     for defect in ("stale", "wrong_pr", "head_sha", "head_sha_after_collection", "profile", "stop"):
 
-        def invalid(profile, number, base, guard, *, expected_branch, expected_head, defect=defect):
+        def invalid(
+            profile,
+            number,
+            base,
+            guard,
+            *,
+            expected_branch,
+            expected_head,
+            review_proofs,
+            defect=defect,
+        ):
             measured = collect(
                 profile,
                 number,
@@ -829,6 +841,7 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
                 guard,
                 expected_branch=expected_branch,
                 expected_head=expected_head,
+                review_proofs=review_proofs,
             )
             return measured.model_copy(
                 update={
@@ -971,7 +984,7 @@ async def test_native_pr_review_accept_reject_restart_lost_ack_and_proof_refusal
     assert watcher.tick() == ()
     assert len(calls) == calls_before_watch + 3
 
-    def revoked(profile, number, base, guard, *, expected_branch, expected_head):
+    def revoked(profile, number, base, guard, *, expected_branch, expected_head, review_proofs):
         target.state.identity_service.assign_permission(
             reviewer.actor_id, AssignPermissionRequest(effect="deny", **grant)
         )

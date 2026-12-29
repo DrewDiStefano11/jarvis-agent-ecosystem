@@ -84,7 +84,11 @@ class VerifiedReviewProof:
         try:
             with self.path.open("rb") as stream:
                 raw = stream.read(2049)
-            return len(raw) <= 2048 and sha256(raw).digest() == self.fingerprint
+            return (
+                len(raw) <= 2048
+                and raw.startswith(f"{self.issued_at}:".encode("ascii"))
+                and sha256(raw).digest() == self.fingerprint
+            )
         except OSError:
             return False
 

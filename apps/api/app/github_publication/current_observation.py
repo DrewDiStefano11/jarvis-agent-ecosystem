@@ -15,9 +15,31 @@ OBSERVATION_SECONDS = 30
 
 
 def collect_guarded(
-    service, pr_number, approved_base_sha, guard, *, expected_branch=None, expected_head=None
+    service,
+    pr_number,
+    approved_base_sha,
+    guard,
+    *,
+    expected_branch=None,
+    expected_head=None,
+    review_proofs=None,
 ):
+    from app.routine_integration import _require_current_reviews, _require_fresh_reviews
+
     deadline = monotonic() + OBSERVATION_SECONDS
+    proofs = []
+
+    def checked(value):
+        if proofs:
+            _require_current_reviews(proofs)
+        require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+        if proofs:
+            _require_fresh_reviews([p.issued_at for p in proofs])
+        if monotonic() >= deadline:
+            fail("GITHUB_OBSERVATION_DEADLINE")
+        if review_proofs is not None:
+            review_proofs.extend(proofs)
+        return value
 
     class Reader(GitHubReader):
         def pull_request(self, number):
@@ -63,20 +85,25 @@ def collect_guarded(
             expected_branch,
             expected_head,
             guard,
+            review_proofs=proofs,
         )
-        require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
-        if monotonic() >= deadline:
-            fail("GITHUB_OBSERVATION_DEADLINE")
-        return measured
+        return checked(measured)
     if isinstance(broker, (PublisherBroker, PublisherSession)):
         fail("GITHUB_OBSERVATION_CREDENTIAL_REQUIRED", 403)
     if broker is None:
         fail("GITHUB_CREDENTIAL_UNAVAILABLE")
     reader = Reader(service.target, broker)
     try:
-        return collect(reader, pr_number, approved_base_sha, publisher_ids=service.publisher_ids)
+        measured = collect(
+            reader,
+            pr_number,
+            approved_base_sha,
+            publisher_ids=service.publisher_ids,
+            review_proofs=proofs,
+        )
     finally:
         reader.close()
+    return checked(measured)
 
 
 def read_current(service, actor, snapshot):

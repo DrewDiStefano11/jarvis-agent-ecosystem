@@ -144,6 +144,7 @@ def observe(app, actor, workspace_id, publication_id, request, *, authority_guar
             fail("NATIVE_PUBLICATION_OBSERVATION_CAPACITY_BUSY", 429)
         try:
             slots.start(claim, OBSERVATION_SECONDS)
+            proofs = []
             measured = collect_guarded(
                 publication,
                 item.publication.pr_number,
@@ -151,6 +152,7 @@ def observe(app, actor, workspace_id, publication_id, request, *, authority_guar
                 require_current,
                 expected_branch=plan.branch,
                 expected_head=plan.commit_sha,
+                review_proofs=proofs,
             )
         finally:
             # Collection is synchronous. The HTTP context has exited before
@@ -180,6 +182,14 @@ def observe(app, actor, workspace_id, publication_id, request, *, authority_guar
         or measured.head_sha_after_collection != plan.commit_sha
     ):
         fail("NATIVE_PUBLICATION_OBSERVATION_HEAD_CHANGED")
+    if proofs:
+        from app.routine_integration import _require_current_reviews, _require_fresh_reviews
+
+        # Slot release and native authorization can both wait. The exact
+        # signed review still has to support this advisory observation.
+        _require_current_reviews(proofs)
+        guard()
+        _require_fresh_reviews([p.issued_at for p in proofs])
     return NativePublicationObservation(
         workspace_id=workspace_id,
         publication_id=publication_id,

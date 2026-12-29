@@ -28,7 +28,16 @@ from app.routine_integration import governance_subject
 from app.routine_merge_authority import AppRegistration, signature_message
 from app.self_build.policy import digest
 from tests.test_routine_changes import CODE
-from tests.test_routine_integration import BASE, BRANCH, HEAD, TRIAL, Provider, check_pins
+from tests.test_routine_integration import (
+    BASE,
+    BRANCH,
+    HEAD,
+    MERGED,
+    T1,
+    TRIAL,
+    Provider,
+    check_pins,
+)
 from tests.test_routine_merge_authority import fixture_assertion
 
 
@@ -55,6 +64,8 @@ def fixture(tmp_path, monkeypatch, signer_key):
         posts=[],
         signs=[],
         finishes=[],
+        purposes=[],
+        observations=[],
         fault=None,
         repo=repo,
         app=app,
@@ -137,14 +148,37 @@ def fixture(tmp_path, monkeypatch, signer_key):
             return False
 
     def begin(installation, repository, purpose):
-        assert (installation, repository, purpose) == (app.installation_id, 1, "review")
+        assert (installation, repository) == (app.installation_id, 1)
+        assert purpose in ("review", "review-proof")
+        state.purposes.append(purpose)
         return state.finishes.append
 
     provider = fixture_assertion(app.app_id, begin_issue=begin)
 
+    def channel():
+        from app.github_publication.observer_app import ObserverEnrollment, _review_evidence
+        from app.github_publication.status_channel import (
+            StatusClient,
+            StatusReply,
+            parse_request,
+            request_wire,
+        )
+
+        enrolled = ObserverEnrollment(roles=state.enrollment, observer=role("observer", 73))
+
+        def exchange(request):
+            request = parse_request(request_wire(request))
+            state.observations.append(request)
+            result = _review_evidence(repo, repo.scope, enrolled, request.subject)
+            return StatusReply(binding=request.binding(), evidence=result, proof=None)
+
+        return StatusClient(
+            repo.target, repo.scope, enrolled, exchange, lambda: None, "review-delivery"
+        )
+
     def deliver():
         return deliver_review(
-            repo,
+            channel(),
             repo.scope,
             state.enrollment,
             state.signed,
@@ -153,6 +187,29 @@ def fixture(tmp_path, monkeypatch, signer_key):
             guard=check,
         )
 
+    def refresh(release):
+        from app.github_publication.review_delivery import refresh_merged_review
+
+        def current(record, observed):
+            check(record)
+            assert observed == release
+            if state.fault == "revoke_release":
+                return False
+
+        return refresh_merged_review(
+            channel(),
+            repo.scope,
+            state.enrollment,
+            state.signed,
+            release,
+            provider=provider,
+            sign_review=sign_review,
+            guard=current,
+        )
+
+    state.refresh = refresh
+    state.provider = provider
+    state.channel = channel
     state.deliver = deliver
     token = "ghs_disposable_review"
     prefix = "/repos/operator/repository"
@@ -182,16 +239,20 @@ def fixture(tmp_path, monkeypatch, signer_key):
             )
         if path == f"/app/installations/{app.installation_id}/access_tokens":
             assert method == "POST" and request.headers["Authorization"].startswith("Bearer ey")
+            requested = permissions if state.purposes[-1] == "review" else {"contents": "read"}
             assert json.loads(request.content) == {
                 "repository_ids": [1],
-                "permissions": permissions,
+                "permissions": requested,
             }
+            returned = dict(requested)
+            if state.fault == "overprivileged":
+                returned["pull_requests"] = "write"
             return httpx.Response(
                 201,
                 json={
                     "token": token,
                     "repositories": [{"id": 1}],
-                    "permissions": {**permissions, "metadata": "read"},
+                    "permissions": {**returned, "metadata": "read"},
                     "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
                 },
             )
@@ -207,6 +268,8 @@ def fixture(tmp_path, monkeypatch, signer_key):
                 state.cancelled = True
             if state.fault == "rerun_at_revoke":
                 repo.run["run_attempt"] = 2
+            if state.fault == "failed_push_on_close":
+                repo.check_runs[0]["conclusion"] = "failure"
             return httpx.Response(503 if state.fault == "revoke" else 204)
         if path == "/graphql":
             assert method == "POST" and "mutation" not in request.content.decode()
@@ -297,6 +360,7 @@ def test_exact_approval_yields_compatible_proof_and_restart_only_refreshes(fixtu
     renewed = f.deliver()
     assert not renewed.submitted and len(f.posts) == 1
     assert f.finishes == ["revoked", "revoked"]
+    assert f.purposes == ["review", "review-proof"]
     assert f.app.confirms(f.repo.target, 12, BASE, HEAD, f.repo.bot_reviews[0])
 
 
@@ -507,3 +571,176 @@ def test_reconcile_only_one_exact_retained_approval(fixture, case):
     with pytest.raises(DomainError):
         f.deliver()
     assert not f.app.proof_path.exists() and len(f.posts) == 1
+
+
+def _after_merge(f):
+    from app.github_publication.observer_app import ReleaseRead
+
+    receipt = f.deliver()
+    repo = f.repo
+    f.app.proof_path.unlink()
+    repo.protected_merge()
+    repo.pr.update(
+        merged_at=datetime.fromtimestamp(f.now, UTC).isoformat(),
+        merged_by={"type": "Bot", "id": 11, "login": "integrator[bot]"},
+    )
+    repo.run.update(id=19, head_branch="main", head_sha=MERGED, event="push", pull_requests=[])
+    for check in repo.check_runs:
+        check["head_sha"] = MERGED
+    return ReleaseRead(
+        repository_id=1,
+        publisher_id=71,
+        number=12,
+        branch=BRANCH,
+        base=BASE,
+        head=HEAD,
+        revision=MERGED,
+        tree=T1,
+        node_id=repo.pr["node_id"],
+        integrator_id=11,
+        review_id=receipt.review_id,
+        code=repo.code,
+        automatic=None,
+    )
+
+
+def test_separate_merged_refresh_never_resubmits_and_verifies_exact_approval(fixture):
+    f = fixture
+    release = _after_merge(f)
+    f.requests.clear()
+    f.observations.clear()
+    # The signed record may be renewed by its independent author. Only
+    # the time window can differ from the original immutable claim.
+    old = f.signed.review
+    f.signed = f.sign_record(old.model_copy(update={"issued_at": f.now, "expires_at": f.now + 600}))
+    with pytest.raises(DomainError):
+        f.deliver()
+    assert not f.requests
+    renewal = f.refresh(release)
+    assert not renewal.submitted and renewal.review_id == 510
+    assert f.purposes == ["review", "review-proof"]
+    assert f.finishes == ["revoked", "revoked"]
+    assert len(f.posts) == 1 and len(f.signs) == 2
+    assert f.app.confirms(f.repo.target, 12, BASE, HEAD, f.repo.bot_reviews[0])
+    assert f.observations[-1].subject.release == release
+    assert f.requests == [
+        ("GET", "/repos/operator/repository/installation"),
+        ("POST", f"/app/installations/{f.app.installation_id}/access_tokens"),
+        ("GET", f"/users/{f.app.login}"),
+        ("DELETE", "/installation/token"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_claim",
+        "missing_observed",
+        "wrong_record",
+        "revalidated",
+        "review_id",
+        "base",
+        "tree",
+        "commit",
+        "removed",
+        "dismissed",
+        "edited",
+        "changed_at",
+        "late_denial",
+        "wrong_actor",
+        "wrong_merge_time",
+        "expired",
+        "unprotected",
+        "moved",
+        "unresolved",
+        "ci",
+        "failed_push_on_close",
+        "overprivileged",
+        "revoke_release",
+        "revoke",
+        "cancel_signing",
+        "dismiss_signing",
+        "none",
+        "changed_node",
+        "other_commit",
+    ],
+)
+def test_merged_refresh_holds_on_any_drift_without_effect_or_new_claim(fixture, case):
+    f = fixture
+    release = _after_merge(f)
+    repo = f.repo
+    original = f.signed.review
+    item = repo.bot_reviews[0]
+    directory = f.app.proof_path.parent / "review-claims"
+    (marker,) = directory.glob("*.claim")
+    f.fault = case
+    if case == "missing_claim":
+        marker.unlink()
+    if case == "missing_observed":
+        marker.with_suffix(".observed").unlink()
+    if case == "wrong_record":
+        f.signed = f.sign_record(original.model_copy(update={"review_record_sha256": "f" * 64}))
+    if case == "revalidated":
+        f.signed = f.sign_record(original.model_copy(update={"native_validation_sha256": "f" * 64}))
+    if case == "review_id":
+        release = release.model_copy(update={"review_id": 333})
+    if case in ("base", "tree"):
+        release = release.model_copy(update={case: "e" * 40})
+    if case == "commit":
+        release = release.model_copy(update={"revision": TRIAL})
+    if case == "removed":
+        repo.bot_reviews.clear()
+    if case == "dismissed":
+        item["state"] = "DISMISSED"
+    if case == "edited":
+        item["body"] += "!"
+    if case == "changed_at":
+        item["submitted_at"] = datetime.fromtimestamp(f.now - 1, UTC).isoformat()
+    if case == "late_denial":
+        repo.bot_reviews.append({**item, "user": {"id": 44}, "state": "CHANGES_REQUESTED"})
+    if case == "wrong_actor":
+        repo.pr["merged_by"]["login"] = "other[bot]"
+    if case == "wrong_merge_time":
+        repo.pr["merged_at"] = datetime.fromtimestamp(f.now - 2, UTC).isoformat()
+    if case == "expired":
+        f.now += 1140
+    if case == "unprotected":
+        repo.protected = False
+    if case == "moved":
+        repo.live = BASE
+    if case == "unresolved":
+        repo.threads.append({"isResolved": False})
+    if case == "ci":
+        repo.run["conclusion"] = "failure"
+    if case == "none":
+        release = None
+    if case == "changed_node":
+        repo.pr["node_id"] = "another-pr"
+    if case == "other_commit":
+        repo.files(repo.code.changes[0].path, after=b"Another file content")
+    before = {p.name: p.read_bytes() for p in directory.iterdir()}
+    f.requests.clear()
+    with pytest.raises(DomainError):
+        f.refresh(release)
+    assert len(f.posts) == 1 and not f.app.proof_path.exists()
+    assert before == {p.name: p.read_bytes() for p in directory.iterdir()}
+    assert not any("/pulls/" in path or path == "/graphql" for _, path in f.requests)
+    if case in {"missing_claim", "missing_observed", "revoke_release", "none", "expired"}:
+        assert not f.requests
+    if case not in {"cancel_signing", "dismiss_signing"}:
+        assert len(f.signs) == 1
+
+
+def test_unrestricted_reader_cannot_be_used_for_review_delivery(fixture):
+    f = fixture
+    with pytest.raises(DomainError):
+        deliver_review(
+            f.repo,
+            f.repo.scope,
+            f.enrollment,
+            f.signed,
+            provider=f.provider,
+            sign_review=lambda _: b"unused",
+            guard=lambda _: None,
+        )
+    assert not f.requests and not f.posts

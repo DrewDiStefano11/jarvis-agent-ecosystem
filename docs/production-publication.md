@@ -171,11 +171,35 @@ Checks, Commit statuses and Actions on the selected repository. Enrollment
 observation asks only for Contents read. For a draft, `publication-readback`
 omits Actions and checks the approved branch, owner, publisher, PR and head.
 For a main or release read, `release-readback` omits Commit statuses.
-The protected reader requires its own access to current public reviewer
-evidence for release validation. It never needs the review signing key.
-Require closure of the installation grant and fresh authorization before
-returning evidence. A live release also requires a current signed proof
-after that wait.
+The separate `review-readback` pass also omits Commit statuses. It
+checks the signed decision, current pull request or exact completed
+merge, recorded review and applicable CI. The observer has no signing
+key for the reviewer. Preserve the independently authenticated rules
+observer for private owner settings.
+
+The host authenticates each caller outside the JSON frame. Only the
+following pairs are accepted.
+
+| Measured caller | Subject | Purpose |
+| --- | --- | --- |
+| `publication-monitor` | `DraftRead` | `publication-readback` |
+| `release-controller` | `MainRead` or `ReleaseRead` | `release-readback` |
+| `review-delivery` | `ReviewRead` | `review-readback` |
+
+An independent verdict on a draft and every release receipt carry a proof
+identity with the issuance time and exact digest. Other observations omit
+the evidence by setting `proof` to null. After confirmed token deletion
+the reader verifies the exact bytes again. The receiving process separately
+reopens its enrolled path, repeats its authority checks and tests the
+original proof age. Replace a proof only through the protected reviewer
+procedure. A new proof cannot extend an in-flight decision.
+
+Before closing a maintenance window the deployment controller binds the
+exact release, CI attempt, merge receipt and signed proof. It verifies the
+binding after fetch, after local health and within the transaction that
+records closure. A failed attempt consumes that pass. A new forward
+attempt must repeat verification. An already closed window follows its
+separate recovery contract. See the [protected reviewer procedure](github-pr-observation.md#optional-protected-github-app-reviewer).
 
 The host supplies a dedicated authenticated local exchange. Establish
 caller and reader identities, launch measurements and the permitted subject
@@ -188,7 +212,7 @@ deadlines. Recheck both peers and the independently authorized subject while
 the request is in flight. A nonce alone cannot authenticate a channel.
 
 The caller passes no URL, SQL, path, key or token. The reader accepts only
-the fixed draft, main or release query. Only the authorized database owner
+the caller's fixed draft, main, release or review query. Only the authorized database owner
 records local evidence. A failed or uncertain exchange cannot authorize an
 effect or a resend. Keep the enrollment probe separate from ongoing status
 readback and from privileged settings observation. Verify the actual OS

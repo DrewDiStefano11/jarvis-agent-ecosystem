@@ -23,8 +23,10 @@ from app.github_publication.observer_app import (
 from app.github_publication.review_delivery import ReviewEnrollment
 from app.operating_integration import integration_fingerprint
 from app.routine_merge_authority import AppRegistration, installation_credential
+from tests.test_routine_deployment import _journal_host
 from tests.test_routine_integration import BASE, BRANCH, HEAD, MERGED, T1, Provider, check_pins
 from tests.test_routine_merge_authority import fixture_assertion
+from tests.test_task_leases import database_url
 
 
 @pytest.fixture
@@ -438,7 +440,7 @@ def test_release_requires_fresh_review_and_passing_finish(observer, fault, monke
         assert error.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
 
 
-def client_for(state, exchange=None):
+def client_for(state, exchange=None, *, caller="publication-monitor"):
     from app.github_publication.status_channel import StatusClient, answer_status
 
     def answer(request):
@@ -447,6 +449,7 @@ def client_for(state, exchange=None):
             state.repo.target,
             state.repo.scope,
             state.enrollment,
+            caller=caller,
             provider=state.provider,
             guard=lambda: None,
         )
@@ -457,6 +460,7 @@ def client_for(state, exchange=None):
         state.enrollment,
         exchange or answer,
         lambda: None,
+        caller,
     )
 
 
@@ -515,6 +519,7 @@ def test_request_and_response_bound_to_one_operation(observer, fault):
             observer.repo.target,
             observer.repo.scope,
             observer.enrollment,
+            caller="publication-monitor",
             provider=observer.provider,
             guard=guard,
         )
@@ -569,7 +574,7 @@ def test_rollout_status_channel_closes_before_local_release_use(observer, mode, 
     result = Result("merged", T1, Risk.LOW, MERGED)
     rollout = object.__new__(WindowsRollout)
     rollout.ref = SimpleNamespace(workspace_id=BRANCH.removeprefix("codex/"))
-    rollout.status_client = client_for(observer)
+    rollout.status_client = client_for(observer, caller="release-controller")
     rollout.integration = SimpleNamespace(
         service=SimpleNamespace(target=observer.repo.target),
         scope=observer.repo.scope,
@@ -626,6 +631,7 @@ def test_status_wire_is_bounded_typed_and_canonical(observer, role):
         observer.repo.target,
         observer.repo.scope,
         observer.enrollment,
+        caller="publication-monitor" if role == "draft" else "release-controller",
         provider=observer.provider,
         guard=lambda: None,
     )
@@ -669,3 +675,401 @@ def test_status_wire_is_bounded_typed_and_canonical(observer, role):
     with pytest.raises(DomainError):
         channel.parse_request(frozen.replace(b'"repository_id":1', b'"repository_id":true'))
     assert len(observer.markers) == 2
+
+
+def test_draft_disallows_independent_verdict_withdrawn_during_revocation(observer):
+    observer.fault = "withdraw_proof_on_close"
+    with pytest.raises(DomainError):
+        observer.read(observer.draft)
+    assert observer.markers == [(273, 1, "publication-readback"), "revoked"]
+
+
+@pytest.mark.parametrize("role", ["release", "draft"])
+@pytest.mark.parametrize(
+    "fault", ["after_reply", "replaced", "caller_guard", "missing", "stamp", "digest"]
+)
+def test_caller_checks_exact_proof_after_transit_and_guard(observer, role, fault):
+    from app.github_publication.status_channel import answer_status
+    from app.routine_changes import Risk
+    from app.routine_integration import Result
+
+    if role == "release":
+        observer.merge()
+    repo = observer.repo
+    path = repo.target.reviewer_app.proof_path
+    caller = "publication-monitor" if role == "draft" else "release-controller"
+    replies = []
+
+    def exchange(request):
+        result = answer_status(
+            request,
+            repo.target,
+            repo.scope,
+            observer.enrollment,
+            provider=observer.provider,
+            guard=lambda: None,
+            caller=caller,
+        )
+        replies.append(result)
+        assert observer.markers[-1] == "revoked"
+        if fault == "after_reply":
+            path.unlink()
+        if fault == "replaced":
+            path.write_bytes(path.read_bytes() + b" ")
+        if fault == "missing":
+            return result.model_copy(update={"proof": None})
+        if fault in ("stamp", "digest"):
+            # A different stamp must not be substituted, even if still fresh.
+            fields = (
+                {"issued_at": result.proof.issued_at - 1}
+                if fault == "stamp"
+                else {"sha256": "f" * 64}
+            )
+            return result.model_copy(update={"proof": result.proof.model_copy(update=fields)})
+        return result
+
+    def guard():
+        if replies and fault == "caller_guard":
+            path.unlink(missing_ok=True)
+
+    client = client_for(observer, exchange, caller=caller)
+    with pytest.raises(DomainError):
+        if role == "release":
+            client.release(
+                BRANCH,
+                SimpleNamespace(revision=MERGED, code=repo.code),
+                repo.claims[0][1],
+                Result("merged", T1, Risk.LOW, MERGED),
+                guard,
+            )
+        else:
+            client.publication(repo.target, (71,), 12, BASE, BRANCH, HEAD, guard)
+    assert len(replies) == 1 and len(observer.markers) == 2
+    assert replies[0].proof is not None
+    assert "ghs_" not in repr(replies)
+
+
+def _review_request(observer, *, merged):
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    from app.github_publication.review_delivery import DOMAIN, IndependentReview, SignedReview
+    from app.routine_merge_authority import signature_message
+    from app.self_build.policy import digest
+
+    key = ed25519.Ed25519PrivateKey.generate()
+    repo = observer.repo
+    repo.pr["draft"] = False
+    roles = observer.enrollment.roles.model_copy(
+        update={"decision_key": key.public_key().public_bytes_raw().hex()}
+    )
+    observer.enrollment = observer.enrollment.model_copy(update={"roles": roles})
+    now = int(time.time())
+    report = IndependentReview(
+        subject=routine_integration.governance_subject(repo, 12),
+        code=repo.code,
+        branch=BRANCH,
+        enrollment_sha256=digest(roles.model_dump(mode="json")),
+        native_validation_sha256="c" * 64,
+        review_record_sha256="b" * 64,
+        ci_run=18,
+        ci_attempt=1,
+        review="fresh-independent-read-only-complete-diff",
+        coverage="functional-and-security-low-risk-data-only",
+        gaps="no-live-rollout-no-unrelated-behavior",
+        disposition="approve-no-findings",
+        issued_at=now - 10,
+        expires_at=now + 300,
+    )
+    repo.bot_reviews[0]["body"] = report.report(roles)
+    if merged:
+        observer.merge()
+        repo.pr.update(
+            merged_at=datetime.fromtimestamp(now, UTC).isoformat(),
+            merged_by={"id": 11, "type": "Bot", "login": "integrator[bot]"},
+        )
+    return SignedReview(review=report, signature=key.sign(signature_message(DOMAIN, report)).hex())
+
+
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "no_proof",
+        "other_caller",
+        "peer",
+        "bad_signature",
+        "other_source",
+        "bad_actor",
+        "held",
+        "withdrawn",
+        "dismissed",
+        "wrong_read",
+        "wrong_approval",
+        "absent",
+    ],
+)
+def test_review_reader_has_one_typed_credential_free_purpose(observer, merged, case):
+    from app.github_publication import status_channel as channel
+
+    signed = _review_request(observer, merged=merged)
+    repo = observer.repo
+    release = observer.release if merged else None
+    caller = "publication-monitor" if case == "other_caller" else "review-delivery"
+    if case == "no_proof":
+        repo.target.reviewer_app.proof_path.unlink()
+    if case == "bad_signature":
+        signed = signed.model_copy(update={"signature": "a" * 128})
+    if case == "other_source":
+        repo.files(repo.code.changes[0].path, after=b"Other content")
+    if case == "held":
+        observer.fault = "unconfirmed"
+    if case == "withdrawn":
+        observer.fault = "withdraw_on_close"
+    if case == "bad_actor":
+        repo.pr["user"]["login"] = "someone-else[bot]"
+    if case == "dismissed":
+        repo.bot_reviews[0]["state"] = "DISMISSED"
+    if case == "wrong_approval":
+        repo.bot_reviews[0]["body"] += " edited"
+    if case == "absent":
+        repo.bot_reviews.clear()
+
+    def guard():
+        if observer.stopped:
+            raise DomainError("STOPPED", "Withdrawn.", 409)
+
+    def exchange(request):
+        wire = channel.request_wire(request)
+        assert type(request.subject) is module.ReviewRead
+        assert b"ghs_" not in wire and b"proof_path" not in wire
+        response = channel.answer_status(
+            channel.parse_request(wire),
+            repo.target,
+            repo.scope,
+            observer.enrollment,
+            provider=observer.provider,
+            guard=guard,
+            caller="release-controller" if case == "peer" else caller,
+        )
+        assert response.proof is None
+        if case == "wrong_read":
+            response = response.model_copy(update={"evidence": observer.main})
+        return channel.parse_reply(channel.reply_wire(response))
+
+    client = client_for(observer, exchange, caller=caller)
+    if case in {"ok", "no_proof"} or (case == "absent" and not merged):
+        value = client.review(signed, guard, release=release)
+        if case == "absent":
+            assert value is None
+        else:
+            assert value == (
+                observer.release.review_id,
+                datetime.fromisoformat(repo.bot_reviews[0]["submitted_at"]).timestamp(),
+            )
+        assert observer.selected == {
+            "contents": "read",
+            "pull_requests": "read",
+            "checks": "read",
+            "actions": "read",
+        }
+        assert any(path.endswith("/actions/workflows/300/runs") for _, path in observer.calls)
+        assert ("POST", "/graphql") in observer.calls
+    else:
+        with pytest.raises(DomainError):
+            client.review(signed, guard, release=release)
+    if case in {"other_caller", "peer", "bad_signature"}:
+        assert not observer.calls
+    else:
+        assert observer.markers[0] == (273, 1, "review-readback")
+        assert observer.calls[-1] == ("DELETE", "/installation/token")
+        if case == "held":
+            assert len(observer.markers) == 1
+        else:
+            assert observer.markers[-1] == "revoked"
+    assert all(
+        m == "GET"
+        or p in {"/graphql", "/app/installations/273/access_tokens", "/installation/token"}
+        for m, p in observer.calls
+    )
+
+
+@pytest.mark.parametrize("purpose", ["review-delivery", "release-controller"])
+def test_publication_does_not_share_caller_role(observer, purpose):
+    client = client_for(observer, caller=purpose)
+    with pytest.raises(DomainError):
+        client.publication(observer.repo.target, (71,), 12, BASE, BRANCH, HEAD, lambda: None)
+    assert not observer.calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "fresh",
+        "fetch",
+        "health",
+        "changed",
+        "clock",
+        "binding",
+        "ci",
+        "closing",
+        "settlement",
+        "no_guard",
+        "retry",
+    ],
+)
+def test_review_reaches_actual_window_transaction(observer, tmp_path, monkeypatch, fault):
+    from app import routine_integration
+    from app.main import create_app
+    from app.operating_rollout import WindowsRollout
+    from app.routine_changes import Risk
+    from app.routine_deployment import ApplicationRelease
+    from app.routine_integration import Result
+
+    observer.merge()
+    repo = observer.repo
+    candidate = ApplicationRelease(
+        policy_id="p-1", repository_id=1, revision=MERGED, tree=T1, risk=Risk.LOW, code=repo.code
+    )
+    path = repo.target.reviewer_app.proof_path
+    evidence = dict(repo.claims[0][1])
+    result = Result("merged", T1, Risk.LOW, MERGED)
+    app = create_app(database_url=database_url(tmp_path / "review-window.db"))
+    try:
+        host = _journal_host(app, candidate)
+        host.ref = SimpleNamespace(workspace_id=BRANCH.removeprefix("codex/"))
+        host.status_client = client_for(observer, caller="release-controller")
+        host.integration = SimpleNamespace(
+            service=SimpleNamespace(target=repo.target), scope=repo.scope
+        )
+        host.window_initialized = False
+        host.ci = (19, 1)
+        host._remote = lambda *a, **kw: WindowsRollout._remote(host, *a, **kw)
+        bound = host._bound
+        host._bound = lambda *a, **kw: (bound(*a, **kw)[0], evidence, result)
+        issued = []
+
+        def fetch(actual):
+            assert actual == candidate and observer.markers[-1] == "revoked"
+            issued.append(int(path.read_bytes().split(b":")[0]))
+            if fault == "fetch":
+                path.unlink()
+
+        host.checkout = SimpleNamespace(fetch=fetch)
+        start = host.window.enter
+        touched = []
+
+        def closing(*args, **kwargs):
+            start(*args, **kwargs)
+            touched.append(True)
+            if fault == "closing":
+                path.unlink()
+            if fault == "settlement":
+                host.settlement_guard = lambda: False
+
+        monkeypatch.setattr(host.window, "enter", closing)
+
+        def attempt():
+            if fault != "no_guard":
+                WindowsRollout.guard(host, candidate)
+            if fault == "health":
+                path.unlink()
+            if fault == "changed":
+                path.write_bytes(path.read_bytes() + b" ")
+            if fault == "clock":
+                monkeypatch.setattr(
+                    routine_integration, "time", SimpleNamespace(time=lambda: issued[0] + 61)
+                )
+            if fault == "binding":
+                evidence["review_ids"] = [779]
+            if fault == "ci":
+                host.ci = (19, 2)
+            if fault == "retry":
+                host.settlement_guard = lambda: False
+                with pytest.raises(DomainError):
+                    WindowsRollout.enter(host, candidate)
+                host.settlement_guard = lambda: None
+            WindowsRollout.enter(host, candidate)
+
+        if fault == "fresh":
+            attempt()
+        else:
+            with pytest.raises(DomainError):
+                attempt()
+        assert bool(touched) == (fault in {"fresh", "closing", "settlement"})
+        assert len(issued) == int(fault != "no_guard")
+        with host.leases.session_factory() as session:
+            assert host.window.active(session) == (candidate if fault == "fresh" else None)
+    finally:
+        app.state.engine.dispose()
+
+
+@pytest.mark.parametrize("side", ["observer", "caller"])
+@pytest.mark.parametrize("role", ["draft", "release"])
+@pytest.mark.parametrize("fault", ["withdrawn", "aged"])
+def test_final_status_proof_cannot_hide_withdrawal(observer, monkeypatch, side, role, fault):
+    from app import routine_integration
+    from app.github_publication.reviewer_app import VerifiedReviewProof
+    from app.github_publication.status_channel import answer_status
+    from app.routine_changes import Risk
+    from app.routine_integration import Result
+
+    repo = observer.repo
+    caller = "publication-monitor" if role == "draft" else "release-controller"
+    if role == "release":
+        observer.merge()
+    after_reply = False
+    current = VerifiedReviewProof.current
+    crossed = []
+
+    def proof_read(proof):
+        valid = current(proof)
+        if (
+            observer.markers[-1:] == ["revoked"]
+            and (side == "caller") == after_reply
+            and not crossed
+        ):
+            assert valid
+            crossed.append(proof.issued_at)
+        return valid
+
+    def guard():
+        if crossed and (side == "caller") == after_reply:
+            if fault == "withdrawn":
+                raise DomainError("WITHDRAWN", "Stopped.", 403)
+            monkeypatch.setattr(
+                routine_integration, "time", SimpleNamespace(time=lambda: crossed[0] + 61)
+            )
+
+    def exchange(request):
+        nonlocal after_reply
+        reply = answer_status(
+            request,
+            repo.target,
+            repo.scope,
+            observer.enrollment,
+            caller=caller,
+            provider=observer.provider,
+            guard=guard,
+        )
+        after_reply = True
+        return reply
+
+    monkeypatch.setattr(VerifiedReviewProof, "current", proof_read)
+    client = client_for(observer, exchange, caller=caller)
+    with pytest.raises(DomainError) as caught:
+        if role == "release":
+            client.release(
+                BRANCH,
+                SimpleNamespace(revision=MERGED, code=repo.code),
+                repo.claims[0][1],
+                Result("merged", T1, Risk.LOW, MERGED),
+                guard,
+            )
+        else:
+            client.publication(repo.target, (71,), 12, BASE, BRANCH, HEAD, guard)
+    assert crossed and after_reply == (side == "caller")
+    assert caught.value.code == (
+        "WITHDRAWN" if fault == "withdrawn" else "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+    )
+    assert len(observer.markers) == 2 and observer.markers[-1] == "revoked"

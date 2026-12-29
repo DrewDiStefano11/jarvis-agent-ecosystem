@@ -29,7 +29,6 @@ from app.models.self_build import Contract, Digest
 from app.routine_integration import (
     ACTIONS,
     _changes,
-    _ci,
     _governance_candidate,
     _latest_decisive_review,
     require,
@@ -183,12 +182,10 @@ def _verified_source(reader, scope, report, enrollment):
     require(tree == subject.tree, HELD)
 
 
-def _read_decision(reader, observer, scope, enrollment, report):
+def _observed_approval(reader, enrollment, report, *, merged=False):
     subject = report.subject
     require(
-        reader.target == observer.target
-        and _ci(observer, scope, subject.pr, report.branch, report.code)
-        == (report.ci_run, report.ci_attempt),
+        reader.target.repository_id == subject.repository_id,
         HELD,
     )
     head, threads = reader.review_threads(subject.pr)
@@ -203,7 +200,8 @@ def _read_decision(reader, observer, scope, enrollment, report):
         HELD,
     )
     matches = [r for r in reviews if r["user"]["id"] == app.bot_id and r.get("commit_id") == head]
-    _current(reader, report, enrollment)
+    if not merged:
+        _current(reader, report, enrollment)
     if not matches:
         return None
     require(len(matches) == 1 and matches[0] == _latest_decisive_review(app, reviews), HELD)
@@ -315,6 +313,45 @@ def _publish_proof(target, report, observed, installed, sign_review, verify_curr
     return issued
 
 
+def _require_authorized_review(target, scope, enrollment, signed):
+    report = signed.review
+    subject = report.subject
+    enrollment.check(target, scope)
+    _verify_signature(enrollment.decision_key, signed.signature, DOMAIN, report, HELD)
+    require(
+        report.enrollment_sha256 == digest(enrollment.model_dump(mode="json"))
+        and subject.repository_id == target.repository_id
+        and report.code.base_sha == subject.base
+        and report.code.head_sha == subject.head
+        and report.code.repository_identity == f"github.com/{target.owner}/{target.name}".lower()
+        and 60 < report.expires_at - report.issued_at <= 3600,
+        HELD,
+    )
+    _require_live_review(report)
+
+
+def _require_live_review(report):
+    now = time.time()
+    require(report.issued_at <= now and now + 60 < report.expires_at, HELD)
+
+
+def refresh_merged_review(
+    observer, scope, enrollment, signed, release, *, provider, sign_review, guard
+):
+    """Sign a new, short proof of the same retained approval. Never submit a review.
+
+    The protected owner must independently derive and authorize the exact
+    completed merge receipt on every guard(report, release) call. This action
+    cannot create a missing claim or recover an unobserved approval.
+    """
+    from app.github_publication.observer_app import ReleaseRead
+
+    require(type(release) is ReleaseRead, HELD)
+    return _guarded_delivery(
+        observer, scope, enrollment, signed, provider, sign_review, guard, release
+    )
+
+
 def deliver_review(observer, scope, enrollment, signed, *, provider, sign_review, guard):
     """Deliver once or renew after independent readback, never retry an uncertain POST.
 
@@ -323,8 +360,14 @@ def deliver_review(observer, scope, enrollment, signed, *, provider, sign_review
     exclusive issuer custody, an operation-specific signer, and pre-provisioned
     reviewer-only storage. The App token has no Actions permission.
     """
+    return _guarded_delivery(
+        observer, scope, enrollment, signed, provider, sign_review, guard, None
+    )
+
+
+def _guarded_delivery(observer, scope, enrollment, signed, provider, sign_review, guard, release):
     try:
-        return _deliver(observer, scope, enrollment, signed, provider, sign_review, guard)
+        return _deliver(observer, scope, enrollment, signed, provider, sign_review, guard, release)
     except DomainError:
         raise
     except (
@@ -339,46 +382,55 @@ def deliver_review(observer, scope, enrollment, signed, *, provider, sign_review
         raise DomainError(HELD, "Independent review requires reconciliation.", 409) from None
 
 
-def _deliver(observer, scope, enrollment, signed, provider, sign_review, guard):
+def _deliver(observer, scope, enrollment, signed, provider, sign_review, guard, release):
+    from app.github_publication.status_channel import StatusClient
+
+    require(type(observer) is StatusClient, HELD)
     target = observer.target
     require(type(enrollment) is ReviewEnrollment and type(signed) is SignedReview, HELD)
     enrollment = ReviewEnrollment.model_validate_json(enrollment.model_dump_json())
     signed = SignedReview.model_validate_json(signed.model_dump_json())
+    if release is not None:
+        release = type(release).model_validate_json(release.model_dump_json())
     report = signed.review
     subject = report.subject
-    _verify_signature(enrollment.decision_key, signed.signature, DOMAIN, report, HELD)
-    require(
-        report.enrollment_sha256 == digest(enrollment.model_dump(mode="json"))
-        and callable(guard)
-        and callable(sign_review)
-        and 60 < report.expires_at - report.issued_at <= 3600,
-        HELD,
-    )
+    _require_authorized_review(target, scope, enrollment, signed)
+    require(callable(guard) and callable(sign_review), HELD)
 
     def active():
         enrollment.check(target, scope)
-        require(observer.target == target, HELD)
-        require_guard(lambda: guard(report), HELD)
-        now = time.time()
-        require(report.issued_at <= now and now + 60 < report.expires_at, HELD)
+        require(
+            observer.target == target
+            and observer.scope == scope
+            and observer.enrollment.roles == enrollment,
+            HELD,
+        )
+        if release is None:
+            require_guard(lambda: guard(report), HELD)
+        else:
+            require_guard(lambda: guard(report, release), HELD)
+        _require_live_review(report)
+
+    def observe():
+        return observer.review(signed, active, release=release)
 
     active()
-    _verified_source(observer, scope, report, enrollment)
-    prior = _read_decision(observer, observer, scope, enrollment, report)
+    prior = observe()
     active()
     directory = target.reviewer_app.proof_path.parent / "review-claims"
     key = digest([subject.repository_id, enrollment.reviewer.app_id, subject.pr, subject.head])
     marker = directory / (key + ".claim")
     if prior is None:
         require(
-            directory.is_dir()
+            release is None
+            and directory.is_dir()
             and not marker.exists()
             and not marker.with_suffix(".observed").exists(),
             HELD,
         )
     else:
         _claim(marker, report)
-        if marker.with_suffix(".observed").exists():
+        if release is not None or marker.with_suffix(".observed").exists():
             _bind_receipt(marker, prior)
     with (
         installation_credential(
@@ -387,6 +439,7 @@ def _deliver(observer, scope, enrollment, signed, provider, sign_review, guard):
             provider,
             guard=active,
             review=True,
+            proof_only=prior is not None,
         ) as grant,
         closing(GitHubReader(target, grant)) as reader,
     ):
@@ -395,7 +448,7 @@ def _deliver(observer, scope, enrollment, signed, provider, sign_review, guard):
 
             def before_send():
                 require(
-                    _read_decision(reader, observer, scope, enrollment, report) is None,
+                    observe() is None and _observed_approval(reader, enrollment, report) is None,
                     HELD,
                 )
                 _claim(marker, report, create=True)
@@ -415,24 +468,20 @@ def _deliver(observer, scope, enrollment, signed, provider, sign_review, guard):
             )
             approved = _approval(result, enrollment, report)
             _bind_receipt(marker, approved, remember=True)
+            require(_observed_approval(reader, enrollment, report) == approved, HELD)
         else:
             approved = prior
-        require(
-            _read_decision(reader, observer, scope, enrollment, report) == approved,
-            HELD,
-        )
-        _bind_receipt(marker, approved, remember=prior is not None)
+        require(observe() == approved, HELD)
+        _claim(marker, report)
+        _bind_receipt(marker, approved, remember=prior is not None and release is None)
         active()
 
     # Revocation must succeed before the proof can be signed. An interrupted
     # or rejected DELETE leaves the issuer hold in force.
     def verify_current():
+        require(observe() == approved, HELD)
         _claim(marker, report)
         _bind_receipt(marker, approved)
-        require(
-            _read_decision(observer, observer, scope, enrollment, report) == approved,
-            HELD,
-        )
         active()
 
     verify_current()

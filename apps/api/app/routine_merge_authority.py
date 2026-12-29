@@ -1646,6 +1646,7 @@ def installation_credential(
     guard,
     merge=False,
     review=False,
+    proof_only=False,
     observation=False,
     before_issue=None,
     readback=None,
@@ -1665,6 +1666,9 @@ def installation_credential(
         _require(not (merge or review) and pins.repository_id == target.repository_id)
     _require(type(review) is bool and (not review or producer and pins.context == REVIEW_CHECK))
     _require(
+        type(proof_only) is bool and (not proof_only or review), "ROUTINE_APP_INSTALLATION_CHANGED"
+    )
+    _require(
         type(signing_key) is AppAssertionProvider and signing_key.app_id == pins.app_id,
         "ROUTINE_APP_INSTALLATION_CHANGED",
     )
@@ -1677,6 +1681,8 @@ def installation_credential(
         purpose = "observation"
     elif publisher:
         purpose = "publication"
+    elif proof_only:
+        purpose = "review-proof"
     elif producer:
         purpose = (
             "review"
@@ -1736,7 +1742,9 @@ def installation_credential(
                 permissions = {"contents": "write", "pull_requests": "write"}
             elif producer:
                 role = "reviewer" if pins.context == REVIEW_CHECK else "governance"
-                permissions = pins.permissions(review=review)
+                permissions = (
+                    {"contents": "read"} if proof_only else pins.permissions(review=review)
+                )
             else:
                 role = "integrator"
                 permissions = (
