@@ -9,7 +9,8 @@ from app.core.errors import DomainError
 from app.github_publication.branch_publication import publish_branch
 from app.github_publication.git_https import GitHubPushHTTPS
 from app.github_publication.journal import PublicationJournal
-from app.github_publication.publisher_api import GitHubPublisherAPI, update_intent
+from app.github_publication.lifecycle import update_intent
+from app.github_publication.publisher_api import GitHubPublisherAPI
 from app.github_publication.publisher_app import publication_pass
 from app.github_publication.service import PublicationService, fail
 from app.github_publication.transport import GitHubRetry
@@ -157,9 +158,8 @@ def advance_publication(
                 # actual receipt to reconstruct its exact journaled destination.
                 if self.create_digest is None or snapshot.pr_request_digest is None:
                     fail("GITHUB_PR_INTENT_REQUIRED")
-                if snapshot.pr_request_digest not in (
-                    self.create_digest,
-                    update_intent(self.create_digest, value["number"], value["user"]["id"]),
+                if (snapshot.pr_identity_digest or snapshot.pr_request_digest) != update_intent(
+                    self.create_digest, value["number"], value["user"]["id"]
                 ):
                     fail("GITHUB_PR_INTENT_CHANGED")
 
@@ -178,6 +178,18 @@ def advance_publication(
                     if snapshot.pr_request_digest is not None:
                         fail("GITHUB_PR_WRITE_UNCONFIRMED")
                     transition("pr_intent", request_digest=request_digest)
+                elif operation == "pr_identify":
+                    if self.create_digest is None or snapshot.pr_request_digest is None:
+                        fail("GITHUB_PR_INTENT_REQUIRED")
+                    if (
+                        snapshot.pr_request_digest == self.create_digest
+                        and snapshot.pr_identity_digest is None
+                    ):
+                        transition("pr_identified", request_digest=request_digest)
+                    elif (
+                        snapshot.pr_identity_digest or snapshot.pr_request_digest
+                    ) != request_digest:
+                        fail("GITHUB_PR_INTENT_CHANGED")
                 elif (
                     operation not in {"git_advertisement", "branch_observation", "base_observation"}
                     or request_digest is not None
@@ -243,7 +255,14 @@ def advance_publication(
                         branch=plan.branch,
                     )
                 )
-                value = await api.ensure_draft(plan.branch, plan.commit_sha, marker, title, body)
+                value = await api.ensure_draft(
+                    plan.branch,
+                    plan.commit_sha,
+                    marker,
+                    title,
+                    body,
+                    approved_base=plan.approved_base_sha,
+                )
                 fence.confirm_draft(value)
                 return value["number"], value["html_url"]
 

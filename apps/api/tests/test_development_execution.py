@@ -1506,7 +1506,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
                     body=body["body"],
                     user={"id": 42},
                     head={"ref": pubplan.branch, "sha": pubplan.commit_sha, "repo": {"id": 123}},
-                    base={"ref": "main", "repo": {"id": 123}},
+                    base={"ref": "main", "sha": pubplan.approved_base_sha, "repo": {"id": 123}},
                     html_url="https://github.com/example/jarvis/pull/7",
                 )
             )

@@ -210,3 +210,38 @@ def test_provider_retry_deadline_is_preserved_and_cannot_be_skipped():
     resumed = entry("resumed", blocked, timestamp="2026-10-13T12:01:00Z")
     assert fold(entries + [blocked]).retry_not_before is not None
     assert fold(entries + [blocked, resumed]).state == "pushing"
+
+
+def test_identification_is_not_delivery_and_can_only_bind_one_observed_pr():
+    from app.github_publication.lifecycle import update_intent
+
+    rows = history()[:4]
+    observed = entry(
+        "pr_identified", rows[-1], request_digest=update_intent(rows[-1].request_digest, 12, 42)
+    )
+    snapshot = fold([*rows, observed])
+    assert snapshot.pr_number is snapshot.pr_url is None
+    assert snapshot.state == "validation_pending"
+    assert snapshot.pr_request_digest == rows[-1].request_digest
+    assert snapshot.pr_identity_digest == observed.request_digest
+    assert "pr_identity_digest" not in fold(rows).model_dump(mode="json")
+    with pytest.raises(ValueError):
+        fold(
+            [
+                *rows,
+                observed,
+                entry("pr_identified", observed, request_digest=observed.request_digest),
+            ]
+        )
+    for number in (12, 13):
+        last = entry(
+            "pr_created",
+            observed,
+            pr_number=number,
+            pr_url=f"https://github.com/example/repository/pull/{number}",
+        )
+        if number == 12:
+            assert fold([*rows, observed, last]).pr_number == 12
+        else:
+            with pytest.raises(ValueError):
+                fold([*rows, observed, last])

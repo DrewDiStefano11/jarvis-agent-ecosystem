@@ -36,7 +36,8 @@ def draft(monkeypatch):
     plan = fold(rows).plan
     provider = fixture.Provider()
     monkeypatch.setattr(fixture, "HEAD", plan.commit_sha)
-    stage = NS(fault=None, effects=[], closed=False, rows=rows, provider=provider)
+    monkeypatch.setattr(fixture, "BASE", plan.approved_base_sha)
+    stage = NS(fault=None, effects=[], closed=False, rows=rows, provider=provider, listed=False)
 
     class Journal:
         def read(self, *args):
@@ -87,19 +88,50 @@ def draft(monkeypatch):
     def intercept(request):
         if request.url.path.endswith("/branches/main"):
             return httpx.Response(
-                200, json={"name": "main", "commit": {"sha": plan.approved_base_sha}}
+                200,
+                json={
+                    "name": "main",
+                    "commit": {
+                        "sha": "e" * 40
+                        if stage.listed and stage.fault == "base"
+                        else plan.approved_base_sha
+                    },
+                },
             )
         if request.url.path.endswith("/git/ref/heads/codex/job"):
-            return httpx.Response(404, json={"message": "Not Found"})
+            if not fold(rows).branch_published or (stage.listed and stage.fault == "missing"):
+                return httpx.Response(404, json={"message": "Not Found"})
+            return httpx.Response(
+                200,
+                json={
+                    "ref": "refs/heads/" + plan.branch,
+                    "object": {
+                        "type": "commit",
+                        "sha": "f" * 40
+                        if stage.listed and stage.fault == "head"
+                        else plan.commit_sha,
+                    },
+                },
+            )
         if (
             request.url.path.endswith("/pulls")
             and request.method == "GET"
             and stage.fault == "read"
         ):
             raise httpx.ReadError("no listing", request=request)
+        if request.url.path.endswith("/pulls/7") and stage.fault == "post_read":
+            raise httpx.ReadError("no confirmation", request=request)
         if request.url.path.endswith("/pulls/8") and request.method == "GET":
             return httpx.Response(200, json=provider.prs[0])
+        if request.url.path.endswith("/pulls") and request.method == "GET":
+            stage.listed = True
         response = provider(request)
+        if request.method == "POST" and stage.fault == "reported_actor":
+            return httpx.Response(201, json={**response.json(), "user": stage.reported_actor})
+        if request.method == "POST" and stage.fault == "reported_base":
+            reported = response.json()
+            reported["base"]["sha"] = "d" * 40
+            return httpx.Response(201, json=reported)
         if request.method == "PATCH" and stage.fault == "patch_ack":
             raise httpx.ReadError("missing update acknowledgement", request=request)
         return response
@@ -297,3 +329,57 @@ def test_uncertain_push_is_read_back_only_even_if_remote_missing(draft, monkeypa
     assert snapshot.state == "blocked" and not snapshot.branch_published
     assert snapshot.error_code == "GITHUB_PUSH_UNCONFIRMED"
     assert not draft.provider.posts
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize("fault", ["missing", "head", "base"])
+def test_pr_write_rechecks_live_refs_after_listing_and_retry(draft, method, fault):
+    if method == "PATCH":
+        assert draft.advance().pr_number == 7
+        draft.rows[:] = draft.rows[:3]
+        draft.effects.clear()
+        draft.provider.prs[0]["title"] = "Older revision"
+    draft.fault = "read"
+    assert draft.advance().state == "blocked"
+    draft.listed = False
+    draft.fault = fault
+    recovered = draft.advance()
+    assert recovered.state == "blocked" and recovered.pr_request_digest is None
+    assert draft.listed and "pr_intent" not in draft.effects
+    assert (draft.provider.posts, draft.provider.patches) == (int(method == "PATCH"), 0)
+
+
+@pytest.mark.parametrize("failure", ["revoke", "interrupt", "post_read", "reported_base"])
+def test_exact_observed_creation_survives_interrupted_close(draft, failure):
+    draft.fault = failure
+    if failure == "interrupt":
+        with pytest.raises(Interrupted):
+            draft.advance()
+    else:
+        assert draft.advance().state == "blocked"
+    first = fold(draft.rows)
+    assert first.pr_number is None and first.pr_request_digest is not None
+    assert "pr_created" not in draft.effects
+    draft.fault = None
+    pr = draft.provider.prs[0]
+    pr.update(number=8, html_url="https://github.com/example/repository/pull/8")
+    recovered = draft.advance()
+    assert recovered.pr_number is None and recovered.state == "blocked"
+    assert "pr_created" not in draft.effects
+    pr.update(number=7, html_url="https://github.com/example/repository/pull/7")
+    assert draft.advance().pr_number == 7
+    assert draft.effects.count("pr_identified") == 1
+    assert draft.effects.count("pr_created") == 1
+    assert (draft.provider.posts, draft.provider.patches) == (1, 0)
+
+
+@pytest.mark.parametrize("user", [None, {}, {"id": True}, {"id": 0}, {"id": 99999}])
+def test_creation_with_known_number_and_unverified_author_stays_held(draft, user):
+    draft.fault = "reported_actor"
+    draft.reported_actor = user
+    assert draft.advance().state == "blocked"
+    assert fold(draft.rows).pr_identity_digest is not None
+    draft.fault = None
+    assert draft.advance().state == "blocked"
+    assert "pr_created" not in draft.effects
+    assert (draft.provider.posts, draft.provider.patches) == (1, 0)
