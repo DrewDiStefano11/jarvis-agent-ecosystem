@@ -676,6 +676,9 @@ class ProtectedIntegration:
                     code,
                     revalidate=revalidate,
                     claim=acquire,
+                    validation_times=tuple(
+                        step.receipt.measurement.finished_at for step in validation.steps
+                    ),
                 )
             if result.state == "merged":
                 self._event(

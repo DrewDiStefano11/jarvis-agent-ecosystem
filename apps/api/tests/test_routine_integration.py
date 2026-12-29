@@ -4804,3 +4804,60 @@ def test_withdrawn_local_proof_after_final_writer_wait_prevents_put(unattended, 
         host.advance(unattended.ref)
     assert changed and stopped.value.code == "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
     assert [event[0] for event in repo.events] == ["POST"]
+
+
+@pytest.mark.parametrize("at_mint", [True, False])
+@pytest.mark.parametrize(
+    "expired, code",
+    [
+        ("rules", "ROUTINE_DESTINATION_UNVERIFIED"),
+        ("validation", "ROUTINE_VALIDATION_EXPIRED"),
+    ],
+)
+def test_final_proof_read_cannot_outlive_pinned_deadlines(
+    unattended, repo, monkeypatch, at_mint, expired, code
+):
+    from app import routine_integration, routine_merge_authority
+    from app.github_publication.reviewer_app import VerifiedReviewProof
+
+    host = unattended.host
+    after_reads = host._after_reads
+    current = VerifiedReviewProof.current
+    armed = crossed = False
+
+    def after(*args, **kwargs):
+        nonlocal armed
+        after_reads(*args, **kwargs)
+        if kwargs.get("kind") == unattended.integration.MERGE_CLAIM:
+            armed = at_mint == (True not in repo.mint_attempts)
+
+    def delayed_read(proof):
+        nonlocal crossed
+        valid = current(proof)
+        if armed and not crossed:
+            assert valid
+            crossed = True
+
+            class Later(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + (
+                        timedelta(seconds=62) if expired == "rules" else timedelta(hours=2)
+                    )
+
+            # Only the pinned deadline crosses. The approval and proof stay
+            # byte-identical and the independent review clock is still fresh.
+            if expired == "rules":
+                monkeypatch.setattr(routine_merge_authority, "datetime", Later)
+            else:
+                monkeypatch.setattr(routine_integration, "datetime", Later)
+                monkeypatch.setattr(unattended.integration, "datetime", Later)
+        return valid
+
+    host._after_reads = after
+    monkeypatch.setattr(VerifiedReviewProof, "current", delayed_read)
+    with pytest.raises(DomainError) as stopped:
+        host.advance(unattended.ref)
+    assert crossed and stopped.value.code == code
+    assert (True in repo.mint_attempts) is not at_mint
+    assert [event[0] for event in repo.events] == ["POST"]
