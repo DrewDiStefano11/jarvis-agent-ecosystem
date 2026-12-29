@@ -49,7 +49,7 @@ test('renders cross-entity project pill, clickable assigned agent chip, and Acti
   const selectAgent = vi.fn()
   store = {
     ...store,
-    tasks: [{ ...task, projectId: 'jarvis-platform', assignedAgentIds: ['scout'] }],
+    tasks: [{ ...task, status: 'completed', result: 'model-execution:ex-1', projectId: 'jarvis-platform', assignedAgentIds: ['scout'] }],
     agents: [{ id: 'scout', name: 'Scout', role: 'Research' }],
     results: { artifacts: [{ id: 'art-1', taskId: task.id, name: 'Briefing.md', summary: 'Accepted brief', createdAt: task.createdAt, resultHash: 'abc', review: { id: 'rev-1', executionId: 'ex-1', taskId: task.id, actorId: 'r', commandId: 'c', decision: 'accept', resultHash: 'abc', artifactId: 'art-1', correctionTaskId: null, reviewedAt: task.createdAt } }] },
     selectAgent,
@@ -57,8 +57,23 @@ test('renders cross-entity project pill, clickable assigned agent chip, and Acti
   render(<MemoryRouter><TaskDetails /></MemoryRouter>)
   expect(screen.getByRole('link', { name: 'Jarvis Platform' })).toHaveAttribute('href', '/projects?id=jarvis-platform')
   expect(screen.getByRole('link', { name: 'Open deliverable in Library →' })).toHaveAttribute('href', '/library?artifact=art-1')
+  expect(screen.getByRole('link', { name: 'Open accepted output in Library →' })).toHaveAttribute('href', '/library?artifact=art-1')
   expect(screen.getByRole('link', { name: 'Open in Activity →' })).toHaveAttribute('href', '/audit?task=task-1')
   await userEvent.click(screen.getByRole('button', { name: 'Scout' }))
   expect(store.selectTask).toHaveBeenCalledWith(null)
   expect(selectAgent).toHaveBeenCalledWith('scout')
+})
+
+test('result inspection links to the exact execution awaiting review', () => {
+  store.tasks = [{ ...task, status: 'under_review', result: 'model-execution:exec-task-1' }]
+  render(<MemoryRouter><TaskDetails/></MemoryRouter>)
+  expect(screen.getByRole('link', { name: 'Read and review output in Inbox →' }))
+    .toHaveAttribute('href', '/inbox?exec=exec-task-1')
+})
+
+test('a failed execution with a saved result does not imply an accepted deliverable', () => {
+  store.tasks = [{ ...task, status: 'failed', result: 'model-execution:exec-task-1' }]
+  render(<MemoryRouter><TaskDetails/></MemoryRouter>)
+  expect(screen.queryByRole('link', { name: /open accepted outputs/i })).not.toBeInTheDocument()
+  expect(screen.getByText('No accepted deliverable for this execution is in the loaded Library.')).toBeInTheDocument()
 })

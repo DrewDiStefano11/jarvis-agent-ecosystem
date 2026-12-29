@@ -84,6 +84,10 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
       </header>
 
       <div className="inbox-review-scroll">
+        {linkedTask?.request && <section className="task-original-request">
+          <h3>Original request</h3>
+          <p>{linkedTask.request}</p>
+        </section>}
         {execution.result && <PlanningOutput result={execution.result} compact={compact} />}
         <details className="result-provenance">
           <summary>Generation evidence &amp; provenance hash</summary>
@@ -186,15 +190,26 @@ function ReviewCard({ item, compact }: { item: ResultReviewItem; compact: boolea
 
 export function Inbox() {
   const { prefs } = useLocalPrefs()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const { results, system, tasks, approvals, agents, selectTask, refresh } = useAppStore()
   const { refresh: refreshResults } = results
   useEffect(() => { void refreshResults() }, [refreshResults])
 
-  const [selectedExecId, setSelectedExecId] = useState<string>(() => searchParams.get('exec') ?? '')
+  const linkedExecId = searchParams.get('exec')
+  const [selectedExecId, setSelectedExecId] = useState('')
   const available = Boolean(results.loaded && results.actorId && !results.loading)
   const count = available ? results.items.length : results.loading ? 'Loading' : 'Unavailable'
-  const selectedItem = available ? results.items.find(i => i.execution.executionId === selectedExecId) ?? results.items[0] ?? null : null
+  const selectedItem = available ? linkedExecId
+    ? results.items.find(item => item.execution.executionId === linkedExecId)
+    : results.items.find(item => item.execution.executionId === selectedExecId) ?? results.items[0] : undefined
+  const chooseReview = (id: string) => {
+    setSelectedExecId(id)
+    if (linkedExecId && linkedExecId !== id) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('exec')
+      setSearchParams(next)
+    }
+  }
 
   const completedCount = tasks.filter(t => t.status === 'completed').length
   const activeCount = tasks.filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status)).length
@@ -251,7 +266,7 @@ export function Inbox() {
               <div style={{ minWidth: 0 }}>
                 <span className="eyebrow" style={{ margin: 0 }}>Daily Briefing</span>
                 <h2 style={{ margin: '2px 0 0', fontSize: '0.94rem' }}>Operational Triage Pulse</h2>
-                <small className="muted" style={{ fontSize: '0.72rem' }}>{activeCount} active runs across loaded projects</small>
+                <small className="muted" style={{ fontSize: '0.72rem' }}>{activeCount} active tasks in the loaded snapshot</small>
               </div>
             </div>
             <div className="inbox-briefing-stats">
@@ -284,7 +299,7 @@ export function Inbox() {
                       type="button"
                       className="triage-queue-btn"
                       aria-current={active ? 'true' : undefined}
-                      onClick={() => setSelectedExecId(item.execution.executionId)}
+                      onClick={() => chooseReview(item.execution.executionId)}
                     >
                       <div className="triage-queue-top">
                         <AgentAvatar id={item.execution.targetAgentId} name={agent?.name} size="sm" active={active} />
@@ -348,7 +363,10 @@ export function Inbox() {
               </div>
             </section>
           )}
-          {available && !results.items.length && !results.error && (
+          {available && linkedExecId && !selectedItem && !results.error && (
+            <p role="status">The linked result is no longer in the loaded review queue.</p>
+          )}
+          {available && !linkedExecId && !results.items.length && !results.error && (
             <section className="results-empty">
               <h2>You’re up to date</h2>
               <p>No saved planning results are currently awaiting your review.</p>
