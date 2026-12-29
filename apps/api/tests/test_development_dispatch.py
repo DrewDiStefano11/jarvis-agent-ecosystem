@@ -909,3 +909,71 @@ def test_budget_deadline_is_rechecked_at_commit_and_missing_root_checkpoint_refu
             session.get(DevelopmentDispatchRow, record.reservation.dispatch_id).payload["response"]
             is None
         )
+
+
+def test_one_dispatch_requires_one_complete_current_checkpoint_snapshot(development, monkeypatch):
+    _, actor, _, authority, _, _, _, context = development
+    service, _ = admit(development)
+    reserved, _ = service.reserve(
+        actor, context.workspace_id, authority, context.selection, "coherent"
+    )
+    record = service.receive(
+        actor, context.workspace_id, authority, reserved.reservation.dispatch_id, result(reserved)
+    )
+    original = service.runtime.checkpoints_authorized
+    authorize = service.runtime.read_run_authorized
+    calls = []
+    fault = "split"
+
+    def fresh(run, principal):
+        if fault == "withdrawn_after_read" and calls:
+            raise DomainError("AUTHORITY_WITHDRAWN", "Unavailable.", 403)
+        return authorize(run, principal)
+
+    monkeypatch.setattr(service.runtime, "read_run_authorized", fresh)
+
+    def read(run, principal):
+        rows = original(run, principal)
+        calls.append((run, principal))
+
+        def phase(entry):
+            if entry.metadata.get("dispatchId") == reserved.reservation.dispatch_id:
+                return entry.metadata["phase"]
+
+        if fault == "split":
+            # Neither projection contains both phases. Combining the first
+            # reservation and second receipt would admit a nonexistent state.
+            missing = "received" if len(calls) == 1 else "reserved"
+            return [entry for entry in rows if phase(entry) != missing]
+        if fault == "duplicate":
+            return rows + [next(entry for entry in rows if phase(entry) == "received")]
+        if fault == "tamper":
+            return [
+                entry.model_copy(update={"integrity_digest": "sha256:" + "0" * 64})
+                if phase(entry) == "reserved"
+                else entry
+                for entry in rows
+            ]
+        if fault == "denied":
+            raise DomainError("AUTHORITY_WITHDRAWN", "Unavailable.", 403)
+        return rows
+
+    monkeypatch.setattr(service.runtime, "checkpoints_authorized", read)
+    for case, code in [
+        ("split", "DEVELOPMENT_CHECKPOINT_REQUIRED"),
+        ("clean", None),
+        ("duplicate", "DEVELOPMENT_CHECKPOINT_INVALID"),
+        ("tamper", "DEVELOPMENT_CHECKPOINT_INVALID"),
+        ("denied", "AUTHORITY_WITHDRAWN"),
+        ("withdrawn_after_read", "AUTHORITY_WITHDRAWN"),
+        ("clean", None),
+    ]:
+        fault = case
+        calls.clear()
+        if code is None:
+            service.require_acknowledged(actor, record)
+        else:
+            with pytest.raises(DomainError) as caught:
+                service.require_acknowledged(actor, record)
+            assert caught.value.code == code
+        assert calls == [(context.runtime_run_id, actor)]

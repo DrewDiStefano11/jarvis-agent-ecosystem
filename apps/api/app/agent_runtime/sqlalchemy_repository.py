@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from functools import lru_cache
 from hashlib import sha256
 from threading import RLock
 
@@ -70,6 +71,10 @@ def load(text, cls):
     return cls.model_validate(json.loads(text))
 
 
+def _decode_checkpoint(raw: str) -> AgentRunCheckpoint:
+    return load(raw, AgentRunCheckpoint)
+
+
 class SqlAlchemyAgentRuntimeRepository(AgentRuntimeRepository):
     def __init__(
         self, sessions: sessionmaker[Session], *, outbox_max_attempts: int = 10, goal_settings=None
@@ -78,6 +83,10 @@ class SqlAlchemyAgentRuntimeRepository(AgentRuntimeRepository):
         self.goal_settings = goal_settings
         self.outbox_max_attempts = outbox_max_attempts
         self._commit_lock = RLock()
+        # Repeated guards re-read the full projection. Only the deterministic
+        # decoding of identical short contracts can be reused. Retain no
+        # session, actor, run inventory or authorization decision here.
+        self._checkpoint_template = lru_cache(maxsize=128)(_decode_checkpoint)
         self._commit_authorizer: ContextVar[Callable[[Session, AgentRunSnapshot], None] | None] = (
             ContextVar("runtime_commit_authorizer", default=None)
         )
@@ -133,9 +142,24 @@ class SqlAlchemyAgentRuntimeRepository(AgentRuntimeRepository):
         )
 
     def list_checkpoints(self, run_id):
-        return self._contracts(
-            run_id, AgentRuntimeCheckpointRow, AgentRunCheckpoint, "checkpoint_sequence"
-        )
+        row = AgentRuntimeCheckpointRow
+        with self.sessions() as session:
+            if not session.get(AgentRuntimeRunRow, run_id):
+                raise RunNotFoundError(run_id=run_id)
+            contracts = session.scalars(
+                select(row.contract_json)
+                .where(row.run_id == run_id)
+                .order_by(row.checkpoint_sequence)
+            ).all()
+            # The exact stored JSON is the key, never the identifier. Every
+            # row still participates, including changed or malformed rows.
+            # Frozen checkpoints may contain mutable nested metadata.
+            return [
+                self._checkpoint_template(raw).model_copy(deep=True)
+                if type(raw) is str and len(raw) <= 4096
+                else _decode_checkpoint(raw)
+                for raw in contracts
+            ]
 
     def _contracts(self, run_id, row, cls, order, *, limit=None):
         with self.sessions() as s:

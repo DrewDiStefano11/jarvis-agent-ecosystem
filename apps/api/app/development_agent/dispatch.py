@@ -370,12 +370,22 @@ class DevelopmentDispatchService:
         return result
 
     def checkpoint(self, actor, run_id, attempt_id, slot, phase, protected_digest, metadata):
+        return self._checkpoint_in(
+            self.runtime.checkpoints_authorized(run_id, actor),
+            run_id,
+            attempt_id,
+            slot,
+            phase,
+            protected_digest,
+            metadata,
+        )
+
+    @staticmethod
+    def _checkpoint_in(checkpoints, run_id, attempt_id, slot, phase, protected_digest, metadata):
         identifier = f"checkpoint-development-{slot}-{phase}"
         state_reference = "development:" + slot
         matches = [
-            checkpoint
-            for checkpoint in self.runtime.checkpoints_authorized(run_id, actor)
-            if checkpoint.checkpoint_id == identifier
+            checkpoint for checkpoint in checkpoints if checkpoint.checkpoint_id == identifier
         ]
         if matches and (
             len(matches) != 1
@@ -666,34 +676,39 @@ class DevelopmentDispatchService:
                 digest(record.model_dump(mode="json")),
                 self.root_metadata(record),
             )
-        else:
-            self.require_reserved(actor, record)
-            reservation = record.reservation
-            if record.response is not None:
-                if (
-                    self.checkpoint(
-                        actor,
-                        reservation.context.runtime_run_id,
-                        reservation.context.runtime_attempt_id,
-                        reservation.dispatch_id,
-                        "received",
-                        self.received_digest(record),
-                        self.dispatch_metadata(record, "received"),
-                    )[0]
-                    is None
-                ):
-                    refuse("DEVELOPMENT_CHECKPOINT_REQUIRED")
-            phase = self.phase(record)
-            values = (
-                reservation.context.runtime_run_id,
-                reservation.context.runtime_attempt_id,
-                reservation.dispatch_id,
-                phase,
-                self.phase_digest(record, phase),
-                self.dispatch_metadata(record, phase),
-            )
-        if self.checkpoint(actor, *values)[0] is None:
-            refuse("DEVELOPMENT_CHECKPOINT_REQUIRED")
+            if self.checkpoint(actor, *values)[0] is None:
+                refuse("DEVELOPMENT_CHECKPOINT_REQUIRED")
+            return
+
+        reservation = record.reservation
+        run = reservation.context.runtime_run_id
+        attempt = reservation.context.runtime_attempt_id
+        slot = reservation.dispatch_id
+        final = self.phase(record)
+        phases = ["reserved"]
+        if record.response is not None:
+            phases.append("received")
+        if final not in phases:
+            phases.append(final)
+        expected = [
+            (phase, self.phase_digest(record, phase), self.dispatch_metadata(record, phase))
+            for phase in phases
+        ]
+        # Each invocation authorizes and reads afresh. All phases of this
+        # one immutable record must coexist in the same projection. Nothing
+        # is retained across a new guard, effect, transaction or renewal.
+        checkpoints = self.runtime.checkpoints_authorized(run, actor)
+        for phase, protected_digest, metadata in expected:
+            if (
+                self._checkpoint_in(
+                    checkpoints, run, attempt, slot, phase, protected_digest, metadata
+                )[0]
+                is None
+            ):
+                refuse("DEVELOPMENT_CHECKPOINT_REQUIRED")
+        # A checkpoint projection can wait. Reauthorize after inspecting
+        # every phase, without mixing snapshots from multiple reads.
+        self.runtime.read_run_authorized(run, actor)
 
     def effect_deadline(self, root):
         deadline = root.admitted_at + timedelta(seconds=root.plan.limits.maximum_seconds)
