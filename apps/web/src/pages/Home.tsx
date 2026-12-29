@@ -4,6 +4,7 @@ import { Maximize2, Minimize2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
+import { HomeAcceptedWork } from '../components/HomeAcceptedWork'
 import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
 import { NavIcon } from '../components/NavIcon'
@@ -73,6 +74,7 @@ export function Home() {
   const [steerBusy, setSteerBusy] = useState(false)
   const [steerFeedback, setSteerFeedback] = useState('')
   const [steerError, setSteerError] = useState('')
+  const [acceptedWork, setAcceptedWork] = useState<{ conversationId: string; actorId: string } | null>(null)
   const [companionTime, setCompanionTime] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   )
@@ -81,6 +83,10 @@ export function Home() {
   const { refresh } = goals
   const refreshChats = chat?.refresh
   const chatThread = chat?.selected
+  const acceptedWorkScope = results.reviewerScope
+  if (acceptedWork && (acceptedWork.conversationId !== chatThread?.id || acceptedWork.actorId !== acceptedWorkScope?.actorId)) {
+    setAcceptedWork(null)
+  }
   const hasThread = Boolean(goals.selected || chatThread)
   const chatTail = useRef<HTMLDivElement>(null)
   const finalTurn = chatThread?.turns.at(-1)?.id
@@ -569,7 +575,17 @@ export function Home() {
                 <div ref={chatTail} aria-hidden="true" />
               </section>
             </div>
+            {acceptedWork?.conversationId === chatThread.id && acceptedWorkScope?.actorId === acceptedWork.actorId && (
+              <HomeAcceptedWork conversationId={chatThread.id} actorId={acceptedWork.actorId}
+                revision={acceptedWorkScope.revision} refreshing={results.loading} onClose={() => setAcceptedWork(null)} />
+            )}
             <div className="chat-composer-dock">
+              {acceptedWorkScope && results.actorId && !results.error && !isShowcase && (
+                <button type="button" className="secondary" disabled={chat.busy || chat.loading}
+                  onClick={() => setAcceptedWork({ conversationId: chatThread.id, actorId: acceptedWorkScope.actorId })}>
+                  Accepted work
+                </button>
+              )}
               <GoalComposer
                 key={chatThread.id}
                 coreStateOverride={canonicalOrbState}
