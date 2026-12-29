@@ -33,7 +33,7 @@ export async function requestText(path:string, init?:RequestInit):Promise<string
     return sampleRecord(path, init?.method) as string
   }
   const response = await fetch(`${API_BASE}${path}`, init)
-  if(!response.ok) throw new Error('Result artifact could not be read with the current reviewer permission')
+  if(!response.ok) throw new ApiError('ARTIFACT_READ_FAILED', 'Result artifact could not be read with the current reviewer permission', response.status)
   return response.text()
 }
 

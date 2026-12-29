@@ -3,6 +3,10 @@ import { ApiError, request, requestText } from '../api/client'
 import type { ResultReviewItem, ReviewCommand, ReviewDecision, ReviewedArtifact, ReviewReceipt } from '../types/results'
 import type { ModelExecution, PlanningResult } from '../types/runtime'
 
+function denied(cause: unknown) {
+  return cause instanceof ApiError && (cause.status === 401 || cause.status === 403)
+}
+
 const storageKey = 'jarvis.result-review.pending.v1'
 function restored(): ReviewCommand | null {
   try {
@@ -26,32 +30,60 @@ export function useResultsState() {
   const [artifacts, setArtifacts] = useState<ReviewedArtifact[]>([])
   const [previews, setPreviews] = useState<Record<string, PlanningResult>>({})
   const [taskExecutions, setTaskExecutions] = useState<Record<string, ModelExecution[]>>({})
+  const [taskErrors, setTaskErrors] = useState<Record<string, string>>({})
+  const artifactReads = useRef(new Map<string, symbol>())
+  const taskReads = useRef(new Map<string, symbol>())
   const [pending, setPending] = useState(restored)
   const captured = useRef(pending)
   const [receipt, setReceipt] = useState<ReviewReceipt | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [scope, setScope] = useState<number | null>(null)
+  const [operatorMissing, setOperatorMissing] = useState(false)
+  const loaded = scope !== null
   const [busy, setBusy] = useState(false)
   const inflight = useRef(false)
   const generation = useRef(0)
 
-  const refresh = useCallback(async () => {
-    const current = ++generation.current
-    setLoading(true)
+  const clearReviewer = useCallback(() => {
+    generation.current += 1
+    setScope(null)
+    setLoading(false)
+    artifactReads.current.clear()
+    setActorId(null)
+    setOperatorMissing(false)
+    setItems([])
+    setArtifacts([])
     setPreviews({})
     setTaskExecutions({})
+    taskReads.current.clear()
+    setTaskErrors({})
+  }, [])
+
+  const discover = useCallback(async (denied?: { taskId: string; actorId: string }) => {
+    clearReviewer()
+    const current = generation.current
+    setLoading(true)
     try {
       const operator = await request<{ actorId: string } | null>('/api/results/operator')
       if (current !== generation.current) return
-      setActorId(operator?.actorId ?? null)
-      if (!operator) { setItems([]); setArtifacts([]); return }
+      if (operator === null) { setOperatorMissing(true); setError(''); return }
+      if (!operator || typeof operator.actorId !== 'string' || !operator.actorId.trim()) throw new Error('Reviewer discovery is unavailable')
       const headers = { 'X-Jarvis-Actor-Id': operator.actorId }
       const [reviews, library] = await Promise.all([request<ResultReviewItem[]>('/api/results/reviews', { headers }), request<ReviewedArtifact[]>('/api/results/artifacts', { headers })])
-      if (current === generation.current) { setItems(reviews); setArtifacts(library); setError('') }
+      if (current === generation.current) {
+        if (!Array.isArray(reviews) || !Array.isArray(library)) throw new Error('Saved results are unavailable')
+        if (denied?.actorId === operator.actorId) {
+          setTaskErrors({ [denied.taskId]: 'Saved output is unavailable for this task.' })
+        }
+        setActorId(operator.actorId); setItems(reviews); setArtifacts(library); setScope(current); setError('')
+      }
     } catch (caught) {
-      if (current === generation.current) { setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
+      if (current === generation.current) { setActorId(null); setItems([]); setArtifacts([]); setError(caught instanceof Error ? caught.message : 'Saved results are unavailable') }
     } finally { if (current === generation.current) setLoading(false) }
-  }, [])
+  }, [clearReviewer])
+
+  const refresh = useCallback(() => discover(), [discover])
 
   const setup = useCallback(async () => {
     if (inflight.current) return
@@ -63,7 +95,7 @@ export function useResultsState() {
     finally { inflight.current = false; setBusy(false) }
   }, [refresh])
 
-  const send = useCallback(async (command: ReviewCommand) => {
+  const send = useCallback(async (command: ReviewCommand, retrying = false) => {
     if (inflight.current) throw new Error('A review decision is already pending')
     inflight.current = true; setBusy(true); setError('')
     try {
@@ -74,56 +106,112 @@ export function useResultsState() {
       await refresh()
       return result
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500 && caught.status !== 423) {
+      // A denial invalidates cached output even if discovery overlapped this
+      // decision. When retrying it cannot settle the original uncertain POST.
+      if (denied(caught)) {
+        clearReviewer()
+        setReceipt(null)
+      }
+      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500
+        && caught.status !== 423 && !(retrying && denied(caught))) {
         sessionStorage.removeItem(storageKey); captured.current = null; setPending(null)
       }
       setError(caught instanceof Error ? caught.message : 'Decision acknowledgement was not confirmed')
       throw caught
     } finally { inflight.current = false; setBusy(false) }
-  }, [refresh])
+  }, [refresh, clearReviewer])
 
   const decide = useCallback(async (item: ResultReviewItem, decision: ReviewDecision, reason: string, revisedRequest?: string, developmentRequest?: string) => {
     if (captured.current || inflight.current) throw new Error('Resolve the captured decision before starting another review')
-    if (!actorId || !item.execution.resultHash) throw new Error('Refresh reviewer and saved result before deciding')
+    if (!actorId || scope !== generation.current || !item.execution.resultHash) throw new Error('Refresh reviewer and saved result before deciding')
     const command: ReviewCommand = { command_type: 'review_result', run_id: item.execution.runtimeRunId, command_id: `review-${crypto.randomUUID()}`, timestamp: new Date().toISOString(), actor_reference: actorId, expected_run_version: item.runVersion, execution_id: item.execution.executionId, expected_result_hash: item.execution.resultHash, expected_checkpoint_id: item.checkpointId, expected_task_updated_at: item.taskUpdatedAt, decision, reason, ...(decision === 'request_changes' ? { revised_request: revisedRequest } : {}), ...(developmentRequest !== undefined ? { development_request: developmentRequest } : {}) }
     try { sessionStorage.setItem(storageKey, JSON.stringify(command)) }
     catch { setError('Browser recovery storage is unavailable. The review decision was not sent.'); throw new Error('Review recovery storage is unavailable') }
     captured.current = command; setPending(command)
     return send(command)
-  }, [actorId, send])
+  }, [actorId, scope, send])
 
   const retry = useCallback(async () => {
     if (!captured.current) throw new Error('No captured decision to retry')
-    return send(captured.current)
-  }, [send])
+    if (!actorId || actorId !== captured.current.actor_reference || scope !== generation.current) {
+      throw new Error('Refresh results with the original reviewer before retrying')
+    }
+    return send(captured.current, true)
+  }, [actorId, scope, send])
 
   const artifactText = useCallback(async (artifact: ReviewedArtifact) => {
-    if (!actorId) throw new Error('Enable local result review first')
+    if (!actorId || scope !== generation.current) throw new Error('Refresh local result review first')
     const text = await requestText(`/api/results/artifacts/${encodeURIComponent(artifact.id)}/content`, { headers: { 'X-Jarvis-Actor-Id': actorId } })
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
     const digest = [...new Uint8Array(hash)].map(value => value.toString(16).padStart(2, '0')).join('')
+    if (scope !== generation.current) throw new Error('Reviewer changed')
     if (digest !== artifact.resultHash) throw new Error('Result artifact hash did not match its saved evidence')
     return text
-  }, [actorId])
-  const preview = useCallback(async (artifact: ReviewedArtifact) => {
-    try { const value = JSON.parse(await artifactText(artifact)) as PlanningResult; setPreviews(current => ({ ...current, [artifact.id]: value })); setError('') }
-    catch (caught) { setError(caught instanceof Error ? caught.message : 'Preview failed') }
-  }, [artifactText])
-  const download = useCallback(async (artifact: ReviewedArtifact) => {
+  }, [actorId, scope])
+  const readArtifact = useCallback(async (artifact: ReviewedArtifact, mode: 'preview' | 'download') => {
+    if (!actorId || scope !== generation.current) return
+    const read = Symbol()
+    artifactReads.current.set(artifact.id, read)
+    const current = () => scope === generation.current && artifactReads.current.get(artifact.id) === read
     try {
       const text = await artifactText(artifact)
+      if (!current()) return
+      if (mode === 'preview') {
+        const value = JSON.parse(text) as PlanningResult
+        setPreviews(previous => ({ ...previous, [artifact.id]: value }))
+        setError('')
+        return
+      }
       const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
       const link = document.createElement('a'); link.href = url; link.download = `${artifact.id}.json`; link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (caught) { setError(caught instanceof Error ? caught.message : 'Download failed') }
-  }, [artifactText])
+    } catch (caught) {
+      if (scope !== generation.current) return
+      if (denied(caught)) {
+        // Even an older read can report that this reviewer's access was
+        // withdrawn. Avoid automatic retries until explicit rediscovery.
+        clearReviewer()
+      } else if (current()) {
+        setPreviews(previous => {
+          const next = { ...previous }
+          delete next[artifact.id]
+          return next
+        })
+      } else return
+      setError(caught instanceof Error ? caught.message : 'Result artifact unavailable')
+    } finally {
+      if (current()) artifactReads.current.delete(artifact.id)
+    }
+  }, [actorId, artifactText, clearReviewer, scope])
+  const preview = useCallback((artifact: ReviewedArtifact) => readArtifact(artifact, 'preview'), [readArtifact])
+  const download = useCallback((artifact: ReviewedArtifact) => readArtifact(artifact, 'download'), [readArtifact])
   const loadTask = useCallback(async (taskId: string) => {
-    if (!actorId) return
-    const currentScope = generation.current
+    if (!actorId || scope !== generation.current) return
+    const read = Symbol()
+    taskReads.current.set(taskId, read)
+    const current = () => scope === generation.current && taskReads.current.get(taskId) === read
+    setTaskExecutions(previous => ({ ...previous, [taskId]: [] }))
     try {
-      const executions = await request<ModelExecution[]>(`/api/results/tasks/${encodeURIComponent(taskId)}/executions`, { headers: { 'X-Jarvis-Actor-Id': actorId } })
-      if (currentScope === generation.current) setTaskExecutions(current => ({ ...current, [taskId]: executions }))
-    } catch (caught) { if (currentScope === generation.current) { setTaskExecutions(current => ({ ...current, [taskId]: [] })); setError(caught instanceof Error ? caught.message : 'Saved task output is unavailable') } }
-  }, [actorId])
-  return { actorId, items, artifacts, previews, taskExecutions, pending, receipt, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
+      const executions = await request<ModelExecution[]>('/api/results/tasks/' + encodeURIComponent(taskId) + '/executions', { headers: { 'X-Jarvis-Actor-Id': actorId } })
+      if (!current()) return
+      if (!Array.isArray(executions)) throw new Error('Invalid saved output')
+      setTaskExecutions(previous => ({ ...previous, [taskId]: executions }))
+      setTaskErrors(previous => ({ ...previous, [taskId]: '' }))
+    } catch (caught) {
+      if (scope !== generation.current) return
+      if (denied(caught)) {
+        // A denied task can also signal reviewer suspension. Drop the old
+        // generation and check both collections before displaying anything.
+        await discover({ taskId, actorId })
+      } else if (current()) {
+        setTaskErrors(previous => ({ ...previous, [taskId]: 'Saved output is unavailable for this task.' }))
+      }
+    } finally {
+      if (current()) taskReads.current.delete(taskId)
+    }
+  }, [actorId, scope, discover])
+  const visiblePending = actorId && pending?.actor_reference === actorId ? pending : null
+  const awaitingReviewer = Boolean(pending && !visiblePending)
+  return { actorId, operatorMissing, items, artifacts, loaded, previews, taskExecutions, taskErrors,
+    invalidate: clearReviewer, pending: visiblePending, awaitingReviewer, receipt: actorId && receipt?.actorId === actorId ? receipt : null, busy, loading, error, refresh, setup, decide, retry, preview, download, loadTask }
 }

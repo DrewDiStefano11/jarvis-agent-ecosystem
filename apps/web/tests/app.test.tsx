@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { BrowserRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
@@ -348,6 +348,54 @@ test('lost reset acknowledgement latches shared reconciliation across navigation
  await waitFor(() => expect(screen.getByRole('button', {name: 'Reset demo'})).toBeEnabled())
 })
 
+test.each(['success', 'failure'])('manual_snapshot transfers recovery to the winning real store refresh (%s)', async outcome => {
+  const base = vi.mocked(fetch).getMockImplementation()!
+  let slow!: () => void
+  let tasksRead = 0
+  let denied = false
+  let discoveries = 0
+  vi.mocked(fetch).mockImplementation(async (url, options) => {
+    const path = new URL(String(url)).pathname
+    if (path === '/api/tasks') {
+      tasksRead++
+      if (tasksRead === 2) await new Promise<void>(resolve => { slow = resolve })
+      if (tasksRead === 3 && outcome === 'failure') throw new Error('Latest sync failed')
+      if (tasksRead === 4) throw new Error('Unrelated failure')
+    }
+    if (path === '/api/results/operator') {
+      discoveries++
+      if (denied) throw new Error('Reviewer withdrawn')
+      return { ok: true, status: 200, json: async () => ({ data: { actorId: 'reviewer' } }) } as Response
+    }
+    return base(url, options)
+  })
+  const { result } = renderHook(() => useAppStore(), { wrapper: AppStoreProvider })
+  await waitFor(() => expect(result.current.lastSync).toBeTruthy())
+  await act(async () => { await result.current.results.refresh() })
+  expect(result.current.results.loaded).toBe(true)
+  const first = result.current.lastSync
+  denied = true
+  const recover = vi.fn(() => { void result.current.results.refresh() })
+  let manual!: Promise<void>
+  act(() => { manual = result.current.refresh(recover) })
+  await waitFor(() => expect(slow).toBeTypeOf('function'))
+  act(() => FakeWebSocket.instances[0]!.emit({ eventId: 'work', schemaVersion: '1', eventType: 'task.changed',
+    timestamp: now, sequenceNumber: 1, correlationId: 'work', taskId: null, agentId: null, source: 'test', payload: {} }))
+  if (outcome === 'failure') {
+    await waitFor(() => expect(result.current.error).toBeTruthy())
+  } else {
+    await waitFor(() => expect(result.current.lastSync).not.toBe(first))
+  }
+  await act(async () => { slow(); await manual })
+  expect(recover).toHaveBeenCalledTimes(outcome === 'failure' ? 1 : 0)
+  if (outcome === 'failure') {
+    expect(result.current.results.loaded).toBe(false)
+    expect(result.current.results.actorId).toBeNull()
+    expect(discoveries).toBe(2)
+  }
+  await act(async () => { await result.current.refresh() })
+  expect(recover).toHaveBeenCalledTimes(outcome === 'failure' ? 1 : 0)
+})
 
 test.each(['http', 'snapshot', 'socket-error'])('observation_boundary recovers only with a healthy socket after %s', async recovery => {
   function Probe() {
