@@ -1,6 +1,7 @@
 """Home chat persists on its own path and never creates native work."""
 
 import json
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -652,6 +653,74 @@ async def test_incomplete_text_is_disclosed_in_saved_history(home_app, answer, r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["partial", "disconnected", "timeout"])
+async def test_interrupted_local_chat_requires_a_new_request(home_app, monkeypatch, fault):
+    capacity = home_app.state.model_router.capacity
+    now = datetime.now(UTC)
+    monkeypatch.setattr(capacity, "clock", lambda: now)
+    provider = home_app.state.model_router.registry.get("ollama")
+    calls, healthy = _installed_chat(lambda _: "The model is back.", reason="stop")
+    attempts = 0
+
+    def model(request):
+        nonlocal attempts
+        if request.url.path == "/api/tags":
+            return healthy(request)
+        assert request.url.path == "/api/chat"
+        attempts += 1
+        if attempts == 1:
+            if fault == "disconnected":
+                raise httpx.RemoteProtocolError("untrusted transport detail", request=request)
+            if fault == "timeout":
+                raise httpx.ReadTimeout("untrusted transport detail", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "fixture:local",
+                    "message": {"role": "assistant", "content": "An unfinished answer"},
+                    "done": False,
+                },
+            )
+        return healthy(request)
+
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        body = {"requestId": str(uuid4()), "text": "Explain recursion."}
+        failed = await web.post("/api/conversations/turns", json=body)
+        code = "CHAT_MODEL_TIMEOUT" if fault == "timeout" else "CHAT_MODEL_REQUEST_FAILED"
+        assert failed.status_code == 503, failed.text
+        assert failed.json()["error"]["code"] == code
+        assert "untrusted transport detail" not in failed.text
+        assert (await web.get("/api/conversations")).json()["data"] == []
+
+        replay = await web.post("/api/conversations/turns", json=body)
+        assert replay.json()["error"]["code"] == "CHAT_INTERRUPTED"
+        assert attempts == 1
+        assert capacity.snapshot().occupiedSlots == 1
+        # Advance past the existing quarantine for the dispatched attempt.
+        now += timedelta(minutes=2)
+        assert capacity.snapshot().occupiedSlots == 0
+
+        recovered = await web.post(
+            "/api/conversations/turns", json={**body, "requestId": str(uuid4())}
+        )
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json()["data"]["turns"][0]["reply"] == "The model is back."
+        assert recovered.json()["data"]["turns"][0]["model"] == "fixture:local"
+        assert attempts == 2 and len(calls) == 1
+        assert capacity.snapshot().occupiedSlots == 0
+
+
+@pytest.mark.asyncio
 async def test_home_capability_questions_store_grounded_limits_without_creating_work(home_app):
     app = home_app
     provider = app.state.model_router.registry.get("ollama")
@@ -912,6 +981,9 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "exhausted",
         "model",
         "timeout",
+        "rate_limit",
+        "hard_quota",
+        "offline",
         "tool_claim",
         "calendar_claim",
         "calendar_question",
@@ -937,6 +1009,11 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
 
     from app.core.errors import DomainError
     from app.model_providers.contracts import ModelCapability, ModelExecutionResponse
+    from app.model_providers.errors import (
+        QuotaExhaustedError,
+        RateLimitError,
+        TransientProviderError,
+    )
     from app.provider_configuration.router import configuration_actor
 
     state = home_app.state
@@ -959,6 +1036,12 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         calls.append(request)
         if fault == "timeout":
             raise TimeoutError("private transport diagnostic")
+        if fault == "rate_limit":
+            raise RateLimitError("private transport diagnostic", retry_after_seconds=10)
+        if fault == "hard_quota":
+            raise QuotaExhaustedError("private transport diagnostic")
+        if fault == "offline":
+            raise TransientProviderError("private transport diagnostic")
         return ModelExecutionResponse(
             content="private_key=EXAMPLE"
             if fault == "assignment_in_reply"
@@ -1114,12 +1197,26 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             assert first.status_code >= 400 and again.status_code >= 400
             assert "private transport diagnostic" not in first.text
             assert state.conversation_service.repository.list() == []
+            categories = {
+                "timeout": "did not answer in time",
+                "rate_limit": "rate limited",
+                "hard_quota": "quota or cost restriction",
+                "offline": "temporarily unavailable",
+            }
+            if fault in categories:
+                error = first.json()["error"]
+                assert error["code"] == "CHAT_QUALIFIED_FAILED"
+                assert categories[fault] in error["message"]
+                assert again.json()["error"]["code"] == "CHAT_INTERRUPTED"
         assert len(calls) == int(
             fault
             in (
                 None,
                 "model",
                 "timeout",
+                "rate_limit",
+                "hard_quota",
+                "offline",
                 "tool_claim",
                 "deployment_claim",
                 "rollback_claim",
@@ -1401,6 +1498,8 @@ async def test_timed_reminder_promises_are_not_saved(home_app, response):
     "fault",
     [
         "pass",
+        "user_turn",
+        "unexpected_cost",
         "incorrect",
         "authority",
         "truncated",
@@ -1504,6 +1603,7 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
 
     monkeypatch.setattr(state, "groq_capacity", MeasuredQuota(capacity))
     calls = []
+    user_text = "Suggest a writing exercise for Saturday."
 
     async def intercept(request):
         nonlocal binding, revoked
@@ -1511,6 +1611,8 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
         calls.append(payload)
         assert request.url.host == "api.groq.com"
         assert len(payload["messages"]) == 2 and "Saturday" in payload["messages"][1]["content"]
+        if len(calls) == 2 and fault == "user_turn":
+            assert payload["messages"][1]["content"] == user_text
         assert payload["max_completion_tokens"] == 160
         assert not payload.get("tools")
         if fault == "timeout":
@@ -1608,7 +1710,7 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
             else:
                 result = await web.post(url, json=body)
                 assert "a private diagnostic" not in result.text
-                if fault == "pass":
+                if fault in {"pass", "user_turn"}:
                     assert (
                         result.status_code == 200 and result.json()["data"]["status"] == "passed"
                     ), result.text
@@ -1620,6 +1722,7 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
                 "total",
                 "understated",
                 "ambiguous",
+                "unexpected_cost",
                 "too_big",
                 "zero_input",
                 "zero_output",
@@ -1633,12 +1736,28 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
             assert not state.conversation_service.repository.list()
             await web.post(url, json=body)
             assert len(calls) == 1
-            expected = 200 if fault in {"pass", "duplicate"} else 503
+            expected = 200 if fault in {"pass", "duplicate", "user_turn"} else 503
             assert (await web.get(route)).status_code == expected
             binding = binding._replace(event_id="screen-2")
             assert (await web.get(route)).status_code == 503
             assert (await web.get(url)).json()["data"]["status"] == "ready"
             assert len(calls) == 1
+            if fault == "user_turn":
+                # Restore the exact screened binding, then send the separately
+                # opted-in message through the real adapter and intercepted wire.
+                binding = binding._replace(event_id="screen-1")
+                turn = {key: plan[key] for key in ("integration", "provider", "model")}
+                turn.update(
+                    requestId=str(uuid4()), text=user_text, disclosure="share-this-message-only"
+                )
+                url = "/api/conversations/qualified-turns"
+                accepted = await web.post(url, json=turn)
+                assert accepted.status_code == 200, accepted.text
+                reply = accepted.json()["data"]["turns"][0]
+                assert reply["model"] == f"hosted://groq@{grant.provider}/{binding.model}"
+                assert (await web.post(url, json=turn)).json() == accepted.json()
+                assert len(calls) == 2 and len(reservations) == 2
+                assert settlements == ["completed", "completed"]
     with state.repository.session_factory() as session:
         rows = list(
             session.scalars(
@@ -1674,6 +1793,8 @@ def _chat_wire(body, fault):
         usage["total_tokens"] = 8000
     if fault == "understated":
         usage["total_tokens"] = 1
+    if fault == "unexpected_cost":
+        usage["cost"] = 0.01
     raw = json.dumps(body)
     if fault == "ambiguous":
         raw = raw.replace('"usage": {', '"usage": {"cost":1,"cost":0,')

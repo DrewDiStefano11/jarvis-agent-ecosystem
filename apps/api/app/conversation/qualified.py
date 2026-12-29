@@ -14,6 +14,13 @@ from app.model_providers.contracts import (
     ModelExecutionRequest,
     ModelMessage,
 )
+from app.model_providers.errors import (
+    ProviderUnavailableError,
+    QuotaExhaustedError,
+    RateLimitError,
+    RequestTimeoutError,
+    TransientProviderError,
+)
 from app.model_providers.openai_compatible import completion_token_bound
 from app.model_providers.security import redact_secrets
 from app.models.conversation import QualifiedConversationRoute, SendConversationTurn
@@ -230,6 +237,14 @@ async def send(state, actor, turn):
         await asyncio.to_thread(repo.finish, key, view.id)
         if isinstance(error, (DomainError, asyncio.CancelledError)):
             raise
-        raise DomainError(
-            "CHAT_QUALIFIED_FAILED", "The single chat attempt did not complete.", 503
-        ) from None
+        if isinstance(error, (RequestTimeoutError, TimeoutError)):
+            message = "The hosted model did not answer in time."
+        elif isinstance(error, RateLimitError):
+            message = "The hosted provider rate limited this request."
+        elif isinstance(error, QuotaExhaustedError):
+            message = "The hosted provider route encountered a quota or cost restriction."
+        elif isinstance(error, (ProviderUnavailableError, TransientProviderError)):
+            message = "The hosted provider is temporarily unavailable."
+        else:
+            message = "The single chat attempt did not complete."
+        raise DomainError("CHAT_QUALIFIED_FAILED", message, 503) from None

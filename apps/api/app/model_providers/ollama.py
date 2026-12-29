@@ -179,6 +179,12 @@ class OllamaProvider(ProviderBase):
             raise MalformedProviderResponseError(
                 "Ollama response must be an object", provider=self.name, model=model
             )
+        # Legacy text envelopes may omit this marker. An explicit non-final
+        # or invalid marker cannot complete a non-streaming request.
+        if "done" in body and body["done"] is not True:
+            raise MalformedProviderResponseError(
+                "Ollama response is incomplete", provider=self.name, model=model
+            )
         message = body.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         calls = parse_native_calls(
