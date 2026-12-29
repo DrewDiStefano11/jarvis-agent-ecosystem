@@ -131,7 +131,11 @@ def test_selected_repository_short_lived_app_tokens_are_revoked(purpose, monkeyp
 
     monkeypatch.setattr(authority, "datetime", Clock)
 
+    withdrawn = False
+
     def live_guard():
+        if withdrawn:
+            raise DomainError("WITHDRAWN", "Installation suspended.", 409)
         if purpose == "late_assertion" and markers:
             Clock.offset = 170
         if purpose == "late_identity" and len(requests) == 2:
@@ -221,7 +225,7 @@ def test_selected_repository_short_lived_app_tokens_are_revoked(purpose, monkeyp
     monkeypatch.setattr(
         authority.httpx,
         "Client",
-        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(handler)),
+        lambda **kwargs: client(**{**kwargs, "transport": httpx.MockTransport(handler)}),
     )
     if purpose == "observation":
         pins = AppRegistration(
@@ -244,10 +248,26 @@ def test_selected_repository_short_lived_app_tokens_are_revoked(purpose, monkeyp
     )
 
     def exercise():
+        nonlocal withdrawn
         with mint as grant:
             assert not purpose.startswith("late_")
             assert grant.resolve().get_secret_value() == "ghs_fixture"
             assert markers == ["held"]
+            if purpose in {"readiness", "merge", "observation"}:
+                from app.github_publication.transport import GitHubReader
+
+                # Revocation after mint must veto even a subsequent read, while
+                # the context must still close the issued token exactly once.
+                withdrawn = True
+                sent = len(requests)
+                reader = GitHubReader(target, grant, transport=httpx.MockTransport(handler))
+                try:
+                    with pytest.raises(DomainError) as blocked:
+                        reader._get("/pulls/7")
+                    assert blocked.value.code == "GITHUB_CREDENTIAL_UNAVAILABLE"
+                    assert len(requests) == sent
+                finally:
+                    reader.close()
             assert purpose in {
                 "merge",
                 "readiness",

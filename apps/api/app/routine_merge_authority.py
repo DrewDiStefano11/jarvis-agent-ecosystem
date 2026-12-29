@@ -1784,7 +1784,9 @@ def installation_credential(
                 check_target=target if producer else None,
                 check_pins=pins if producer and not review else None,
                 review_pins=pins if review else None,
-                guard=guard if producer or observation else None,
+                # Even read-only requests after issuance require a current
+                # installation. Effect-specific checks remain separate.
+                guard=guard,
             )
             try:
                 yield grant
