@@ -815,3 +815,71 @@ def test_backup_counts_as_observation_without_an_active_day(tmp_path):
     assert check["activeDays"] == 7
     markdown = next(out.glob("*/acceptance.md")).read_text(encoding="utf-8")
     assert "Supervisor heartbeat on 7/8 UTC dates" in markdown
+
+
+@pytest.mark.parametrize("mode", ["campaign", "rolling", "direct", "future", "overflow"])
+def test_observe_after_snapshot_across_utc_midnight(tmp_path, monkeypatch, mode):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor.reliability import record_event
+
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    boundary = start + timedelta(days=7)
+    current = boundary - timedelta(microseconds=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    monkeypatch.setattr(host, "datetime", Clock)
+    monkeypatch.setattr("app.runtime_supervisor.reliability.utc_now", lambda: current.isoformat())
+    home = tmp_path / "runtime"
+    for day in range(7):
+        record_event(home, "supervisor.activeDay", at=start + timedelta(days=day))
+    original = host._ledger_snapshot
+    reads = []
+
+    def read(path):
+        nonlocal current
+        reads.append(path)
+        # A real supervisor write won the race with the single snapshot.
+        current = boundary
+        record_event(home, "supervisor.activeDay", at=boundary)
+        record_event(home, "supervisor.started", at=boundary)
+        result = original(path)
+        if mode == "future":
+            result[0]["updatedAt"] = (boundary + timedelta(seconds=1)).isoformat()
+        return result
+
+    monkeypatch.setattr(host, "_ledger_snapshot", read)
+    if mode == "direct":
+        check = host.evaluate_reliability(home, 8)
+    else:
+        out = tmp_path / "out"
+        args = ["--out", str(out), "--reliability-runtime-home", str(home)]
+        if mode == "overflow":
+            with pytest.raises(SystemExit) as error:
+                host.main([*args, "--campaign-start", (boundary - timedelta(days=60)).isoformat()])
+            assert error.value.code == 2 and len(reads) == 1 and not out.exists()
+            return
+        args.extend(
+            ["--reliability-window-days", "8"]
+            if mode == "rolling"
+            else ["--campaign-start", start.isoformat()]
+        )
+        assert host.main(args) == 2
+        report = json.loads(next(out.glob("*/acceptance.json")).read_text())
+        check = report["checks"][0]
+        if mode != "rolling":
+            assert check["observedAt"] == boundary.isoformat() and check["elapsedSeconds"] == 604800
+            assert boundary.isoformat() in next(out.glob("*/acceptance.md")).read_text(
+                encoding="utf-8"
+            )
+        assert report["criteria"][0]["status"] == ("PASS" if mode == "campaign" else "BLOCKED")
+    assert len(reads) == 1 and check["windowDays"] == 8
+    if mode == "future":
+        assert check["status"] == "BLOCKED" and check["recoverySignals"] is None
+    else:
+        assert check["status"] == "PASS" and check["activeDays"] == 8
+        assert check["recoverySignals"]["supervisorStarts"] == 1

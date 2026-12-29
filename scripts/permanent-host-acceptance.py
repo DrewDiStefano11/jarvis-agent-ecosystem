@@ -331,9 +331,19 @@ def evaluate_reliability(
     sys.path.insert(0, str(ROOT / "apps/api"))
     from app.runtime_supervisor.reliability import reliability_path, summarize_ledger
 
+    document, problem = _ledger_snapshot(reliability_path(runtime_home))
+    # Capture one observation after acquisition. The supervisor may update
+    # the file while we start up, even across the UTC date boundary.
     if now is None:
         now = datetime.now(UTC)
-    document, problem = _ledger_snapshot(reliability_path(runtime_home))
+    if start is not None:
+        if start > now:
+            raise argparse.ArgumentTypeError("campaign start must be nonfuture")
+        window_days = (now.date() - start.date()).days + 1
+        if not 1 <= window_days <= 60:
+            raise argparse.ArgumentTypeError(
+                "reliability window must be between 1 and 60 days"
+            )
     # The same immutable read backs every result. Never copy raw event details
     # into a portable acceptance report.
     summary = summarize_ledger(
@@ -453,18 +463,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--task-id requires --local-model and --worker-id")
     if args.worker_id and not args.task_id:
         parser.error("--worker-id requires --task-id")
-    now = datetime.now(UTC)
     start = args.campaign_start
     if args.reliability_window_days is None:
         args.reliability_window_days = 7
     elif args.reliability_runtime_home is None:
         parser.error("a rolling window requires a runtime home")
     if start is not None:
-        if (
-            not args.reliability_runtime_home
-            or start.utcoffset() is None
-            or start > now
-        ):
+        if not args.reliability_runtime_home or start.utcoffset() is None:
             parser.error(
                 "campaign start requires a runtime home and a nonfuture timestamp with offset"
             )
@@ -472,24 +477,25 @@ def main(argv: list[str] | None = None) -> int:
             start = start.astimezone(UTC)
         except OverflowError:
             parser.error("campaign start outside supported UTC range")
-        args.reliability_window_days = (now.date() - start.date()).days + 1
     if not 1 <= args.reliability_window_days <= 60:
         parser.error("reliability window must be between 1 and 60 days")
+    checks = []
+    reliability_check = None
+    if args.reliability_runtime_home:
+        try:
+            reliability_check = evaluate_reliability(
+                args.reliability_runtime_home.resolve(),
+                args.reliability_window_days,
+                start=start,
+            )
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+        checks.append(reliability_check)
     # A new directory prevents a previous run's green artifact from satisfying this run.
     out = args.out / (
         datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
     )
     out.mkdir(parents=True, exist_ok=False)
-    checks = []
-    reliability_check = None
-    if args.reliability_runtime_home:
-        reliability_check = evaluate_reliability(
-            args.reliability_runtime_home.resolve(),
-            args.reliability_window_days,
-            now=now,
-            start=start,
-        )
-        checks.append(reliability_check)
     if args.discover:
         checks.append(
             run_check(
@@ -693,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         if start is not None:
             lines.extend(
                 [
-                    f"- Reported start {start.isoformat()}, observed at {now.isoformat()}",
+                    f"- Reported start {start.isoformat()}, observed at {reliability_check['observedAt']}",
                     f"- Elapsed seconds {reliability_check['elapsedSeconds']} of 604800 required",
                     "- Whole UTC dates include boundary hours. Verify timestamped logs separately.",
                     "- This check does not establish continuous uptime, productivity or improvement.",
