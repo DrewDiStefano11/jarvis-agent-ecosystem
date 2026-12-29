@@ -425,9 +425,9 @@ export function Runtime({
             {!taskId && <p>Select a task to inspect its results.</p>}
             {executions.map(execution => (
               <article className="runtime-result" key={execution.executionId}>
-                <h3>{execution.result?.summary ?? 'Execution in progress'}</h3>
+                <h3>{execution.result?.summary ?? 'No saved model output'}</h3>
                 <Status value={execution.stage} />
-                <p>{execution.provider ?? 'Provider pending'} · {execution.model ?? 'Model pending'} · {execution.requestCount} request(s)</p>
+                <p>{execution.provider ?? 'No provider recorded'} · {execution.model ?? 'No model recorded'} · {execution.requestCount} request(s)</p>
                 <code>{execution.executionId}</code>
                 {execution.failureCode && <p role="status">{execution.failureCode}</p>}
                 {execution.result && (

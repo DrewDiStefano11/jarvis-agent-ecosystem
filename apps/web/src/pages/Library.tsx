@@ -26,7 +26,7 @@ function formatTimestamp(iso: string) {
 export function Library() {
   const { prefs } = useLocalPrefs()
   const reducedMotion = useReducedMotion()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const { results, selectTask, selectAgent, tasks, agents } = useAppStore()
   const { preview, refresh } = results
   useEffect(() => { void refresh() }, [refresh])
@@ -39,7 +39,8 @@ export function Library() {
   const [order, setOrder] = useState('newest')
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all')
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('rendered')
-  const [activeArtifactId, setActiveArtifactId] = useState<string>(() => searchParams.get('artifact') ?? '')
+  const linkedArtifactId = searchParams.get('artifact')
+  const [activeArtifactId, setActiveArtifactId] = useState('')
   const [copiedHash, setCopiedHash] = useState(false)
   const canOpenAgent = typeof selectAgent === 'function'
 
@@ -64,7 +65,17 @@ export function Library() {
       ? a.name.localeCompare(b.name)
       : Date.parse(b.review.reviewedAt) - Date.parse(a.review.reviewedAt)))
 
-  const inspectedArtifact = filtered.find(a => a.id === activeArtifactId) ?? filtered[0] ?? null
+  const inspectedArtifact = !available ? undefined : linkedArtifactId
+    ? results.artifacts.find(artifact => artifact.id === linkedArtifactId)
+    : filtered.find(artifact => artifact.id === activeArtifactId) ?? filtered[0]
+  const chooseArtifact = (id: string) => {
+    setActiveArtifactId(id)
+    if (linkedArtifactId && linkedArtifactId !== id) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('artifact')
+      setSearchParams(next)
+    }
+  }
   const inspectedPreview = inspectedArtifact ? results.previews[inspectedArtifact.id] : null
   useEffect(() => {
     if (!inspectedArtifact || inspectedPreview || results.error) return
@@ -175,7 +186,7 @@ export function Library() {
                   <article
                     key={artifact.id}
                     className={`lib-artifact-card ${isActive ? 'is-active' : ''}`}
-                    onClick={() => setActiveArtifactId(artifact.id)}
+                    onClick={() => chooseArtifact(artifact.id)}
                   >
                     <div className="lib-card-head">
                       <span className={`lib-format-emblem ${isJson ? 'is-json' : ''}`} aria-hidden="true">
@@ -206,8 +217,9 @@ export function Library() {
                       <button
                         type="button"
                         className="secondary"
-                        onClick={() => {
-                          setActiveArtifactId(artifact.id)
+                        onClick={event => {
+                          event.stopPropagation()
+                          chooseArtifact(artifact.id)
                           void results.preview(artifact)
                         }}
                       >
@@ -383,7 +395,11 @@ export function Library() {
             </>
           ) : (
             <div className="lib-insp-scroll">
-              <div className="empty-box">Select an accepted deliverable from the shelf to inspect its structured output and SHA-256 verification receipt.</div>
+              <div className="empty-box">
+                {linkedArtifactId && available && !results.error
+                  ? <p role="status">The linked deliverable is unavailable in the loaded Library.</p>
+                  : 'Select an accepted deliverable from the shelf to inspect its structured output and SHA-256 verification receipt.'}
+              </div>
             </div>
           )}
         </section>

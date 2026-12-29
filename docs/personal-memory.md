@@ -40,8 +40,10 @@ in request bodies to keep them out of request URLs. The recall repository select
 bounded, relevant text from the current project plus workspace-wide records.
 Workspace recall defaults to off, and a conversation can independently opt out.
 The **Preview memory for a message** control shows the selected records and their
-source labels without invoking a model. Home continues to use its existing
-conversation prompt.
+source labels without invoking a model. The bounded context builder for a future
+local Home integration excludes saved instructions and budgets the redacted
+JSON in UTF-8 so oversized records leave room for later matches. Home continues
+to use its existing conversation prompt.
 
 Migration `20261229_personal_memory` adds memory records and scope controls. It
 preserves existing conversation and goal data. Downgrading an unused schema removes

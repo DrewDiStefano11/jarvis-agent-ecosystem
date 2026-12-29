@@ -71,3 +71,8 @@ is reconciled with current main, including the merged source-edit review contrac
 and now targets main. The Tasks and Planning improvements retain their own review
 boundary and shared state. Source-edit implementation is inherited from main.
 Final-head checks and independent review remain required. Do not auto-merge.
+
+## Assignment intake and planning criteria
+
+- Creating a task from a project-filtered queue keeps that project in the request and shows it before submission. The description is kept verbatim after checking for meaningful input in the form. Acknowledge creation through the existing queued task confirmation.
+- New direct planning submissions ask for deliverables, prerequisites, completion checks, and any essential questions. Browser recovery retains the captured criteria profile so an older submission replays its original request. The model still uses the existing result schema, limits, and review flow.
