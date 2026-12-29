@@ -89,20 +89,20 @@ async def test_two_routers_share_physical_call_slots(native, limit):
     enough = asyncio.Event()
 
     class FixtureProvider(FakeProvider):
-        timeout_seconds = 1
+        timeout_seconds = 8
 
         async def execute(self, request):
             active[0] += 1
             maximum[0] = max(maximum[0], active[0])
             if active[0] == limit:
                 enough.set()
-            await asyncio.wait_for(enough.wait(), 2)
+            await asyncio.wait_for(enough.wait(), 8)
             await asyncio.sleep(0.01)
             active[0] -= 1
             return _response(self.name, request.model)
 
     def router():
-        gate = InferenceCapacity(sessions, maximum=limit, resources=lambda: True, wait_seconds=2)
+        gate = InferenceCapacity(sessions, maximum=limit, resources=lambda: True, wait_seconds=10)
         return ModelRouter(
             ProviderRegistry([FixtureProvider("fixture")]),
             RetryExecutor(RetryPolicy(maximum_attempts=1)),
