@@ -32,6 +32,10 @@ it('filters exact model identities and shows quota provenance and unknowns', () 
       status: 'checked', profile_revision: 1, catalog: null, quota_model: 'fixture/current',
       quota_observations: [
         { source: 'provider', unit: 'requests', window: 'day', limit: 10, remaining: 0 },
+        { source: 'provider', unit: 'requests', window: 'minute', limit: 20, remaining: 0,
+          observed_at: '2026-12-29T11:59:00Z' },
+        { source: 'provider', unit: 'requests', window: 'minute', limit: 20, remaining: 7,
+          observed_at: '2026-12-29T11:59:30Z' },
         { source: 'estimated', unit: 'requests', window: 'day', limit: 10, remaining: 5,
           resets_at: '2026-12-29T11:00:00Z' },
       ],
@@ -44,6 +48,8 @@ it('filters exact model identities and shows quota provenance and unknowns', () 
   const current = screen.getByText('fixture/current').closest('details')!
   const other = screen.getByText('fixture/other').closest('details')!
   expect(within(current).getByText(/Provider reported.*Remaining 0/)).toBeInTheDocument()
+  expect(within(current).getByText(/Provider reported.*minute.*Expired observation.*Remaining unknown/)).toBeInTheDocument()
+  expect(within(current).getByText(/Provider reported.*minute.*Remaining 7/)).toBeInTheDocument()
   expect(within(current).getByText(/Locally estimated.*Expired observation/)).toBeInTheDocument()
   expect(within(other).getByText(/Remaining quota and reset are unknown/)).toBeInTheDocument()
   expect(screen.getByText(/Provider billing is unavailable/)).toBeInTheDocument()

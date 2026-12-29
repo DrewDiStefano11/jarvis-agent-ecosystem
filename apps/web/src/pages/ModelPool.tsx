@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { ProviderConfiguration, ProviderLiveTest, ProviderQuotaObservation } from '../state/useProviderConfigurationState'
 
 import type { Activity, ModelPoolEntry } from '../state/modelPool'
+import { quotaObservationExpired } from './providerQuota'
 
 const words = (value: string) => value.replaceAll('_', ' ')
 const quantity = (value: number | null | undefined) => value == null ? 'Unknown' : value.toLocaleString()
@@ -37,10 +38,10 @@ function QuotaDetails({ quotas, now }: { quotas: ProviderQuotaObservation[]; now
   return (
     <ul className="res-pool-quotas">
       {quotas.map((quota, index) => {
-        const expired = [quota.valid_until, quota.resets_at].some(value => value && Date.parse(value) <= now)
+        const expired = quotaObservationExpired(quota, now)
         return <li key={index}>
           {quotaSources[quota.source]} · {quota.scope ?? 'model'} · {words(quota.label ?? 'free')} · {words(quota.unit)} / {words(quota.window)}.
-          {' '}{expired ? 'Expired observation.' : `Remaining ${quantity(quota.remaining)}.`}
+          {' '}{expired ? 'Expired observation. Remaining unknown.' : `Remaining ${quantity(quota.remaining)}.`}
           {' '}Limit {quantity(quota.limit)}. Observed {date(quota.observed_at)}. Reset {date(quota.resets_at)}.
         </li>
       })}
