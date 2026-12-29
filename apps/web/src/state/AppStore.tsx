@@ -60,7 +60,7 @@ interface Store extends AppState {
   office: ReturnType<typeof useOfficeState>
   tools: ReturnType<typeof useToolExecutionState>
   providers: ReturnType<typeof useProviderConfigurationState>
-  refresh: () => Promise<void>
+  refresh: (onFailure?: () => void) => Promise<void>
   action: <T>(path: string, body?: unknown) => Promise<T>
   selectAgent: (id: string | null) => void
   selectTask: (id: string | null) => void
@@ -153,7 +153,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const reconnects = useRef(0)
   const refreshGeneration = useRef(0)
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (onFailure?: () => void) => {
     const generation = ++refreshGeneration.current
     try {
       const [
@@ -199,6 +199,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         error: error instanceof Error ? error.message : 'Unable to synchronize',
         connection: navigator.onLine ? 'error' : 'offline',
       }))
+      onFailure?.()
     }
   }, [])
 

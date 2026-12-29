@@ -21,7 +21,9 @@ _TOPICS = {
         r"|\b(?:your|jarvis|workspace|worker|task|current) (?:blockers?|permissions)\b"
         r"|\b(?:blocking|blockers? (?:in|for)) (?:(?:my|our|the|this) )?"
         r"(?:you|us|jarvis|progress|execution|workspace|development|tasks?|work|goals?|worker)\b"
-        r"|\bpermissions (?:do you|does jarvis|are (?:missing|required|needed))\b"
+        r"|\bpermissions (?:do you|does jarvis)\b"
+        r"|^(?:what|which) permissions are (?:missing|required|needed)"
+        r"(?:(?: for| to run) (?:(?:my|our|this|the) )?(?:workspace|jarvis|tasks?|worker))?[?.!]*$"
         r"|^(?:what(?:['’]s| is| are)|show|list)(?: me)?(?: the| my| our)? "
         r"(?:blockers?|permissions)(?: right now)?[?.!]*$"
     ),
