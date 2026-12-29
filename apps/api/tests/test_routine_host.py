@@ -196,7 +196,8 @@ def test_pinned_host_composition_and_replaced_profile(runtime, tmp_path, monkeyp
         )
     passed = []
 
-    def rollout(integration, config, observed, ref, *, settlement_guard):
+    def rollout(integration, config, observed, ref, *, settlement_guard, status_client):
+        assert status_client is None
         assert integration.service is service and observed is pins
         return SimpleNamespace(advance=lambda: passed.append(ref))
 

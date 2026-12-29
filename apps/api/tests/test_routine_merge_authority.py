@@ -317,6 +317,16 @@ def test_selected_repository_short_lived_app_tokens_are_revoked(purpose, monkeyp
             {"contents": "write", "pull_requests": "write"},
         ),
         (
+            "observer",
+            {
+                "contents": "read",
+                "pull_requests": "read",
+                "checks": "read",
+                "statuses": "read",
+                "actions": "read",
+            },
+        ),
+        (
             "reviewer",
             {"contents": "read", "pull_requests": "write", "checks": "write", "statuses": "read"},
         ),

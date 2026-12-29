@@ -13,6 +13,65 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 
+@dataclass(frozen=True, slots=True)
+class ReviewProofRequest:
+    """Parsed, single-purpose input to the protected reviewer. All times are UTC seconds."""
+
+    app_id: int
+    installation_id: int
+    owner_id: int
+    bot_id: int
+    slug: str
+    repository_id: int
+    owner: str
+    name: str
+    base_branch: str
+    pr: int
+    base: str
+    head: str
+    review_id: int
+    issued_at: int
+    installed_at: int
+
+    def __post_init__(self):
+        self.message()
+
+    def message(self) -> bytes:
+        ids = (
+            self.app_id,
+            self.installation_id,
+            self.owner_id,
+            self.bot_id,
+            self.repository_id,
+            self.pr,
+            self.review_id,
+            self.issued_at,
+            self.installed_at,
+        )
+        if (
+            any(type(i) is not int or not 0 < i < 2**63 for i in ids)
+            or self.bot_id == self.owner_id
+            or self.installed_at > self.issued_at
+            or self.base_branch != "main"
+            or self.base == self.head
+            or any(
+                type(s) is not str
+                for s in (self.slug, self.owner, self.name, self.base_branch, self.base, self.head)
+            )
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,38}", self.slug)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", self.owner)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", self.name)
+            or not all(re.fullmatch("[a-f0-9]{40}", s) for s in (self.base, self.head))
+        ):
+            raise ValueError("Invalid protected review proof request")
+        return (
+            f"jarvis-review-v1:{self.app_id}:{self.installation_id}:{self.owner_id}:"
+            f"{self.bot_id}:{self.slug}:{self.repository_id}:{self.owner}/{self.name}:"
+            f"{self.base_branch}:{self.pr}:{self.base}:{self.head}:{self.review_id}:"
+            f"{self.issued_at}:{self.installed_at}"
+        ).encode("ascii")
+
+
 @dataclass(frozen=True)
 class VerifiedReviewProof:
     """Local identity of the exact signed bytes verified for one decision."""
@@ -91,23 +150,47 @@ class ReviewerApp:
                 return False
             if not 0 <= time.time() - int(issued) <= 60:
                 return False
-            message = (
-                f"jarvis-review-v1:{self.app_id}:{self.installation_id}:{self.owner_id}:"
-                f"{self.bot_id}:{self.slug}:{target.repository_id}:{target.owner}/{target.name}:"
-                f"{target.base_branch}:{number}:{base}:{head}:{item['id']}:{issued}:{installed}"
+            request = ReviewProofRequest(
+                self.app_id,
+                self.installation_id,
+                self.owner_id,
+                self.bot_id,
+                self.slug,
+                target.repository_id,
+                target.owner,
+                target.name,
+                target.base_branch,
+                number,
+                base,
+                head,
+                item["id"],
+                int(issued),
+                int(installed),
             )
+            if str(request.issued_at) != issued or str(request.installed_at) != installed:
+                return False
             self.public_key().verify(
                 base64.b64decode(signature, validate=True),
-                message.encode("ascii"),
+                request.message(),
                 padding.PKCS1v15(),
                 hashes.SHA256(),
             )
+            if not 0 <= time.time() - request.issued_at <= 60:
+                return False
             if review_proofs is not None:
                 review_proofs.append(
-                    VerifiedReviewProof(int(issued), self.proof_path, sha256(raw).digest())
+                    VerifiedReviewProof(request.issued_at, self.proof_path, sha256(raw).digest())
                 )
             if issued_times is not None:
                 issued_times.append(int(issued))
             return True
-        except (InvalidSignature, OSError, TypeError, ValueError, OverflowError, KeyError):
+        except (
+            InvalidSignature,
+            OSError,
+            TypeError,
+            ValueError,
+            OverflowError,
+            KeyError,
+            AttributeError,
+        ):
             return False

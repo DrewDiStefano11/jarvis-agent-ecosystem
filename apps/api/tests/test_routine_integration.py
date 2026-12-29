@@ -599,6 +599,7 @@ def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, review, case, 
                 json={
                     "id": pins.installation_id,
                     "app_id": pins.app_id + int(case == "wrong_app"),
+                    "created_at": "2024-01-01T00:00:00.123Z",
                     "app_slug": "other" if case == "wrong_slug" else pins.slug,
                     "target_id": pins.owner_id + int(case == "wrong_owner"),
                     "suspended_at": "now" if case == "suspended" else None,
@@ -658,7 +659,7 @@ def test_check_issuance_is_role_bound_and_revoked(repo, reviewer, review, case, 
     if case == "ok":
         with mint as grant:
             if review:
-                grant.require_review(target)
+                assert grant.require_review(target) == 1704067201
                 with pytest.raises(DomainError):
                     grant.require_check(target, pins.app_id, pins.context)
             else:

@@ -13,6 +13,19 @@ from app.github_publication.reviewer_app import ReviewerApp
 from app.github_publication.validation_consumer import require_guard
 from app.github_publication.windows_credential_reader import CredentialBroker
 
+REVIEW_THREADS_QUERY = """query($owner:String!,$name:String!,$number:Int!,$after:String){
+          repository(owner:$owner,name:$name){databaseId
+            pullRequest(number:$number){headRefOid baseRefName
+              reviewThreads(first:100,after:$after){
+                pageInfo{hasNextPage endCursor}
+                nodes{id isResolved comments(first:1){nodes{
+                  databaseId originalCommit{oid} pullRequestReview{databaseId}
+                }}}
+              }
+            }
+          }
+        }"""
+
 
 @dataclass(frozen=True)
 class RepositoryTarget:
@@ -509,18 +522,7 @@ class GitHubReader:
     def review_threads(self, number):
         if type(number) is not int or number <= 0:
             raise DomainError("GITHUB_PR_INVALID", "Invalid PR number.")
-        query = """query($owner:String!,$name:String!,$number:Int!,$after:String){
-          repository(owner:$owner,name:$name){databaseId
-            pullRequest(number:$number){headRefOid baseRefName
-              reviewThreads(first:100,after:$after){
-                pageInfo{hasNextPage endCursor}
-                nodes{id isResolved comments(first:1){nodes{
-                  databaseId originalCommit{oid} pullRequestReview{databaseId}
-                }}}
-              }
-            }
-          }
-        }"""
+        query = REVIEW_THREADS_QUERY
         entries, after, cursors = [], None, set()
         head = None
         for _ in range(21):

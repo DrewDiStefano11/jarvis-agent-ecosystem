@@ -52,6 +52,22 @@ def collect_guarded(
 
     require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
     broker = service.broker
+    from app.github_publication.status_channel import StatusClient
+
+    if type(broker) is StatusClient:
+        measured = broker.publication(
+            service.target,
+            service.publisher_ids,
+            pr_number,
+            approved_base_sha,
+            expected_branch,
+            expected_head,
+            guard,
+        )
+        require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+        if monotonic() >= deadline:
+            fail("GITHUB_OBSERVATION_DEADLINE")
+        return measured
     if isinstance(broker, (PublisherBroker, PublisherSession)):
         fail("GITHUB_OBSERVATION_CREDENTIAL_REQUIRED", 403)
     if broker is None:
