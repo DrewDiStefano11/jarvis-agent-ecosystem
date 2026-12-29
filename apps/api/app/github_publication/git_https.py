@@ -75,14 +75,17 @@ class GitHubPushHTTPS:
         self._transport = transport
         self._scope = ContextVar("github_publication_rpc", default=None)
 
-    def _check(self, operation, digest):
-        if type(self._broker) is PublisherSession:
-            self._broker.resolve()
+    def _check(self, operation, digest, *, token=None):
         result = self._fence.check(operation, digest)
         if result is not None:
             if inspect.iscoroutine(result):
                 result.close()
             fail("GITHUB_PUBLICATION_FENCE_REQUIRED", 403)
+        if type(self._broker) is PublisherSession:
+            if token is None:
+                self._broker.resolve()
+            else:
+                self._broker.confirm(self.target, self._publisher_ids, token)
 
     async def _guarded(self, operation, digest, call):
         self._check(operation, digest)
@@ -174,7 +177,7 @@ class GitHubPushHTTPS:
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
-                self._check(*scope)
+                self._check(*scope, token=token)
                 async with client.stream(
                     method, path, params=params, content=body, headers=headers
                 ) as response:

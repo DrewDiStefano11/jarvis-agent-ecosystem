@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import os
 import queue
@@ -220,6 +221,17 @@ def build_process_registry(config: SupervisorConfig) -> list[ProcessDefinition]:
     node = str(config.node_executable) if config.node_executable else "node"
     measured = config.environment.get("JARVIS_SUPERVISOR_IMMUTABLE_STARTUP") == "1"
     python_options = ("-E", "-s", "-B", "-X", "utf8") if measured else ()
+    worker_options = (*python_options, "-m", "app.autonomous_worker")
+    # Only a measured installation can try the fixed, isolated entry point.
+    # This public setting is a request. It cannot install a verifier or guard.
+    trust = config.environment.get("JARVIS_OPERATING_VERIFIER_TRUST_JSON")
+    if measured and config.worker_enabled and trust:
+        try:
+            requested = json.loads(trust)
+        except (ValueError, RecursionError):
+            requested = None
+        if isinstance(requested, dict) and requested.get("mode") == "installed-controller-v1":
+            worker_options = ("-I", "-B", "-X", "utf8", "-m", "app.operating_worker")
     node_options = ("--no-global-search-paths",) if measured else ()
     # The runtime supervisor already holds the OS singleton and uses a strict
     # preview port. Keep Vite's generated config and lock out of the startup tree.
@@ -264,7 +276,7 @@ def build_process_registry(config: SupervisorConfig) -> list[ProcessDefinition]:
         ),
         ProcessDefinition(
             name="autonomous_worker",
-            argv=(str(config.python_executable), *python_options, "-m", "app.autonomous_worker"),
+            argv=(str(config.python_executable), *worker_options),
             cwd=config.api_directory,
             enabled=config.worker_enabled,
             required=False,
@@ -591,6 +603,16 @@ class RuntimeSupervisor:
             environment["JARVIS_REMOTE_BROWSER_ENABLED"] = "false"
             environment["JARVIS_REMOTE_OPERATOR_TOKEN"] = ""
             environment["JARVIS_SUPERVISOR_REMOTE_ENABLED"] = "false"
+        if (
+            managed.definition.name == "autonomous_worker"
+            and managed.definition.argv[-1] == "app.operating_worker"
+        ):
+            # Isolated wheel installs consume the already migrated database.
+            environment["JARVIS_AUTO_MIGRATE"] = "false"
+            environment["JARVIS_GITHUB_OBSERVATION_PROFILE_JSON"] = ""
+            environment["JARVIS_GITHUB_OBSERVATION_WATCH_JSON"] = "{}"
+            environment.pop("JARVIS_PROTECTED_ENROLLMENT_ROOT", None)
+            environment.pop("JARVIS_PROTECTED_MAINTENANCE_SHA256", None)
         environment.setdefault("PYTHONUTF8", "1")
         creationflags = 0
         if os.name == "nt":

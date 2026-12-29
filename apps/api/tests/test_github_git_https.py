@@ -339,6 +339,15 @@ async def test_response_cannot_acknowledge_an_unverified_publication(response_ki
         "expired",
         "other_app",
         "during_post",
+        "unconfirmed",
+        "near_expiry",
+        "post_lookup",
+        "held",
+        "lost_mint",
+        "open_api",
+        "open_git",
+        "fence_api",
+        "fence_git",
     ],
 )
 async def test_protected_publisher_installation_session(monkeypatch, fault):
@@ -354,8 +363,9 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         publisher_session,
     )
     from app.github_publication.service import PublicationService
+    from tests.test_routine_merge_authority import fixture_assertion
 
-    pins = PublisherApp(7, 8, 9, 42, "draft-bot")
+    pins = PublisherApp(7, 8, 9, 42, "draft-bot", 123)
     permissions = {
         "contents": "write",
         "pull_requests": "write",
@@ -363,11 +373,18 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         "checks": "read",
         "statuses": "read",
     }
-    events = []
+    events, holds = [], []
     revoked = False
 
+    def begin(installation_id, repository_id, purpose):
+        assert (installation_id, repository_id, purpose) == (8, 123, "publication")
+        if fault == "held":
+            raise RuntimeError("private marker")
+        holds.append("held")
+        return holds.append
+
     def guard():
-        if revoked:
+        if revoked or (fault == "post_lookup" and holds):
             raise DomainError("REVOKED", "Revoked", 403)
 
     def issuer(request):
@@ -388,6 +405,9 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
             )
         if request.method == "POST":
             assert request.url.path == "/app/installations/8/access_tokens"
+            assert holds[-1] == "held"
+            if fault == "lost_mint":
+                raise httpx.ReadError("private diagnostic")
             assert json.loads(request.content) == {
                 "repository_ids": [123],
                 "permissions": {
@@ -402,7 +422,8 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
                 json={
                     "token": "ghs_fixture",
                     "expires_at": (
-                        datetime.now(UTC) + timedelta(minutes=-1 if fault == "expired" else 30)
+                        datetime.now(UTC)
+                        + timedelta(seconds={"expired": -60, "near_expiry": 12}.get(fault, 1800))
                     ).isoformat(),
                     "repositories": [{"id": 99 if fault == "other_repo" else 123}],
                     "permissions": {**permissions, "checks": "write"}
@@ -413,7 +434,7 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         assert request.headers["Authorization"] == "Bearer ghs_fixture"
         if request.method == "DELETE":
             assert request.url.path == "/installation/token"
-            return httpx.Response(204)
+            return httpx.Response(502 if fault == "unconfirmed" else 204)
         assert request.url.path == "/users/draft-bot[bot]"
         return httpx.Response(
             200,
@@ -451,20 +472,81 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         "Client",
         lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(issuer)),
     )
-    monkeypatch.setattr(authority.jwt, "encode", lambda *args, **kwargs: "fixture")
+    signing = fixture_assertion(7, begin_issue=begin)
     factory = PublisherBroker(
         TARGET,
         pins,
-        lambda check: publisher_session(TARGET, pins, lambda: SecretStr("fixture"), guard=check),
+        lambda check: publisher_session(TARGET, pins, signing, guard=check),
     )
     context = publication_pass(factory, guard)
+    if fault in {"open_api", "open_git", "fence_api", "fence_git"}:
+        opened = []
+        delivered = []
+        enter = httpx.AsyncClient.__aenter__
+
+        async def after_open(client):
+            nonlocal revoked
+            result = await enter(client)
+            opened.append(True)
+            if len(opened) == 2 and fault.startswith("open_"):
+                revoked = True
+            return result
+
+        monkeypatch.setattr(httpx.AsyncClient, "__aenter__", after_open)
+
+        class LastFence(Fence):
+            def check(self, operation, digest):
+                nonlocal revoked
+                super().check(operation, digest)
+                if len(opened) == 2 and fault.startswith("fence_"):
+                    revoked = True
+
+        def observe(request):
+            delivered.append(request.url.path)
+            return publish(request)
+
+        with context as broker:
+            push = candidate()
+            fence = LastFence(sha256(push.body).hexdigest())
+            if fault.endswith("_api"):
+                api = GitHubPublisherAPI(
+                    TARGET,
+                    broker,
+                    fence,
+                    publisher_ids=(42,),
+                    transport=httpx.MockTransport(observe),
+                )
+                operation = api.base_head()
+            else:
+                git, _ = service(observe, broker=broker, fence=fence)
+                operation = git.push(push)
+            with pytest.raises(DomainError):
+                await operation
+        assert revoked and len(opened) == 2
+        assert delivered == ["/repos/example/repository"]
+        assert holds == ["held", "revoked"]
+        return
+    if fault in ("lost_mint", "unconfirmed"):
+        with pytest.raises(DomainError) as refused:
+            with context:
+                assert fault == "unconfirmed"
+        assert events == (
+            ["GET", "POST"] if fault == "lost_mint" else ["GET", "POST", "GET", "DELETE"]
+        )
+        assert holds == ["held"]
+        assert refused.value.code == "ROUTINE_APP_REVOCATION_UNCONFIRMED"
+        return
     if fault not in (None, "revoked", "during_post"):
         with pytest.raises(DomainError), context:
             pytest.fail("Invalid installation admitted")
         if "POST" in events:
             assert events[-1] == "DELETE"
+            assert holds == ["held", "revoked"]
+            if fault in {"near_expiry", "expired"}:
+                assert events == ["GET", "POST", "DELETE"]
         else:
-            assert fault in ("all_repos", "other_app")
+            assert fault in ("all_repos", "other_app", "held", "post_lookup")
+            assert holds == (["held", "unsent"] if fault == "post_lookup" else [])
         return
     with context as broker:
 
@@ -506,6 +588,7 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         assert renewed is not broker
         assert renewed.resolve() is not None
     assert events == ["GET", "POST", "GET", "DELETE"] * 2
+    assert holds == ["held", "revoked"] * 2
 
 
 @pytest.mark.parametrize("failure", ["key", "factory"])
@@ -516,18 +599,45 @@ def test_publisher_credential_errors_do_not_leak(failure):
         publication_pass,
         publisher_session,
     )
+    from tests.test_routine_merge_authority import fixture_assertion
 
-    pins = PublisherApp(7, 8, 9, 42, "draft-bot")
+    pins = PublisherApp(7, 8, 9, 42, "draft-bot", 123)
 
     def unavailable(*args):
         raise OSError("private diagnostic")
 
     def factory(guard):
-        return publisher_session(TARGET, pins, unavailable, guard=guard)
+        return publisher_session(
+            TARGET, pins, replace(fixture_assertion(7), issue=unavailable), guard=guard
+        )
 
     broker = PublisherBroker(TARGET, pins, unavailable if failure == "factory" else factory)
     with pytest.raises(DomainError) as error, publication_pass(broker, lambda: None):
         pytest.fail("missing credential admitted")
-    assert error.value.code == "GITHUB_CREDENTIAL_UNAVAILABLE"
+    assert error.value.code == (
+        "GITHUB_CREDENTIAL_UNAVAILABLE" if failure == "factory" else "ROUTINE_APP_TOKEN_REQUIRED"
+    )
     assert "private diagnostic" not in str(error.value)
     assert error.value.__suppress_context__
+
+
+@pytest.mark.parametrize("bad", ["repo", "main", "actions", "boolean"])
+def test_publisher_binds_policy_before_contacting_any_issuer(bad):
+    from app.github_publication.publisher_app import PublisherApp, PublisherBroker
+
+    with pytest.raises(DomainError) as refused:
+        pins = PublisherApp(
+            15368 if bad == "actions" else 7,
+            8,
+            9,
+            42,
+            "draft-bot",
+            True if bad == "boolean" else 123,
+        )
+        target = (
+            replace(TARGET, repository_id=124)
+            if bad == "repo"
+            else replace(TARGET, base_branch="alternate")
+        )
+        PublisherBroker(target, pins, lambda _: pytest.fail("issuer called"))
+    assert refused.value.code == "GITHUB_PUBLISHER_IDENTITY_CHANGED"

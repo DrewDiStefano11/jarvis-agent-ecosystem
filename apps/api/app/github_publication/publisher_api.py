@@ -72,7 +72,6 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
             fail("GITHUB_CREDENTIAL_UNAVAILABLE")
         await self._identity(token)
         await self._publisher(token)
-        self._check(*scope)
         try:
             async with httpx.AsyncClient(
                 base_url="https://api.github.com",
@@ -81,6 +80,7 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
+                self._check(*scope, token=token)
                 async with client.stream(
                     method,
                     f"/repos/{self.target.owner}/{self.target.name}" + suffix,

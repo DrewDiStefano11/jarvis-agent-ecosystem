@@ -83,10 +83,9 @@ class SourceMutationService:
             refuse("SOURCE_MUTATION_PERMISSION_DENIED")
 
     def operator(self, actor, row, session):
-        self.creation.git.operator(actor, row, session)
+        operator_id = self.creation.git.operator(actor, row, session)
         self.permission(actor, row, session)
-        access = getattr(self.app.state, "remote_control_service", None)
-        if access is None or access.access.actor_id != actor.actor_id:
+        if operator_id != actor.actor_id:
             refuse("SOURCE_MUTATION_OPERATOR_REQUIRED")
 
     def plan_in_session(self, actor, record_id, session):
@@ -218,7 +217,27 @@ class SourceMutationService:
             valid = False
         if not valid:
             refuse("SOURCE_MUTATION_APPROVAL_REQUIRED")
-        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
+        sponsor = decision_sponsor(self.app, session, actor, row, event)
+        self.operator(sponsor, row, session)
+        # Verifying the sponsor may have crossed the executor's permission or
+        # lease deadline. A positive reply cannot extend either one.
+        from app.development_agent.native_queue import effect_window
+        from app.operating_sponsor import recheck_control
+        from app.operational_authorization import DECISION_ISSUER
+
+        check = effect_window(
+            self.app, session, actor, row, standing=event.actor == DECISION_ISSUER
+        )
+        self.workspace.authorize(actor, row.task_id, session, write=True)
+        self.permission(actor, row, session)
+        recheck_control(self.app, session, row.id, sponsor)
+        now = datetime.now(UTC)
+        self.repository.leases._require_lease(
+            session, row.task_id, request.worker_id, request.lease_token, now
+        )
+        if now >= expires:
+            refuse("SOURCE_MUTATION_APPROVAL_REQUIRED")
+        check()
         return row, plan, proposal, creation, nonce
 
     def intent(self, stored, plan, session):

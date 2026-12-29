@@ -14,6 +14,16 @@ requires separate operator activation, current independently verified nonbillabl
 account/model evidence, credentials and durable quota checks before dispatch.
 Missing eligible capacity leaves tasks blocked while application management works.
 
+On Windows, the supervised API uses a process-local proactor for both the
+loopback and optional TLS listeners. A queued client that disconnects during
+AcceptEx can otherwise close the listener on CPython 3.12
+([CPython issue 93821](https://github.com/python/cpython/issues/93821)).
+The API releases that pending socket and accepts the next client on WinError 64.
+Shutdown, other socket errors, subprocess handling and the supervisor's
+health probes retain their usual behavior. The adapter uses CPython IOCP
+internals. Run the Windows listener and subprocess tests on each supported
+interpreter update before deploying it.
+
 It does not add a provider router, cloud models, remote access, coding tools, automatic Git updates,
 deployment rollback, a development scheduler, or any other later-roadmap capability.
 

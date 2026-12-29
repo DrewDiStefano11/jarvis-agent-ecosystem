@@ -696,6 +696,38 @@ def test_native_worker_denial_rolls_back_the_entire_new_goal_scope(local):
     )
 
 
+def test_goal_consent_expiring_in_claim_guard_preserves_attempt(local, monkeypatch):
+    from app.db.models import TaskAttemptRow, TaskLeaseRow
+    from app.repositories import task_leases
+
+    app, client, origin = local
+    _, _, _, goal, _ = captured_goal(app, client, origin)
+    leases = app.state.task_leases
+    worker = leases.register_worker("guard-clock", "guard-clock", 15)
+    current = datetime.now(UTC)
+    ran = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+    def guard(session):
+        nonlocal current
+        assert session.in_transaction()
+        ran.append(True)
+        current += timedelta(hours=2)
+
+    task = goal["taskId"]
+    monkeypatch.setattr(task_leases, "datetime", Clock)
+    assert leases.acquire_task(worker.id, task_id=task, commit_guard=guard) is None
+    assert ran == [True]
+    with leases.session_factory() as session:
+        assert session.get(TaskLeaseRow, task) is None
+        assert not session.scalar(select(TaskAttemptRow.id).where(TaskAttemptRow.task_id == task))
+        assert session.get(TaskRow, task).status == "queued"
+
+
 def test_expired_consent_blocks_new_goal_and_old_queued_goal_leasing(local, monkeypatch):
     import app.goal_planning.guards as guards
     import app.goal_planning.service as planning_service

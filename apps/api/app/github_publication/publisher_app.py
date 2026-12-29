@@ -22,19 +22,34 @@ class PublisherApp:
     owner_id: int
     bot_id: int
     slug: str
+    repository_id: int
 
     def __post_init__(self):
         require_identity(
             all(
                 type(i) is int and i > 0
-                for i in (self.app_id, self.installation_id, self.owner_id, self.bot_id)
+                for i in (
+                    self.app_id,
+                    self.installation_id,
+                    self.owner_id,
+                    self.bot_id,
+                    self.repository_id,
+                )
             )
+            and self.app_id != 15368
             and self.bot_id != self.owner_id
             and isinstance(self.slug, str)
             and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,38}", self.slug)
         )
 
     def check(self, target, publisher_ids):
+        from app.github_publication.transport import RepositoryTarget
+
+        require_identity(
+            type(target) is RepositoryTarget
+            and target.repository_id == self.repository_id
+            and target.base_branch == "main"
+        )
         reviewer = target.reviewer_app
         require_identity(
             tuple(publisher_ids) == (self.bot_id,)
@@ -61,9 +76,10 @@ class PublisherSession:
     _grant: object = field(init=False, default=None, repr=False)
 
     def resolve(self):
-        require_guard(self._guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
-        require_identity(self._grant is not None)
-        return self._grant.resolve()
+        from app.routine_merge_authority import InstallationCredential
+
+        require_identity(type(self._grant) is InstallationCredential)
+        return self._grant.publication(self.target, self.pins, self._guard)
 
     def confirm(self, target, publisher_ids, token):
         require_identity(target == self.target and token is self.resolve())
@@ -80,6 +96,7 @@ class PublisherBroker:
 
     def __post_init__(self):
         require_identity(type(self.pins) is PublisherApp and callable(self.open_session))
+        self.pins.check(self.target, (self.pins.bot_id,))
 
 
 @contextmanager
@@ -117,15 +134,7 @@ def publisher_session(target, pins, signing_key, *, guard):
     require_guard(guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
     session = PublisherSession(target, pins, guard)
 
-    def key():
-        try:
-            return signing_key()
-        except Exception:
-            raise DomainError(
-                "GITHUB_CREDENTIAL_UNAVAILABLE", "Publisher signing key unavailable.", 503
-            ) from None
-
-    with installation_credential(target, pins, key, publisher_guard=guard) as grant:
+    with installation_credential(target, pins, signing_key, guard=guard) as grant:
         object.__setattr__(session, "_grant", grant)
         try:
             session.resolve()

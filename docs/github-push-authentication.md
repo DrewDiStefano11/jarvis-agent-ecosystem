@@ -19,7 +19,8 @@ approved App publisher use a dedicated protected launcher with the following
 configuration. Leave the supervisor, API and integrator without the publisher key.
 
 1. Enroll an independent selected-repository App. Pin its App, installation,
-   owner, slug and bot identifiers in `PublisherApp`. Require only contents and
+   owner, slug, bot and numeric repository identifiers in `PublisherApp`.
+   Require only contents and
    pull request write, checks and commit statuses read, and implicit metadata
    read. GitHub's [installation token procedure](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
    describes the repository and permission restrictions.
@@ -27,19 +28,30 @@ configuration. Leave the supervisor, API and integrator without the publisher ke
    and server denial of publisher updates to protected destinations. Recheck
    this enrollment, live stop and revocation alongside the supplied operation
    guard. Refuse minting if any check is unavailable.
-3. In the trusted launcher construct `PublisherBroker(target, pins, open_session)`.
-   The factory takes the operation guard and returns
-   `publisher_session(target, pins, signing_key, guard=combined_guard)`.
-   The synchronous combined guard calls both checks and raises on failure.
-   Supply the broker via `InstalledWorker.publisher_session` and exactly the
-   pinned bot ID in `publisher_ids`. Independent policy readers configure
-   `publisher_app=pins` without credentials. Recompute and approve the new
-   publication digest before admitting work.
-4. Each authorized pass mints a fresh repository-scoped token, verifies the
-   installation and bot, and attempts token revocation on exit. Expiry remains
-   the backstop if deletion is uncertain. Reconcile interrupted effects against
-   durable intent. Verify two consecutive passes and negative cases on the
-   protected canary before enrollment. No real App was provisioned here.
+3. Construct `PublisherBroker(target, pins, open_session)` in the protected
+   publisher process. The factory accepts the live operation guard. Return
+   `publisher_session(target, pins, provider, guard=combined_guard)`. Use
+   the publisher's `AppAssertionProvider` and exclusive durable issuer hold
+   described in [routine operation](routine-operation.md#scoped-check-issuance).
+   Require the `publication` purpose. The combined synchronous guard must
+   enforce the operation and enrollment checks before issuance, after each
+   wait and before a write.
+4. Enroll only the pinned bot ID in `publisher_ids`. Independent policy
+   readers supply `publisher_app=pins` without credentials. Recompute and
+   approve the publication digest before admitting work. Keep the publisher
+   broker, integration authority and signing functions out of the ordinary
+   worker, API, prompts and supervisor. The local validation-only launcher
+   refuses draft publication. The `InstalledWorker.publisher_session` hook
+   alone does not constitute a separate installed publisher or authorize
+   resuming a paused task.
+5. Each authorized pass obtains a new installation credential restricted to
+   the pinned repository. The issuer verifies the installation, exact scopes,
+   remaining lifetime and bot. Successful revocation requires HTTP 204.
+   Leave the persistent hold in place if issuance or deletion is uncertain.
+   Reconcile interrupted effects against durable intent and GitHub readback.
+   Verify consecutive passes, attribution, denial, restart and revocation on
+   the protected canary before enabling the role. Intercepted tests establish
+   none of these live properties.
 
 An RPC checks the live fence before credential access, before network operations,
 during response consumption, every 200 milliseconds while waiting, and before

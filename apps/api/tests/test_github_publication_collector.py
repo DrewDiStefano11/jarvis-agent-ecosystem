@@ -90,7 +90,8 @@ def client(
         elif "/rules/branches/" in path:
             payload = rules or []
         elif path.endswith("/check-runs"):
-            payload = dict(check_runs=checks if checks is not None else [CHECK])
+            entries = checks if checks is not None else [CHECK]
+            payload = dict(check_runs=entries, total_count=len(entries))
         elif path.endswith("/statuses"):
             payload = statuses or []
         elif path.endswith("/reviews"):

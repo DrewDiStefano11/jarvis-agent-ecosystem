@@ -39,7 +39,11 @@ from app.coordination.service import CoordinatorService
 from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.transitions import InvalidTransitionError, validate_transition
-from app.db.session import create_database_engine, create_session_factory
+from app.db.session import (
+    create_database_engine,
+    create_installed_database_engine,
+    create_session_factory,
+)
 from app.development_agent.coordination import development_capacity_status
 from app.development_agent.router import operator_router as development_operator_router
 from app.development_agent.router import router as development_review_router
@@ -335,14 +339,31 @@ def create_app(
     *,
     recover_interrupted_workflow: bool = True,
     protected_settings: Settings | None = None,
+    installed_worker_database: Path | None = None,
+    receipt_verification_only: bool = False,
     provider_runtime_controls: ProviderRuntimeControls | None = None,
 ) -> FastAPI:
     from app.provider_configuration.runtime import ProviderConfigurationSnapshot
 
+    if receipt_verification_only and protected_settings is None:
+        raise ValueError("The verifier requires protected settings.")
+    if installed_worker_database is not None:
+        if (
+            recover_interrupted_workflow
+            or protected_settings is not None
+            or provider_runtime_controls is not None
+            or database_url is not None
+            or not installed_worker_database.is_absolute()
+        ):
+            raise ValueError("An installed worker requires its existing isolated runtime.")
+        database_url = f"sqlite:///{installed_worker_database.as_uri()}?mode=rw&uri=true"
     if protected_settings is None:
         controls = provider_runtime_controls or ProviderRuntimeControls()
         settings = bootstrap_settings(database_url)
-        settings.ensure_runtime_directory()
+        if installed_worker_database is None:
+            settings.ensure_runtime_directory()
+        elif settings.auto_migrate:
+            raise ValueError("An installed worker cannot migrate the database.")
     else:
         if (
             database_url is not None
@@ -364,7 +385,12 @@ def create_app(
         )
     if settings.auto_migrate:
         _upgrade_database(settings)
-    engine = create_database_engine(settings.database_url, settings.sql_echo)
+    if installed_worker_database is not None or receipt_verification_only:
+        engine = create_installed_database_engine(
+            settings.database_url, DATABASE_REVISION, verification_only=receipt_verification_only
+        )
+    else:
+        engine = create_database_engine(settings.database_url, settings.sql_echo)
     session_factory = create_session_factory(engine)
     provider_configuration = ProviderConfigurationSnapshot(session_factory, settings)
     settings = provider_configuration.settings(settings, controls)
@@ -372,7 +398,7 @@ def create_app(
         session_factory,
         settings.idempotency_lease_seconds,
         settings.outbox_max_attempts,
-        require_initialized=protected_settings is not None,
+        require_initialized=protected_settings is not None or installed_worker_database is not None,
     )
     task_leases = TaskLeaseRepository(
         repository, session_factory, settings.task_lease_seconds, goal_settings=settings
@@ -423,7 +449,9 @@ def create_app(
     app.state.simulator = simulator
     app.state.context_assembler = context_assembler
     app.state.settings = settings
-    app.state.protected_maintenance_only = protected_settings is not None
+    app.state.protected_maintenance_only = (
+        protected_settings is not None or installed_worker_database is not None
+    )
     from app.services.host_resources import HostResourceProbe
 
     app.state.host_resources = HostResourceProbe(settings.data_directory)

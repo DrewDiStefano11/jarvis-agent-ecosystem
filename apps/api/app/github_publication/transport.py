@@ -87,7 +87,19 @@ class GitHubRetry(DomainError):
 
 
 class GitHubReader:
-    def __init__(self, target: RepositoryTarget, broker: CredentialBroker, *, transport=None):
+    def __init__(
+        self,
+        target: RepositoryTarget,
+        broker: CredentialBroker,
+        *,
+        transport=None,
+        rule_observer=None,
+    ):
+        from app.github_publication.rule_observation import ProtectedRuleObserver
+
+        if rule_observer is not None and type(rule_observer) is not ProtectedRuleObserver:
+            raise DomainError("ROUTINE_DESTINATION_UNVERIFIED", "Invalid rule observer.", 409)
+        self._rule_observer = rule_observer
         self.target = target
         self._broker = broker
         # No inherited proxy, netrc, environment credentials, cookies or redirects.
@@ -104,6 +116,10 @@ class GitHubReader:
         self._client.close()
 
     def _get(self, suffix, *, params=None):
+        if self._rule_observer is not None and suffix.startswith("/rulesets/rule-suites/"):
+            if params is not None:
+                raise DomainError("GITHUB_RULESET_INVALID", "Invalid rule suite request.")
+            return self._rule_observer.suite(self.target, suffix)
         return self._request("GET", self._prefix + suffix, params=params)
 
     def _request(
@@ -123,7 +139,11 @@ class GitHubReader:
                 "GITHUB_CREDENTIAL_UNAVAILABLE", "Operator credential unavailable.", 503
             ) from None
         if before_send is not None:
+            from app.routine_merge_authority import InstallationCredential
+
             require_guard(before_send, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+            if type(self._broker) is InstallationCredential:
+                self._broker.require_open(token)
         try:
             with self._client.stream(
                 method,
@@ -267,6 +287,8 @@ class GitHubReader:
 
     def _pages(self, suffix, key=None, params=None):
         entries = []
+        total = None
+        seen = set()
         for page in range(1, 22):
             payload = self._get(suffix, params={**(params or {}), "per_page": 100, "page": page})
             values = (
@@ -278,12 +300,32 @@ class GitHubReader:
             )
             if not isinstance(values, list) or len(values) > 100:
                 raise DomainError("GITHUB_RESPONSE_INVALID", "Invalid GitHub collection.", 502)
+            if key == "check_runs":
+                count = payload.get("total_count")
+                if (
+                    type(count) is not int
+                    or not 0 <= count <= 2048
+                    or (total is not None and total != count)
+                    or len(values) != min(100, count - len(entries))
+                ):
+                    raise DomainError(
+                        "GITHUB_RESPONSE_INVALID", "Incomplete GitHub check history.", 502
+                    )
+                total = count
+            if key == "check_runs" or suffix.endswith("/reviews"):
+                for row in values:
+                    identifier = row.get("id") if isinstance(row, dict) else None
+                    if type(identifier) is not int or identifier <= 0 or identifier in seen:
+                        raise DomainError(
+                            "GITHUB_RESPONSE_INVALID", "Ambiguous GitHub evidence.", 502
+                        )
+                    seen.add(identifier)
             entries.extend(values)
             if len(entries) > 2048:
                 raise DomainError(
                     "GITHUB_EVIDENCE_LIMIT", "GitHub evidence exceeded its bound.", 502
                 )
-            if len(values) < 100:
+            if len(values) < 100 or len(entries) == total:
                 return entries
         raise DomainError("GITHUB_EVIDENCE_LIMIT", "GitHub pagination exceeded its bound.", 502)
 
@@ -293,24 +335,75 @@ class GitHubReader:
     def ruleset(self, identifier):
         if type(identifier) is not int or identifier <= 0:
             raise DomainError("GITHUB_RULESET_INVALID", "Invalid repository ruleset.")
-        return self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
+        raw = self._get(f"/rulesets/{identifier}", params={"includes_parents": "true"})
+        if self._rule_observer is None:
+            return raw
+        return self._rule_observer.ruleset(self.target, identifier, raw)
 
     def publish_integration_check(self, prepare, expected_app_id):
-        """Independent check host only. Rebuild the check after resolving credentials."""
         from app.routine_merge_authority import GOVERNANCE_CHECK
 
-        payload = prepare()
-        if (
-            payload["name"] != GOVERNANCE_CHECK
-            or payload["status"] != "completed"
-            or payload["conclusion"] != "success"
-        ):
+        return self._publish_protected_check(prepare, expected_app_id, GOVERNANCE_CHECK)
+
+    def publish_independent_review_check(self, prepare, expected_app_id):
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        return self._publish_protected_check(prepare, expected_app_id, REVIEW_CHECK)
+
+    def _check_issuer(self, app_id, name):
+        from app.routine_merge_authority import InstallationCredential
+
+        if type(self._broker) is not InstallationCredential:
             raise DomainError(
-                "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid integration check.", 409
+                "ROUTINE_APP_INSTALLATION_CHANGED",
+                "A protected check installation is required.",
+                409,
             )
+        self._broker.require_check(self.target, app_id, name)
+
+    def _publish_protected_check(self, prepare, expected_app_id, check_name):
+        """Bind the producer to the decision before either write preparation."""
+        from app.routine_merge_authority import PreparedCheck
+
+        def decision(*, original=None):
+            self._check_issuer(expected_app_id, check_name)
+            value = prepare()
+            if (
+                type(value) is not PreparedCheck
+                or value.target != self.target
+                or type(value.app_id) is not int
+                or value.app_id != expected_app_id
+                or value["name"] != check_name
+                or value["status"] != "completed"
+                or value["conclusion"] != "success"
+            ):
+                raise DomainError(
+                    "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check binding.", 409
+                )
+            self._check_issuer(expected_app_id, check_name)
+            # Refresh the exact remote decision after the last issuer
+            # lookup. Finish local revocation reads before checking clocks.
+            if original is not None:
+                # Do not start new evidence reads on a lapsed decision.
+                require_guard(original.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+                require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+                require_guard(value.evidence, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            require_guard(value.authority, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            if original is not None:
+                # The last remote evidence and local authority reads may
+                # outlive the App enrollment. This synchronous issuer veto
+                # must be local and bounded. Only clock checks follow it.
+                self._check_issuer(expected_app_id, check_name)
+            require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            return value
+
+        payload = decision()
 
         def before_send():
-            if prepare() != payload:
+            require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            final = decision(original=payload)
+            require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            if final.binding != payload.binding or dict(final) != dict(payload):
                 raise DomainError(
                     "ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409
                 )
@@ -318,7 +411,7 @@ class GitHubReader:
         result = self._request(
             "POST",
             self._prefix + "/check-runs",
-            body=payload,
+            body=dict(payload),
             before_send=before_send,
             expected_status=201,
         )
@@ -331,24 +424,83 @@ class GitHubReader:
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
         return result["id"]
 
-    def invalidate_integration_check(self, identifier, expected_app_id, before_send):
+    def invalidate_integration_check(self, identifier, expected_app_id, before_send, *, expected):
         from app.routine_merge_authority import GOVERNANCE_CHECK
 
-        if type(identifier) is not int or identifier <= 0:
-            raise DomainError("ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check ID.", 409)
+        self._invalidate_protected_check(
+            identifier, expected_app_id, before_send, GOVERNANCE_CHECK, expected
+        )
+
+    def invalidate_independent_review_check(
+        self, identifier, expected_app_id, before_send, *, expected
+    ):
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        self._invalidate_protected_check(
+            identifier, expected_app_id, before_send, REVIEW_CHECK, expected
+        )
+
+    def _invalidate_protected_check(
+        self, identifier, expected_app_id, before_send, check_name, expected
+    ):
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        try:
+            binding = {key: expected[key] for key in ("head_sha", "external_id")}
+            if (
+                type(identifier) is not int
+                or identifier <= 0
+                or not re.fullmatch(r"[0-9a-f]{40}", binding["head_sha"])
+                or not re.fullmatch(r"[0-9a-f]{64}", binding["external_id"])
+            ):
+                raise ValueError
+        except (TypeError, KeyError, ValueError):
+            raise DomainError(
+                "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check binding.", 409
+            ) from None
         path = f"/check-runs/{identifier}"
-        check = self._get(path)
-        if (
-            check.get("name") != GOVERNANCE_CHECK
-            or check.get("app", {}).get("id") != expected_app_id
-        ):
-            raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
+
+        def confirm(*, withdrawn=False):
+            check = self._get(path)
+            if (
+                type(check.get("id")) is not int
+                or check["id"] != identifier
+                or check.get("name") != check_name
+                or not isinstance(check.get("app"), dict)
+                or type(check["app"].get("id")) is not int
+                or check["app"]["id"] != expected_app_id
+                or any(check.get(key) != value for key, value in binding.items())
+                or (
+                    withdrawn
+                    and (check.get("status") != "completed" or check.get("conclusion") != "failure")
+                )
+            ):
+                code = (
+                    "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+                    if withdrawn and check_name == REVIEW_CHECK
+                    else "ROUTINE_GOVERNANCE_CHECK_CHANGED"
+                )
+                raise DomainError(code, "Protected check readback changed.", 409)
+
+        self._check_issuer(expected_app_id, check_name)
+        confirm()
+
+        def authorized():
+            self._check_issuer(expected_app_id, check_name)
+            require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            self._check_issuer(expected_app_id, check_name)
+            # Re-read the reason for withdrawal after the issuer lookup.
+            # Recheck local enrollment after any resulting remote waits.
+            require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            self._check_issuer(expected_app_id, check_name)
+
         self._request(
             "PATCH",
             self._prefix + path,
             body={"status": "completed", "conclusion": "failure"},
-            before_send=lambda: require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED"),
+            before_send=authorized,
         )
+        confirm(withdrawn=True)
 
     def review_threads(self, number):
         if type(number) is not int or number <= 0:
@@ -417,10 +569,11 @@ class GitHubReader:
                 ) from None
         raise DomainError("GITHUB_EVIDENCE_LIMIT", "GitHub pagination exceeded its bound.", 502)
 
-    def checks(self, sha):
+    def checks(self, sha, *, include_history=False):
         if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
             raise DomainError("GITHUB_HEAD_INVALID", "Invalid commit SHA.")
-        return self._pages(f"/commits/{sha}/check-runs", "check_runs", {"filter": "latest"})
+        check_filter = "all" if include_history else "latest"
+        return self._pages(f"/commits/{sha}/check-runs", "check_runs", {"filter": check_filter})
 
     def statuses(self, sha):
         if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):

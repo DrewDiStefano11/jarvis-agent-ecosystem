@@ -2883,3 +2883,95 @@ def test_source_mutation_published_recovery_foreign_stage_never_records_completi
         for item in service.runtime.checkpoints_authorized(refused.plan.runtime_run_id, actor)
         if item.state_reference.startswith("source-mutation:")
     )
+
+
+@pytest.mark.parametrize(
+    ("fixture", "code"),
+    [
+        ("git_workspace", "SELF_BUILD_GIT_PERMISSION_DENIED"),
+        ("creation", "SELF_BUILD_CREATION_PERMISSION_DENIED"),
+    ],
+)
+def test_executor_denial_during_sponsor_check_prevents_native_work(
+    request, fixture, code, monkeypatch
+):
+    from datetime import UTC
+
+    from app.identity import service as identity
+
+    app, actor, _, service, target, body, *rest = request.getfixturevalue(fixture)
+    workspace_id = target.workspace_id if fixture == "git_workspace" else target
+    blocked = datetime.now(UTC) + timedelta(hours=1)
+    app.state.identity_service.assign_permission(
+        actor.actor_id, AssignPermissionRequest(effect="deny", starts_at=blocked, **rest[-1])
+    )
+    operator = service.operator
+    checked = []
+
+    def delayed(*args):
+        result = operator(*args)
+        checked.append(True)
+        monkeypatch.setattr(identity, "now", lambda: blocked)
+        return result
+
+    monkeypatch.setattr(service, "operator", delayed)
+    with service.repository.leases._write() as session:
+        with pytest.raises(DomainError) as denied:
+            service.fence(actor, workspace_id, body, session)
+        assert checked and denied.value.code == code
+        assert session.get(DevelopmentWorkspaceRow, workspace_id).creation_json is None
+
+
+@pytest.mark.parametrize("fault", ["permission", "cancelled"])
+def test_executor_edit_denied_during_last_sponsor_check_never_renames(editing, monkeypatch, fault):
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+    from datetime import UTC
+    from threading import Event
+    from types import SimpleNamespace
+
+    from app.identity import service as identity
+    from app.source_mutation import driver
+
+    app, actor, _, service, request, target, scope = editing
+    blocked = datetime.now(UTC) + timedelta(hours=1)
+    app.state.identity_service.assign_permission(
+        actor.actor_id, AssignPermissionRequest(effect="deny", starts_at=blocked, **scope)
+    )
+    stopped = Event()
+    executor = SimpleNamespace(_native_stop=ContextVar("native_stop", default=stopped))
+    monkeypatch.setattr(app.state, "development_executor", executor, raising=False)
+    stage = driver.staging_file
+    operator = service.operator
+    staged = False
+    checked = []
+
+    @contextmanager
+    def after_stage(*args, **kwargs):
+        nonlocal staged
+        with stage(*args, **kwargs) as opened:
+            yield opened
+        staged = True
+
+    def slow_operator(*args):
+        operator(*args)
+        if staged:
+            checked.append(True)
+            if fault == "cancelled":
+                stopped.set()
+            else:
+                monkeypatch.setattr(identity, "now", lambda: blocked)
+
+    monkeypatch.setattr(driver, "staging_file", after_stage)
+    monkeypatch.setattr(service, "operator", slow_operator)
+    monkeypatch.setattr(
+        driver, "rename_pinned", lambda *args: pytest.fail("rename after executor denial")
+    )
+    with pytest.raises(DomainError) as error:
+        service.apply(actor, request)
+    assert checked and error.value.code == (
+        "SOURCE_MUTATION_PERMISSION_DENIED"
+        if fault == "permission"
+        else "DEVELOPMENT_AUTHORITY_LOST"
+    )
+    assert (target / "source.py").read_bytes() == b"value = 1\n"
