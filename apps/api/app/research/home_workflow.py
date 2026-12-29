@@ -16,7 +16,7 @@ from app.model_providers.contracts import (
     ModelMessage,
     ModelOutputSchema,
 )
-from app.model_providers.errors import ModelProviderError
+from app.model_providers.errors import ModelProviderError, ProviderExecutionDisabledError
 from app.model_providers.http import is_loopback_endpoint
 from app.model_providers.ollama import OllamaProvider
 from app.model_providers.router import ModelRouter, RoutingRequirements
@@ -194,7 +194,18 @@ async def answer(
         prefer_no_reasoning=True,
     )
 
-    async def before_dispatch(_provider, _model):
+    async def before_dispatch(selected_provider, selected_model):
+        _check(authorize, scope)
+        # A loopback Ollama server can list cloud-backed aliases. Reuse its
+        # verified local catalog check immediately before sending the evidence.
+        if (
+            selected_provider != provider.name
+            or selected_model != provider.default_model
+            or not await provider.local_model_digest(selected_model)
+        ):
+            raise ProviderExecutionDisabledError(
+                "Research requires a verified installed local model."
+            )
         _check(authorize, scope)
 
     try:

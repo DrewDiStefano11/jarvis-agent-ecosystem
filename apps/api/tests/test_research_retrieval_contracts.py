@@ -387,10 +387,18 @@ async def test_page_rejects_invalid_result_binding_before_effects():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_reply", ['{"passages":[1]}', '{"passages":[42]}', '{"passages":[]}']
+    ("model_reply", "remote_metadata"),
+    [
+        ('{"passages":[1]}', {}),
+        ('{"passages":[42]}', {}),
+        ('{"passages":[]}', {}),
+        ('{"passages":[1]}', {"remote_model": "cloud-alias"}),
+        ('{"passages":[1]}', {"remote_host": "https://example.org"}),
+    ],
 )
 async def test_home_research_reports_partial_retrieval_and_only_cites_real_local_passages(
     model_reply,
+    remote_metadata,
 ):
     import json
 
@@ -433,7 +441,10 @@ async def test_home_research_reports_partial_retrieval_and_only_cites_real_local
     def fixture(request):
         assert request.url.host == "127.0.0.1"
         if request.url.path == "/api/tags":
-            return httpx.Response(200, json={"models": [{"name": "fixture:local"}]})
+            return httpx.Response(
+                200,
+                json={"models": [{"name": "fixture:local", "digest": "a" * 64, **remote_metadata}]},
+            )
         assert request.url.path == "/api/chat"
         payload = json.loads(request.content)
         seen.append(payload)
@@ -481,8 +492,12 @@ async def test_home_research_reports_partial_retrieval_and_only_cites_real_local
             router=router,
             local_provider=local.name,
         )
-    assert len(seen) == 1
     assert [source.status for source in result.sources] == ["retrieved", "unavailable"]
+    if remote_metadata:
+        assert not seen
+        assert result.status == "local_model_unavailable" and not result.citations
+        return
+    assert len(seen) == 1
     if model_reply == '{"passages":[1]}':
         assert result.status == "answered"
         assert result.citations[0].finalUrl == "https://example.com/a"

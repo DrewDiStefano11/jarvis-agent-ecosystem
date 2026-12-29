@@ -14,7 +14,7 @@ GitHub repository research.
 | --- | --- |
 | Discovery | An approved explicit public query is passed to the existing search adapter and budget. Normalized leads remain untrusted. Discovery does not open links or grant retrieval authority. |
 | Retrieval | An independently approved selection binds up to three exact URLs and request identities to one native task and run. Each source is checked against its actual receipt and bytes. A bounded access failure can leave the result partial. Scope, policy and authority errors stop the operation. |
-| Local answer | The existing router is constrained to a named loopback Ollama provider, one model request and no fallback. The model sees the explicit question and a bounded set of untrusted passages. It selects indexes, and the server renders the corresponding literal excerpts, URL, retrieval time, passage number and digest. Invalid selections and absent evidence never become factual answers. |
+| Local answer | The existing router verifies the named loopback Ollama model is installed locally immediately before dispatch and allows one model request without fallback. The model sees the explicit question and a bounded set of untrusted passages. It selects indexes, and the server renders the corresponding literal excerpts, URL, retrieval time, passage number and digest. Invalid selections and absent evidence never become factual answers. |
 | Library handoff | The reviewable projection includes retrieval status and cited source excerpts. It uses the existing planning result format with operator review required. Only the normal native result review can accept it into Library. The workflow has no independent save or acceptance action. |
 
 There is no production dispatch binding in this branch. The workflow callbacks
