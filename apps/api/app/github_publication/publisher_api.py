@@ -253,6 +253,7 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                     break
             else:
                 fail("GITHUB_EVIDENCE_LIMIT", 502)
+            number = None
             if matches:
                 value = matches[0]
                 number = self._verified_pr(value, branch, head, marker)
@@ -262,12 +263,20 @@ class GitHubPublisherAPI(GitHubPushHTTPS):
                     )
             else:
                 value = await self._api("POST", "/pulls", body=metadata)
-            self._verified_pr(value, branch, head, marker)
+            written = self._verified_pr(value, branch, head, marker)
+            if number is not None and (
+                written != number or value["user"]["id"] != matches[0]["user"]["id"]
+            ):
+                fail("GITHUB_PR_RECONCILIATION_CONFLICT", 409)
             # The acknowledgement is a fresh independent exact-head read, not
             # merely a potentially stale write response.
-            verified = await self._api("GET", f"/pulls/{value['number']}")
-            self._verified_pr(verified, branch, head, marker)
-            if verified.get("title") != title or verified["body"] != approved_body:
+            verified = await self._api("GET", f"/pulls/{written}")
+            if (
+                self._verified_pr(verified, branch, head, marker) != written
+                or verified["user"]["id"] != value["user"]["id"]
+                or verified.get("title") != title
+                or verified["body"] != approved_body
+            ):
                 fail("GITHUB_PR_RECONCILIATION_CONFLICT", 409)
             return verified
 

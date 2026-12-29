@@ -189,3 +189,32 @@ async def test_private_api_cannot_write_arbitrary_paths_or_merge():
             )
         assert error.value.code == "GITHUB_PUBLICATION_EFFECT_SCOPE_INVALID"
     assert provider.posts == provider.patches == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["post_readback", "patch_response", "patch_readback"])
+async def test_exact_receipt_requires_same_pull_request_at_each_step(where):
+    provider = Provider()
+    if where.startswith("patch"):
+        await ensure(client(provider), title="Old title")
+
+    def drift(request):
+        response = provider(request)
+        if (
+            where == "patch_response"
+            and request.method == "PATCH"
+            or where.endswith("readback")
+            and request.method == "GET"
+            and request.url.path.endswith("/pulls/7")
+        ):
+            return httpx.Response(
+                200,
+                json=response.json()
+                | {"number": 8, "html_url": "https://github.com/example/repository/pull/8"},
+            )
+        return response
+
+    with pytest.raises(DomainError) as error:
+        await ensure(client(drift))
+    assert error.value.code == "GITHUB_PR_RECONCILIATION_CONFLICT"
+    assert provider.posts == 1 and provider.patches == int(where.startswith("patch"))

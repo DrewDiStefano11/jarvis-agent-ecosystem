@@ -341,6 +341,7 @@ async def test_response_cannot_acknowledge_an_unverified_publication(response_ki
         "during_post",
         "unconfirmed",
         "swallowed_revoke",
+        "borrowed_session",
         "near_expiry",
         "post_lookup",
         "held",
@@ -475,6 +476,17 @@ async def test_protected_publisher_installation_session(monkeypatch, fault):
         pins,
         lambda check: publisher_session(TARGET, pins, signing, guard=check),
     )
+    if fault == "borrowed_session":
+        from contextlib import nullcontext
+
+        with publication_pass(factory, guard) as active:
+            borrowed = PublisherBroker(TARGET, pins, lambda _: nullcontext(active))
+            with pytest.raises(DomainError), publication_pass(borrowed, guard):
+                pytest.fail("a session from another live pass reached publication")
+            assert active.resolve() is not None
+        assert events == ["GET", "POST", "GET", "DELETE"]
+        assert holds == ["held", "revoked"]
+        return
     if fault == "swallowed_revoke":
         from contextlib import contextmanager
 

@@ -2,10 +2,15 @@
 
 import re
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from app.core.errors import DomainError
 from app.github_publication.validation_consumer import require_guard
+
+# A composite guard may wrap the caller's guard. Bind issuance to this
+# particular synchronous factory entry independently of that callable.
+_opening_pass = ContextVar("publisher_opening_pass", default=None)
 
 
 def require_identity(condition):
@@ -74,6 +79,7 @@ class PublisherSession:
     pins: PublisherApp
     _guard: object = field(repr=False)
     _grant: object = field(init=False, default=None, repr=False)
+    _opening: object = field(init=False, default=None, repr=False)
     _settled: bool = field(init=False, default=False, repr=False)
 
     def resolve(self):
@@ -108,6 +114,8 @@ def publication_pass(broker, guard):
         return
     require_guard(guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
     with ExitStack() as stack:
+        opening = object()
+        previous = _opening_pass.set(opening)
         try:
             session = stack.enter_context(broker.open_session(guard))
         except DomainError:
@@ -116,8 +124,11 @@ def publication_pass(broker, guard):
             raise DomainError(
                 "GITHUB_CREDENTIAL_UNAVAILABLE", "Publisher session unavailable.", 503
             ) from None
+        finally:
+            _opening_pass.reset(previous)
         require_identity(
             type(session) is PublisherSession
+            and session._opening is opening
             and session.target == broker.target
             and session.pins == broker.pins
         )
@@ -142,7 +153,10 @@ def publisher_session(target, pins, signing_key, *, guard):
     require_identity(type(target) is RepositoryTarget and type(pins) is PublisherApp)
     pins.check(target, (pins.bot_id,))
     require_guard(guard, "GITHUB_PUBLICATION_PROFILE_CHANGED")
+    opening = _opening_pass.get()
+    require_identity(opening is not None)
     session = PublisherSession(target, pins, guard)
+    object.__setattr__(session, "_opening", opening)
 
     with installation_credential(target, pins, signing_key, guard=guard) as grant:
         object.__setattr__(session, "_grant", grant)
