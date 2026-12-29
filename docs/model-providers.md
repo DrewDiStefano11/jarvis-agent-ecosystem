@@ -160,7 +160,8 @@ Eligibility is evaluated deterministically:
    capability assignment, the configured provider default, and the adapter default;
 4. require current nonbillable eligibility for that exact model for Campaign D
    hosted providers before health-checking survivors;
-5. check exact model availability for every survivor; and
+5. check exact model availability for every survivor, reusing the same routing pass's
+   loopback Ollama health observation when it covers the exact default model; and
 6. prefer local survivors when requested and no provider was explicitly selected.
 
 Unknown availability remains eligible for legacy adapters because not all compatible services enumerate models.
@@ -176,8 +177,17 @@ chat, preserve explicit model pins, and keep their existing request budgets and
 dispatch fences. A configured model that fails verification or availability checks
 does not silently switch to another model on the provider.
 
-Successful routing metadata contains only selected provider/model, locality, fallback count,
-attempted provider names, and normalized failure categories. It contains no prompt or output.
+Successful router responses record the provider, response model, routed model, locality,
+fallback count, attempted providers and normalized failure categories. The
+`model_selection_source` identifies which precedence rule chose the routed model. The
+possible values are `preferred_model`, `request_model`, `stage_assignment`,
+`capability_assignment`, `default_assignment`, and `provider_default`. The router emits
+the explanation from its own routing state without copying prompt or response content.
+
+Installed qualification ranking reads one fresh Ollama catalog per provider and compares
+all eligible pinned profiles against that snapshot. Missing, duplicate, remote-backed and
+invalid entries cannot establish a local digest. Dispatch re-reads the exact selected model
+and checks the current pin and qualification.
 
 ## Budgets and pricing
 

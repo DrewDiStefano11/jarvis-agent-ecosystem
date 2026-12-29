@@ -221,7 +221,7 @@ async def ranked_installed_profiles(settings, pins, role, providers):
         if type(provider) is OllamaProvider and provider.is_local
     }
 
-    by_model = {}
+    by_provider = {}
     for profile_hash in sorted(pins):
         try:
             profile = _load_profile(settings, profile_hash, role, planner_unavailable)
@@ -230,28 +230,31 @@ async def ranked_installed_profiles(settings, pins, role, providers):
         if profile.model.casefold().endswith(("-cloud", ":cloud")):
             continue
         if profile.provider in installed:
-            by_model.setdefault((profile.provider, profile.model), []).append(
-                (profile_hash, profile)
-            )
+            models = by_provider.setdefault(profile.provider, {})
+            models.setdefault(profile.model, []).append((profile_hash, profile))
 
-    async def check(provider_name, model, entries):
+    async def check(provider_name, models):
         try:
             async with asyncio.timeout(5):
-                manifest = await installed[provider_name].local_model_digest(model)
+                manifests = await installed[provider_name].local_model_digests(set(models))
         except TimeoutError:
-            return None
-        matching = (entry for entry in entries if entry[1].run["local_model_digest"] == manifest)
-        return min(matching, key=lambda entry: _measurements(entry[1], role), default=None)
+            return {}
+        available = {}
+        for model, entries in models.items():
+            matching = (
+                entry
+                for entry in entries
+                if entry[1].run["local_model_digest"] == manifests.get(model)
+            )
+            best = min(matching, key=lambda entry: _measurements(entry[1], role), default=None)
+            if best is not None:
+                available[(provider_name, model)] = best
+        return available
 
     examined = await asyncio.gather(
-        *(check(provider, model, entries) for (provider, model), entries in by_model.items())
+        *(check(provider, models) for provider, models in by_provider.items())
     )
-    available = {}
-    for entry in examined:
-        if entry is None:
-            continue
-        _, profile = entry
-        available[(profile.provider, profile.model)] = entry
+    available = {key: entry for matches in examined for key, entry in matches.items()}
     ranked = candidates_for_role(role, tuple(profile for _, profile in available.values()))
     ordered = (available[(item.provider, item.model)] for item in ranked)
     return tuple(sorted(ordered, key=lambda entry: _measurements(entry[1], role)))

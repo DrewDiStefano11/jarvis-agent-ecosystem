@@ -966,11 +966,10 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
     c.authorization.runtime_installation = (c.trust, lambda: None)
     manifest = "c" * 64
 
-    async def installed(provider, model):
-        assert model == "coding-model"
-        return manifest
+    async def installed_catalog(provider):
+        return {"models": [{"name": "coding-model", "digest": manifest}]}
 
-    monkeypatch.setattr(OllamaProvider, "local_model_digest", installed)
+    monkeypatch.setattr(OllamaProvider, "_model_catalog", installed_catalog)
     settings = state.settings
     settings.autonomous_worker_actor_id = c.worker.actor_id
     settings.autonomous_worker_enabled = True
@@ -1080,10 +1079,10 @@ def test_reviewed_child_start_requires_explicit_scope_and_keeps_original_attempt
         session.get(SystemStateRow, 1).emergency_stop = True
     with monkeypatch.context() as stopped:
 
-        async def unexpected_digest(*args):
+        async def unexpected_catalog(*args):
             pytest.fail("a stopped worker must not poll the model registry")
 
-        stopped.setattr(OllamaProvider, "local_model_digest", unexpected_digest)
+        stopped.setattr(OllamaProvider, "_model_catalog", unexpected_catalog)
         assert run() is None
     with state.task_leases._write() as session:
         session.get(SystemStateRow, 1).emergency_stop = False

@@ -1881,7 +1881,7 @@ async def test_planner_pool_falls_through_before_queue_and_pins_the_selected_mod
         if unavailable == "duplicate_profiles":
             # Two installed identities and four qualified pins. The stale,
             # higher-scoring pin cannot win selection.
-            assert catalog_requests == ["/api/tags"] * 2
+            assert catalog_requests == ["/api/tags"]
 
         if drift:
             # The best original candidate now works, but the selected one has
@@ -2032,6 +2032,9 @@ async def test_coding_profile_pool_shares_manifest_lookup_across_duplicate_pins(
         ("current_best", "coder-a", "a" * 64, 0.9),
         ("current_lower", "coder-a", "a" * 64, 0.8),
         ("backup", "coder-b", "b" * 64, 0.85),
+        ("duplicate", "coder-c", "c" * 64, 1.0),
+        ("remote", "coder-d", "d" * 64, 1.0),
+        ("invalid", "coder-e", "e" * 64, 1.0),
     ):
         candidate = json.loads(json.dumps(base_profile))
         candidate["model"] = model
@@ -2052,6 +2055,10 @@ async def test_coding_profile_pool_shares_manifest_lookup_across_duplicate_pins(
                 "models": [
                     {"name": "coder-a", "digest": "a" * 64},
                     {"name": "coder-b", "digest": "b" * 64},
+                    {"name": "coder-c", "digest": "c" * 64},
+                    {"name": "coder-c", "digest": "invalid"},
+                    {"name": "coder-d", "digest": "d" * 64, "remote_host": "fixture"},
+                    {"name": "coder-e", "digest": "invalid"},
                 ]
             },
         )
@@ -2067,7 +2074,7 @@ async def test_coding_profile_pool_shares_manifest_lookup_across_duplicate_pins(
             (provider,),
         )
 
-    assert catalog_requests == ["/api/tags"] * 2
+    assert catalog_requests == ["/api/tags"]
     assert [(pin, profile.model) for pin, profile in ranked] == [
         (pins["current_best"], "coder-a"),
         (pins["backup"], "coder-b"),

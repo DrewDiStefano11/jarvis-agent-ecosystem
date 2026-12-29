@@ -8,7 +8,8 @@ an operator-authorized ceiling change. The reservation algorithm supports a larg
 ceiling without a replacement architecture; no automatic scale-up is implemented.
 JARVIS_MODEL_INFERENCE_WAIT_SECONDS defaults30 (1..300). The total admission wait
 includes the native CPU sample; the one-second minimum accommodates its100-ms
-measurement without making the former minimum silently unusable on an idle host.
+measurement. If resource sampling exceeds the admission deadline, the caller receives
+`inference_capacity_busy`. The late sample cannot reserve a slot or dispatch inference.
 
 Fresh existing host CPU/available RAM/storage admission can pause new calls; an
 unknown sample fails closed. Capacity waiting precedes native physical-request

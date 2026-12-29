@@ -23,6 +23,7 @@ from app.model_providers.errors import (
     QuotaExhaustedError,
     UnknownProviderError,
 )
+from app.model_providers.ollama import OllamaProvider
 from app.model_providers.registry import ProviderRegistry
 from app.model_providers.retry import RetryExecutor
 from app.model_providers.tool_calls import validate_tool_response
@@ -113,6 +114,10 @@ class ModelRouter:
         }
 
     def effective_model(self, provider, request, requirements):
+        model, _ = self._model_selection(provider, request, requirements)
+        return model
+
+    def _model_selection(self, provider, request, requirements):
         capability = requirements.required_capability or request.required_capability
         assignments = self.model_assignments.get(provider.name, {})
         stage_assignment = requirements.assignment_capability
@@ -121,14 +126,16 @@ class ModelRouter:
             if stage_assignment is not None and stage_assignment in provider.capabilities
             else None
         )
-        return (
-            requirements.preferred_model
-            or request.model
-            or assigned_model
-            or assignments.get(capability.value if capability else "")
-            or assignments.get("")
-            or provider.default_model
-        )
+        for model, source in (
+            (requirements.preferred_model, "preferred_model"),
+            (request.model, "request_model"),
+            (assigned_model, "stage_assignment"),
+            (assignments.get(capability.value if capability else ""), "capability_assignment"),
+            (assignments.get(""), "default_assignment"),
+        ):
+            if model:
+                return model, source
+        return provider.default_model, "provider_default"
 
     async def eligible(
         self,
@@ -169,7 +176,17 @@ class ModelRouter:
         available: list[ModelProvider] = []
         for provider in candidates:
             effective_model = self.effective_model(provider, request, requirements)
-            known = await provider.model_available(effective_model)
+            observation = health[provider.name]
+            if (
+                type(provider) is OllamaProvider
+                and provider.is_local
+                and effective_model == provider.default_model
+                and observation.model_available is not None
+            ):
+                # Ollama's health probe already read the catalog for this model.
+                known = observation.model_available
+            else:
+                known = await provider.model_available(effective_model)
             if known is not False:
                 available.append(provider)
 
@@ -216,7 +233,7 @@ class ModelRouter:
         failures: list[str] = []
 
         for index, provider in enumerate(candidates):
-            effective_model = self.effective_model(provider, request, requirements)
+            effective_model, model_source = self._model_selection(provider, request, requirements)
             # A prior candidate may have exhausted this same account bucket.
             # Skipping a profile does not dispatch or consume a fallback slot.
             if hasattr(provider, "free_eligible") and not provider.free_eligible(effective_model):
@@ -276,6 +293,8 @@ class ModelRouter:
                 response.routing_metadata = {
                     "selected_provider": provider.name,
                     "selected_model": response.model,
+                    "routed_model": effective_model,
+                    "model_selection_source": model_source,
                     "is_local": provider.is_local,
                     "fallback_count": fallback_count,
                     "attempted_providers": attempted.copy(),
