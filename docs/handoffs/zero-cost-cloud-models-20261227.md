@@ -2,6 +2,8 @@
 
 Gemini research from 2026-12-27, reconciled with main `c48c9e14` and [the optional hosted Home candidate](https://github.com/DrewDiStefano11/jarvis-agent-ecosystem/pull/279) on December 29. Treat the catalog names as software inputs to verify. This handoff creates no grants and makes no inference requests.
 
+The hosted exception in [AGENTS.md](../../AGENTS.md) covers only bounded text planning after separate activation. Hosted coding and hosted Home have software support under evaluation. Each needs separate applicable authority before live use. These candidates do not change the exception or expand the data that may leave the machine.
+
 ## Decide whether a route is usable
 
 A provider can appear in Resources without being usable. Read these layers in order.
@@ -12,7 +14,7 @@ A provider can appear in Resources without being usable. Read these layers in or
 4. **Capacity.** Check model and request fit using the adapter's actual serialization, maximum completion, safety margin and every active account window. Recheck after waiting for the process slot. Reserve before sending and reconcile the same request's usage. Lost acknowledgements can leave a hold. Never retry an uncertain physical request or treat a new grant as a reset of the same account's budget.
 5. **Role and task authority.** Reconfirm the exact dispatch role, authorized inputs, active task, stop state and expiry. A successful test cannot approve a different operation, subject, account or data disclosure. Evaluate the utility of the actual deliverable as well as latency and schema validity.
 
-The implementation separates [manual and standing grants](../../apps/api/app/provider_configuration/standing.py) from [owner qualification candidates](../../apps/api/app/provider_configuration/owner_qualification.py). The standing provider list is Groq, Gemini, OpenRouter and Cloudflare. It requires explicit configuration and a current binding. The six-case screen can support these two autonomous roles.
+The implementation separates [manual and standing grants](../../apps/api/app/provider_configuration/standing.py) from [owner qualification candidates](../../apps/api/app/provider_configuration/owner_qualification.py). The standing provider list is Groq, Gemini, OpenRouter and Cloudflare. Every standing grant requires explicit configuration, a current binding, exactly one model and the `chat` capability, **including coding grants**. The table lists the role-specific grant and measurement requirements on top of these shared prerequisites.
 
 | Role | Grant and measured capabilities | Required screen results |
 | --- | --- | --- |
