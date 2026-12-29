@@ -71,13 +71,24 @@ describe('Documents Library view', () => {
   })
 
   it('shows retryable processing errors and requires confirmation to delete', async () => {
-    api.list.mockResolvedValue({ documents: [{ ...document, status: 'failed', issue: 'Malformed PDF.' }], more: false })
-    api.process.mockResolvedValue(document)
+    const failed = { ...document, status: 'failed' as const, segments: 0, issue: 'Malformed PDF.' }
+    api.list.mockResolvedValue({ documents: [failed], more: false })
+    api.get.mockResolvedValueOnce(failed).mockResolvedValue(document)
+    api.section.mockResolvedValue({ ...passage, segment: 1 })
+    api.process.mockImplementation(async () => {
+      api.list.mockResolvedValue({ documents: [document], more: false })
+      return document
+    })
     api.delete.mockResolvedValue(undefined)
     render(<MemoryRouter><Documents /></MemoryRouter>)
     expect(await screen.findByText('Malformed PDF.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    const inspector = screen.getByRole('complementary', { name: 'Document preview' })
+    expect(await within(inspector).findByText('Malformed PDF.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
-    await waitFor(() => expect(api.process).toHaveBeenCalled())
+    expect(await within(inspector).findByText('Second page evidence')).toBeInTheDocument()
+    expect(within(inspector).queryByText('Malformed PDF.')).not.toBeInTheDocument()
+    expect(api.process).toHaveBeenCalledWith(document.id, '')
     await waitFor(() => expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled())
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
     expect(api.delete).not.toHaveBeenCalled()

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   documentFormats, documentsApi, MAX_DOCUMENT_BYTES,
-  type DocumentAnswer, type DocumentPage, type LibraryDocument,
+  type DocumentAnswer, type DocumentPage, type Evidence, type LibraryDocument,
 } from '../api/documents'
 
 interface Draft {
@@ -9,6 +9,17 @@ interface Draft {
   file: File
   progress: number | null
   error?: string
+}
+
+interface PreviewTarget {
+  id: string
+  index: number
+}
+
+export interface DocumentPreviewState extends PreviewTarget {
+  item: LibraryDocument | null
+  source: Evidence | null
+  error: string
 }
 
 export function documentError(error: unknown) {
@@ -27,6 +38,10 @@ export function useDocuments(project: string, conversation: string) {
   const [progress, setProgress] = useState('')
   const [answer, setAnswer] = useState<(DocumentAnswer & { question: string }) | null>(null)
   const [asking, setAsking] = useState(false)
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null)
+  const [previewData, setPreviewData] = useState<{ target: PreviewTarget; state: DocumentPreviewState } | null>(null)
+  const preview = previewTarget && (previewData?.target === previewTarget
+    ? previewData.state : { ...previewTarget, item: null, source: null, error: '' })
 
   function refresh() {
     setVersion(value => value + 1)
@@ -53,6 +68,28 @@ export function useDocuments(project: string, conversation: string) {
       window.clearTimeout(timer)
     }
   }, [project, conversation, filters, version])
+
+  useEffect(() => {
+    if (!previewTarget) return
+    const { id, index } = previewTarget
+    const controller = new AbortController()
+    let item: LibraryDocument | null = null
+    void documentsApi.get(id, project, controller.signal).then(async document => {
+      if (controller.signal.aborted) return
+      item = document
+      const source = document.segments
+        ? await documentsApi.section(id, index, project, controller.signal)
+        : null
+      if (!controller.signal.aborted) {
+        setPreviewData({ target: previewTarget, state: { id, index, item, source, error: '' } })
+      }
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        setPreviewData({ target: previewTarget, state: { id, index, item, source: null, error: documentError(error) } })
+      }
+    })
+    return () => controller.abort()
+  }, [previewTarget, project, version])
 
   useEffect(() => {
     if (!list?.documents.some(document => document.status === 'processing')) return
@@ -134,6 +171,8 @@ export function useDocuments(project: string, conversation: string) {
       await documentsApi.delete(document.id, project)
       setSelected(current => current.filter(item => item.id !== document.id))
       if (answer?.evidence.some(source => source.documentId === document.id)) setAnswer(null)
+      setPreviewTarget(current => current?.id === document.id ? null : current)
+      setPreviewData(current => current?.target.id === document.id ? null : current)
       refresh()
       return true
     } catch (error) {
@@ -181,8 +220,17 @@ export function useDocuments(project: string, conversation: string) {
     finally { setAsking(false) }
   }
 
+  function openPreview(id: string, index = 1) {
+    setPreviewTarget({ id, index })
+  }
+
+  function closePreview() {
+    setPreviewTarget(null)
+    setPreviewData(null)
+  }
+
   return {
-    list, listError, filters, setFilters, refresh, drafts, stage, removeDraft,
+    preview, openPreview, closePreview, list, listError, filters, setFilters, refresh, drafts, stage, removeDraft,
     busy, progress, upload, process, remove, selected, toggle, answer, asking, ask, attach, issues,
   }
 }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { documentFormats, documentsApi, type DocumentStatus, type Evidence, type LibraryDocument } from '../api/documents'
 import { useAppStore } from '../state/AppStore'
-import { documentError, useDocuments } from '../state/useDocuments'
+import { documentError, useDocuments, type DocumentPreviewState } from '../state/useDocuments'
 import { projectTitle } from '../state/projectVisual'
 import '../styles/documents.css'
 
@@ -34,28 +34,12 @@ function saveFile(blob: Blob, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function DocumentPreview({ id, project, index, close, navigate }: {
-  id: string; project: string; index: number; close: () => void; navigate: (index: number) => void
+function DocumentPreview({ preview, close, navigate }: {
+  preview: DocumentPreviewState; close: () => void; navigate: (index: number) => void
 }) {
-  const [item, setItem] = useState<LibraryDocument | null>(null)
-  const [source, setSource] = useState<Evidence | null>(null)
-  const [error, setError] = useState('')
+  const { id, index, item, source, error } = preview
   const closeButton = useRef<HTMLButtonElement>(null)
   useEffect(() => { closeButton.current?.focus() }, [id, index])
-  useEffect(() => {
-    const controller = new AbortController()
-    void documentsApi.get(id, project, controller.signal).then(async value => {
-      if (controller.signal.aborted) return
-      setItem(value)
-      if (value.segments) {
-        const result = await documentsApi.section(id, index, project, controller.signal)
-        if (!controller.signal.aborted) setSource(result)
-      }
-    }).catch(error => {
-      if (!controller.signal.aborted) setError(documentError(error))
-    })
-    return () => controller.abort()
-  }, [id, project, index])
   return (
     <aside className="document-inspector" aria-label="Document preview">
       <header>
@@ -80,15 +64,13 @@ function DocumentPreview({ id, project, index, close, navigate }: {
 
 function DocumentWorkspace({ project, conversation }: { project: string; conversation: string }) {
   const state = useDocuments(project, conversation)
-  const { list, listError, filters, setFilters, selected, answer, busy, asking } = state
+  const { list, listError, filters, setFilters, selected, answer, busy, asking, preview, openPreview } = state
   const [question, setQuestion] = useState('')
-  const [preview, setPreview] = useState<{ id: string; index: number } | null>(null)
   const [confirm, setConfirm] = useState<string | null>(null)
   const [downloadError, setDownloadError] = useState('')
   const [linkedTo, setLinkedTo] = useState('')
   const locked = busy || asking
 
-  const open = (id: string, index = 1) => setPreview({ id, index })
   async function download(item: LibraryDocument) {
     setDownloadError('')
     try { saveFile(await documentsApi.original(item, project), item.name) }
@@ -160,16 +142,13 @@ function DocumentWorkspace({ project, conversation }: { project: string; convers
               {item.issue && <p>{item.issue}</p>}
             </div>
             <div className="document-actions">
-              <button type="button" onClick={() => open(item.id)}>Preview</button>
+              <button type="button" onClick={() => openPreview(item.id)}>Preview</button>
               <button type="button" disabled={locked} onClick={() => void download(item)}>Download</button>
               {['pending', 'failed'].includes(item.status) && <button type="button" disabled={locked}
                 onClick={() => void state.process(item)}>{item.status === 'failed' ? 'Retry' : 'Process'}</button>}
               {confirm === item.id ? <>
                 <button type="button" disabled={locked} onClick={async () => {
-                  if (await state.remove(item)) {
-                    setConfirm(null)
-                    if (preview?.id === item.id) setPreview(null)
-                  }
+                  if (await state.remove(item)) setConfirm(null)
                 }}>Delete permanently</button>
                 <button type="button" onClick={() => setConfirm(null)}>Cancel</button>
               </> : <button type="button" disabled={locked} onClick={() => setConfirm(item.id)}>Delete</button>}
@@ -222,7 +201,7 @@ function DocumentWorkspace({ project, conversation }: { project: string; convers
             <div className="document-actions">{block.citations.map(citation => {
               const source = answer.evidence[citation - 1]
               if (!source) return null
-              return <button type="button" key={citation} onClick={() => open(source.documentId, source.segment)}>
+              return <button type="button" key={citation} onClick={() => openPreview(source.documentId, source.segment)}>
                 {source.fileName} · {location(source)}
               </button>
             })}</div>
@@ -230,7 +209,7 @@ function DocumentWorkspace({ project, conversation }: { project: string; convers
           {!!answer.evidence.length && <details open={!answer.blocks.length}>
             <summary>Source passages</summary>
             {answer.evidence.map(source => <article key={source.documentId + ':' + source.segment}>
-              <button type="button" onClick={() => open(source.documentId, source.segment)}>{source.fileName} · {location(source)}</button>
+              <button type="button" onClick={() => openPreview(source.documentId, source.segment)}>{source.fileName} · {location(source)}</button>
               <pre>{source.text}</pre>
             </article>)}
           </details>}
@@ -240,8 +219,8 @@ function DocumentWorkspace({ project, conversation }: { project: string; convers
         </div>}
       </section>
 
-      {preview && <DocumentPreview key={preview.id + ':' + preview.index} project={project} {...preview}
-        close={() => setPreview(null)} navigate={index => open(preview.id, index)} />}
+      {preview && <DocumentPreview preview={preview} close={state.closePreview}
+        navigate={index => openPreview(preview.id, index)} />}
     </div>
   )
 }
