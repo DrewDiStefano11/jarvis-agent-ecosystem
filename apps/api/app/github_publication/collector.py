@@ -29,7 +29,7 @@ REVIEW_STATES = {
 }
 
 
-def required_policy(protection, rules):
+def required_policy(protection, rules, *, actor_ruleset_id=None):
     """Unknown policy requirements block readiness instead of silently disappearing."""
     if not isinstance(protection, dict) or any(
         protection.get(field) is not None and not isinstance(protection[field], dict)
@@ -73,6 +73,14 @@ def required_policy(protection, rules):
                 blockers.append("code_owner_review_unconfirmed")
             if parameters.get("require_last_push_approval"):
                 blockers.append("last_push_review_unconfirmed")
+        elif (
+            kind == "update"
+            and actor_ruleset_id is not None
+            and rule.get("ruleset_id") == actor_ruleset_id
+        ):
+            # Only the protected integrator supplies this ID. It independently
+            # verifies the complete signed actor gate before any effect.
+            continue
         elif kind in {"deletion", "creation", "non_fast_forward"}:
             # These constrain ref mutation, not merge evidence.
             continue
@@ -85,7 +93,14 @@ def required_policy(protection, rules):
     return tuple(required.values()), approvals, tuple(sorted(set(blockers)))
 
 
-def collect(reader: GitHubReader, number: int, approved_base_sha: str, *, publisher_ids):
+def collect(
+    reader: GitHubReader,
+    number: int,
+    approved_base_sha: str,
+    *,
+    publisher_ids,
+    actor_ruleset_id=None,
+):
     """Caller must supply base and publisher identities from persisted authority.
 
     The result is observation, not permission to publish or merge. No model/caller
@@ -139,7 +154,9 @@ def collect(reader: GitHubReader, number: int, approved_base_sha: str, *, publis
                     protection_known = bool(rules) and base.get("classic_disabled") is True
                 else:
                     protection_known = not rules and error.code == "GITHUB_RESOURCE_UNAVAILABLE"
-        required, approvals, policy_blockers = required_policy(protection, rules)
+        required, approvals, policy_blockers = required_policy(
+            protection, rules, actor_ruleset_id=actor_ruleset_id
+        )
         approvals = max(approvals, reader.target.minimum_approvals)
         required = required + tuple(
             dict(context=context, app_id=None)

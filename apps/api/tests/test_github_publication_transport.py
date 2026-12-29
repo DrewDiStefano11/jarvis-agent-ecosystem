@@ -209,7 +209,7 @@ def test_bounded_pagination_does_not_follow_provider_urls():
         page = int(request.url.params["page"])
         return httpx.Response(
             200,
-            json=[{"id": i} for i in range(100 if page == 1 else 2)],
+            json=[{"id": (page - 1) * 100 + i + 1} for i in range(100 if page == 1 else 2)],
             headers={"link": '<https://attacker.invalid>; rel="next"'},
         )
 
@@ -223,11 +223,25 @@ def test_bounded_pagination_does_not_follow_provider_urls():
 
 
 def test_evidence_overflow_refuses_instead_of_returning_partial_success():
-    client = reader(lambda request: httpx.Response(200, json=[{"id": i} for i in range(100)]))
+    def page(request):
+        start = (int(request.url.params["page"]) - 1) * 100 + 1
+        return httpx.Response(200, json=[{"id": i} for i in range(start, start + 100)])
+
+    client = reader(page)
     try:
         with pytest.raises(DomainError) as caught:
             client.reviews(12)
         assert caught.value.code == "GITHUB_EVIDENCE_LIMIT"
+    finally:
+        client.close()
+
+
+def test_overlapping_review_pages_cannot_lose_a_reviewer_decision():
+    client = reader(lambda request: httpx.Response(200, json=[{"id": i + 1} for i in range(100)]))
+    try:
+        with pytest.raises(DomainError) as caught:
+            client.reviews(12)
+        assert caught.value.code == "GITHUB_RESPONSE_INVALID"
     finally:
         client.close()
 
