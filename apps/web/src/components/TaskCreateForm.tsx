@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAppStore } from '../state/AppStore'
+import { projectTitle } from '../state/projectVisual'
 import { acknowledgeTaskCreation, prepareTaskCreation, submitTaskCreation, type TaskCreationAttempt } from '../state/taskCreation'
 import type { Task } from '../types/contracts'
 
@@ -14,9 +15,14 @@ export function TaskCreateForm({ source, projectId, onCreated }: { source?: Task
   const [pending, setPending] = useState<TaskCreationAttempt | null>(null)
   const [error, setError] = useState('')
   const [warning, setWarning] = useState('')
+  const scopedProject = source ? source.projectId : projectId
   const create = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (busy) return
+    if (!pending && (title.trim().length < 3 || description.trim().length < 3)) {
+      setError('Enter a title and description with at least three characters each, excluding surrounding whitespace.')
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -34,8 +40,10 @@ export function TaskCreateForm({ source, projectId, onCreated }: { source?: Task
   }
   return <form className="panel task-create-form" onSubmit={event => void create(event)}>
     {source && <><h2>Correct task input</h2><p>Use the review findings to revise this request. The new task keeps a link to <strong>{source.title}</strong>. Its original input, result and review remain in history.</p></>}
+    {scopedProject && <p>Project {projectTitle(scopedProject)}</p>}
     <label>Title<input name="title" minLength={3} maxLength={160} required value={title} disabled={busy || Boolean(pending)} onChange={event => setTitle(event.target.value)}/></label>
     <label className="task-description">Description<textarea aria-label="Description" name="description" minLength={3} maxLength={2000} required value={description} disabled={busy || Boolean(pending)} onChange={event => setDescription(event.target.value)}/></label>
+    <p className="muted">Include the requested deliverables, constraints, and how you will judge completion.</p>
     <label>Priority<select name="priority" value={priority} disabled={busy || Boolean(pending)} onChange={event => setPriority(event.target.value as Task['priority'])}>{['medium', 'high', 'urgent', 'low'].map(value => <option key={value}>{value}</option>)}</select></label>
     <button className="primary" disabled={busy}>{busy ? 'Creating…' : pending ? 'Retry creation' : source ? 'Create corrected task' : 'Create task'}</button>
     {error && <p role="alert">{error}</p>}{warning && <p role="status">{warning}</p>}
