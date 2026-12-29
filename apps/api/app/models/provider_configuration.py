@@ -20,6 +20,7 @@ from pydantic import (
 
 from app.model_providers.contracts import validate_safe_identifier
 from app.models.ai_capacity import FreeAllowance
+from app.models.model_pool import ModelPool
 
 TextCapability = Literal[
     "chat", "text_generation", "code_generation", "code_editing", "reasoning", "structured_output"
@@ -203,6 +204,7 @@ class ModelOperatorSetupView(BaseModel):
 
 class ModelConfigurationView(BaseModel):
     profiles: list[ProviderProfileView]
+    model_pool: ModelPool | None = None
     removed_profiles: list[ProviderProfileView] = Field(default_factory=list)
     integrations: list[ProviderIntegrationView]
     execution_mode: Literal["disabled", "local_only", "free_only"]
@@ -310,6 +312,7 @@ class ProviderOnboardingView(BaseModel):
     profile_revision: int
     status: Literal["queued", "discovering", "checked", "blocked"]
     catalog: ProviderMetadataView | None = None
+    quota_model: str | None = None
     live_test: ProviderLiveTestView | None = None
     last_qualification: ProviderLiveTestView | None = None
     last_inference: ProviderLiveTestView | None = None

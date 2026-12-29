@@ -1,3 +1,4 @@
+import { ModelPool } from './ModelPool'
 import { LocalQualificationReview } from './LocalQualificationReview'
 import { BenchmarkHistory } from './BenchmarkHistory'
 import { LiveScreeningApproval } from './LiveScreeningApproval'
@@ -1046,6 +1047,9 @@ export function Models() {
           )}
           {providers.error && <p role="alert" className="res-provider-message">{providers.error}</p>}
           {message && <p role="status" className="res-provider-message">{message}</p>}
+
+          {(!hostedResources || providers.hostedActorId) && !isShowcase &&
+            <ModelPool data={providers.data} loading={providers.loading} error={providers.error} now={quotaClock} />}
 
           <section className="res-provider-list" aria-label="Saved providers">
             <h3>Saved providers</h3>
