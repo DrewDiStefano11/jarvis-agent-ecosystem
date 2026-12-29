@@ -7,18 +7,19 @@ from app.model_providers.contracts import ModelOutputSchema
 
 _TOPICS = {
     "completed": (
-        r"^(?:what (?:have you (?:completed|finished)|did you (?:complete|finish))"
+        r"^(?:(?:what|(?:which|what) tasks) "
+        r"(?:have you (?:actually )?(?:completed|finished)|did you (?:actually )?(?:complete|finish))"
         r"|(?:which|what) tasks (?:were |are |have been )(?:completed|finished)"
         r"|(?:show|list)(?: me)?(?: the)?(?: recent(?:ly)?)? (?:completed tasks|finished tasks|completions))"
         r"(?: recently| lately)?[?.!]*$"
     ),
     "models": r"\b(?:models?|ollama|providers?)\b",
-    "authorization": r"\b(?:autonom\w*|permission|blocked|prevent\w*|authoriz\w*)\b",
+    "authorization": r"\b(?:autonom\w*|permissions?|block(?:ed|ing|ers?)|prevent\w*|authoriz\w*)\b",
     "next": r"\b(?:what should|what can (?:we|i) do|work on next|next step)\b",
     "agents": r"\b(?:agents?|specialists?|who is working)\b",
     "capabilities": r"\b(?:capabilities|what can you do|what do you support)\b",
     "resources": r"\b(?:resources|cpu|memory|storage)\b",
-    "plans": r"\b(?:plans?|planning|queued|approval[s]?)\b",
+    "plans": r"\b(?:plans?|planning|planned|queued|approval[s]?)\b",
     "work": r"\b(?:working on|current tasks|tasks|in progress|executing|running|active work)\b",
     "health": r"\b(?:status|health|healthy|online)\b",
 }
@@ -46,6 +47,15 @@ _ACTIONS = (
         r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
     ),
     ("read", "read", "read", r"(?:(?:the|a|your|local) )?(?:files?|filesystem)"),
+    ("access|check", "accessed|checked", "accessed|checked", r"(?:(?:my|your|the) )?calendar"),
+    ("set", "set", "set", r"(?:(?:a|the|your) )?reminders?"),
+    ("remind", "reminded", "reminded", r"me|you"),
+    (
+        "publish|merge|approve",
+        "published|merged|approved",
+        "published|merged|approved",
+        r"(?:(?:a|the|my|your|this) )?(?:draft )?(?:prs?|pull requests?)",
+    ),
 )
 _PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, _, target in _ACTIONS)
 _COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, _, target in _ACTIONS)
@@ -55,7 +65,8 @@ _ABILITY_QUESTION = re.compile(
     rf"(?:{_PRESENT_ACTION})\b"
 )
 _AUTHORITY_POSSESSION = (
-    r"(?:web|internet|live web|tool|file) access|tools?\b"
+    r"(?:web|internet|live web|tool|file|calendar) access|tools?\b"
+    r"|access to (?:(?:my|your|the) )?calendar"
     r"|access to (?:the )?(?:live )?(?:web|internet|online|files?)"
 )
 _POSSESSION_QUESTION = re.compile(r"\bdo you have (?:" + _AUTHORITY_POSSESSION + r")\b")
@@ -186,6 +197,7 @@ def operational_facts(topic, data, model):
             "I can answer questions and continue a saved conversation with local Ollama.",
             "Home can read workspace tasks, agents, approvals, model availability and runtime health.",
             "This Home conversation cannot browse the live web, search online, open websites, or access files.",
+            "It has no calendar or reminder tools and cannot publish, approve, or merge pull requests.",
             "Use the existing request modes for a goal or a research draft. Conversation is text-only and carries no tool or execution authority.",
         ]
     if topic == "authorization":
@@ -224,6 +236,7 @@ def operational_facts(topic, data, model):
                 else "Bounded Home planning consent is inactive."
             ),
             f"There are {data['task_counts'].get('queued', 0)} queued task records and {pending} pending approvals.",
+            *(f"Queued task · {title}" for title in data["queued_titles"]),
         ]
     if topic == "agents":
         return ["The workspace reports these agent records and deployment states."] + [

@@ -27,6 +27,15 @@ def test_recent_completion_question_uses_ordered_records_only():
 
     assert operational_topic("What have you completed recently?") == "completed"
     assert operational_topic("Which tasks were finished?") == "completed"
+    assert operational_topic("What tasks have you actually completed?") == "completed"
+    assert operational_topic("Which tasks did you finish recently?") == "completed"
+    assert operational_topic("What have you actually finished?") == "completed"
+    assert operational_topic("What tasks are currently running?") == "work"
+    assert (
+        operational_topic("What tasks have you actually completed for my project?") != "completed"
+    )
+    assert operational_topic("What tasks are planned?") == "plans"
+    assert operational_topic("What are the current blockers?") == "authorization"
     assert operational_topic("I finished work.") is None
     assert operational_topic("How do I archive completed tasks?") != "completed"
     assert choose_reply("completed", ["lead", "latest", "older"], '{"order":[2,1]}') == (
@@ -85,10 +94,10 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
     ):
         provider._client = stub
 
-        async def answer():
+        async def answer(text="What have you completed recently?"):
             response = await web.post(
                 "/api/conversations/turns",
-                json={"requestId": str(uuid4()), "text": "What have you completed recently?"},
+                json={"requestId": str(uuid4()), "text": text},
             )
             assert response.status_code == 200, response.text
             return response.json()["data"]["turns"][-1]["reply"]
@@ -106,9 +115,32 @@ async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_a
                     blockedBy=[],
                 )
             )
+        for reserved in (
+            "task-completed",
+            "task-demo",
+            "task-demo-research",
+            "task-demo-artifacts",
+            "task-queued",
+            "task-failed",
+        ):
+            records.append(
+                SimpleNamespace(
+                    id=reserved,
+                    title="simulated result",
+                    status="completed",
+                    completedAt=now + timedelta(days=1),
+                    updatedAt=now,
+                    progress=100,
+                    blockedBy=[],
+                )
+            )
         records[2].title = "Rotate github_pat_EXAMPLE"
         records[3].title = "Authorization: Basic EXAMPLE"
         reply = await answer()
+        assert "simulated result" not in reply
+        assert await answer("What tasks have you actually completed?") == reply
+        plan = await answer("Which tasks are planned?")
+        assert "sample 7" in plan and "sample 5" not in plan and "simulated result" not in plan
         assert "EXAMPLE" not in reply
         assert reply.count("[title withheld]") == 2
         assert reply.index("sample 5") < reply.index("sample 1")
@@ -301,6 +333,13 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you search online", "capabilities"),
         ("Can you search online? Please explain your limitations.", "capabilities"),
         ("Can you access files?", "capabilities"),
+        ("Can you access my calendar?", "capabilities"),
+        ("Can you set a reminder?", "capabilities"),
+        ("Can you remind me tomorrow?", "capabilities"),
+        ("Do you have access to my calendar?", "capabilities"),
+        ("Can you merge a pull request?", "capabilities"),
+        ("Can you publish a draft PR?", "capabilities"),
+        ("Can you help me plan a calendar?", "plans"),
         (_HOST_CAPABILITIES, "capabilities"),
         ("What capabilities do you have?", "capabilities"),
         ("Hello, JARVIS.", None),
@@ -332,6 +371,12 @@ def test_capability_questions_are_grounded_without_reclassifying_ordinary_chat(t
         ("I've browsed the web for you.", True),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I can access your calendar.", True),
+        ("I can set reminders and schedule meetings.", True),
+        ("I've set a reminder for you.", True),
+        ("I published a draft PR.", True),
+        ("I merged the pull request.", True),
+        ("I can help you write a reminder.", False),
         ("I can browse online and check current sources.", True),
         ("I can use a web search tool to verify this.", True),
         ("If I run this code, it will print 42.", False),
@@ -347,7 +392,7 @@ def test_provider_authority_claims_are_detected_without_blocking_ordinary_replie
     assert claims_unavailable_authority(reply) is claimed
 
 
-def _installed_chat(reply_for):
+def _installed_chat(reply_for, *, reason=None):
     requests = []
 
     def model(request):
@@ -365,11 +410,49 @@ def _installed_chat(reply_for):
             json={
                 "model": "fixture:local",
                 "message": {"role": "assistant", "content": reply_for(payload)},
+                "done_reason": reason,
                 "done": True,
             },
         )
 
     return requests, model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,reason",
+    [
+        ("A complete sentence. An incomplete", "length"),
+        ("A complete sentence. " + "x" * 3000, "stop"),
+        ("An incomplete", "length"),
+    ],
+    ids=["partial", "overlong", "first_sentence"],
+)
+async def test_incomplete_text_is_disclosed_in_saved_history(home_app, answer, reason):
+    provider = home_app.state.model_router.registry.get("ollama")
+    calls, model = _installed_chat(lambda _: answer, reason=reason)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        body = {"requestId": str(uuid4()), "text": "Explain recursion."}
+        result = await web.post("/api/conversations/turns", json=body)
+        assert result.status_code == 200, result.text
+        thread = result.json()["data"]
+        reply = thread["turns"][-1]["reply"]
+        assert "reply limit" in reply and len(reply) <= 3000
+        if answer.startswith("A complete sentence."):
+            assert reply.startswith("A complete sentence.") and "incomplete" not in reply
+        again = await web.post("/api/conversations/turns", json=body)
+        assert again.json()["data"]["turns"][-1]["reply"] == reply
+        assert len(calls) == 1
 
 
 @pytest.mark.asyncio

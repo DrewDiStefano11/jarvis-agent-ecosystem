@@ -1025,7 +1025,7 @@ def test_watchdog_reopens_capsule_from_authenticated_media(isolation_bundle, mon
         media.reopen_source_capsule("protected-root", intent, authority_check=guard)
 
 
-@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("revoked", [None, 1, 2, 3, 4, 5])
 def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp_path, revoked):
     import csv
     import ctypes
@@ -1075,7 +1075,7 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
     def live_guard():
         nonlocal calls
         calls += 1
-        if revoked and calls == 3:
+        if calls == revoked:
             raise DomainError("TEST_REVOKED", "Staging authority ended.", 409)
 
     args = (storage, registry, binding, "journal-fixture", capsule, medium, sid, live_guard)
@@ -1083,9 +1083,22 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
         with pytest.raises(DomainError) as denied:
             source_storage._stage_files(*args, started_digest="c" * 64)
         assert denied.value.code == "TEST_REVOKED"
-        assert not list(registry.iterdir())
+        # Directory, image create/write and registration create/write each
+        # need fresh authority. Never trust or overwrite a partial allocation.
+        if revoked == 1:
+            assert not list(storage.iterdir())
+            return
         (allocation,) = storage.iterdir()
-        assert (allocation / "source.iso").read_bytes() == medium
+        image = allocation / "source.iso"
+        if revoked == 2:
+            assert not image.exists()
+        else:
+            assert image.read_bytes() == (b"" if revoked == 3 else medium)
+        if revoked == 5:
+            (empty,) = registry.iterdir()
+            assert empty.read_bytes() == b""
+        else:
+            assert not list(registry.iterdir())
         with pytest.raises(OSError):
             source_storage._stage_files(*args, started_digest="c" * 64)
         return

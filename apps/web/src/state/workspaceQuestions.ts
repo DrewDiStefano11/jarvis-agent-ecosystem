@@ -7,7 +7,7 @@ export function workspaceQuestion(input: string) {
   if (/^(what('s| is) (queued|in the queue)|show (me )?(my )?queued tasks|which tasks are queued)$/.test(query)) return 'queued'
   if (/^(what('s| is) blocked|show (me )?(my )?blocked tasks|which tasks are blocked)$/.test(query)) return 'blocked'
   if (/^(what failed|show (me )?failed tasks|which tasks failed)$/.test(query)) return 'failed'
-  if (/^(what('s| is) (done|completed)|show (me )?completed tasks|which tasks are (done|completed))$/.test(query)) return 'completed'
+  if (/^(what('s| is) (done|completed)|show (me )?completed tasks|which tasks are (done|completed)|what tasks have you (actually )?completed)$/.test(query)) return 'completed'
   if (/^(daily briefing|give me a( daily)? briefing|summarize (today|work|workspace)|workspace summary|what happened|give me an update)$/.test(query)) return 'briefing'
   if (/^(which agents are active|show (me )?(the )?agents|agent status|who is working)$/.test(query)) return 'agents'
   if (/^(show (me )?(my )?projects|list projects|project status|how are my projects)$/.test(query)) return 'projects'
@@ -51,7 +51,14 @@ export function needsClarification(input: string) {
 
 export function matchesQuestion(task: Pick<Task, 'status' | 'blockedBy'>, question: Exclude<Question, object>) {
   if (question === 'blocked') return task.blockedBy.length > 0
-  if (question === 'active') return ['planning', 'in_progress', 'retrying'].includes(task.status)
+  if (question === 'active') return ['planning', 'in_progress', 'assigned', 'retrying'].includes(task.status)
   if (question === 'briefing' || question === 'agents' || question === 'projects' || question === 'system' || question === 'deliverables') return false
   return task.status === question
+}
+
+// The completion flag alone does not establish when a task finished.
+export function recordedCompletions(tasks: readonly Task[]) {
+  return tasks
+    .filter(task => task.status === 'completed' && task.completedAt && Number.isFinite(Date.parse(task.completedAt)))
+    .sort((a, b) => Date.parse(b.completedAt!) - Date.parse(a.completedAt!) || b.id.localeCompare(a.id))
 }

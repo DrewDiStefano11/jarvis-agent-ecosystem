@@ -6,6 +6,7 @@ checkpoints. No public importer, VM startup or passing execution receipt exists.
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import wraps
 
 from sqlalchemy import select
 
@@ -21,6 +22,16 @@ from app.validation_journal.service import fail
 from app.validation_runner.isolation import verify_capsule
 
 
+def pinned_delivery(operation):
+    """Pin a single synchronous journal call, never a guest or native process lifetime."""
+
+    @wraps(operation)
+    def run(self, *args, **kwargs):
+        return self.with_source(lambda: operation(self, *args, **kwargs))
+
+    return run
+
+
 class NativeDeliveryJournal:
     def __init__(
         self, service, actor, workspace_id, request, journal_id, *, native_identity_verifier
@@ -31,7 +42,12 @@ class NativeDeliveryJournal:
         # not enroll whatever filesystem/VM happens to exist at recovery time.
         self.native_verifier = native_identity_verifier
 
-    def _validation(self, session):
+    def with_source(self, operation):
+        return self.service.with_queued_source(
+            self.actor, self.workspace_id, self.request, operation
+        )
+
+    def _validation(self, session, *, advancing=False):
         # SQLite _write uses BEGIN IMMEDIATE. On row-locking databases, acquire
         # the existing global sequence/stop row before history reads and appends.
         if (
@@ -39,7 +55,9 @@ class NativeDeliveryJournal:
             is None
         ):
             fail("DELIVERY_RUNTIME_UNAVAILABLE", "Native runtime state is missing.")
-        row, run, plan = self.service._fence(self.actor, self.workspace_id, self.request, session)
+        row, run, plan = self.service._fence(
+            self.actor, self.workspace_id, self.request, session, advancing=advancing
+        )
         snapshot = fold(self.service._entries(session, row.task_id, self.journal_id))
         if (
             snapshot.intent.owner.workspace_id != self.workspace_id
@@ -95,8 +113,8 @@ class NativeDeliveryJournal:
             fail("DELIVERY_HISTORY_INVALID", "Native delivery history failed integrity checks.")
         return tuple(entries)
 
-    def _fence(self, session, intent):
-        row, snapshot, plan = self._validation(session)
+    def _fence(self, session, intent, *, advancing=False):
+        row, snapshot, plan = self._validation(session, advancing=advancing)
         if (
             intent.validation_journal_id != self.journal_id
             or intent.registration.owner != snapshot.intent.owner
@@ -144,6 +162,7 @@ class NativeDeliveryJournal:
         # Re-read and validate the complete chain in the same transaction.
         return self._history(session, intent)[-1]
 
+    @pinned_delivery
     def prepare(
         self,
         registration,
@@ -174,7 +193,7 @@ class NativeDeliveryJournal:
         )
         intent = NativeDeliveryIntent(effect_id="delivery-" + digest(fields)[:40], **fields)
         with self.service.repository.leases._write() as session:
-            _, snapshot = self._fence(session, intent)
+            _, snapshot = self._fence(session, intent, advancing=operation == "attach_media")
             if expected_snapshot_digest is not None and snapshot.digest != expected_snapshot_digest:
                 fail("DELIVERY_JOURNAL_CHANGED", "Started validation checkpoint changed.")
             origin = self.service._entries(session, registration.owner.task_id, self.journal_id)[0]
@@ -219,6 +238,7 @@ class NativeDeliveryJournal:
             fail("DELIVERY_CHECKPOINT_INVALID", "Native delivery checkpoint is incoherent.")
         return (matches[0] if matches else None), identifier, metadata
 
+    @pinned_delivery
     def _acknowledge(self, intent):
         with self.service.repository.leases._write() as session:
             self._fence(session, intent)
@@ -260,6 +280,7 @@ class NativeDeliveryJournal:
                 "Native delivery checkpoint acknowledgment is missing.",
             )
 
+    @pinned_delivery
     def require_acknowledged(self, intent, *, original_only=False):
         intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
         with self.service.repository.leases._write() as session:
@@ -341,6 +362,7 @@ class NativeDeliveryJournal:
         fields["operation"] = "detach_media"
         return NativeDeliveryIntent(effect_id="delivery-" + digest(fields)[:40], **fields)
 
+    @pinned_delivery
     def authorize_media(self, attachment, operation):
         """Recheck durable authority immediately before and during native media I/O."""
         if attachment.operation != "attach_media" or operation not in {
@@ -351,7 +373,7 @@ class NativeDeliveryJournal:
             fail("DELIVERY_AUTHORITY_CHANGED", "Original source attachment required.")
         detach = self.detach_intent(attachment)
         with self.service.repository.leases._write() as session:
-            self._fence(session, attachment)
+            self._fence(session, attachment, advancing=operation == "attach_media")
             attach_history = self._history(session, attachment)
             detach_history = self._history(session, detach)
             if operation == "inspect_media":
@@ -388,6 +410,7 @@ class NativeDeliveryJournal:
                     return
         fail("DELIVERY_CLAIM_REQUIRED", "Native media operation needs its original durable claim.")
 
+    @pinned_delivery
     def detachment_state(self, attachment, *, expected_snapshot=None):
         """Resolve the recovery action from the original durable media history."""
         if attachment.operation != "attach_media":
@@ -419,6 +442,7 @@ class NativeDeliveryJournal:
         if self.detachment_state(attachment) != "settled":
             fail("DELIVERY_RECONCILIATION_REQUIRED", "Source detachment has not settled.")
 
+    @pinned_delivery
     def preboot_files(
         self,
         intent,
@@ -546,6 +570,7 @@ class NativeDeliveryJournal:
             invocation_digest=selected.invocation_digest,
         )
 
+    @pinned_delivery
     def started_guest_binding(self, intent, capsule, *, enrollment_id, boot_id, boundary_check):
         """Bind an acknowledged step to a separately authenticated live boot."""
         from app.models.guest_observation import GuestCommandBinding
@@ -691,10 +716,11 @@ class NativeDeliveryJournal:
             capsule=capsule,
         )
 
+    @pinned_delivery
     def claim(self, intent):
         self.require_acknowledged(intent)
         with self.service.repository.leases._write() as session:
-            self._fence(session, intent)
+            self._fence(session, intent, advancing=intent.operation == "attach_media")
             history = self._history(session, intent)
             if history[-1].kind != "intent":
                 fail(
@@ -705,6 +731,7 @@ class NativeDeliveryJournal:
         self.service.repository.leases.repository.refresh_event_cursor()
         self._acknowledge(intent)
 
+    @pinned_delivery
     def complete(self, intent, observation):
         from app.validation_runner.media import verify_media_observation
 
@@ -726,16 +753,20 @@ class NativeDeliveryJournal:
     def uncertain(self, intent):
         # If lease/permission loss prevents appending, the persisted claim already
         # means uncertain and remains unreplayable. Never hide the original error.
-        try:
+        def record():
             with self.service.repository.leases._write() as session:
                 self._fence(session, intent)
                 if self._history(session, intent)[-1].kind == "claimed":
                     self._append(session, intent, "uncertain")
             self.service.repository.leases.repository.refresh_event_cursor()
+
+        try:
+            self.with_source(record)
         except Exception:
             return False
         return True
 
+    @pinned_delivery
     def require_reconcilable(self, intent):
         """Allow observation of an original claim, never replay or fresh adoption."""
         intent = NativeDeliveryIntent.model_validate(intent.model_dump(mode="json"))
@@ -747,6 +778,7 @@ class NativeDeliveryJournal:
             if self._checkpoint(intent, history[0])[0] is None:
                 fail("DELIVERY_CHECKPOINT_REQUIRED", "Original intent acknowledgment is missing.")
 
+    @pinned_delivery
     def reconcile(self, intent, observation):
         """Persist freshly verified native configuration after lost acknowledgment.
 

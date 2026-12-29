@@ -13,7 +13,8 @@ import { useAppStore } from '../state/AppStore'
 import { readHomePrefs } from '../state/homePreferences'
 import { subjectFor } from '../state/projects'
 import { projectTitle, projectVisual } from '../state/projectVisual'
-import type { SteeringAction } from '../state/workspaceQuestions'
+import { isSeededGoal } from '../state/goalProvenance'
+import { matchesQuestion, recordedCompletions, type SteeringAction } from '../state/workspaceQuestions'
 import '../styles/results.css'
 import '../styles/home.css'
 
@@ -24,7 +25,7 @@ const ORB_STATE_LABELS: Record<Exclude<IntelligenceState, 'active'>, string> = {
   responding: 'Responding',
   working: 'Ecosystem Active',
   alerting: 'Attention Ready',
-  success: 'Verified Complete',
+  success: 'Task marked complete',
   warning: 'Sync Caution',
   blocked: 'Execution Blocked',
   stopped: 'Emergency Stop',
@@ -229,11 +230,13 @@ export function Home() {
     })
   }
 
-  const activeTasks = tasks.filter(t => ['in_progress', 'planning', 'assigned', 'retrying'].includes(t.status))
-  const pendingApprovals = approvals.filter(a => a.status === 'pending')
-  const reviewItems = results?.items ?? []
-  const attentionTask = tasks.find(t => t.status === 'failed' || t.blockedBy.length > 0)
-  const recentCompleted = tasks.find(t => t.status === 'completed')
+  const visibleTask = (id: string) => isShowcase || !isSeededGoal(id)
+  const work = tasks.filter(task => visibleTask(task.id))
+  const activeTasks = work.filter(task => matchesQuestion(task, 'active'))
+  const pendingApprovals = approvals.filter(a => a.status === 'pending' && visibleTask(a.taskId))
+  const reviewItems = (results?.items ?? []).filter(item => visibleTask(item.execution.taskId))
+  const attentionTask = work.find(t => t.status === 'failed' || t.blockedBy.length > 0)
+  const recentCompleted = recordedCompletions(work)[0]
   const primaryAssignedId = selectedTask?.assignedAgentIds?.[0]
   const assignedAgent = primaryAssignedId ? agents.find(a => a.id === primaryAssignedId) : undefined
 
@@ -294,7 +297,7 @@ export function Home() {
   } else if (activeTasks.length > 0) {
     proactiveSignal = {
       tone: 'info',
-      label: `${activeTasks.length} active run${activeTasks.length === 1 ? '' : 's'}`,
+      label: `${activeTasks.length} active task record${activeTasks.length === 1 ? '' : 's'}`,
       detail: activeTasks[0]!.title,
       actionLabel: 'Open Orbit',
       onAction: () => setOrbitOpen(true),
@@ -302,7 +305,7 @@ export function Home() {
   } else if (recentCompleted) {
     proactiveSignal = {
       tone: 'success',
-      label: 'Completed deliverable',
+      label: isShowcase ? 'Demo task completion' : 'Latest recorded task completion',
       detail: recentCompleted.title,
       actionLabel: 'Inspect',
       onAction: () => selectTask(recentCompleted.id),
@@ -493,7 +496,7 @@ export function Home() {
               {immersiveMode && (
                 <span className="home-companion-meta" aria-label="Companion status telemetry">
                   <time>{companionTime}</time>
-                  <span>· {agents.length} specialists · {activeTasks.length} active</span>
+                  <span>· {agents.length} demo roles · {activeTasks.length} active tasks</span>
                 </span>
               )}
             </div>
@@ -972,7 +975,7 @@ export function Home() {
             <div className="chat-orbit-core-panel">
               <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="sm" motionLevel={motionLevel} />
               <p className="chat-orbit-caption">
-                {agents.length} operators · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
+                {agents.length} demo roles · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
               </p>
             </div>
 
@@ -982,7 +985,7 @@ export function Home() {
                 <Link to="/tasks">All tasks →</Link>
               </div>
               <div className="chat-orbit-list">
-                {(activeTasks.length ? activeTasks : tasks.filter(t => t.status === 'under_review')).slice(0, 4).map(task => {
+                {(activeTasks.length ? activeTasks : work.filter(t => t.status === 'under_review')).slice(0, 4).map(task => {
                   const ownerId = task.assignedAgentIds?.[0] ?? 'jarvis'
                   const owner = agents.find(a => a.id === ownerId)
                   const pct = Math.max(0, Math.min(100, Math.round(task.progress ?? 0)))
@@ -1004,8 +1007,8 @@ export function Home() {
                     </button>
                   )
                 })}
-                {!activeTasks.length && !tasks.some(t => t.status === 'under_review') && (
-                  <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No tasks currently executing.</p>
+                {!activeTasks.length && !work.some(t => t.status === 'under_review') && (
+                  <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No active or review task records loaded.</p>
                 )}
               </div>
             </div>

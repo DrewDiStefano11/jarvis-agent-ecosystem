@@ -142,6 +142,59 @@ describe('Home Command Interface', () => {
     expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'listening')
   })
 
+  it('uses dated, non-demo completions and never upgrades a status to a verified delivery', () => {
+    const store = makeStore()
+    const task = store.tasks[0]!
+    const completed = { ...task, status: 'completed' as const, completedAt: '2026-12-29T01:00:00Z' }
+    store.tasks = [
+      { ...completed, id: 'task-completed', title: 'Seeded victory' },
+      { ...task, id: 'task-demo-research', title: 'Simulator research' },
+      { ...task, id: 'task-demo-artifacts', title: 'Simulator indexing' },
+      { ...completed, id: 'undated', title: 'Missing time', completedAt: null },
+      { ...completed, id: 'invalid', title: 'Broken time', completedAt: 'unknown' },
+      { ...completed, id: 'older', title: 'First task' },
+      { ...completed, id: 'newer', title: 'Latest task', completedAt: '2026-12-28T21:00:00-05:00' },
+    ]
+    store.approvals = [{ ...store.approvals[0]!, taskId: 'task-demo', title: 'Demo permission' }]
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText('Latest recorded task completion')).toBeInTheDocument()
+    expect(screen.queryByText(/Completed deliverable|Demo permission|Seeded victory/)).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(screen.getByText('Completed tasks · 2')).toBeInTheDocument()
+    expect(screen.getByText(/Completion times alone/)).toBeInTheDocument()
+    const cards = Array.from(document.querySelectorAll('.workspace-answer button'))
+    expect(cards.map(card => card.querySelector('time')?.dateTime)).toEqual([
+      '2026-12-28T21:00:00-05:00', '2026-12-29T01:00:00Z',
+    ])
+    expect(cards[0]).toHaveTextContent('Latest task')
+    expect(cards[1]).toHaveTextContent('First task')
+    expect(store.chat.send).not.toHaveBeenCalled()
+    expect(store.goals.submit).not.toHaveBeenCalled()
+  })
+
+  it('keeps the Home and briefing counts in agreement for assigned, retrying and queued tasks', () => {
+    const store = makeStore()
+    const task = store.tasks[0]!
+    store.tasks = [
+      { ...task, id: 'retry', status: 'retrying' },
+      { ...task, id: 'assigned', status: 'assigned' },
+      { ...task, id: 'saved', status: 'queued' },
+      { ...task, id: 'task-demo', status: 'assigned' },
+      { ...task, id: 'task-failed', status: 'failed' },
+      { ...task, id: 'task-queued', status: 'queued' },
+    ]
+    store.approvals = []
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    expect(screen.getByText('2 active task records')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'Workspace summary' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(screen.getByText(/0 completed · 2 active · 1 queued · 0 pending approvals · 0 blocked/)).toBeInTheDocument()
+    expect(screen.getByText(/exclude built-in demos/)).toBeInTheDocument()
+  })
+
   it('supports keyboard 3D rotation and zoom without exposing any Reset View control', () => {
     render(
       <MemoryRouter>

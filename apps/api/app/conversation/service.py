@@ -25,6 +25,30 @@ from app.model_providers.http import is_loopback_endpoint
 from app.model_providers.ollama import OllamaProvider
 from app.model_providers.security import SECRET_KEY, redact_secrets
 
+# Fixed IDs created only by services.seed and simulator.engine. User-submitted
+# titles and generated task IDs do not establish demonstration provenance.
+_DEMONSTRATION_TASKS = frozenset(
+    {
+        "task-completed",
+        "task-demo",
+        "task-queued",
+        "task-failed",
+        "task-demo-research",
+        "task-demo-artifacts",
+    }
+)
+
+
+def _bounded_reply(reply, finish_reason):
+    if finish_reason != "length" and len(reply) <= 3000:
+        return reply
+    notice = "The model reached the reply limit. Ask it to continue for more detail."
+    text = reply[: 3000 - len(notice) - 2].rstrip()
+    # Prefer the last complete sentence, preserving the warning even when the
+    # provider returned only a partial first sentence.
+    ends = [match.end() for match in re.finditer(r"[.!?](?=\s|$)", text)]
+    return (text[: ends[-1]] if ends else text) + "\n\n" + notice
+
 
 def _task_label(title):
     label = " ".join(title.split())
@@ -94,7 +118,11 @@ class ConversationService:
     def _workspace_facts(self, installed):
         state = self.state
         system = self.system_status()
-        tasks = state.repository.list_tasks_durable()
+        tasks = [
+            task
+            for task in state.repository.list_tasks_durable()
+            if task.id not in _DEMONSTRATION_TASKS
+        ]
         agents = state.repository.agents.values()
         policy = state.goal_planning_service.policy()
         active_states = {"in_progress", "planning", "retrying", "assigned"}
@@ -149,6 +177,9 @@ class ConversationService:
             ),
             "active_task_count": sum(task.status in active_states for task in tasks),
             "task_counts": Counter(task.status for task in tasks),
+            "queued_titles": [
+                _task_label(task.title) for task in ranked if task.status == "queued"
+            ][:4],
             "recent_completions": [
                 (task.completedAt.isoformat(), _task_label(task.title))
                 for task in sorted(
@@ -167,7 +198,8 @@ class ConversationService:
                 for task in [item for item in ranked if item.status in visible_states][:8]
             ],
             "pending_approvals": sum(
-                item.status == "pending" for item in state.repository.approvals.values()
+                item.status == "pending" and item.taskId not in _DEMONSTRATION_TASKS
+                for item in state.repository.approvals.values()
             ),
             "agents": [
                 {
@@ -238,7 +270,7 @@ class ConversationService:
             )
             await asyncio.to_thread(self._require_clear_stop)
             response = await provider.execute(request)
-            reply = redact_secrets(response.content).strip()[:3000]
+            reply = redact_secrets(response.content).strip()
             if response.tool_requests or response.model != model or not reply:
                 raise DomainError(
                     "CHAT_INVALID_REPLY",
@@ -252,7 +284,7 @@ class ConversationService:
                 observed = datetime.fromisoformat(snapshot["observed_at"])
                 facts = operational_facts("capabilities", snapshot, model)
                 return choose_reply("capabilities", facts, ""), model, observed
-            return reply, model, observed
+            return _bounded_reply(reply, response.finish_reason), model, observed
 
         try:
             async with asyncio.timeout(85):

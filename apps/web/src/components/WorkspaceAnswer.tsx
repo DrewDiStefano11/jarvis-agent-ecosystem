@@ -3,13 +3,13 @@ import { Link } from 'react-router-dom'
 import { useAppStore } from '../state/AppStore'
 import { projectGroups } from '../state/projects'
 import { projectTitle } from '../state/projectVisual'
-import { matchesQuestion, type Question } from '../state/workspaceQuestions'
+import { matchesQuestion, recordedCompletions, type Question } from '../state/workspaceQuestions'
 import { AgentAvatar } from './AgentAvatar'
 
 const labels: Record<Exclude<Question, object>, string> = {
   completed: 'Completed tasks',
   approvals: 'Pending approvals',
-  active: 'Tasks in progress',
+  active: 'Active task records',
   queued: 'Queued task records',
   blocked: 'Tasks blocked by dependencies',
   failed: 'Failed tasks',
@@ -23,19 +23,27 @@ const labels: Record<Exclude<Question, object>, string> = {
 export function WorkspaceAnswer({ question, close, projectId }: { question: Question; projectId?: string; close?: () => void }) {
   const { tasks = [], approvals = [], agents = [], results, system, selectTask, selectAgent, connection, resyncRequired, error, lastSync } = useAppStore()
   const stale = connection !== 'connected' || resyncRequired || error
-  const scoped = projectId ? tasks.filter(task => task.projectId === projectId) : tasks
+  const search = typeof question === 'object'
+  const demo = Boolean(import.meta.env.VITE_SHOWCASE)
+  const visible = (id: string) => search || demo || !isSeededGoal(id)
+  const scoped = tasks.filter(task => visible(task.id) && (!projectId || task.projectId === projectId))
+  const completions = recordedCompletions(scoped)
+  const note = demo ? 'Demonstration data.' : 'Loaded task records exclude built-in demos.'
+  const freshness = stale && !demo ? 'Last-known data may be outdated. ' : ''
   const ids = new Set(scoped.map(task => task.id))
-  const reviewedArtifacts = results?.artifacts ?? []
+  const reviewedArtifacts = (results?.artifacts ?? []).filter(item => visible(item.taskId) && (!projectId || ids.has(item.taskId)))
+  const pending = approvals.filter(item => item.status === 'pending' && visible(item.taskId) && (!projectId || ids.has(item.taskId)))
 
   if (question === 'briefing') {
-    const completed = scoped.filter(t => t.status === 'completed').length
-    const active = scoped.filter(t => ['in_progress', 'planning', 'assigned'].includes(t.status)).length
+    const completed = completions.length
+    const active = scoped.filter(t => matchesQuestion(t, 'active')).length
     const queued = scoped.filter(t => t.status === 'queued').length
-    const pendingApprovals = approvals.filter(a => a.status === 'pending' && (!projectId || ids.has(a.taskId))).length
+    const pendingApprovals = pending.length
     const blocked = scoped.filter(t => t.blockedBy.length > 0 || t.status === 'failed').length
     return (
       <section className="workspace-answer" aria-live="polite">
         <strong>{projectId && <>{projectId} · </>}Workspace briefing</strong>
+        <p>{freshness}{note} Completions require a recorded time.</p>
         <p>{completed} completed · {active} active · {queued} queued · {pendingApprovals} pending approvals · {blocked} blocked/failed.</p>
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
           <Link to="/inbox" onClick={close}>Open Inbox →</Link>
@@ -69,11 +77,11 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
   }
 
   if (question === 'projects') {
-    const groups = [...projectGroups(tasks).entries()]
+    const groups = [...projectGroups(scoped).entries()]
     return (
       <section className="workspace-answer" aria-live="polite">
         <strong>Projects · {groups.length}</strong>
-        <p>Grouped by the project ID on loaded task records.</p>
+        <p>{freshness}{note} Grouped by project ID.</p>
         {groups.slice(0, 5).map(([key, items]) => (
           <Link key={key || 'unassigned'} to={'/projects?id=' + encodeURIComponent(key)} onClick={close}>
             {key || 'Unassigned'} ({items.length} tasks) →
@@ -88,7 +96,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
     return (
       <section className="workspace-answer" aria-live="polite">
         <strong>Accepted deliverables · {reviewedArtifacts.length}</strong>
-        <p>Verified results accepted from review and indexed in Library.</p>
+        <p>{freshness}Results accepted in review and indexed in Library.</p>
         {reviewedArtifacts.slice(0, 5).map(item => (
           <Link key={item.id} to={'/library?artifact=' + encodeURIComponent(item.id)} onClick={close}>
             {item.name} · {item.summary} →
@@ -104,7 +112,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
       <section className="workspace-answer" aria-live="polite">
         <strong>System health · {system?.status ?? 'unavailable'}</strong>
         <p>
-          Connection: {connection} · Emergency stop: {system?.emergencyStop ? 'ACTIVE' : 'off'} · Database: {system?.databaseHealthy ? 'healthy' : 'unavailable'}.
+          Connection: {connection} · Emergency stop {system ? system.emergencyStop ? 'ACTIVE' : 'off' : 'unknown'} · Database: {system?.databaseHealthy ? 'healthy' : 'unavailable'}.
         </p>
         <Link to="/system" onClick={close}>Open System →</Link>
       </section>
@@ -117,13 +125,13 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
   const matchingAgentIds = new Set(searchAgents.map(a => a.id))
 
   const records = question === 'approvals'
-    ? approvals.filter(item => item.status === 'pending' && (!projectId || ids.has(item.taskId)))
+    ? pending
     : typeof question === 'object'
       ? scoped.filter(item => item.id.toLowerCase() === question.search ||
         item.title.toLowerCase().replaceAll('’', "'").includes(question.search) ||
         (item.assignedAgentIds ?? []).some(id => matchingAgentIds.has(id)) ||
         (Boolean(item.assignedManagerId) && matchingAgentIds.has(item.assignedManagerId!)))
-      : scoped.filter(item => matchesQuestion(item, question))
+      : question === 'completed' ? completions : scoped.filter(item => matchesQuestion(item, question))
   const searchProjects = typeof question === 'object'
     ? [...projectGroups(tasks).entries()].filter(([key]) => key && (key.toLowerCase().includes(question.search) || projectTitle(key).toLowerCase().includes(question.search)))
     : []
@@ -137,8 +145,10 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
     <section className="workspace-answer" aria-live="polite">
       <strong>{projectId && <>{projectId} · </>}{typeof question === 'object' ? 'Matching tasks' : labels[question]} · {records.length}</strong>
       <p>
-        {stale && !import.meta.env.VITE_SHOWCASE && 'Last-known data may be outdated. '}
-        Loaded records include simulations. {question === 'queued' && 'Saved drafts can be queued without execution.'}{' '}
+        {freshness}{search ? 'Search includes labeled demonstrations.' : note}{' '}
+        {question === 'queued' && 'Saved drafts can be queued without execution.'}
+        {question === 'active' && 'Includes planning, assigned, in-progress and retrying tasks.'}
+        {question === 'completed' && 'Completion times alone do not verify autonomous execution or deployment.'}{' '}
         {lastSync && !import.meta.env.VITE_SHOWCASE && <>Synced {new Date(lastSync).toLocaleTimeString()}.</>}
       </p>
       {typeof question === 'object' && !hasAnyMatches && <p>Try the task ID or part of its title.</p>}
@@ -153,6 +163,7 @@ export function WorkspaceAnswer({ question, close, projectId }: { question: Ques
           }}
         >
           {item.title} <small>{isSeededGoal('taskId' in item ? item.taskId : item.id) && 'Demo · '}{item.status.replaceAll('_', ' ')}</small>
+          {question === 'completed' && 'completedAt' in item && item.completedAt && <time dateTime={item.completedAt}>{new Date(item.completedAt).toLocaleString()}</time>}
           {typeof question === 'object' && 'statusMessage' in item && <span>{item.statusMessage}</span>}
         </button>
       ))}
