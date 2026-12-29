@@ -18,6 +18,7 @@ export const navigationGroups = [
     links: [
       { to: '/agents', label: 'Agents', icon: 'agents', mobile: false },
       { to: '/memory', label: 'Memory', icon: 'memory', mobile: false },
+      ...(!import.meta.env.VITE_SHOWCASE ? [{ to: '/memory/personal', label: 'Personal memory', icon: 'memory', mobile: false } as const] : []),
       { to: '/library', label: 'Library', icon: 'library', mobile: false },
       { to: '/evolution', label: 'Evolution', icon: 'evolution', mobile: false },
       { to: '/audit', label: 'Activity', icon: 'activity', mobile: false },
@@ -57,7 +58,7 @@ export function ShellNavigation({ collapsed, pending, pins }: { collapsed: boole
             <NavLink
               key={to}
               to={to}
-              end={to === '/'}
+              end={to === '/' || to === '/memory'}
               title={collapsed ? label : undefined}
               aria-label={to === '/approvals' && pending > 0 ? `${label}, ${pending} pending approval records` : label}
             >
