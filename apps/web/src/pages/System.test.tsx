@@ -117,13 +117,20 @@ it('does not invent a development task count when admission measurements are una
   expect(within(panel).queryByText('0 / 1')).not.toBeInTheDocument()
 })
 
-it('reports unavailable execution and distinguishes provider configuration from capacity', () => {
+it.each([
+  ['autonomous_worker_unavailable', 'Worker unavailable. No current worker heartbeat.'],
+  ['autonomous_worker_status_unavailable', 'Worker status unavailable. Current run counts could not be read.'],
+  ['free_capacity_unavailable', 'Local execution is degraded. free capacity unavailable'],
+])('explains degraded execution with the native reason %s', (reasonCode, message) => {
   vi.mocked(useAppStore).mockReturnValue({
-    system: { status: 'degraded', simulator: { state: 'idle' }, autonomousWorker: { enabled: true, status: 'unavailable', providerReady: true, reasonCode: 'missing_worker_heartbeat' } },
+    system: { status: 'degraded', simulator: { state: 'idle' }, autonomousWorker: { enabled: true, status: 'degraded', activeExecutionCount: 0, providerReady: reasonCode !== 'free_capacity_unavailable', reasonCode } },
     connection: 'connected',
   } as unknown as ReturnType<typeof useAppStore>)
   render(<MemoryRouter><System /></MemoryRouter>)
-  expect(screen.getByText(/Worker unavailable. missing worker heartbeat/i)).toBeVisible()
+  expect(screen.getByText(message)).toBeVisible()
+  if (reasonCode === 'autonomous_worker_status_unavailable') {
+    expect(screen.queryByText(/0 running/i)).not.toBeInTheDocument()
+  }
   expect(screen.getByText(/Role qualification and current capacity require separate checks/i)).toBeInTheDocument()
 })
 

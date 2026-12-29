@@ -71,8 +71,11 @@ export function System() {
   const selectedNodeId = pickedNodeState.param === requestedNode ? pickedNodeState.id : (requestedNode || 'hub')
   const setSelectedNodeId = (id: string) => setPickedNodeState({ param: requestedNode, id })
   const worker = system?.autonomousWorker
+  const workerMissing = worker?.reasonCode === 'autonomous_worker_unavailable'
+  const workerUnknown = worker?.reasonCode === 'autonomous_worker_status_unavailable'
+  const workerState = workerUnknown ? 'Status unavailable' : workerMissing ? 'Unavailable' : worker?.status
   const host = system?.hostResources
-  const inference = worker?.inferenceMetrics
+  const inference = workerUnknown ? undefined : worker?.inferenceMetrics
   const slots = system?.inferenceCapacity
   const observation = system?.githubObservationCapacity
   const publication = system?.githubPublicationCapacity
@@ -200,16 +203,16 @@ export function System() {
       x: 332,
       y: 162,
       title: 'Autonomous Worker',
-      sub: worker ? `${worker.status} · ${worker.activeExecutionCount} running` : 'Unavailable',
-      tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : worker?.status === 'unavailable' ? 'bad' : 'warn',
+      sub: workerUnknown ? 'Status unavailable' : worker ? `${workerState} · ${worker.activeExecutionCount} running` : 'Unavailable',
+      tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : workerMissing ? 'bad' : workerUnknown ? 'unknown' : 'warn',
       color: '#22d3ee',
       icon: Bot,
       href: '/runtime',
       linkLabel: 'Inspect Planning workspace →',
       summary: 'Executes explicitly admitted bounded planning and review runs.',
       facts: [
-        ['Worker state', worker?.status ?? 'unavailable'],
-        ['Active runs', worker ? String(worker.activeExecutionCount) : '—'],
+        ['Worker state', workerState ?? 'unavailable'],
+        ['Active runs', worker && !workerUnknown ? String(worker.activeExecutionCount) : '—'],
         ['Execution mode', worker?.modelExecutionMode?.replaceAll('_', ' ') ?? '—'],
       ],
     },
@@ -310,8 +313,9 @@ export function System() {
       {Boolean(system?.expiredLeaseCount) && <p role="alert">{system?.expiredLeaseCount} expired task lease{system?.expiredLeaseCount === 1 ? ' is' : 's are'} awaiting recovery.</p>}
       {Boolean(system?.staleWorkerCount) && <p role="alert">{system?.staleWorkerCount} active worker heartbeat{system?.staleWorkerCount === 1 ? ' is' : 's are'} stale.</p>}
       {system && (!system.databaseHealthy || !system.schemaCurrent) && <p role="alert">Database connectivity or schema needs attention. Inspect the technical details and existing runtime diagnostics.</p>}
-      {worker?.enabled && worker.status === 'degraded' && <p role="alert">Local execution is degraded. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Inspect worker and provider readiness in Planning.'}</p>}
-      {worker?.enabled && worker.status === 'unavailable' && <p role="alert">Worker unavailable. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Check the worker heartbeat in Runtime.'}</p>}
+      {workerMissing && <p role="alert">Worker unavailable. No current worker heartbeat.</p>}
+      {workerUnknown && <p role="alert">Worker status unavailable. Current run counts could not be read.</p>}
+      {worker?.enabled && worker.status === 'degraded' && !workerMissing && !workerUnknown && <p role="alert">Local execution is degraded. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Inspect worker and provider readiness in Planning.'}</p>}
       {worker?.enabled === false && <p>Autonomous worker execution is disabled ({worker.reasonCode?.replaceAll('_', ' ') ?? 'enable worker execution to process queued runs'}).</p>}
     </section>
     {message && <p className="system-command-message" role="status">{message}</p>}
@@ -596,7 +600,7 @@ export function System() {
             <HealthRow label="Observed" value={date(inference?.observedAt)}/>
           </dl></section>
           <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider. Role qualification and current capacity require separate checks.</p><dl>
-            <HealthRow label="Worker" value={worker?.status ?? unknown} tone={worker?.enabled && worker.status === 'degraded' ? 'warning' : 'muted'}/>
+            <HealthRow label="Worker" value={workerState ?? unknown} tone={worker?.enabled && worker.status === 'degraded' ? 'warning' : 'muted'}/>
             <HealthRow label="Provider" value={worker ? worker.providerReady ? 'Configured' : 'Not configured' : unknown} tone="muted"/>
             <HealthRow label="Mode" value={worker?.modelExecutionMode?.replaceAll('_', ' ') ?? unknown}/>
           </dl><Link to="/runtime">Open Planning →</Link></section>

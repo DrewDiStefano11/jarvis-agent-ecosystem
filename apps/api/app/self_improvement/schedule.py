@@ -552,6 +552,10 @@ class ImprovementScheduler:
         expected = policy_digest(self.policy)
         capture, completed, refills, pending_refill = None, None, (), None
         with self.sessions() as session:
+            # sqlite3 legacy mode does not start a transaction for SELECT.
+            # Pin capacity, capture and refill history to one read snapshot.
+            if session.get_bind().dialect.name == "sqlite":
+                session.execute(text("BEGIN"))
             capacity = (
                 self.admission_capacity(session)
                 if self.policy.enabled and self.policy.auto_admit

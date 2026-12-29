@@ -967,20 +967,9 @@ async def test_retryable_failed_work_keeps_refill_waiting(schedule_app):
     assert len(scheduler.backlog.backlog.entries()) == 1
 
 
-@pytest.mark.asyncio
-async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
-    import httpx
-    from sqlalchemy import select
-
-    from app.db.models import AuditEventRow, OutboxEventRow
+def allow_schedule_read(app, actor):
     from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
 
-    app, actor, scheduler, _, _ = configure_refill(schedule_app)
-    app.state.improvement_scheduler = scheduler
-    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
-    first = await scheduler.tick(now)
-    finish_scheduled_task(app, first.task_id)
-    second = await scheduler.tick(now + timedelta(seconds=1))
     permission = app.state.identity_service.create_definition(
         "permission",
         CreatePermissionRequest(
@@ -999,6 +988,53 @@ async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
             resource_id="improvement_schedule",
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_status_uses_one_snapshot_during_concurrent_refill(schedule_app, monkeypatch):
+    import asyncio
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    allow_schedule_read(app, actor)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    measure = scheduler.admission_capacity
+    loop = asyncio.get_running_loop()
+    written = []
+
+    def concurrent_refill(session):
+        capacity = measure(session)
+        monkeypatch.setattr(scheduler, "admission_capacity", measure)
+        # The writer commits a real refill between the two halves of status.
+        refill = asyncio.run_coroutine_threadsafe(scheduler.tick(now + timedelta(seconds=1)), loop)
+        written.append(refill.result(timeout=30))
+        return capacity
+
+    monkeypatch.setattr(scheduler, "admission_capacity", concurrent_refill)
+    earlier = await asyncio.to_thread(scheduler.status, actor.actor_id)
+    assert len(written) == 1 and written[0].task_id != first.task_id
+    assert earlier.admission_capacity.work_slots_used == 0
+    assert not earlier.refills and earlier.pending_refill is None
+    later = scheduler.status(actor.actor_id)
+    assert later.admission_capacity.work_slots_used == 1
+    assert later.refills[0].selection.entry.task_id == written[0].task_id
+
+
+@pytest.mark.asyncio
+async def test_refill_history_and_tasks_reach_existing_http_state(schedule_app):
+    import httpx
+    from sqlalchemy import select
+
+    from app.db.models import AuditEventRow, OutboxEventRow
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    app.state.improvement_scheduler = scheduler
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    second = await scheduler.tick(now + timedelta(seconds=1))
+    allow_schedule_read(app, actor)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as client:

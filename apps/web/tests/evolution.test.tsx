@@ -44,6 +44,53 @@ describe('Evolution trajectory workspace', () => {
     expect(result.current.authorized).toBe(false)
     await waitFor(() => expect(result.current.loading).toBe(false))
   })
+  it('refreshes same-actor capacity on sync and clears inaccessible measurements', async () => {
+    let mode = 'occupied'
+    let release!: () => void
+    const slow = new Promise<void>(resolve => { release = resolve })
+    const stalled = vi.fn()
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      const captured = mode
+      if (captured === 'denied') throw new Error('Denied')
+      if (path.endsWith('/schedule') && captured === 'slow') {
+        stalled()
+        await slow
+      }
+      const data = path.endsWith('/schedule') ? {
+        enabled: true, auto_admit: true, maximum_active_tasks: 1, interval_seconds: 120,
+        admission_capacity: { work_slots_used: captured === 'free' ? 0 : 1, blocker: captured === 'free' ? null : 'work_limit' },
+      } : []
+      return { ok: true, json: async () => ({ data }) }
+    }))
+    const store = (lastSync: string) => vi.mocked(useAppStore).mockReturnValue({
+      runtime: { actorId: 'same' }, lastSync, system: { environment: 'production', autonomousWorker: {
+        inferenceMetrics: { successfulExecutionRate: 0 },
+      } },
+    } as unknown as ReturnType<typeof useAppStore>)
+    store('one')
+    const { rerender } = render(<MemoryRouter><Evolution /></MemoryRouter>)
+    fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
+    expect(await screen.findByText(/Work limit reached/)).toBeVisible()
+    expect(screen.getByRole('tab', { name: 'ROUTING · 0%' })).toBeInTheDocument()
+    expect(screen.getByText(/0 candidates/i)).toBeInTheDocument()
+    mode = 'slow'
+    store('two')
+    rerender(<MemoryRouter><Evolution /></MemoryRouter>)
+    await waitFor(() => expect(stalled).toHaveBeenCalled())
+    expect(screen.queryByText(/Work limit reached/)).not.toBeInTheDocument()
+    mode = 'free'
+    store('three')
+    rerender(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(await screen.findByText('0 of 1 work slots occupied')).toBeVisible()
+    await act(async () => { release(); await slow })
+    expect(screen.queryByText(/Work limit reached/)).not.toBeInTheDocument()
+    mode = 'denied'
+    store('four')
+    rerender(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(await screen.findByText(/Backend baselines unavailable/)).toBeVisible()
+    expect(screen.queryByText(/work slots occupied/)).not.toBeInTheDocument()
+    expect(screen.getByText(/baselines unavailable · candidates unavailable/i)).toBeVisible()
+  })
   it('renders capability trajectory, switches filters, inspects proposed horizon, and opens native task', () => {
     const selectTask = vi.fn()
     vi.mocked(useAppStore).mockReturnValue({
@@ -84,6 +131,9 @@ describe('Evolution trajectory workspace', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: /ROUTING/i }))
     expect(screen.getByText(/No rate reported · Showcase snapshot/i)).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'ROUTING · Unavailable' })).toBeInTheDocument()
+    expect(screen.getByText(/Showcase snapshot across 5 of 6 subsystems/)).toBeInTheDocument()
+    expect(screen.getByText(/candidates unavailable/i)).toBeInTheDocument()
     expect(screen.getByText('Demonstration records')).toBeInTheDocument()
     fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
     expect(screen.getByText(/Admitted backlog/i)).toBeInTheDocument()

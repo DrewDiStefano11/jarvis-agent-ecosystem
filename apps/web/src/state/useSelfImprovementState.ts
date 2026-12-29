@@ -91,6 +91,8 @@ export interface SelfImprovementState {
   error: string | null
   authorized: boolean
   available?: { backlog: boolean; candidates: boolean }
+  baselinesAvailable?: boolean
+  observedAt?: string
   baselines: SelfImprovementAnalysis[]
   backlog: ImprovementBacklogItem[]
   candidates: ImprovementCandidate[]
@@ -98,11 +100,15 @@ export interface SelfImprovementState {
   refresh: () => Promise<void>
 }
 
-export function useSelfImprovementState(actorId?: string): SelfImprovementState {
+export function useSelfImprovementState(actorId?: string, lastSync?: string | null): SelfImprovementState {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const sequence = useRef(0)
-  const [owner, setOwner] = useState<string>()
+  const [snapshot, setSnapshot] = useState<{
+    actor?: string
+    sync?: string | null
+    observedAt: string
+  }>()
   const [available, setAvailable] = useState({ backlog: false, candidates: false })
   const [baselines, setBaselines] = useState<SelfImprovementAnalysis[]>([])
   const [backlog, setBacklog] = useState<ImprovementBacklogItem[]>([])
@@ -111,15 +117,17 @@ export function useSelfImprovementState(actorId?: string): SelfImprovementState 
 
   const refresh = useCallback(async () => {
     const generation = ++sequence.current
+    setSnapshot(undefined)
     setLoading(true)
     setError(null)
     try {
       const nextBaselines = await request<SelfImprovementAnalysis[]>('/api/self-improvement/baselines?limit=10')
       if (generation !== sequence.current) return
-      setBaselines(Array.isArray(nextBaselines) ? nextBaselines : [])
+      if (!Array.isArray(nextBaselines)) throw new Error('Invalid baseline response')
+      setBaselines(nextBaselines)
 
       if (!actorId) {
-        setOwner(undefined)
+        setSnapshot({ actor: actorId, sync: lastSync, observedAt: new Date().toISOString() })
         setBacklog([])
         setCandidates([])
         setSchedule(null)
@@ -134,7 +142,7 @@ export function useSelfImprovementState(actorId?: string): SelfImprovementState 
       ])
 
       if (generation !== sequence.current) return
-      setOwner(actorId)
+      setSnapshot({ actor: actorId, sync: lastSync, observedAt: new Date().toISOString() })
       setAvailable({
         backlog: backlogRes.status === 'fulfilled' && Array.isArray(backlogRes.value),
         candidates: candidatesRes.status === 'fulfilled' && Array.isArray(candidatesRes.value),
@@ -144,13 +152,17 @@ export function useSelfImprovementState(actorId?: string): SelfImprovementState 
       setSchedule(scheduleRes.status === 'fulfilled' ? scheduleRes.value : null)
     } catch {
       if (generation !== sequence.current) return
-      setOwner(undefined)
+      setSnapshot(undefined)
       setBaselines([])
+      setBacklog([])
+      setCandidates([])
+      setSchedule(null)
+      setAvailable({ backlog: false, candidates: false })
       setError('Self-improvement records unavailable')
     } finally {
       if (generation === sequence.current) setLoading(false)
     }
-  }, [actorId])
+  }, [actorId, lastSync])
 
   const invalidate = useCallback(() => { sequence.current++ }, [])
   useEffect(() => {
@@ -161,9 +173,15 @@ export function useSelfImprovementState(actorId?: string): SelfImprovementState 
     return () => { active = false; invalidate() }
   }, [refresh, invalidate])
 
-  const current = Boolean(actorId && owner === actorId)
+  // A new actor or AppStore sync invalidates the old observation even
+  // before the effect starts its requests. A failed refresh cannot revive it.
+  const observed = snapshot !== undefined && snapshot.actor === actorId && snapshot.sync === lastSync
+  const current = observed && Boolean(actorId)
   return {
-    loading, error, baselines, refresh,
+    loading, error, refresh,
+    baselines: observed ? baselines : [],
+    baselinesAvailable: observed,
+    observedAt: observed ? snapshot.observedAt : undefined,
     authorized: current && (available.backlog || available.candidates || schedule !== null),
     available: current ? available : { backlog: false, candidates: false },
     backlog: current ? backlog : [],

@@ -50,7 +50,7 @@ interface CapabilityTrack {
   id: string
   shortLabel: string
   name: string
-  pct: number
+  pct: number | null
   detail: string
   basis: string
 }
@@ -112,8 +112,10 @@ function radarVertex(angleDeg: number, ratio: number, cx = 64, cy = 56, maxR = 3
 }
 
 export function Evolution() {
-  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, demoPulse, selectTask, selectAgent } = useAppStore()
-  const si = useSelfImprovementState(runtime?.actorId)
+  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, lastSync, demoPulse, selectTask, selectAgent } = useAppStore()
+  const si = useSelfImprovementState(runtime?.actorId, lastSync)
+  const hasBaselines = si.baselinesAvailable ?? (!si.loading && !si.error)
+  const hasCandidates = si.available?.candidates ?? si.authorized
   const refillAdmissions = new Set(si.schedule?.refills?.flatMap(({ selection }) =>
     selection.entry && selection.entry.task_id !== si.schedule?.result?.task_id ? [selection.entry.task_id] : [],
   )).size
@@ -165,7 +167,7 @@ export function Evolution() {
 
     const worker = system?.autonomousWorker
     const infRate = worker?.inferenceMetrics?.successfulExecutionRate
-    const routingPct = infRate == null ? 0 : Math.round(infRate * 100)
+    const routingPct = infRate == null ? null : Math.min(100, Math.round(infRate * 100))
 
     return [
       {
@@ -212,7 +214,7 @@ export function Evolution() {
         id: 'routing',
         shortLabel: 'ROUTING',
         name: 'Zero-Cost Router',
-        pct: Math.min(100, routingPct),
+        pct: routingPct,
         detail: worker ? `Provider ${worker.providerReady ? 'configured' : 'not configured'} · ${infRate != null ? `${routingPct}% recorded execution success` : 'No execution rate reported'}. Verify role qualification and remaining capacity separately.` : 'Worker telemetry unavailable',
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from worker & inference metrics',
       },
@@ -294,11 +296,12 @@ export function Evolution() {
   const completedCount = confirmedItems.filter(i => !i.demonstration && i.kind === 'completed').length
   const activeCount = confirmedItems.filter(i => !i.demonstration && i.kind === 'active').length
   const activeTrack = capabilityTracks[activeTrackIdx] ?? capabilityTracks[0]!
-  const avgMaturity = Math.round(capabilityTracks.reduce((s, t) => s + t.pct, 0) / capabilityTracks.length)
+  const scores = capabilityTracks.flatMap(track => track.pct == null ? [] : [track.pct])
+  const avgMaturity = scores.length ? Math.round(scores.reduce((sum, value) => sum + value, 0) / scores.length) : null
 
-  const radarPolygon = capabilityTracks
-    .map((track, idx) => {
-      const pt = radarVertex(idx * 60, track.pct / 100)
+  const radarPolygon = scores.length !== capabilityTracks.length ? null : scores
+    .map((score, idx) => {
+      const pt = radarVertex(idx * 60, score / 100)
       return `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`
     })
     .join(' ')
@@ -512,8 +515,9 @@ export function Evolution() {
                   const pt = radarVertex(idx * 60, 1)
                   return <line key={idx} x1="64" y1="56" x2={pt.x} y2={pt.y} stroke="rgba(255,255,255,0.07)" strokeWidth="0.8" />
                 })}
-                <polygon points={radarPolygon} fill="rgba(139, 92, 246, 0.25)" stroke="#a78bfa" strokeWidth="1.6" />
+                {radarPolygon && <polygon points={radarPolygon} fill="rgba(139, 92, 246, 0.25)" stroke="#a78bfa" strokeWidth="1.6" />}
                 {capabilityTracks.map((track, idx) => {
+                  if (track.pct == null) return null
                   const pt = radarVertex(idx * 60, track.pct / 100)
                   const isHot = idx === activeTrackIdx
                   return (
@@ -531,8 +535,8 @@ export function Evolution() {
               </svg>
               <div className="evo-radar-summary">
                 <span>Activity estimate</span>
-                <strong>{avgMaturity}%</strong>
-                <small>{isShowcase ? 'Showcase snapshot across 6 OS subsystems' : 'Illustrative estimate across 6 subsystems'}</small>
+                <strong>{avgMaturity == null ? 'Unavailable' : `${avgMaturity}%`}</strong>
+                <small>{isShowcase ? 'Showcase snapshot' : 'Illustrative estimate'} across {scores.length} of {capabilityTracks.length} subsystems</small>
               </div>
             </div>
 
@@ -547,17 +551,17 @@ export function Evolution() {
                     className={`evo-cap-pill${idx === activeTrackIdx ? ' is-active' : ''}`}
                     onClick={() => setActiveTrackIdx(idx)}
                   >
-                    {track.shortLabel} · {track.pct}%
+                    {track.shortLabel} · {track.pct == null ? 'Unavailable' : `${track.pct}%`}
                   </button>
                 ))}
               </div>
               <div className="evo-cap-active-row">
                 <strong>{activeTrack.name}</strong>
-                <span>{activeTrack.id === 'routing' && system?.autonomousWorker?.inferenceMetrics?.successfulExecutionRate == null ? 'No rate reported' : `${activeTrack.pct}%`} · {activeTrack.basis}</span>
+                <span>{activeTrack.pct == null ? 'No rate reported' : `${activeTrack.pct}%`} · {activeTrack.basis}</span>
               </div>
-              <div className="evo-cap-track" aria-hidden="true">
+              {activeTrack.pct != null && <div className="evo-cap-track" aria-hidden="true">
                 <div className="evo-cap-fill" style={{ width: `${activeTrack.pct}%` }} />
-              </div>
+              </div>}
               <p className="evo-cap-desc">{activeTrack.detail}</p>
             </div>
           </section>
@@ -636,15 +640,15 @@ export function Evolution() {
 
           <details className="evo-boundaries-drawer">
             <summary>
-              <span>Self-Improvement Engine ({si.baselines.length} baselines · {si.candidates.length} candidates)</span>
+              <span>Self-Improvement Engine ({hasBaselines ? `${si.baselines.length} baselines` : 'Baselines unavailable'} · {hasCandidates ? `${si.candidates.length} candidates` : 'Candidates unavailable'})</span>
               <ChevronDown size={14} />
             </summary>
             <div className="evo-boundaries-list">
               {si.loading && <small className="muted">Querying /api/self-improvement endpoints…</small>}
               {si.error && <small className="muted">Backend baselines unavailable: {si.error}</small>}
-              <div className="evo-kv-row"><span>Baselines recorded</span><strong>{si.baselines.length}</strong></div>
+              <div className="evo-kv-row"><span>Baselines recorded</span><strong>{hasBaselines ? si.baselines.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row"><span>Admitted backlog loaded</span><strong>{(si.available?.backlog ?? si.authorized) ? si.backlog.length : 'Unavailable'}</strong></div>
-              <div className="evo-kv-row"><span>Unselected candidates loaded</span><strong>{(si.available?.candidates ?? si.authorized) ? si.candidates.length : 'Unavailable'}</strong></div>
+              <div className="evo-kv-row"><span>Unselected candidates loaded</span><strong>{hasCandidates ? si.candidates.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row">
                 <span>Refill scheduler</span>
                 <strong>{si.schedule ? (si.schedule.enabled ? `Enabled (${si.schedule.interval_seconds}s)` : 'Disabled') : (runtime?.actorId ? 'Unavailable' : 'Select identity')}</strong>
@@ -652,6 +656,7 @@ export function Evolution() {
               {si.schedule?.enabled && !si.schedule.auto_admit && <small>Automatic admission is disabled.</small>}
               {si.schedule?.enabled && si.schedule.auto_admit && (
                 <div>
+                  {capacity && si.observedAt && <small>Schedule observed at {new Date(si.observedAt).toLocaleTimeString()}</small>}
                   {capacity && si.schedule.maximum_active_tasks != null
                     ? <p>{capacity.work_slots_used} of {si.schedule.maximum_active_tasks} work slots occupied</p>
                     : <small>Work slot measurements unavailable.</small>}
