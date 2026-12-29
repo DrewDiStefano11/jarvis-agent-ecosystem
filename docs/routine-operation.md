@@ -218,6 +218,20 @@ the actual authorized candidate under the pinned rules.
 
 ### Scoped check issuance
 
+Keep the last installation, issuer and owner withdrawal checks local,
+synchronous and bounded. The protected host must provide a current
+revocation source keyed by the exact signed grant digest, reject an
+unavailable source and prevent a withdrawn grant from becoming live again.
+A revocation callback returns literal False only while authorization holds.
+Do not perform a network lookup or wait for an approval inside that final
+callback. After remote evidence and native claim reads, the producer
+rechecks withdrawal and expiry before sending a check or invalidation.
+The integrator repeats those checks on any owner-backed destination proof
+before marking ready or merging. These are local preconditions. GitHub
+enforces the enrolled server rules when processing the request. There is
+no atomic transaction between local revocation and GitHub's response.
+Hold an uncertain write for readback before taking further action.
+
 The protected reviewer and governance launchers each supply their own
 `CheckAppPins`, `AppAssertionProvider` and live installation guard to
 `installation_credential(target, pins, provider, guard=guard)`.
