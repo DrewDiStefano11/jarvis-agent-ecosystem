@@ -15,6 +15,7 @@ from app.goals.repository import ConversationRow
 from app.models.personal_memory import (
     ConversationMatch,
     ConversationMemoryControls,
+    MemoryCategory,
     MemoryControls,
     MemoryDraft,
     MemoryQuery,
@@ -286,7 +287,9 @@ class PersonalMemoryRepository:
             row.revision += 1
 
     @staticmethod
-    def _query(session, filters, *, include_global=False):
+    def _query(
+        session, filters, *, include_global=False, exclude_category: MemoryCategory | None = None
+    ):
         query = select(MemoryRow).where(MemoryRow.status == filters.status)
         if filters.status != "superseded":
             query = query.where(active(datetime.now(UTC)))
@@ -299,6 +302,8 @@ class PersonalMemoryRepository:
             query = query.where(MemoryRow.project_id.is_(None))
         if filters.category:
             query = query.where(MemoryRow.category == filters.category)
+        if exclude_category is not None:
+            query = query.where(MemoryRow.category != exclude_category)
         if filters.source:
             query = query.where(MemoryRow.source == filters.source)
         if filters.updatedAfter:
@@ -321,7 +326,14 @@ class PersonalMemoryRepository:
         with self.leases.session_factory() as session:
             return [record(row) for row in self._query(session, filters)]
 
-    def recall(self, query, *, conversation_id, character_budget):
+    def recall(
+        self,
+        query,
+        *,
+        conversation_id,
+        character_budget,
+        exclude_category: MemoryCategory | None = None,
+    ):
         """Select records for local recall. The model path must enforce its own full prompt budget."""
         if character_budget <= 0 or not query.strip():
             return []
@@ -342,7 +354,9 @@ class PersonalMemoryRepository:
             )
             selected = []
             seen = set()
-            for row in self._query(session, filters, include_global=True):
+            for row in self._query(
+                session, filters, include_global=True, exclude_category=exclude_category
+            ):
                 if row.normalized_text not in seen and len(row.text) <= remaining:
                     selected.append(record(row))
                     seen.add(row.normalized_text)

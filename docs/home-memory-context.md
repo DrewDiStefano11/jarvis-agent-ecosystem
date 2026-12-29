@@ -11,9 +11,11 @@ checks and capacity admission around the call.
 This module accepts only the configured loopback Ollama chat model and rejects
 cloud model names before reading memory. Do not call it from operational fact
 ranking, structured replies, or qualified hosted chat. Saved records are JSON
-reference data with source labels. They appear before the current text in the final user-role message. Saved instructions remain available in the memory manager and manual
-preview. The fixed system prompt governs the response and the current user
-message is always last.
+reference data with source labels. They appear before the current text in the
+final user-role message. Automatic recall excludes saved instructions before
+ranking candidates and applying recall limits. The memory manager and manual
+preview still include saved instructions. The fixed system prompt governs the
+response and the current user message is always last.
 
 The builder caps UTF-8 message content at 10,000 bytes, including the system
 prompt and the current message. Saved memory, including serialization, uses at

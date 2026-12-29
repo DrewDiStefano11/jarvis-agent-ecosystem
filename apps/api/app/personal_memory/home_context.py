@@ -88,12 +88,11 @@ def local_home_messages(
     memory_budget = min(_MEMORY_BYTES, remaining - _size(_MEMORY_RULE) - _size(_CURRENT_MESSAGE))
     if memory_budget > 0:
         for item in memory.recall(
-            user_message, conversation_id=conversation_id, character_budget=memory_budget
+            user_message,
+            conversation_id=conversation_id,
+            character_budget=memory_budget,
+            exclude_category="instruction",
         ):
-            # Exclude saved instructions from automatic use. They stay available
-            # in the memory manager and manual recall preview.
-            if item.category == "instruction":
-                continue
             entry = {
                 "id": str(item.id),
                 "source": item.source,
