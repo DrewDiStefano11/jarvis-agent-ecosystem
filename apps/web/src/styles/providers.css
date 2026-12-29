@@ -760,6 +760,10 @@
 .res-provider-options button { padding: 7px 9px; border-radius: 4px; white-space: nowrap; }
 .res-provider-options button:hover:not(:disabled) { background: #332748; }
 .res-provider-details { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px; padding: 12px 14px; border-top: 1px solid #282536; font-size: .79rem; }
+.res-provider-model-details { display: grid; gap: 8px; margin-bottom: 10px; }
+.res-provider-model-details select { display: block; width: 100%; min-width: 0; margin-top: 4px; }
+.res-provider-model-details button { justify-self: start; }
+.res-provider-model-details ol { margin: 0; padding-inline-start: 17px; overflow-wrap: anywhere; }
 .res-provider-details h4 { margin: 0 0 5px; }
 .res-provider-details p,
 .res-provider-details ul { color: var(--muted); margin: 0 0 9px; overflow-wrap: anywhere; }

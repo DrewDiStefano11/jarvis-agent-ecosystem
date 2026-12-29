@@ -595,3 +595,25 @@ sends no inference requests and creates no scheduling or routing records.
 
 [Kilo catalog documentation](https://kilo.ai/docs/gateway/models-and-providers)
 and [OpenRouter catalog documentation](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties).
+
+### Model inspection preferences and measurements
+
+Expand a saved provider to inspect model identifiers from configuration, the
+saved catalog, or the operator's manual test history. Native operators can
+favorite models, put favorites first, and resume the last inspected model in
+the same browser. Favorites and inspection preferences are scoped by local
+operator, provider profile name, and integration. Hosted Resources offers
+session-local inspection. The controls perform no provider requests and do
+not change assigned roles, activation, routing or fallback policy.
+
+The details view matches manual measurements on provider, integration and
+exact model identifier. It separates completed, failed, interrupted and
+running records and shows the five latest matching records from the existing
+bounded history. Median successful-request latency excludes failed attempts and
+missing measurements. The 95th percentile uses the nearest-rank method and is
+shown with at least 20 successful measurements. Reported output tokens per
+second divides reported output by summed request elapsed time over successful
+tests with exact token usage and positive latency. Catalog presence describes
+the last saved observation for the current profile revision. The routing
+inspector displays manual mean latency separately from any exact-model
+qualification or inference summary.

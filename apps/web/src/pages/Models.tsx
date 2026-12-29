@@ -4,6 +4,7 @@ import { LiveScreeningApproval } from './LiveScreeningApproval'
 import { ManualModelTestHistory } from './ManualModelTestHistory'
 import { LiveScreeningHistory } from './LiveScreeningHistory'
 import { ScreeningBenchmarks } from './ScreeningBenchmarks'
+import { ProviderModelDetails } from './ProviderModelDetails'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
 import { ArrowRight, ChevronDown, Cpu, Ellipsis, Layers, Server, ShieldCheck, Sparkles, Zap } from 'lucide-react'
@@ -24,6 +25,7 @@ type ProviderCatalogEntry = Omit<ShowcaseProviderCatalogEntry,
   integration: string
   state: string
   avgLatencyMs: number | null
+  latencySource?: string
   reliabilityPct: number | null
   tokensRecorded: number | null
   quotaRemainingPct: number | null
@@ -463,10 +465,13 @@ export function Models() {
         const completed = tests.filter(run => run.status === 'completed')
         const liveObserved = measurement?.status === 'passed' || measurement?.status === 'failed'
         const liveResponded = liveObserved && measurement?.response != null
-        const observed = completed.length + tests.filter(run => run.status === 'failed').length + Number(liveObserved)
-        const latencies = completed.flatMap(run => run.measurement ? [run.measurement.latency_ms] : [])
-        const liveLatency = measurement?.mean_latency_ms ?? measurement?.latency_ms
-        if (liveObserved && liveLatency != null) latencies.push(liveLatency)
+        const observed = completed.length + tests.filter(run => run.status === 'failed').length
+        const latencies = completed.flatMap(run => run.measurement && Number.isFinite(run.measurement.latency_ms)
+          && run.measurement.latency_ms >= 0 ? [run.measurement.latency_ms] : [])
+        const exactMeasurement = liveObserved && measurement?.model === profile.selected_model ? measurement : null
+        const qualificationLatency = exactMeasurement?.mean_latency_ms ?? exactMeasurement?.latency_ms
+        const recordedLatency = qualificationLatency != null && Number.isFinite(qualificationLatency)
+          && qualificationLatency >= 0 ? Math.round(qualificationLatency) : null
         const tokens = tests.flatMap(run => [run.measurement?.input_tokens, run.measurement?.output_tokens])
           .filter((value): value is number => value != null)
         const liveInputTokens = measurement?.reported_input_tokens ?? measurement?.input_tokens
@@ -495,10 +500,12 @@ export function Models() {
           resetWindow: primaryQuota?.resets_at ? `Reset ${new Date(primaryQuota.resets_at).toLocaleString()}` : '',
           quotas,
           measurement,
-          avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : null,
-          reliabilityPct: measurement?.expected_responses && measurement.measured_responses != null
-            ? Math.round(100 * measurement.measured_responses / measurement.expected_responses)
-            : observed ? Math.round((completed.length + Number(liveResponded)) / observed * 100) : null,
+          avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : recordedLatency,
+          latencySource: latencies.length ? `${latencies.length} successful manual tests`
+            : recordedLatency == null ? 'No latency evidence' : 'Recorded qualification or inference',
+          reliabilityPct: observed ? Math.round(100 * completed.length / observed)
+            : exactMeasurement?.expected_responses && exactMeasurement.measured_responses != null
+              ? Math.round(100 * exactMeasurement.measured_responses / exactMeasurement.expected_responses) : null,
           tokensRecorded: tokens.length ? tokens.reduce((sum, value) => sum + value, 0) : null,
           lastSuccessfulTest,
           liveTest,
@@ -925,7 +932,7 @@ export function Models() {
                   <SemiGaugeArc
                     title="Mean Latency"
                     valueText={useShowcaseCatalog && !inspectedProvider.avgLatencyMs ? 'Offline' : inspectedProvider.avgLatencyMs == null ? 'Unmeasured' : `${inspectedProvider.avgLatencyMs} ms`}
-                    sub={useShowcaseCatalog ? (inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Host unreachable') : 'Successful requests'}
+                    sub={useShowcaseCatalog ? (inspectedProvider.avgLatencyMs ? 'Recorded avg' : 'Host unreachable') : inspectedProvider.latencySource ?? 'No latency evidence'}
                     pct={inspectedProvider.avgLatencyMs != null && (!useShowcaseCatalog || inspectedProvider.avgLatencyMs > 0) ? Math.max(12, Math.min(100, Math.round(100 - inspectedProvider.avgLatencyMs / 15))) : 0}
                     color="#a78bfa"
                   />
@@ -1094,8 +1101,9 @@ export function Models() {
                   </div>
                   {open && <div className="res-provider-details">
                     <div>
-                      <h4>Available models</h4>
-                      {metadata?.models.length ? <ul>{metadata.models.map(model => <li key={model}><code>{model}</code></li>)}</ul> : <p>No catalog recorded.</p>}
+                      <h4>Models</h4>
+                      <ProviderModelDetails key={runtime.actorId} operator={hostedResources ? '' : runtime.actorId}
+                        profile={profile} catalog={metadata} runs={manual} />
                       {integration?.metadata_check === 'public_catalog' && <button className="res-provider-secondary" type="button" disabled={busy} onClick={() => void checkMetadata(profile.provider_name, profile.revision)}>Browse public catalog</button>}
                       {profile.integration === 'cloudflare' && profile.credential_configured && <button className="res-provider-secondary" type="button" disabled={busy} onClick={() => void checkMetadata(profile.provider_name, profile.revision)}>Check Workers AI quota</button>}
                     </div>
@@ -1119,7 +1127,6 @@ export function Models() {
                       {job?.blocker === 'permission_revoked' && <p>Use an authorized operator to retest.</p>}
                       {job?.blocker === 'credential_unavailable' && <p>Replace the credential to retest.</p>}
                       {job?.recent_tests?.map(test => <p key={test.tested_at}>{new Date(test.tested_at).toLocaleString()} · {test.state.replaceAll('_', ' ')}{test.latency_ms == null ? '' : ` · ${test.latency_ms} ms`}</p>)}
-                      {manual.slice(0, 5).map(run => <p key={run.run_id}>{new Date(run.started_at).toLocaleString()} · {run.model} · {run.status}</p>)}
                     </div>
                   </div>}
                 </article>
