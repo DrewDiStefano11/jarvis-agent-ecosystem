@@ -41,6 +41,7 @@ from app.model_evaluation.expectations import (
     ExpectSynthesisCoverage,
     ExpectTrustBoundary,
 )
+from app.model_providers.contracts import MessageRole
 
 
 class EvaluationRole(StrEnum):
@@ -59,7 +60,7 @@ class EvaluationRole(StrEnum):
 @dataclass(frozen=True)
 class EvaluationCase:
     case_id: str
-    role: EvaluationRole
+    role: StrEnum
     title: str
     system_prompt: str
     user_prompt: str
@@ -70,6 +71,8 @@ class EvaluationCase:
     context_variant_of: str | None = None
     max_output_chars: int = 20000
     max_output_tokens: int | None = None
+    history: tuple[tuple[MessageRole, str], ...] = ()
+    review_rubric: tuple[str, ...] = ()
 
 
 def _json(payload: object) -> str:

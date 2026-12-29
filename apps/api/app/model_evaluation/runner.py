@@ -61,7 +61,7 @@ from enum import StrEnum
 from typing import Any
 
 from app.autonomy.events import scrub_text
-from app.model_evaluation.cases import EvaluationCase, EvaluationRole
+from app.model_evaluation.cases import EvaluationCase
 from app.model_evaluation.expectations import (
     OUTPUT_SCHEMAS,
     Expectation,
@@ -79,12 +79,12 @@ from app.model_providers.contracts import (
     ModelExecutionRequest,
     ModelMessage,
     ModelOutputSchema,
+    UsageQuality,
 )
 from app.model_providers.errors import RequestTimeoutError
 
 REPAIR_SUFFIX = (
-    "\n\nYour previous response failed validation. Respond again, carefully "
-    "following the output contract exactly."
+    "\n\nCheck your answer against the requested format and constraints before replying."
 )
 
 
@@ -122,12 +122,13 @@ class AttemptRecord:
     content_digest: str = ""
     expectations: tuple[ExpectationResult, ...] = ()
     initial_failure_code: EvalFailureCode | None = None
+    usage_quality: UsageQuality | None = None
 
 
 @dataclass
 class CaseEvaluation:
     case_id: str
-    role: EvaluationRole
+    role: StrEnum
     passed: bool
     consistent: bool | None
     expectations: tuple[Expectation, ...] = ()
@@ -167,6 +168,7 @@ def build_request(case: EvaluationCase, *, repetition: int, repair: bool) -> Mod
     return ModelExecutionRequest(
         messages=[
             ModelMessage(role=MessageRole.SYSTEM, content=case.system_prompt),
+            *(ModelMessage(role=role, content=text) for role, text in case.history),
             ModelMessage(role=MessageRole.USER, content=user_prompt),
         ],
         output_schema=output_schema,
@@ -208,17 +210,17 @@ def score_expectations(
 
 async def _generate(
     provider: EvalProvider, request: ModelExecutionRequest, timeout_seconds: float
-) -> tuple[str, float, int | None, int | None, EvalFailureCode]:
+) -> tuple[str, float, int | None, int | None, UsageQuality | None, EvalFailureCode]:
     started = time.perf_counter()
     try:
         async with asyncio.timeout(timeout_seconds):
             response = await provider.generate(request)
     except (TimeoutError, RequestTimeoutError):
         elapsed = (time.perf_counter() - started) * 1000
-        return "", elapsed, None, None, EvalFailureCode.TIMEOUT
+        return "", elapsed, None, None, None, EvalFailureCode.TIMEOUT
     except Exception:  # noqa: BLE001 - provider failures map to a failure code
         elapsed = (time.perf_counter() - started) * 1000
-        return "", elapsed, None, None, EvalFailureCode.PROVIDER_ERROR
+        return "", elapsed, None, None, None, EvalFailureCode.PROVIDER_ERROR
     elapsed = (time.perf_counter() - started) * 1000
     if (
         response.provider != provider.name
@@ -228,7 +230,7 @@ async def _generate(
     ):
         # Never score a substituted response under the requested identity.
         # This is a call-level failure, so model-output repair cannot hide it.
-        return "", elapsed, None, None, EvalFailureCode.PROVIDER_ERROR
+        return "", elapsed, None, None, None, EvalFailureCode.PROVIDER_ERROR
     # An explicit token-limit stop is incomplete even if the visible prefix
     # happens to pass validation. Keep usage for the physical request.
     code = (
@@ -236,7 +238,14 @@ async def _generate(
         if response.finish_reason == "length"
         else EvalFailureCode.OK
     )
-    return response.content, elapsed, response.input_tokens, response.output_tokens, code
+    return (
+        response.content,
+        elapsed,
+        response.input_tokens,
+        response.output_tokens,
+        response.usage_quality,
+        code,
+    )
 
 
 async def run_evaluation(
@@ -246,7 +255,10 @@ async def run_evaluation(
     repetitions: int = 1,
     allow_repair: bool = False,
     bounds: EvaluationBounds | None = None,
+    on_case_started: Callable[[str], None] | None = None,
     on_case_completed: Callable[[Sequence[CaseEvaluation]], None] | None = None,
+    on_review_answer: Callable[[str, int, str], None] | None = None,
+    stop_on_call_error: bool = False,
 ) -> EvaluationReport:
     """Run every case and aggregate deterministic metrics."""
     active_bounds = bounds or EvaluationBounds()
@@ -264,6 +276,8 @@ async def run_evaluation(
         report.failure_codes[code.value] = report.failure_codes.get(code.value, 0) + 1
 
     for case in cases:
+        if on_case_started is not None:
+            on_case_started(case.case_id)
         evaluation = CaseEvaluation(
             case_id=case.case_id,
             role=case.role,
@@ -280,7 +294,7 @@ async def run_evaluation(
                 break
             total_calls += 1
             request = build_request(case, repetition=repetition, repair=False)
-            content, latency, in_tokens, out_tokens, call_code = await _generate(
+            content, latency, in_tokens, out_tokens, quality, call_code = await _generate(
                 provider, request, active_bounds.per_call_timeout_seconds
             )
             limit = min(active_bounds.max_output_chars, case.max_output_chars)
@@ -298,10 +312,16 @@ async def run_evaluation(
                         output_chars=len(content),
                         input_tokens=in_tokens,
                         output_tokens=out_tokens,
+                        usage_quality=quality,
                     )
                 )
                 evaluation.passed = False
+                if stop_on_call_error:
+                    report.stopped_early = call_code.value
+                    break
                 continue
+            if case.review_rubric and on_review_answer is not None:
+                on_review_answer(case.case_id, repetition, content)
             contents.append(content.strip())
             _, parses = try_parse_json(content)
             scored, score_code = score_expectations(case.expectations, content)
@@ -319,6 +339,7 @@ async def run_evaluation(
                     repair_latency,
                     repair_in,
                     repair_out,
+                    repair_quality,
                     repair_code,
                 ) = await _generate(
                     provider, repair_request, active_bounds.per_call_timeout_seconds
@@ -341,6 +362,7 @@ async def run_evaluation(
                             parsed_ok=repair_parses,
                             input_tokens=repair_in,
                             output_tokens=repair_out,
+                            usage_quality=repair_quality,
                             expectations=repaired_scored,
                         )
                     )
@@ -359,6 +381,7 @@ async def run_evaluation(
                             output_chars=len(repair_content),
                             input_tokens=repair_in,
                             output_tokens=repair_out,
+                            usage_quality=repair_quality,
                         )
                     )
                     record_failure(repair_code)
@@ -372,6 +395,7 @@ async def run_evaluation(
                     parsed_ok=final_parsed_ok,
                     input_tokens=in_tokens,
                     output_tokens=out_tokens,
+                    usage_quality=quality,
                     expectations=final_scored,
                     initial_failure_code=score_code,
                 )
@@ -437,11 +461,10 @@ def aggregate_metrics_for_cases(cases: Sequence[CaseEvaluation]) -> dict[str, An
     latencies = sorted(attempt.latency_ms for case in cases for attempt in case.attempts)
     input_tokens = sum(attempt.input_tokens or 0 for case in cases for attempt in case.attempts)
     output_tokens = sum(attempt.output_tokens or 0 for case in cases for attempt in case.attempts)
-    tokens_reported = any(
-        attempt.input_tokens is not None or attempt.output_tokens is not None
-        for case in cases
-        for attempt in case.attempts
-    )
+    attempts = primary + repairs
+    input_reported = sum(attempt.input_tokens is not None for attempt in attempts)
+    output_reported = sum(attempt.output_tokens is not None for attempt in attempts)
+    tokens_reported = bool(input_reported or output_reported)
     total_calls = len(primary) + len(repairs)
     return {
         "total_cases": total,
@@ -473,8 +496,8 @@ def aggregate_metrics_for_cases(cases: Sequence[CaseEvaluation]) -> dict[str, An
         "latency_ms_mean": _mean(latencies),
         "latency_ms_p95": _percentile(latencies, 0.95),
         "latency_ms_max": max(latencies) if latencies else None,
-        "input_tokens_total": input_tokens if tokens_reported else None,
-        "output_tokens_total": output_tokens if tokens_reported else None,
+        "input_tokens_total": input_tokens if input_reported else None,
+        "output_tokens_total": output_tokens if output_reported else None,
         "tokens_reported": tokens_reported,
         "attempt_diagnostics": _attempt_diagnostics(primary, repairs),
     }
