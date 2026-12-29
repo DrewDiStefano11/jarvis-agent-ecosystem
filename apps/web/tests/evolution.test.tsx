@@ -44,6 +44,49 @@ describe('Evolution trajectory workspace', () => {
     expect(result.current.authorized).toBe(false)
     await waitFor(() => expect(result.current.loading).toBe(false))
   })
+  it.each([{ error: 'Refresh failed' }, { resyncRequired: true }, { connection: 'offline' }])('withholds blockers after a failed sync and reloads on recovery %o', async failure => {
+    let busy = true
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      const data = path.endsWith('/schedule') ? {
+        enabled: true, auto_admit: true, maximum_active_tasks: 1, interval_seconds: 120,
+        admission_capacity: { work_slots_used: busy ? 1 : 0, blocker: busy ? 'work_limit' : null },
+      } : []
+      return { ok: true, json: async () => ({ data }) }
+    }))
+    const store = (changes = {}) => vi.mocked(useAppStore).mockReturnValue({
+      runtime: { actorId: 'same' }, lastSync: 'unchanged', connection: 'connected', ...changes,
+    } as unknown as ReturnType<typeof useAppStore>)
+    store()
+    const { rerender } = render(<MemoryRouter><Evolution /></MemoryRouter>)
+    fireEvent.click(screen.getByText(/Self-Improvement Engine/i))
+    expect(await screen.findByText(/Work limit reached/)).toBeVisible()
+    store(failure)
+    rerender(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(screen.queryByText(/Work limit reached/)).not.toBeInTheDocument()
+    expect(screen.getByText(/Scheduler readings are unavailable/)).toBeVisible()
+    busy = false
+    store()
+    rerender(<MemoryRouter><Evolution /></MemoryRouter>)
+    expect(await screen.findByText('0 of 1 work slots occupied')).toBeVisible()
+    busy = true
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh schedule' }))
+    expect(await screen.findByText(/Work limit reached/)).toBeVisible()
+  })
+  it('records the scheduler response time before slower independent requests finish', async () => {
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const time = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-12-29T00:00:00.000Z')
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path.includes('/candidates')) await pending
+      return { ok: true, json: async () => ({ data: path.endsWith('/schedule') ? { enabled: true } : [] }) }
+    }))
+    const { result } = renderHook(() => selfImprovementModule.useSelfImprovementState('operator'))
+    await waitFor(() => expect(time).toHaveBeenCalled())
+    time.mockReturnValue('2026-12-29T00:05:00.000Z')
+    await act(async () => { release(); await pending })
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    expect(result.current.observedAt).toBe('2026-12-29T00:00:00.000Z')
+  })
   it('refreshes same-actor capacity on sync and clears inaccessible measurements', async () => {
     let mode = 'occupied'
     let release!: () => void

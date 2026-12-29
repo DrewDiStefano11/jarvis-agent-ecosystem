@@ -542,20 +542,27 @@ class ImprovementScheduler:
             self.repository.idempotency_abandon(key, COMMAND, claim.lease_expires_at)
 
     def status(self, actor_id):
-        decision = self.identity.check_resource_access(
-            actor_id, "administrative_function", "improvement_schedule", "read_improvement"
-        )
-        if not decision.allowed:
-            raise DomainError(
-                "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED", "Scheduled evidence read is denied.", 403
-            )
         expected = policy_digest(self.policy)
         capture, completed, refills, pending_refill = None, None, (), None
         with self.sessions() as session:
             # sqlite3 legacy mode does not start a transaction for SELECT.
-            # Pin capacity, capture and refill history to one read snapshot.
+            # Authorize inside the same snapshot as capacity and refill
+            # history. A read denial must not expose later admissions.
             if session.get_bind().dialect.name == "sqlite":
                 session.execute(text("BEGIN"))
+            decision = self.identity.check_resource_access(
+                actor_id,
+                "administrative_function",
+                "improvement_schedule",
+                "read_improvement",
+                session=session,
+            )
+            if not decision.allowed:
+                raise DomainError(
+                    "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED",
+                    "Scheduled evidence read is denied.",
+                    403,
+                )
             capacity = (
                 self.admission_capacity(session)
                 if self.policy.enabled and self.policy.auto_admit

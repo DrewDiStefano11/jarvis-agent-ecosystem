@@ -32,7 +32,7 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
       <div className="sys-gauge-ring">
         <svg viewBox="0 0 64 64" aria-hidden="true">
           <circle cx="32" cy="32" r="26" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="5" />
-          <circle
+          {pct != null && <circle
             cx="32"
             cy="32"
             r="26"
@@ -43,7 +43,7 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
             pathLength="100"
             strokeDasharray={`${safe} 100`}
             transform="rotate(-90 32 32)"
-          />
+          />}
         </svg>
         <strong>{display}</strong>
       </div>
@@ -72,8 +72,9 @@ export function System() {
   const setSelectedNodeId = (id: string) => setPickedNodeState({ param: requestedNode, id })
   const worker = system?.autonomousWorker
   const workerMissing = worker?.reasonCode === 'autonomous_worker_unavailable'
-  const workerUnknown = worker?.reasonCode === 'autonomous_worker_status_unavailable'
-  const workerState = workerUnknown ? 'Status unavailable' : workerMissing ? 'Unavailable' : worker?.status
+  const workerUnknown = Boolean(worker && (system?.databaseHealthy === false || system?.schemaCurrent === false
+    || worker.reasonCode === 'schema_unavailable' || worker.reasonCode === 'autonomous_worker_status_unavailable'))
+  const workerState = worker?.enabled === false ? 'Disabled' : workerUnknown ? 'Status unavailable' : workerMissing ? 'Unavailable' : worker?.status
   const host = system?.hostResources
   const inference = workerUnknown ? undefined : worker?.inferenceMetrics
   const slots = system?.inferenceCapacity
@@ -119,9 +120,7 @@ export function System() {
 
   const cpuDisplay = host?.cpuPercent == null ? '—' : `${Math.round(host.cpuPercent)}%`
   const memDisplay = host?.availableMemoryBytes == null ? '—' : `${(host.availableMemoryBytes / 1024 ** 3).toFixed(1)}G`
-  const memPct = host?.availableMemoryBytes == null ? null : Math.min(100, Math.round((host.availableMemoryBytes / (32 * 1024 ** 3)) * 100))
   const stoDisplay = host?.availableStorageBytes == null ? '—' : `${Math.round(host.availableStorageBytes / 1024 ** 3)}G`
-  const stoPct = host?.availableStorageBytes == null ? null : Math.min(100, Math.round((host.availableStorageBytes / (256 * 1024 ** 3)) * 100))
   const slotDisplay = slots?.occupiedSlots == null ? '—' : `${slots.occupiedSlots} of ${slots.maximumConcurrentRequests}`
   const slotPct = slots?.occupiedSlots == null || !slots.maximumConcurrentRequests ? null : Math.round((slots.occupiedSlots / slots.maximumConcurrentRequests) * 100)
 
@@ -204,7 +203,7 @@ export function System() {
       y: 162,
       title: 'Autonomous Worker',
       sub: workerUnknown ? 'Status unavailable' : worker ? `${workerState} · ${worker.activeExecutionCount} running` : 'Unavailable',
-      tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : workerMissing ? 'bad' : workerUnknown ? 'unknown' : 'warn',
+      tone: workerUnknown ? 'unknown' : worker?.enabled && worker.status === 'healthy' ? 'ok' : workerMissing ? 'bad' : 'warn',
       color: '#22d3ee',
       icon: Bot,
       href: '/runtime',
@@ -239,16 +238,16 @@ export function System() {
       x: 642,
       y: 162,
       title: 'Free-Tier Providers',
-      sub: worker ? worker.providerReady ? 'Registered with router' : 'Not configured' : 'Unconfirmed',
+      sub: worker && !workerUnknown ? worker.providerReady ? 'Registered with router' : 'Not configured' : 'Unconfirmed',
       tone: 'unknown',
       color: '#fbbf24',
       icon: Cloud,
       href: '/models',
       linkLabel: 'Inspect AI providers →',
-      summary: 'Zero-cost ($0.00) inference routing with strict slot reservations.',
+      summary: 'Check each model’s qualification, account limits and available slots before use.',
       facts: [
         ['Slot occupancy', slotDisplay],
-        ['Cost ceiling', '$0.00 enforced'],
+        ['Cost policy', 'Verified free use only'],
         ['Routing mode', worker?.modelExecutionMode?.replaceAll('_', ' ') ?? 'disabled'],
       ],
     },
@@ -401,14 +400,14 @@ export function System() {
             label="Available Memory"
             display={memDisplay}
             sub="Admission headroom"
-            pct={memPct}
+            pct={null}
             color="#34d399"
           />
           <ResourceGauge
             label="Available Storage"
             display={stoDisplay}
             sub="SQLite + artifact disk"
-            pct={stoPct}
+            pct={null}
             color="#60a5fa"
           />
           <ResourceGauge
@@ -455,10 +454,7 @@ export function System() {
               <div className="sys-meter-row">
                 <div className="sys-meter-head">
                   <span>Outbox Queue Backlog</span>
-                  <small>{system ? `${system.outboxPendingCount} queued` : unknown}</small>
-                </div>
-                <div className="sys-meter-track">
-                  <div className={`sys-meter-fill${system?.outboxExhaustedCount ? ' warn' : ''}`} style={{ width: `${system ? Math.min(100, system.outboxPendingCount * 10 + 12) : 0}%` }} />
+                  <small>{system?.outboxPendingCount != null ? `${system.outboxPendingCount} queued` : unknown}</small>
                 </div>
               </div>
             </div>
@@ -601,7 +597,7 @@ export function System() {
           </dl></section>
           <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider. Role qualification and current capacity require separate checks.</p><dl>
             <HealthRow label="Worker" value={workerState ?? unknown} tone={worker?.enabled && worker.status === 'degraded' ? 'warning' : 'muted'}/>
-            <HealthRow label="Provider" value={worker ? worker.providerReady ? 'Configured' : 'Not configured' : unknown} tone="muted"/>
+            <HealthRow label="Provider" value={worker && !workerUnknown ? worker.providerReady ? 'Configured' : 'Not configured' : unknown} tone="muted"/>
             <HealthRow label="Mode" value={worker?.modelExecutionMode?.replaceAll('_', ' ') ?? unknown}/>
           </dl><Link to="/runtime">Open Planning →</Link></section>
           <section className="system-health-panel system-sync" aria-labelledby="system-sync-title"><h2 id="system-sync-title">Synchronization</h2><p>Shared event stream and HTTP refresh.</p><dl><HealthRow label="Event stream" value={connection} tone={connection === 'connected' ? 'good' : 'warning'}/><HealthRow label="Last synchronized" value={lastSync ? date(lastSync) : 'Never'}/></dl><button disabled={refreshing} onClick={async () => { setRefreshing(true); try { await refresh() } finally { setRefreshing(false) } }}>{refreshing ? 'Refreshing…' : 'Refresh state'}</button></section>

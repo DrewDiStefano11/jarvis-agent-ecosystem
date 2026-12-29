@@ -988,6 +988,55 @@ def allow_schedule_read(app, actor):
             resource_id="improvement_schedule",
         ),
     )
+    return permission.id
+
+
+@pytest.mark.asyncio
+async def test_schedule_status_cannot_disclose_a_refill_after_read_revocation(
+    schedule_app, monkeypatch
+):
+    import asyncio
+
+    from app.core.errors import DomainError
+    from app.models.identity import AssignPermissionRequest
+
+    app, actor, scheduler, _, _ = configure_refill(schedule_app)
+    permission_id = allow_schedule_read(app, actor)
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    first = await scheduler.tick(now)
+    finish_scheduled_task(app, first.task_id)
+    identity = scheduler.identity
+    check = identity.check_resource_access
+    loop = asyncio.get_running_loop()
+    written = []
+
+    def concurrent(*args, **kwargs):
+        decision = check(*args, **kwargs)
+        if args[3] == "read_improvement":
+            assert decision.allowed
+            monkeypatch.setattr(identity, "check_resource_access", check)
+            identity.assign_permission(
+                actor.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permission_id,
+                    effect="deny",
+                    resource_type="administrative_function",
+                    resource_id="improvement_schedule",
+                ),
+            )
+            refill = asyncio.run_coroutine_threadsafe(
+                scheduler.tick(now + timedelta(seconds=1)), loop
+            )
+            written.append(refill.result(timeout=30))
+        return decision
+
+    monkeypatch.setattr(identity, "check_resource_access", concurrent)
+    earlier = await asyncio.to_thread(scheduler.status, actor.actor_id)
+    assert len(written) == 1 and written[0].task_id != first.task_id
+    assert not earlier.refills and earlier.admission_capacity.work_slots_used == 0
+    with pytest.raises(DomainError) as denied:
+        scheduler.status(actor.actor_id)
+    assert denied.value.code == "IMPROVEMENT_SCHEDULE_PERMISSION_DENIED"
 
 
 @pytest.mark.asyncio

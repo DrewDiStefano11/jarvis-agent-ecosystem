@@ -100,7 +100,7 @@ export interface SelfImprovementState {
   refresh: () => Promise<void>
 }
 
-export function useSelfImprovementState(actorId?: string, lastSync?: string | null): SelfImprovementState {
+export function useSelfImprovementState(actorId?: string, lastSync?: string | null, stale = false): SelfImprovementState {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const sequence = useRef(0)
@@ -118,6 +118,7 @@ export function useSelfImprovementState(actorId?: string, lastSync?: string | nu
   const refresh = useCallback(async () => {
     const generation = ++sequence.current
     setSnapshot(undefined)
+    if (stale) { setError(null); setLoading(false); return }
     setLoading(true)
     setError(null)
     try {
@@ -138,18 +139,22 @@ export function useSelfImprovementState(actorId?: string, lastSync?: string | nu
       const [backlogRes, candidatesRes, scheduleRes] = await Promise.allSettled([
         request<ImprovementBacklogItem[]>('/api/self-improvement/backlog?limit=20', { headers }),
         request<ImprovementCandidate[]>('/api/self-improvement/candidates?limit=20', { headers }),
-        request<ImprovementScheduleStatus>('/api/self-improvement/schedule', { headers }),
+        request<ImprovementScheduleStatus>('/api/self-improvement/schedule', { headers })
+          .then(value => ({ value, receivedAt: new Date().toISOString() })),
       ])
 
       if (generation !== sequence.current) return
-      setSnapshot({ actor: actorId, sync: lastSync, observedAt: new Date().toISOString() })
+      setSnapshot({
+        actor: actorId, sync: lastSync,
+        observedAt: scheduleRes.status === 'fulfilled' ? scheduleRes.value.receivedAt : new Date().toISOString(),
+      })
       setAvailable({
         backlog: backlogRes.status === 'fulfilled' && Array.isArray(backlogRes.value),
         candidates: candidatesRes.status === 'fulfilled' && Array.isArray(candidatesRes.value),
       })
       setBacklog(backlogRes.status === 'fulfilled' && Array.isArray(backlogRes.value) ? backlogRes.value : [])
       setCandidates(candidatesRes.status === 'fulfilled' && Array.isArray(candidatesRes.value) ? candidatesRes.value : [])
-      setSchedule(scheduleRes.status === 'fulfilled' ? scheduleRes.value : null)
+      setSchedule(scheduleRes.status === 'fulfilled' ? scheduleRes.value.value : null)
     } catch {
       if (generation !== sequence.current) return
       setSnapshot(undefined)
@@ -162,7 +167,7 @@ export function useSelfImprovementState(actorId?: string, lastSync?: string | nu
     } finally {
       if (generation === sequence.current) setLoading(false)
     }
-  }, [actorId, lastSync])
+  }, [actorId, lastSync, stale])
 
   const invalidate = useCallback(() => { sequence.current++ }, [])
   useEffect(() => {
@@ -175,7 +180,7 @@ export function useSelfImprovementState(actorId?: string, lastSync?: string | nu
 
   // A new actor or AppStore sync invalidates the old observation even
   // before the effect starts its requests. A failed refresh cannot revive it.
-  const observed = snapshot !== undefined && snapshot.actor === actorId && snapshot.sync === lastSync
+  const observed = !stale && snapshot !== undefined && snapshot.actor === actorId && snapshot.sync === lastSync
   const current = observed && Boolean(actorId)
   return {
     loading, error, refresh,

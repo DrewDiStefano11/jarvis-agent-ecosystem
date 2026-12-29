@@ -112,8 +112,9 @@ function radarVertex(angleDeg: number, ratio: number, cx = 64, cy = 56, maxR = 3
 }
 
 export function Evolution() {
-  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, lastSync, demoPulse, selectTask, selectAgent } = useAppStore()
-  const si = useSelfImprovementState(runtime?.actorId, lastSync)
+  const { tasks = [], agents = [], approvals = [], artifacts = [], auditEvents = [], goals, runtime, system, lastSync, connection, resyncRequired, error, demoPulse, selectTask, selectAgent } = useAppStore()
+  const stale = Boolean(error || resyncRequired || (connection && connection !== 'connected'))
+  const si = useSelfImprovementState(runtime?.actorId, lastSync, stale)
   const hasBaselines = si.baselinesAvailable ?? (!si.loading && !si.error)
   const hasCandidates = si.available?.candidates ?? si.authorized
   const refillAdmissions = new Set(si.schedule?.refills?.flatMap(({ selection }) =>
@@ -165,7 +166,9 @@ export function Evolution() {
     const linkedEntities = tasks.length + agents.length + approvals.length + artifacts.length + (goals?.items?.length ?? 0)
     const memoryPct = linkedEntities > 0 ? Math.min(68, 28 + Math.round(Math.min(40, linkedEntities * 0.8))) : 0
 
-    const worker = system?.autonomousWorker
+    const worker = stale || system?.schemaCurrent === false || system?.databaseHealthy === false
+      || system?.autonomousWorker?.reasonCode === 'autonomous_worker_status_unavailable'
+      || system?.autonomousWorker?.reasonCode === 'schema_unavailable' ? undefined : system?.autonomousWorker
     const infRate = worker?.inferenceMetrics?.successfulExecutionRate
     const routingPct = infRate == null ? null : Math.min(100, Math.round(infRate * 100))
 
@@ -219,7 +222,7 @@ export function Evolution() {
         basis: isShowcase ? 'Showcase snapshot' : 'Derived from worker & inference metrics',
       },
     ]
-  }, [tasks, goals?.items, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase])
+  }, [tasks, goals?.items, agents, runtime?.identities, system, approvals.length, artifacts.length, isShowcase, stale])
 
   const confirmedItems = useMemo<EvolutionItem[]>(() => {
     const platformTasks = tasks.filter(t => t.projectId === 'jarvis-platform')
@@ -644,9 +647,11 @@ export function Evolution() {
               <ChevronDown size={14} />
             </summary>
             <div className="evo-boundaries-list">
+              {stale && <small role="status">Scheduler readings are unavailable until workspace sync recovers.</small>}
+              {runtime?.actorId && <button type="button" className="link-button" disabled={si.loading || stale} onClick={() => void si.refresh()}>Refresh schedule</button>}
               {si.loading && <small className="muted">Querying /api/self-improvement endpoints…</small>}
               {si.error && <small className="muted">Backend baselines unavailable: {si.error}</small>}
-              <div className="evo-kv-row"><span>Baselines recorded</span><strong>{hasBaselines ? si.baselines.length : 'Unavailable'}</strong></div>
+              <div className="evo-kv-row"><span>Baselines loaded</span><strong>{hasBaselines ? si.baselines.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row"><span>Admitted backlog loaded</span><strong>{(si.available?.backlog ?? si.authorized) ? si.backlog.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row"><span>Unselected candidates loaded</span><strong>{hasCandidates ? si.candidates.length : 'Unavailable'}</strong></div>
               <div className="evo-kv-row">
@@ -656,7 +661,7 @@ export function Evolution() {
               {si.schedule?.enabled && !si.schedule.auto_admit && <small>Automatic admission is disabled.</small>}
               {si.schedule?.enabled && si.schedule.auto_admit && (
                 <div>
-                  {capacity && si.observedAt && <small>Schedule observed at {new Date(si.observedAt).toLocaleTimeString()}</small>}
+                  {capacity && si.observedAt && <small>Schedule received {new Date(si.observedAt).toLocaleString()}</small>}
                   {capacity && si.schedule.maximum_active_tasks != null
                     ? <p>{capacity.work_slots_used} of {si.schedule.maximum_active_tasks} work slots occupied</p>
                     : <small>Work slot measurements unavailable.</small>}
@@ -702,7 +707,7 @@ export function Evolution() {
               )}
               {si.baselines[0]?.baseline.missing_metrics.length ? (
                 <small className="muted">
-                  Missing metrics: {si.baselines[0].baseline.missing_metrics.join(', ')}
+                  Latest loaded baseline lacks {si.baselines[0].baseline.missing_metrics.join(', ')}
                 </small>
               ) : null}
             </div>

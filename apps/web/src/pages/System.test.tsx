@@ -24,6 +24,12 @@ it('shows measured host capacity from shared state with admission blockers', () 
   expect(screen.getByText('90.0%')).toBeVisible()
   expect(screen.getByText('1.50 GiB')).toBeVisible()
   expect(screen.getByText('2.00 GiB')).toBeVisible()
+  for (const label of ['Available Memory','Available Storage']) {
+    const gauge = screen.getByText(label).closest('.sys-gauge-card')
+    expect(gauge).toBeTruthy()
+    expect(gauge?.querySelector('[stroke-dasharray]')).toBeNull()
+  }
+  expect(screen.getByText('Outbox Queue Backlog').closest('.sys-meter-row')?.querySelector('.sys-meter-fill')).toBeNull()
   expect(screen.getByText('CPU busy')).toBeVisible()
 })
 
@@ -157,4 +163,19 @@ it('reports disabled autonomous worker execution in system attention instead of 
       'Autonomous worker execution is disabled (autonomous worker disabled).',
     ),
   ).toBeVisible()
+})
+
+it.each([
+  { enabled: false, schemaCurrent: false, databaseHealthy: true, reasonCode: null },
+  { enabled: true, schemaCurrent: true, databaseHealthy: false, reasonCode: 'schema_unavailable' },
+  { enabled: true, schemaCurrent: false, databaseHealthy: true, reasonCode: 'schema_unavailable' },
+])('withholds unmeasured worker data when storage is unavailable ($enabled, $schemaCurrent)', ({ enabled, schemaCurrent, databaseHealthy, reasonCode }) => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'degraded', schemaCurrent, databaseHealthy, simulator: { state: 'idle' }, autonomousWorker: { enabled, status: enabled ? 'degraded' : 'disabled', activeExecutionCount: 0, providerReady: false, reasonCode } },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByText(/Current run counts could not be read/)).toBeVisible()
+  expect(screen.queryByText(/0 running/i)).not.toBeInTheDocument()
+  if (!enabled) expect(screen.getByText(/Autonomous worker execution is disabled/)).toBeVisible()
 })
