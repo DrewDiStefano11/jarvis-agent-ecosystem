@@ -70,10 +70,11 @@ function hasBasicCredential(title: string) {
     if (token.length >= 16 && /[A-Za-z]/.test(token) && /[0-9+/=_-]/.test(token)) return true
     if (token.length >= 4 && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/.test(token)) {
       try {
-        const decoded = atob(token)
-        if (decoded.includes(':') && /^[ -~]+$/.test(decoded)) return true
+        const bytes = Uint8Array.from(atob(token), char => char.charCodeAt(0))
+        const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        if (decoded.includes(':') && !/\p{Cc}/u.test(decoded)) return true
       } catch {
-        /* Not a base64 Basic credential. */
+        /* Not a UTF-8 base64 Basic credential. */
       }
     }
   }

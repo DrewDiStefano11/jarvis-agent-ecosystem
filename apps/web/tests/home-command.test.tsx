@@ -244,6 +244,7 @@ describe('Home Command Interface', () => {
     'Document Basic SQL queries',
     'Implement basic CI checks',
     'Add basic HTTP health checks',
+    'Add basic jobs queue',
     'Support basic internationalization',
     'Expand Slovakia regional pilot',
     'Summarize boroughs_2026 metrics',
@@ -279,6 +280,7 @@ describe('Home Command Interface', () => {
     'Authorization: Basic EXAMPLE',
     'Header Basic YWxpY2U6ZXhhbXBsZQ==',
     'Header Basic dTpw',
+    'Header Basic w7w6cA==',
   ])('withholds sensitive task labels on Home and in answers for %s', title => {
     const store = makeStore()
     store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
@@ -289,6 +291,7 @@ describe('Home Command Interface', () => {
     expect(document.body).not.toHaveTextContent('EXAMPLE')
     expect(document.body).not.toHaveTextContent('YWxpY2U6ZXhhbXBsZQ==')
     expect(document.body).not.toHaveTextContent('dTpw')
+    expect(document.body).not.toHaveTextContent('w7w6cA==')
     fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
     fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
     expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')

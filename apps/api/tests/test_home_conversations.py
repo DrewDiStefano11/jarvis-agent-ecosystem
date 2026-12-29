@@ -1168,12 +1168,14 @@ async def test_qualified_chat_requires_operator_even_on_loopback(home_app):
         ("Add basic CRUD endpoints", True),
         ("Document Basic SQL queries", True),
         ("Implement basic CI checks", True),
+        ("Add basic jobs queue", True),
         ("Is this risk-free?", True),
         ("What is the capital of Slovakia?", True),
         ("Compare boroughs_2026 ridership", True),
         ("Explain non-sk-route naming", True),
         ("Basic YWxpY2U6ZXhhbXBsZQ==", False),
         ("Basic dTpw", False),
+        ("Basic w7w6cA==", False),
         ("Authorization: Basic dTpw", False),
         ("send sk-example", False),
         ("Rotate ghp_example", False),
@@ -1329,6 +1331,7 @@ def test_missing_worker_measurement_is_unknown(home_app, missing):
         "Document Basic SQL queries",
         "Implement basic CI checks",
         "Add basic HTTP health checks",
+        "Add basic jobs queue",
         "Support basic internationalization",
         "Expand Slovakia regional pilot",
         "Summarize boroughs_2026 metrics",
@@ -1351,6 +1354,7 @@ def test_ordinary_task_labels_are_visible(title):
         "Revoke gsk_EXAMPLE",
         "Use Basic YWxpY2U6ZXhhbXBsZQ==",
         "Use Basic dTpw",
+        "Use Basic w7w6cA==",
     ):
         assert _task_label(sensitive) == "[title withheld]"
 

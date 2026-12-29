@@ -73,10 +73,10 @@ def _has_basic_credential(text: str) -> bool:
             return True
         if len(token) >= 4 and _BASE64_TOKEN.match(token):
             try:
-                decoded = base64.b64decode(token, validate=True)
-            except ValueError:
+                decoded = base64.b64decode(token, validate=True).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
                 continue
-            if b":" in decoded and all(32 <= byte <= 126 for byte in decoded):
+            if ":" in decoded and all(character.isprintable() for character in decoded):
                 return True
     return False
 
