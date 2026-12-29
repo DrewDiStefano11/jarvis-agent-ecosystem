@@ -425,6 +425,57 @@ def test_local_home_context_uses_opted_in_memory_and_bounded_paired_history(
 
 
 @pytest.mark.parametrize(
+    "oversized_text",
+    [
+        "Cedar Beacon: ".ljust(1600, "x"),
+        "Cedar Beacon: " + "界" * 520,
+        "Cedar Beacon: " + '"' * 780,
+    ],
+    ids=["ascii-with-metadata", "multibyte-utf8", "json-escapes"],
+)
+def test_local_home_recall_skips_oversized_serialized_records(local_api, oversized_text):
+    import json
+
+    from app.model_providers.ollama import OllamaProvider
+    from app.personal_memory.home_context import local_home_messages
+
+    client, app, _ = local_api
+    older = saved(client, text="Cedar Beacon release name: ".ljust(580, "a"))
+    saved(client, text="Cedar Beacon launch notes: ".ljust(1100, "c"))
+    newer = saved(client, text="Cedar Beacon launch date: token=fixture-value " + "b" * 535)
+    oversized = saved(client, text=oversized_text)
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    preview = client.post(
+        f"{MEMORY}/recall-preview", json={"query": "Cedar Beacon"}
+    ).raise_for_status()
+    assert preview.json()["data"][0]["id"] == oversized["id"]
+
+    provider = OllamaProvider(default_model="fixture:local", execution_mode="local_only")
+    messages = local_home_messages(
+        provider=provider,
+        model=provider.default_model,
+        system_prompt="Stable system prompt.",
+        user_message="Cedar Beacon",
+        history=[],
+        conversation_id=None,
+        memory=PersonalMemoryRepository(app.state.task_leases),
+    )
+
+    reference_json, separator, current = messages[-1].content.partition(
+        "\n\nCurrent user message:\n"
+    )
+    assert separator
+    assert current == "Cedar Beacon"
+    assert len(reference_json.encode("utf-8")) <= 1600
+    assert "fixture-value" not in reference_json
+    assert "token=[REDACTED]" in reference_json
+    assert [item["id"] for item in json.loads(reference_json)["saved_memory"]] == [
+        newer["id"],
+        older["id"],
+    ]
+
+
+@pytest.mark.parametrize(
     ("endpoint", "mode", "model"),
     [
         ("https://example.test", "local_only", "fixture:local"),
@@ -450,4 +501,4 @@ def test_local_home_context_refuses_other_routes_before_reading_memory(endpoint,
             conversation_id=None,
             memory=store,
         )
-    store.recall.assert_not_called()
+    store.select_recall.assert_not_called()

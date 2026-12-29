@@ -8,6 +8,7 @@ from app.model_providers.http import is_loopback_endpoint
 from app.model_providers.ollama import OllamaProvider
 from app.model_providers.security import redact_secrets
 from app.models.conversation import ConversationId, ConversationTurn
+from app.models.personal_memory import MemoryRecord
 from app.personal_memory.repository import PersonalMemoryRepository
 
 # Bound message content in UTF-8 bytes, independent of characters or tokenizer.
@@ -86,25 +87,31 @@ def local_home_messages(
     records = []
     serialized = ""
     memory_budget = min(_MEMORY_BYTES, remaining - _size(_MEMORY_RULE) - _size(_CURRENT_MESSAGE))
+
+    def accept(item: MemoryRecord) -> bool:
+        nonlocal serialized
+        entry = {
+            "id": str(item.id),
+            "source": item.source,
+            "category": item.category,
+            "text": redact_secrets(item.text),
+        }
+        prospective = json.dumps(
+            {"saved_memory": [*records, entry]}, ensure_ascii=False, separators=(",", ":")
+        )
+        if _size(prospective) > memory_budget:
+            return False
+        records.append(entry)
+        serialized = prospective
+        return True
+
     if memory_budget > 0:
-        for item in memory.recall(
+        memory.select_recall(
             user_message,
             conversation_id=conversation_id,
-            character_budget=memory_budget,
+            accept=accept,
             exclude_category="instruction",
-        ):
-            entry = {
-                "id": str(item.id),
-                "source": item.source,
-                "category": item.category,
-                "text": redact_secrets(item.text),
-            }
-            prospective = json.dumps(
-                {"saved_memory": [*records, entry]}, ensure_ascii=False, separators=(",", ":")
-            )
-            if _size(prospective) <= memory_budget:
-                records.append(entry)
-                serialized = prospective
+        )
 
     if serialized:
         system_prompt += _MEMORY_RULE
