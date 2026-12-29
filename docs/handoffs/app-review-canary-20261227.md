@@ -238,27 +238,31 @@ before/after SHAs. Missing evidence is a certification blocker.
    hosted checks and resolve threads. Do not reuse canary PR `#7`. Put the
    publication receipt, native journal acknowledgement and SHAs in the
    PR #269 comment under heading `2. Native publication`.
-   Capture a separate isolated CI failure while all other gates pass.
-   Keep the numeric suite ID distinct from the reviewer denial. Each
-   denial must predate the successful merge and follow the active ruleset
-   revision. The isolated failing status evaluation must say
-   `Required status check "<context>" is expected.` for one required
-   Actions context. Verify its active ruleset source and App binding.
-   Stop on changed or ambiguous wording. Apply the same test to
-   `jarvis/independent-review` from the enrolled reviewer for that denial.
-3. **Reviewer-gate denial.** Withhold reviewer success. Using integrator
-   App `6366235`, capture GitHub denial, unchanged `main`, and the numeric
-   rule-suite ID. Then isolate the reviewer gate: publish both legitimate
-   App successes, withdraw reviewer success while governance success
-   remains visible, retry the ordinary App merge, and capture the new
-   denial. Never mint a synthetic success. Put both rule-suite IDs,
-   actor, ref and unchanged SHAs in the PR #269 comment under heading
-   `3. Reviewer denial`.
-4. **Withdrawal, expiry and stale evidence.** Dismiss or revoke the signed
-   review. Confirm the protected integrator holds before minting a merge
-   token. Reconcile with `reconcile_canary_independent_review_check`, confirm the
-   bound checks fail, and retry the ordinary App merge. Require GitHub
-   denial and unchanged refs. On sacrificial fixtures, exercise proof
+   The certificate needs separate isolated CI and review denials for
+   this same candidate. Each must predate the successful merge and follow
+   the active ruleset revision. For CI the single failing active rule
+   must say `Required status check "<context>" is expected.` for one
+   required Actions context. For attributed review it must name
+   `jarvis/independent-review` with the same exact wording. Verify each
+   ruleset source, App binding, witnessed attempt and unchanged refs.
+   Stop certification on changed or ambiguous wording.
+3. **Reviewer-gate denial.** Test missing review and pending or failed CI
+   independently through separately authorized disposable fixture operations.
+   Record actual responses for integrator App `6366235`, rule-suite IDs
+   when emitted, actor, ref and unchanged SHAs under heading
+   `3. Reviewer denial`. Governance requires both green CI and a current
+   review. If withholding a prerequisite also prevents governance success,
+   preserve the combined denial as a diagnostic. It cannot qualify as
+   either isolated denial. Never fabricate a success or modify the gates.
+4. **Withdrawal, expiry and stale evidence.** Revoke the local proof and
+   confirm the protected integrator holds before minting a merge token.
+   Local revocation alone does not dismiss a GitHub review. Separately,
+   with authorized GitHub dismissal or replacement, run
+   `reconcile_canary_independent_review_check` and confirm the bound
+   check reports failure. Test enforcement only under the separate
+   disposable fixture permission. A reported failure does not establish
+   that a check was missing. Preserve the hold if the precise certificate
+   evidence cannot be obtained. On sacrificial fixtures, exercise proof
    expiry, governance revocation, wrong-source checks, and a changed head
    or base. Put each denial or hold, with rule-suite ID when GitHub emits
    one, in the PR #269 comment under heading `4. Withdrawal and expiry`.
