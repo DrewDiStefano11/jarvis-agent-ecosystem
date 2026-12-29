@@ -4,6 +4,7 @@ import { motion } from 'motion/react'
 import { Bot, Cloud, Cpu, Database, Network, Radio, Server, type LucideIcon } from 'lucide-react'
 import { NavIcon } from '../components/NavIcon'
 import { useAppStore } from '../state/AppStore'
+import { measuredOutbox } from '../state/outbox'
 import '../styles/system-health.css'
 
 interface TopoNode {
@@ -32,7 +33,7 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
       <div className="sys-gauge-ring">
         <svg viewBox="0 0 64 64" aria-hidden="true">
           <circle cx="32" cy="32" r="26" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="5" />
-          <circle
+          {pct != null && <circle
             cx="32"
             cy="32"
             r="26"
@@ -43,7 +44,7 @@ function ResourceGauge({ label, display, sub, pct, color }: { label: string; dis
             pathLength="100"
             strokeDasharray={`${safe} 100`}
             transform="rotate(-90 32 32)"
-          />
+          />}
         </svg>
         <strong>{display}</strong>
       </div>
@@ -70,9 +71,18 @@ export function System() {
   })
   const selectedNodeId = pickedNodeState.param === requestedNode ? pickedNodeState.id : (requestedNode || 'hub')
   const setSelectedNodeId = (id: string) => setPickedNodeState({ param: requestedNode, id })
+  // The API only reads the outbox if storage is reachable. It can only
+  // count leases and active workers with a current schema as well.
+  const outbox = measuredOutbox(system)
+  const leases = system?.databaseHealthy === true && system.schemaCurrent === true ? system : null
   const worker = system?.autonomousWorker
+  const workerMissing = worker?.reasonCode === 'autonomous_worker_unavailable'
+  const workerUnknown = Boolean(worker && (system?.databaseHealthy === false || system?.schemaCurrent === false
+    || worker.reasonCode === 'schema_unavailable' || worker.reasonCode === 'autonomous_worker_status_unavailable'))
+  const degraded = worker?.status === 'degraded' && !workerUnknown && !workerMissing
+  const workerState = workerUnknown ? 'Status unavailable' : workerMissing ? 'Unavailable' : degraded ? 'Degraded' : worker?.enabled === false ? 'Disabled' : worker?.status
   const host = system?.hostResources
-  const inference = worker?.inferenceMetrics
+  const inference = workerUnknown ? undefined : worker?.inferenceMetrics
   const slots = system?.inferenceCapacity
   const observation = system?.githubObservationCapacity
   const publication = system?.githubPublicationCapacity
@@ -94,9 +104,9 @@ export function System() {
   const technical: [string, ReactNode][] = [
     ['Backend', system?.status ?? unknown], ['Storage', system?.storageBackend ?? unknown],
     ['Migration', system ? `${system.databaseRevision} (${system.schemaCurrent ? 'current' : 'stale'})` : unknown],
-    ['Pending outbox', system?.outboxPendingCount ?? unknown], ['Exhausted outbox', system?.outboxExhaustedCount ?? unknown],
-    ['Active workers', system?.activeWorkerCount ?? unknown], ['Active task leases', system?.activeLeaseCount ?? unknown],
-    ['Expired task leases', system?.expiredLeaseCount ?? unknown], ['Stale workers', system?.staleWorkerCount ?? unknown],
+    ['Pending outbox', outbox?.outboxPendingCount ?? unknown], ['Exhausted outbox', outbox?.outboxExhaustedCount ?? unknown],
+    ['Active workers', leases?.activeWorkerCount ?? unknown], ['Active task leases', leases?.activeLeaseCount ?? unknown],
+    ['Expired task leases', leases?.expiredLeaseCount ?? unknown], ['Stale workers', leases?.staleWorkerCount ?? unknown],
     ['Worker identity', worker ? worker.workerActorId ?? 'Not configured' : unknown], ['Worker heartbeat', date(worker?.lastWorkerHeartbeat)],
     ['Last successful execution', date(worker?.lastSuccessfulExecutionAt)], ['Worker reason', worker?.reasonCode ?? 'None reported'],
     ['Context assembler', system?.contextAssembler?.state ?? unknown], ['Context assemblies', system?.contextAssembler?.totalAssemblies ?? unknown],
@@ -116,9 +126,7 @@ export function System() {
 
   const cpuDisplay = host?.cpuPercent == null ? '—' : `${Math.round(host.cpuPercent)}%`
   const memDisplay = host?.availableMemoryBytes == null ? '—' : `${(host.availableMemoryBytes / 1024 ** 3).toFixed(1)}G`
-  const memPct = host?.availableMemoryBytes == null ? null : Math.min(100, Math.round((host.availableMemoryBytes / (32 * 1024 ** 3)) * 100))
   const stoDisplay = host?.availableStorageBytes == null ? '—' : `${Math.round(host.availableStorageBytes / 1024 ** 3)}G`
-  const stoPct = host?.availableStorageBytes == null ? null : Math.min(100, Math.round((host.availableStorageBytes / (256 * 1024 ** 3)) * 100))
   const slotDisplay = slots?.occupiedSlots == null ? '—' : `${slots.occupiedSlots} of ${slots.maximumConcurrentRequests}`
   const slotPct = slots?.occupiedSlots == null || !slots.maximumConcurrentRequests ? null : Math.round((slots.occupiedSlots / slots.maximumConcurrentRequests) * 100)
 
@@ -146,17 +154,17 @@ export function System() {
       x: 24,
       y: 112,
       title: 'Worker Supervisor',
-      sub: system ? `${system.activeWorkerCount} active · ${system.staleWorkerCount} stale` : 'Unconfirmed',
-      tone: system?.staleWorkerCount ? 'warn' : system?.activeWorkerCount ? 'ok' : 'warn',
+      sub: leases ? `${leases.activeWorkerCount} active · ${leases.staleWorkerCount} stale` : 'Unconfirmed',
+      tone: leases?.staleWorkerCount ? 'warn' : leases?.activeWorkerCount ? 'ok' : 'warn',
       color: '#34d399',
       icon: Cpu,
       href: '#system-snapshot-title',
       linkLabel: 'Jump to Health snapshot ↓',
       summary: 'Tracks active worker leases, heartbeats, and recovery fencing.',
       facts: [
-        ['Workers running', system ? String(system.activeWorkerCount) : '—'],
-        ['Active leases', system ? String(system.activeLeaseCount) : '—'],
-        ['Expired leases', system ? String(system.expiredLeaseCount) : '—'],
+        ['Workers running', leases ? String(leases.activeWorkerCount) : '—'],
+        ['Active leases', leases ? String(leases.activeLeaseCount) : '—'],
+        ['Expired leases', leases ? String(leases.expiredLeaseCount) : '—'],
       ],
     },
     {
@@ -200,16 +208,16 @@ export function System() {
       x: 332,
       y: 162,
       title: 'Autonomous Worker',
-      sub: worker ? `${worker.status} · ${worker.activeExecutionCount} running` : 'Unavailable',
-      tone: worker?.enabled && worker.status === 'healthy' ? 'ok' : worker?.status === 'degraded' ? 'warn' : 'ok',
+      sub: workerUnknown ? 'Status unavailable' : worker ? `${workerState} · ${worker.activeExecutionCount} running` : 'Unavailable',
+      tone: workerUnknown ? 'unknown' : worker?.enabled && worker.status === 'healthy' ? 'ok' : workerMissing ? 'bad' : 'warn',
       color: '#22d3ee',
       icon: Bot,
       href: '/runtime',
       linkLabel: 'Inspect Planning workspace →',
       summary: 'Executes explicitly admitted bounded planning and review runs.',
       facts: [
-        ['Worker state', worker?.status ?? 'unavailable'],
-        ['Active runs', worker ? String(worker.activeExecutionCount) : '—'],
+        ['Worker state', workerState ?? 'unavailable'],
+        ['Active runs', worker && !workerUnknown ? String(worker.activeExecutionCount) : '—'],
         ['Execution mode', worker?.modelExecutionMode?.replaceAll('_', ' ') ?? '—'],
       ],
     },
@@ -218,8 +226,8 @@ export function System() {
       x: 642,
       y: 66,
       title: 'SQLite / Outbox',
-      sub: system ? `${system.storageBackend} · ${system.outboxPendingCount} queued` : 'Unconfirmed',
-      tone: system?.databaseHealthy && !system?.outboxExhaustedCount ? 'ok' : 'bad',
+      sub: outbox ? `${outbox.storageBackend} · ${outbox.outboxPendingCount} queued` : 'Unconfirmed',
+      tone: outbox && !outbox.outboxExhaustedCount ? 'ok' : 'bad',
       color: '#60a5fa',
       icon: Database,
       href: '#system-snapshot-title',
@@ -228,7 +236,7 @@ export function System() {
       facts: [
         ['Backend', system?.storageBackend ?? '—'],
         ['Storage headroom', stoDisplay],
-        ['Pending outbox', system ? String(system.outboxPendingCount) : '—'],
+        ['Pending outbox', outbox ? String(outbox.outboxPendingCount) : '—'],
       ],
     },
     {
@@ -236,16 +244,16 @@ export function System() {
       x: 642,
       y: 162,
       title: 'Free-Tier Providers',
-      sub: worker ? worker.providerReady ? 'Registered with router' : 'Not configured' : 'Unconfirmed',
+      sub: worker && !workerUnknown ? worker.providerReady ? 'Registered with router' : 'Not configured' : 'Unconfirmed',
       tone: 'unknown',
       color: '#fbbf24',
       icon: Cloud,
       href: '/models',
       linkLabel: 'Inspect AI providers →',
-      summary: 'Zero-cost ($0.00) inference routing with strict slot reservations.',
+      summary: 'Check each model’s qualification, account limits and available slots before use.',
       facts: [
         ['Slot occupancy', slotDisplay],
-        ['Cost ceiling', '$0.00 enforced'],
+        ['Cost policy', 'Verified free use only'],
         ['Routing mode', worker?.modelExecutionMode?.replaceAll('_', ' ') ?? 'disabled'],
       ],
     },
@@ -276,7 +284,7 @@ export function System() {
           {opText}
         </span>
         <div className="sys-inline-meta">
-          <span><strong>{system?.activeWorkerCount ?? '—'}</strong> workers</span>
+          <span><strong>{leases?.activeWorkerCount ?? '—'}</strong> workers</span>
           <span aria-hidden="true">·</span>
           <span>CPU <strong>{cpuDisplay}</strong></span>
           <span aria-hidden="true">·</span>
@@ -306,11 +314,14 @@ export function System() {
       {stale && !isShowcase && <p>Last-known data may be outdated. {error ?? (resyncRequired ? 'An event sequence gap needs reconciliation.' : 'The event stream is disconnected.')}</p>}
       {system?.emergencyStop && <p role="alert">Emergency stop is active. Review interrupted work before resuming.</p>}
       {system?.recoveryRequired && <p role="alert">An interrupted demonstration workflow is preserved at its last checkpoint. Review the state, then use Resume demo to continue safely.</p>}
-      {Boolean(system?.outboxExhaustedCount) && <p role="alert">Outbox delivery is exhausted for {system?.outboxExhaustedCount} durable event{system?.outboxExhaustedCount === 1 ? '' : 's'}. The records remain stored for inspection.</p>}
-      {Boolean(system?.expiredLeaseCount) && <p role="alert">{system?.expiredLeaseCount} expired task lease{system?.expiredLeaseCount === 1 ? ' is' : 's are'} awaiting recovery.</p>}
-      {Boolean(system?.staleWorkerCount) && <p role="alert">{system?.staleWorkerCount} active worker heartbeat{system?.staleWorkerCount === 1 ? ' is' : 's are'} stale.</p>}
+      {Boolean(outbox?.outboxExhaustedCount) && <p role="alert">Outbox delivery is exhausted for {outbox?.outboxExhaustedCount} durable event{outbox?.outboxExhaustedCount === 1 ? '' : 's'}. The records remain stored for inspection.</p>}
+      {Boolean(leases?.expiredLeaseCount) && <p role="alert">{leases?.expiredLeaseCount} expired task lease{leases?.expiredLeaseCount === 1 ? ' is' : 's are'} awaiting recovery.</p>}
+      {Boolean(leases?.staleWorkerCount) && <p role="alert">{leases?.staleWorkerCount} active worker heartbeat{leases?.staleWorkerCount === 1 ? ' is' : 's are'} stale.</p>}
       {system && (!system.databaseHealthy || !system.schemaCurrent) && <p role="alert">Database connectivity or schema needs attention. Inspect the technical details and existing runtime diagnostics.</p>}
-      {worker?.enabled && worker.status === 'degraded' && <p role="alert">Local execution is degraded. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Inspect worker and provider readiness in Planning.'}</p>}
+      {workerMissing && <p role="alert">Worker unavailable. No current worker heartbeat.</p>}
+      {workerUnknown && <p role="alert">Worker status unavailable. Current run counts could not be read.</p>}
+      {degraded && worker && <p role="alert">Local execution is degraded. {worker.reasonCode?.replaceAll('_', ' ') ?? 'Inspect worker and provider readiness in Planning.'}</p>}
+      {worker?.enabled === false && <p>Autonomous worker execution is disabled{worker.reasonCode === 'autonomous_worker_disabled' ? ' (autonomous worker disabled)' : ''}.</p>}
     </section>
     {message && <p className="system-command-message" role="status">{message}</p>}
     {controlError && <p className="system-command-error" role="alert">{controlError}</p>}
@@ -395,14 +406,14 @@ export function System() {
             label="Available Memory"
             display={memDisplay}
             sub="Admission headroom"
-            pct={memPct}
+            pct={null}
             color="#34d399"
           />
           <ResourceGauge
             label="Available Storage"
             display={stoDisplay}
             sub="SQLite + artifact disk"
-            pct={stoPct}
+            pct={null}
             color="#60a5fa"
           />
           <ResourceGauge
@@ -449,10 +460,7 @@ export function System() {
               <div className="sys-meter-row">
                 <div className="sys-meter-head">
                   <span>Outbox Queue Backlog</span>
-                  <small>{system ? `${system.outboxPendingCount} queued` : unknown}</small>
-                </div>
-                <div className="sys-meter-track">
-                  <div className={`sys-meter-fill${system?.outboxExhaustedCount ? ' warn' : ''}`} style={{ width: `${system ? Math.min(100, system.outboxPendingCount * 10 + 12) : 0}%` }} />
+                  <small>{outbox?.outboxPendingCount != null ? `${outbox.outboxPendingCount} queued` : unknown}</small>
                 </div>
               </div>
             </div>
@@ -546,9 +554,9 @@ export function System() {
           <section className="system-health-panel system-health-snapshot" aria-labelledby="system-snapshot-title"><h2 id="system-snapshot-title">Health snapshot</h2><p>{system ? `${stale ? 'Last-known' : 'Reported'} backend status: ${system.status}` : 'Current conditions have not been confirmed.'}</p><dl>
             <HealthRow label="Database" value={system ? system.databaseHealthy ? 'Reachable' : 'Unavailable' : unknown} tone={system ? system.databaseHealthy ? 'good' : 'danger' : 'muted'}/>
             <HealthRow label="Schema" value={system ? system.schemaCurrent ? 'Current' : 'Stale' : unknown} tone={system ? system.schemaCurrent ? 'good' : 'warning' : 'muted'}/>
-            <HealthRow label="Workers" value={system ? `${system.activeWorkerCount} active / ${system.staleWorkerCount} stale` : unknown} tone={system?.staleWorkerCount ? 'warning' : 'muted'}/>
-            <HealthRow label="Task leases" value={system ? `${system.activeLeaseCount} active / ${system.expiredLeaseCount} expired` : unknown} tone={system?.expiredLeaseCount ? 'warning' : 'muted'}/>
-            <HealthRow label="Event delivery" value={system ? `${system.outboxPendingCount} pending / ${system.outboxExhaustedCount} exhausted` : unknown} tone={system?.outboxExhaustedCount ? 'danger' : 'muted'}/>
+            <HealthRow label="Workers" value={leases ? `${leases.activeWorkerCount} active / ${leases.staleWorkerCount} stale` : unknown} tone={leases?.staleWorkerCount ? 'warning' : 'muted'}/>
+            <HealthRow label="Task leases" value={leases ? `${leases.activeLeaseCount} active / ${leases.expiredLeaseCount} expired` : unknown} tone={leases?.expiredLeaseCount ? 'warning' : 'muted'}/>
+            <HealthRow label="Event delivery" value={outbox ? `${outbox.outboxPendingCount} pending / ${outbox.outboxExhaustedCount} exhausted` : unknown} tone={outbox?.outboxExhaustedCount ? 'danger' : 'muted'}/>
           </dl></section>
           <section className="system-health-panel" aria-labelledby="system-resources-title"><h2 id="system-resources-title">Host resources</h2><p>Measured capacity for bounded admission. These measurements do not increase worker limits.</p><dl>
             <HealthRow label="CPU utilization" value={host?.cpuPercent == null ? unknown : `${host.cpuPercent.toFixed(1)}%`}/>
@@ -593,9 +601,9 @@ export function System() {
             <HealthRow label="Window start" value={date(inference?.windowStartedAt)}/>
             <HealthRow label="Observed" value={date(inference?.observedAt)}/>
           </dl></section>
-          <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider. Registration is not live model availability.</p><dl>
-            <HealthRow label="Worker" value={worker?.status ?? unknown} tone={worker?.enabled && worker.status === 'degraded' ? 'warning' : 'muted'}/>
-            <HealthRow label="Provider" value={worker ? worker.providerReady ? 'Configured' : 'Not configured' : unknown} tone="muted"/>
+          <section className="system-health-panel system-local-execution" aria-labelledby="system-local-title"><h2 id="system-local-title">Local execution</h2><p>Explicitly queued local planning and its configured provider. Role qualification and current capacity require separate checks.</p><dl>
+            <HealthRow label="Worker" value={workerState ?? unknown} tone={degraded ? 'warning' : 'muted'}/>
+            <HealthRow label="Provider" value={worker && !workerUnknown ? worker.providerReady ? 'Configured' : 'Not configured' : unknown} tone="muted"/>
             <HealthRow label="Mode" value={worker?.modelExecutionMode?.replaceAll('_', ' ') ?? unknown}/>
           </dl><Link to="/runtime">Open Planning →</Link></section>
           <section className="system-health-panel system-sync" aria-labelledby="system-sync-title"><h2 id="system-sync-title">Synchronization</h2><p>Shared event stream and HTTP refresh.</p><dl><HealthRow label="Event stream" value={connection} tone={connection === 'connected' ? 'good' : 'warning'}/><HealthRow label="Last synchronized" value={lastSync ? date(lastSync) : 'Never'}/></dl><button disabled={refreshing} onClick={async () => { setRefreshing(true); try { await refresh() } finally { setRefreshing(false) } }}>{refreshing ? 'Refreshing…' : 'Refresh state'}</button></section>

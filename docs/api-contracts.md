@@ -398,6 +398,15 @@ The local operator boundary, existing `X-Jarvis-Actor-Id` identity authenticatio
 The projection contains current enabled/admission flags, interval and the latest
 capture window/result/native task reference for the exact current policy. It does
 not return observations or grant activation, scheduling or execution authority.
+
+An enabled automatic admission policy also returns `admission_capacity`. This
+includes active work across policy revisions because older selections can
+still occupy a slot. A disabled schedule or analysis-only policy returns
+no capacity reading. A missing draft count means that limit was not
+measured. The current capture, result, refill history and pending refill
+still refer to the exact current policy. The service checks read access
+and obtains these records in one SQLite snapshot. Reading the schedule
+never releases an older selection or grants permission to dispatch it.
 The scheduler contracts and OpenAPI are authoritative; see
 [operator configuration and recovery](guarded-improvement-scheduler.md).
 

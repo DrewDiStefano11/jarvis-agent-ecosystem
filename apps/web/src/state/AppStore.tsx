@@ -152,6 +152,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const runtimeSequences = useRef(new Map<string, number>())
   const reconnects = useRef(0)
   const refreshGeneration = useRef(0)
+  // A failed HTTP refresh can leave a healthy socket open. Only restore a
+  // connected reading after a fresh snapshot with a confirmed transport.
+  const openSocket = useRef<WebSocket | null>(null)
 
   const refresh = useCallback(async () => {
     const generation = ++refreshGeneration.current
@@ -176,8 +179,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         request<SystemStatus>('/api/system/status'),
       ])
       if (generation !== refreshGeneration.current) return
+      const connected = navigator.onLine && openSocket.current?.readyState === WebSocket.OPEN
       setState((current) => ({
         ...current,
+        connection: connected ? 'connected' : current.connection,
         departments,
         agents,
         tasks,
@@ -260,6 +265,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       nextSocket.onopen = () => {
         if (socket !== nextSocket) return
         reconnects.current = 0
+        openSocket.current = nextSocket
         setState((current) => ({ ...current, connection: 'connected' }))
       }
       nextSocket.onmessage = (message) => {
@@ -319,8 +325,11 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         if (event.eventType === 'system.snapshot') {
           const { snapshot, system } = parsedSnapshot!
           refreshGeneration.current += 1
+          const connected = navigator.onLine && nextSocket.readyState === WebSocket.OPEN
+          if (connected) openSocket.current = nextSocket
           setState((current) => ({
             ...current,
+            connection: connected ? 'connected' : current.connection,
             departments: snapshot.departments,
             agents: snapshot.agents,
             tasks: snapshot.tasks,
@@ -340,11 +349,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       }
       nextSocket.onerror = () => {
         if (socket !== nextSocket) return
+        openSocket.current = null
         setState((current) => ({ ...current, connection: 'error' }))
       }
       nextSocket.onclose = () => {
         if (socket !== nextSocket) return
         socket = null
+        openSocket.current = null
         if (closed) return
         setState((current) => ({
           ...current,
@@ -362,6 +373,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setState((current) => ({ ...current, connection: 'offline' }))
     const online = () => {
       if (socket?.readyState === WebSocket.OPEN) {
+        openSocket.current = socket
         setState((current) => ({ ...current, connection: 'connected' }))
         void refresh()
         return
@@ -375,6 +387,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       refreshGeneration.current += 1
       if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
       clearInterval(poll)
+      openSocket.current = null
       socket?.close()
       window.removeEventListener('offline', offline)
       window.removeEventListener('online', online)

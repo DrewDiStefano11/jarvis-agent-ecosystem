@@ -42,6 +42,7 @@ export function useGoalsState() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [historyError, setHistoryError] = useState('')
+  const [historyLoaded, setHistoryLoaded] = useState(false)
   const [hasOlder, setHasOlder] = useState(false)
   const historyGeneration = useRef(0)
   const loadPage = useCallback(async (offset: number) => {
@@ -56,6 +57,7 @@ export function useGoalsState() {
         for (const goal of page) loaded.set(goal.id, goal)
         return [...loaded.values()]
       })
+      if (!offset) setHistoryLoaded(true)
       setHasOlder(page.length === 30 && offset + 30 <= 100000)
       setHistoryError('')
     } catch (caught) {
@@ -127,5 +129,5 @@ export function useGoalsState() {
     } finally { busyRef.current = false; setBusy(false); setLoading(false) }
   }, [planning.actorId, planning.policy])
   const newConversation = useCallback(() => { ++generation.current; setSelected(null); setError('') }, [])
-  return { items, selected, pending, busy, loading, error, historyError, refresh, hasOlder, loadOlder, open, submit, newConversation, planning }
+  return { items, selected, pending, busy, loading, error, historyError, historyLoaded, refresh, hasOlder, loadOlder, open, submit, newConversation, planning }
 }
