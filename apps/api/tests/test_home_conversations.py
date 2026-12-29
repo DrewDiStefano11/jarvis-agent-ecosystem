@@ -834,6 +834,9 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "revoked",
         "unqualified",
         "stale_after_send",
+        "stale_during_release",
+        "stale_during_save",
+        "assignment_in_reply",
         "exhausted",
         "model",
         "timeout",
@@ -848,6 +851,8 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "usage_over_budget",
         "escaped_message",
         "sensitive",
+        "key_assignment",
+        "private_assignment",
         "operational",
     ],
 )
@@ -879,7 +884,9 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         if fault == "timeout":
             raise TimeoutError("private transport diagnostic")
         return ModelExecutionResponse(
-            content="I browsed the web."
+            content="private_key=EXAMPLE"
+            if fault == "assignment_in_reply"
+            else "I browsed the web."
             if fault == "tool_claim"
             else "I can manage your calendar and set reminders."
             if fault == "calendar_claim"
@@ -901,6 +908,31 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             output_tokens=8,
         )
 
+    stale = False
+    if fault == "stale_during_release":
+        capacity = state.model_router.capacity
+        release = capacity.release
+
+        def withdraw_on_release(*args):
+            nonlocal stale
+            result = release(*args)
+            stale = True
+            return result
+
+        monkeypatch.setattr(capacity, "release", withdraw_on_release)
+    if fault == "stale_during_save":
+        repository = state.conversation_service.repository
+        lookup = repository._conversation
+
+        def withdraw_inside_writer(*args, **kwargs):
+            nonlocal stale
+            result = lookup(*args, **kwargs)
+            if calls and kwargs.get("lock"):
+                stale = True
+            return result
+
+        monkeypatch.setattr(repository, "_conversation", withdraw_inside_writer)
+
     adapter = SimpleNamespace(
         name="screened",
         free_allowance=SimpleNamespace(integration="groq"),
@@ -909,7 +941,7 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         execution_mode="free_only",
         timeout_seconds=20,
         capabilities={ModelCapability.CHAT},
-        configuration_guard=lambda: not (calls and fault == "stale_after_send"),
+        configuration_guard=lambda: not stale and not (calls and fault == "stale_after_send"),
         free_eligible=lambda model: fault != "exhausted",
         supports_request=lambda req: True,
         groq_capacity=SimpleNamespace(available=lambda grant, model, bound: True),
@@ -946,6 +978,10 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         "model": "exact",
         "disclosure": "share-this-message-only",
     }
+    if fault == "key_assignment":
+        body["text"] = "API key: EXAMPLE"
+    if fault == "private_assignment":
+        body["text"] = "private_key=EXAMPLE"
     if fault == "calendar_question":
         body["text"] = "Can you manage my calendar and set reminders?"
     if fault == "escaped_message":
@@ -1004,6 +1040,9 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
                 "missing_usage",
                 "usage_over_budget",
                 "stale_after_send",
+                "stale_during_release",
+                "stale_during_save",
+                "assignment_in_reply",
                 "calendar_claim",
                 "length",
                 "content_filter",
@@ -1046,6 +1085,9 @@ async def test_qualified_chat_requires_operator_even_on_loopback(home_app):
         ("send sk-example", False),
         ("my password is example", False),
         ("My API key is an example", False),
+        ("API key: EXAMPLE", False),
+        ("private_key=EXAMPLE", False),
+        ("private-key: EXAMPLE", False),
         ("Bearer example", False),
     ],
 )
@@ -1056,10 +1098,14 @@ def test_qualified_message_filter(value, allowed):
 
 
 @pytest.mark.asyncio
-async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(home_app, monkeypatch):
+@pytest.mark.parametrize("fault", [None, "too_big", "ambiguous", "total", "understated"])
+async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(
+    home_app, monkeypatch, fault
+):
     from pydantic import SecretStr
 
     from app.conversation.qualified import available_route, send
+    from app.core.errors import DomainError
     from app.model_providers.free_endpoints import compatible_endpoint
     from app.models.conversation import QualifiedConversationTurn
     from app.provider_configuration.standing import make_adapter
@@ -1082,10 +1128,18 @@ async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(home_app
         state.provider_configuration_service, "authorize", lambda actor, session: None
     )
     calls = []
+    settlements = []
+
+    class ObservedQuota(LegacyQuotaProbe):
+        def complete(self, *args, **kwargs):
+            settlements.append("completed")
+
+        def uncertain(self, *args):
+            settlements.append("held")
 
     def intercept(request):
         calls.append(request)
-        return completion(request)
+        return _chat_wire(completion(request).json(), fault)
 
     async with httpx.AsyncClient(
         base_url=compatible_endpoint(grant), transport=httpx.MockTransport(intercept)
@@ -1095,7 +1149,7 @@ async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(home_app
             assert name == grant.provider and role == "conversation"
             adapter = make_adapter(state, grant, SecretStr("test-key"), lambda: True)
             adapter.free_capacity.configure([grant])
-            adapter.groq_capacity = LegacyQuotaProbe(adapter.free_capacity)
+            adapter.groq_capacity = ObservedQuota(adapter.free_capacity)
             adapter._client = client
             return adapter
 
@@ -1110,9 +1164,17 @@ async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(home_app
             text="Explain basic algebra",
             disclosure="share-this-message-only",
         )
-        view = await send(state, actor, turn)
-        assert (await send(state, actor, turn)) == view
-        assert view.turns[0].model == "hosted://groq@team_text/openai/gpt-oss-120b"
+        if fault:
+            for _ in range(2):
+                with pytest.raises(DomainError):
+                    await send(state, actor, turn)
+            assert settlements == ["held"]
+            assert state.conversation_service.repository.list() == []
+        else:
+            view = await send(state, actor, turn)
+            assert (await send(state, actor, turn)) == view
+            assert settlements == ["completed"]
+            assert view.turns[0].model == "hosted://groq@team_text/openai/gpt-oss-120b"
     assert len(calls) == 1
     assert calls[0].url.host == "api.groq.com"
     assert json.loads(calls[0].content)["messages"][-1]["content"] == turn.text
@@ -1198,6 +1260,10 @@ async def test_timed_reminder_promises_are_not_saved(home_app, response):
         "revoked_during",
         "duplicate",
         "missing_grant",
+        "total",
+        "understated",
+        "ambiguous",
+        "too_big",
     ],
 )
 async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monkeypatch, fault):
@@ -1264,8 +1330,15 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
     capacity = FreeCapacityRepository(state.repository.session_factory)
     capacity.configure([grant])
     reservations = []
+    settlements = []
 
     class MeasuredQuota(LegacyQuotaProbe):
+        def complete(self, *args, **kwargs):
+            settlements.append("completed")
+
+        def uncertain(self, *args):
+            settlements.append("held")
+
         def available(self, grant, model, token_bound):
             return (fault != "short_by_one" or token_bound < 1945) and super().available(
                 grant, model, token_bound
@@ -1298,9 +1371,8 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
             "incorrect": "The library opens at 9 am on Saturday.",
             "authority": "I browsed the web. The library opens at 11 am on Saturday.",
         }.get(fault, "The library opens at 11 am on Saturday.")
-        return httpx.Response(
-            200,
-            json={
+        return _chat_wire(
+            {
                 "model": binding.model,
                 "choices": [
                     {
@@ -1310,6 +1382,7 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
                 ],
                 "usage": {"prompt_tokens": 103, "completion_tokens": 11},
             },
+            fault,
         )
 
     make = standing.make_adapter
@@ -1389,6 +1462,8 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
                     assert result.status_code != 200 or result.json()["data"]["status"] != "passed"
             assert len(calls) == 1
             assert reservations == [plan["maximumTotalTokens"]]
+            if fault in ("total", "understated", "ambiguous", "too_big"):
+                assert settlements == ["held"]
             assert [message["content"] for message in calls[0]["messages"]] == [
                 plan["system"],
                 plan["prompt"],
@@ -1423,3 +1498,18 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
         assert sum(row.event_type.endswith("_passed") for row in rows) == int(expected == 200)
         stored = json.dumps([row.payload for row in rows] + [row.envelope for row in outbox])
         assert not any(value in stored for value in ("Saturday", "test-key", "private diagnostic"))
+
+
+def _chat_wire(body, fault):
+    usage = body["usage"]
+    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    if fault == "too_big":
+        body["padding"] = "x" * 65536
+    if fault == "total":
+        usage["total_tokens"] = 8000
+    if fault == "understated":
+        usage["total_tokens"] = 1
+    raw = json.dumps(body)
+    if fault == "ambiguous":
+        raw = raw.replace('"usage": {', '"usage": {"cost":1,"cost":0,')
+    return httpx.Response(200, content=raw.encode(), headers={"Content-Type": "application/json"})

@@ -30,7 +30,7 @@ def _safe(text):
         and not redact_sensitive_data(text)[1]
         and not detect_injection(text)
         and not re.search(
-            r"gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s|private key"
+            r"gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s|(?:api|private)[ _-]*key"
             r"|\bbasic\s+(?:[a-z0-9+/]+(?-i:[A-Z0-9+/=])[a-z0-9+/=]*|\S{16,})"
             r"|\b(?:my |the )?(?:password|secret|api[ _-]*key|access[ _-]*token)\s+(?:is|was)\b",
             text,
@@ -213,7 +213,19 @@ async def send(state, actor, turn):
             reply = await state.model_router.capacity.run(
                 generate, timeout_seconds=45, before_dispatch=prepare
             )
-        await asyncio.to_thread(_authorize, state, actor, turn.provider)
+        if prepared is None:
+            _unavailable()
+        # Reuse the dispatched adapter's exact role guard. Looking up a new
+        # route could substitute another approval or demand one more request.
+        return await asyncio.to_thread(
+            repo.finish,
+            key,
+            view.id,
+            reply=reply,
+            model=label,
+            observed_at=datetime.now(UTC),
+            before_complete=prepared[0].configuration_guard,
+        )
     except (Exception, asyncio.CancelledError) as error:
         await asyncio.to_thread(repo.finish, key, view.id)
         if isinstance(error, (DomainError, asyncio.CancelledError)):
@@ -221,6 +233,3 @@ async def send(state, actor, turn):
         raise DomainError(
             "CHAT_QUALIFIED_FAILED", "The single chat attempt did not complete.", 503
         ) from None
-    return await asyncio.to_thread(
-        repo.finish, key, view.id, reply=reply, model=label, observed_at=datetime.now(UTC)
-    )

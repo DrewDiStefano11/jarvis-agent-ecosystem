@@ -169,10 +169,32 @@ class ConversationRepository:
             )
             return view, False
 
-    def finish(self, key, conversation_id, *, reply=None, model=None, observed_at=None):
+    def finish(
+        self,
+        key,
+        conversation_id,
+        *,
+        reply=None,
+        model=None,
+        observed_at=None,
+        before_complete=None,
+    ):
         with self.leases._write() as session:
             conversation = self._conversation(session, conversation_id, lock=True)
             row = session.get(ConversationTurnRow, key)
+            if row is None or row.conversation_id != conversation_id or row.state != "pending":
+                if reply is None:
+                    return None
+                raise DomainError(
+                    "CHAT_INTERRUPTED", "The original request is no longer pending.", 409
+                )
+            if reply is not None and (row.model or "").startswith("hosted://"):
+                # The capacity slot has been released and acquiring this
+                # writer may have waited behind a change of authority.
+                if model != row.model or before_complete is None or before_complete() is not True:
+                    raise DomainError(
+                        "CHAT_QUALIFIED_UNAVAILABLE", "The approved chat route is unavailable.", 503
+                    )
             if reply is not None and datetime.now(UTC) - _utc(row.started_at) >= _TURN_DEADLINE:
                 raise DomainError(
                     "CHAT_INTERRUPTED",

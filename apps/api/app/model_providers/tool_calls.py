@@ -104,11 +104,13 @@ def reject_json_constant(value: str) -> None:
     raise ValueError("non-finite JSON number")
 
 
-def decode_model_response(response: httpx.Response, *, tools_enabled: bool) -> object:
-    if not tools_enabled:
+def decode_model_response(
+    response: httpx.Response, *, tools_enabled: bool, strict_json: bool = False
+) -> object:
+    if not tools_enabled and not strict_json:
         return response.json()
     if len(response.content) > MAX_TOOL_WIRE_BYTES:
-        raise ValueError("tool response wire byte limit exceeded")
+        raise ValueError("provider response wire byte limit exceeded")
     return json.loads(
         response.content, object_pairs_hook=_unique_object, parse_constant=reject_json_constant
     )

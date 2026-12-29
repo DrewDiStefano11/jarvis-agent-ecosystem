@@ -41,6 +41,7 @@ from app.model_providers.policy import (
 )
 from app.model_providers.security import redact_secrets
 from app.model_providers.tool_calls import (
+    MAX_TOOL_WIRE_BYTES,
     begin_native_request,
     decode_model_response,
     parse_native_calls,
@@ -426,12 +427,26 @@ class OpenAICompatibleProvider(ProviderBase):
                     ) from None
                 groq_context["reserved"] = True
             self._require_current_configuration()
+            # Enforce transport limits independently of the model's output
+            # format. A plain-text Home answer still carries JSON billing,
+            # model identity and token counts in the HTTP envelope.
+            limit = None
+            if self.strict_screening:
+                limit = 65536
+            elif self.free_allowance is not None:
+                limit = (
+                    65536
+                    if not request.tools
+                    and request.max_output_tokens is not None
+                    and request.max_output_tokens <= 160
+                    else MAX_TOOL_WIRE_BYTES
+                )
             dispatched_at = datetime.now(UTC)
             response = await post_model_response(
                 client,
                 "chat/completions",
                 tools_enabled=bool(request.tools),
-                maximum_wire_bytes=65536 if self.strict_screening else None,
+                maximum_wire_bytes=limit,
                 provider=self.name,
                 model=model,
                 json=payload,
@@ -447,7 +462,9 @@ class OpenAICompatibleProvider(ProviderBase):
                     groq_context["settled"] = True
             response.raise_for_status()
             try:
-                body = decode_model_response(response, tools_enabled=bool(request.tools))
+                body = decode_model_response(
+                    response, tools_enabled=bool(request.tools), strict_json=limit is not None
+                )
             except (ValueError, RecursionError):
                 body = None
                 translated_error = MalformedProviderResponseError(
@@ -525,6 +542,16 @@ class OpenAICompatibleProvider(ProviderBase):
             request=request,
             credential=self.api_key.get_secret_value(),
         )
+        # ModelExecutionResponse derives a total from its two components.
+        # Refuse contradictions before that derivation and before settlement.
+        if self.free_allowance is not None and normalized["total_tokens"] is not None:
+            incoming, outgoing = normalized["input_tokens"], normalized["output_tokens"]
+            if (
+                incoming is not None
+                and outgoing is not None
+                and normalized["total_tokens"] != incoming + outgoing
+            ):
+                raise _malformed(self.name, model, "provider reported inconsistent token usage")
         if isinstance(self.free_allowance, AIHubMixManualAllowance) and (
             "accounts that have not been recharged can only try 10 times"
             in normalized["content"].casefold()
