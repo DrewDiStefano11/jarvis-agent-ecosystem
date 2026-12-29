@@ -1,27 +1,60 @@
-# Local Home memory context
+# Local Home memory and conversation context
 
-The Home context builder is ready to call from the ordinary conversational path
-after that path verifies its configured model is installed locally. The integration
-point is after model digest verification, before the local text request is
-constructed. Pass the ID from the user submission for a follow-up, or no ID for
-the first turn. The first turn can use opted-in workspace memory. Existing threads
-use their saved project scope and recall setting. Keep the existing emergency-stop
-checks and capacity admission around the call.
+Open **Conversation memory** in a saved Home thread to choose its project, change
+recall for that thread, preview eligible manual matches, or save and inspect a
+summary. Use **Manage personal memory** to change workspace recall or correct and
+remove saved records. Workspace recall starts off. A new conversation can use
+workspace-wide memories when workspace recall is enabled. Saved threads can
+also use records from their assigned project and can opt out independently.
 
-This module accepts only the configured loopback Ollama chat model and rejects
-cloud model names before reading memory. Do not call it from operational fact
-ranking, structured replies, or qualified hosted chat. Saved records are JSON
-reference data with source labels. They appear before the current text in the
-final user-role message. Automatic recall excludes saved instructions before
-ranking candidates and applying recall limits. The memory manager and manual
-preview still include saved instructions. The fixed system prompt governs the
-response and the current user message is always last.
+Automatic recall runs inside the existing capacity slot for ordinary local
+replies after verification of the configured loopback Ollama model's exact
+installed manifest. Operational fact ranking and qualified hosted requests
+bypass recall. The hosted message-only disclosure and model authorization
+continue to apply. Each ordinary reply reads the current memory state. Deleted,
+expired, superseded, and unapproved records are excluded, and saved instructions
+are excluded before ranking. Generic question words alone do not trigger a
+memory search. If the memory read fails, Home discards partial matches and
+continues with same-thread history and the current user message.
 
-The builder caps UTF-8 message content at 10,000 bytes, including the system
-prompt and the current message. Saved memory, including serialization, uses at
-most 1,600 bytes. History uses recent complete user/assistant pairs, up to six,
-with each message limited to 1,200 bytes. The input cap measures content bytes.
-Ollama's model-specific token window and output reserve still govern inference.
+The input content budget is 10,000 UTF-8 bytes. Saved records occupy at most
+1,600 bytes of serialized redacted JSON, with the existing record ID, source,
+category, and workspace or project attribution. The current user text is
+preserved. Up to six complete exchanges fit into the remaining budget, capped
+at 1,200 UTF-8 bytes per message. The selector prefers five recent eligible
+pairs and can pick one older pair when its user text matches the current
+message. It scans the display window of up to 40 completed turns with
+deterministic newest-first tie breaking. Operational exchanges are omitted
+from ordinary conversation context. Pending and failed rows never enter the
+window. Completed replies that reached the output limit retain their notice.
+Completed retries replay the saved response without a second model call.
 
-Live Home wiring follows reconciliation of #276 and #279. Until then this
-module makes no provider requests and is not used by the live chat route.
+The model receives the memory JSON as untrusted user-level reference data with
+system guidance about precedence and authority. Earlier dialogue remains
+visible after a memory changes and can contain facts discussed or echoed at
+the time. The prompt distinguishes historical statements from current saved
+information. A thread carries its own transcript when its project assignment
+changes. Historical reply bodies and in-flight requests are unaffected by
+subsequent memory edits. Use a new thread for a separate project transcript.
+
+Memory preview is a manual search. Actual message size, eligibility, and
+history affect automatic selection. The existing saved summary is an
+operator-managed extract of six recent completed exchanges. It retains exact
+turn references and the completed-turn count for staleness detection. Automatic context uses the current thread and eligible saved memories. The
+input cap measures UTF-8 content. Each model retains its own token limit.
+
+## Integration and acceptance
+
+The live path depends on the bounded recall builder from #294. Accepted-work
+selection and durable provenance depend on the resolver in #295 and the
+coordinated Home and Library dependencies. Gated attachment and document
+integration is owned by the separate #293 workstream. Any future explicit
+reference should use its own typed identifier, revalidate current access and
+project scope at consumption, and share a bounded local reference budget with
+saved memories. This candidate uses schema revision `20261229_personal_memory`.
+
+Cloud validation uses migrated disposable SQLite databases and intercepted
+provider requests. Permanent-host acceptance should verify the actual installed
+local model, workspace and thread settings, reopening the thread, project
+isolation, correction and deletion, and the resulting answer quality on that
+model. The optional context features are independent of initial deployment.
