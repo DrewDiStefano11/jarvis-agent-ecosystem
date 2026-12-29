@@ -27,6 +27,7 @@ from app.routine_changes import routine_path
 from app.routine_deployment import admission_closed
 from app.routine_integration import (
     ACTIONS,
+    ClaimRecheck,
     Result,
     RoutineIntegrator,
     _changes,
@@ -654,7 +655,13 @@ class ProtectedIntegration:
                         ref, snapshot, validation, kind=kind, evidence=evidence, reviews=reviews
                     )
 
-                return after_reads
+                # The final proof check in RoutineIntegrator may itself
+                # block. Refresh live local authority afterward without
+                # re-entering the proof or initiating another remote read.
+                return ClaimRecheck(
+                    after_reads,
+                    lambda: self._check_source(ref, reader, snapshot, validation),
+                )
 
             if pending:
                 require(

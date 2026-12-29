@@ -3,6 +3,7 @@
 import base64
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha1, sha256
@@ -55,6 +56,21 @@ class IntegrationScope:
     integrator_id: int
     second_reviewer: ReviewerApp | None = None
     automatic: MergeAppPins | None = None
+
+
+@dataclass(frozen=True)
+class ClaimRecheck:
+    """Check retained claim evidence, then use a separate local authority veto.
+
+    The veto must not start another review-proof or GitHub read. It uses the
+    native controller's current scope, stop and isolation checks.
+    """
+
+    evidence: Callable[[], None]
+    veto: Callable[[], None]
+
+    def __call__(self):
+        return self.evidence()
 
 
 @dataclass(frozen=True)
@@ -179,6 +195,7 @@ def _prepared(
     # preparation cannot substitute a fresh grant for an expired one.
     original_proofs = tuple(review_proofs)
     final_proofs = []
+    revisions = _proof_revisions(original_proofs)
 
     def refresh():
         # Keep original times immutable. A fresh proof cannot extend an
@@ -203,6 +220,7 @@ def _prepared(
         require_active()
         if final_guard is not None:
             require_guard(final_guard, "ROUTINE_AUTHORITY_CHANGED")
+        require(_proof_revisions(original_proofs) == revisions, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
 
     def check_clocks():
         if original_proofs:
@@ -221,9 +239,17 @@ def _prepared(
         # lookups. Both preparations must pass a final clock-only check.
         if original_proofs:
             _require_current_reviews((*original_proofs, *final_proofs))
+            # A canary disposition needs both the exact proof and the
+            # original owner's live veto after that final file read.
+            require_active()
         check_clocks()
 
     recheck()
+    if original_proofs and final_guard is not None:
+        # The initial preparation can itself outlive native authority.
+        check_authority()
+        require_active()
+        check_clocks()
     return PreparedCheck(
         target,
         app_id,
@@ -626,6 +652,29 @@ def _require_fresh_reviews(issued_times):
         issued_times and all(0 <= now - stamp <= 60 for stamp in issued_times),
         "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
     )
+
+
+def _proof_revisions(proofs):
+    # An additional local withdrawal signal across a database wait. Never
+    # accept on stat alone. The caller must also reopen and verify the full
+    # signed bytes, and the protected writer must replace proofs atomically.
+    try:
+        revisions = {}
+        for proof in set(proofs):
+            stat = proof.path.stat()
+            revisions[proof] = (
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+                stat.st_nlink,
+            )
+        return revisions
+    except OSError:
+        raise DomainError(
+            "ROUTINE_AUTOMATED_REVIEW_REQUIRED", "Review proof unavailable.", 409
+        ) from None
 
 
 def _require_current_reviews(review_proofs):
@@ -1100,10 +1149,22 @@ class RoutineIntegrator:
             for check in checks:
                 if type(check) is RuleRecheck:
                     require_guard(check.require_active, "ROUTINE_DESTINATION_UNVERIFIED")
-            # A local proof read may block. Finish it before sampling
-            # the original rules, owner, validation and review deadlines.
+            # The proof file can block after the initial owner veto. Check
+            # the same pinned destination authority again at the effect
+            # boundary. Only the final clock samples may follow this veto.
             if claim_proofs is not None:
+                revisions = _proof_revisions(claim_proofs)
                 _require_current_reviews(claim_proofs)
+                if local is not None:
+                    veto = local.veto if type(local) is ClaimRecheck else local
+                    require_guard(veto, "ROUTINE_AUTHORITY_CHANGED")
+                    require(
+                        _proof_revisions(claim_proofs) == revisions,
+                        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+                    )
+                for check in checks:
+                    if type(check) is RuleRecheck:
+                        require_guard(check.require_active, "ROUTINE_DESTINATION_UNVERIFIED")
             for check in checks:
                 clock = check.clocks if type(check) is RuleRecheck else check
                 if clock is not None:
