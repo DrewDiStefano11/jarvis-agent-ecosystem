@@ -316,7 +316,10 @@ async def run_evaluation(
                     )
                 )
                 evaluation.passed = False
-                if stop_on_call_error:
+                if stop_on_call_error and call_code in {
+                    EvalFailureCode.PROVIDER_ERROR,
+                    EvalFailureCode.TIMEOUT,
+                }:
                     report.stopped_early = call_code.value
                     break
                 continue

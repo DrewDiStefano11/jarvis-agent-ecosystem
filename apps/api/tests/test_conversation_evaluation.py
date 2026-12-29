@@ -272,3 +272,52 @@ def test_manual_review_capture_is_opt_in_and_separate(tmp_path):
     evidence = (tmp_path / "model-conversation.json").read_text(encoding="utf-8")
     assert "April 5 or May 4" not in evidence
     assert '"needs_review"' in evidence
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_patch", "failure_code"),
+    [
+        ({"finish_reason": "length"}, EvalFailureCode.OUTPUT_TRUNCATED),
+        ({"content": "A" * 2001}, EvalFailureCode.OUTPUT_TOO_LARGE),
+    ],
+)
+async def test_output_limit_keeps_remaining_cases_comparable(
+    tmp_path, response_patch, failure_code
+):
+    dataset = conversation_cases()
+    selected = dataset[:3]
+
+    class LimitedOutput(ScriptedFixtureProvider):
+        async def generate(self, request):
+            response = await super().generate(request)
+            if request.correlation_id == f"eval-{selected[0].case_id}":
+                return response.model_copy(update=response_patch)
+            return response
+
+    paths = []
+    for label in ("a", "b"):
+        started = datetime.now(UTC)
+        provider = LimitedOutput(reference_scripts(selected), model_name=label)
+        report = await run_evaluation(
+            provider, selected, bounds=EvaluationBounds(max_calls=3), stop_on_call_error=True
+        )
+        assert report.stopped_early is None
+        assert len(provider.calls) == 3
+        detail = project_conversation(report, dataset, selected)
+        assert [case.outcome for case in detail.cases] == [
+            Outcome.INCOMPLETE,
+            Outcome.PASS,
+            Outcome.PASS,
+        ]
+        assert detail.cases[0].attempts[0].code == failure_code
+        evidence = to_evidence(
+            report,
+            repo_sha="a" * 40,
+            started_at=started,
+            ended_at=datetime.now(UTC),
+            conversation=detail,
+        )
+        paths.append(write_evaluation_json(tmp_path / f"{label}.json", evidence))
+    comparison = compare_evaluation_artifacts(paths)
+    assert comparison["runs"][0]["categories"]["reasoning"]["outcomes"]["incomplete"] == 1
