@@ -124,8 +124,14 @@ def pins(*, check_authority=True):
     return None
 
 
+def operation(c, request):
+    return "publication-" + digest(
+        dict(task=c.plan.task_id, workspace=c.plan.workspace_id, command=request.command_id)
+    )
+
+
 def prepared(c):
-    return c.journal.append(c.actor, c.request, "publication-operation", c.plan, "prepared", pins)
+    return c.journal.append(c.actor, c.request, operation(c, c.request), c.plan, "prepared", pins)
 
 
 def test_audit_outbox_and_lost_checkpoint_ack_reconcile_one_exact_entry(ledger):
@@ -228,3 +234,176 @@ def test_source_guard_failure_rolls_back_both_audit_and_outbox(ledger):
     assert c.journal.read(c.actor, c.plan.workspace_id, value.operation_id) == value
     with c.repository.sessions() as session:
         assert session.scalar(select(func.count()).select_from(OutboxEventRow)) == count
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_uncertain_push_requires_original_command_even_after_renewal(ledger, renew):
+    c = ledger
+    start = prepared(c)
+    pending = c.journal.append(
+        c.actor,
+        c.request,
+        start.operation_id,
+        c.plan,
+        "push_intent",
+        pins,
+        expected=start,
+        request_digest="c" * 64,
+    )
+    c.journal.acknowledge(c.actor, c.request, pending, pins)
+    # The request may have reached GitHub. A caller cannot make the missing
+    # remote appear to be a fresh operation by changing its command.
+    alternate = c.request.model_copy(
+        update={
+            "command_id": "publication-retry",
+            "approval_id": "approval-renewed" if renew else c.request.approval_id,
+        }
+    )
+    with c.repository.sessions() as session:
+        count = session.scalar(select(func.count()).select_from(OutboxEventRow))
+    with pytest.raises(DomainError) as err:
+        c.journal.append(c.actor, alternate, operation(c, alternate), c.plan, "prepared", pins)
+    assert err.value.code == "GITHUB_PUBLICATION_JOURNAL_INVALID"
+    with c.repository.sessions() as session:
+        assert session.scalar(select(func.count()).select_from(OutboxEventRow)) == count
+        assert len(c.journal.entries(session, c.row, start.operation_id)) == 2
+    # Renewal of authority cannot reset the original write intent.
+    continued = c.request.model_copy(update={"approval_id": "approval-renewed"})
+    blocked = c.journal.append(
+        c.actor,
+        continued,
+        start.operation_id,
+        c.plan,
+        "blocked",
+        pins,
+        expected=pending,
+        error_code="GITHUB_PUSH_UNCONFIRMED",
+    )
+    assert blocked.push_request_digest == pending.push_request_digest
+    assert c.journal.read(c.actor, c.plan.workspace_id, start.operation_id) == blocked
+
+
+def test_publication_operation_cannot_be_relabelled(ledger):
+    c = ledger
+    start = prepared(c)
+    other = c.request.model_copy(update={"command_id": "other"})
+    with pytest.raises(DomainError):
+        c.journal.append(
+            c.actor,
+            other,
+            start.operation_id,
+            c.plan,
+            "push_intent",
+            pins,
+            expected=start,
+            request_digest="b" * 64,
+        )
+    assert c.journal.read(c.actor, c.plan.workspace_id, start.operation_id) == start
+
+
+def test_publication_claim_is_serialized_with_native_audit(ledger):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    c = ledger
+    rendezvous = Barrier(2)
+
+    def claim(command):
+        request = c.request.model_copy(update={"command_id": command})
+        rendezvous.wait(timeout=10)
+        try:
+            return c.journal.append(
+                c.actor, request, operation(c, request), c.plan, "prepared", pins
+            )
+        except DomainError as e:
+            assert e.code == "GITHUB_PUBLICATION_JOURNAL_INVALID"
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        claims = list(threads.map(claim, ["first", "second"]))
+    (winner,) = [value for value in claims if value is not None]
+    assert c.journal.read(c.actor, c.plan.workspace_id, winner.operation_id) == winner
+    with c.repository.sessions() as session:
+        assert (
+            len(
+                session.scalars(
+                    select(AuditEventRow).where(AuditEventRow.event_type == EVENT)
+                ).all()
+            )
+            == 1
+        )
+
+
+@pytest.mark.parametrize(
+    "different", ["observation", "pr_created", "prepared", "invalid_observation"]
+)
+def test_historical_manual_observation_is_readable_without_rebinding_effects(ledger, different):
+    from tests.test_github_publication_readiness import observation
+    from tests.test_publication_lifecycle import entry
+
+    c = ledger
+    op = operation(c, c.request)
+    legacy_command = "" if different == "invalid_observation" else "historical-observe"
+    changed_kind = "observation" if different == "invalid_observation" else different
+    measured = observation().model_dump(mode="json")
+    previous = None
+    # The original manual observation accepted a separate command on the
+    # operation URL. Reproduce its genuine envelope, audit and outbox rows.
+    with c.repository.leases._write() as session:
+        for kind, details in (
+            ("prepared", dict(plan=c.plan.model_dump(mode="json"))),
+            ("push_intent", dict(request_digest="a" * 64)),
+            ("pushed", {}),
+            ("pr_intent", dict(request_digest="b" * 64)),
+            (
+                "pr_created",
+                dict(pr_number=12, pr_url="https://github.com/example/repository/pull/12"),
+            ),
+            ("observation", dict(observation=measured)),
+        ):
+            previous = entry(kind, previous, operation_id=op, **details)
+            c.journal.service.native.preparation.git.event(
+                session,
+                c.row,
+                c.actor,
+                EVENT,
+                dict(
+                    operationId=op,
+                    commandId=legacy_command if kind == changed_kind else c.request.command_id,
+                    approvalId=c.request.approval_id,
+                    entry=previous.model_dump(mode="json"),
+                ),
+            )
+    if different != "observation":
+        with pytest.raises(DomainError):
+            c.journal.read(c.actor, c.row.id, op)
+        return
+
+    current = c.journal.read(c.actor, c.row.id, op)
+    assert current.digest == previous.entry_digest and current.pr_number == 12
+    for command in (legacy_command, "new-observation"):
+        with pytest.raises(DomainError):
+            c.journal.append(
+                c.actor,
+                c.request.model_copy(update={"command_id": command}),
+                op,
+                c.plan,
+                "observation",
+                pins,
+                expected=current,
+                observation=measured,
+                validation_confirmed_digest=c.plan.validation_journal_digest,
+            )
+    following = c.journal.append(
+        c.actor,
+        c.request,
+        op,
+        c.plan,
+        "observation",
+        pins,
+        expected=current,
+        observation=measured,
+        validation_confirmed_digest=c.plan.validation_journal_digest,
+    )
+    assert following.sequence == current.sequence + 1
+    assert c.journal.read(c.actor, c.row.id, op) == following

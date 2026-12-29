@@ -11,6 +11,7 @@ from app.github_publication.publisher_api import GitHubPublisherAPI
 from tests.test_github_git_https import Broker, Fence, identity
 from tests.test_github_git_protocol import TARGET
 
+BASE = "a" * 40
 HEAD = "b" * 40
 OPERATION = "c" * 64
 
@@ -26,6 +27,18 @@ class Provider:
         found = identity(request)
         if found:
             return found
+        if (
+            request.method == "GET"
+            and request.url.path == "/repos/example/repository/branches/main"
+        ):
+            return httpx.Response(200, json={"name": "main", "commit": {"sha": BASE}})
+        if (
+            request.method == "GET"
+            and request.url.path == "/repos/example/repository/git/ref/heads/codex/job"
+        ):
+            return httpx.Response(
+                200, json={"ref": "refs/heads/codex/job", "object": {"sha": HEAD, "type": "commit"}}
+            )
         prefix = "/repos/example/repository/pulls"
         if request.method == "GET" and request.url.path == prefix:
             assert request.url.params["state"] == "all"
@@ -52,7 +65,7 @@ class Provider:
                 body=body["body"],
                 user={"id": 42},
                 head={"ref": body["head"], "sha": HEAD, "repo": {"id": 123}},
-                base={"ref": body["base"], "repo": {"id": 123}},
+                base={"ref": body["base"], "sha": BASE, "repo": {"id": 123}},
                 html_url="https://github.com/example/repository/pull/7",
             )
             self.prs = [value]
@@ -80,7 +93,7 @@ def client(provider, fence=None):
 
 
 async def ensure(api, title="Feature", body="Verified claims supplied by the host"):
-    return await api.ensure_draft("codex/job", HEAD, OPERATION, title, body)
+    return await api.ensure_draft("codex/job", HEAD, OPERATION, title, body, approved_base=BASE)
 
 
 @pytest.mark.asyncio
@@ -147,7 +160,12 @@ async def test_pr_write_scope_digest_binds_exact_commit():
     fence.calls.clear()
     with pytest.raises(DomainError):
         await client(provider, fence).ensure_draft(
-            "codex/job", "e" * 40, OPERATION, "Feature", "Verified claims supplied by the host"
+            "codex/job",
+            "e" * 40,
+            OPERATION,
+            "Feature",
+            "Verified claims supplied by the host",
+            approved_base=BASE,
         )
     second = {value for operation, value in fence.calls if operation == "pr_reconcile"}
     assert len(first) == len(second) == 1 and first != second
@@ -189,3 +207,66 @@ async def test_private_api_cannot_write_arbitrary_paths_or_merge():
             )
         assert error.value.code == "GITHUB_PUBLICATION_EFFECT_SCOPE_INVALID"
     assert provider.posts == provider.patches == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "where", ["post_readback", "patch_response", "patch_readback", "patch_preflight"]
+)
+async def test_exact_receipt_requires_same_pull_request_at_each_step(where):
+    provider = Provider()
+    if where.startswith("patch"):
+        await ensure(client(provider), title="Old title")
+
+    def drift(request):
+        response = provider(request)
+        if (
+            where == "patch_response"
+            and request.method == "PATCH"
+            or (
+                where == "post_readback"
+                or where == "patch_readback"
+                and provider.patches == 1
+                or where == "patch_preflight"
+                and provider.patches == 0
+            )
+            and request.method == "GET"
+            and request.url.path.endswith("/pulls/7")
+        ):
+            return httpx.Response(
+                200,
+                json=response.json()
+                | {"number": 8, "html_url": "https://github.com/example/repository/pull/8"},
+            )
+        return response
+
+    with pytest.raises(DomainError) as error:
+        await ensure(client(drift))
+    assert error.value.code == "GITHUB_PR_RECONCILIATION_CONFLICT"
+    assert provider.posts == 1 and provider.patches == int(
+        where in ("patch_response", "patch_readback")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["write", "readback"])
+async def test_approval_cannot_follow_another_base_sha(where):
+    provider = Provider()
+
+    def drift(request):
+        response = provider(request)
+        if (
+            where == "write"
+            and request.method == "POST"
+            or where == "readback"
+            and request.url.path.endswith("/pulls/7")
+        ):
+            payload = response.json()
+            payload["base"]["sha"] = "f" * 40
+            return httpx.Response(response.status_code, json=payload)
+        return response
+
+    with pytest.raises(DomainError) as error:
+        await ensure(client(drift))
+    assert error.value.code == "GITHUB_PR_RECONCILIATION_CONFLICT"
+    assert provider.posts == 1 and provider.patches == 0

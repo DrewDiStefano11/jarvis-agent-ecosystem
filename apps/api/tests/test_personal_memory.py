@@ -1,0 +1,341 @@
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, text
+
+from app.conversation.repository import ConversationTurnRow
+from app.goals.repository import ConversationRow
+from app.main import DATABASE_REVISION, create_app
+from app.personal_memory.repository import PersonalMemoryRepository
+from tests.test_persistence import database_url
+
+ORIGIN = "http://localhost:5173"
+MEMORY = "/api/personal-memory"
+PREVIOUS_REVISION = "20261224_home_provider_join"
+
+
+@pytest.fixture
+def local_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEB_ORIGIN", ORIGIN)
+    monkeypatch.setenv("JARVIS_DATA_DIRECTORY", str(tmp_path))
+    url = database_url(tmp_path / "memory.db")
+    app = create_app(database_url=url)
+    with TestClient(app, headers={"Origin": ORIGIN}) as client:
+        yield client, app, url
+
+
+def seed_conversation(app, title, *messages):
+    conversation_id = f"chat-{uuid4().hex}"
+    now = datetime.now(UTC)
+    ids = [str(uuid4()) for message in messages]
+    with app.state.task_leases._write() as session:
+        session.add(ConversationRow(id=conversation_id, title=title, created_at=now))
+        session.flush()
+        for index, (identifier, message) in enumerate(zip(ids, messages, strict=True)):
+            timestamp = now + timedelta(seconds=index)
+            session.add(
+                ConversationTurnRow(
+                    id=identifier,
+                    conversation_id=conversation_id,
+                    text=message,
+                    reply="Fixture response",
+                    model="fixture:local",
+                    started_at=timestamp,
+                    observed_at=timestamp,
+                    state="completed",
+                )
+            )
+    return conversation_id, ids
+
+
+def saved(client, **fields):
+    response = client.post(MEMORY, json={"category": "fact", **fields})
+    assert response.status_code == 201, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    return response.json()["data"]
+
+
+def test_crud_revision_duplicate_conflict_and_restart(local_api):
+    client, _, url = local_api
+    original = saved(client, text="The release is Friday", topic="Release day")
+    duplicate = client.post(MEMORY, json={"category": "fact", "text": " THE RELEASE is  FRIDAY "})
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["code"] == "MEMORY_DUPLICATE"
+    contradiction = client.post(
+        MEMORY, json={"text": "The release is Monday", "category": "fact", "topic": "release day"}
+    )
+    assert contradiction.status_code == 409
+    assert contradiction.json()["error"]["code"] == "MEMORY_CONTRADICTION"
+    path = f"{MEMORY}/{original['id']}"
+    correction = client.patch(path, json={"text": "The release is Monday", "revision": 1})
+    assert correction.status_code == 200, correction.text
+    current = correction.json()["data"]
+    assert current["supersedesId"] == original["id"]
+    assert client.patch(path, json={"text": "Stale edit", "revision": 1}).status_code == 409
+    assert client.post(f"{MEMORY}/search", json={"query": "Friday"}).json()["data"] == []
+    history = client.post(f"{MEMORY}/search", json={"status": "superseded"}).json()["data"]
+    assert [item["id"] for item in history] == [original["id"]]
+
+    restarted = create_app(database_url=url)
+    with TestClient(restarted, headers={"Origin": ORIGIN}) as reopened:
+        assert reopened.post(f"{MEMORY}/search", json={}).json()["data"] == [current]
+        assert (
+            reopened.delete(f"{MEMORY}/{current['id']}", params={"revision": 1}).status_code == 200
+        )
+        assert reopened.get(f"{MEMORY}/{current['id']}").status_code == 404
+        assert reopened.post(f"{MEMORY}/search", json={}).json()["data"] == []
+
+
+def test_suggestions_source_scoping_and_conversation_search(local_api):
+    client, app, _ = local_api
+    project_a, (turn_a,) = seed_conversation(app, "Roadmap", "Cedar Beacon ships this week")
+    project_b, (turn_b,) = seed_conversation(app, "Planning", "Cedar backlog")
+    for identifier, project in [(project_a, "north"), (project_b, "south")]:
+        response = client.put(
+            f"{MEMORY}/conversations/{identifier}",
+            json={"projectId": project, "recallEnabled": True},
+        )
+        assert response.status_code == 200, response.text
+
+    response = client.post(f"{MEMORY}/conversations/search", json={"query": "cedar beacon"})
+    assert [match["conversationId"] for match in response.json()["data"]] == [project_a, project_b]
+    filtered = client.post(
+        f"{MEMORY}/conversations/search", json={"query": "cedar", "projectId": "south"}
+    )
+    (match,) = filtered.json()["data"]
+    assert match["turnId"] == turn_b
+    assert "Cedar backlog" in match["excerpt"]
+    assert client.get(f"/api/conversations/{match['conversationId']}").status_code == 200
+
+    fields = {
+        "category": "project_note",
+        "text": "Cedar Beacon release",
+        "source": "inferred",
+        "projectId": "north",
+        "conversationId": project_a,
+        "turnId": turn_a,
+    }
+    cross_project = client.post(MEMORY, json=fields | {"projectId": "south"})
+    assert cross_project.json()["error"]["code"] == "MEMORY_SOURCE_SCOPE"
+    wrong_turn = client.post(MEMORY, json=fields | {"turnId": turn_b})
+    assert wrong_turn.json()["error"]["code"] == "MEMORY_SOURCE_NOT_FOUND"
+    suggestion = saved(client, **fields)
+    assert suggestion["status"] == "suggested"
+    assert client.post(f"{MEMORY}/search", json={}).json()["data"] == []
+    assert client.post(f"{MEMORY}/search", json={"status": "suggested"}).json()["data"] == [
+        suggestion
+    ]
+    response = client.post(f"{MEMORY}/{suggestion['id']}/approve", json={"revision": 1})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["source"] == "inferred"
+    assert client.post(f"{MEMORY}/search", json={"projectId": "south"}).json()["data"] == []
+    denied = client.put(
+        f"{MEMORY}/conversations/{project_a}", json={"projectId": "south", "recallEnabled": True}
+    )
+    assert denied.status_code == 409
+
+
+def test_recall_is_opt_in_bounded_and_isolated(local_api):
+    client, app, _ = local_api
+    thread, _ = seed_conversation(app, "North release", "Cedar Beacon")
+    saved(client, projectId="north", text="Cedar Beacon ready")
+    saved(client, projectId="south", text="Cedar Beacon secret")
+    saved(client, text="Cedar notes")
+    saved(client, text="Unrelated information")
+    expired = saved(
+        client, text="Cedar expired", expiresAt=(datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    )
+    deleted = saved(client, text="Cedar deleted")
+    assert client.delete(f"{MEMORY}/{deleted['id']}", params={"revision": 1}).status_code == 200
+    with app.state.task_leases._write() as session:
+        session.execute(
+            text("UPDATE personal_memories SET expires_at = :expiry WHERE id = :id"),
+            {"expiry": "2024-01-01 00:00:00", "id": expired["id"]},
+        )
+
+    def preview():
+        response = client.post(
+            f"{MEMORY}/recall-preview",
+            json={
+                "query": "cedar beacon",
+                "conversationId": thread,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return [item["text"] for item in response.json()["data"]]
+
+    store = PersonalMemoryRepository(app.state.task_leases)
+    assert preview() == []
+    assert store.recall("cedar beacon", conversation_id=thread, character_budget=100) == []
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    client.put(
+        f"{MEMORY}/conversations/{thread}", json={"recallEnabled": True, "projectId": "north"}
+    ).raise_for_status()
+    assert preview() == ["Cedar Beacon ready", "Cedar notes"]
+    assert [
+        item.text
+        for item in store.recall("cedar beacon", conversation_id=thread, character_budget=18)
+    ] == ["Cedar Beacon ready"]
+    assert [
+        item.text
+        for item in store.recall("cedar beacon", conversation_id=thread, character_budget=100)
+    ] == ["Cedar Beacon ready", "Cedar notes"]
+    assert [
+        item.text
+        for item in store.recall("cedar beacon", conversation_id=None, character_budget=100)
+    ] == ["Cedar notes"]
+    client.put(
+        f"{MEMORY}/conversations/{thread}", json={"recallEnabled": False, "projectId": "north"}
+    ).raise_for_status()
+    assert store.recall("cedar beacon", conversation_id=thread, character_budget=100) == []
+    assert preview() == []
+
+
+def test_local_origin_and_openapi(local_api):
+    client, _, _ = local_api
+    assert (
+        client.post(
+            f"{MEMORY}/search", json={}, headers={"Origin": "https://example.test"}
+        ).status_code
+        == 403
+    )
+    assert client.post(f"{MEMORY}/search", json={}, headers={"Origin": ""}).status_code == 403
+    assert (
+        client.post(
+            f"{MEMORY}/search", json={}, headers={"X-Forwarded-For": "127.0.0.1"}
+        ).status_code
+        == 403
+    )
+    schema = client.get("/openapi.json").json()
+    assert "post" in schema["paths"][f"{MEMORY}/search"]
+    assert client.post(f"{MEMORY}/search", json={"limit": 51}).status_code == 422
+
+
+def test_upgrade_and_guarded_downgrade(tmp_path, monkeypatch):
+    url = database_url(tmp_path / "upgrade.db")
+    monkeypatch.setenv("JARVIS_DATABASE_URL", url)
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root / "alembic.ini"))
+    config.set_main_option("script_location", str(root / "migrations"))
+    command.upgrade(config, PREVIOUS_REVISION)
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO workspace_conversations (id, title, created_at) VALUES "
+                "('chat-existing', 'Old title', '2026-01-01')"
+            )
+        )
+    command.upgrade(config, "head")
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == DATABASE_REVISION
+        )
+        assert connection.scalar(text("SELECT title FROM workspace_conversations")) == "Old title"
+    command.downgrade(config, PREVIOUS_REVISION)
+    assert "personal_memories" not in inspect(engine).get_table_names()
+    command.upgrade(config, "head")
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE workspace_memory_controls SET recall_enabled = TRUE"))
+    with pytest.raises(RuntimeError, match="workspace recall setting"):
+        command.downgrade(config, PREVIOUS_REVISION)
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == DATABASE_REVISION
+        )
+    engine.dispose()
+
+
+def test_summary_bounded_persisted_attributed_and_stale(local_api):
+    client, app, url = local_api
+    identifier, source_turns = seed_conversation(
+        app, "Summary test", *(f"Message {index} " + "x" * 200 for index in range(9))
+    )
+    path = f"{MEMORY}/conversations/{identifier}/summary"
+    assert client.get(path).json()["data"] is None
+    response = client.post(path)
+    assert response.status_code == 200, response.text
+    summary = response.json()["data"]
+    assert summary["source"] == "extractive"
+    assert summary["completedTurns"] == 9
+    assert not summary["stale"]
+    assert [item["turnId"] for item in summary["excerpts"]] == source_turns[-6:]
+    assert all(
+        len(item["userExcerpt"]) == 120 and item["assistantExcerpt"] == "Fixture response"
+        for item in summary["excerpts"]
+    )
+
+    with app.state.task_leases._write() as session:
+        now = datetime.now(UTC) + timedelta(minutes=1)
+        session.add(
+            ConversationTurnRow(
+                id=str(uuid4()),
+                conversation_id=identifier,
+                text="New material",
+                reply="New fixture reply",
+                model="fixture:local",
+                started_at=now,
+                observed_at=now,
+                state="completed",
+            )
+        )
+    restarted = create_app(database_url=url)
+    with TestClient(restarted, headers={"Origin": ORIGIN}) as reopened:
+        assert reopened.get(path).json()["data"] == summary | {"stale": True}
+        assert reopened.post(path).json()["data"]["completedTurns"] == 10
+        assert reopened.delete(path).status_code == 200
+        assert reopened.get(path).json()["data"] is None
+
+
+def test_non_utc_expiration_preserves_instant_on_create_and_correction(local_api):
+    client, app, _ = local_api
+    offset = timezone(timedelta(hours=-7))
+    instant = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
+    original = saved(client, text="Cedar expiry", expiresAt=instant.astimezone(offset).isoformat())
+    path = f"{MEMORY}/{original['id']}"
+    assert datetime.fromisoformat(original["expiresAt"]) == instant
+    assert client.get(path).json()["data"] == original
+    assert client.post(f"{MEMORY}/search", json={"query": "cedar"}).json()["data"] == [original]
+
+    updated_instant = instant + timedelta(minutes=10)
+    response = client.patch(
+        path,
+        json={
+            "text": "Cedar corrected expiry",
+            "revision": 1,
+            "expiresAt": updated_instant.astimezone(offset).isoformat(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    correction = response.json()["data"]
+    assert datetime.fromisoformat(correction["expiresAt"]) == updated_instant
+    assert client.get(f"{MEMORY}/{correction['id']}").json()["data"] == correction
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    assert [
+        item.id
+        for item in PersonalMemoryRepository(app.state.task_leases).recall(
+            "cedar", conversation_id=None, character_budget=200
+        )
+    ] == [UUID(correction["id"])]
+
+
+def test_conversation_search_normalizes_unicode_in_title_turn_and_excerpt(local_api):
+    client, app, _ = local_api
+    identifier, (turn_id,) = seed_conversation(
+        app, "ÉTÉ project", "Background " * 30 + "Straße release"
+    )
+    with app.state.task_leases._write() as session:
+        session.get(ConversationTurnRow, turn_id).reply = "Background " * 30 + "ＡＢＣ code"
+    for query, excerpt_text in (("été", None), ("STRASSE", "Straße"), ("ABC", "ＡＢＣ")):
+        response = client.post(f"{MEMORY}/conversations/search", json={"query": query})
+        assert response.status_code == 200, response.text
+        (match,) = response.json()["data"]
+        assert match["conversationId"] == identifier
+        assert match["turnId"] == turn_id
+        if excerpt_text:
+            assert excerpt_text in match["excerpt"]

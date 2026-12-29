@@ -577,17 +577,21 @@ def groq_observations(service, session, profile, model):
     return entries
 
 
-def latest_observations(service, session, profile, job, qualification, current):
-    profile_digest = current[0].private_digest if current else None
-    if not profile.credential_fingerprint:
-        return []
+def observation_model(profile, job, qualification):
     latest = job.live_test if job else None
-    model = (
+    return (
         (latest or {}).get("model")
         or (qualification.model if qualification else None)
         or profile.selected_model
         or MODELS.get(profile.integration)
     )
+
+
+def latest_observations(service, session, profile, job, qualification, current):
+    profile_digest = current[0].private_digest if current else None
+    if not profile.credential_fingerprint:
+        return []
+    model = observation_model(profile, job, qualification)
     if profile.integration == "groq" and model:
         return groq_observations(service, session, profile, model)
     payload = AuditEventRow.payload["payload"]

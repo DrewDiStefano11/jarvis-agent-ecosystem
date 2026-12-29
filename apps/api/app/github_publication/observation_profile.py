@@ -3,13 +3,16 @@
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.errors import DomainError
 from app.github_publication.transport import RepositoryTarget
 from app.github_publication.windows_credential_reader import WindowsCredentialBroker
+
+if TYPE_CHECKING:
+    from app.github_publication.status_channel import StatusClient
 
 PositiveId = Annotated[int, Field(strict=True, gt=0)]
 
@@ -56,5 +59,5 @@ class ReadOnlyObservationProfile:
 
     target: RepositoryTarget
     publisher_ids: tuple[int, ...]
-    broker: WindowsCredentialBroker
+    broker: "WindowsCredentialBroker | StatusClient"
     configuration_guard: Callable[[], None]

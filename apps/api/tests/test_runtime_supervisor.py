@@ -1955,6 +1955,98 @@ def test_crashed_child_is_scheduled_for_restart(tmp_path: Path) -> None:
     assert managed.next_restart_at > now[0]
 
 
+@pytest.mark.parametrize("component", ["api", "web"])
+def test_replacement_has_startup_window_after_crash(tmp_path: Path, component: str) -> None:
+    config = make_config(
+        tmp_path,
+        JARVIS_SUPERVISOR_STARTUP_TIMEOUT_SECONDS="60",
+        JARVIS_SUPERVISOR_HEALTH_FAILURE_LIMIT="2",
+    )
+    now = [0.0]
+    ready = True
+
+    def probe(url: str, **_kwargs: object) -> HealthResult:
+        target = supervisor.processes[component].definition.health_url
+        if url == target and not ready:
+            return HealthResult(False, "unavailable")
+        return HealthResult(True, "healthy")
+
+    supervisor = RuntimeSupervisor(
+        config,
+        process_factory=lambda argv, **_kwargs: FakeProcess(argv),
+        probe=probe,
+        port_owner=lambda *_args: True,
+        clock=lambda: now[0],
+    )
+    attach_logger(supervisor)
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    supervisor._start_ordered()
+    managed = supervisor.processes[component]
+    assert managed.process is not None
+    managed.process.returncode = 1
+    supervisor._monitor_once()
+    ready = False
+
+    if component == "api":
+        supervisor._write_state(supervisor._aggregate_state())
+        assert read_json(config.state_path)["apiHealth"]["available"] is False
+
+    now[0] = managed.next_restart_at
+    supervisor._monitor_once()
+    replacement = managed.process
+    assert replacement is not None
+    assert managed.state == "starting"
+    for _ in range(4):
+        now[0] += 5
+        supervisor._monitor_once()
+        assert managed.process is replacement
+        assert managed.state == "starting"
+        assert supervisor._aggregate_state() == "starting"
+
+    ready = True
+    supervisor._monitor_once()
+    assert managed.state == "running"
+    assert managed.health == "healthy"
+    assert managed.restart_count == 1
+
+    ready = False
+    supervisor._monitor_once()
+    assert managed.process is replacement
+    supervisor._monitor_once()
+    assert managed.process is None
+    assert managed.restart_count == 2
+
+
+def test_unready_replacement_times_out_without_resetting_backoff(tmp_path: Path) -> None:
+    config = make_config(
+        tmp_path,
+        JARVIS_SUPERVISOR_STARTUP_TIMEOUT_SECONDS="20",
+        JARVIS_SUPERVISOR_BACKOFF_RESET_SECONDS="10",
+    )
+    now = [0.0]
+    supervisor = RuntimeSupervisor(
+        config,
+        process_factory=lambda argv, **_kwargs: FakeProcess(argv),
+        probe=lambda *_args, **_kwargs: HealthResult(False, "unavailable"),
+        clock=lambda: now[0],
+    )
+    attach_logger(supervisor)
+    ensure_runtime_home(config.runtime_home, config.repository)
+    managed = supervisor.processes["api"]
+    supervisor._record_failure(managed, "previous crash")
+    now[0] = started = managed.next_restart_at
+    supervisor._monitor_once()
+
+    now[0] = started + 11
+    supervisor._monitor_once()
+    assert managed.consecutive_failures == 1
+    now[0] = started + 20
+    supervisor._monitor_once()
+    assert managed.process is None
+    assert managed.consecutive_failures == 2
+    assert summarize(config.runtime_home)["startupTimeouts"]["api"] == 1
+
+
 def test_health_failure_restarts_only_after_threshold(tmp_path: Path) -> None:
     config = make_config(tmp_path, JARVIS_SUPERVISOR_HEALTH_FAILURE_LIMIT="2")
     supervisor = RuntimeSupervisor(

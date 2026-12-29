@@ -13,7 +13,8 @@ import { useAppStore } from '../state/AppStore'
 import { readHomePrefs } from '../state/homePreferences'
 import { subjectFor } from '../state/projects'
 import { projectTitle, projectVisual } from '../state/projectVisual'
-import type { SteeringAction } from '../state/workspaceQuestions'
+import { isSeededGoal } from '../state/goalProvenance'
+import { matchesQuestion, recordedCompletions, taskLabel, type SteeringAction } from '../state/workspaceQuestions'
 import '../styles/results.css'
 import '../styles/home.css'
 
@@ -24,7 +25,7 @@ const ORB_STATE_LABELS: Record<Exclude<IntelligenceState, 'active'>, string> = {
   responding: 'Responding',
   working: 'Ecosystem Active',
   alerting: 'Attention Ready',
-  success: 'Verified Complete',
+  success: 'Task marked complete',
   warning: 'Sync Caution',
   blocked: 'Execution Blocked',
   stopped: 'Emergency Stop',
@@ -44,6 +45,8 @@ export function Home() {
     connection,
     error,
     resyncRequired,
+    lastSync,
+    syncRevision,
     demoPulse,
     action,
     selectedAgentId,
@@ -88,8 +91,11 @@ export function Home() {
   useEffect(() => {
     void refresh()
     if (!import.meta.env?.VITE_SHOWCASE) void refreshChats?.()
+  }, [refresh, refreshChats])
+
+  useEffect(() => {
     void refreshResults()
-  }, [refresh, refreshChats, refreshResults])
+  }, [lastSync, syncRevision, refreshResults])
 
   useEffect(() => {
     document.documentElement.dataset.homeImmersive = immersiveMode ? 'true' : 'false'
@@ -142,18 +148,19 @@ export function Home() {
   const selectedTask = tasks.find(task => task.id === goals.selected?.taskId)
   const selectedId = goals.selected?.id
   const plannedTask = goals.selected?.planning ? goals.selected.taskId : undefined
+  const taskReadError = plannedTask ? results.taskErrors?.[plannedTask] ?? '' : ''
   const updatedAt = selectedTask?.updatedAt
 
   useEffect(() => {
-    if (plannedTask && results.actorId) void loadTask(plannedTask)
-  }, [plannedTask, updatedAt, results.actorId, loadTask])
+    if (plannedTask && !taskReadError && results.actorId && !results.loading && results.loaded !== false) void loadTask(plannedTask)
+  }, [plannedTask, taskReadError, updatedAt, results.actorId, results.loading, results.loaded, loadTask])
 
   useEffect(() => {
     if (plannedTask && selectedId) void inspect(selectedId)
   }, [plannedTask, selectedId, updatedAt, inspect])
 
   const admission = selectedId ? goals.planning.admissions[selectedId] : undefined
-  const execution = plannedTask ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
+  const execution = plannedTask && !taskReadError && results.actorId && !results.loading && !results.error && results.loaded !== false ? results.taskExecutions[plannedTask]?.find(item => item.result) : undefined
   const linkedApprovals = selectedTask ? approvals.filter(item => item.taskId === selectedTask.id && item.status === 'pending') : []
   const isShowcase = Boolean(import.meta.env?.VITE_SHOWCASE)
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
@@ -161,7 +168,7 @@ export function Home() {
 
   const handleSteerTask = async (steering: SteeringAction) => {
     if (!selectedTask || steeringDisabled) return
-    if (steering === 'cancel' && !window.confirm(`Cancel task "${selectedTask.title}"? Preserved history remains intact.`)) return
+    if (steering === 'cancel' && !window.confirm(`Cancel task "${taskLabel(selectedTask.title)}"? Preserved history remains intact.`)) return
     setSteerBusy(true)
     setSteerFeedback('')
     setSteerError('')
@@ -229,11 +236,13 @@ export function Home() {
     })
   }
 
-  const activeTasks = tasks.filter(t => ['in_progress', 'planning', 'assigned', 'retrying'].includes(t.status))
-  const pendingApprovals = approvals.filter(a => a.status === 'pending')
-  const reviewItems = results?.items ?? []
-  const attentionTask = tasks.find(t => t.status === 'failed' || t.blockedBy.length > 0)
-  const recentCompleted = tasks.find(t => t.status === 'completed')
+  const visibleTask = (id: string) => isShowcase || !isSeededGoal(id)
+  const work = tasks.filter(task => visibleTask(task.id))
+  const activeTasks = work.filter(task => matchesQuestion(task, 'active'))
+  const pendingApprovals = approvals.filter(a => a.status === 'pending' && visibleTask(a.taskId))
+  const reviewItems = (results?.loading || results?.error || results?.loaded === false || !results?.actorId ? [] : results.items).filter(item => visibleTask(item.execution.taskId))
+  const attentionTask = work.find(t => t.status === 'failed' || matchesQuestion(t, 'blocked'))
+  const recentCompleted = recordedCompletions(work)[0]
   const primaryAssignedId = selectedTask?.assignedAgentIds?.[0]
   const assignedAgent = primaryAssignedId ? agents.find(a => a.id === primaryAssignedId) : undefined
 
@@ -270,7 +279,7 @@ export function Home() {
     proactiveSignal = {
       tone: 'review',
       label: `${reviewItems.length} output${reviewItems.length === 1 ? '' : 's'} awaiting review`,
-      detail: firstExec.taskTitle,
+      detail: taskLabel(firstExec.taskTitle),
       actionLabel: 'Review in Inbox',
       onAction: () => navigate(`/inbox?exec=${encodeURIComponent(firstExec.execution.executionId)}`),
     }
@@ -279,7 +288,7 @@ export function Home() {
     proactiveSignal = {
       tone: 'approval',
       label: `${pendingApprovals.length} approval gate${pendingApprovals.length === 1 ? '' : 's'}`,
-      detail: firstApproval.title,
+      detail: taskLabel(firstApproval.title),
       actionLabel: 'Review gates',
       onAction: () => navigate(`/approvals?id=${encodeURIComponent(firstApproval.id)}`),
     }
@@ -287,23 +296,23 @@ export function Home() {
     proactiveSignal = {
       tone: 'warning',
       label: 'Attention needed',
-      detail: attentionTask.title,
+      detail: taskLabel(attentionTask.title),
       actionLabel: 'Inspect task',
       onAction: () => selectTask(attentionTask.id),
     }
   } else if (activeTasks.length > 0) {
     proactiveSignal = {
       tone: 'info',
-      label: `${activeTasks.length} active run${activeTasks.length === 1 ? '' : 's'}`,
-      detail: activeTasks[0]!.title,
+      label: `${activeTasks.length} active task record${activeTasks.length === 1 ? '' : 's'}`,
+      detail: taskLabel(activeTasks[0]!.title),
       actionLabel: 'Open Orbit',
       onAction: () => setOrbitOpen(true),
     }
   } else if (recentCompleted) {
     proactiveSignal = {
       tone: 'success',
-      label: 'Completed deliverable',
-      detail: recentCompleted.title,
+      label: isShowcase ? 'Demo task completion' : 'Latest recorded task completion',
+      detail: taskLabel(recentCompleted.title),
       actionLabel: 'Inspect',
       onAction: () => selectTask(recentCompleted.id),
     }
@@ -423,7 +432,7 @@ export function Home() {
                   }}
                 >
                   <span className="chat-rail-item-body">
-                    <strong>{goal.title}</strong>
+                    <strong>{taskLabel(goal.title)}</strong>
                     <span className="chat-rail-item-meta">
                       {projectId && (
                         <span className="chat-topic-pill">
@@ -493,7 +502,7 @@ export function Home() {
               {immersiveMode && (
                 <span className="home-companion-meta" aria-label="Companion status telemetry">
                   <time>{companionTime}</time>
-                  <span>· {agents.length} specialists · {activeTasks.length} active</span>
+                  <span>· {agents.length} demo roles · {activeTasks.length} active tasks</span>
                 </span>
               )}
             </div>
@@ -601,7 +610,7 @@ export function Home() {
                 />
               </div>
               <div className="chat-thread-title">
-                <h2 id="conversation-heading">{goals.selected.title}</h2>
+                <h2 id="conversation-heading">{taskLabel(goals.selected.title)}</h2>
                 <div className="chat-thread-badges">
                   {railCollapsed && !immersiveMode && (
                     <button
@@ -792,7 +801,7 @@ export function Home() {
                   {linkedApprovals.map(approval => (
                     <div className="chat-inline-approval" key={approval.id}>
                       <div>
-                        <strong>Pending approval · {approval.title} ({approval.riskLevel} risk)</strong>
+                        <strong>Pending approval · {taskLabel(approval.title)} ({approval.riskLevel} risk)</strong>
                         <small>{approval.description}</small>
                       </div>
                       <Link className="secondary" to={`/approvals?id=${encodeURIComponent(approval.id)}`}>Review in Approvals →</Link>
@@ -817,9 +826,11 @@ export function Home() {
                           type="button"
                           className="secondary"
                           onClick={() => {
-                            void refreshState()
+                            // Hide old content at once. A successful sync will
+                            // rediscover the reviewer even within the same millisecond.
+                            results.invalidate()
+                            void refreshState(() => { void refreshResults() })
                             void inspect(goals.selected!.id)
-                            if (results.actorId) void loadTask(plannedTask)
                           }}
                         >
                           Refresh saved work
@@ -891,7 +902,7 @@ export function Home() {
                           Planning is blocked: {admission.errorCode.replaceAll('_', ' ')}. The saved request remains available.
                         </p>
                       )}
-                      {!results.actorId && selectedTask?.result && (
+                      {results.operatorMissing && selectedTask?.result && (
                         <section className="reviewer-setup">
                           <h3>Saved output is ready</h3>
                           <p>Enable the separate local reviewer to read and decide saved results. This does not grant execution permission.</p>
@@ -900,7 +911,7 @@ export function Home() {
                           </button>
                         </section>
                       )}
-                      {results.error && <p role="alert">{results.error}</p>}
+                      {(results.error || taskReadError) && <p role="alert">{results.error || taskReadError}{' '}<button type="button" className="link-button" disabled={results.loading} onClick={() => void refreshResults()}>Refresh results</button></p>}
                       {execution?.result && (
                         <>
                           <h3 style={{ margin: 0, fontSize: '0.96rem' }}>Saved planning output</h3>
@@ -972,7 +983,7 @@ export function Home() {
             <div className="chat-orbit-core-panel">
               <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="sm" motionLevel={motionLevel} />
               <p className="chat-orbit-caption">
-                {agents.length} operators · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
+                {agents.length} demo roles · {pendingApprovals.length} approval gate{pendingApprovals.length === 1 ? '' : 's'}
               </p>
             </div>
 
@@ -982,7 +993,7 @@ export function Home() {
                 <Link to="/tasks">All tasks →</Link>
               </div>
               <div className="chat-orbit-list">
-                {(activeTasks.length ? activeTasks : tasks.filter(t => t.status === 'under_review')).slice(0, 4).map(task => {
+                {(activeTasks.length ? activeTasks : work.filter(t => t.status === 'under_review')).slice(0, 4).map(task => {
                   const ownerId = task.assignedAgentIds?.[0] ?? 'jarvis'
                   const owner = agents.find(a => a.id === ownerId)
                   const pct = Math.max(0, Math.min(100, Math.round(task.progress ?? 0)))
@@ -995,7 +1006,7 @@ export function Home() {
                     >
                       <div className="chat-orbit-task-top">
                         <AgentAvatar id={ownerId} name={owner?.name ?? ownerId} size="xs" active={task.status === 'in_progress'} />
-                        <span className="chat-orbit-task-title">{task.title}</span>
+                        <span className="chat-orbit-task-title">{taskLabel(task.title)}</span>
                         <span className="chat-orbit-task-pct">{pct}%</span>
                       </div>
                       <div className="chat-orbit-progress" aria-hidden="true">
@@ -1004,8 +1015,8 @@ export function Home() {
                     </button>
                   )
                 })}
-                {!activeTasks.length && !tasks.some(t => t.status === 'under_review') && (
-                  <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No tasks currently executing.</p>
+                {!activeTasks.length && !work.some(t => t.status === 'under_review') && (
+                  <p className="muted" style={{ margin: 0, fontSize: '0.78rem' }}>No active or review task records loaded.</p>
                 )}
               </div>
             </div>
@@ -1014,7 +1025,7 @@ export function Home() {
               <div className="chat-orbit-approval">
                 <div>
                   <strong>{reviewItems.length} output review{reviewItems.length === 1 ? '' : 's'} ready</strong>
-                  <p>{reviewItems[0]?.taskTitle}</p>
+                  <p>{taskLabel(reviewItems[0]?.taskTitle ?? '')}</p>
                 </div>
                 <Link className="secondary" to={`/inbox?exec=${encodeURIComponent(reviewItems[0]!.execution.executionId)}`}>
                   Review in Inbox →
@@ -1026,7 +1037,7 @@ export function Home() {
               <div className="chat-orbit-approval">
                 <div>
                   <strong>{pendingApprovals.length} pending approval{pendingApprovals.length === 1 ? '' : 's'}</strong>
-                  <p>{pendingApprovals[0]?.title}</p>
+                  <p>{taskLabel(pendingApprovals[0]?.title ?? '')}</p>
                 </div>
                 <Link className="secondary" to={`/approvals?id=${encodeURIComponent(pendingApprovals[0]!.id)}`}>Review gates →</Link>
               </div>

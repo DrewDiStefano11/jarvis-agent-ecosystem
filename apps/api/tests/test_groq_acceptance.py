@@ -1099,3 +1099,59 @@ async def test_renewal_uncertain_keeps_a_later_ordinary_settlement(acceptance, m
     assert after.reservations[renewed.plan_hash].status == "uncertain"
     assert after.unknown_provider_capacity
     assert after.last_seen == clock.current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["total", "zero_input", "zero_output"])
+async def test_conflicting_chat_usage_holds_durable_capacity_without_another_send(acceptance, bad):
+    from pydantic import SecretStr
+
+    from app.model_providers.contracts import ModelExecutionRequest
+    from app.model_providers.errors import MalformedProviderResponseError
+    from app.model_providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.groq_capacity import GroqRateState
+    from app.provider_configuration.groq_capacity import GroqCapacityStore
+    from app.provider_configuration.groq_repository import GroqRateStateRow, rate_scope
+
+    app, actor, service, view = acceptance
+    await _succeed(service, actor, view)
+    grant = _renewal_grant(view, datetime.now(UTC))
+    calls = []
+
+    def ambiguous(request):
+        calls.append(request)
+        result = _acceptance_response(request)
+        body = result.json()
+        if bad == "total":
+            body["usage"]["total_tokens"] = 1
+        else:
+            body["usage"]["prompt_tokens" if bad == "zero_input" else "completion_tokens"] = 0
+            body["usage"]["total_tokens"] = 10
+        return httpx.Response(
+            200,
+            json=body,
+            headers={key: value for key, value in result.headers.items() if key.startswith("x-")},
+        )
+
+    async with httpx.AsyncClient(
+        base_url="https://api.groq.com/openai/v1/", transport=httpx.MockTransport(ambiguous)
+    ) as client:
+        adapter = OpenAICompatibleProvider(
+            name="groq",
+            base_url=str(client.base_url),
+            api_key=SecretStr(SECRET),
+            default_model="vendor/model",
+            execution_mode="free_only",
+            free_allowance=grant,
+            groq_capacity=GroqCapacityStore(app),
+            client=client,
+        )
+        with pytest.raises(MalformedProviderResponseError):
+            await adapter.execute(ModelExecutionRequest(prompt="ordinary"))
+    scope = rate_scope(view.plan.evidence.account_id, view.plan.evidence.model)
+    with service.repository.sessions() as session:
+        after = GroqRateState.model_validate(session.get(GroqRateStateRow, scope).payload)
+    assert after.unknown_provider_capacity
+    assert len([item for item in after.reservations.values() if item.status == "uncertain"]) == 1
+    assert not GroqCapacityStore(app).available(grant, "vendor/model", 1)
+    assert len(calls) == 1

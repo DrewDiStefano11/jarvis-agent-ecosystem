@@ -31,7 +31,11 @@ from app.provider_configuration.qualification_history import (
     latest_qualification,
     rescore_archived_screening,
 )
-from app.provider_configuration.quota_observations import latest_observations, record_observations
+from app.provider_configuration.quota_observations import (
+    latest_observations,
+    observation_model,
+    record_observations,
+)
 from app.provider_configuration.repository import ProviderOnboardingRow
 
 _CLAIM_TTL = timedelta(seconds=90)
@@ -418,6 +422,7 @@ def onboarding_status(service, actor, profiles):
                 last_inference=replay if replay is not None else archived,
                 last_qualification=qualification,
                 groq_daily_quota=groq_quota(name, qualification),
+                quota_model=observation_model(profile, row, qualification),
                 quota_observations=quotas,
                 last_checked_at=_utc(row.last_checked_at) if row else None,
                 next_check_at=_utc(row.next_check_at) if row and not row.claim_token else None,

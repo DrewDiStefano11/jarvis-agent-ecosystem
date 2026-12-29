@@ -412,7 +412,7 @@ def test_actual_native_checkpoint_and_ledger_resume_lost_pr_ack(context, monkeyp
                     body=body["body"],
                     user={"id": 42},
                     head={"ref": branch, "sha": plan.commit_sha, "repo": {"id": 123}},
-                    base={"ref": "main", "repo": {"id": 123}},
+                    base={"ref": "main", "sha": plan.approved_base_sha, "repo": {"id": 123}},
                     html_url="https://github.com/example/jarvis/pull/7",
                 )
             )

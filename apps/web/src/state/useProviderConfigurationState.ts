@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { request } from '../api/client'
+import type { ModelPoolView } from './modelPool'
 import type { LiveScreeningApprovalProposal, LiveScreeningEvidenceInput, LiveScreeningRecord, LiveScreeningSummary, ManualModelTestProposal, ManualModelTestResult, ManualModelTestSummary, ScreeningComparison, ScreeningConfig, ScreeningRunSummary } from './screeningBenchmark'
 import { maxLiveScreeningComparisonRuns } from './screeningBenchmark'
 import { hostedResources, setResourcesToken } from '../api/resourcesSession'
@@ -37,10 +38,12 @@ export interface ProviderConfiguration {
   live_screening_available?: boolean
   credential_expires_at?: string | null
   removed_profiles?: ProviderProfile[]
+  model_pool?: ModelPoolView | null
   onboarding?: Record<string, {
     profile_revision: number
     status: 'queued' | 'discovering' | 'checked' | 'blocked'
     catalog: ProviderMetadata | null
+    quota_model?: string | null
     live_test?: ProviderLiveTest | null
     last_qualification?: ProviderLiveTest | null
     last_inference?: ProviderLiveTest | null

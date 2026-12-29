@@ -760,6 +760,10 @@
 .res-provider-options button { padding: 7px 9px; border-radius: 4px; white-space: nowrap; }
 .res-provider-options button:hover:not(:disabled) { background: #332748; }
 .res-provider-details { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px; padding: 12px 14px; border-top: 1px solid #282536; font-size: .79rem; }
+.res-provider-model-details { display: grid; gap: 8px; margin-bottom: 10px; }
+.res-provider-model-details select { display: block; width: 100%; min-width: 0; margin-top: 4px; }
+.res-provider-model-details button { justify-self: start; }
+.res-provider-model-details ol { margin: 0; padding-inline-start: 17px; overflow-wrap: anywhere; }
 .res-provider-details h4 { margin: 0 0 5px; }
 .res-provider-details p,
 .res-provider-details ul { color: var(--muted); margin: 0 0 9px; overflow-wrap: anywhere; }
@@ -778,3 +782,26 @@
   .res-provider-model-count { grid-column: 1 / -1; grid-row: 2; }
   .res-provider-tested { grid-row: 3; }
 }
+
+.res-model-pool { padding: 0 14px 14px; }
+.res-model-pool > h3 { padding-inline: 0; }
+.res-model-pool p,
+.res-pool-quotas { font-size: .82rem; }
+.res-pool-controls { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.res-pool-controls label { display: flex; align-items: center; gap: 8px; }
+.res-pool-group h4 { margin: 14px 0 4px; }
+.res-pool-model { border-top: 1px solid #282536; }
+.res-pool-model > summary {
+  display: list-item;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  padding: 8px 0;
+}
+.res-pool-model > summary span { margin-inline-start: 10px; font-size: .8rem; }
+.res-pool-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 8px 16px; }
+.res-pool-facts dt { font-weight: 600; }
+.res-pool-facts dd { margin: 0; overflow-wrap: anywhere; }
+.res-pool-table { overflow-x: auto; }
+.res-pool-table table { width: 100%; border-collapse: collapse; font-size: .8rem; }
+.res-pool-table th, .res-pool-table td { padding: 6px 8px; text-align: left; white-space: nowrap; }
+.res-pool-table tr { border-bottom: 1px solid #282536; }

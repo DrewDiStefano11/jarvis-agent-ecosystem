@@ -6,16 +6,40 @@ import httpx
 
 from app.github_publication.collector import collect
 from app.github_publication.journal import PublicationJournal
+from app.github_publication.publisher_app import PublisherBroker, PublisherSession
 from app.github_publication.service import fail
 from app.github_publication.transport import GitHubReader
+from app.github_publication.validation_consumer import require_guard
 
 OBSERVATION_SECONDS = 30
 
 
 def collect_guarded(
-    service, pr_number, approved_base_sha, guard, *, expected_branch=None, expected_head=None
+    service,
+    pr_number,
+    approved_base_sha,
+    guard,
+    *,
+    expected_branch=None,
+    expected_head=None,
+    review_proofs=None,
 ):
+    from app.routine_integration import _require_current_reviews, _require_fresh_reviews
+
     deadline = monotonic() + OBSERVATION_SECONDS
+    proofs = []
+
+    def checked(value):
+        if proofs:
+            _require_current_reviews(proofs)
+        require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+        if proofs:
+            _require_fresh_reviews([p.issued_at for p in proofs])
+        if monotonic() >= deadline:
+            fail("GITHUB_OBSERVATION_DEADLINE")
+        if review_proofs is not None:
+            review_proofs.extend(proofs)
+        return value
 
     class Reader(GitHubReader):
         def pull_request(self, number):
@@ -27,25 +51,59 @@ def collect_guarded(
             return value
 
         def _request(self, *args, **kwargs):
-            guard()
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                fail("GITHUB_OBSERVATION_DEADLINE")
-            self._client.timeout = httpx.Timeout(min(remaining, 20))
-            value = super()._request(*args, **kwargs)
-            guard()
-            if monotonic() > deadline:
-                fail("GITHUB_OBSERVATION_DEADLINE")
+            previous = kwargs.pop("before_send", None)
+
+            def current():
+                require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    fail("GITHUB_OBSERVATION_DEADLINE")
+                self._client.timeout = httpx.Timeout(min(remaining, 20))
+
+            def before_send():
+                if previous is not None:
+                    require_guard(previous, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+                current()
+
+            current()
+            # Credential resolution may wait. Recheck the observer and the
+            # remaining request allowance at the transport boundary as well.
+            value = super()._request(*args, before_send=before_send, **kwargs)
+            current()
             return value
 
-    if service.broker is None:
+    require_guard(guard, "GITHUB_REQUEST_AUTHORITY_CHANGED")
+    broker = service.broker
+    from app.github_publication.status_channel import StatusClient
+
+    if type(broker) is StatusClient:
+        measured = broker.publication(
+            service.target,
+            service.publisher_ids,
+            pr_number,
+            approved_base_sha,
+            expected_branch,
+            expected_head,
+            guard,
+            review_proofs=proofs,
+        )
+        return checked(measured)
+    if isinstance(broker, (PublisherBroker, PublisherSession)):
+        fail("GITHUB_OBSERVATION_CREDENTIAL_REQUIRED", 403)
+    if broker is None:
         fail("GITHUB_CREDENTIAL_UNAVAILABLE")
-    guard()
-    reader = Reader(service.target, service.broker)
+    reader = Reader(service.target, broker)
     try:
-        return collect(reader, pr_number, approved_base_sha, publisher_ids=service.publisher_ids)
+        measured = collect(
+            reader,
+            pr_number,
+            approved_base_sha,
+            publisher_ids=service.publisher_ids,
+            review_proofs=proofs,
+        )
     finally:
         reader.close()
+    return checked(measured)
 
 
 def read_current(service, actor, snapshot):

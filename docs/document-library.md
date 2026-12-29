@@ -68,10 +68,11 @@ Home and conversation changes.
 
 ## Schema and rollback
 
-Upgrade through Alembic to `20261229_document_library`. Back up the SQLite
-database using the existing runbook before the upgrade. To downgrade to
-`20261224_home_provider_join`, download any originals and export any analysis
-you want to keep, then remove the document records. The migration refuses a
+Upgrade through Alembic to `20261229_document_library`, which follows
+`20261229_personal_memory`. Back up the SQLite database using the existing
+runbook before the upgrade. To roll back the document schema while preserving
+personal memory, download any originals and export any analysis you want to keep,
+remove the document records, then downgrade to `20261229_personal_memory`. The migration refuses a
 downgrade while documents exist. Test migration and rollback using a disposable
 copy. Windows acceptance should include a real browser upload, interrupted
 processing and retry, multi-page PDF and multi-sheet Excel passages, and a

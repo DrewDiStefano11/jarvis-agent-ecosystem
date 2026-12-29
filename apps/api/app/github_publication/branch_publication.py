@@ -11,7 +11,17 @@ def fail(code):
 
 
 async def publish_branch(
-    api, git, *, branch, parent_sha, commit_sha, expected_remote_sha, objects, intent
+    api,
+    git,
+    *,
+    branch,
+    parent_sha,
+    approved_base_sha,
+    commit_sha,
+    expected_remote_sha,
+    objects,
+    intent,
+    reconcile_only=False,
 ):
     """Intent is a protected journal adapter, never a request/model assertion.
 
@@ -37,11 +47,19 @@ async def publish_branch(
         # a lost acknowledgement never causes a second POST.
         intent.require_reconciliation()
         return "reconciled"
+    if reconcile_only:
+        fail("GITHUB_PUSH_UNCONFIRMED")
     if remote != expected_remote_sha:
         fail("GITHUB_REMOTE_REFERENCE_CONFLICT")
     raw = await git.advertise()
     advertised = advertisement(raw)
-    if dict(advertised.refs).get("refs/heads/" + branch) != expected_remote_sha:
+    refs = dict(advertised.refs)
+    if (
+        not approved_base_sha
+        or refs.get("refs/heads/" + git.target.base_branch) != approved_base_sha
+    ):
+        fail("GITHUB_BASE_ADVANCED")
+    if refs.get("refs/heads/" + branch) != expected_remote_sha:
         fail("GITHUB_REMOTE_REFERENCE_CONFLICT")
     request = receive_request(git.target, branch, parent_sha, commit_sha, raw, objects)
     intent.record_request(request)

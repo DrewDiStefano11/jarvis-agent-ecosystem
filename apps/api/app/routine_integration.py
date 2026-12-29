@@ -1319,7 +1319,7 @@ class RoutineIntegrator:
         require(merged.commit == response["sha"], "ROUTINE_POST_MERGE_MISMATCH")
         return merged
 
-    def validate_release(self, evidence, branch, code, result):
+    def validate_release(self, evidence, branch, code, result, *, review_proofs=None):
         """Read-only, after the ordinary merge. Require the exact push suite on main."""
         try:
             current = self.reader.base_details()
@@ -1336,7 +1336,10 @@ class RoutineIntegrator:
             )
             _, tree, risk = _changes(self.reader, code, self.scope.allowed_paths)
             require(tree == result.tree and risk == result.risk)
-            review_proofs = []
+            # The isolated status reader also verifies these exact proofs
+            # after confirming revocation of its installation grant.
+            require(review_proofs is None or (type(review_proofs) is list and not review_proofs))
+            review_proofs = [] if review_proofs is None else review_proofs
             require(
                 _reviews(
                     self.reader, self.scope, evidence["pr"], code, risk, review_proofs=review_proofs

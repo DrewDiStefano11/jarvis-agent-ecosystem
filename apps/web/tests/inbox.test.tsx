@@ -47,7 +47,7 @@ describe('Inbox decision triage workspace', () => {
     ]
 
     vi.mocked(useAppStore).mockReturnValue({
-      results: { items, actorId: 'reviewer-1', busy: false, loading: false, error: null, pending: null, receipt: null, decide, refresh: refreshResults, setup: vi.fn(), retry: vi.fn() },
+      results: { items, actorId: 'reviewer-1', loaded: true, busy: false, loading: false, error: null, pending: null, receipt: null, decide, refresh: refreshResults, setup: vi.fn(), retry: vi.fn() },
       system: { emergencyStop: false },
       tasks: [{ id: 'task-1', status: 'under_review', blockedBy: [] }],
       approvals: [{ id: 'ap-1', status: 'pending' }],
@@ -71,4 +71,26 @@ describe('Inbox decision triage workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Accept result' }))
     await waitFor(() => expect(decide).toHaveBeenCalledTimes(1))
   })
+})
+
+
+it.each([true, false])('offers reviewer setup only after confirmed absence (%s)', operatorMissing => {
+  vi.mocked(useAppStore).mockReturnValue({
+    results: { items: [], actorId: null, operatorMissing, busy: false, loading: false,
+      error: operatorMissing ? '' : 'Access denied', refresh: vi.fn(), setup: vi.fn() },
+    system: { emergencyStop: false }, tasks: [], approvals: [], agents: [], refresh: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><Inbox /></MemoryRouter>)
+  expect(Boolean(screen.queryByRole('button', { name: 'Enable local result review' }))).toBe(operatorMissing)
+  if (!operatorMissing) expect(screen.getByText('Access denied')).toBeVisible()
+})
+
+it.each([true, false])('result_discovery withholds unmeasured review counts (loading %s)', loading => {
+  vi.mocked(useAppStore).mockReturnValue({
+    results: { loading, loaded: false, actorId: null, items: [], refresh: vi.fn(), error: '' },
+    tasks: [], approvals: [], agents: [], system: { emergencyStop: false },
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><Inbox /></MemoryRouter>)
+  expect(screen.queryByText(/No saved planning results|0 Pending Reviews|0 awaiting decision/)).not.toBeInTheDocument()
+  expect(screen.getByText(loading ? 'Loading review queue…' : 'Review queue unavailable.')).toBeVisible()
 })

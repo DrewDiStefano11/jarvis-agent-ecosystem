@@ -261,6 +261,7 @@ async def execute_manual_model_test(
 @configuration_routes.get("/profiles", response_model=TypedApiResponse[ModelConfigurationView])
 def list_profiles(request: Request, actor: ConfigurationActor):
     from app.provider_configuration.metadata import supported_integrations
+    from app.provider_configuration.model_pool import project_model_pool
     from app.provider_configuration.onboarding import onboarding_status
 
     settings = request.app.state.settings
@@ -268,11 +269,20 @@ def list_profiles(request: Request, actor: ConfigurationActor):
     vault = service.credential_vault
     saved = service.list(actor)
     profiles = [profile for profile in saved if not profile.removed]
+    onboarding = onboarding_status(service, actor, profiles)
     return TypedApiResponse(
         data=ModelConfigurationView(
             profiles=profiles,
             removed_profiles=[profile for profile in saved if profile.removed],
-            onboarding=onboarding_status(service, actor, profiles),
+            onboarding=onboarding,
+            model_pool=project_model_pool(
+                service,
+                actor,
+                profiles,
+                onboarding,
+                getattr(request.app.state, "model_router", None),
+                settings.model_execution_mode,
+            ),
             integrations=supported_integrations(),
             execution_mode=settings.model_execution_mode,
             cloud_execution_enabled=settings.verified_cloud_execution_allowed,

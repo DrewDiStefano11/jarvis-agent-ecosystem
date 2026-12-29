@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
-from sqlalchemy import func, select
+from sqlalchemy import create_engine, func, inspect, select
+from sqlalchemy import text as sql_text
 
 from app.db.models import AuditEventRow, OutboxEventRow
 from app.documents.formats import MAX_UPLOAD
@@ -383,8 +384,25 @@ def test_upgrade_and_guarded_rollback(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_DATA_DIRECTORY", str(tmp_path))
     monkeypatch.setenv("JARVIS_DATABASE_URL", database_url(path))
     config = Config("alembic.ini")
-    previous = "20261224_home_provider_join"
+    previous = "20261229_personal_memory"
     command.upgrade(config, previous)
+    engine = create_engine(database_url(path))
+    with engine.begin() as connection:
+        connection.execute(
+            sql_text(
+                "INSERT INTO workspace_conversations (id, title, created_at) "
+                "VALUES ('existing-chat', 'Existing conversation', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            sql_text(
+                "INSERT INTO personal_memories "
+                "(id, text, normalized_text, category, source, status, conversation_id, "
+                "revision, created_at, updated_at) "
+                "VALUES ('existing-memory', 'Existing note', 'existing note', 'fact', "
+                "'manual', 'active', 'existing-chat', 1, '2026-01-01', '2026-01-01')"
+            )
+        )
     command.upgrade(config, DATABASE_REVISION)
     command.downgrade(config, previous)
     command.upgrade(config, DATABASE_REVISION)
@@ -397,3 +415,20 @@ def test_upgrade_and_guarded_rollback(tmp_path, monkeypatch):
         assert client.delete(f"{BASE}/{row['id']}").status_code == 204
     command.downgrade(config, previous)
     command.upgrade(config, DATABASE_REVISION)
+
+    with engine.connect() as connection:
+        assert inspect(connection).has_table("documents")
+        assert connection.execute(
+            sql_text("SELECT version_num FROM alembic_version")
+        ).scalars().all() == [DATABASE_REVISION]
+        assert connection.execute(
+            sql_text(
+                "SELECT personal_memories.text, workspace_conversations.title "
+                "FROM personal_memories JOIN workspace_conversations "
+                "ON workspace_conversations.id = personal_memories.conversation_id"
+            )
+        ).one() == ("Existing note", "Existing conversation")
+        assert connection.execute(sql_text("PRAGMA integrity_check")).scalar_one() == "ok"
+        assert connection.execute(sql_text("PRAGMA foreign_key_check")).all() == []
+    app.state.engine.dispose()
+    engine.dispose()

@@ -102,7 +102,7 @@ class ConversationRepository:
         with self.leases.session_factory() as session:
             return self._view(session, self._conversation(session, identifier))
 
-    def begin(self, turn):
+    def begin(self, turn, *, hosted_route=None):
         identifier = turn.conversationId or f"chat-{turn.requestId.hex}"
         now = datetime.now(UTC)
         key = str(turn.requestId)
@@ -117,6 +117,10 @@ class ConversationRepository:
                 session.add(conversation)
                 session.flush()
             if existing:
+                if (
+                    hosted_route is not None or (existing.model or "").startswith("hosted://")
+                ) and (existing.model != hosted_route):
+                    raise DomainError("CHAT_REQUEST_CHANGED", "The selected route changed.", 409)
                 if existing.text != turn.text or existing.conversation_id != identifier:
                     raise DomainError(
                         "CHAT_REQUEST_CHANGED", "Send changed text as a new request.", 409
@@ -160,14 +164,37 @@ class ConversationRepository:
                     text=turn.text,
                     started_at=now,
                     state="pending",
+                    model=hosted_route,
                 )
             )
             return view, False
 
-    def finish(self, key, conversation_id, *, reply=None, model=None, observed_at=None):
+    def finish(
+        self,
+        key,
+        conversation_id,
+        *,
+        reply=None,
+        model=None,
+        observed_at=None,
+        before_complete=None,
+    ):
         with self.leases._write() as session:
             conversation = self._conversation(session, conversation_id, lock=True)
             row = session.get(ConversationTurnRow, key)
+            if row is None or row.conversation_id != conversation_id or row.state != "pending":
+                if reply is None:
+                    return None
+                raise DomainError(
+                    "CHAT_INTERRUPTED", "The original request is no longer pending.", 409
+                )
+            if reply is not None and (row.model or "").startswith("hosted://"):
+                # The capacity slot has been released and acquiring this
+                # writer may have waited behind a change of authority.
+                if model != row.model or before_complete is None or before_complete() is not True:
+                    raise DomainError(
+                        "CHAT_QUALIFIED_UNAVAILABLE", "The approved chat route is unavailable.", 503
+                    )
             if reply is not None and datetime.now(UTC) - _utc(row.started_at) >= _TURN_DEADLINE:
                 raise DomainError(
                     "CHAT_INTERRUPTED",
@@ -175,6 +202,6 @@ class ConversationRepository:
                     409,
                 )
             row.state = "completed" if reply is not None else "failed"
-            row.reply, row.model, row.observed_at = reply, model, observed_at
+            row.reply, row.model, row.observed_at = reply, model or row.model, observed_at
             session.flush()
             return self._view(session, conversation) if reply is not None else None

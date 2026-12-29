@@ -3,7 +3,9 @@ import { Mic } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { projectGroups, suggestProject } from '../state/projects'
 import type { HomeMotionLevel } from '../state/homePreferences'
-import { isActionableGoal, isExplicitDraft, needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
+import { isActionableGoal, isExplicitDraft, needsClarification, parseSteeringCommand, taskLabel, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
+import { HostedChatChoice } from './HostedChatChoice'
+import type { HostedChoice } from '../state/useConversationState'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
 import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
@@ -93,7 +95,7 @@ export function GoalComposer({
   onAnsweredChange,
   externalQuery = null,
 }: Props) {
-  const { goals, chat, tasks, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
+  const { goals, chat, runtime, tasks, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
 
@@ -114,6 +116,9 @@ export function GoalComposer({
   })
   const [attachment, setAttachment] = useState<AttachedReference | null>(null)
   const [attachmentError, setAttachmentError] = useState('')
+  const [readingAttachment, setReadingAttachment] = useState(false)
+  const submitting = Boolean(goals.busy || chat?.busy || chat?.loading || readingAttachment)
+  const locked = submitting || Boolean(goals.pending)
   const [project, setProject] = useState(initialProject)
   const [voiceInfoOpen, setVoiceInfoOpen] = useState(false)
 
@@ -147,6 +152,9 @@ export function GoalComposer({
   const conversation = Boolean(chat && !close && !parentId && !attachment && !import.meta.env?.VITE_SHOWCASE
     && mode === 'auto' && !draftOnly && !goals.pending && !steeringCmd && !question
     && (chat.selected || !isActionableGoal(text)))
+  const conversationScope = chat?.sendingHosted
+    ? 'Hosted conversation · One message only'
+    : 'Local conversation · Text responses only'
   const clarify = missingScope || (!conversation && !steeringCmd && !question && !goals.pending && !attachment && mode === 'auto' && needsClarification(text))
   const answered = workspaceQuestion(answer)
   const plan = goals.pending ? Boolean(goals.pending.planningConsent) : !steeringCmd && !draftOnly && mode !== 'monitor' && !conversation && !clarify && !question && canPlan && !outsideScope
@@ -213,7 +221,7 @@ export function GoalComposer({
     setAttachmentError('')
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (!file) return
+    if (!file || locked) return
     if (!ACCEPTED_EXTENSIONS.test(file.name)) {
       setAttachmentError('Unsupported file type. Attach plain text, Markdown, JSON, CSV, or source code.')
       return
@@ -223,14 +231,29 @@ export function GoalComposer({
       return
     }
     try {
+      setReadingAttachment(true)
       const content = await file.text()
       setAttachment({ name: file.name, content: content.trim() })
     } catch {
       setAttachmentError('Could not read the selected file.')
+    } finally {
+      setReadingAttachment(false)
+    }
+  }
+
+  async function sendChat(hosted?: HostedChoice) {
+    if (!conversation || !text.trim() || submitting) return
+    setReply({ text: '', projectId: '', goalId: goals.selected?.id, extId: externalQuery?.id })
+    const sent = hosted ? await chat.send(text.trim(), hosted) : await chat.send(text.trim())
+    if (sent) {
+      setDraft('')
+      onTypingStateChange?.(false)
+      goals.newConversation()
     }
   }
 
   const submit = async () => {
+    if (submitting) return
     if (steeringCmd && onSteerTask) {
       onBusyStateChange?.(true)
       try {
@@ -251,12 +274,7 @@ export function GoalComposer({
       return
     }
     if (conversation) {
-      setReply({ text: '', projectId: '', goalId: goals.selected?.id, extId: externalQuery?.id })
-      if (await chat.send(text.trim())) {
-        setDraft('')
-        onTypingStateChange?.(false)
-        goals.newConversation()
-      }
+      await sendChat()
       return
     }
     if (clarify) { document.getElementById('request-mode')?.focus(); return }
@@ -353,13 +371,13 @@ export function GoalComposer({
         </div>
       )}
 
-      {!close && chat?.busy && <p role="status" className="draft-policy">Jarvis is preparing a local reply…</p>}
+      {!close && chat?.busy && <p role="status" className="draft-policy">{chat.sendingHosted ? 'Waiting for the hosted reply…' : 'Jarvis is preparing a local reply…'}</p>}
       {!close && chat?.error && <p role="alert" className="draft-policy">{chat.error}</p>}
       <form id="goal-form" className="goal-composer" onSubmit={event => { event.preventDefault(); void submit() }}>
         {parentId && (
           <div className="followup-banner" role="status">
             <span>
-              Following up on: <strong>{parentTitle}</strong>. {scope && <>Project: {scope}. </>}
+              Following up on: <strong>{taskLabel(parentTitle ?? 'Previous request')}</strong>. {scope && <>Project: {scope}. </>}
               Creates linked work with its own planning consent.
             </span>
             {!goals.pending && (
@@ -379,7 +397,7 @@ export function GoalComposer({
             value={text}
             maxLength={2000}
             rows={1}
-            readOnly={goals.busy || chat?.busy || Boolean(goals.pending)}
+            readOnly={locked}
             onChange={event => {
               const next = event.target.value
               setDraft(next)
@@ -388,7 +406,7 @@ export function GoalComposer({
             onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
-                if (Array.from(text.trim()).length >= (conversation ? 1 : 3)) event.currentTarget.form?.requestSubmit()
+                if (!submitting && Array.from(text.trim()).length >= (conversation ? 1 : 3)) event.currentTarget.form?.requestSubmit()
               }
             }}
           />
@@ -399,7 +417,7 @@ export function GoalComposer({
             <span className="compose-attachment-chip">
               <NavIcon name="file" />
               {attachment.name} (untrusted text)
-              <button type="button" aria-label={`Remove ${attachment.name}`} onClick={() => setAttachment(null)}>×</button>
+              <button type="button" disabled={locked} aria-label={`Remove ${attachment.name}`} onClick={() => setAttachment(null)}>×</button>
             </span>
           </div>
         )}
@@ -419,6 +437,7 @@ export function GoalComposer({
                   type="file"
                   accept=".txt,.md,.markdown,.json,.csv,.ts,.tsx,.js,.jsx,.py,.yml,.yaml,.log"
                   hidden
+                  disabled={locked}
                   onChange={event => void handleFileChange(event)}
                 />
                 <button
@@ -426,7 +445,7 @@ export function GoalComposer({
                   className="compose-attach-btn"
                   aria-label="Attach text or code file"
                   title="Attach text or code file (untrusted reference data)"
-                  disabled={goals.busy || Boolean(goals.pending)}
+                  disabled={locked}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <NavIcon name="paperclip" />
@@ -440,8 +459,8 @@ export function GoalComposer({
               ariaLabel="Request mode"
               value={goals.pending ? plan ? 'auto' : 'draft' : mode}
               options={modeOptions}
-              disabled={goals.busy || Boolean(goals.pending)}
-              onChange={setMode}
+              disabled={locked}
+              onChange={value => { if (!locked) setMode(value) }}
             />
 
             {!close && (
@@ -470,7 +489,7 @@ export function GoalComposer({
                   form="goal-form"
                   pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,119}"
                   title="Start with a letter or number. Use letters, numbers, periods, underscores, colons or hyphens."
-                  disabled={Boolean(goals.pending) || goals.busy}
+                  disabled={locked}
                   value={scope ?? ''}
                   onChange={event => setProject(event.target.value)}
                 />
@@ -483,11 +502,11 @@ export function GoalComposer({
             {text && <small className="muted" style={{ fontSize: '0.72rem' }}>{composedLength.toLocaleString()} / 2,000</small>}
             <Link to="/models" className="compose-model-pill" title="Inspect free-tier model configuration">
               <NavIcon name="sparkles" />
-              <span>{routerBadge}</span>
+              <span>{chat?.sendingHosted ? 'Hosted message' : routerBadge}</span>
             </Link>
             <button
               className="primary compose-send-btn"
-              disabled={(import.meta.env?.VITE_SHOWCASE && !question) || goals.busy || chat?.busy || chat?.loading || Array.from(text.trim()).length < (conversation ? 1 : 3)}
+              disabled={(import.meta.env?.VITE_SHOWCASE && !question) || submitting || Array.from(text.trim()).length < (conversation ? 1 : 3)}
               type="submit"
               aria-label={action}
               title={action}
@@ -509,7 +528,7 @@ export function GoalComposer({
                 ? 'I can check task status and approvals here. Try “Status of” plus a task title, or choose Goal to submit work.'
                 : question
                   ? 'Read-only workspace answer · No task or model request'
-                  : conversation ? 'Local conversation · Text responses only' : import.meta.env?.VITE_SHOWCASE
+                  : conversation ? conversationScope : import.meta.env?.VITE_SHOWCASE
                     ? 'Sample preview · Try a quick question below'
                     : mode === 'monitor'
                       ? 'Monitoring specification saved as draft · Recurring schedules are disabled'
@@ -523,7 +542,16 @@ export function GoalComposer({
                             ? `Draft only · Planning is limited to ${policy?.projectId}`
                             : 'Save goal as a draft · No execution'}
         </span>
-        {suggestion && !import.meta.env?.VITE_SHOWCASE && (
+        {conversation && text.trim() && !chat.selected && !submitting
+          && !goals.selected && !scope && !system?.emergencyStop && (
+          <HostedChatChoice
+            key={runtime?.actorId}
+            message={text}
+            actorId={runtime?.actorId}
+            send={sendChat}
+          />
+        )}
+        {suggestion && !locked && !import.meta.env?.VITE_SHOWCASE && (
           <button className="link-button" onClick={() => setProject(suggestion)}>Use project {suggestion}</button>
         )}
       </div>

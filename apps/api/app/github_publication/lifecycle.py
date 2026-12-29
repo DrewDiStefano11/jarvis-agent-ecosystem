@@ -2,8 +2,14 @@
 
 from app.github_publication.readiness import assess
 from app.models.publication_lifecycle import PublicationEntry, PublicationSnapshot
+from app.self_build.policy import digest
 
 ZERO = "0" * 64
+
+
+def update_intent(create_digest, number, publisher_id):
+    """Bind a known draft identity without marking publication complete."""
+    return digest(["jarvis-draft-patch-v2", create_digest, number, publisher_id])
 
 
 def fold(entries):
@@ -47,10 +53,27 @@ def fold(entries):
         ):
             changes.update(pr_request_digest=entry.request_digest)
         elif (
+            entry.kind == "pr_identified"
+            and snapshot.state == "validation_pending"
+            and snapshot.pr_request_digest is not None
+            and snapshot.pr_identity_digest is None
+            and snapshot.pr_number is None
+        ):
+            # A response is not a delivery receipt. Closing the issuer and
+            # rechecking authority still precede the pr_created transition.
+            changes.update(pr_identity_digest=entry.request_digest)
+        elif (
             entry.kind == "pr_created"
+            and snapshot.state == "validation_pending"
             and snapshot.pr_request_digest is not None
             and snapshot.pr_number is None
         ):
+            if snapshot.pr_identity_digest is not None and not any(
+                snapshot.pr_identity_digest
+                == update_intent(snapshot.pr_request_digest, entry.pr_number, publisher)
+                for publisher in snapshot.plan.publisher_ids
+            ):
+                raise ValueError("PR does not match the observed identity")
             if not entry.pr_url.endswith("/pull/" + str(entry.pr_number)):
                 raise ValueError("PR identity differs")
             changes.update(state="pr_created", pr_number=entry.pr_number, pr_url=entry.pr_url)

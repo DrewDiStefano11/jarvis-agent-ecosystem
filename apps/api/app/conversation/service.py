@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import json
+import re
 from collections import Counter
 from datetime import UTC, datetime
 
@@ -22,7 +24,73 @@ from app.model_providers.contracts import (
 from app.model_providers.errors import BudgetExceededError, ModelProviderError, RequestTimeoutError
 from app.model_providers.http import is_loopback_endpoint
 from app.model_providers.ollama import OllamaProvider
-from app.model_providers.security import redact_secrets
+from app.model_providers.security import SECRET_KEY, redact_secrets
+
+# Fixed IDs created only by services.seed and simulator.engine. User-submitted
+# titles and generated task IDs do not establish demonstration provenance.
+_DEMONSTRATION_TASKS = frozenset(
+    {
+        "task-completed",
+        "task-demo",
+        "task-queued",
+        "task-failed",
+        "task-demo-research",
+        "task-demo-artifacts",
+    }
+)
+
+
+def _bounded_reply(reply, finish_reason):
+    if finish_reason != "length" and len(reply) <= 3000:
+        return reply
+    notice = "The model reached the reply limit. Ask it to continue for more detail."
+    text = reply[: 3000 - len(notice) - 2].rstrip()
+    # Prefer the last complete sentence, preserving the warning even when the
+    # provider returned only a partial first sentence.
+    ends = [match.end() for match in re.finditer(r"[.!?](?=\s|$)", text)]
+    return (text[: ends[-1]] if ends else text) + "\n\n" + notice
+
+
+_CREDENTIAL_PREFIX = re.compile(
+    r"(?<![a-z0-9-])(?:"
+    r"(?:gh[pousr]_|github_pat_|sk-|gsk_)[a-z0-9_-]+"
+    r"|(?-i:AKIA[0-9A-Z]+|AIza[0-9A-Za-z_-]+)"
+    r")"
+    r"|\bbearer\s+\S+"
+    r"|(?:api|private)[ _-]*key",
+    re.I,
+)
+_BASIC_CANDIDATE = re.compile(r"\bbasic\s+([^\s,;]+)", re.I)
+_BASE64_TOKEN = re.compile(
+    r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})\Z"
+)
+
+
+def _has_basic_credential(text: str) -> bool:
+    for match in _BASIC_CANDIDATE.finditer(text):
+        token = match.group(1).rstrip(".,;!?)")
+        if len(token) >= 16 and re.search(r"[A-Za-z]", token) and re.search(r"[0-9+/=_-]", token):
+            return True
+        if len(token) >= 4 and _BASE64_TOKEN.match(token):
+            try:
+                decoded = base64.b64decode(token, validate=True).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if ":" in decoded and all(character.isprintable() for character in decoded):
+                return True
+    return False
+
+
+def has_credential_marker(text: str) -> bool:
+    return bool(_CREDENTIAL_PREFIX.search(text) or _has_basic_credential(text))
+
+
+def _task_label(title):
+    label = " ".join(title.split())
+    if SECRET_KEY.search(label) or redact_secrets(label) != label or has_credential_marker(label):
+        return "[title withheld]"
+    return label[:120]
+
 
 _PROMPT = """You are JARVIS, the Home assistant. Answer naturally and briefly.
 For a greeting, say hello warmly. Remember names and details in the conversation.
@@ -77,13 +145,22 @@ class ConversationService:
     def _workspace_facts(self, installed):
         state = self.state
         system = self.system_status()
-        tasks = state.repository.list_tasks_durable()
+        tasks = [
+            task
+            for task in state.repository.list_tasks_durable()
+            if task.id not in _DEMONSTRATION_TASKS
+        ]
         agents = state.repository.agents.values()
         policy = state.goal_planning_service.policy()
         active_states = {"in_progress", "planning", "retrying", "assigned"}
         ranked = sorted(
             tasks, key=lambda task: (task.status in active_states, task.updatedAt), reverse=True
         )
+        dependencies = [
+            task
+            for task in ranked
+            if task.status not in {"completed", "cancelled", "failed"} and task.blockedBy
+        ]
         visible_states = active_states | {
             "queued",
             "waiting",
@@ -132,9 +209,25 @@ class ConversationService:
             ),
             "active_task_count": sum(task.status in active_states for task in tasks),
             "task_counts": Counter(task.status for task in tasks),
+            "failed_titles": [
+                _task_label(task.title) for task in ranked if task.status == "failed"
+            ][:4],
+            "dependency_count": len(dependencies),
+            "dependency_titles": [_task_label(task.title) for task in dependencies[:4]],
+            "queued_titles": [
+                _task_label(task.title) for task in ranked if task.status == "queued"
+            ][:4],
+            "recent_completions": [
+                (task.completedAt.isoformat(), _task_label(task.title))
+                for task in sorted(
+                    (t for t in tasks if t.status == "completed" and t.completedAt is not None),
+                    key=lambda t: (t.completedAt, t.id),
+                    reverse=True,
+                )[:5]
+            ],
             "recent_nonterminal_tasks": [
                 {
-                    "title": redact_secrets(task.title[:120]),
+                    "title": _task_label(task.title),
                     "status": task.status,
                     "progress": task.progress,
                     "awaits_dependency": bool(task.blockedBy),
@@ -142,7 +235,8 @@ class ConversationService:
                 for task in [item for item in ranked if item.status in visible_states][:8]
             ],
             "pending_approvals": sum(
-                item.status == "pending" for item in state.repository.approvals.values()
+                item.status == "pending" and item.taskId not in _DEMONSTRATION_TASKS
+                for item in state.repository.approvals.values()
             ),
             "agents": [
                 {
@@ -185,14 +279,31 @@ class ConversationService:
                 installed = await provider.list_models() if topic == "models" else ()
                 snapshot = await asyncio.to_thread(self._workspace_facts, installed or ())
                 observed = datetime.fromisoformat(snapshot["observed_at"])
+                if topic == "models" and view.turns:
+                    snapshot["previous_model"] = view.turns[-1].model
                 facts = operational_facts(topic, snapshot, model)
+                # Task labels are untrusted workspace content. Rank only
+                # observations and use the matching server-rendered lines.
+                prompt_facts = operational_facts(topic, snapshot, model, with_titles=False)
             prompt = (
-                _FACT_PROMPT + json.dumps(dict(enumerate(facts)), ensure_ascii=False)
+                _FACT_PROMPT + json.dumps(dict(enumerate(prompt_facts)), ensure_ascii=False)
                 if topic
                 else _PROMPT
             )
             messages = [ModelMessage(role=MessageRole.SYSTEM, content=prompt)]
+            # Classify the first turn in the prompt window using the same
+            # predecessor it had when the original answer was rendered.
+            prior = view.turns[-5].text if len(view.turns) >= 5 else None
             for previous in view.turns[-4:]:
+                prior_topic = operational_topic(previous.text, prior)
+                prior = previous.text
+                # Do not feed earlier workspace labels into ordinary chat.
+                # Operational follow-ups use the current snapshot.
+                # Older releases could answer a capability question with
+                # task history. Do not infer a safe old reply from today's
+                # topic label, even if that topic never displays titles now.
+                if prior_topic is not None:
+                    continue
                 messages.extend(
                     [
                         ModelMessage(role=MessageRole.USER, content=previous.text[:600]),
@@ -213,7 +324,7 @@ class ConversationService:
             )
             await asyncio.to_thread(self._require_clear_stop)
             response = await provider.execute(request)
-            reply = redact_secrets(response.content).strip()[:3000]
+            reply = redact_secrets(response.content).strip()
             if response.tool_requests or response.model != model or not reply:
                 raise DomainError(
                     "CHAT_INVALID_REPLY",
@@ -227,7 +338,7 @@ class ConversationService:
                 observed = datetime.fromisoformat(snapshot["observed_at"])
                 facts = operational_facts("capabilities", snapshot, model)
                 return choose_reply("capabilities", facts, ""), model, observed
-            return reply, model, observed
+            return _bounded_reply(reply, response.finish_reason), model, observed
 
         try:
             async with asyncio.timeout(85):

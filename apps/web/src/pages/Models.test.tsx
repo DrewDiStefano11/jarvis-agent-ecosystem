@@ -93,7 +93,7 @@ describe('AI provider configuration', () => {
       credential_configured: true, state: 'configured',
     }
     const live_test = {
-      status: 'passed', planning_passed: true, prompt: 'Synthetic planning prompt',
+      status: 'passed', model: profile.selected_model, planning_passed: true, prompt: 'Synthetic planning prompt',
       response: 'Sanitized planning response', latency_ms: 240,
       input_tokens: 120, output_tokens: 23, last_successful_at: '2026-12-23T15:00:00Z',
     }
@@ -109,6 +109,7 @@ describe('AI provider configuration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Routing & Capacity' }))
     const inspector = within(screen.getByRole('complementary', { name: 'Provider and quota inspector' }))
     expect(inspector.getByText('240 ms')).toBeInTheDocument()
+    expect(inspector.getByText('Recorded qualification or inference')).toBeInTheDocument()
     expect(inspector.getByText('143')).toBeInTheDocument()
     fireEvent.click(inspector.getByText('Latest live test · passed'))
     expect(inspector.getByText('Sanitized planning response')).toBeInTheDocument()
@@ -151,6 +152,7 @@ describe('AI provider configuration', () => {
     const inspector = within(screen.getByRole('complementary', { name: 'Provider and quota inspector' }))
     expect(inspector.getByText('configured')).toBeInTheDocument()
     expect(inspector.getByText('100 ms')).toBeInTheDocument()
+    expect(inspector.getByText('2 successful manual tests')).toBeInTheDocument()
     expect(inspector.getByText('67%')).toBeInTheDocument()
     expect(inspector.getByText('38')).toBeInTheDocument()
     expect(inspector.getByText(new Date(successfulAt).toLocaleString())).toHaveAttribute('datetime', successfulAt)

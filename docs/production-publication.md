@@ -91,17 +91,36 @@ digests before their network effects. Acknowledgement validates checkpoint run,
 attempt, digest, cursor, state reference and metadata. An audit row alone is not
 an acknowledged effect. Original source/metadata pins remain held during effects.
 
+The first prepared entry binds an approval to the task's command in the same
+write transaction as its audit and outbox records. Recovery uses that command,
+including after approval renewal. Another command cannot spend the same
+approval or restart the same task's repository, branch and commit. A changed
+commit still needs its own exact plan and authority.
+
 Each advancement is bounded. Before a push, remote API and Git advertisement
 must agree on the approved previous ref. Only one exact generated feature ref is
 sent, without force. A remote ref already at the exact commit is adopted only
 when protected acknowledged write intent proves this operation attempted it.
 Fresh remote state confirms publication after the response.
 
-Draft PR creation uses a stable task/workspace/repository/branch marker and exact
-metadata digest. Existing matching PRs are independently fetched and reconciled
-before creation or update. Foreign, ambiguous, closed, merged, non-draft or
-changed-head PRs refuse. Lost creation acknowledgement recovers the known PR;
-metadata updates are restricted to title/body on that exact owned PR.
+Draft creation binds the exact base, head, metadata, allowed authors and a
+stable task/workspace/repository/branch marker. The publisher rejects multiple
+matches, forks, unexpected authors, changed refs, non-drafts and closed PRs.
+It re-reads both live refs before writing. A metadata update also re-reads the
+exact PR and binds its number and author before changing only title and body.
+GitHub's [create](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+and [update](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request)
+requests have no expected-head SHA condition. A ref can still change between
+the checks and GitHub applying the request. Keep other writers off the generated
+branch and inspect any conflicting draft before permitting further effects.
+
+A journaled PR write allows only readback on retry. A returned creation number
+and author bind a provisional identity even when the reported refs conflict.
+A known number with no verifiable author stays blocked. If the entire reply
+was lost, recovery requires a single owned match for the original intent.
+Only an independent fresh read of the same destination, exact metadata and
+refs, followed by successful credential revocation and current authority
+checks, can record draft completion. Older incompatible intents stay held.
 
 Rate-limit failures persist bounded retry deadlines. No retry occurs before the
 deadline, and there is no internal polling loop. Authentication, stale base,
@@ -137,6 +156,68 @@ for manual observation and watch receipt routes.
 The setting composes a separate observer. The publication APIs still require
 their trusted publication configuration and protected validation. The observer
 installs no approval, validation, push, PR modification, or hosted-CI authority.
+
+### Optional isolated status reader
+
+The stock profile above uses an enrolled credential target. Deployments that
+need a separate App can use `configure_status_observation(app, client)` with
+a trusted `StatusClient` instead. Keep one observation source per service.
+Use the optional `status_client` on `rollout_once` for a separately authorized
+release reader. The system does not infer either adapter from App IDs,
+request fields or environment credentials.
+
+Install a distinct observer with read-only Metadata, Contents, Pull requests,
+Checks, Commit statuses and Actions on the selected repository. Enrollment
+observation asks only for Contents read. For a draft, `publication-readback`
+omits Actions and checks the approved branch, owner, publisher, PR and head.
+For a main or release read, `release-readback` omits Commit statuses.
+The separate `review-readback` pass also omits Commit statuses. It
+checks the signed decision, current pull request or exact completed
+merge, recorded review and applicable CI. The observer has no signing
+key for the reviewer. Preserve the independently authenticated rules
+observer for private owner settings.
+
+The host authenticates each caller outside the JSON frame. Only the
+following pairs are accepted.
+
+| Measured caller | Subject | Purpose |
+| --- | --- | --- |
+| `publication-monitor` | `DraftRead` | `publication-readback` |
+| `release-controller` | `MainRead` or `ReleaseRead` | `release-readback` |
+| `review-delivery` | `ReviewRead` | `review-readback` |
+
+An independent verdict on a draft and every release receipt carry a proof
+identity with the issuance time and exact digest. Other observations omit
+the evidence by setting `proof` to null. After confirmed token deletion
+the reader verifies the exact bytes again. The receiving process separately
+reopens its enrolled path, repeats its authority checks and tests the
+original proof age. Replace a proof only through the protected reviewer
+procedure. A new proof cannot extend an in-flight decision.
+
+Before closing a maintenance window the deployment controller binds the
+exact release, CI attempt, merge receipt and signed proof. It verifies the
+binding after fetch, after local health and within the transaction that
+records closure. A failed attempt consumes that pass. A new forward
+attempt must repeat verification. An already closed window follows its
+separate recovery contract. See the [protected reviewer procedure](github-pr-observation.md#optional-protected-github-app-reviewer).
+
+The host supplies a dedicated authenticated local exchange. Establish
+caller and reader identities, launch measurements and the permitted subject
+before the 30-second client budget starts. Use one canonical `request_wire`
+and `reply_wire` per exchange, with `parse_request` and `parse_reply` at the
+receiving ends. The encoded limits are 1 MiB for requests and 8 MiB for
+responses, excluding any host framing. Reject extra bytes, stale or reused
+bindings, a wrong operation, caller exit, identity changes and expired
+deadlines. Recheck both peers and the independently authorized subject while
+the request is in flight. A nonce alone cannot authenticate a channel.
+
+The caller passes no URL, SQL, path, key or token. The reader accepts only
+the caller's fixed draft, main, release or review query. Only the authorized database owner
+records local evidence. A failed or uncertain exchange cannot authorize an
+effect or a resend. Keep the enrollment probe separate from ongoing status
+readback and from privileged settings observation. Verify the actual OS
+identities, live endpoint permissions and revocation on an approved fixture
+before relying on this mode.
 
 ### Publication evidence
 

@@ -62,6 +62,14 @@ def setup(body: ResultReviewerSetup, request: Request):
 def discover(request: Request):
     local_operator(request)
     reviewer = _find_actor(request.app.state.identity_service, "local-result-reviewer")
+    if reviewer is not None and (
+        not reviewer.is_enabled
+        or reviewer.lifecycle_state != "active"
+        or reviewer.agent_type != "reviewer"
+    ):
+        raise DomainError(
+            "RESULT_REVIEW_PERMISSION_DENIED", "The local result reviewer is unavailable.", 403
+        )
     return TypedApiResponse(data=None if reviewer is None else ResultReviewer(actorId=reviewer.id))
 
 

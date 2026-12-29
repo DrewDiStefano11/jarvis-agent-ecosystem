@@ -95,6 +95,7 @@ from app.models.goals import CreateGoalRequest, Goal
 from app.models.inference_capacity import InferenceCapacityStatus
 from app.office.router import router as office_router
 from app.office.service import OfficeService
+from app.personal_memory.router import router as personal_memory_router
 from app.provider_configuration.bootstrap import ProviderRuntimeControls, bootstrap_settings
 from app.remote_control.access import RemoteControlAccess
 from app.remote_control.gateway import RemoteGateway
@@ -419,7 +420,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=[settings.web_origin],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
         allow_headers=["Content-Type", "Idempotency-Key", "X-Jarvis-Actor-Id"],
     )
     broker = EventBroker(repository)
@@ -460,6 +461,7 @@ def create_app(
 
     app.state.engine = engine
     app.state.task_leases = task_leases
+    app.include_router(personal_memory_router)
     app.state.identity_service = IdentityService(session_factory)
     app.state.improvement_scheduler = ImprovementScheduler(
         repository,
@@ -741,6 +743,7 @@ def create_app(
         if request.url.path.startswith(
             (
                 "/api/results",
+                "/api/conversations",
                 "/api/goal-planning",
                 "/api/context/assemblies",
                 "/api/research/github",

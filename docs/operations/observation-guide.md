@@ -38,6 +38,7 @@ comes from `JARVIS_SUPERVISOR_WEB_HOST` and `JARVIS_SUPERVISOR_WEB_PORT`
 | Planning | Explicitly queued local work |
 | Evolution | Saved platform task records, not verified autonomous results |
 | Activity | Append-only audit, including Demonstration tags |
+| Memory | Searchable view of workspace records. If goal history or accepted artifacts fail to load, the page shows a warning. Reopen Memory to retry. |
 | Resources & AI Providers | Credentials, quotas and qualification evidence |
 
 Loopback API, with `X-Jarvis-Actor-Id` where the route requires it:

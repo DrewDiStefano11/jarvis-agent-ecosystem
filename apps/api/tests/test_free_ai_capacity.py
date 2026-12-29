@@ -197,6 +197,32 @@ def completion(request):
     )
 
 
+@pytest.mark.parametrize("cost", [0, 0.0, 0.01, -1, "0", False, None])
+async def test_openrouter_rejects_contradictory_or_malformed_free_cost(capacity, cost):
+    from app.model_providers.errors import QuotaExhaustedError
+
+    grant = allowance(provider="openrouter", integration="openrouter", models={"vendor/model:free"})
+    capacity.configure([grant])
+
+    def respond(request):
+        body = completion(request).json()
+        body["usage"]["cost"] = cost
+        return httpx.Response(200, json=body)
+
+    adapter = provider(grant, capacity, respond)
+    request = ModelExecutionRequest(prompt="test", max_output_tokens=64)
+    try:
+        if type(cost) in (int, float) and cost == 0:
+            assert (await adapter.execute(request)).content == "answer"
+        else:
+            with pytest.raises(QuotaExhaustedError) as error:
+                await adapter.execute(request)
+            assert not error.value.retryable
+            assert not capacity.available(grant, adapter.default_model)
+    finally:
+        await adapter._client.aclose()
+
+
 async def test_groq_rejects_another_allowed_model_before_capacity_settlement(capacity):
     from unittest.mock import Mock
 

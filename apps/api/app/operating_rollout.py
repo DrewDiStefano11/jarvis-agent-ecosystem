@@ -1,11 +1,13 @@
 """External owner-side release runner. No model, HTTP or arbitrary command entry point."""
 
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import select
 
 from app.db.models import AuditEventRow
+from app.github_publication.reviewer_app import VerifiedReviewProof
 from app.github_publication.transport import GitHubReader
 from app.github_publication.validation_consumer import require_guard
 from app.github_publication.windows_credential_reader import WindowsCredentialBroker
@@ -19,7 +21,11 @@ from app.routine_deployment import (
     deploy,
     require_idle,
 )
-from app.routine_integration import RoutineIntegrator
+from app.routine_integration import (
+    RoutineIntegrator,
+    _require_current_reviews,
+    _require_fresh_reviews,
+)
 from app.runtime_supervisor.config import _sqlite_path
 from app.runtime_supervisor.release_checkout import deployment_backup
 from app.runtime_supervisor.release_windows import WindowsServices, exclusive
@@ -126,13 +132,59 @@ def _progress(session, closed, candidate):
     return phase, owner
 
 
-class WindowsRollout(WindowsServices):
-    def __init__(self, integration, config, pins, ref, *, settlement_guard):
-        super().__init__(config, pins)
-        self.settlement_guard = settlement_guard
-        self.reader_credential = StableCredential(
-            WindowsCredentialBroker("Jarvis/GitHub/routine-release-reader")
+@dataclass(frozen=True)
+class _ReleaseReview:
+    """In-memory, one-use link from remote verification to the window transaction."""
+
+    binding: str
+    proofs: tuple[VerifiedReviewProof, ...]
+
+    @staticmethod
+    def subject(candidate, ci, evidence, result):
+        return digest(
+            [
+                candidate.model_dump(mode="json"),
+                ci,
+                evidence,
+                result.state,
+                result.tree,
+                result.risk,
+                result.commit,
+            ]
         )
+
+    def check(self, host, candidate, evidence, result):
+        _check(
+            not host.window_initialized
+            and self.binding == self.subject(candidate, host.ci, evidence, result)
+            and len(self.proofs) == 1,
+            "ROUTINE_RELEASE_CONFLICT",
+        )
+        _require_current_reviews(self.proofs)
+        require_guard(host.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
+        _require_fresh_reviews([p.issued_at for p in self.proofs])
+
+
+class WindowsRollout(WindowsServices):
+    def __init__(self, integration, config, pins, ref, *, settlement_guard, status_client=None):
+        from app.github_publication.status_channel import StatusClient
+
+        super().__init__(config, pins)
+        self._release_review = None
+        self.settlement_guard = settlement_guard
+        self.status_client = status_client
+        if status_client is not None:
+            _check(
+                type(status_client) is StatusClient
+                and status_client.target == integration.service.target
+                and status_client.scope == integration.scope,
+                "GITHUB_OBSERVER_HELD",
+            )
+            self.reader_credential = None
+        else:
+            self.reader_credential = StableCredential(
+                WindowsCredentialBroker("Jarvis/GitHub/routine-release-reader")
+            )
         self.integration = integration
         self.auth = integration.auth
         self.window = DeploymentWindow(integration.app)
@@ -225,13 +277,39 @@ class WindowsRollout(WindowsServices):
             )
             return phase, owner
 
-    def guard(self, candidate):
-        _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
-        self._boundary()
-        with self.leases.session_factory() as session:
-            require_idle(session)
-            _, evidence, result = self._bound(session, candidate, fresh=True)
-            _check(self.window.active(session) in (None, candidate))
+    def _remote(self, candidate, evidence, result, *, measuring=False, review_proofs=None):
+        if self.status_client is not None:
+
+            def current():
+                require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
+                _check(
+                    self.status_client.target == self.integration.service.target
+                    and self.status_client.scope == self.integration.scope,
+                    "GITHUB_OBSERVER_HELD",
+                )
+                with self.leases.session_factory() as session:
+                    require_idle(session)
+                    _, now_evidence, now_result = self._bound(
+                        session, candidate, fresh=not measuring
+                    )
+                    _check(
+                        now_evidence == evidence and now_result == result,
+                        "ROUTINE_RELEASE_CONFLICT",
+                    )
+                    expected = candidate if self.window_initialized else None
+                    _check(self.window.active(session) == expected)
+
+            if self.window_initialized:
+                return self.status_client.main(candidate.revision, current)
+            return self.status_client.release(
+                "codex/" + self.ref.workspace_id,
+                candidate,
+                evidence,
+                result,
+                current,
+                review_proofs=review_proofs,
+            )
+
         reader = GitHubReader(self.integration.service.target, self.reader_credential)
         try:
             require_read_only(reader)
@@ -241,30 +319,60 @@ class WindowsRollout(WindowsServices):
                     state["protected"] is True and state["sha"] == candidate.revision,
                     "ROUTINE_MAIN_MOVED",
                 )
-            else:
-                engine = RoutineIntegrator(reader, self.integration.scope)
-                passed = engine.validate_release(
-                    evidence, "codex/" + self.ref.workspace_id, candidate.code, result
-                )
-                _check(passed == self.ci, "ROUTINE_RELEASE_CI_CHANGED")
-                self.checkout.fetch(candidate)
+                return None
+            return RoutineIntegrator(reader, self.integration.scope).validate_release(
+                evidence,
+                "codex/" + self.ref.workspace_id,
+                candidate.code,
+                result,
+                review_proofs=review_proofs,
+            )
         finally:
             reader.close()
+
+    def guard(self, candidate):
+        self._release_review = None
+        _check(self.pins.allow_application_recovery, "ROUTINE_RECOVERY_UNAUTHORIZED")
+        self._boundary()
+        with self.leases.session_factory() as session:
+            require_idle(session)
+            _, evidence, result = self._bound(session, candidate, fresh=True)
+            _check(self.window.active(session) in (None, candidate))
+        proofs = []
+        binding = (
+            None
+            if self.window_initialized
+            else _ReleaseReview.subject(candidate, self.ci, evidence, result)
+        )
+        passed = self._remote(candidate, evidence, result, review_proofs=proofs)
+        if not self.window_initialized:
+            _check(passed == self.ci, "ROUTINE_RELEASE_CI_CHANGED")
+            self.checkout.fetch(candidate)
         # The remote checks can take time. Re-read local authority after I/O.
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases.session_factory() as session:
             require_idle(session)
-            self._bound(session, candidate, fresh=True)
+            _, evidence, result = self._bound(session, candidate, fresh=True)
             expected = candidate if self.window_initialized else None
             _check(self.window.active(session) == expected)
+        if not self.window_initialized:
+            review = _ReleaseReview(binding, tuple(set(proofs)))
+            review.check(self, candidate, evidence, result)
+            self._release_review = review
 
     def enter(self, candidate):
+        # Local validation, checkout and health may have waited. Discard
+        # the pass on every attempt, including a failed boundary or rollback.
+        review = self._release_review
+        self._release_review = None
+        _check(type(review) is _ReleaseReview, "ROUTINE_AUTOMATED_REVIEW_REQUIRED")
         self._boundary()
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
         with self.leases._write() as session:
-            approval, _, _ = self._bound(session, candidate, fresh=True)
+            approval, evidence, result = self._bound(session, candidate, fresh=True)
             _check(_result(self.auth, session, approval, candidate) is None)
             _check(self.owned, "ROUTINE_SUPERVISOR_CHANGED")
+            review.check(self, candidate, evidence, result)
             self.window.enter(
                 session,
                 candidate,
@@ -272,6 +380,9 @@ class WindowsRollout(WindowsServices):
                 owner=self.owned,
                 recovery_scope=self.fingerprint,
             )
+            # A refusal here rolls back the uncommitted maintenance event.
+            _, evidence, result = self._bound(session, candidate, fresh=True)
+            review.check(self, candidate, evidence, result)
         self.window_initialized = True
         self.leases.repository.refresh_event_cursor()
 
@@ -335,6 +446,7 @@ class WindowsRollout(WindowsServices):
         self.leases.repository.refresh_event_cursor()
 
     def advance(self):
+        self._release_review = None
         with self.leases.session_factory() as session:
             active = self.window.active(session)
             self.window_initialized = active is not None
@@ -355,15 +467,7 @@ class WindowsRollout(WindowsServices):
             return deploy(self, candidate)
         # Do not schedule a heavy installation measurement for a pending CI run.
         require_guard(self.settlement_guard, "ROUTINE_PROTECTED_SETTLEMENT_REQUIRED")
-        reader = GitHubReader(self.integration.service.target, self.reader_credential)
-        try:
-            require_read_only(reader)
-            engine = RoutineIntegrator(reader, self.integration.scope)
-            self.ci = engine.validate_release(
-                evidence, "codex/" + self.ref.workspace_id, candidate.code, result
-            )
-        finally:
-            reader.close()
+        self.ci = self._remote(candidate, evidence, result, measuring=True)
         if not request_measurement(self.integration, self.ref):
             return "installation_pending"
         return deploy(self, candidate)

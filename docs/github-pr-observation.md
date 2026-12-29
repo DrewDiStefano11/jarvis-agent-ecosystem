@@ -125,13 +125,46 @@ non-reparse directory with read-only access for the observer. No API request,
 model output, review body, user-editable proof key or repository file can
 configure this trust. Rotate the public pin when rotating the App key.
 
-The separate protected signer checks authenticated /app and repository installation,
-exact selected repository inventory, unsuspended status, stable bot and account
-identities and exact permissions (read checks, contents, metadata and statuses,
-write pull requests). It uses a reduced read-only token to check an existing
-approval on the live PR, then revokes the token. It must never sign a supplied
-verdict. The signing process holds the App key outside the publisher, API,
-model, workspace and guest. Never use this credential as an observer or publisher.
+For the protected App path, first verify the registered App, installation,
+single selected repository, owner, bot identity, scope and suspension state.
+The reviewer installation has read access to Contents, Metadata and Commit
+statuses and write access to Checks and Pull requests. Do not grant Actions
+or Contents write to the reviewer. Use narrower tokens for each purpose,
+with implicit Metadata read.
+
+| Reviewer purpose | Read | Write |
+| --- | --- | --- |
+| `review` | Checks, Contents, Commit statuses | Pull requests |
+| `independent-review` | Contents, Pull requests, Commit statuses | Checks |
+| `review-proof` | Contents | None |
+
+Use the distinct [status reader](production-publication.md#optional-isolated-status-reader)
+for the independent Actions and approval readback. The enrollment probe
+alone confers no permission to approve work. Preserve the separate
+decision authority, restricted signing identity and Windows role guards.
+The key must remain outside the publisher, API, model, workspace and guest.
+
+For an open candidate, `deliver_review` requires a current signed decision
+covering the exact low-risk data diff, native validation and CI attempt.
+The controller independently verifies that decision and current authority.
+Keep the reviewer-only `review-claims` directory durable. Reserve the
+candidate before sending the single approval. Match the observed approval
+ID and submission time to the claim before signing, and require confirmed
+token deletion. Hold an ambiguous POST. An exact existing approval can be
+reconciled against the original claim. Never issue a second approval to
+recover a lost response.
+
+After merge, `refresh_merged_review` accepts only a controller-derived
+`ReleaseRead` and the same recorded decision, claim and observed approval.
+Require protected main, the exact merge, current CI and a live
+`guard(report, release)` on each pass. This operation cannot recreate a
+claim, missing receipt or missing approval. Supply only the typed
+`ReviewProofRequest` to the role-specific signer. Recheck authorization
+and observation before replacing the proof. The protected proof directory
+must permit atomic replacement by the reviewer, with read-only access
+limited to separately authorized consumers. Check the new file's owner
+and permissions on every reopen. An unreadable file or uncertain
+withdrawal requires a fresh authorized attempt.
 
 The proof file is ASCII issued:installed:signature with Unix seconds and standard
 base64 RSA PKCS1v15 SHA256 signature over the colon-delimited ASCII fields

@@ -100,6 +100,7 @@ def collect(
     *,
     publisher_ids,
     actor_ruleset_id=None,
+    review_proofs=None,
 ):
     """Caller must supply base and publisher identities from persisted authority.
 
@@ -206,6 +207,7 @@ def collect(
             if previous is None or item["id"] > previous[0]:
                 latest_status[key] = (item["id"], candidate)
         reviews = []
+        proofs = []
         reviewer_permissions = {}
         excluded = set(publisher_ids) | {initial["user"]["id"]}
         app = reader.target.reviewer_app
@@ -218,7 +220,9 @@ def collect(
             if reviewer_id in excluded:
                 independent = False
             elif app is not None and (reviewer_id == app.bot_id or login.casefold() == app.login):
-                independent = app.confirms(reader.target, number, approved_base_sha, head, item)
+                independent = app.confirms(
+                    reader.target, number, approved_base_sha, head, item, review_proofs=proofs
+                )
             elif item["user"].get("type") == "Bot" or login.casefold().endswith("[bot]"):
                 independent = False
             elif reviewer_id not in reviewer_permissions:
@@ -255,7 +259,7 @@ def collect(
         final = reader.pull_request(number)
         final_head = verify(final)
         reader.repository()
-        return PullRequestObservation(
+        observed = PullRequestObservation(
             repository_id=reader.target.repository_id,
             pr_number=number,
             head_sha=head,
@@ -282,6 +286,14 @@ def collect(
             reviews=tuple(reviews),
             findings=tuple(findings),
         )
+        if proofs:
+            # A review may have been withdrawn during the thread, PR or base reads.
+            from app.routine_integration import _require_current_reviews
+
+            _require_current_reviews(proofs)
+            if review_proofs is not None:
+                review_proofs.extend(proofs)
+        return observed
     except (AttributeError, KeyError, TypeError, IndexError, ValueError, ValidationError):
         raise DomainError(
             "GITHUB_OBSERVATION_INVALID",

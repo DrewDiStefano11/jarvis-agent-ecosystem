@@ -46,6 +46,7 @@ interface AppState {
   loading: boolean
   error: string | null
   lastSync: string | null
+  syncRevision: number
   resyncRequired: boolean
 }
 
@@ -60,7 +61,7 @@ interface Store extends AppState {
   office: ReturnType<typeof useOfficeState>
   tools: ReturnType<typeof useToolExecutionState>
   providers: ReturnType<typeof useProviderConfigurationState>
-  refresh: () => Promise<void>
+  refresh: (onFailure?: () => void) => Promise<void>
   action: <T>(path: string, body?: unknown) => Promise<T>
   selectAgent: (id: string | null) => void
   selectTask: (id: string | null) => void
@@ -84,6 +85,7 @@ const initial: AppState = {
   loading: true,
   error: null,
   lastSync: null,
+  syncRevision: 0,
   resyncRequired: false,
 }
 
@@ -152,12 +154,16 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const runtimeSequences = useRef(new Map<string, number>())
   const reconnects = useRef(0)
   const refreshGeneration = useRef(0)
+  // A WebSocket update can supersede a manual read. Keep the user's
+  // recovery request until the newest read or a pushed snapshot settles.
+  const recoverRefresh = useRef<(() => void) | undefined>(undefined)
   // A failed HTTP refresh can leave a healthy socket open. Only restore a
   // connected reading after a fresh snapshot with a confirmed transport.
   const openSocket = useRef<WebSocket | null>(null)
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (onFailure?: () => void) => {
     const generation = ++refreshGeneration.current
+    if (onFailure) recoverRefresh.current = onFailure
     try {
       const [
         departments,
@@ -179,10 +185,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         request<SystemStatus>('/api/system/status'),
       ])
       if (generation !== refreshGeneration.current) return
+      recoverRefresh.current = undefined
       const connected = navigator.onLine && openSocket.current?.readyState === WebSocket.OPEN
       setState((current) => ({
         ...current,
         connection: connected ? 'connected' : current.connection,
+        syncRevision: generation,
         departments,
         agents,
         tasks,
@@ -204,6 +212,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         error: error instanceof Error ? error.message : 'Unable to synchronize',
         connection: navigator.onLine ? 'error' : 'offline',
       }))
+      const recover = recoverRefresh.current
+      recoverRefresh.current = undefined
+      recover?.()
     }
   }, [])
 
@@ -324,12 +335,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
         if (event.eventType === 'system.snapshot') {
           const { snapshot, system } = parsedSnapshot!
-          refreshGeneration.current += 1
+          const generation = ++refreshGeneration.current
+          recoverRefresh.current = undefined
           const connected = navigator.onLine && nextSocket.readyState === WebSocket.OPEN
           if (connected) openSocket.current = nextSocket
           setState((current) => ({
             ...current,
             connection: connected ? 'connected' : current.connection,
+            syncRevision: generation,
             departments: snapshot.departments,
             agents: snapshot.agents,
             tasks: snapshot.tasks,
@@ -384,6 +397,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     window.addEventListener('online', online)
     return () => {
       closed = true
+      recoverRefresh.current = undefined
       refreshGeneration.current += 1
       if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
       clearInterval(poll)

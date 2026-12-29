@@ -17,6 +17,7 @@ import { BusinessLab } from './pages/BusinessLab'
 
 const Projects = lazy(() => import('./pages/Projects').then(module => ({ default: module.Projects })))
 const Memory = lazy(() => import('./pages/Memory').then(module => ({ default: module.Memory })))
+const PersonalMemory = lazy(() => import('./pages/PersonalMemory').then(module => ({ default: module.PersonalMemory })))
 const Analytics = lazy(() => import('./pages/Analytics').then(module => ({ default: module.Analytics })))
 const Evolution = lazy(() => import('./pages/Evolution').then(module => ({ default: module.Evolution })))
 const Approvals = lazy(() => import('./pages/Approvals').then(module => ({ default: module.Approvals })))
@@ -217,6 +218,7 @@ export default function App() {
                   <Route path="/" element={<Home />} />
                   <Route path="/projects" element={<Projects />} />
                   <Route path="/memory" element={<Memory />} />
+                  {!import.meta.env.VITE_SHOWCASE && <Route path="/memory/personal" element={<PersonalMemory />} />}
                   <Route path="/analytics" element={<Analytics />} />
                   <Route path="/evolution" element={<Evolution />} />
                   <Route path="/mission-control" element={<Dashboard />} />
