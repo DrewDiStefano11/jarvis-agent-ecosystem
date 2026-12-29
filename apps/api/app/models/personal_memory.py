@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.models.conversation import ConversationId
+from app.models.result_review import FeedbackReference
 
 ProjectId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 MemoryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
@@ -129,3 +130,15 @@ class RecallPreview(BaseModel):
 
     query: SearchText
     conversationId: ConversationId | None = None
+
+
+class AcceptedWorkSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    artifactIds: list[FeedbackReference] = Field(min_length=1, max_length=4)
+
+    @model_validator(mode="after")
+    def distinct_artifacts(self):
+        if len(set(self.artifactIds)) != len(self.artifactIds):
+            raise ValueError("Select distinct accepted artifacts.")
+        return self
