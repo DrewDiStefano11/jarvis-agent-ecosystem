@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from app.runtime_supervisor.reliability import (
     MAX_DETAIL_LENGTH,
     MAX_RECENT_EVENTS,
@@ -184,3 +186,69 @@ def test_record_event_clamps_requested_window_and_survives_repeated_writes(tmp_p
     summary = summarize(tmp_path, window_days=1, now=now)
     assert summary["backupSuccesses"] == 15
     assert summary["status"] == "blocked"
+
+
+def test_heartbeat_only_advances_after_durable_record(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.runtime_supervisor.supervisor import RuntimeSupervisor
+
+    days = []
+
+    def persist(kind, *, detail):
+        days.append((kind, detail))
+        return len(days) > 1
+
+    host = SimpleNamespace(_reliability_day=None, _record_reliability=persist)
+    RuntimeSupervisor._record_daily_heartbeat(host)
+    assert host._reliability_day is None
+    RuntimeSupervisor._record_daily_heartbeat(host)
+    RuntimeSupervisor._record_daily_heartbeat(host)
+    assert host._reliability_day and len(days) == 2 and days[0] == days[1]
+
+
+def test_unreadable_ledger_is_not_replaced_by_a_new_history(tmp_path):
+
+    from app.runtime_supervisor.reliability import reliability_path
+
+    path = reliability_path(tmp_path)
+    path.write_bytes(b"{invalid")
+    with pytest.raises(ValueError):
+        record_event(tmp_path, "supervisor.activeDay")
+    assert path.read_bytes() == b"{invalid"
+
+
+@pytest.mark.parametrize(
+    ("code", "match", "count"),
+    [
+        (5, True, 5),
+        (32, True, 5),
+        (33, True, 5),
+        (5, False, 1),
+        (87, True, 1),
+    ],
+)
+def test_atomic_ledger_retry_is_bounded_and_only_for_windows_destination(
+    tmp_path, monkeypatch, code, match, count
+):
+    import os
+
+    from app.runtime_supervisor.reliability import reliability_path
+
+    path = reliability_path(tmp_path)
+    record_event(tmp_path, "supervisor.started")
+    prior = path.read_bytes()
+    attempts = []
+
+    def refuse(source, destination):
+        attempts.append(source)
+        error = PermissionError("replace")
+        error.winerror = code
+        error.filename2 = os.fspath(destination) if match else "other"
+        raise error
+
+    monkeypatch.setattr(os, "replace", refuse)
+    with pytest.raises(PermissionError):
+        record_event(tmp_path, "supervisor.failed")
+    assert len(attempts) == count and path.read_bytes() == prior
+    assert not list(tmp_path.glob("*.tmp"))

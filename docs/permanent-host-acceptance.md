@@ -83,6 +83,13 @@ process termination failure still fails the check. The diagnostic dashboard
 can tolerate an incomplete snapshot and does not grant acceptance. Partial
 counts cover only recorded observations. Corroborate the supplied start, any
 interruptions and service recovery with independent timestamped records.
+The observer records UTC time after it reads the ledger. A concurrent Windows
+reader can briefly block replacement of that file. The supervisor retries
+the same update up to four times for destination sharing or access errors,
+with 150 ms of combined delay. It records a daily heartbeat in memory only
+after persistence. Check supervisor logs for any remaining write failures
+and treat those intervals as evidence gaps. Preserve unreadable history
+for operator recovery.
 The report separately counts supervisor starts, unclean shutdowns, process failures
 and worker recovery attempts. Verify actual restoration with the timestamped evidence.
 A `PASS` here attests only to the

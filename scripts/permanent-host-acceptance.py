@@ -336,6 +336,18 @@ def evaluate_reliability(
     # the file while we start up, even across the UTC date boundary.
     if now is None:
         now = datetime.now(UTC)
+    try:
+        if now.utcoffset() is None or (start is not None and start.utcoffset() is None):
+            raise argparse.ArgumentTypeError(
+                "observation and start require a UTC offset"
+            )
+        now = now.astimezone(UTC)
+        if start is not None:
+            start = start.astimezone(UTC)
+    except OverflowError as error:
+        raise argparse.ArgumentTypeError(
+            "observation outside supported UTC range"
+        ) from error
     if start is not None:
         if start > now:
             raise argparse.ArgumentTypeError("campaign start must be nonfuture")

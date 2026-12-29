@@ -883,3 +883,76 @@ def test_observe_after_snapshot_across_utc_midnight(tmp_path, monkeypatch, mode)
     else:
         assert check["status"] == "PASS" and check["activeDays"] == 8
         assert check["recoverySignals"]["supervisorStarts"] == 1
+
+
+def test_short_snapshot_preserves_concurrent_atomic_supervisor_failure(tmp_path, monkeypatch):
+    import os
+
+    from app.runtime_supervisor.reliability import record_event, reliability_path
+
+    home = tmp_path / "runtime"
+    _write_reliability_window(home, days=7)
+    path = reliability_path(home)
+    before = path.read_bytes()
+    replace = os.replace
+    observations = []
+    # Hold the old generation through precisely the first replace. On
+    # Windows this reproduces a real sharing failure without a timing race.
+    with path.open("rb") as reader:
+
+        def overlap(source, destination):
+            try:
+                return replace(source, destination)
+            finally:
+                if not reader.closed:
+                    observations.append(reader.read())
+                    reader.close()
+
+        monkeypatch.setattr(os, "replace", overlap)
+        record_event(home, "supervisor.failed")
+    assert observations == [before]
+    check = host.evaluate_reliability(home, 7)
+    assert check["status"] == "FAIL"
+    assert check["summary"]["supervisorFailures"] == 1
+
+
+@pytest.mark.parametrize("offset", ["start", "now"])
+def test_direct_observation_normalizes_both_dates_before_counting(tmp_path, monkeypatch, offset):
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from app.runtime_supervisor.reliability import record_event
+
+    home = tmp_path / "runtime"
+    start = datetime(2026, 12, 1, 16, tzinfo=UTC)
+    end = start + timedelta(days=7)
+    monkeypatch.setattr("app.runtime_supervisor.reliability.utc_now", lambda: end.isoformat())
+    record_event(home, "supervisor.failed", at=start)
+    record_event(home, "supervisor.started", at=start + timedelta(days=1))
+    for day in range(1, 8):
+        record_event(home, "supervisor.activeDay", at=start + timedelta(days=day))
+    east = timezone(timedelta(hours=9))
+    check = host.evaluate_reliability(
+        home,
+        7,
+        start=start.astimezone(east) if offset == "start" else start,
+        now=end.astimezone(east) if offset == "now" else end,
+    )
+    assert check["windowDays"] == 8 and check["status"] == "FAIL"
+    assert check["reportedStart"] == start.isoformat() and check["observedAt"] == end.isoformat()
+    assert check["elapsedSeconds"] == 604800
+
+
+@pytest.mark.parametrize("invalid", ["start", "now"])
+def test_direct_observation_refuses_naive_time(tmp_path, invalid):
+    import argparse
+    from datetime import UTC, datetime, timedelta
+
+    end = datetime.now(UTC)
+    start = end - timedelta(days=7)
+    with pytest.raises(argparse.ArgumentTypeError):
+        host.evaluate_reliability(
+            tmp_path,
+            7,
+            start=start.replace(tzinfo=None) if invalid == "start" else start,
+            now=end.replace(tzinfo=None) if invalid == "now" else end,
+        )

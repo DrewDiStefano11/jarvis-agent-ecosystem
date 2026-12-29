@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -66,7 +68,14 @@ def record_event(
 
     timestamp = _as_utc(at)
     day_key = timestamp.date().isoformat()
-    document = read_json(reliability_path(runtime_home)) or {}
+    path = reliability_path(runtime_home)
+    # Never turn a read failure into an apparently fresh, empty history.
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        document = {}
+    if not isinstance(document, dict):
+        raise ValueError("Invalid supervisor reliability ledger")
     raw_days = document.get("days")
     days: dict[str, dict[str, int]] = {}
     if isinstance(raw_days, dict):
@@ -119,7 +128,18 @@ def record_event(
         "days": dict(sorted(days.items())),
         "recentEvents": events,
     }
-    atomic_write_json(reliability_path(runtime_home), updated)
+    # A short concurrent read of the destination can block Windows
+    # os.replace. Retry only this single-writer ledger, keeping the event
+    # and counters fixed. Other supervisor writes keep their own fences.
+    for delay in (0.01, 0.02, 0.04, 0.08):
+        try:
+            atomic_write_json(path, updated)
+            return updated
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in {5, 32, 33} or error.filename2 != str(path):
+                raise
+            time.sleep(delay)
+    atomic_write_json(path, updated)
     return updated
 
 

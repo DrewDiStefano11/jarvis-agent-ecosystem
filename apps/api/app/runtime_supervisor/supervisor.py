@@ -362,9 +362,9 @@ class RuntimeSupervisor:
         *,
         component: str | None = None,
         detail: str | None = None,
-    ) -> None:
+    ) -> bool:
         if not verified_runtime_home(self.config.runtime_home, self.config.repository):
-            return
+            return False
         safe_detail = detail
         if safe_detail is not None:
             for secret in self.secret_values:
@@ -376,18 +376,21 @@ class RuntimeSupervisor:
                 component=component,
                 detail=safe_detail,
             )
-        except (OSError, ValueError, TypeError) as exc:
+            return True
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             if self.logger is not None:
                 component_logger(self.logger, "reliability").warning(
                     "could not update reliability ledger: %s", exc
                 )
 
+            return False
+
     def _record_daily_heartbeat(self) -> None:
         today = datetime.now(UTC).date().isoformat()
         if self._reliability_day == today:
             return
-        self._reliability_day = today
-        self._record_reliability("supervisor.activeDay", detail=f"day={today}")
+        if self._record_reliability("supervisor.activeDay", detail=f"day={today}"):
+            self._reliability_day = today
 
     def _reliability_summary(self) -> dict[str, Any] | None:
         try:
