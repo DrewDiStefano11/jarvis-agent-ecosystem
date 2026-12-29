@@ -415,6 +415,13 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Can you remind me in a sentence?", None),
         ("Can you remind me at noon?", "capabilities"),
         ("Could you remind me about the meeting tomorrow?", "capabilities"),
+        ("Can you remind me about the meeting in 20 minutes?", "capabilities"),
+        ("Could you remind me about the meeting at noon?", "capabilities"),
+        ("Remind me in 20 minutes", "capabilities"),
+        ("Please remind me about the meeting at 5", "capabilities"),
+        ("Please, set a reminder for noon", "capabilities"),
+        ("Remind me what I said yesterday", None),
+        ("Remind me about fractions in a sentence", None),
         ("Could you remind me in 20 minutes?", "capabilities"),
         ("Can you remind me in four hours?", "capabilities"),
         ("Can you remind me in twenty-five minutes?", "capabilities"),
@@ -495,6 +502,9 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I’ll remind you in four hours.", True),
         ("I will remind you in thirty five minutes.", True),
         ("I can set you a reminder.", True),
+        ("I’ll remind you about the meeting in 20 minutes.", True),
+        ("I will remind you about the meeting at noon.", True),
+        ("I can remind you about algebra in a sentence.", False),
         ("I can remind you in four sentences.", False),
         ("I can use a browser.", True),
         ("I can manage your calendar and set reminders.", True),
@@ -1214,7 +1224,12 @@ def test_ordinary_task_labels_are_visible(title):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "response", ["I’ll remind you in four hours.", "I can set you a reminder."]
+    "response",
+    [
+        "I’ll remind you in four hours.",
+        "I can set you a reminder.",
+        "I’ll remind you about the meeting in 20 minutes.",
+    ],
 )
 async def test_timed_reminder_promises_are_not_saved(home_app, response):
     provider = home_app.state.model_router.registry.get("ollama")
@@ -1513,3 +1528,18 @@ def _chat_wire(body, fault):
     if fault == "ambiguous":
         raw = raw.replace('"usage": {', '"usage": {"cost":1,"cost":0,')
     return httpx.Response(200, content=raw.encode(), headers={"Content-Type": "application/json"})
+
+
+def test_model_facts_distinguish_the_previous_reply_from_the_current_turn(home_app):
+    from app.conversation.grounding import operational_facts
+
+    snapshot = home_app.state.conversation_service._workspace_facts(())
+    snapshot["previous_model"] = "previous-text-model"
+    snapshot["configured_model_routes"] = [{"local": False}]
+    facts = " ".join(operational_facts("models", snapshot, "local-text-model"))
+    assert "this reply" in facts.lower() and "local-text-model" in facts
+    assert "previous reply" in facts.lower() and "previous-text-model" in facts
+    assert "local inference only" not in facts
+    assert "previous-text-model" not in " ".join(
+        operational_facts("models", snapshot, "local-text-model", with_titles=False)
+    )

@@ -252,6 +252,8 @@ class ConversationService:
                 installed = await provider.list_models() if topic == "models" else ()
                 snapshot = await asyncio.to_thread(self._workspace_facts, installed or ())
                 observed = datetime.fromisoformat(snapshot["observed_at"])
+                if topic == "models" and view.turns:
+                    snapshot["previous_model"] = view.turns[-1].model
                 facts = operational_facts(topic, snapshot, model)
                 # Task labels are untrusted workspace content. Rank only
                 # observations and use the matching server-rendered lines.
