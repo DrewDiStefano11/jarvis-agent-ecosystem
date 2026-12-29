@@ -13,6 +13,7 @@ from app.goals.repository import ConversationRow
 from app.main import DATABASE_REVISION, create_app
 from app.personal_memory.repository import PersonalMemoryRepository
 from tests.test_persistence import database_url
+from tests.test_result_review import accept_knowledge, paused  # noqa: F401
 
 ORIGIN = "http://localhost:5173"
 MEMORY = "/api/personal-memory"
@@ -58,6 +59,65 @@ def saved(client, **fields):
     assert response.status_code == 201, response.text
     assert response.headers["Cache-Control"] == "no-store"
     return response.json()["data"]
+
+
+@pytest.mark.asyncio
+async def test_accepted_work_references_check_scope_and_live_result_permissions(paused):  # noqa: F811
+    app, client, worker_actor, _, execution, origin = paused
+    reviewer, receipt, _ = accept_knowledge(paused)
+    task = client.get(f"/api/tasks/{execution.taskId}").json()["data"]
+    identifier, _ = seed_conversation(app, "Review scope", "Use accepted work")
+    scope_path = f"{MEMORY}/conversations/{identifier}"
+    path = f"{scope_path}/accepted-work"
+    control = {"recallEnabled": False, "projectId": task["projectId"]}
+    client.put(scope_path, headers=origin, json=control).raise_for_status()
+    body = {"artifactIds": [receipt["artifactId"]]}
+    assert client.post(path, json=body).status_code == 403
+    assert client.post(path, headers=origin, json=body).status_code == 403
+    assert (
+        client.post(path, headers=origin | {"X-Jarvis-Actor-Id": "unknown"}, json=body).status_code
+        == 403
+    )
+
+    response = client.post(path, headers=reviewer, json=body)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    (reference,) = response.json()["data"]
+    assert reference == {
+        "artifactId": receipt["artifactId"],
+        "sourceTaskId": execution.taskId,
+        "reviewId": receipt["id"],
+        "executionId": execution.executionId,
+        "resultHash": receipt["resultHash"],
+    }
+    assert (
+        client.post(
+            path, headers=reviewer, json={"artifactIds": body["artifactIds"] * 2}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(path, headers=reviewer, json={"artifactIds": ["missing-artifact"]}).status_code
+        == 404
+    )
+    assert (
+        client.post(path, headers=reviewer, json=body | {"allowCrossProject": True}).status_code
+        == 422
+    )
+    client.put(
+        scope_path, headers=origin, json=control | {"projectId": "elsewhere"}
+    ).raise_for_status()
+    denied = client.post(path, headers=reviewer, json=body)
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "CONTEXT_REVIEWED_ARTIFACT_PROJECT"
+    client.put(scope_path, headers=origin, json=control).raise_for_status()
+    # An existing worker identity cannot borrow the reviewer's prior artifact lookup.
+    denied = client.post(path, headers=origin | {"X-Jarvis-Actor-Id": worker_actor}, json=body)
+    assert denied.status_code == 403
+    app.state.identity_service.transition(reviewer["X-Jarvis-Actor-Id"], "suspended")
+    denied = client.post(path, headers=reviewer, json=body)
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "RESULT_REVIEW_PERMISSION_DENIED"
 
 
 def test_crud_revision_duplicate_conflict_and_restart(local_api):

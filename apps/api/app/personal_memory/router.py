@@ -4,9 +4,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.core.errors import DomainError
+from app.models.context import ReviewedArtifactReference
 from app.models.conversation import ConversationId
 from app.models.domain import TypedApiResponse
 from app.models.personal_memory import (
+    AcceptedWorkSelection,
     ConversationMatch,
     ConversationMemoryControls,
     ConversationSearchQuery,
@@ -22,6 +24,7 @@ from app.models.personal_memory import (
 from app.personal_memory.repository import PersonalMemoryRepository
 from app.personal_memory.summaries import ConversationSummaries
 from app.provider_configuration.router import require_local_operator_origin
+from app.result_review.router import actor as result_actor
 
 
 def local_privacy(request: Request, response: Response):
@@ -116,6 +119,21 @@ def save_summary(identifier: ConversationId, store: Repository):
 def delete_summary(identifier: ConversationId, store: Repository):
     ConversationSummaries(store.leases).delete(identifier)
     return TypedApiResponse(data=None)
+
+
+@router.post(
+    "/conversations/{identifier}/accepted-work",
+    response_model=TypedApiResponse[list[ReviewedArtifactReference]],
+)
+def accepted_work(
+    identifier: ConversationId, body: AcceptedWorkSelection, request: Request, store: Repository
+):
+    actor_id = result_actor(request)
+    project_id = store.controls(identifier).projectId
+    _, references = request.app.state.result_review_service.context_sources(
+        actor_id, body.artifactIds, project_id=project_id
+    )
+    return TypedApiResponse(data=references)
 
 
 @router.get("/{identifier}", response_model=TypedApiResponse[MemoryRecord])
