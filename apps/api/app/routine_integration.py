@@ -4,13 +4,14 @@ import base64
 import re
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha1, sha256
 
 from app.core.errors import DomainError
 from app.github_publication.collector import collect
 from app.github_publication.readiness import assess
 from app.github_publication.reviewer_app import ReviewerApp
+from app.github_publication.validation_consumer import require_guard
 from app.models.development_validation import FileChange
 from app.routine_changes import Change, Risk, classify, routine_path
 from app.routine_merge_authority import (
@@ -25,6 +26,7 @@ from app.routine_merge_authority import (
     verify_canary_check_acceptance,
     verify_rules,
 )
+from app.self_build.policy import digest
 
 ACTIONS = 15368
 CI_JOBS = frozenset(
@@ -146,20 +148,52 @@ def _governance_candidate(reader, number):
     return subject, pr
 
 
-def _prepared(target, app_id, payload, issued_times=(), *, approval=None):
-    # Capture the verified inputs by value. Only clocks run after the last
-    # installation read. A renewed proof cannot replace one that aged out.
+def _prepared(
+    target,
+    app_id,
+    payload,
+    issued_times=(),
+    *,
+    approval=None,
+    revoked=None,
+    final_guard=None,
+    validation_times=(),
+):
+    # Freeze the reviewed decision's clocks and owner grant. A second
+    # preparation cannot substitute a fresh grant for an expired one.
     times = tuple(issued_times)
+    validated = tuple(validation_times)
     window = None if approval is None else (approval.issued_at, approval.expires_at)
+    binding = (
+        None
+        if approval is None
+        else digest(approval.model_dump(mode="json", exclude={"signature"}))
+    )
+
+    def check_authority():
+        if binding is not None:
+            require(
+                callable(revoked) and revoked(binding) is False, "ROUTINE_OWNER_ACCEPTANCE_REQUIRED"
+            )
+        if final_guard is not None:
+            require_guard(final_guard, "ROUTINE_AUTHORITY_CHANGED")
 
     def check_clocks():
+        now = datetime.now(UTC)
         if window is not None:
-            require(window[0] <= datetime.now(UTC) < window[1], "ROUTINE_OWNER_ACCEPTANCE_REQUIRED")
+            require(window[0] <= now < window[1], "ROUTINE_OWNER_ACCEPTANCE_REQUIRED")
+        if validated:
+            require(
+                all(timedelta(0) <= now - finished <= timedelta(hours=1) for finished in validated),
+                "ROUTINE_VALIDATION_EXPIRED",
+            )
         if times:
             _require_fresh_reviews(times)
 
     check_clocks()
-    return PreparedCheck(target, app_id, payload, check_clocks)
+    return PreparedCheck(
+        target, app_id, payload, (binding, validated), check_authority, check_clocks
+    )
 
 
 def prepare_owner_check(reader, number, approval, owner_key, *, revoked, governance_app_id):
@@ -169,7 +203,11 @@ def prepare_owner_check(reader, number, approval, owner_key, *, revoked, governa
         approval, owner_key, subject, now=datetime.now(UTC), revoked=revoked
     )
     return _prepared(
-        reader.target, governance_app_id, payload, approval=OwnerAcceptance.model_validate(approval)
+        reader.target,
+        governance_app_id,
+        payload,
+        approval=OwnerAcceptance.model_validate(approval),
+        revoked=revoked,
     )
 
 
@@ -196,6 +234,7 @@ def prepare_canary_routine_check(
     *,
     revoked,
     final_guard=None,
+    validation_times=(),
     expected_branch=None,
 ):
     pins = _canary_check_pins(scope, subject, acceptance, owner_key, revoked)
@@ -204,11 +243,22 @@ def prepare_canary_routine_check(
     )
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
     if final_guard is not None:
-        require(final_guard() is None, "ROUTINE_AUTHORITY_CHANGED")
-    return _prepared(reader.target, pins.governance_app_id, payload, issued_times, approval=pins)
+        require_guard(final_guard, "ROUTINE_AUTHORITY_CHANGED")
+    return _prepared(
+        reader.target,
+        pins.governance_app_id,
+        payload,
+        issued_times,
+        approval=pins,
+        revoked=revoked,
+        final_guard=final_guard,
+        validation_times=validation_times,
+    )
 
 
-def prepare_routine_check(reader, scope, subject, code, *, final_guard=None, expected_branch=None):
+def prepare_routine_check(
+    reader, scope, subject, code, *, final_guard=None, validation_times=(), expected_branch=None
+):
     """Independently reconstruct the low-risk path, checks and review on the check host."""
     pins = scope.automatic
     require(pins is not None, "ROUTINE_GOVERNANCE_CHECK_REQUIRED")
@@ -216,8 +266,15 @@ def prepare_routine_check(reader, scope, subject, code, *, final_guard=None, exp
         reader, scope, subject, code, pins, expected_branch
     )
     if final_guard is not None:
-        require(final_guard() is None, "ROUTINE_AUTHORITY_CHANGED")
-    return _prepared(reader.target, pins.governance_app_id, payload, issued_times)
+        require_guard(final_guard, "ROUTINE_AUTHORITY_CHANGED")
+    return _prepared(
+        reader.target,
+        pins.governance_app_id,
+        payload,
+        issued_times,
+        final_guard=final_guard,
+        validation_times=validation_times,
+    )
 
 
 def _prepare_routine_check(reader, scope, subject, code, pins, expected_branch):
@@ -372,17 +429,20 @@ def verify_main_rules(rules, *, governance_app_id, review_app_id=None, actor_rul
                 for item in params["required_status_checks"]
                 if item.get("integration_id") == ACTIONS
             )
-            if governance_app_id is not None:
-                governance |= any(
-                    item["context"] == GOVERNANCE_CHECK
-                    and item.get("integration_id") == governance_app_id
-                    for item in params["required_status_checks"]
-                )
-            if review_app_id is not None:
-                app_review |= any(
-                    item["context"] == REVIEW_CHECK and item.get("integration_id") == review_app_id
-                    for item in params["required_status_checks"]
-                )
+            for item in params["required_status_checks"]:
+                source = item.get("integration_id")
+                if governance_app_id is not None and item["context"] == GOVERNANCE_CHECK:
+                    require(
+                        type(source) is int and source == governance_app_id,
+                        "ROUTINE_GOVERNANCE_CHECK_REQUIRED",
+                    )
+                    governance = True
+                if review_app_id is not None and item["context"] == REVIEW_CHECK:
+                    require(
+                        type(source) is int and source == review_app_id,
+                        "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
+                    )
+                    app_review = True
         if rule["type"] == "pull_request":
             count = params.get("required_approving_review_count")
             review |= (
@@ -520,7 +580,14 @@ def prepare_canary_independent_review_check(
         reader, scope, number, pins, authorized_subject=subject, issued_times=issued_times
     )
     require(_canary_check_pins(scope, subject, acceptance, owner_key, revoked) == pins)
-    return _prepared(reader.target, pins.review_app_id, dict(payload), issued_times, approval=pins)
+    return _prepared(
+        reader.target,
+        pins.review_app_id,
+        dict(payload),
+        issued_times,
+        approval=pins,
+        revoked=revoked,
+    )
 
 
 def _prepare_review_check(
@@ -873,17 +940,25 @@ class RoutineIntegrator:
             )
             require(observed.head_sha == code.head_sha and observed.draft == draft)
             if scope.automatic is not None:
-                # Protected App checks apply to the prospective merge commit.
+                # Only the enrolled pairs are evaluated on the prospective
+                # merge commit. Refuse ambiguous sources on this read too.
+                preview_apps = {GOVERNANCE_CHECK: scope.automatic.governance_app_id}
+                if scope.automatic.review_app_id is not None:
+                    preview_apps[REVIEW_CHECK] = scope.automatic.review_app_id
+                require(
+                    all(
+                        check.context not in preview_apps
+                        or preview_apps[check.context] == check.app_id
+                        for check in observed.required_checks
+                    ),
+                    "ROUTINE_STRICT_BASE_REQUIRED",
+                )
                 observed = observed.model_copy(
                     update={
                         "required_checks": tuple(
                             check
                             for check in observed.required_checks
-                            if check.context != GOVERNANCE_CHECK
-                            and (
-                                scope.automatic.review_app_id is None
-                                or check.context != REVIEW_CHECK
-                            )
+                            if (check.context, check.app_id) not in preview_apps.items()
                         )
                     }
                 )

@@ -497,6 +497,9 @@ class ProtectedIntegration:
             validation.intent.plan.code_state,
             expected_branch=snapshot.plan.branch,
             final_guard=lambda: self._check_source(ref, independent_reader, snapshot, validation),
+            validation_times=tuple(
+                step.receipt.measurement.finished_at for step in validation.steps
+            ),
         )
 
     def canary_governance_check(self, ref, independent_reader, acceptance, owner_key, *, revoked):
@@ -515,6 +518,9 @@ class ProtectedIntegration:
             revoked=revoked,
             expected_branch=snapshot.plan.branch,
             final_guard=lambda: self._check_source(ref, independent_reader, snapshot, validation),
+            validation_times=tuple(
+                step.receipt.measurement.finished_at for step in validation.steps
+            ),
         )
 
     def _defer(self, ref, error, attempts):

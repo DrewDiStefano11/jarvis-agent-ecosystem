@@ -13,21 +13,16 @@ unsuccessful.
 [endpoint attribution and layered canary requirements](../routine-operation.md#destination-evidence)
 before relying on any denial below. A rule suite by itself cannot identify the
 merge API request. The observer and exact revision evidence remain unproven.
-Regenerate v2 signatures only after the new requirements pass.
+Regenerate v3 canary and ruleset readback signatures only after the new requirements pass.
 
 ## Current repository candidate
 
-The combined App-review implementation, fail-closed regression coverage and
-this handoff are published together against current `main` after PR #266.
-Counted-review installations keep their previous policy encoding.
-
-Certification design verdict: genuine GitHub-attributed behavioral evidence
-can certify the disposable canary destination fence when REST omits the
-update parameter. REST omission is never `false`. GraphQL `false` is never
-a distinguishable configured value. Production enrollment still requires an
-explicit REST `false` on the production destination ruleset. Canary denial
-does not prove the production flag. `IntegrationScope.automatic` stays
-unset until real evidence passes and the owner accepts the exact head.
+Use the exact reviewed implementation, owner-accepted policy and startup
+fingerprint. Keep production automatic integration off until independently
+verified canary enforcement and separate production proof both pass. The
+production destination requires explicit REST `false` or the fresh,
+owner-signed production evidence described below. A successful canary
+cannot establish production behavior.
 
 ## Identities and fixture
 
@@ -88,7 +83,7 @@ Canary certification (`certify_github_canary`) requires:
   rule fail closed
 - every destination, required-check and required-review denial must carry
   GitHub's `after_sha`, and that SHA's parents, head and tree must match
-  the recorded retarget or merge attempt for the reviewed PR
+  the witnessed ordinary merge PUT for the exact reviewed PR
 - each of those denials must postdate the live ruleset `updated_at`, and
   every later readback or `strict()` recheck must re-read the same
   ruleset id, `updated_at`, and `version_id` when GitHub returns it
@@ -122,8 +117,8 @@ Rejected paths:
 
 Chosen default-off path: a production-destination behavioral proof on the
 production repository itself. Codex on the host must capture a
-deliberately denied integrator update or merge on the exact production
-destination, with unchanged refs, bound to the exact candidate
+deliberately denied integrator `PUT /repos/{owner}/{repo}/pulls/{pr}/merge`
+on the exact production destination with unchanged refs. Bind it to the exact candidate
 `after_sha` parents/head/tree, recorded as a numeric rule-suite ID. The
 independent verifier re-reads that denial with
 `certify_production_destination`. Freshness is taken from GitHub's
@@ -131,10 +126,12 @@ rule-suite `pushed_at`, re-read on every verification, and expires after
 60 seconds. Future-dated or out-of-window suites fail closed. The live
 destination ruleset `updated_at` must be no later than that denial and
 must match the certified revision on every recheck. The production denial
-fallback requires an explicit `version_id` from the same live ruleset detail.
-When the detail omits it, a history entry with a different timestamp does
-not establish the current revision. Keep production enrollment closed
-until the detail supplies an explicit false flag or a verifiable revision. Owner
+fallback requires a verified `version_id`. When the current detail omits
+it, the protected observer must join the stable current configuration,
+including authenticated bypass actors, to the latest history and full
+version state. Keep the current and history timestamps separate. An
+omitted or null state timestamp cannot establish the revision on its
+own. Any uncertainty holds enrollment. Owner
 acceptance must be an Ed25519 signature over the exact repository,
 destination, candidate and suite, using the same owner-authority pattern
 as `owner_acceptance_check`. A digest-shaped string is not acceptance.
@@ -244,8 +241,11 @@ before/after SHAs. Missing evidence is a certification blocker.
    Capture a separate isolated CI failure while all other gates pass.
    Keep the numeric suite ID distinct from the reviewer denial. Each
    denial must predate the successful merge and follow the active ruleset
-   revision. Require a single explicit JSON context in the failing status
-   evaluation. Stop if GitHub returns ambiguous details.
+   revision. The isolated failing status evaluation must say
+   `Required status check "<context>" is expected.` for one required
+   Actions context. Verify its active ruleset source and App binding.
+   Stop on changed or ambiguous wording. Apply the same test to
+   `jarvis/independent-review` from the enrolled reviewer for that denial.
 3. **Reviewer-gate denial.** Withhold reviewer success. Using integrator
    App `6366235`, capture GitHub denial, unchanged `main`, and the numeric
    rule-suite ID. Then isolate the reviewer gate: publish both legitimate
@@ -313,7 +313,10 @@ owner accepts production enrollment.
 
 ## Credential custody
 
-Use the existing protected launcher callbacks `MergeAdapters.signing_key`
-and `MergeAdapters.ruleset_readback`. Resolve vault targets on the host.
+Set `MergeAdapters.signing_key` to the protected `AppAssertionProvider`.
+Pin the role's RSA public key and supply the durable issuance hold and
+the fixed JWT issuer returning a `SecretStr`. The private key stays
+inside that role. Use `MergeAdapters.ruleset_readback` to fetch the
+fresh observation signed by the separately authorized verifier.
 Do not place key material, tokens or credential paths that reveal secrets
 in GitHub comments or this record.

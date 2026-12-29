@@ -171,6 +171,8 @@ class PreparedCheck(Mapping):
     target: object
     app_id: int
     payload: dict
+    binding: tuple = dataclass_field(repr=False)
+    authority: Callable[[], None] = dataclass_field(repr=False)
     recheck: Callable[[], None] = dataclass_field(repr=False)
 
     def __getitem__(self, key):
@@ -592,6 +594,29 @@ def _production_probe(reader, pins, record, denial, owner_key):
     )
 
 
+def _from_ruleset(row, identifier):
+    source = row.get("rule_source")
+    return (
+        type(source) is dict
+        and source.get("type") == "ruleset"
+        and type(source.get("id")) is int
+        and source["id"] == identifier
+    )
+
+
+def _denied_update(denial, identifier):
+    updates = [
+        row
+        for row in denial["rule_evaluations"]
+        if row["rule_type"] == "update" and row["enforcement"] == "active"
+    ]
+    return (
+        len(updates) == 1
+        and updates[0]["result"] == "fail"
+        and _from_ruleset(updates[0], identifier)
+    )
+
+
 def _method_barrier(reader, pins, destination, denial=None):
     """Observe a second, explicit server control on a separately authorized fixture."""
     if pins.destination_method is None:
@@ -642,11 +667,7 @@ def _method_barrier(reader, pins, destination, denial=None):
         ]
         _require(
             sorted(r["rule_type"] for r in failures) == ["pull_request", "update"]
-            and all(
-                r["rule_source"]["id"] == destination["id"]
-                and r["rule_source"]["type"] == "ruleset"
-                for r in failures
-            )
+            and all(_from_ruleset(r, destination["id"]) for r in failures)
         )
 
 
@@ -752,10 +773,12 @@ def _actor_denial(reader, pins, record, rulesets, tree, merged_at):
         reader, pins, witness, denial, suite_id, head=record.approved_head, tree=tree, pr=record.pr
     )
     _require(_github_time(denial["pushed_at"]) < merged_at)
-    failures = [
-        row
-        for row in denial["rule_evaluations"]
-        if row["enforcement"] == "active" and row["result"] == "fail"
+    policy_ids = set(rulesets) - {record.main_actor_ruleset_id}
+    _require(len(policy_ids) == 1)
+    policy_id = policy_ids.pop()
+    active = [row for row in denial["rule_evaluations"] if row["enforcement"] == "active"]
+    passes = [
+        row for row in active if row["rule_type"] in {"required_status_checks", "pull_request"}
     ]
     _require(
         denial["repository_id"] == record.repository_id
@@ -763,17 +786,10 @@ def _actor_denial(reader, pins, record, rulesets, tree, merged_at):
         and denial["ref"] == "refs/heads/main"
         and denial["before_sha"] == record.main_before_denial
         and denial["result"] == "fail"
-        and {"required_status_checks", "pull_request"}
-        <= {
-            row["rule_type"]
-            for row in denial["rule_evaluations"]
-            if row["rule_source"]["id"] in rulesets
-            and row["enforcement"] == "active"
-            and row["result"] == "pass"
-        }
-        and len(failures) == 1
-        and failures[0]["rule_source"]["id"] == record.main_actor_ruleset_id
-        and failures[0]["rule_type"] == "update"
+        and sorted(row["rule_type"] for row in passes) == ["pull_request", "required_status_checks"]
+        and all(row["result"] == "pass" and _from_ruleset(row, policy_id) for row in passes)
+        and sum(row["result"] == "fail" for row in active) == 1
+        and _denied_update(denial, record.main_actor_ruleset_id)
     )
     for policy in rulesets.values():
         _ruleset_revision(policy, denial)
@@ -899,13 +915,7 @@ def certify_github_canary(reader, production_target, pins, record, signing_key):
             and denial["ref"] == record.denied_destination
             and denial["before_sha"] == record.alternate_before_denial
             and denial["result"] == "fail"
-            and any(
-                item["rule_source"].get("id") == record.destination_ruleset_id
-                and item["rule_type"] == "update"
-                and item["enforcement"] == "active"
-                and item["result"] == "fail"
-                for item in denial["rule_evaluations"]
-            )
+            and _denied_update(denial, record.destination_ruleset_id)
         )
         _method_barrier(reader, pins, destination, denial)
         # Actor/ref/before_sha alone can match an unrelated failed update.
@@ -1063,13 +1073,7 @@ def certify_production_destination(
             and denial["ref"] == record.denied_destination
             and denial["before_sha"] == record.before_sha
             and denial["result"] == "fail"
-            and any(
-                item["rule_source"].get("id") == record.destination_ruleset_id
-                and item["rule_type"] == "update"
-                and item["enforcement"] == "active"
-                and item["result"] == "fail"
-                for item in denial["rule_evaluations"]
-            )
+            and _denied_update(denial, record.destination_ruleset_id)
         )
         _require(
             _denied_candidate(
@@ -1149,13 +1153,7 @@ def _production_destination_proof(reader, pins, signed, now, *, destination, own
         and denial["ref"] == evidence.denied_destination
         and denial["before_sha"] == evidence.before_sha
         and denial["result"] == "fail"
-        and any(
-            item["rule_source"].get("id") == evidence.destination_ruleset_id
-            and item["rule_type"] == "update"
-            and item["enforcement"] == "active"
-            and item["result"] == "fail"
-            for item in denial["rule_evaluations"]
-        )
+        and _denied_update(denial, evidence.destination_ruleset_id)
     )
     _require(
         _denied_candidate(

@@ -1569,7 +1569,7 @@ def unattended(protected, repo, monkeypatch):
         result="fail",
         rule_evaluations=[
             dict(
-                rule_source={"id": 43},
+                rule_source={"id": 43, "type": "ruleset"},
                 rule_type="update",
                 enforcement="active",
                 result="fail",
@@ -1858,6 +1858,11 @@ def test_counted_canary_and_readback_do_not_authorize_app_review(unattended, rep
         (True, "late_destination"),
         (True, "counted"),
         (True, "extra_failure"),
+        (True, "actor_source"),
+        (True, "actor_pass_source"),
+        (True, "actor_status_policy"),
+        (True, "actor_pr_policy"),
+        (True, "actor_duplicate"),
         (True, "dismissed"),
         (True, "expired"),
         (True, "retarget"),
@@ -1894,25 +1899,36 @@ def test_app_canary_binds_the_failed_review_gate_to_the_exact_candidate(
         "result": "fail",
         "rule_evaluations": [
             {
-                "rule_source": {"id": 44},
+                "rule_source": {"id": 44, "type": "ruleset"},
                 "rule_type": "update",
                 "enforcement": "active",
                 "result": "fail",
             },
             {
-                "rule_source": {"id": 42},
+                "rule_source": {"id": 42, "type": "ruleset"},
                 "rule_type": "required_status_checks",
                 "enforcement": "active",
                 "result": "fail" if fault == "extra_failure" else "pass",
             },
             {
-                "rule_source": {"id": 42},
+                "rule_source": {"id": 42, "type": "ruleset"},
                 "rule_type": "pull_request",
                 "enforcement": "active",
                 "result": "pass",
             },
         ],
     }
+    update, status, pull = actor_denial["rule_evaluations"]
+    if fault == "actor_source":
+        update["rule_source"]["type"] = "protected_branch"
+    if fault == "actor_pass_source":
+        status["rule_source"].pop("type")
+    if fault == "actor_status_policy":
+        status["rule_source"]["id"] = 44
+    if fault == "actor_pr_policy":
+        pull["rule_source"]["id"] = 44
+    if fault == "actor_duplicate":
+        actor_denial["rule_evaluations"].append(dict(pull))
     if fault == "late_actor":
         actor_denial["pushed_at"] = "2026-12-28T00:00:00Z"
     if fault == "shared_suite":
@@ -2277,7 +2293,7 @@ def test_canary_accepts_omitted_destination_flag_only_with_github_update_denial(
                 **result,
                 "rule_evaluations": [
                     {
-                        "rule_source": {"id": 43},
+                        "rule_source": {"id": 43, "type": "ruleset"},
                         "rule_type": "deletion",
                         "enforcement": "active",
                         "result": "fail",
@@ -2495,7 +2511,7 @@ def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/h
         result="fail",
         rule_evaluations=[
             dict(
-                rule_source={"id": 43},
+                rule_source={"id": 43, "type": "ruleset"},
                 rule_type="update",
                 enforcement="active",
                 result="fail",
@@ -2541,6 +2557,10 @@ def _install_production_denial(repo, *, pushed_at=None, actor_id=11, ref="refs/h
         "stale",
         "future",
         "old_denial",
+        "wrong_update_source",
+        "unknown_update_source",
+        "non_integer_update_id",
+        "extra_update_failure",
         "no_version",
         "ruleset_updated",
     ],
@@ -2575,6 +2595,16 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
     if fault == "old_denial":
         pushed = pushed - timedelta(days=365)
     denial = _install_production_denial(repo, pushed_at=pushed)
+    update = denial["rule_evaluations"][0]
+    if fault == "wrong_update_source":
+        update["rule_source"]["type"] = "protected_branch"
+    if fault == "unknown_update_source":
+        update["rule_source"].pop("type")
+    if fault == "non_integer_update_id":
+        update["rule_source"]["id"] = 43.0
+    if fault == "extra_update_failure":
+        denial["rule_evaluations"].append(dict(update))
+    repo.witness = _signed_exchange(repo, denial)
     if fault == "no_witness":
         repo.witness = None
     if fault == "forged_witness":
@@ -3778,6 +3808,10 @@ def test_governance_rejects_review_expiring_during_check_pagination(repo, monkey
         "isolation",
         "grant_revoked",
         "grant_wait",
+        "issuer_cancel",
+        "issuer_validation",
+        "issuer_isolation",
+        "issuer_stop",
         "branch",
         "reviewer",
     ],
@@ -3878,6 +3912,14 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
         )
 
     def delayed_guard():
+        if altered and fault == "issuer_cancel":
+            p.cancel()
+        if altered and fault == "issuer_validation":
+            p.measurement.finished_at -= timedelta(hours=2)
+        if altered and fault == "issuer_isolation":
+            p.host.service.validation.boundary_guard = lambda: False
+        if altered and fault == "issuer_stop":
+            monkeypatch.setattr(p.integration, "admission_closed", lambda session: True)
         if altered and fault == "grant_revoked":
             raise DomainError("REVOKED", "Issuer revoked", 409)
         if altered and fault == "grant_wait":
@@ -4072,3 +4114,182 @@ def test_supplemental_method_gate_needs_both_real_failures_and_cannot_replace_pr
     with pytest.raises(DomainError) as blocked:
         seal_ruleset_readback(repo, pins, certified, repo.rules_key)
     assert blocked.value.code == "ROUTINE_DESTINATION_UNVERIFIED"
+
+
+@pytest.mark.parametrize(
+    "context,code",
+    [
+        ("jarvis/independent-review", "ROUTINE_AUTOMATED_REVIEW_REQUIRED"),
+        ("jarvis/integration-authority", "ROUTINE_GOVERNANCE_CHECK_REQUIRED"),
+    ],
+)
+@pytest.mark.parametrize("source", [None, -1, 216, 210.0])
+def test_conflicting_check_sources_across_effective_rules_are_refused(repo, context, code, source):
+    from app.routine_merge_authority import GOVERNANCE_CHECK, REVIEW_CHECK
+
+    rules = repo.rules()
+    rules[1]["parameters"]["required_status_checks"].extend(
+        [
+            {"context": GOVERNANCE_CHECK, "integration_id": 210},
+            {"context": REVIEW_CHECK, "integration_id": 211},
+        ]
+    )
+    rules.extend({"type": name} for name in ("deletion", "non_fast_forward"))
+    conflict = {"context": context}
+    if source is not None:
+        conflict["integration_id"] = source
+    rules.append(
+        {
+            "type": "required_status_checks",
+            "ruleset_id": 99,
+            "parameters": {"required_status_checks": [conflict]},
+        }
+    )
+    with pytest.raises(DomainError) as refused:
+        verify_main_rules(rules, governance_app_id=210, review_app_id=211)
+    assert refused.value.code == code
+
+
+@pytest.mark.parametrize("kind", ["owner", "canary_governance", "canary_review"])
+@pytest.mark.parametrize("withdrawn", [False, True, None])
+def test_owner_authority_after_final_issuer_lookup(repo, kind, withdrawn):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.routine_integration import prepare_owner_check
+    from app.routine_merge_authority import CanaryCheckAcceptance, OwnerAcceptance
+    from app.self_build.policy import digest
+
+    owner = Ed25519PrivateKey.generate()
+    key = owner.public_key().public_bytes_raw().hex()
+    scope = replace(repo.scope, automatic=None)
+    subject = governance_subject(repo, 12)
+    now = datetime.now(UTC)
+    reviewer = repo.target.reviewer_app.app_id
+    fields = dict(
+        subject=subject,
+        issued_at=now - timedelta(minutes=1),
+        expires_at=now + timedelta(minutes=5),
+        signature="0" * 128,
+    )
+    if kind == "owner":
+        approval = OwnerAcceptance(**fields)
+        domain = b"jarvis-owner-merge-acceptance-v1\0"
+    else:
+        approval = CanaryCheckAcceptance(
+            **fields,
+            production_repository_id=2,
+            app_id=203,
+            integrator_bot_id=scope.integrator_id,
+            governance_app_id=210,
+            review_app_id=reviewer,
+        )
+        domain = b"jarvis-owner-canary-checks-v1\0"
+    binding = digest(approval.model_dump(mode="json", exclude={"signature"}))
+    approval = approval.model_copy(
+        update={"signature": owner.sign(domain + binding.encode("ascii")).hex()}
+    )
+    if kind == "canary_governance":
+        payload = prepare_canary_independent_review_check(
+            repo, scope, 12, approval, key, revoked=lambda _: False
+        )
+        repo.check_runs.append(
+            dict(payload, id=630, app={"id": reviewer}, check_suite={"id": 9000})
+        )
+
+    decisions, sent, lookups = [], [], []
+    after_wait = False
+
+    def revoked(identity):
+        assert identity == binding
+        lookups.append(after_wait)
+        return withdrawn if after_wait else False
+
+    def prepare():
+        if kind == "owner":
+            result = prepare_owner_check(
+                repo, 12, approval, key, revoked=revoked, governance_app_id=210
+            )
+        elif kind == "canary_governance":
+            result = prepare_canary_routine_check(
+                repo, scope, subject, repo.code, approval, key, revoked=revoked
+            )
+        else:
+            result = prepare_canary_independent_review_check(
+                repo, scope, 12, approval, key, revoked=revoked
+            )
+        decisions.append(result)
+        return result
+
+    def guard():
+        nonlocal after_wait
+        if len(decisions) == 2:
+            after_wait = True
+
+    is_review = kind == "canary_review"
+    producer = reviewer if is_review else 210
+
+    def transport(request):
+        sent.append(request.method)
+        return httpx.Response(
+            201, json={**json.loads(request.content), "id": 123, "app": {"id": producer}}
+        )
+
+    client = GitHubReader(
+        repo.target,
+        check_grant(repo, reviewer=is_review, guard=guard),
+        transport=httpx.MockTransport(transport),
+    )
+    try:
+        publish = (
+            client.publish_independent_review_check
+            if is_review
+            else client.publish_integration_check
+        )
+        if withdrawn is False:
+            assert publish(prepare, producer) == 123 and sent == ["POST"]
+        else:
+            with pytest.raises(DomainError):
+                publish(prepare, producer)
+            assert not sent
+        assert after_wait and lookups[-1] is True
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("source", [None, 213])
+def test_draft_cannot_discard_a_conflicting_collected_source(unattended, repo, monkeypatch, source):
+    import app.routine_integration as integration
+    from app.models.github_publication import RequiredCheck
+    from app.routine_merge_authority import GOVERNANCE_CHECK
+
+    original = integration.collect
+    observed = []
+
+    def collect(*args, **kwargs):
+        value = original(*args, **kwargs)
+        observed.append(value)
+        return value.model_copy(
+            update={
+                "required_checks": (
+                    *value.required_checks,
+                    RequiredCheck(context=GOVERNANCE_CHECK, app_id=source),
+                )
+            }
+        )
+
+    monkeypatch.setattr(integration, "collect", collect)
+    repo.events.clear()
+    repo.pr.update(draft=True, mergeable_state="draft")
+    calls = []
+
+    def claim(phase, evidence, *, before_send=False):
+        calls.append(phase)
+        return None if before_send else "ready-id"
+
+    host = RoutineIntegrator(
+        repo, repo.scope, readback=unattended.host.merge_adapters.ruleset_readback
+    )
+    with pytest.raises(DomainError) as refused:
+        host.advance(12, BRANCH, repo.code, revalidate=lambda: repo.code, claim=claim)
+    assert refused.value.code == "ROUTINE_STRICT_BASE_REQUIRED"
+    assert observed and not calls and not repo.events

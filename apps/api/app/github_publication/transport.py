@@ -381,6 +381,9 @@ class GitHubReader:
                     "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check binding.", 409
                 )
             self._check_issuer(expected_app_id, check_name)
+            # The installation guard can block. Refresh local authority after
+            # it returns, then run only clocks and the token's open check.
+            require_guard(value.authority, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             return value
 
@@ -389,7 +392,7 @@ class GitHubReader:
         def before_send():
             final = decision()
             require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
-            if dict(final) != dict(payload):
+            if final.binding != payload.binding or dict(final) != dict(payload):
                 raise DomainError(
                     "ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409
                 )
