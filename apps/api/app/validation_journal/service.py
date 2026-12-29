@@ -5,6 +5,7 @@ A production trusted state reader/collector is deliberately not configured.
 """
 
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 
 from sqlalchemy import select
 
@@ -22,6 +23,7 @@ from app.development_validation.planner import digest
 from app.development_validation.repair import build_repair_evidence
 from app.models.agent_runtime import AgentRunAttempt, RecordCheckpointCommand
 from app.models.guest_observation import GuestCommandRecoveryStatus
+from app.models.validation_execution import ExecutionPlan
 from app.models.validation_journal import (
     JournalApproval,
     JournalEntry,
@@ -30,11 +32,25 @@ from app.models.validation_journal import (
 )
 from app.models.validation_verdict import ValidationVerdict
 from app.operating_source_validation import SOURCE_DECISION, OperatingSourceValidation
+from app.operating_sponsor import native_control
 from app.validation_journal.reducer import ZERO_DIGEST, fold
 
 
 def fail(code, message, status=409):
     raise DomainError(code, message, status)
+
+
+def _pin_queued_source(operation):
+    """Keep native measurement outside SQLite writers, including checkpoint replay."""
+
+    @wraps(operation)
+    def run(self, actor, workspace_id, request, *args, **kwargs):
+        def write():
+            return operation(self, actor, workspace_id, request, *args, **kwargs)
+
+        return self.with_queued_source(actor, workspace_id, request, write)
+
+    return run
 
 
 class ValidationJournalService:
@@ -46,6 +62,41 @@ class ValidationJournalService:
         # Trusted host adapters, never values selected by model or request payload.
         self.state_reader = state_reader
         self.verifier = receipt_verifier
+
+    def with_queued_source(self, actor, workspace_id, request, operation):
+        """Hold queued source pins through a synchronous operation and its commits.
+
+        Capture before entering any writer. Only physical measurements can be
+        reused. The journal must still fence the live authority in each writer.
+        """
+        hold = getattr(self.state_reader, "with_pins", None)
+        if callable(hold):
+            with self.repository.sessions() as session:
+                event = session.get(AuditEventRow, request.approval_id)
+                if event is not None and event.event_type == SOURCE_DECISION:
+                    row, _ = self._context(actor, workspace_id, session, write=True)
+                    self.repository.leases._require_lease(
+                        session,
+                        row.task_id,
+                        request.worker_id,
+                        request.lease_token,
+                        datetime.now(UTC),
+                    )
+                    try:
+                        plan = ExecutionPlan.model_validate(event.payload["payload"]["plan"])
+                    except (KeyError, TypeError, ValueError):
+                        fail("VALIDATION_PLAN_CHANGED", "The source approval is invalid.")
+                    binding, _ = OperatingSourceValidation.history(session, event, row, plan)
+                    if (
+                        actor.actor_id != row.actor_id
+                        or plan.execution_plan_hash != request.expected_plan_hash
+                    ):
+                        fail(
+                            "VALIDATION_OWNER_MISMATCH",
+                            "Validation requires the original owner and plan.",
+                        )
+                    return hold(row, session, binding.queue_id, operation)
+        return operation()
 
     def _context(self, actor, workspace_id, session, *, write):
         row = session.get(DevelopmentWorkspaceRow, workspace_id)
@@ -93,40 +144,60 @@ class ValidationJournalService:
         queue_id=None,
         dispatch_id=None,
         committed_head=False,
+        finalize=None,
     ):
         row, run = self._context(actor, workspace_id, session, write=False)
+
+        def checked(state, queued_plan_hash=None, guard=None):
+            if (
+                state.repository_identity != row.repository_identity
+                or state.base_sha != row.plan_json["base_sha"]
+            ):
+                fail(
+                    "VALIDATION_SOURCE_MISMATCH", "Trusted source identity differs from workspace."
+                )
+            plan = build_execution_plan(state, boundary=boundary)
+            if queue_id is not None and plan.execution_plan_hash != queued_plan_hash:
+                fail(
+                    "VALIDATION_PLAN_CHANGED", "Acknowledged validation queue differs from source."
+                )
+            if finalize is not None:
+                return finalize(plan, guard)
+            return row, run, plan
+
+        if finalize is not None and (not committed_head or queue_id is None):
+            fail("VALIDATION_QUEUE_REQUIRED", "Pinned settlement requires a committed queue.", 403)
         if queue_id is None:
-            state = self.state_reader(row, session)
-        else:
-            read_for_queue = getattr(self.state_reader, "read_for_queue", None)
-            if not callable(read_for_queue):
-                fail("VALIDATION_QUEUE_REQUIRED", "Trusted validation queue is unavailable.", 403)
-            state, queued_plan_hash = read_for_queue(
-                row, session, queue_id, dispatch_id=dispatch_id, committed_head=committed_head
+            return checked(self.state_reader(row, session))
+        read_for_queue = getattr(self.state_reader, "read_for_queue", None)
+        if not callable(read_for_queue):
+            fail("VALIDATION_QUEUE_REQUIRED", "Trusted validation queue is unavailable.", 403)
+        if finalize is not None:
+            return read_for_queue(
+                row,
+                session,
+                queue_id,
+                dispatch_id=dispatch_id,
+                committed_head=True,
+                finalize=checked,
             )
-        if (
-            state.repository_identity != row.repository_identity
-            or state.base_sha != row.plan_json["base_sha"]
-        ):
-            fail("VALIDATION_SOURCE_MISMATCH", "Trusted source identity differs from workspace.")
-        plan = build_execution_plan(state, boundary=boundary)
-        if queue_id is not None and plan.execution_plan_hash != queued_plan_hash:
-            fail("VALIDATION_PLAN_CHANGED", "Acknowledged validation queue differs from source.")
-        return row, run, plan
+        state, queued_plan_hash = read_for_queue(
+            row, session, queue_id, dispatch_id=dispatch_id, committed_head=committed_head
+        )
+        return checked(state, queued_plan_hash)
 
     def preview(self, actor, workspace_id):
         with self.repository.sessions() as session:
             return self._plan(actor, workspace_id, session)[2]
 
     def _operator(self, actor, workspace_id, session):
-        access = getattr(self.app.state, "remote_control_service", None)
-        if access is None:
+        operator_id = native_control(self.app, session, workspace_id, actor)
+        if operator_id is None:
             fail("VALIDATION_OPERATOR_UNAVAILABLE", "Authenticated operator access is required.")
-        access.access.authorize_in_session(actor, "control", session)
         row, run = self._context(actor, workspace_id, session, write=True)
         if actor.actor_id in {row.actor_id, run.agent_id}:
             fail("VALIDATION_SELF_APPROVAL_DENIED", "Executor cannot approve validation.", 403)
-        if access.access.actor_id != actor.actor_id:
+        if operator_id != actor.actor_id:
             fail("VALIDATION_OPERATOR_REQUIRED", "Use the configured operator identity.", 403)
 
     def _emit(self, session, actor, task_id, kind, payload):
@@ -182,7 +253,7 @@ class ValidationJournalService:
         self.repository.leases.repository.refresh_event_cursor()
         return result
 
-    def _fence(self, actor, workspace_id, request, session):
+    def _fence(self, actor, workspace_id, request, session, *, advancing=False):
         row, run = self._context(actor, workspace_id, session, write=True)
         self.repository.leases._require_lease(
             session, row.task_id, request.worker_id, request.lease_token, datetime.now(UTC)
@@ -194,9 +265,17 @@ class ValidationJournalService:
             fail("VALIDATION_OWNER_MISMATCH", "Validation requires the original workspace lease.")
         event = session.get(AuditEventRow, request.approval_id)
         if event is not None and event.event_type == SOURCE_DECISION:
-            plan, _ = OperatingSourceValidation(self).require_live(
-                session, actor, request, event, row
-            )
+            approval = OperatingSourceValidation(self)
+            plan, grant = approval.require_live(session, actor, request, event, row)
+            if advancing:
+                approval.require_progress(
+                    session,
+                    actor,
+                    row,
+                    request,
+                    grant,
+                    datetime.fromisoformat(event.payload["payload"]["expiresAt"]),
+                )
             return row, run, plan
         try:
             payload = event.payload["payload"]
@@ -292,9 +371,10 @@ class ValidationJournalService:
         )
         return snapshot
 
+    @_pin_queued_source
     def prepare(self, actor, workspace_id, request):
         with self.repository.leases._write() as session:
-            row, run, plan = self._fence(actor, workspace_id, request, session)
+            row, run, plan = self._fence(actor, workspace_id, request, session, advancing=True)
             owner = JournalOwner(
                 workspace_id=workspace_id,
                 task_id=row.task_id,
@@ -358,6 +438,7 @@ class ValidationJournalService:
             fail("VALIDATION_CHECKPOINT_INVALID", "Native checkpoint differs from durable intent.")
         return (matches[0] if matches else None), identifier, metadata
 
+    @_pin_queued_source
     def acknowledge(self, actor, workspace_id, request, snapshot):
         with self.repository.leases._write() as session:
             row, run, plan = self._fence(actor, workspace_id, request, session)
@@ -645,6 +726,7 @@ class ValidationJournalService:
             command_run_id=step.command_run_id,
         )
 
+    @_pin_queued_source
     def advance(
         self,
         actor,
@@ -672,7 +754,13 @@ class ValidationJournalService:
             self.verifier.verify(receipt)
         fields = dict(gate=gate, command_run_id=command_run_id, receipt=receipt)
         with self.repository.leases._write() as session:
-            row, run, plan = self._fence(actor, workspace_id, request, session)
+            row, run, plan = self._fence(
+                actor,
+                workspace_id,
+                request,
+                session,
+                advancing=kind in {"step_intent", "step_started"},
+            )
             entries = self._entries(session, row.task_id, journal_id)
             if not entries:
                 fail("VALIDATION_JOURNAL_NOT_FOUND", "Validation journal was not found.", 404)
@@ -886,6 +974,7 @@ class ValidationJournalService:
             ),
         )
 
+    @_pin_queued_source
     def record_verdict(self, actor, workspace_id, request, journal_id, *, expected_journal_digest):
         """Atomically persist a current measured assessment and bounded diagnosis.
 

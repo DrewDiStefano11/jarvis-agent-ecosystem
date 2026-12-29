@@ -26,6 +26,7 @@ from app.models.development_agent import DevelopmentProposal
 from app.models.development_dispatch import DevelopmentAdmission, DevelopmentIteration
 from app.models.source_mutation import ApplySourceMutation
 from app.models.workspace_creation import CreateWorkspaceRequest, WorkspaceCreationRecord
+from app.operating_cancellation import owned_task, run_native
 from app.self_build.policy import digest
 from app.self_improvement.schedule import resources_available
 from app.source_mutation.service import SourceMutationService
@@ -56,6 +57,10 @@ def domain_failure_category(code):
     return categories.get(code, "authority_lost" if code in authority_codes else "internal_error")
 
 
+# A settled handoff consumes a whole worker poll without dispatching new work.
+REVIEW_HANDOFF_CONFIRMED = object()
+
+
 class DevelopmentExecutor:
     """Application-owned provider calls. Model output grants no filesystem authority."""
 
@@ -80,12 +85,14 @@ class DevelopmentExecutor:
         # Neither provider construction nor work reads occur by default.
         if not self.settings.worker_enabled:
             return None
-        self.enabled()
         if not await asyncio.to_thread(resources_available, self.app.state.settings.data_directory):
             return None
         from app.development_agent.native_queue import confirm_review_handoffs
 
-        await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor)
+        # A previously recorded pause must survive loss of the provider or quota.
+        if await asyncio.to_thread(confirm_review_handoffs, self, worker_id, actor):
+            return REVIEW_HANDOFF_CONFIRMED
+        self.enabled()
         from app.development_agent.standing_worker import admit_owned, continue_owned
         from app.operational_authorization import DECISION_ISSUER
 
@@ -171,9 +178,11 @@ class DevelopmentExecutor:
                     if previous.editing_binding is not None:
                         try:
                             if root.approved_by == DECISION_ISSUER:
-                                await continue_owned(
+                                handoff = await continue_owned(
                                     self, actor, workspace.id, authority, root, dispatch_id
                                 )
+                                if handoff is not None:
+                                    return handoff
                             advanced = await self.native_call(
                                 actor, workspace.id, authority, dispatch_id
                             )
@@ -340,7 +349,7 @@ class DevelopmentExecutor:
                 max(0.1, self.monitor_interval_seconds) if native else self.monitor_interval_seconds
             )
             if monitor is not None and monitor.renewal_delay() <= 0:
-                await asyncio.to_thread(monitor.renew)
+                await run_native(monitor.renew)
             if native:
                 from app.development_agent.native_queue import renew_queued, review_paused
 
@@ -352,10 +361,21 @@ class DevelopmentExecutor:
                     raise
                 continue
             root, _ = self.check(actor, workspace_id, authority, dispatch_id)
+
+            def live(session, expected=root):
+                current, _ = self.dispatches.check_in_session(
+                    actor, workspace_id, authority, dispatch_id, session, advancing=True
+                )
+                if current != expected:
+                    refuse("DEVELOPMENT_ADMISSION_CONFLICT")
+                self.worker_authorize(current)
+                self.dispatches.remaining_seconds(current)
+
             self.dispatches.repository.leases.renew_lease(
                 root.plan.task_id,
                 authority.worker_id,
                 authority.lease_token,
+                commit_guard=live,
             )
 
     async def native_call(self, actor, workspace_id, authority, dispatch_id):
@@ -364,11 +384,12 @@ class DevelopmentExecutor:
 
         stopped = Event()
         token = self._native_stop.set(stopped)
-        effect = asyncio.create_task(
-            asyncio.to_thread(advance_queued, self, actor, workspace_id, authority, dispatch_id)
+        effect = owned_task(
+            stopped,
+            asyncio.to_thread(advance_queued, self, actor, workspace_id, authority, dispatch_id),
         )
-        monitor = asyncio.create_task(
-            self.monitor(actor, workspace_id, authority, dispatch_id, native=True)
+        monitor = owned_task(
+            stopped, self.monitor(actor, workspace_id, authority, dispatch_id, native=True)
         )
         try:
             done, _ = await asyncio.wait((effect, monitor), return_when=asyncio.FIRST_COMPLETED)
@@ -452,8 +473,9 @@ class DevelopmentExecutor:
                 ),
             )
         )
-        monitor = asyncio.create_task(
-            self.monitor(actor, workspace_id, authority, record.reservation.dispatch_id)
+        stopped = Event()
+        monitor = owned_task(
+            stopped, self.monitor(actor, workspace_id, authority, record.reservation.dispatch_id)
         )
         try:
             done, _ = await asyncio.wait(
@@ -470,6 +492,7 @@ class DevelopmentExecutor:
             self.check(actor, workspace_id, authority, record.reservation.dispatch_id)
             return response
         finally:
+            stopped.set()
             # Supported adapters propagate cancellation and close their owned HTTP streams.
             for task in (provider, monitor):
                 if not task.done():

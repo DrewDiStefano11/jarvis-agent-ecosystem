@@ -8,6 +8,7 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
+from typing import NamedTuple
 
 from app.agent_runtime.authorization import ScopedRuntimeEvidenceActor
 from app.models.git_execution import NativeCommitRecovery
@@ -22,6 +23,12 @@ from app.self_build.commit_recovery import recovery_step
 from app.self_build.commit_source_namespace import source_namespace
 from app.self_build.policy import digest
 from app.tool_execution.filesystem import open_directory, open_file, read_bytes
+
+
+class _ReviewHandoff(NamedTuple):
+    workspace_id: str
+    command_id: str
+    journal_id: str
 
 
 def inspect_recovery(service, actor, workspace_id, command_id, finalize=None, *, request=None):
@@ -76,9 +83,10 @@ def inspect_recovery(service, actor, workspace_id, command_id, finalize=None, *,
 
     authority()
     checked = [float("-inf")]
+    settled = False
 
     def scan_authority():
-        if monotonic() - checked[0] >= 0.2:
+        if not settled and monotonic() - checked[0] >= 0.2:
             authority()
             checked[0] = monotonic()
 
@@ -155,5 +163,24 @@ def inspect_recovery(service, actor, workspace_id, command_id, finalize=None, *,
         preview = NativeCommitRecovery(**payload, recovery_hash=digest(payload))
         guard()
         result = preview if finalize is None else finalize(preview, history, program, guard)
-        guard()
+        if type(result) is _ReviewHandoff:
+            # The pause consumed the lease. This is *only* a post-commit
+            # readback. Never use a missing lease as permission for more work.
+            from app.db.models import DevelopmentWorkspaceRow, TaskLeaseRow, TaskRow
+
+            with service.repository.sessions() as session:
+                row = session.get(DevelopmentWorkspaceRow, workspace_id)
+                task = session.get(TaskRow, row.task_id)
+                if (
+                    record.state != "checkpointed"
+                    or result.workspace_id != workspace_id
+                    or result.command_id != command_id
+                    or row.actor_id != actor.actor_id
+                    or task.status != "under_review"
+                    or task.result != "validation:" + result.journal_id
+                    or session.get(TaskLeaseRow, row.task_id) is not None
+                ):
+                    journal.fail("GIT_COMMIT_EXECUTION_OWNER_CHANGED")
+            settled = True
+        guard(check_authority=not settled)
         return result

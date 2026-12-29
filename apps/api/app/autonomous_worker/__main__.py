@@ -210,7 +210,10 @@ def _install_worker(app, installation):
 async def run(*, installation: InstalledWorker | None = None) -> None:
     # The sidecar shares durable services with the API, but it is not an API
     # restart and must never run simulator crash-recovery initialization.
-    app = _create_worker_app()
+    await _run_app(_create_worker_app(), installation)
+
+
+async def _run_app(app, installation):
     settings = app.state.settings
     service = app.state.autonomous_worker_service
     workers, jobs = [], []
@@ -223,6 +226,10 @@ async def run(*, installation: InstalledWorker | None = None) -> None:
         stop = asyncio.Event()
         _install_stop_handlers(asyncio.get_running_loop(), stop)
         for index in range(concurrency):
+            registration = {}
+            if installation is not None:
+                app.state.standing_worker_guard()
+                registration["commit_guard"] = app.state.operating_authorization.system
             workers.append(
                 app.state.task_leases.register_worker(
                     "autonomous-planning-worker",
@@ -234,6 +241,7 @@ async def run(*, installation: InstalledWorker | None = None) -> None:
                         "poolConcurrency": concurrency,
                         "poolSlot": index + 1,
                     },
+                    **registration,
                 )
             )
         jobs = [asyncio.create_task(_worker_loop(app, service, worker, stop)) for worker in workers]
@@ -252,6 +260,8 @@ async def run(*, installation: InstalledWorker | None = None) -> None:
                 except Exception as exc:
                     cleanup_errors.append(exc)
         finally:
+            if installation is not None:
+                app.state.operating_authorization.runtime_installation = None
             app.state.engine.dispose()
         if cleanup_errors and not failing:
             raise cleanup_errors[0]

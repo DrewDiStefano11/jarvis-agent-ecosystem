@@ -20,6 +20,7 @@ from app.models.operational_authorization import (
     VerifierTrust,
     WorkspacePolicyEvaluation,
 )
+from app.operating_cancellation import guard_commit
 from app.self_build.policy import digest
 
 POLICY_APPROVED = "operating_policy.approved"
@@ -110,8 +111,35 @@ class OperatingAuthorization:
             deny("OPERATING_POLICY_OPERATOR_REQUIRED")
         remote.access.authorize_in_session(actor, "control", session)
 
+    def standing_sponsor(self, actor, session):
+        """Recheck the enrolled sponsor. Never authenticate an operator in the worker."""
+        state = self.app.state
+        if getattr(state, "remote_control_service", None) is not None:
+            return self.operator(actor, session)
+        from app.remote_control.access import check_in_session
+
+        trust = self.require_installation()
+        token = state.settings.remote_operator_token
+        if (
+            type(trust) is not MachineInstallationTrust
+            or not callable(getattr(state, "standing_worker_guard", None))
+            or trust.standing.draft_publication is not None
+            or trust.standing.runtime_actor_id != state.settings.autonomous_worker_actor_id
+            or actor.actor_id != trust.standing.sponsor_id
+            or actor.actor_id == trust.standing.runtime_actor_id
+            or state.settings.remote_control_enabled
+            or (token is not None and token.get_secret_value())
+        ):
+            deny("OPERATING_POLICY_OPERATOR_REQUIRED")
+        self.system(session)
+        check_in_session(
+            state.identity_service, trust.standing.sponsor_id, actor, "control", session
+        )
+
     def emit(self, session, kind, task_id, actor_id, payload, *, allow_stop=False):
         state = self.system(session, allow_stop=allow_stop)
+        if actor_id == DECISION_ISSUER and not allow_stop:
+            guard_commit(session)
         self.leases._add_event(
             session,
             kind,
@@ -198,14 +226,20 @@ class OperatingAuthorization:
         operator = self.app.state.agent_runtime_service.authorizer.authenticate(
             approval.approved_by
         )
-        self.operator(operator, session)
+        if policy.standing_evidence_sha256 is None:
+            self.operator(operator, session)
+        else:
+            from app.operating_standing import recheck_reviewer, require_scope
+
+            require_scope(session, approval, trust, self.app)
+            # Recheck time-bound sponsor rights after all scope challenges.
+            self.standing_sponsor(operator, session)
+            recheck_reviewer(session, policy.task_id, self.app)
         self.app.state.self_build_workspace_service.authorize(
             operator, policy.task_id, session, write=True
         )
-        if policy.standing_evidence_sha256 is not None:
-            from app.operating_standing import require_scope
-
-            require_scope(session, approval, trust, self.app)
+        if not max(policy.starts_at, approval.approved_at) <= datetime.now(UTC) < policy.expires_at:
+            deny("OPERATING_POLICY_EXPIRED")
         return approval, trust
 
     def issue_standing(self, actor, request):
@@ -328,7 +362,7 @@ class OperatingAuthorization:
                 signed = SignedArtifactReadback.model_validate(event.payload["payload"]["receipt"])
             except (KeyError, TypeError, ValueError):
                 deny("OPERATING_EVIDENCE_INVALID")
-            self.verify_readback(approval, trust, signed, now)
+            self.verify_readback(approval, trust, signed, datetime.now(UTC))
             return AcceptedArtifactReadback(receipt_id=event.id, readback=signed.readback)
 
     def _accept_readback(self, actor, signed, *, standing, installed=False):
@@ -351,6 +385,7 @@ class OperatingAuthorization:
                 or actor.actor_id != approval.policy.runtime_actor_id
             ):
                 deny("STANDING_OWNER_REQUIRED")
+            now = datetime.now(UTC)
             self.verify_readback(approval, trust, signed, now)
             if installed and now - signed.readback.observed_at > timedelta(minutes=5):
                 deny("OPERATING_READBACK_MISMATCH")
@@ -390,6 +425,7 @@ class OperatingAuthorization:
             from app.operating_standing import original_owner
 
             original_owner(session, plan.task_id, live=run)
+        now = max(now, datetime.now(UTC))
         self.verify_readback(approval, trust, signed, now)
         reason = evaluate_workspace(approval.policy, plan, specification, actor.actor_id, now)
         if reason == "OPERATING_POLICY_ELIGIBLE" and plan.task_id != approval.policy.task_id:
@@ -410,6 +446,8 @@ class OperatingAuthorization:
         approval, evaluation = self.evaluate_reservation(session, actor, request, plan, run, now)
         if not evaluation.eligible:
             deny(evaluation.reason_code)
+        # Preserve a later caller fence even if the clock moved back during verification.
+        now = max(now, datetime.now(UTC))
         expiry = lease.expires_at
         if expiry.tzinfo is None:
             expiry = expiry.replace(tzinfo=UTC)

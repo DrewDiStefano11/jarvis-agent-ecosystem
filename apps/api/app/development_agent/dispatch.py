@@ -14,6 +14,7 @@ from app.development_agent import request as request_builder
 from app.development_agent.context import RepositoryContextReader, refuse
 from app.development_agent.coordination import require_independent_scope
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
+from app.development_validation.evidence import WORKER_VERIFICATION_SOURCES
 from app.model_providers.contracts import ModelExecutionResponse, UsageQuality
 from app.model_providers.tool_calls import decode_model_response
 from app.model_qualification.scheduled_routing import coding_unavailable, load_qualified_coder
@@ -30,6 +31,7 @@ from app.models.development_dispatch import (
     EditingBinding,
 )
 from app.models.domain import Task
+from app.operating_cancellation import guard_commit, require_active
 from app.operating_development import admission_sponsor
 from app.operational_authorization import DECISION_ISSUER
 from app.self_build.policy import digest
@@ -37,37 +39,21 @@ from app.self_improvement.backlog_repository import ImprovementBacklogRepository
 from app.self_improvement.draft_capacity import configured_review_pending_limit
 
 POLICY_SOURCE_PATHS = (
-    "operating_development.py",
-    "operating_standing.py",
     "routine_changes.py",
-    "autonomous_worker/service.py",
-    "autonomous_worker/__main__.py",
+    *WORKER_VERIFICATION_SOURCES,
+    "development_validation/evidence.py",
     "self_improvement/schedule.py",
-    "self_improvement/backlog_repository.py",
     "self_improvement/draft_capacity.py",
     "self_improvement/backlog_selection.py",
     "self_improvement/engine.py",
     "models/improvement_backlog.py",
     "models/self_improvement.py",
-    "provider_configuration/bootstrap.py",
-    "provider_configuration/runtime.py",
-    "provider_configuration/repository.py",
-    "provider_configuration/proofs.py",
-    "provider_configuration/protection.py",
     "provider_configuration/groq_acceptance.py",
     "provider_configuration/groq_capacity.py",
-    "provider_configuration/groq_repository.py",
-    "model_providers/groq_rate_limits.py",
     "models/groq_acceptance.py",
-    "models/groq_capacity.py",
-    "provider_configuration/service.py",
-    "provider_configuration/standing.py",
     "provider_configuration/native_qualification.py",
     "provider_configuration/router.py",
     "provider_configuration/provisioning.py",
-    "provider_configuration/metadata.py",
-    "models/provider_configuration.py",
-    "development_agent/dispatch.py",
     "development_agent/repository.py",
     "development_agent/request.py",
     "development_agent/context.py",
@@ -75,15 +61,7 @@ POLICY_SOURCE_PATHS = (
     "models/development_capacity.py",
     "development_agent/provider.py",
     "development_agent/proposals.py",
-    "development_agent/execution.py",
-    "development_agent/native_queue.py",
-    "development_agent/standing_worker.py",
-    "development_agent/standing_start.py",
-    "repositories/task_leases.py",
-    "development_agent/native_validation.py",
     "models/development_native.py",
-    "development_agent/config.py",
-    "development_agent/hosted.py",
     "development_agent/review.py",
     "development_agent/baselines.py",
     "development_agent/baseline_repository.py",
@@ -107,7 +85,6 @@ POLICY_SOURCE_PATHS = (
     "source_mutation/artifacts.py",
     "source_mutation/driver.py",
     "source_mutation/native.py",
-    "models/development_dispatch.py",
     "models/development_agent.py",
     "models/development_validation.py",
     "models/source_change.py",
@@ -122,35 +99,12 @@ POLICY_SOURCE_PATHS = (
     "context/assembler.py",
     "context/security.py",
     "context/budget.py",
-    "model_qualification/scheduled_routing.py",
-    "model_providers/contracts.py",
-    "model_providers/policy.py",
-    "model_providers/ollama.py",
-    "model_providers/openai_compatible.py",
-    "model_providers/factory.py",
-    "model_providers/free_capacity.py",
-    "model_providers/free_endpoints.py",
-    "model_providers/security.py",
-    "models/ai_capacity.py",
-    "core/config.py",
-    "model_providers/router.py",
-    "model_providers/registry.py",
-    "model_providers/retry.py",
-    "model_providers/http.py",
-    "model_providers/budget.py",
-    "model_providers/inference_capacity.py",
-    "models/inference_capacity.py",
-    "services/host_resources.py",
-    "models/host_resources.py",
-    "model_providers/tool_calls.py",
     "self_build/change_verifier.py",
     "self_build/applied_source.py",
-    "self_build/commit_service.py",
     "models/git_applied_source.py",
     "models/git_commit_authorization.py",
     "source_edit_planning/service.py",
     "source_edit_planning/projection.py",
-    "source_mutation/service.py",
     "source_change/planner.py",
     "tool_execution/filesystem.py",
 )
@@ -534,6 +488,7 @@ class DevelopmentDispatchService:
                         self.app, session, actor, row, authority, plan, use=standing_use
                     )
                     self.creation.operator(sponsor, row, session)
+                    guard_commit(session)
                     issuer = RuntimeActorContext(
                         actor_id=DECISION_ISSUER, stable_key=DECISION_ISSUER
                     )
@@ -564,10 +519,12 @@ class DevelopmentDispatchService:
                         )
                     )
                 guard.in_transaction(session)
+                require_active()
             return record
 
         record = self.reader.inspect(actor, workspace_id, authority, selection, finalize=finalize)
         self.repository.leases.repository.refresh_event_cursor()
+        require_active()
         self.acknowledge(actor, authority, workspace_id, record, root=True)
         return record
 
@@ -738,12 +695,14 @@ class DevelopmentDispatchService:
         if self.checkpoint(actor, *values)[0] is None:
             refuse("DEVELOPMENT_CHECKPOINT_REQUIRED")
 
+    def effect_deadline(self, root):
+        deadline = root.admitted_at + timedelta(seconds=root.plan.limits.maximum_seconds)
+        if (deadline - datetime.now(UTC)).total_seconds() < 1:
+            refuse("DEVELOPMENT_BUDGET_EXHAUSTED")
+        return deadline
+
     def remaining_seconds(self, root):
-        remaining = (
-            root.admitted_at
-            + timedelta(seconds=root.plan.limits.maximum_seconds)
-            - datetime.now(UTC)
-        ).total_seconds()
+        remaining = (self.effect_deadline(root) - datetime.now(UTC)).total_seconds()
         if remaining < 1:
             refuse("DEVELOPMENT_BUDGET_EXHAUSTED")
         return min(300, remaining)

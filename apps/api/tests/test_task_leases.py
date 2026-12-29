@@ -473,6 +473,62 @@ def test_exact_task_selector_preserves_eligibility_and_has_one_race_winner(
         assert generic[0].id == other_id
 
 
+@pytest.mark.parametrize("delay", ["writer", "authorization"])
+def test_claim_clock_starts_after_waiting_for_writer_and_guard(tmp_path, monkeypatch, delay):
+    from contextlib import contextmanager
+
+    from app.repositories import task_leases
+
+    app = create_app(database_url=database_url(tmp_path / "delayed-claim.db"))
+    with TestClient(app) as client:
+        prepare_empty_queue(app)
+        task = create_task(client, "Acquire after standing authorization")
+        worker = register_worker(client, "delayed-worker", 15)
+        leases = app.state.task_leases
+        current = datetime.now(UTC)
+        writer = leases._write
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current.astimezone(tz)
+
+        @contextmanager
+        def delayed_writer():
+            nonlocal current
+            with writer() as session:
+                if delay == "writer":
+                    current += timedelta(seconds=20)
+                yield session
+
+        def authorize(session):
+            nonlocal current
+            assert session.in_transaction()
+            current += timedelta(seconds=20)
+
+        with monkeypatch.context() as timing:
+            timing.setattr(task_leases, "datetime", Clock)
+            timing.setattr(leases, "_write", delayed_writer)
+            claimed = leases.acquire_task(
+                worker["id"],
+                task_id=task,
+                commit_guard=authorize if delay == "authorization" else None,
+            )
+            assert claimed
+            with leases.session_factory() as session:
+                row = session.get(TaskLeaseRow, task)
+                attempt = session.scalar(
+                    select(TaskAttemptRow).where(TaskAttemptRow.task_id == task)
+                )
+                assert (
+                    task_leases._utc(row.acquired_at) == task_leases._utc(row.renewed_at) == current
+                )
+                assert task_leases._utc(row.expires_at) == current + timedelta(seconds=15)
+                assert (
+                    task_leases._utc(attempt.started_at) == current and attempt.attempt_number == 1
+                )
+
+
 def test_aged_eligible_work_survives_restart_and_precedes_fresh_priority(
     tmp_path: Path,
 ) -> None:

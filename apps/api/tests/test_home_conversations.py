@@ -635,6 +635,15 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         transport=httpx.ASGITransport(app=home_app),
         headers={"Origin": _ORIGIN},
     ) as web:
+        preview = await web.get("/api/conversations/qualified-route")
+        if fault in {"disabled", "unqualified", "exhausted"}:
+            assert preview.status_code == 503
+        else:
+            assert preview.status_code == 200, preview.text
+            assert preview.json()["data"] == {"provider": "screened", "model": "exact"}
+            assert preview.headers["cache-control"] == "no-store"
+        assert not calls and not state.conversation_service.repository.list()
+        permissions.clear()
         url = "/api/conversations/qualified-turns"
         assert (await web.post(url, json={**body, "conversationId": "private"})).status_code == 422
         assert (await web.post(url, json={**body, "disclosure": "no"})).status_code == 422
@@ -664,6 +673,8 @@ async def test_qualified_chat_requires_operator_even_on_loopback(home_app):
         transport=httpx.ASGITransport(app=home_app),
         headers={"Origin": _ORIGIN},
     ) as web:
+        preview = await web.get("/api/conversations/qualified-route")
+        assert preview.status_code == 403
         response = await web.post(
             "/api/conversations/qualified-turns",
             json={

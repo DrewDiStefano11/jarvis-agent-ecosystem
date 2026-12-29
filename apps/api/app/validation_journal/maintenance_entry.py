@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import Settings
 from app.core.errors import DomainError
-from app.development_agent.native_validation import configure_commit_validation
+from app.development_agent.native_validation import QueuedCommitStateReader
 from app.development_validation.evidence import ReceiptVerifier
 from app.models.development_validation import Contract, Digest
 from app.models.operational_authorization import InstallationTrust
@@ -27,6 +27,7 @@ from app.validation_journal.maintenance_watch import (
     MaintenanceDeploymentPins,
     pinned_maintenance_watch,
 )
+from app.validation_journal.service import ValidationJournalService
 from app.validation_runner.cleanup import private_acl, private_windows_acl
 from app.validation_runner.collector import NativeIntegrityCollector
 from app.validation_runner.guest_channel import _object
@@ -40,6 +41,32 @@ ROOT_ENV = "JARVIS_PROTECTED_ENROLLMENT_ROOT"
 PROFILE_ENV = "JARVIS_PROTECTED_MAINTENANCE_SHA256"
 
 
+class WorkerStartup(Contract):
+    """Public measured inputs supplied only by the protected installer."""
+
+    repository: Path
+    runtime_home: Path
+    coordination_home: Path
+    python_home: Path
+    python_executable: Path
+    node_executable: Path
+    wrapper: Path
+    wrapper_sha256: Digest
+    task_sha256: Digest
+    startup_sha256: Digest
+    environment: dict[str, str] = Field(max_length=16)
+    api_port: int = Field(ge=1, le=65535, strict=True)
+    web_port: int = Field(ge=1, le=65535, strict=True)
+
+
+class WorkerVerificationPins(Contract):
+    """Optional, independent enrollment. No worker-supplied launch parameters."""
+
+    launch_sha256: Digest
+    startup: WorkerStartup
+    start_script_sha256: Digest | None = None
+
+
 class ProtectedRuntimeProfile(Contract):
     database: Path
     database_owner: str = Field(pattern=r"^S-1-5-(?:[0-9]+-){0,14}[0-9]+$")
@@ -50,6 +77,7 @@ class ProtectedRuntimeProfile(Contract):
     collector_id: Identifier
     receipt_key_id: Identifier
     operating_verifier_trust: InstallationTrust | None = None
+    worker_verification: WorkerVerificationPins | None = None
 
 
 class MaintenanceProfile(ProtectedRuntimeProfile):
@@ -131,7 +159,7 @@ def _open_protected_maintenance(claim):
 
 
 @contextmanager
-def open_protected_controller(*, claim=None):
+def open_protected_controller(*, claim=None, verification_only=False):
     """Reopen the installed controller profile without starting an API or worker."""
     with ExitStack() as stack:
         try:
@@ -155,7 +183,9 @@ def open_protected_controller(*, claim=None):
                     refuse()
 
             journal = stack.enter_context(
-                _open_protected_journal(profile, authority_check=require_current)
+                _open_protected_journal(
+                    profile, authority_check=require_current, verification_only=verification_only
+                )
             )
             pins = MaintenanceDeploymentPins(
                 registry_root=root,
@@ -180,7 +210,7 @@ def open_protected_controller(*, claim=None):
 
 
 @contextmanager
-def open_protected_runtime(profile, *, authority_check):
+def open_protected_runtime(profile, *, authority_check, verification_only=False):
     if (
         os.name != "nt"
         or not sys.flags.isolated
@@ -201,7 +231,7 @@ def open_protected_runtime(profile, *, authority_check):
             open_file(database_dir, profile.database.name, os.O_RDONLY, internal=True)
         )
         private_acl(database, profile.database_owner)
-        app = _open_runtime(profile)
+        app = _open_runtime(profile, verification_only=verification_only)
         stack.callback(app.state.engine.dispose)
         trust = profile.operating_verifier_trust
         if trust is not None and trust.standing is not None:
@@ -212,15 +242,26 @@ def open_protected_runtime(profile, *, authority_check):
         yield app
 
 
+def _protected_receipt_verifier(profile):
+    key = WindowsCollectorKey()()
+    if type(key) is not bytes or len(key) != 32 or not any(key):
+        refuse()
+    return ReceiptVerifier({(profile.collector_id, profile.receipt_key_id): key})
+
+
 @contextmanager
-def _open_protected_journal(profile, *, authority_check):
-    with open_protected_runtime(profile, authority_check=authority_check) as app:
-        key = WindowsCollectorKey()()
-        if type(key) is not bytes or len(key) != 32 or not any(key):
-            refuse()
-        journal = configure_commit_validation(
+def _open_protected_journal(profile, *, authority_check, verification_only=False):
+    with open_protected_runtime(
+        profile, authority_check=authority_check, verification_only=verification_only
+    ) as app:
+        # A controller reads the acknowledged queue without installing an executor's
+        # commit consumer. The verification-only process does not need this reader.
+        journal = ValidationJournalService(
             app,
-            receipt_verifier=ReceiptVerifier({(profile.collector_id, profile.receipt_key_id): key}),
+            state_reader=QueuedCommitStateReader(
+                app, controller_guard=None if verification_only else authority_check
+            ),
+            receipt_verifier=_protected_receipt_verifier(profile),
         )
         authority_check()
         yield journal
@@ -296,12 +337,13 @@ def _require_local_path(path):
         refuse()
 
 
-def _open_runtime(profile):
+def _open_runtime(profile, *, verification_only=False):
     from app.main import create_app
 
     policies = {key: value.model_dump() for key, value in profile.repositories.items()}
+    mode = "ro" if verification_only else "rw"
     settings = _ProtectedSettings(
-        JARVIS_DATABASE_URL=f"sqlite:///{profile.database.as_uri()}?mode=rw&uri=true",
+        JARVIS_DATABASE_URL=f"sqlite:///{profile.database.as_uri()}?mode={mode}&uri=true",
         JARVIS_DATA_DIRECTORY=profile.database.parent,
         JARVIS_AUTO_MIGRATE=False,
         JARVIS_SELF_BUILD_ENABLED=True,
@@ -318,4 +360,9 @@ def _open_runtime(profile):
         JARVIS_REMOTE_OPERATOR_TOKEN=token_urlsafe(48),
         JARVIS_REMOTE_ORIGIN="https://localhost",
     )
-    return create_app(delay_ms=0, recover_interrupted_workflow=False, protected_settings=settings)
+    return create_app(
+        delay_ms=0,
+        recover_interrupted_workflow=False,
+        protected_settings=settings,
+        receipt_verification_only=verification_only,
+    )

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as client from '../src/api/client'
 import { Home } from '../src/pages/Home'
 import { useAppStore } from '../src/state/AppStore'
 
@@ -211,6 +212,50 @@ describe('Home Command Interface', () => {
     await waitFor(() => expect(store.chat.send).toHaveBeenCalledWith('Hello, JARVIS.'))
     expect(store.goals.submit).not.toHaveBeenCalled()
     expect(store.action).not.toHaveBeenCalled()
+  })
+
+  it('offers only the exact checked hosted model and requires a separate click for this text', async () => {
+    const store = makeStore()
+    store.runtime = { ...store.runtime, actorId: 'operator' }
+    vi.mocked(useAppStore).mockReturnValue(store)
+    const preview = vi.spyOn(client, 'request').mockResolvedValue({ provider: 'screened', model: 'exact' })
+    try {
+      render(<MemoryRouter><Home /></MemoryRouter>)
+      const composer = screen.getByLabelText('Describe your goal')
+      fireEvent.change(composer, { target: { value: 'Why is the sky blue?' } })
+      const check = () => fireEvent.click(screen.getByRole('button', { name: 'Check hosted option' }))
+      const send = () => screen.findByRole('button', { name: 'Send only this message to screened / exact' })
+      expect(preview).not.toHaveBeenCalled()
+      check()
+      await send()
+      expect(preview).toHaveBeenCalledWith('/api/conversations/qualified-route', {
+        cache: 'no-store', redirect: 'error', headers: { 'X-Jarvis-Actor-Id': 'operator' },
+      })
+      expect(store.chat.send).not.toHaveBeenCalled()
+      expect(screen.getByText(/no history or attachments/i)).toBeInTheDocument()
+      fireEvent.change(composer, { target: { value: 'How do clouds form?' } })
+      expect(screen.queryByRole('button', { name: /send only this message/i })).not.toBeInTheDocument()
+      check()
+      fireEvent.click(await send())
+      await waitFor(() => expect(store.chat.send).toHaveBeenCalledWith('How do clouds form?', {
+        provider: 'screened', model: 'exact', actorId: 'operator',
+      }))
+      expect(store.chat.send).toHaveBeenCalledTimes(1)
+      expect(store.goals.submit).not.toHaveBeenCalled()
+    } finally {
+      preview.mockRestore()
+    }
+  })
+
+  it('keeps workspace questions local and holds hosted selection without a model operator', () => {
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    const composer = screen.getByLabelText('Describe your goal')
+    fireEvent.change(composer, { target: { value: 'What are you working on?' } })
+    expect(screen.queryByRole('button', { name: 'Check hosted option' })).not.toBeInTheDocument()
+    fireEvent.change(composer, { target: { value: 'Why is the sky blue?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Check hosted option' }))
+    expect(screen.getByText(/select a local model operator/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled()
   })
 
   it('shows a saved reply and sends a contextual follow-up to that thread', async () => {

@@ -45,6 +45,56 @@ class NativeCommitJournal:
         refuse(code, status)
 
     def approval(self, actor, row, plan, request, session):
+        snapshot, metadata, _, _ = self._approval(actor, row, plan, request, session)
+        return snapshot, metadata
+
+    def effect_authority(self, actor, row, plan, request, session):
+        """Full proof first, then a transaction-local veto after the last blocking guard."""
+        from app.development_agent.native_queue import effect_window
+        from app.operating_sponsor import recheck_control
+        from app.operational_authorization import DECISION_ISSUER
+
+        self.service.permission(actor, row, session)
+        snapshot, metadata, sponsor, deadline = self._approval(actor, row, plan, request, session)
+        inspector, inspection_end = self.preparation.inspection_approval(
+            actor, row, plan.preparation.plan.inspection_plan, request, session
+        )
+        inspection = session.get(AuditEventRow, request.inspection_approval_id)
+        budget = effect_window(
+            self.service.app, session, actor, row, standing=inspection.actor == DECISION_ISSUER
+        )
+        transaction = session.get_transaction()
+
+        def recheck():
+            if (
+                transaction is None
+                or session.get_transaction() is not transaction
+                or not transaction.is_active
+                or datetime.now(UTC) >= min(deadline, inspection_end)
+            ):
+                self.fail("GIT_COMMIT_EXECUTION_APPROVAL_REQUIRED", 403)
+            # Use only the existing RBAC and lease data in this transaction. No
+            # additional controller exchange can invalidate the checks below.
+            for principal in (actor, sponsor, inspector):
+                self.preparation.workspace.authorize(principal, row.task_id, session, write=True)
+                self.preparation.git.permission(principal, row.task_id, session)
+                self.preparation.permission(principal, row, session)
+            for operator in (sponsor, inspector):
+                recheck_control(self.service.app, session, row.id, operator)
+            self.service.permission(sponsor, row, session)
+            self.service.permission(actor, row, session)
+            now = datetime.now(UTC)
+            self.repository.leases._require_lease(
+                session, row.task_id, request.worker_id, request.lease_token, now
+            )
+            if now >= min(deadline, inspection_end):
+                self.fail("GIT_COMMIT_EXECUTION_APPROVAL_REQUIRED", 403)
+
+            budget()
+
+        return snapshot, metadata, recheck
+
+    def _approval(self, actor, row, plan, request, session):
         from app.self_build.commit_execution import APPROVED, EXECUTION_POLICY_DIGEST
 
         if (
@@ -75,8 +125,10 @@ class NativeCommitJournal:
             if valid and event.event_type == COMMIT_DECISION:
                 if "recovery" in payload or "originalApprovalId" in payload:
                     self.fail("GIT_COMMIT_EXECUTION_APPROVAL_REQUIRED", 403)
-                require_live(self.service, session, event, actor, row, plan, request)
-                return snapshot, metadata
+                operator, deadline = require_live(
+                    self.service, session, event, actor, row, plan, request
+                )
+                return snapshot, metadata, operator, min(expiry, deadline)
             if valid and ("recovery" in payload or "originalApprovalId" in payload):
                 recovery = NativeCommitRecovery.model_validate(payload["recovery"])
                 original = self.intent(session, row.id, request.command_id, row.actor_id)
@@ -123,7 +175,7 @@ class NativeCommitJournal:
         operator = RuntimeActorContext(actor_id=event.actor, stable_key="persisted-operator")
         self.preparation.operator(operator, row, session)
         self.service.permission(operator, row, session)
-        return snapshot, metadata
+        return snapshot, metadata, operator, expiry
 
     @staticmethod
     def recovery_position_matches(recovery, record):
@@ -231,11 +283,7 @@ class NativeCommitJournal:
         row, attempt, *_ = self.preparation.live(
             actor, record.workspace_id, session, request=request
         )
-        self.service.permission(actor, row, session)
-        self.approval(actor, row, record.plan, request, session)
-        self.preparation.inspection_approval(
-            actor, row, record.plan.preparation.plan.inspection_plan, request, session
-        )
+        _, _, recheck = self.effect_authority(actor, row, record.plan, request, session)
         current = self.intent(session, record.workspace_id, record.command_id, row.actor_id)
         if (
             current is None
@@ -243,7 +291,7 @@ class NativeCommitJournal:
             or attempt != record.plan.preparation.plan.proposal.lineage.attempt_id
         ):
             self.fail("GIT_COMMIT_EXECUTION_JOURNAL_INVALID")
-        return row
+        return row, recheck
 
     def acknowledge(self, actor, request, record, fs_guard):
         existing, identifier, integrity, metadata = self.checkpoint(actor, record)
@@ -252,8 +300,9 @@ class NativeCommitJournal:
             run = self.runtime.read_run_authorized(lineage.runtime_run_id, actor)
 
             def commit_guard(session):
-                self.live(actor, record, request, session)
+                _, recheck = self.live(actor, record, request, session)
                 fs_guard(check_authority=False)
+                recheck()
 
             self.runtime.handle_authorized(
                 RecordCheckpointCommand(
@@ -279,7 +328,7 @@ class NativeCommitJournal:
         if self.checkpoint(actor, record)[0] is None:
             self.fail("GIT_COMMIT_EXECUTION_CHECKPOINT_INVALID")
         with self.repository.leases._write() as session:
-            row = self.live(actor, record, request, session)
+            row, recheck = self.live(actor, record, request, session)
             acks = list(
                 session.scalars(
                     select(AuditEventRow)
@@ -313,6 +362,7 @@ class NativeCommitJournal:
             ):
                 self.fail("GIT_COMMIT_EXECUTION_JOURNAL_INVALID")
             fs_guard(check_authority=False)
+            recheck()
         self.repository.leases.repository.refresh_event_cursor()
         return record.model_copy(update={"intent_checkpoint_id": identifier})
 
@@ -320,8 +370,7 @@ class NativeCommitJournal:
         def persist(plan, snapshot, program, fs_guard, git_metadata):
             with self.repository.leases._write() as session:
                 row, *_ = self.preparation.live(actor, workspace_id, session, request=request)
-                self.service.permission(actor, row, session)
-                approved_snapshot, approved_metadata = self.approval(
+                approved_snapshot, approved_metadata, recheck = self.effect_authority(
                     actor, row, plan, request, session
                 )
                 if approved_snapshot != snapshot or approved_metadata != git_metadata:
@@ -369,6 +418,7 @@ class NativeCommitJournal:
                         ),
                     )
                 fs_guard(check_authority=False)
+                recheck()
             self.repository.leases.repository.refresh_event_cursor()
             return self.acknowledge(actor, request, record, fs_guard)
 
@@ -545,11 +595,7 @@ class NativeCommitJournal:
                 row, attempt, *_ = self.preparation.live(
                     actor, expected.workspace_id, session, request=request
                 )
-                self.service.permission(actor, row, session)
-                self.approval(actor, row, expected.plan, request, session)
-                self.preparation.inspection_approval(
-                    actor, row, expected.plan.preparation.plan.inspection_plan, request, session
-                )
+                _, _, recheck = self.effect_authority(actor, row, expected.plan, request, session)
                 original = self.intent(
                     session, expected.workspace_id, expected.command_id, row.actor_id
                 )
@@ -576,6 +622,7 @@ class NativeCommitJournal:
                 except (TypeError, ValueError):
                     self.fail("GIT_COMMIT_EXECUTION_PROGRESS_INVALID")
                 fs_guard(check_authority=False)
+                recheck()
                 self.preparation.git.event(
                     session,
                     row,
@@ -588,6 +635,7 @@ class NativeCommitJournal:
                     ),
                 )
                 fs_guard(check_authority=False)
+                recheck()
             self.repository.leases.repository.refresh_event_cursor()
             return following
         except SQLAlchemyError:

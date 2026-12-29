@@ -3,7 +3,7 @@ import type { Task } from '../types/contracts'
 export function workspaceQuestion(input: string) {
   const query = input.trim().toLowerCase().replaceAll('’', "'").replace(/[?.!]+$/, '').replace(/\s+/g, ' ')
   if (/^(what needs (my )?(approval|attention)|what('s| is) (pending|awaiting) (my )?approval|show (me )?(my )?pending approvals)$/.test(query)) return 'approvals'
-  if (/^(what('s| is) (running|in progress|active)|show (me )?(my )?(active|running) tasks|which tasks are (running|active|in progress))( right now)?$/.test(query)) return 'active'
+  if (/^(what are you (working on|doing)|what('s| is) (running|in progress|active)|show (me )?(my )?(active|running) tasks|which tasks are (running|active|in progress))( right now)?$/.test(query)) return 'active'
   if (/^(what('s| is) (queued|in the queue)|show (me )?(my )?queued tasks|which tasks are queued)$/.test(query)) return 'queued'
   if (/^(what('s| is) blocked|show (me )?(my )?blocked tasks|which tasks are blocked)$/.test(query)) return 'blocked'
   if (/^(what failed|show (me )?failed tasks|which tasks failed)$/.test(query)) return 'failed'

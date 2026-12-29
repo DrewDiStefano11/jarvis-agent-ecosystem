@@ -7,6 +7,7 @@ from app.models.conversation import (
     ConversationId,
     ConversationSummary,
     ConversationView,
+    QualifiedConversationRoute,
     QualifiedConversationTurn,
     SendConversationTurn,
 )
@@ -32,6 +33,14 @@ router = APIRouter(
 @router.get("", response_model=TypedApiResponse[list[ConversationSummary]])
 def list_conversations(request: Request):
     return TypedApiResponse(data=request.app.state.conversation_service.repository.list())
+
+
+@router.get("/qualified-route", response_model=TypedApiResponse[QualifiedConversationRoute])
+def qualified_route(request: Request, actor: Annotated[object, Depends(configuration_actor)]):
+    """Read only the current choice. Never transmit text or reserve model capacity."""
+    from app.conversation.qualified import available_route
+
+    return TypedApiResponse(data=available_route(request.app.state, actor))
 
 
 @router.get("/{identifier}", response_model=TypedApiResponse[ConversationView])

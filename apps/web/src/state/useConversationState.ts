@@ -13,12 +13,34 @@ export interface Conversation extends ConversationSummary {
   turns: { id: string; text: string; reply: string; model: string; observedAt: string }[]
 }
 
+export interface HostedChoice {
+  actorId: string
+  provider: string
+  model: string
+}
+
+function hostedError(caught: unknown) {
+  if (caught instanceof ApiError) {
+    switch (caught.code) {
+      case 'CHAT_LOCAL_REQUIRED': return 'This message must stay local. No hosted request was sent.'
+      case 'CHAT_BUSY': return 'The hosted request is still pending. Check saved conversations before trying again.'
+      case 'CHAT_INTERRUPTED': return 'The attempt was interrupted. Check its outcome before making a new request.'
+      case 'CHAT_QUALIFIED_UNAVAILABLE': return 'The approved hosted model is unavailable. No fallback was used.'
+      case 'MODEL_CONFIGURATION_PERMISSION_DENIED': return 'The selected operator cannot use hosted chat.'
+      case 'CHAT_INVALID_REPLY': return 'The hosted reply could not be verified. No fallback was used.'
+    }
+  }
+  return 'Hosted delivery is unconfirmed. Check saved conversations. No automatic retry or fallback was used.'
+}
+
 type Submission = { requestId: string; conversationId?: string; expectedTurns: number; text: string }
 
 export function useConversationState() {
   const [items, setItems] = useState<ConversationSummary[]>([])
   const [selected, setSelected] = useState<Conversation | null>(null)
   const [busy, setBusy] = useState(false)
+  const [sendingHosted, setSendingHosted] = useState(false)
+  const hostedRetry = useRef<(HostedChoice & { text: string; requestId: string }) | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [historyError, setHistoryError] = useState('')
@@ -63,22 +85,38 @@ export function useConversationState() {
     setError('')
   }, [])
 
-  async function send(text: string) {
-    if (inFlight.current || loading) return false
+  async function send(text: string, hosted?: HostedChoice) {
+    if (inFlight.current || loading || (hosted && (selected || !hosted.actorId))) return false
     const ticket = generation.current
-    const conversationId = selected?.id
-    const expectedTurns = selected?.completedTurns ?? 0
-    const previous = retry.current
-    const submission = previous?.text === text && previous.conversationId === conversationId
-      && previous.expectedTurns === expectedTurns
-      ? previous
-      : { requestId: crypto.randomUUID(), conversationId, expectedTurns, text }
-    retry.current = submission
     inFlight.current = true
     setBusy(true)
+    setSendingHosted(Boolean(hosted))
     setError('')
     try {
-      const thread = await post<Conversation>('/api/conversations/turns', submission)
+      let thread: Conversation
+      if (hosted) {
+        const { actorId, provider, model } = hosted
+        const previous = hostedRetry.current
+        const requestId = previous && previous.text === text && previous.actorId === actorId
+          && previous.provider === provider && previous.model === model
+          ? previous.requestId : crypto.randomUUID()
+        hostedRetry.current = { requestId, actorId, provider, model, text }
+        thread = await request<Conversation>('/api/conversations/qualified-turns', {
+          method: 'POST', redirect: 'error', cache: 'no-store',
+          headers: { 'X-Jarvis-Actor-Id': actorId },
+          body: JSON.stringify({ requestId, provider, model, text, disclosure: 'share-this-message-only' }),
+        })
+        hostedRetry.current = null
+      } else {
+        const conversationId = selected?.id
+        const expectedTurns = selected?.completedTurns ?? 0
+        const previous = retry.current
+        const submission = previous?.text === text && previous.conversationId === conversationId
+          && previous.expectedTurns === expectedTurns
+          ? previous : { requestId: crypto.randomUUID(), conversationId, expectedTurns, text }
+        retry.current = submission
+        thread = await post<Conversation>('/api/conversations/turns', submission)
+      }
       historyGeneration.current++
       setItems(rows => [thread, ...rows.filter(row => row.id !== thread.id)].slice(0, 50))
       if (ticket === generation.current) {
@@ -89,15 +127,21 @@ export function useConversationState() {
       return false
     } catch (caught) {
       if (ticket === generation.current) {
+        if (hosted) {
+          if (caught instanceof ApiError && caught.code === 'CHAT_INTERRUPTED') hostedRetry.current = null
+          setError(hostedError(caught))
+          return false
+        }
         if (caught instanceof ApiError && caught.code !== 'CHAT_BUSY') retry.current = null
         setError(caught instanceof ApiError ? caught.message : 'Could not reach Jarvis. Check the local API and send the same message to retry.')
       }
       return false
     } finally {
       inFlight.current = false
+      setSendingHosted(false)
       setBusy(false)
     }
   }
 
-  return { items, selected, busy, loading, error, historyError, refresh, open, clear, send }
+  return { items, selected, busy, sendingHosted, loading, error, historyError, refresh, open, clear, send }
 }

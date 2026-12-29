@@ -14,7 +14,7 @@ from app.model_providers.contracts import (
     ModelMessage,
 )
 from app.model_providers.security import redact_secrets
-from app.models.conversation import SendConversationTurn
+from app.models.conversation import QualifiedConversationRoute, SendConversationTurn
 
 _PROMPT = (
     "Answer this single message briefly as a text assistant. You have no tools, "
@@ -40,10 +40,11 @@ def _unavailable():
     raise DomainError("CHAT_QUALIFIED_UNAVAILABLE", "The approved chat route is unavailable.", 503)
 
 
-def _authorize(state, actor, turn):
+def _authorize(state, actor, name):
     settings = state.settings
     if (
-        settings.home_qualified_chat_provider != turn.provider
+        not name
+        or settings.home_qualified_chat_provider != name
         or not settings.verified_cloud_execution_allowed
         or state.model_router.capacity is None
     ):
@@ -53,25 +54,42 @@ def _authorize(state, actor, turn):
         state.provider_configuration_service.authorize(actor, session)
 
 
-def _provider(state, actor, turn):
-    _authorize(state, actor, turn)
+def _approved(state, actor, name, model=None):
+    _authorize(state, actor, name)
     # Require the full planning screen including trust-boundary and JSON checks.
     # The chat opt-in is independent of the existing planning permission.
-    provider = state.standing_routes.role_route(turn.provider, "planning")
+    provider = state.standing_routes.role_route(name, "planning")
     if (
         provider is None
         or provider.is_local
         or provider.execution_mode != "free_only"
-        or provider.name != turn.provider
-        or provider.default_model != turn.model
+        or provider.name != name
+        or not provider.default_model
+        or (model is not None and provider.default_model != model)
         or ModelCapability.CHAT not in provider.capabilities
-        or not provider.free_eligible(turn.model)
+        or not provider.free_eligible(provider.default_model)
     ):
         _unavailable()
+    return provider
+
+
+def available_route(state, actor):
+    provider = _approved(state, actor, state.settings.home_qualified_chat_provider)
+    label = f"hosted://{provider.name}/{provider.default_model}"
+    if len(label) > 200 or not _safe(label):
+        _unavailable()
+    try:
+        return QualifiedConversationRoute(provider=provider.name, model=provider.default_model)
+    except ValueError:
+        _unavailable()
+
+
+def _provider(state, actor, turn):
+    provider = _approved(state, actor, turn.provider, turn.model)
     current = provider.configuration_guard
 
     def live():
-        _authorize(state, actor, turn)
+        _authorize(state, actor, turn.provider)
         return current()
 
     # StandingRoutes constructs a new adapter for this one invocation.
@@ -80,7 +98,7 @@ def _provider(state, actor, turn):
 
 
 async def send(state, actor, turn):
-    await asyncio.to_thread(_authorize, state, actor, turn)
+    await asyncio.to_thread(_authorize, state, actor, turn.provider)
     label = f"hosted://{turn.provider}/{turn.model}"
     if (
         len(label) > 200
@@ -139,7 +157,7 @@ async def send(state, actor, turn):
     try:
         async with asyncio.timeout(60):
             reply = await state.model_router.capacity.run(generate, timeout_seconds=45)
-        await asyncio.to_thread(_authorize, state, actor, turn)
+        await asyncio.to_thread(_authorize, state, actor, turn.provider)
     except (Exception, asyncio.CancelledError) as error:
         await asyncio.to_thread(repo.finish, key, view.id)
         if isinstance(error, (DomainError, asyncio.CancelledError)):

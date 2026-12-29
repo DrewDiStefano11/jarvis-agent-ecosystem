@@ -4,6 +4,8 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { projectGroups, suggestProject } from '../state/projects'
 import type { HomeMotionLevel } from '../state/homePreferences'
 import { isActionableGoal, isExplicitDraft, needsClarification, parseSteeringCommand, workspaceQuestion, type SteeringAction } from '../state/workspaceQuestions'
+import { HostedChatChoice } from './HostedChatChoice'
+import type { HostedChoice } from '../state/useConversationState'
 import { WorkspaceAnswer } from './WorkspaceAnswer'
 import { NavIcon } from './NavIcon'
 import { HomeHorizonBackdrop, IntelligenceCore, type IntelligenceState } from './IntelligenceCore'
@@ -93,7 +95,7 @@ export function GoalComposer({
   onAnsweredChange,
   externalQuery = null,
 }: Props) {
-  const { goals, chat, tasks, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
+  const { goals, chat, runtime, tasks, system, connection, error, resyncRequired, demoPulse, refresh: refreshState } = useAppStore()
   const { refresh: refreshPlanning } = goals.planning
   useEffect(() => { void refreshPlanning() }, [refreshPlanning])
 
@@ -230,6 +232,17 @@ export function GoalComposer({
     }
   }
 
+  async function sendChat(hosted?: HostedChoice) {
+    if (!conversation || !text.trim() || chat.busy || chat.loading) return
+    setReply({ text: '', projectId: '', goalId: goals.selected?.id, extId: externalQuery?.id })
+    const sent = hosted ? await chat.send(text.trim(), hosted) : await chat.send(text.trim())
+    if (sent) {
+      setDraft('')
+      onTypingStateChange?.(false)
+      goals.newConversation()
+    }
+  }
+
   const submit = async () => {
     if (steeringCmd && onSteerTask) {
       onBusyStateChange?.(true)
@@ -251,12 +264,7 @@ export function GoalComposer({
       return
     }
     if (conversation) {
-      setReply({ text: '', projectId: '', goalId: goals.selected?.id, extId: externalQuery?.id })
-      if (await chat.send(text.trim())) {
-        setDraft('')
-        onTypingStateChange?.(false)
-        goals.newConversation()
-      }
+      await sendChat()
       return
     }
     if (clarify) { document.getElementById('request-mode')?.focus(); return }
@@ -353,7 +361,7 @@ export function GoalComposer({
         </div>
       )}
 
-      {!close && chat?.busy && <p role="status" className="draft-policy">Jarvis is preparing a local reply…</p>}
+      {!close && chat?.busy && <p role="status" className="draft-policy">{chat.sendingHosted ? 'Waiting for the hosted reply…' : 'Jarvis is preparing a local reply…'}</p>}
       {!close && chat?.error && <p role="alert" className="draft-policy">{chat.error}</p>}
       <form id="goal-form" className="goal-composer" onSubmit={event => { event.preventDefault(); void submit() }}>
         {parentId && (
@@ -523,6 +531,15 @@ export function GoalComposer({
                             ? `Draft only · Planning is limited to ${policy?.projectId}`
                             : 'Save goal as a draft · No execution'}
         </span>
+        {conversation && text.trim() && !chat.selected && !chat.loading && !chat.busy
+          && !goals.selected && !goals.busy && !scope && !system?.emergencyStop && (
+          <HostedChatChoice
+            key={runtime?.actorId}
+            message={text}
+            actorId={runtime?.actorId}
+            send={sendChat}
+          />
+        )}
         {suggestion && !import.meta.env?.VITE_SHOWCASE && (
           <button className="link-button" onClick={() => setProject(suggestion)}>Use project {suggestion}</button>
         )}

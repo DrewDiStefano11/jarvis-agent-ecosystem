@@ -19,13 +19,18 @@ class SendConversationTurn(BaseModel):
     text: MessageText
 
 
-class QualifiedConversationTurn(BaseModel):
-    """Explicit, isolated text disclosure. Cannot select a thread or supply history."""
+class QualifiedConversationRoute(BaseModel):
+    """The only fields the local operator needs before opting in."""
 
     model_config = ConfigDict(extra="forbid")
-    requestId: UUID
     provider: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,120}$")
     model: str = Field(pattern=r"^[@a-zA-Z0-9_.:/+-]{1,200}$")
+
+
+class QualifiedConversationTurn(QualifiedConversationRoute):
+    """Explicit, isolated text disclosure. Cannot select a thread or supply history."""
+
+    requestId: UUID
     disclosure: Literal["share-this-message-only"]
     text: MessageText
 

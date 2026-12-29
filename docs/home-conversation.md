@@ -3,8 +3,17 @@
 ## Optional qualified text request
 
 Automatic Home chat remains local. A local model operator may separately
-enable one-message text requests through the API. The dashboard has no cloud
-selector. A chat opt-in never authorizes task execution or a fallback.
+enable one-message requests with the exact verified free model. A chat
+opt-in never authorizes task execution or a fallback.
+
+In a new Home conversation, type a general question and choose **Check hosted
+option**. The operator-only local query reads the currently qualified route
+without sending your text or reserving capacity. Inspect the displayed
+provider and model. **Send only this message** shares the current text and
+the fixed chat instruction with that provider. Leave out sensitive data.
+The ordinary send button and Enter stay local. A hosted answer starts a
+separate saved thread. Subsequent messages use the local route. Availability
+can change between the check and sending. No automatic fallback occurs.
 
 1. Leave `JARVIS_HOME_QUALIFIED_CHAT_PROVIDER` empty unless a specific provider
    has been approved for user-supplied chat text. Follow [provider enrollment](provider-configuration.md)
