@@ -1086,6 +1086,7 @@
 .lib-receipt-meta span {
   font-size: 0.69rem;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .lib-receipt-actions {
   display: flex;
@@ -1101,7 +1102,7 @@
 
 @media (max-width: 1120px) {
   .library-workspace { height: auto; max-height: none; overflow: visible; }
-  .lib-command-bar { flex-wrap: wrap; }
+  .lib-command-bar, .lib-bar-left, .lib-pill-strip, .lib-bar-controls { flex-wrap: wrap; }
   .lib-workspace-grid { grid-template-columns: minmax(0, 1fr); }
   .lib-receipt-dock { padding-bottom: 14px; }
 }

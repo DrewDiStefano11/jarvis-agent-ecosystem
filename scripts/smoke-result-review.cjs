@@ -38,6 +38,7 @@ const assert = (value, message) => { if (!value) throw new Error(message) }
       const card = page.getByRole('article', { name: 'Review ' + task.title, exact: true })
       await card.waitFor()
       assert(await card.locator('.result-recommendations li').count() === 5, 'Full five recommendations were not rendered')
+      await card.getByText(/^Full analysis, risks & assumptions/).click()
       await card.getByText('No project schedules or field documents were supplied.', { exact: true }).waitFor()
       await card.getByLabel('Review note', { exact: true }).fill('Reviewed all five recommendations, assumptions and missing evidence.')
       if (name === 'Accept') {
