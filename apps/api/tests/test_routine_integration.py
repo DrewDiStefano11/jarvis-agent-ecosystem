@@ -2682,6 +2682,7 @@ def test_production_proof_requires_owner_signature_and_github_time(unattended, r
         "revoked_after_read",
         "withdrawn_during_ready",
         "withdrawn_during_merge",
+        "withdrawn_during_final_proof",
         "canary_only",
         "ruleset_updated",
     ],
@@ -2746,6 +2747,7 @@ def test_omitted_production_parameters_reach_strict_only_with_live_proof(
         "revoked_after_read",
         "withdrawn_during_ready",
         "withdrawn_during_merge",
+        "withdrawn_during_final_proof",
     }:
         from app import routine_merge_authority as authority
 
@@ -2784,7 +2786,11 @@ def test_omitted_production_parameters_reach_strict_only_with_live_proof(
             owner_key=owner_hex,
             owner_acceptance_revoked=lambda _: withdrawn,
         )
-        if fault in {"withdrawn_during_ready", "withdrawn_during_merge"}:
+        if fault in {
+            "withdrawn_during_ready",
+            "withdrawn_during_merge",
+            "withdrawn_during_final_proof",
+        }:
             from app.routine_integration import readiness_identity
 
             initial = list(repo.events)
@@ -2792,9 +2798,29 @@ def test_omitted_production_parameters_reach_strict_only_with_live_proof(
             if ready:
                 repo.pr.update(draft=True, mergeable_state="draft")
 
+            armed = False
+
             def final_native_read():
-                nonlocal withdrawn
-                withdrawn = True
+                nonlocal withdrawn, armed
+                if fault == "withdrawn_during_final_proof":
+                    armed = True
+                else:
+                    withdrawn = True
+
+            if fault == "withdrawn_during_final_proof":
+                from app.github_publication.reviewer_app import VerifiedReviewProof
+
+                current = VerifiedReviewProof.current
+
+                def read(proof):
+                    nonlocal withdrawn
+                    valid = current(proof)
+                    if armed:
+                        assert valid
+                        withdrawn = True
+                    return valid
+
+                monkeypatch.setattr(VerifiedReviewProof, "current", read)
 
             def claim(phase, evidence, *, before_send=False, **kwargs):
                 if before_send:
@@ -3860,6 +3886,13 @@ def test_governance_rejects_review_expiring_during_check_pagination(repo, monkey
         "issuer_validation",
         "issuer_isolation",
         "issuer_stop",
+        "proof_isolation",
+        "proof_stop",
+        "proof_authority",
+        "proof_issuer",
+        "handoff_issuer",
+        "handoff_proof",
+        "handoff_replacement",
         "branch",
         "reviewer",
     ],
@@ -3970,7 +4003,55 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
             201, json={**json.loads(request.content), "id": 123, "app": {"id": 210}}
         )
 
+    issuer_checks = 0
+    crossed = False
+    if fault.startswith("handoff_"):
+        handoff = p.host._handoff
+
+        def late_handoff(*args):
+            nonlocal crossed
+            handoff(*args)
+            if not crossed and issuer_checks >= 3:
+                crossed = True
+                if fault == "handoff_proof":
+                    app.proof_path.unlink()
+                elif fault == "handoff_replacement":
+                    replacement = app.proof_path.with_suffix(".replacement")
+                    replacement.write_bytes(app.proof_path.read_bytes())
+                    replacement.replace(app.proof_path)
+
+        monkeypatch.setattr(p.host, "_handoff", late_handoff)
+    if fault.startswith("proof_"):
+        from app.github_publication.reviewer_app import VerifiedReviewProof
+
+        current = VerifiedReviewProof.current
+
+        def last_proof(proof):
+            nonlocal crossed
+            valid = current(proof)
+            if issuer_checks >= 2 and not crossed:
+                assert valid
+                crossed = True
+                if fault == "proof_isolation":
+                    p.host.service.validation.boundary_guard = lambda: False
+                if fault == "proof_stop":
+                    monkeypatch.setattr(p.integration, "admission_closed", lambda session: True)
+                if fault == "proof_authority":
+
+                    def deny(*args):
+                        raise DomainError("REVOKED", "Withdrawn.", 409)
+
+                    p.host.authorized = deny
+            return valid
+
+        monkeypatch.setattr(VerifiedReviewProof, "current", last_proof)
+
     def delayed_guard():
+        nonlocal issuer_checks
+        if len(attempts) == 2:
+            issuer_checks += 1
+        if crossed and fault in {"proof_issuer", "handoff_issuer"}:
+            raise DomainError("ISSUER_WITHDRAWN", "Withdrawn.", 403)
         if altered and fault == "issuer_cancel":
             p.cancel()
         if altered and fault == "issuer_validation":
@@ -3999,6 +4080,8 @@ def test_governance_check_rechecks_native_authority_in_second_preparation(
             assert not sent
         if fault == "withdrawal_at_handoff":
             assert withdrawn
+        if fault.startswith(("proof_", "handoff_")):
+            assert crossed
         if fault == "issuer":
             assert len(attempts) == 1
         else:
@@ -4221,6 +4304,16 @@ def test_conflicting_check_sources_across_effective_rules_are_refused(repo, cont
 @pytest.mark.parametrize("kind", ["owner", "canary_governance", "canary_review"])
 @pytest.mark.parametrize("withdrawn", [False, True, None])
 def test_owner_authority_after_final_issuer_lookup(repo, kind, withdrawn):
+    _check_owner_after_issuer(repo, kind, withdrawn)
+
+
+@pytest.mark.parametrize("kind", ["canary_governance", "canary_review"])
+@pytest.mark.parametrize("withdrawal", ["owner", "issuer"])
+def test_final_canary_proof_read_cannot_miss_withdrawal(repo, kind, monkeypatch, withdrawal):
+    _check_owner_after_issuer(repo, kind, True, late=monkeypatch, issuer=withdrawal == "issuer")
+
+
+def _check_owner_after_issuer(repo, kind, withdrawn, *, late=None, issuer=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from app.routine_integration import prepare_owner_check
@@ -4265,12 +4358,27 @@ def test_owner_authority_after_final_issuer_lookup(repo, kind, withdrawn):
         )
 
     decisions, sent, lookups = [], [], []
-    after_wait = False
+    after_wait = armed = crossed = False
+    final_issuer_checks = 0
+    if late is not None:
+        from app.github_publication.reviewer_app import VerifiedReviewProof
+
+        current = VerifiedReviewProof.current
+
+        def delayed(proof):
+            nonlocal crossed
+            valid = current(proof)
+            if armed:
+                assert valid
+                crossed = True
+            return valid
+
+        late.setattr(VerifiedReviewProof, "current", delayed)
 
     def revoked(identity):
         assert identity == binding
         lookups.append(after_wait)
-        return withdrawn if after_wait else False
+        return withdrawn if not issuer and after_wait and (late is None or crossed) else False
 
     def prepare():
         if kind == "owner":
@@ -4285,12 +4393,25 @@ def test_owner_authority_after_final_issuer_lookup(repo, kind, withdrawn):
             result = prepare_canary_independent_review_check(
                 repo, scope, 12, approval, key, revoked=revoked
             )
+        if late is not None and not decisions:
+            # Delay only the original receipt read after final preparation.
+            recheck = result.recheck
+
+            def final_read():
+                nonlocal armed
+                armed = final_issuer_checks >= 2
+                recheck()
+
+            result = replace(result, recheck=final_read)
         decisions.append(result)
         return result
 
     def guard():
-        nonlocal after_wait
+        nonlocal after_wait, final_issuer_checks
+        if issuer and crossed:
+            raise DomainError("ISSUER_WITHDRAWN", "Withdrawn.", 403)
         if len(decisions) == 2:
+            final_issuer_checks += 1
             after_wait = True
 
     is_review = kind == "canary_review"
@@ -4320,6 +4441,7 @@ def test_owner_authority_after_final_issuer_lookup(repo, kind, withdrawn):
                 publish(prepare, producer)
             assert not sent
         assert after_wait and lookups[-1] is True
+        assert late is None or crossed
     finally:
         client.close()
 
@@ -4812,6 +4934,10 @@ def test_withdrawn_local_proof_after_final_writer_wait_prevents_put(unattended, 
     [
         ("rules", "ROUTINE_DESTINATION_UNVERIFIED"),
         ("validation", "ROUTINE_VALIDATION_EXPIRED"),
+        ("isolation", "ROUTINE_VALIDATION_CHANGED"),
+        ("closed", "ROUTINE_MAINTENANCE_ACTIVE"),
+        ("hosted", "GITHUB_HOSTED_CI_COST_UNVERIFIED"),
+        ("withdrawn", "REVOKED"),
     ],
 )
 def test_final_proof_read_cannot_outlive_pinned_deadlines(
@@ -4845,9 +4971,23 @@ def test_final_proof_read_cannot_outlive_pinned_deadlines(
                         timedelta(seconds=62) if expired == "rules" else timedelta(hours=2)
                     )
 
-            # Only the pinned deadline crosses. The approval and proof stay
-            # byte-identical and the independent review clock is still fresh.
-            if expired == "rules":
+            # Only a single live veto or deadline changes. The proof itself
+            # remains byte-identical and the independent review clock fresh.
+            if expired == "isolation":
+                host.service.validation.boundary_guard = lambda: False
+            elif expired == "closed":
+                monkeypatch.setattr(
+                    unattended.integration, "admission_closed", lambda session: True
+                )
+            elif expired == "hosted":
+                host.service.hosted_ci_guard = lambda: False
+            elif expired == "withdrawn":
+
+                def deny(*args):
+                    raise DomainError("REVOKED", "Withdrawn.", 409)
+
+                host.authorized = deny
+            elif expired == "rules":
                 monkeypatch.setattr(routine_merge_authority, "datetime", Later)
             else:
                 monkeypatch.setattr(routine_integration, "datetime", Later)

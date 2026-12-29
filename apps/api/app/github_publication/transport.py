@@ -405,8 +405,18 @@ class GitHubReader:
             require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             final = decision(original=payload)
             require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
-            # Neither decision may expire while reading the other
-            # proof. These checks perform no further file or network I/O.
+            # The proof reads can wait after the last issuer or control
+            # lookup. Recheck the exact grant and native stop/isolation
+            # boundaries before the final owner vetoes and clock samples.
+            self._check_issuer(expected_app_id, check_name)
+            require_guard(final.authority, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            require_guard(payload.authority, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            # Native authority can include a database handoff. The final
+            # local enrollment veto must follow both of those waits.
+            self._check_issuer(expected_app_id, check_name)
+            require_guard(final.require_active, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            require_guard(payload.require_active, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            # No further file or network I/O before the final clocks.
             require_guard(final.clocks, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             require_guard(payload.clocks, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             if final.binding != payload.binding or dict(final) != dict(payload):

@@ -40,6 +40,22 @@ _PERMISSION_BY_KEY = select(IdentityPermissionRow).where(
     IdentityPermissionRow.is_enabled,
 )
 
+# The stable key and (kind, action) are each unique. Read both the
+# authoritative action and the active actor in the caller's transaction.
+# A missing actor must not hide an unknown or mismatched definition.
+_RESOURCE_BY_KEY = (
+    _PERMISSION_BY_KEY.add_columns(IdentityAgentRow)
+    .select_from(IdentityPermissionRow)
+    .outerjoin(
+        IdentityAgentRow,
+        and_(
+            IdentityAgentRow.id == bindparam("actor"),
+            IdentityAgentRow.lifecycle_state == "active",
+            IdentityAgentRow.is_enabled,
+        ),
+    )
+)
+
 _PERMISSION_BY_ACTION = select(IdentityPermissionRow).where(
     IdentityPermissionRow.resource_type == bindparam("kind"),
     IdentityPermissionRow.action == bindparam("action"),
@@ -113,6 +129,20 @@ _ACTIVE_TEAMS = (
 )
 
 
+_POLICY_RESOURCE = (
+    ResourceAccessPolicyRow.resource_type == bindparam("kind"),
+    ResourceAccessPolicyRow.resource_id == bindparam("resource"),
+    ResourceAccessPolicyRow.action == bindparam("action"),
+    ResourceAccessPolicyRow.revoked_at.is_(None),
+    ResourceAccessPolicyRow.starts_at <= bindparam("at"),
+    or_(
+        ResourceAccessPolicyRow.expires_at.is_(None),
+        ResourceAccessPolicyRow.expires_at > bindparam("at"),
+    ),
+)
+_ANY_POLICY = select(ResourceAccessPolicyRow.id).where(*_POLICY_RESOURCE).limit(1)
+
+
 def _policy_query(null_ids: tuple[bool, ...]):
     # Only SQL structure is shared. Match the same typed subject pairs,
     # including SQL IS NULL for unscoped rules. Never cache an access decision.
@@ -129,12 +159,7 @@ def _policy_query(null_ids: tuple[bool, ...]):
     return (
         select(row)
         .where(
-            row.resource_type == bindparam("kind"),
-            row.resource_id == bindparam("resource"),
-            row.action == bindparam("action"),
-            row.revoked_at.is_(None),
-            row.starts_at <= bindparam("at"),
-            or_(row.expires_at.is_(None), row.expires_at > bindparam("at")),
+            *_POLICY_RESOURCE,
             subjects,
         )
         .order_by(row.id)
@@ -698,8 +723,6 @@ class IdentityService:
         session=None,
     ) -> AuthorizationDecision:
         t = at or now()
-        grants = []
-        denials = []
         try:
             from contextlib import nullcontext
 
@@ -739,45 +762,7 @@ class IdentityService:
                         reason_code="resource_type_mismatch",
                         **base,
                     )
-                direct_rows = s.scalars(
-                    _DIRECT_GRANTS, {"actor": actor_id, "at": t, "permission": permission.id}
-                )
-                for a in direct_rows:
-                    applicable = (a.resource_type is None or a.resource_type == resource_type) and (
-                        a.resource_id is None or a.resource_id == resource_id
-                    )
-                    if applicable:
-                        (denials if a.effect == "deny" else grants).append(f"direct:{a.id}")
-                role_rows = s.execute(
-                    _ROLE_GRANTS, {"actor": actor_id, "at": t, "permission": permission.id}
-                ).all()
-                for rp, assignment in role_rows:
-                    if not self._role_scope_matches(assignment, resource_type, resource_id):
-                        continue
-                    (denials if rp.effect == "deny" else grants).append(
-                        f"role:{assignment.role_id}"
-                    )
-                if denials:
-                    return AuthorizationDecision(
-                        allowed=False,
-                        matched_grants=grants,
-                        matched_denials=denials,
-                        decisive_rule="explicit_deny",
-                        reason_code="explicit_denial",
-                        **base,
-                    )
-                return AuthorizationDecision(
-                    allowed=bool(grants),
-                    matched_grants=grants,
-                    matched_denials=[],
-                    decisive_rule="grant" if grants else "default_deny",
-                    reason_code="direct_grant"
-                    if grants and grants[0].startswith("direct")
-                    else "role_grant"
-                    if grants
-                    else "no_applicable_grant",
-                    **base,
-                )
+                return self._permission_grants(s, permission.id, t, base)
         except Exception:
             return AuthorizationDecision(
                 allowed=False,
@@ -790,6 +775,48 @@ class IdentityService:
                 decisive_rule="fail_closed",
                 reason_code="evaluation_failed",
             )
+
+    def _permission_grants(self, s, permission_id, t, base):
+        actor_id = base["actor_agent_id"]
+        resource_type, resource_id = base["resource_type"], base["resource_id"]
+        grants, denials = [], []
+        direct_rows = s.scalars(
+            _DIRECT_GRANTS, {"actor": actor_id, "at": t, "permission": permission_id}
+        )
+        for a in direct_rows:
+            applicable = (a.resource_type is None or a.resource_type == resource_type) and (
+                a.resource_id is None or a.resource_id == resource_id
+            )
+            if applicable:
+                (denials if a.effect == "deny" else grants).append(f"direct:{a.id}")
+        role_rows = s.execute(
+            _ROLE_GRANTS, {"actor": actor_id, "at": t, "permission": permission_id}
+        ).all()
+        for rp, assignment in role_rows:
+            if not self._role_scope_matches(assignment, resource_type, resource_id):
+                continue
+            (denials if rp.effect == "deny" else grants).append(f"role:{assignment.role_id}")
+        if denials:
+            return AuthorizationDecision(
+                allowed=False,
+                matched_grants=grants,
+                matched_denials=denials,
+                decisive_rule="explicit_deny",
+                reason_code="explicit_denial",
+                **base,
+            )
+        return AuthorizationDecision(
+            allowed=bool(grants),
+            matched_grants=grants,
+            matched_denials=[],
+            decisive_rule="grant" if grants else "default_deny",
+            reason_code="direct_grant"
+            if grants and grants[0].startswith("direct")
+            else "role_grant"
+            if grants
+            else "no_applicable_grant",
+            **base,
+        )
 
     def add_supervisor(self, data):
         if data.supervisor_agent_id == data.subordinate_agent_id:
@@ -1036,8 +1063,10 @@ class IdentityService:
 
         try:
             with nullcontext(session) if session is not None else self.sessions() as s:
-                permission = s.scalar(_PERMISSION_BY_KEY, {"key": permission_key})
-                if not permission:
+                row = s.execute(
+                    _RESOURCE_BY_KEY, {"key": permission_key, "actor": actor_id}
+                ).one_or_none()
+                if row is None:
                     return AuthorizationDecision(
                         allowed=False,
                         permission_key=permission_key,
@@ -1049,6 +1078,7 @@ class IdentityService:
                         decisive_rule="definition",
                         reason_code="permission_unknown",
                     )
+                permission, actor = row
                 if permission.resource_type != resource_type:
                     return AuthorizationDecision(
                         allowed=False,
@@ -1061,14 +1091,23 @@ class IdentityService:
                         decisive_rule="definition",
                         reason_code="resource_type_mismatch",
                     )
-                action = permission.action
-            return self.check_resource_access(
-                actor_id,
-                resource_type,
-                resource_id,
-                action,
-                **({"session": session} if session is not None else {}),
-            )
+                identity = dict(
+                    permission_key=permission_key,
+                    actor_agent_id=actor_id,
+                    resource_type=resource_type,
+                    resource_id=resource_id,
+                )
+                if actor is None or actor.lifecycle_state != "active" or not actor.is_enabled:
+                    return AuthorizationDecision(
+                        allowed=False,
+                        matched_grants=[],
+                        matched_denials=[],
+                        decisive_rule="actor_state",
+                        reason_code="actor_inactive",
+                        **identity,
+                    )
+                base = self._permission_grants(s, permission.id, now(), identity)
+                return self._apply_resource_policies(s, actor, base, permission.action)
         except Exception:
             return AuthorizationDecision(
                 allowed=False,
@@ -1098,63 +1137,70 @@ class IdentityService:
                 return base
             if not actor or actor.lifecycle_state != "active" or not actor.is_enabled:
                 return base
-            t = now()
-            subject_pairs: set[tuple[str, str | None]] = {("all", None), ("agent", actor_id)}
-            if actor.rank_id:
-                rank = s.get(IdentityRankRow, actor.rank_id)
-                if rank and rank.is_enabled:
-                    subject_pairs.add(("rank", actor.rank_id))
-            active_roles = s.scalars(_ACTIVE_ROLES, {"actor": actor_id, "at": t})
-            subject_pairs.update(
-                ("role", assignment.role_id)
-                for assignment in active_roles
-                if self._role_scope_matches(assignment, resource_type, resource_id)
-            )
-            active_teams = s.scalars(_ACTIVE_TEAMS, {"actor": actor_id, "at": t})
-            subject_pairs.update(("team", team_id) for team_id in active_teams)
-            subjects = sorted(subject_pairs)
-            params = {"kind": resource_type, "resource": resource_id, "action": action, "at": t}
-            for index, (subject_type, subject_id) in enumerate(subjects):
-                params[f"type_{index}"] = subject_type
-                if subject_id is not None:
-                    params[f"id_{index}"] = subject_id
-            shape = tuple(value is None for _, value in subjects)
-            # Large one-off policy sets must not occupy the common shape cache.
-            query = _common_policy_query if len(shape) <= 32 else _policy_query
-            policies = list(s.scalars(query(shape), params))
-            denies = [
-                f"policy:{p.id}"
-                for p in policies
-                if p.effect == "deny" or p.access_state == "blocked"
-            ]
-            allows = [f"policy:{p.id}" for p in policies if p.effect == "allow"]
-            if denies:
-                return AuthorizationDecision(
-                    allowed=False,
-                    permission_key=base.permission_key,
-                    actor_agent_id=actor_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    matched_grants=base.matched_grants + allows,
-                    matched_denials=base.matched_denials + denies,
-                    decisive_rule="resource_deny",
-                    reason_code="resource_denial",
-                )
-            if base.matched_denials:
-                return base
-            if allows:
-                return AuthorizationDecision(
-                    allowed=True,
-                    permission_key=base.permission_key,
-                    actor_agent_id=actor_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    matched_grants=base.matched_grants + allows,
-                    matched_denials=[],
-                    decisive_rule="resource_policy",
-                    reason_code="direct_grant",
-                )
+            return self._apply_resource_policies(s, actor, base, action)
+
+    def _apply_resource_policies(self, s, actor, base, action):
+        actor_id = base.actor_agent_id
+        resource_type, resource_id = base.resource_type, base.resource_id
+        t = now()
+        params = {"kind": resource_type, "resource": resource_id, "action": action, "at": t}
+        # No membership lookup can affect a decision with no active policy
+        # for this exact resource/action. Do not cache even an empty result.
+        if s.scalar(_ANY_POLICY, params) is None:
             return base
+        subject_pairs: set[tuple[str, str | None]] = {("all", None), ("agent", actor_id)}
+        if actor.rank_id:
+            rank = s.get(IdentityRankRow, actor.rank_id)
+            if rank and rank.is_enabled:
+                subject_pairs.add(("rank", actor.rank_id))
+        active_roles = s.scalars(_ACTIVE_ROLES, {"actor": actor_id, "at": t})
+        subject_pairs.update(
+            ("role", assignment.role_id)
+            for assignment in active_roles
+            if self._role_scope_matches(assignment, resource_type, resource_id)
+        )
+        active_teams = s.scalars(_ACTIVE_TEAMS, {"actor": actor_id, "at": t})
+        subject_pairs.update(("team", team_id) for team_id in active_teams)
+        subjects = sorted(subject_pairs)
+        for index, (subject_type, subject_id) in enumerate(subjects):
+            params[f"type_{index}"] = subject_type
+            if subject_id is not None:
+                params[f"id_{index}"] = subject_id
+        shape = tuple(value is None for _, value in subjects)
+        # Large one-off policy sets must not occupy the common shape cache.
+        query = _common_policy_query if len(shape) <= 32 else _policy_query
+        policies = list(s.scalars(query(shape), params))
+        denies = [
+            f"policy:{p.id}" for p in policies if p.effect == "deny" or p.access_state == "blocked"
+        ]
+        allows = [f"policy:{p.id}" for p in policies if p.effect == "allow"]
+        if denies:
+            return AuthorizationDecision(
+                allowed=False,
+                permission_key=base.permission_key,
+                actor_agent_id=actor_id,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                matched_grants=base.matched_grants + allows,
+                matched_denials=base.matched_denials + denies,
+                decisive_rule="resource_deny",
+                reason_code="resource_denial",
+            )
+        if base.matched_denials:
+            return base
+        if allows:
+            return AuthorizationDecision(
+                allowed=True,
+                permission_key=base.permission_key,
+                actor_agent_id=actor_id,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                matched_grants=base.matched_grants + allows,
+                matched_denials=[],
+                decisive_rule="resource_policy",
+                reason_code="direct_grant",
+            )
+        return base
 
     @staticmethod
     def _role_scope_matches(

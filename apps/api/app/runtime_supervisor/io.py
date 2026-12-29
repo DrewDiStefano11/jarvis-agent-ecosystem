@@ -68,9 +68,14 @@ def ensure_supervisor_homes(runtime_home: Path, coordination_home: Path, reposit
 
 
 def verified_runtime_home(path: Path, repository: Path) -> bool:
-    marker = read_json(path / ".jarvis-supervisor-runtime.json")
-    return bool(
-        marker
-        and marker.get("kind") == "jarvis-supervisor-runtime"
-        and marker.get("repository") == str(repository.resolve())
-    )
+    try:
+        marker = read_json(path / ".jarvis-supervisor-runtime.json")
+        return bool(
+            marker
+            and marker.get("kind") == "jarvis-supervisor-runtime"
+            and marker.get("repository") == str(repository.resolve())
+        )
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        # A path resolution error or malformed input (including invalid
+        # UTF-8, excessive nesting or integer limits) grants no ownership.
+        return False

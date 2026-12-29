@@ -24,6 +24,12 @@ it('shows measured host capacity from shared state with admission blockers', () 
   expect(screen.getByText('90.0%')).toBeVisible()
   expect(screen.getByText('1.50 GiB')).toBeVisible()
   expect(screen.getByText('2.00 GiB')).toBeVisible()
+  for (const label of ['Available Memory','Available Storage']) {
+    const gauge = screen.getByText(label).closest('.sys-gauge-card')
+    expect(gauge).toBeTruthy()
+    expect(gauge?.querySelector('[stroke-dasharray]')).toBeNull()
+  }
+  expect(screen.getByText('Outbox Queue Backlog').closest('.sys-meter-row')?.querySelector('.sys-meter-fill')).toBeNull()
   expect(screen.getByText('CPU busy')).toBeVisible()
 })
 
@@ -115,4 +121,99 @@ it('does not invent a development task count when admission measurements are una
   const panel = screen.getByRole('heading', { name: 'Development tasks' }).closest('section')!
   expect(within(panel).getAllByText('Unavailable').length).toBeGreaterThan(0)
   expect(within(panel).queryByText('0 / 1')).not.toBeInTheDocument()
+})
+
+it.each([
+  ['autonomous_worker_unavailable', 'Worker unavailable. No current worker heartbeat.'],
+  ['autonomous_worker_status_unavailable', 'Worker status unavailable. Current run counts could not be read.'],
+  ['free_capacity_unavailable', 'Local execution is degraded. free capacity unavailable'],
+])('explains degraded execution with the native reason %s', (reasonCode, message) => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'degraded', simulator: { state: 'idle' }, autonomousWorker: { enabled: true, status: 'degraded', activeExecutionCount: 0, providerReady: reasonCode !== 'free_capacity_unavailable', reasonCode } },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByText(message)).toBeVisible()
+  if (reasonCode === 'autonomous_worker_status_unavailable') {
+    expect(screen.queryByText(/0 running/i)).not.toBeInTheDocument()
+  }
+  expect(screen.getByText(/Role qualification and current capacity require separate checks/i)).toBeInTheDocument()
+})
+
+it('reports disabled autonomous worker execution in system attention instead of hiding the blocker', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: {
+      status: 'healthy',
+      simulator: { state: 'idle' },
+      autonomousWorker: {
+        enabled: false,
+        status: 'disabled',
+        activeExecutionCount: 0,
+        reasonCode: 'autonomous_worker_disabled',
+      },
+    },
+    connection: 'connected',
+    refresh: vi.fn(),
+    action: vi.fn(),
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  const attention = screen.getByRole('region', { name: 'System attention' })
+  expect(
+    within(attention).getByText(
+      'Autonomous worker execution is disabled (autonomous worker disabled).',
+    ),
+  ).toBeVisible()
+})
+
+it.each([
+  { enabled: false, schemaCurrent: false, databaseHealthy: true, reasonCode: null },
+  { enabled: true, schemaCurrent: true, databaseHealthy: false, reasonCode: 'schema_unavailable' },
+  { enabled: true, schemaCurrent: false, databaseHealthy: true, reasonCode: 'schema_unavailable' },
+])('withholds unmeasured worker data when storage is unavailable ($enabled, $schemaCurrent)', ({ enabled, schemaCurrent, databaseHealthy, reasonCode }) => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: { status: 'degraded', schemaCurrent, databaseHealthy, simulator: { state: 'idle' }, autonomousWorker: { enabled, status: enabled ? 'degraded' : 'disabled', activeExecutionCount: 0, providerReady: false, reasonCode } },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByText(/Current run counts could not be read/)).toBeVisible()
+  expect(screen.queryByText(/0 running/i)).not.toBeInTheDocument()
+  if (!enabled) expect(screen.getByText(/Autonomous worker execution is disabled/)).toBeVisible()
+})
+
+
+it.each([
+  [true, true],
+  [true, false],
+  [false, false],
+])('observation_boundary distinguishes real zeroes from unavailable storage (%s/%s)', (databaseHealthy, schemaCurrent) => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: {
+      databaseHealthy, schemaCurrent, status: 'degraded', simulator: { state: 'idle' },
+      storageBackend: 'sqlite', activeWorkerCount: 0, staleWorkerCount: 0,
+      activeLeaseCount: 0, expiredLeaseCount: 0, outboxPendingCount: 0, outboxExhaustedCount: 0,
+      autonomousWorker: { enabled: false, status: 'disabled', activeExecutionCount: 0 },
+    },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(Boolean(screen.queryAllByText(/0 active .*0 stale/).length)).toBe(databaseHealthy && schemaCurrent)
+  expect(Boolean(screen.queryAllByText(/0 active .*0 expired/).length)).toBe(databaseHealthy && schemaCurrent)
+  expect(Boolean(screen.queryAllByText(/0 pending .*0 exhausted/).length)).toBe(databaseHealthy)
+  expect(Boolean(screen.queryAllByText(/0 queued/).length)).toBe(databaseHealthy)
+  expect(screen.getByText('Active workers').nextElementSibling).toHaveTextContent(databaseHealthy && schemaCurrent ? '0' : 'Unavailable')
+  expect(screen.getByText('Pending outbox').nextElementSibling).toHaveTextContent(databaseHealthy ? '0' : 'Unavailable')
+})
+
+it('observation_boundary keeps hard failures visible independently of a disabled worker', () => {
+  vi.mocked(useAppStore).mockReturnValue({
+    system: {
+      databaseHealthy: true, schemaCurrent: true, status: 'degraded', simulator: { state: 'idle' },
+      autonomousWorker: { enabled: false, status: 'degraded', reasonCode: 'model_result_corrupt', activeExecutionCount: 0 },
+    },
+    connection: 'connected',
+  } as unknown as ReturnType<typeof useAppStore>)
+  render(<MemoryRouter><System /></MemoryRouter>)
+  expect(screen.getByText('Local execution is degraded. model result corrupt')).toBeVisible()
+  expect(screen.getByText('Autonomous worker execution is disabled.')).toBeVisible()
+  expect(screen.queryByText(/disabled \(model result corrupt\)/)).not.toBeInTheDocument()
 })
