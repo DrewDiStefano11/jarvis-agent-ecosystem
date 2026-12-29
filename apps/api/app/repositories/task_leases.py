@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import case, exists, func, select, text, update
+from sqlalchemy import bindparam, case, exists, func, select, text, update
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from app.core.errors import DomainError
@@ -174,10 +174,14 @@ class TaskLeaseRepository:
         instance_id: str,
         lease_seconds: int | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        commit_guard=None,
     ) -> Worker:
         now = datetime.now(UTC)
         duration = lease_seconds or self.default_lease_seconds
         with self._write() as session:
+            if commit_guard is not None:
+                commit_guard(session)
             existing = session.scalar(select(WorkerRow).where(WorkerRow.instance_id == instance_id))
             if existing:
                 if existing.name != name:
@@ -299,8 +303,8 @@ class TaskLeaseRepository:
         commit_guard=None,
     ) -> tuple[Task, TaskLease] | None:
         self.recover_expired_leases()
-        now = datetime.now(UTC)
         with self._write() as session:
+            now = datetime.now(UTC)
             worker = session.get(WorkerRow, worker_id)
             if worker is None:
                 raise DomainError("WORKER_NOT_FOUND", "The worker was not found.", 404)
@@ -346,7 +350,7 @@ class TaskLeaseRepository:
                 .where(
                     GoalPlanningAdmissionRow.task_id == TaskRow.id,
                     (GoalPlanningPolicyRow.enabled.is_(False))
-                    | (GoalPlanningPolicyRow.expires_at <= now)
+                    | (GoalPlanningPolicyRow.expires_at <= bindparam("claim_time", now))
                     | (GoalPlanningPolicyRow.policy_hash != GoalPlanningAdmissionRow.policy_hash),
                 )
             )
@@ -365,7 +369,11 @@ class TaskLeaseRepository:
             else:
                 task_query = task_query.order_by(
                     case(
-                        (TaskRow.created_at <= now - QUEUE_AGING_THRESHOLD, 0),
+                        (
+                            TaskRow.created_at
+                            <= bindparam("aged_before", now - QUEUE_AGING_THRESHOLD),
+                            0,
+                        ),
                         (TaskRow.priority == "urgent", 1),
                         (TaskRow.priority == "high", 2),
                         (TaskRow.priority == "medium", 3),
@@ -380,6 +388,15 @@ class TaskLeaseRepository:
                 return None
             if commit_guard is not None:
                 commit_guard(session)
+                # The guarded task must still be the eligible selection after a
+                # blocking authority check. A new winner needs its own guard.
+                now = datetime.now(UTC)
+                selected = session.scalar(
+                    task_query.with_only_columns(TaskRow.id).limit(1),
+                    {"claim_time": now, "aged_before": now - QUEUE_AGING_THRESHOLD},
+                )
+                if selected != task.id:
+                    return None
             previous = task.status
             attempt_number = (
                 int(
@@ -498,9 +515,8 @@ class TaskLeaseRepository:
         *,
         commit_guard=None,
     ) -> TaskLease:
-        now = datetime.now(UTC)
         with self._write() as session:
-            lease = self._require_lease(session, task_id, worker_id, lease_token, now)
+            self._require_lease(session, task_id, worker_id, lease_token, datetime.now(UTC))
             if commit_guard is not None:
                 commit_guard(session)
             worker = session.get(WorkerRow, worker_id)
@@ -514,6 +530,10 @@ class TaskLeaseRepository:
                         409,
                     )
             duration = lease_seconds or worker.lease_seconds or self.default_lease_seconds
+            # Neither waiting for the writer nor checking the renewal can revive
+            # a lease that has since expired.
+            now = datetime.now(UTC)
+            lease = self._require_lease(session, task_id, worker_id, lease_token, now)
             lease.expires_at = now + timedelta(seconds=duration)
             lease.renewed_at = now
             lease.version += 1

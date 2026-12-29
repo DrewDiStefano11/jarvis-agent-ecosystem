@@ -16,7 +16,9 @@ from app.models.workspace_creation import (
     WorkspaceCreationPlan,
     WorkspaceCreationRecord,
 )
+from app.operating_cancellation import guard_commit, require_active
 from app.operating_development import decision_sponsor
+from app.operating_sponsor import recheck_control
 from app.runtime_supervisor import windows_job
 from app.self_build import (
     atomic_directory,
@@ -127,12 +129,9 @@ class WorkspaceCreationService:
             return self.plan_in_session(actor, workspace_id, inspection_id, session)[1]
 
     def operator(self, actor, row, session):
-        access = getattr(self.app.state, "remote_control_service", None)
-        if access is None:
-            fail("SELF_BUILD_APPROVAL_UNAVAILABLE", "Configure authenticated operator access.")
-        self.git.operator(actor, row, session)
+        operator_id = self.git.operator(actor, row, session)
         self.permission(actor, row, session)
-        if access.access.actor_id != actor.actor_id:
+        if operator_id != actor.actor_id:
             fail("SELF_BUILD_APPROVAL_REQUIRED", "Use the configured authenticated operator.", 403)
 
     def approve(self, actor, request):
@@ -197,7 +196,21 @@ class WorkspaceCreationService:
             fail(
                 "SELF_BUILD_APPROVAL_REQUIRED", "Current exact operator approval is required.", 403
             )
-        self.operator(decision_sponsor(self.app, session, actor, row, event), row, session)
+        sponsor = decision_sponsor(self.app, session, actor, row, event)
+        self.operator(sponsor, row, session)
+        # The installed sponsor challenge may block past an executor permission,
+        # lease or decision deadline. Only local checks follow that challenge.
+        recheck_control(self.app, session, row.id, sponsor)
+        self.workspace.authorize(actor, row.task_id, session, write=True)
+        self.git.permission(actor, row.task_id, session)
+        self.permission(actor, row, session)
+        now = datetime.now(UTC)
+        self.repository.leases._require_lease(
+            session, row.task_id, request.worker_id, request.lease_token, now
+        )
+        if now >= expires:
+            raise DomainError("SELF_BUILD_APPROVAL_REQUIRED", "The exact approval expired.", 403)
+        guard_commit(session)
         return row, plan, run.active_attempt_id
 
     def intent(self, row):
@@ -429,6 +442,7 @@ class WorkspaceCreationService:
                 or record.worker_id != request.worker_id
             ):
                 fail("SELF_BUILD_CREATION_CONFLICT", "Recover the original creation lineage.")
+        require_active()
         return record, nonce, private_digest
 
     def transition(
@@ -483,10 +497,12 @@ class WorkspaceCreationService:
         def authority_check():
             # Short transactions revalidate operator/lease/runtime/stop; none spans Git I/O.
             self.current(actor, workspace_id, request)
+            require_active()
 
         driver = checkout_driver.CheckoutDriver(self.git.tool(), authority_check)
         policy = self.workspace.policies.get(record.plan.workspace.repository_id)
         owner = ownership(record, nonce)
+        authority_check()
         registration = driver.create(policy, record.plan, owner)
         if record.state == "prepared":
             record = self.transition(

@@ -149,11 +149,7 @@ def live(journal, actor, request, expected, session):
     row, attempt, *_ = journal.preparation.live(
         actor, expected.workspace_id, session, request=request
     )
-    journal.service.permission(actor, row, session)
-    journal.approval(actor, row, expected.plan, request, session)
-    journal.preparation.inspection_approval(
-        actor, row, expected.plan.preparation.plan.inspection_plan, request, session
-    )
+    _, _, recheck = journal.effect_authority(actor, row, expected.plan, request, session)
     original = journal.intent(session, expected.workspace_id, expected.command_id, row.actor_id)
     if original is None:
         journal.fail("GIT_COMMIT_EXECUTION_NOT_FOUND", 404)
@@ -164,7 +160,7 @@ def live(journal, actor, request, expected, session):
         or request.command_id != expected.command_id
     ):
         journal.fail("GIT_COMMIT_FINAL_RECORD_CHANGED")
-    return row
+    return row, recheck
 
 
 def acknowledge(journal, actor, request, expected, fs_guard):
@@ -197,7 +193,8 @@ def acknowledge(journal, actor, request, expected, fs_guard):
                     journal.fail("GIT_COMMIT_FINAL_RECORD_CHANGED")
                 # Historical receipt replay is not fresh execution authority.
                 return current
-            live(journal, actor, request, expected, session)
+            _, recheck = live(journal, actor, request, expected, session)
+            recheck()
         fs_guard()
         existing, identifier, integrity, metadata = checkpoint(journal, actor, expected)
         proposal = expected.plan.preparation.plan.proposal
@@ -205,8 +202,9 @@ def acknowledge(journal, actor, request, expected, fs_guard):
             run = journal.runtime.read_run_authorized(proposal.lineage.runtime_run_id, actor)
 
             def commit_guard(session):
-                live(journal, actor, request, expected, session)
+                _, recheck = live(journal, actor, request, expected, session)
                 fs_guard(check_authority=False)
+                recheck()
 
             journal.runtime.handle_authorized(
                 RecordCheckpointCommand(
@@ -232,8 +230,9 @@ def acknowledge(journal, actor, request, expected, fs_guard):
         if checkpoint(journal, actor, expected)[0] is None:
             journal.fail("GIT_COMMIT_FINAL_CHECKPOINT_INVALID")
         with journal.repository.leases._write() as session:
-            row = live(journal, actor, request, expected, session)
+            row, recheck = live(journal, actor, request, expected, session)
             fs_guard(check_authority=False)
+            recheck()
             journal.preparation.git.event(
                 session,
                 row,
@@ -248,6 +247,7 @@ def acknowledge(journal, actor, request, expected, fs_guard):
                 ),
             )
             fs_guard(check_authority=False)
+            recheck()
         journal.repository.leases.repository.refresh_event_cursor()
         return journal.read(actor, expected.workspace_id, expected.command_id)
     except SQLAlchemyError:

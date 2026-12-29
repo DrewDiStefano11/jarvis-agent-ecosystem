@@ -126,8 +126,12 @@ class MaintenanceWatchContext:
         if recover_attachment:
             fence.require_unclaimed_attachment(intent, capsule)
         else:
-            with fence.delivery._started_scope(intent, capsule, preboot=True):
-                pass
+
+            def check():
+                with fence.delivery._started_scope(intent, capsule, preboot=True):
+                    pass
+
+            fence.delivery.with_source(check)
         return fence, intent, capsule
 
     @checked
@@ -229,29 +233,33 @@ class MaintenanceWatchContext:
         # Authenticate the journal's image digest before parsing the ISO. The
         # full live fence runs again after this read, before the peer can arm.
         media_guard()
-        with self.containment.leases._write() as session:
-            current, history = self.containment._acknowledged(
-                actor, request, stop_approval_id, session
-            )
-            delivery._fence(session, intent)
-            attached = delivery._history(session, intent)
-            stop_ready = (
-                history[-1].kind in {"observed", "reconciled"}
-                if settled
-                else len(history) == 1 and history[0].kind == "intent"
-            )
-            attachment_states = {"observed", "reconciled"} if settled or claim else {"intent"}
-            if recover_attachment:
-                attachment_states = {"claimed", "uncertain", "observed", "reconciled"}
-            if (
-                current != plan
-                or not stop_ready
-                or not attached
-                or attached[-1].kind not in attachment_states
-                or delivery._checkpoint(intent, attached[0 if recover_attachment else -1])[0]
-                is None
-            ):
-                refuse()
+
+        def check():
+            with self.containment.leases._write() as session:
+                current, history = self.containment._acknowledged(
+                    actor, request, stop_approval_id, session
+                )
+                delivery._fence(session, intent)
+                attached = delivery._history(session, intent)
+                stop_ready = (
+                    history[-1].kind in {"observed", "reconciled"}
+                    if settled
+                    else len(history) == 1 and history[0].kind == "intent"
+                )
+                attachment_states = {"observed", "reconciled"} if settled or claim else {"intent"}
+                if recover_attachment:
+                    attachment_states = {"claimed", "uncertain", "observed", "reconciled"}
+                if (
+                    current != plan
+                    or not stop_ready
+                    or not attached
+                    or attached[-1].kind not in attachment_states
+                    or delivery._checkpoint(intent, attached[0 if recover_attachment else -1])[0]
+                    is None
+                ):
+                    refuse()
+
+        delivery.with_source(check)
 
         capsule = (
             None
