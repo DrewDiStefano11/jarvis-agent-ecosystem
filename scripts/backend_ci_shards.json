@@ -3,7 +3,6 @@
     "tests/test_routine_changes.py",
     "tests/test_standing_authorization.py",
     "tests/test_grant_contention.py",
-    "tests/test_standing_native.py",
     "tests/test_agent_runtime_attempts.py",
     "tests/test_agent_runtime_contracts.py",
     "tests/test_agent_runtime_state_machine.py",
@@ -27,7 +26,9 @@
     "tests/test_runtime_reliability.py",
     "tests/test_task_leases.py",
     "tests/test_tool_execution_recovery.py",
-    "tests/test_workspace_creation_service.py"
+    "tests/test_workspace_creation_service.py",
+    "tests/test_validation_journal.py",
+    "tests/test_development_agent.py"
   ],
   "autonomy": [
     "tests/test_automatic_installation.py",
@@ -62,7 +63,8 @@
     "tests/test_tool_execution.py",
     "tests/test_git_applied_source.py",
     "tests/test_git_commit_authorization.py",
-    "tests/test_git_commit_runner.py"
+    "tests/test_git_commit_runner.py",
+    "tests/test_standing_native.py"
   ],
   "models": [
     "tests/test_free_ai_capacity.py",
@@ -98,7 +100,6 @@
     "tests/test_remote_control_access.py",
     "tests/test_remote_tls.py",
     "tests/test_tool_filesystem.py",
-    "tests/test_validation_journal.py",
     "tests/test_validation_runner.py",
     "tests/test_guest_channel.py",
     "tests/test_guest_service.py",
@@ -115,8 +116,7 @@
     "tests/test_correction_publication_link.py",
     "tests/test_development_dispatch.py",
     "tests/test_git_commit_execution.py",
-    "tests/test_development_execution.py",
-    "tests/test_development_agent.py"
+    "tests/test_development_execution.py"
   ],
   "system": [
     "tests/test_release_checkout.py",
