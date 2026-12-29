@@ -139,11 +139,19 @@ def summarize(
 ) -> dict[str, Any]:
     """Aggregate bounded reliability counters over a rolling UTC-day window."""
 
+    return summarize_ledger(
+        read_json(reliability_path(runtime_home)) or {}, window_days=window_days, now=now
+    )
+
+
+def summarize_ledger(
+    document: dict[str, Any], *, window_days: int, now: datetime | None = None
+) -> dict[str, Any]:
+    """Aggregate one snapshot. Diagnostic readers tolerate incomplete counters."""
     window_days = max(1, min(int(window_days), 60))
     current = _as_utc(now)
     today = current.date()
     start_day = today - timedelta(days=window_days - 1)
-    document = read_json(reliability_path(runtime_home)) or {}
     raw_days = document.get("days")
     days = raw_days if isinstance(raw_days, dict) else {}
     totals: dict[str, int] = {}

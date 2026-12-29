@@ -476,3 +476,159 @@ def test_reject_invalid_campaign_start(tmp_path, value):
             ]
         )
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "missing",
+        "directory",
+        "utf8",
+        "json",
+        "unicode",
+        "array",
+        "overflow",
+        "duplicate",
+        "version",
+        "days",
+        "counter",
+        "boolean",
+        "recovery",
+        "negative",
+        "unknown",
+        "deleted",
+        "tail_failure",
+        "both",
+        "excess",
+        "offset",
+    ],
+)
+def test_campaign_cannot_consume_ambiguous_ledger_or_launch_live_work(tmp_path, monkeypatch, bad):
+    from datetime import UTC, datetime, timedelta
+
+    home = tmp_path / "runtime"
+    _write_reliability_window(home, days=8)
+    path = home / "reliability.json"
+    document = json.loads(path.read_bytes())
+    last = sorted(document["days"])[-1]
+    row = document["days"][last]
+    if bad == "version":
+        document["schemaVersion"] = True
+    if bad == "array":
+        document = []
+    if bad == "overflow":
+        row["event.worker.livenessRecovery.autonomous_worker"] = 2**63
+    if bad == "days":
+        document["days"] = None
+    if bad == "counter":
+        row["event.supervisor.failed"] = "1"
+    if bad == "boolean":
+        row["event.process.terminationFailure.api"] = True
+    if bad == "recovery":
+        row["event.worker.livenessRecovery.autonomous_worker"] = 0.5
+    if bad == "negative":
+        row["event.supervisor.uncleanShutdownDetected"] = -1
+    if bad == "unknown":
+        row["event.process.terminationFailure.unknown"] = 1
+    if bad == "deleted":
+        row["event.supervisor.activeDay"] = 0
+    if bad == "offset":
+        document["recentEvents"][-1]["at"] = last
+    if bad == "tail_failure":
+        document["recentEvents"].append(
+            {
+                "at": last + "T00:00:00Z",
+                "kind": "supervisor.failed",
+                "component": None,
+                "detail": None,
+            }
+        )
+    if bad == "both":
+        row["event.process.terminationFailure.api"] = 1
+        row["event.supervisor.started"] = False
+    path.write_text(json.dumps(document), encoding="utf-8")
+    if bad in {"missing", "directory"}:
+        path.unlink()
+        if bad == "directory":
+            path.mkdir()
+    if bad == "utf8":
+        path.write_bytes(b"\xff")
+    if bad == "json":
+        path.write_text("{")
+    if bad == "unicode":
+        document["recentEvents"][-1]["detail"] = chr(0xD800)
+        path.write_text(json.dumps(document))
+    if bad == "duplicate":
+        path.write_text('{"schemaVersion":1,' + json.dumps(document)[1:])
+    if bad == "excess":
+        path.write_bytes(path.read_bytes() + b" " * 1_048_576)
+    monkeypatch.setattr(host, "run_check", lambda *_args, **_kwargs: pytest.fail("live dispatch"))
+    started = datetime.now(UTC) - timedelta(days=7)
+    outcome = host.main(
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "--reliability-runtime-home",
+            str(home),
+            "--campaign-start",
+            started.isoformat(),
+            "--local-model",
+            "--model",
+            "fixture",
+        ]
+    )
+    report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
+    check, live = report["checks"]
+    expected = "FAIL" if bad in {"both", "tail_failure"} else "BLOCKED"
+    assert outcome == (1 if expected == "FAIL" else 2)
+    assert check["status"] == report["criteria"][0]["status"] == expected
+    assert check["ledgerEvidence"] in {"missing", "invalid"}
+    assert check["recoverySignals"] is None
+    assert live["reason"] == "requested_preflight_not_passing"
+    text = next((tmp_path / "out").glob("*/acceptance.md")).read_text(encoding="utf-8")
+    assert "Recovery counts unavailable" in text
+    assert "The ledger recorded" not in text
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--campaign-start", "2026-12-01T00:00:00Z"],
+        ["--reliability-window-days", "7"],
+        [
+            "--campaign-start",
+            "2026-12-01T00:00:00Z",
+            "--reliability-runtime-home",
+            "unused",
+            "--reliability-window-days",
+            "7",
+        ],
+    ],
+)
+def test_reliability_flags_require_home_and_distinct_window_modes(tmp_path, args):
+    with pytest.raises(SystemExit) as error:
+        host.main(["--out", str(tmp_path), *args])
+    assert error.value.code == 2
+
+
+def test_acceptance_uses_a_single_snapshot_and_excludes_raw_event_details(tmp_path, monkeypatch):
+    from app.runtime_supervisor.reliability import record_event
+
+    home = tmp_path / "runtime"
+    _write_reliability_window(home, days=7)
+    record_event(home, "process.failure", component="web", detail="private diagnostic")
+    original = Path.open
+    reads = []
+
+    def observed(path, *args, **kwargs):
+        if path.name == "reliability.json":
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observed)
+    result = host.evaluate_reliability(home, 7)
+    assert reads == [home / "reliability.json"]
+    assert result["status"] == "PASS"
+    assert result["ledgerEvidence"] == "complete"
+    assert result["recoverySignals"]["processFailures"] == 1
+    assert "private diagnostic" not in json.dumps(result)

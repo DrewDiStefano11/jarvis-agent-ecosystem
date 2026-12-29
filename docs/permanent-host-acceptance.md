@@ -63,6 +63,21 @@ failure or termination failure is recorded. A `FAIL` produces exit 1.
 Rolling dates alone leave Criterion A blocked even if the ledger check passes.
 For campaign acceptance, provide `--campaign-start` with the recorded UTC offset.
 The check must cover every UTC date touched and at least 168 elapsed hours.
+Use the actual start receipt and retain the offset. For example, if the recorded
+start was midnight UTC on December 1, run the following read-only command.
+
+```powershell
+python scripts/permanent-host-acceptance.py --reliability-runtime-home "C:\Users\OWNER\AppData\Local\Jarvis\Supervisor\INSTALL_HASH" --campaign-start "2026-12-01T00:00:00Z"
+```
+
+Both window selectors require a runtime home. Do not combine them. Acceptance
+uses one snapshot of the bounded version 1 ledger and checks the retained event
+tail against its counters. Invalid or unreadable evidence blocks preflight and
+leaves the summary and recovery counts unavailable. A confirmed supervisor or
+process termination failure still fails the check. The diagnostic dashboard
+can tolerate an incomplete snapshot and does not grant acceptance. Partial
+counts cover only recorded observations. Corroborate the supplied start, any
+interruptions and service recovery with independent timestamped records.
 The report separately counts supervisor starts, unclean shutdowns, process failures
 and worker recovery attempts. Verify actual restoration with the timestamped evidence.
 A `PASS` here attests only to the

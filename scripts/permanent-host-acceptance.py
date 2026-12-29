@@ -6,7 +6,7 @@ import argparse
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -147,17 +147,148 @@ def validate_production_evidence(
     }
 
 
+def _ledger_snapshot(path: Path):
+    """Read a single bounded file. Reject ambiguous JSON and duplicate keys."""
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate ledger key")
+        return result
+
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(1_048_577)
+        if len(data) > 1_048_576:
+            raise ValueError("oversized ledger")
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        if not isinstance(value, dict):
+            return {}, "invalid"
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return value, None
+    except FileNotFoundError:
+        return {}, "missing"
+    except (OSError, ValueError, RecursionError, OverflowError):
+        return {}, "invalid"
+
+
+def _ledger_integrity(document, summary, now):
+    """Check the supervisor counter vocabulary and reconcile the retained event tail."""
+    from app.runtime_supervisor.reliability import (
+        COMPONENTS,
+        MAX_RECENT_EVENTS,
+        SCHEMA_VERSION,
+    )
+
+    names = {
+        "supervisor.activeDay",
+        "supervisor.started",
+        "supervisor.cleanShutdown",
+        "supervisor.uncleanShutdownDetected",
+        "supervisor.failed",
+        "ollama.unavailable",
+        "ollama.recovered",
+        "backup.success",
+        "backup.failure",
+        "process.terminationFailure",
+        "worker.livenessRecovery",
+    }
+    names.update(
+        f"{kind}.{name}"
+        for name in COMPONENTS
+        for kind in (
+            "process.started",
+            "process.startupTimeout",
+            "process.failure",
+            "process.terminationFailure",
+            "worker.livenessRecovery",
+        )
+    )
+    permitted = {"event." + name for name in names}
+    days = document.get("days")
+    events = document.get("recentEvents")
+    valid = (
+        type(document.get("schemaVersion")) is int
+        and document["schemaVersion"] == SCHEMA_VERSION
+        and isinstance(days, dict)
+        and bool(days)
+        and isinstance(events, list)
+        and 0 < len(events) <= MAX_RECENT_EVENTS
+    )
+    failed = False
+    try:
+        if datetime.fromisoformat(document["updatedAt"]).utcoffset() is None:
+            valid = False
+    except (TypeError, ValueError, KeyError):
+        valid = False
+    for day, counters in days.items() if isinstance(days, dict) else ():
+        try:
+            if date.fromisoformat(day).isoformat() != day or day > summary["windowEnd"]:
+                valid = False
+        except ValueError:
+            valid = False
+        if (
+            not isinstance(counters, dict)
+            or not counters
+            or any(
+                key not in permitted or type(value) is not int or not 0 <= value < 2**63
+                for key, value in counters.items()
+            )
+        ):
+            valid = False
+    tail = {}
+    for item in events if isinstance(events, list) else ():
+        try:
+            at = datetime.fromisoformat(item["at"])
+            if at.utcoffset() is None or at > now:
+                valid = False
+                continue
+            day = at.astimezone(UTC).date().isoformat()
+            kind, component = item["kind"], item["component"]
+            if summary["windowStart"] <= day <= summary["windowEnd"] and kind in (
+                "supervisor.failed",
+                "process.terminationFailure",
+            ):
+                failed = True
+            key = "event." + kind + ("." + component if component is not None else "")
+            tail[day, key] = tail.get((day, key), 0) + 1
+            count = days[day][key]
+            if key not in permitted or type(count) is not int or count < tail[day, key]:
+                valid = False
+        except (KeyError, ValueError, TypeError, OverflowError):
+            valid = False
+    return valid, failed
+
+
 def evaluate_reliability(
     runtime_home: Path, window_days: int, *, now=None, start=None
 ) -> dict:
     """Aggregate the supervisor's durable runtime ledger into an acceptance check."""
     sys.path.insert(0, str(ROOT / "apps/api"))
-    from app.runtime_supervisor.reliability import summarize
+    from app.runtime_supervisor.reliability import reliability_path, summarize_ledger
 
     if now is None:
         now = datetime.now(UTC)
-    summary = summarize(runtime_home, window_days=window_days, now=now)
-    status = {"pass": "PASS", "fail": "FAIL"}.get(summary["status"], "BLOCKED")
+    document, problem = _ledger_snapshot(reliability_path(runtime_home))
+    # The same immutable read backs every result. Never copy raw event details
+    # into a portable acceptance report.
+    summary = summarize_ledger(
+        {"days": document.get("days")}, window_days=window_days, now=now
+    )
+    valid, confirmed_failure = _ledger_integrity(document, summary, now)
+    if confirmed_failure or summary["status"] == "fail":
+        status = "FAIL"
+    elif valid and summary["status"] == "pass":
+        status = "PASS"
+    else:
+        status = "BLOCKED"
+    evidence = problem or (
+        "invalid"
+        if not valid
+        else "complete"
+        if summary["activeDays"] == window_days
+        else "partial"
+    )
     interval = {}
     if start is not None:
         elapsed = (now - start).total_seconds()
@@ -175,7 +306,10 @@ def evaluate_reliability(
         "status": status,
         "windowMode": "elapsed_campaign" if start is not None else "rolling_dates",
         "continuousUptimeEstablished": False,
-        "recoverySignals": {
+        "ledgerEvidence": evidence,
+        "recoverySignals": None
+        if not valid
+        else {
             "supervisorStarts": summary["supervisorStarts"],
             "uncleanShutdownsDetected": summary["uncleanShutdownsDetected"],
             "processFailures": sum(summary["processFailures"].values()),
@@ -183,8 +317,8 @@ def evaluate_reliability(
         },
         "windowDays": summary["windowDays"],
         "observedDays": summary["observedDays"],
-        "windowComplete": summary["windowComplete"],
-        "summary": summary,
+        "windowComplete": evidence == "complete",
+        "summary": summary if valid else None,
     }
 
 
@@ -208,7 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
     window.add_argument(
         "--reliability-window-days",
         type=int,
-        default=7,
+        default=None,
         help="Rolling UTC-day window for reliability evidence (7 days by default)",
     )
     parser.add_argument(
@@ -255,6 +389,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--worker-id requires --task-id")
     now = datetime.now(UTC)
     start = args.campaign_start
+    if args.reliability_window_days is None:
+        args.reliability_window_days = 7
+    elif args.reliability_runtime_home is None:
+        parser.error("a rolling window requires a runtime home")
     if start is not None:
         if (
             not args.reliability_runtime_home
@@ -446,20 +584,33 @@ def main(argv: list[str] | None = None) -> int:
             f"{reliability_check['windowDays']} UTC days"
         )
         signals = reliability_check["recoverySignals"]
-        counts = [
-            f"{signals[key]} {singular if signals[key] == 1 else plural}"
-            for key, singular, plural in (
-                ("supervisorStarts", "supervisor start", "supervisor starts"),
-                ("uncleanShutdownsDetected", "unclean shutdown", "unclean shutdowns"),
-                ("processFailures", "process failure", "process failures"),
-                (
-                    "workerLivenessRecoveries",
-                    "worker recovery attempt",
-                    "worker recovery attempts",
-                ),
+        if signals is None:
+            lines.append(
+                f"- Recovery counts unavailable. The reliability ledger is {reliability_check['ledgerEvidence']}."
             )
-        ]
-        lines.append("- The ledger recorded " + ", ".join(counts) + ".")
+        else:
+            if reliability_check["ledgerEvidence"] == "partial":
+                lines.append(
+                    "- Partial UTC coverage. Counts apply only to recorded observations."
+                )
+            counts = [
+                f"{signals[key]} {singular if signals[key] == 1 else plural}"
+                for key, singular, plural in (
+                    ("supervisorStarts", "supervisor start", "supervisor starts"),
+                    (
+                        "uncleanShutdownsDetected",
+                        "unclean shutdown",
+                        "unclean shutdowns",
+                    ),
+                    ("processFailures", "process failure", "process failures"),
+                    (
+                        "workerLivenessRecoveries",
+                        "worker recovery attempt",
+                        "worker recovery attempts",
+                    ),
+                )
+            ]
+            lines.append("- The ledger recorded " + ", ".join(counts) + ".")
         if start is None:
             lines.append(
                 "- Rolling UTC dates cannot establish 168 elapsed hours or continuous uptime. "
