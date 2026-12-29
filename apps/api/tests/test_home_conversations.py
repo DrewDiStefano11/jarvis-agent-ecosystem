@@ -1108,7 +1108,9 @@ def test_qualified_message_filter(value, allowed):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", [None, "too_big", "ambiguous", "total", "understated"])
+@pytest.mark.parametrize(
+    "fault", [None, "too_big", "ambiguous", "total", "understated", "zero_input", "zero_output"]
+)
 async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(
     home_app, monkeypatch, fault
 ):
@@ -1122,6 +1124,7 @@ async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(
     from tests.test_free_ai_capacity import LegacyQuotaProbe, allowance, completion
 
     state = home_app.state
+    local_settings = state.settings
     grant = allowance(provider="team_text", models=["openai/gpt-oss-120b"], capabilities=["chat"])
     monkeypatch.setattr(
         state,
@@ -1185,6 +1188,28 @@ async def test_aliased_qualified_chat_discloses_actual_adapter_endpoint(
             assert (await send(state, actor, turn)) == view
             assert settlements == ["completed"]
             assert view.turns[0].model == "hosted://groq@team_text/openai/gpt-oss-120b"
+            from app.models.conversation import SendConversationTurn
+
+            monkeypatch.setattr(state, "settings", local_settings)
+            local_calls, model = _installed_chat(lambda _: '{"order":[0]}')
+            async with httpx.AsyncClient(
+                base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+            ) as stub:
+                monkeypatch.setattr(state.model_router.registry.get("ollama"), "_client", stub)
+                continued = await state.conversation_service.send(
+                    SendConversationTurn(
+                        requestId=uuid4(),
+                        conversationId=view.id,
+                        expectedTurns=view.completedTurns,
+                        text="Which model did you use?",
+                    )
+                )
+            hosted, local = continued.turns
+            assert hosted == view.turns[0] and local.model == "fixture:local"
+            assert "this reply" in local.reply.lower() and local.model in local.reply
+            assert "previous reply" in local.reply.lower() and hosted.model in local.reply
+            assert len(local_calls) == 1 and hosted.model not in json.dumps(local_calls)
+            assert settlements == ["completed"]
     assert len(calls) == 1
     assert calls[0].url.host == "api.groq.com"
     assert json.loads(calls[0].content)["messages"][-1]["content"] == turn.text
@@ -1277,6 +1302,8 @@ async def test_timed_reminder_promises_are_not_saved(home_app, response):
         "missing_grant",
         "total",
         "understated",
+        "zero_input",
+        "zero_output",
         "ambiguous",
         "too_big",
     ],
@@ -1477,7 +1504,14 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
                     assert result.status_code != 200 or result.json()["data"]["status"] != "passed"
             assert len(calls) == 1
             assert reservations == [plan["maximumTotalTokens"]]
-            if fault in ("total", "understated", "ambiguous", "too_big"):
+            if fault in (
+                "total",
+                "understated",
+                "ambiguous",
+                "too_big",
+                "zero_input",
+                "zero_output",
+            ):
                 assert settlements == ["held"]
             assert [message["content"] for message in calls[0]["messages"]] == [
                 plan["system"],
@@ -1517,6 +1551,10 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
 
 def _chat_wire(body, fault):
     usage = body["usage"]
+    if fault == "zero_input":
+        usage["prompt_tokens"] = 0
+    if fault == "zero_output":
+        usage["completion_tokens"] = 0
     usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
     if fault == "too_big":
         body["padding"] = "x" * 65536

@@ -595,6 +595,10 @@ class OpenAICompatibleProvider(ProviderBase):
         if groq_context is not None:
             if (
                 result.usage_quality != UsageQuality.EXACT
+                # A nonempty request and result cannot cost zero tokens on
+                # either side. Refuse before releasing the reservation.
+                or result.input_tokens <= 0
+                or result.output_tokens <= 0
                 or result.output_tokens > request.max_output_tokens
                 or result.total_tokens > groq_context["bound"]
             ):
