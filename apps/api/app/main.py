@@ -124,7 +124,7 @@ from app.team_selection.router import router as team_selection_router
 from app.tool_execution.router import router as tool_execution_router
 from app.tool_execution.service import ToolExecutionService
 
-DATABASE_REVISION = "20261224_home_provider_join"
+DATABASE_REVISION = "20261229_document_library"
 IdempotencyKeyHeader = Annotated[
     str | None,
     Header(
@@ -419,7 +419,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=[settings.web_origin],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type", "Idempotency-Key", "X-Jarvis-Actor-Id"],
     )
     broker = EventBroker(repository)
@@ -1108,6 +1108,16 @@ def create_app(
 
     app.state.conversation_service = ConversationService(app.state, system_status)
     app.include_router(conversation_router)
+
+    if not app.state.protected_maintenance_only:
+        from app.documents.repository import DocumentRepository
+        from app.documents.router import router as document_router
+        from app.documents.service import DocumentService
+
+        app.state.document_service = DocumentService(
+            DocumentRepository(task_leases), app.state.conversation_service
+        )
+        app.include_router(document_router)
 
     @app.get("/api/system/status", response_model=TypedApiResponse[SystemStatus])
     async def get_system_status() -> ApiResponse:
