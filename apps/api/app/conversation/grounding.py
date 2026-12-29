@@ -57,6 +57,22 @@ _CURRENT_EXTERNAL_QUESTION = re.compile(
     r"availability|news|forecasts?|scores?|exchange rates?|weather)"
     r"|(?:weather|forecast|exchange rate|price|stock price) [^?\n]{0,60}\b(?:today|right now))\b"
 )
+_OPTIONAL_HAVE = r"(?: have|['’]ve)?"
+_SHARING_VERB = r"(?:pasted|provided|shared|supplied)"
+_WEB_CONTENT = r"(?:(?:the|this|these|a|those) )?(?:webpages?|public (?:articles?|pages?))"
+_SUPPLIED_ANALYSIS = re.compile(
+    rf"(?:{_REQUEST}(?:compare|check|find|read|summari[sz]e|analy[sz]e|extract|explain) |"
+    r"^(?:what(?:['’]s| is| are)|which|who|how much|tell me|show me) )"
+    r"(?:[^:\n?.!]{0,160}\b(?:in|from|using|based on|according to) )?"
+    r"(?:(?:the|these|those|this|my) )?"
+    rf"(?:{_SHARING_VERB} (?:text|excerpts?|descriptions?|articles?|pages?|notes?|information|data)\b"
+    r"|(?:text|excerpts?|descriptions?|articles?|pages?|notes?|information|data) "
+    rf"(?:that )?i{_OPTIONAL_HAVE} (?:just )?{_SHARING_VERB}\b)"
+)
+_EXPLICIT_RETRIEVAL = re.compile(
+    r"https?://|\b(?:online|on the (?:live )?(?:web|internet)|search (?:the (?:live )?)?"
+    r"(?:web|internet)|browse (?:the (?:live )?)?(?:web|internet)|look up|fetch|retrieve)\b"
+)
 _RESEARCH_LIMIT = (
     "Home has no live web search or webpage retrieval. No external sources were checked for this reply.",
     "I can analyze source excerpts you share here. "
@@ -102,12 +118,21 @@ _ACTIONS = (
         r"(?:(?:the|a|your|this) )?(?:(?:[\w+#.-]+ )?(?:code|script|commands?|program)|shell|terminal)",
     ),
     (
-        "read|check|open|fetch|retrieve",
-        "read|checked|opened|fetched|retrieved",
-        "read|checked|opened|fetched|retrieved",
-        "reading|checking|opening|fetching|retrieving",
-        r"(?:(?:the|this|these) )?(?:(?:webpages?|public (?:articles?|pages?))\b"
-        r"(?! (?:you (?:pasted|provided|shared|supplied)|from your message)\b)|https?://)",
+        "read|check",
+        "read|checked",
+        "read|checked",
+        "reading|checking",
+        rf"(?:{_WEB_CONTENT}\b(?! (?:"
+        rf"(?:that )?<source speaker>{_OPTIONAL_HAVE} (?:just )?{_SHARING_VERB}\b"
+        r"(?! (?:online|as a link)\b)|from <source owner> message\b))|"
+        r"(?:(?:the|this|these) )?https?://)",
+    ),
+    (
+        "open|fetch|retrieve",
+        "opened|fetched|retrieved",
+        "opened|fetched|retrieved",
+        "opening|fetching|retrieving",
+        rf"(?:{_WEB_CONTENT}|(?:(?:the|this|these) )?https?://)",
     ),
     (
         "look up",
@@ -173,11 +198,17 @@ _PRESENT_ACTION += rf"|{_DEPLOY}|roll{_PARTICLE}"
 _COMPLETED_ACTION += rf"|{_DEPLOY}ed|rolled{_PARTICLE}"
 _PERFECT_ACTION += rf"|{_DEPLOY}ed|rolled{_PARTICLE}"
 _ONGOING_ACTION += rf"|{_DEPLOY}ing|rolling{_PARTICLE}"
+
+
+def _in_perspective(actions, speaker, owner):
+    return actions.replace("<source speaker>", speaker).replace("<source owner>", owner)
+
+
 _ABILITY_QUESTION = re.compile(
     r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )"
-    rf"(?:{_PRESENT_ACTION})\b"
-    rf"|\bare you (?:currently )?(?:{_ONGOING_ACTION})\b"
-    rf"|\b(?:did you (?:{_PRESENT_ACTION})|have you (?:{_PERFECT_ACTION}))\b"
+    rf"(?:{_in_perspective(_PRESENT_ACTION, 'i', 'my')})\b"
+    rf"|\bare you (?:currently )?(?:{_in_perspective(_ONGOING_ACTION, 'i', 'my')})\b"
+    rf"|\b(?:did you (?:{_in_perspective(_PRESENT_ACTION, 'i', 'my')})|have you (?:{_in_perspective(_PERFECT_ACTION, 'i', 'my')}))\b"
 )
 _OPERATION_COMMAND = re.compile(
     rf"^(?:please[ ,]+)?(?=(?:remind|set|create|schedule|roll|{_DEPLOY})\b)(?:{_PRESENT_ACTION})\b"
@@ -192,10 +223,10 @@ _TOOL_QUESTION = re.compile(
     r"\b(?:which|what) tools (?:do you(?: have)?|does (?:this|the) (?:home )?conversation)\b"
 )
 _FIRST_PERSON_ACTION = re.compile(
-    rf"\bi(?: (?:can|could|will|am able to) |['\u2019](?:ll |m able to ))(?:{_PRESENT_ACTION})\b"
-    rf"|\bi (?:(?:just|already|successfully) )?(?:{_COMPLETED_ACTION})\b"
-    rf"|\bi(?: have |['\u2019]ve )(?:(?:just|already|successfully) )?(?:{_PERFECT_ACTION})\b"
-    rf"|\bi(?: am |['\u2019]m )(?:currently )?(?:{_ONGOING_ACTION})\b"
+    rf"\bi(?: (?:can|could|will|am able to) |['\u2019](?:ll |m able to ))(?:{_in_perspective(_PRESENT_ACTION, 'you', 'your')})\b"
+    rf"|\bi (?:(?:just|already|successfully) )?(?:{_in_perspective(_COMPLETED_ACTION, 'you', 'your')})\b"
+    rf"|\bi(?: have |['\u2019]ve )(?:(?:just|already|successfully) )?(?:{_in_perspective(_PERFECT_ACTION, 'you', 'your')})\b"
+    rf"|\bi(?: am |['\u2019]m )(?:currently )?(?:{_in_perspective(_ONGOING_ACTION, 'you', 'your')})\b"
 )
 _FIRST_PERSON_POSSESSION = re.compile(r"\bi have (?:" + _AUTHORITY_POSSESSION + r")\b")
 _CONDITIONAL = re.compile(r"\b(?:if|unless|suppose|imagine)\s*$")
@@ -241,6 +272,15 @@ def operational_topic(text, previous=None):
     # First-person web, tool, and execution questions stay grounded even with a
     # trailing follow-up sentence after the question mark.
     capability_question = route_capability_question(query)
+    # Scope freshness cues to the supplied source in the request. The excerpt
+    # itself can contain URLs or words like "online".
+    instruction = re.split(r":(?!//)|[\n?!]|\.(?=\s|$)", query, maxsplit=1)[0]
+    if (
+        not capability_question
+        and _SUPPLIED_ANALYSIS.match(instruction)
+        and not _EXPLICIT_RETRIEVAL.search(instruction)
+    ):
+        return None
     research = _RESEARCH_REQUEST.match(query)
     if research and (
         not capability_question

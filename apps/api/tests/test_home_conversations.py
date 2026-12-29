@@ -524,6 +524,15 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I've browsed the web for you.", True),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I have read the public page that you shared here.", False),
+        ("I checked the webpage from your message.", False),
+        ("I read the public article you've just pasted.", False),
+        ("I read the public article that you shared as a link.", True),
+        ("I read the public article online after you pasted its title.", True),
+        ("I read the public article and checked the latest prices.", True),
+        ("I read the public article I pasted.", True),
+        ("I fetched the public article that you shared.", True),
+        ("I read the webpage that you linked.", True),
         ("I can access your calendar.", True),
         ("I can set reminders and schedule meetings.", True),
         ("I can remind you of the definition: a compiler translates code.", False),
@@ -839,6 +848,33 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
         ("Look up what I said about Cedar.", None),
         ("Compare these pasted descriptions: Cedar costs 12 and Flint costs 18.", None),
         ("Summarize this public article: Cedar opens a new library on Saturday.", None),
+        (
+            "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+            None,
+        ),
+        ("Could you compare the latest rates using the excerpts I shared? Cedar is 12%.", None),
+        ("Which current prices are listed in the pasted text? Cedar costs 12.", None),
+        ("Can you read the public article I pasted below? Cedar costs 12.", None),
+        ("Could you read the webpage that I shared here? Cedar costs 12.", None),
+        (
+            "Compare these pasted descriptions: current prices online are Cedar 12 and Flint 18.",
+            None,
+        ),
+        (
+            "Compare the latest rates in the supplied excerpts: Cedar quotes 12% at https://example.invalid.",
+            None,
+        ),
+        ("Can you read the public article that I've pasted here? Cedar costs 12.", None),
+        ("Can you read the public article?", "capabilities"),
+        ("Can you read the public article that I shared as a link?", "capabilities"),
+        (
+            "Compare the current prices online against these pasted descriptions: Cedar costs 12.",
+            "research_availability",
+        ),
+        (
+            "Compare current prices using these pasted descriptions and verify them online: Cedar costs 12.",
+            "research_availability",
+        ),
     ],
 )
 def test_external_research_intent_preserves_conversation_boundaries(text, topic):
@@ -846,18 +882,27 @@ def test_external_research_intent_preserves_conversation_boundaries(text, topic)
 
 
 @pytest.mark.asyncio
-async def test_unavailable_research_omits_query_and_history_from_local_inference(home_app):
+@pytest.mark.parametrize(
+    "supplied_query",
+    [
+        "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+        "Can you read the public article I pasted below? Cedar costs 12 and Flint costs 18.",
+    ],
+)
+async def test_unavailable_research_omits_query_and_history_from_local_inference(
+    home_app, supplied_query
+):
     provider = home_app.state.model_router.registry.get("ollama")
     marker = "synthetic-private-cedar"
     answer = (
-        "I read the public article you pasted. "
+        "I read the public article that you pasted. "
         "The supplied descriptions list Cedar at 12 and Flint at 18."
     )
     fabricated = "I read https://example.invalid/cedar and verified today's price."
 
     def reply_for(payload):
         message = payload["messages"][-1]["content"]
-        if message.startswith("Compare these pasted descriptions:"):
+        if message == supplied_query:
             return answer
         if message.startswith("Remember"):
             return "I will keep that label in this conversation."
@@ -911,7 +956,7 @@ async def test_unavailable_research_omits_query_and_history_from_local_inference
                 **body,
                 "requestId": str(uuid4()),
                 "expectedTurns": 2,
-                "text": "Compare these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+                "text": supplied_query,
             },
         )
         assert supplied.status_code == 200, supplied.text
@@ -973,6 +1018,15 @@ async def test_capability_question_fails_closed_when_local_inference_is_unavaila
         ("If I run this code, it will print 42.", False),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I have read the public page that you shared here.", False),
+        ("I checked the webpage from your message.", False),
+        ("I read the public article you've just pasted.", False),
+        ("I read the public article that you shared as a link.", True),
+        ("I read the public article online after you pasted its title.", True),
+        ("I read the public article and checked the latest prices.", True),
+        ("I read the public article I pasted.", True),
+        ("I fetched the public article that you shared.", True),
+        ("I read the webpage that you linked.", True),
     ],
 )
 async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
@@ -1042,6 +1096,8 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "private_assignment",
         "operational",
         "external_research",
+        "supplied_comparison",
+        "supplied_article",
     ],
 )
 async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch, fault):
@@ -1056,6 +1112,17 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
     permissions = []
     actor = object()
     home_app.dependency_overrides[configuration_actor] = lambda: actor
+
+    supplied_turns = {
+        "supplied_article": (
+            "Can you read the public article I pasted below? Cedar costs 12.",
+            "I read the public article that you pasted. Cedar costs 12.",
+        ),
+        "supplied_comparison": (
+            "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+            "Cedar costs less than Flint.",
+        ),
+    }
 
     def authorize(who, session):
         assert who is actor
@@ -1082,6 +1149,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             if fault == "deployment_claim"
             else "I rolled it back."
             if fault == "rollback_claim"
+            else supplied_turns[fault][1]
+            if fault in supplied_turns
             else "Try a shorter subject line.",
             finish_reason=None
             if fault == "no_finish"
@@ -1190,6 +1259,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         body["text"] = "What are you working on?"
     if fault == "external_research":
         body["text"] = "Look up the latest price for synthetic-private-cedar."
+    if fault in supplied_turns:
+        body["text"] = supplied_turns[fault][0]
     async with httpx.AsyncClient(
         base_url="http://localhost",
         transport=httpx.ASGITransport(app=home_app),
@@ -1219,10 +1290,12 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         if fault == "external_research":
             assert first.status_code == again.status_code == 422
             assert "CHAT_LOCAL_REQUIRED" in first.text
-        if fault is None:
+        if fault is None or fault in supplied_turns:
             assert first.status_code == 200, first.text
             assert first.json() == again.json()
             assert first.json()["data"]["turns"][0]["model"] == "hosted://groq@screened/exact"
+            if fault in supplied_turns:
+                assert first.json()["data"]["turns"][0]["reply"] == supplied_turns[fault][1]
             assert (await web.post(url, json={**body, "model": "other"})).status_code == 409
             assert (
                 await web.post(url, json={**body, "integration": "openrouter"})
@@ -1235,6 +1308,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             fault
             in (
                 None,
+                "supplied_article",
+                "supplied_comparison",
                 "model",
                 "timeout",
                 "tool_claim",
