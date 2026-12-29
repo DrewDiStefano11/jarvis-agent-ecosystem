@@ -389,6 +389,11 @@ class GitHubReader:
                 require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
                 require_guard(value.evidence, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             require_guard(value.authority, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            if original is not None:
+                # The last remote evidence and local authority reads may
+                # outlive the App enrollment. This synchronous issuer veto
+                # must be local and bounded. Only clock checks follow it.
+                self._check_issuer(expected_app_id, check_name)
             require_guard(value.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             return value
 
@@ -419,57 +424,75 @@ class GitHubReader:
             raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
         return result["id"]
 
-    def invalidate_integration_check(self, identifier, expected_app_id, before_send):
+    def invalidate_integration_check(self, identifier, expected_app_id, before_send, *, expected):
         from app.routine_merge_authority import GOVERNANCE_CHECK
 
-        self._invalidate_protected_check(identifier, expected_app_id, before_send, GOVERNANCE_CHECK)
+        self._invalidate_protected_check(
+            identifier, expected_app_id, before_send, GOVERNANCE_CHECK, expected
+        )
 
     def invalidate_independent_review_check(
         self, identifier, expected_app_id, before_send, *, expected
     ):
         from app.routine_merge_authority import REVIEW_CHECK
 
-        binding = {key: expected[key] for key in ("head_sha", "external_id")}
         self._invalidate_protected_check(
-            identifier, expected_app_id, before_send, REVIEW_CHECK, binding=binding
+            identifier, expected_app_id, before_send, REVIEW_CHECK, expected
         )
-        updated = self._get(f"/check-runs/{identifier}")
-        if (
-            updated.get("id") != identifier
-            or updated.get("name") != REVIEW_CHECK
-            or updated.get("app", {}).get("id") != expected_app_id
-            or updated.get("status") != "completed"
-            or updated.get("conclusion") != "failure"
-            or any(updated.get(key) != value for key, value in binding.items())
-        ):
-            raise DomainError(
-                "ROUTINE_AUTOMATED_REVIEW_REQUIRED",
-                "The independent check withdrawal could not be verified.",
-                409,
-            )
 
     def _invalidate_protected_check(
-        self, identifier, expected_app_id, before_send, check_name, *, binding=None
+        self, identifier, expected_app_id, before_send, check_name, expected
     ):
-        if type(identifier) is not int or identifier <= 0:
-            raise DomainError("ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check ID.", 409)
-        self._check_issuer(expected_app_id, check_name)
+        from app.routine_merge_authority import REVIEW_CHECK
+
+        try:
+            binding = {key: expected[key] for key in ("head_sha", "external_id")}
+            if (
+                type(identifier) is not int
+                or identifier <= 0
+                or not re.fullmatch(r"[0-9a-f]{40}", binding["head_sha"])
+                or not re.fullmatch(r"[0-9a-f]{64}", binding["external_id"])
+            ):
+                raise ValueError
+        except (TypeError, KeyError, ValueError):
+            raise DomainError(
+                "ROUTINE_GOVERNANCE_CHECK_REQUIRED", "Invalid check binding.", 409
+            ) from None
         path = f"/check-runs/{identifier}"
-        check = self._get(path)
-        if (
-            check.get("name") != check_name
-            or check.get("app", {}).get("id") != expected_app_id
-            or any(check.get(key) != value for key, value in (binding or {}).items())
-        ):
-            raise DomainError("ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409)
+
+        def confirm(*, withdrawn=False):
+            check = self._get(path)
+            if (
+                type(check.get("id")) is not int
+                or check["id"] != identifier
+                or check.get("name") != check_name
+                or not isinstance(check.get("app"), dict)
+                or type(check["app"].get("id")) is not int
+                or check["app"]["id"] != expected_app_id
+                or any(check.get(key) != value for key, value in binding.items())
+                or (
+                    withdrawn
+                    and (check.get("status") != "completed" or check.get("conclusion") != "failure")
+                )
+            ):
+                code = (
+                    "ROUTINE_AUTOMATED_REVIEW_REQUIRED"
+                    if withdrawn and check_name == REVIEW_CHECK
+                    else "ROUTINE_GOVERNANCE_CHECK_CHANGED"
+                )
+                raise DomainError(code, "Protected check readback changed.", 409)
+
+        self._check_issuer(expected_app_id, check_name)
+        confirm()
 
         def authorized():
             self._check_issuer(expected_app_id, check_name)
             require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             self._check_issuer(expected_app_id, check_name)
-            # Both callbacks are repeatable read-only guards. An owner
-            # withdrawal or review restoration during the issuer lookup wins.
+            # Re-read the reason for withdrawal after the issuer lookup.
+            # Recheck local enrollment after any resulting remote waits.
             require_guard(before_send, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            self._check_issuer(expected_app_id, check_name)
 
         self._request(
             "PATCH",
@@ -477,6 +500,7 @@ class GitHubReader:
             body={"status": "completed", "conclusion": "failure"},
             before_send=authorized,
         )
+        confirm(withdrawn=True)
 
     def review_threads(self, number):
         if type(number) is not int or number <= 0:

@@ -4543,3 +4543,155 @@ def test_review_decision_through_final_issuer_wait(repo, monkeypatch, change):
         assert len(decisions) == 2 and not sent
     finally:
         reader.close()
+
+
+@pytest.mark.parametrize("reviewer", [False, True])
+def test_check_rejects_local_issuer_loss_during_final_remote_evidence(repo, reviewer):
+    app = repo.target.reviewer_app
+    scope = replace(
+        repo.scope,
+        automatic=SimpleNamespace(review_app_id=app.app_id, governance_app_id=210, app_id=203),
+    )
+    subject = governance_subject(repo, 12)
+    if not reviewer:
+        payload = prepare_independent_review_check(repo, scope, 12)
+        repo.check_runs.append(
+            dict(payload, id=630, app={"id": app.app_id}, check_suite={"id": 9000})
+        )
+    producer = app.app_id if reviewer else 210
+    decisions, sent = [], []
+    active = True
+    original = repo._get
+
+    def delayed(suffix, **kw):
+        nonlocal active
+        result = original(suffix, **kw)
+        if len(decisions) == 2 and suffix.startswith("/git/commits/"):
+            active = False
+        return result
+
+    repo._get = delayed
+
+    def issuer():
+        if not active:
+            raise DomainError("REVOKED", "Issuer revoked", 409)
+
+    def decide():
+        decision = (
+            prepare_independent_review_check(repo, scope, 12)
+            if reviewer
+            else prepare_routine_check(repo, scope, subject, repo.code)
+        )
+        decisions.append(decision)
+        return decision
+
+    def transport(request):
+        sent.append(request.method)
+        return httpx.Response(
+            201, json={**json.loads(request.content), "id": 123, "app": {"id": producer}}
+        )
+
+    client = GitHubReader(
+        repo.target,
+        check_grant(repo, reviewer=reviewer, guard=issuer),
+        transport=httpx.MockTransport(transport),
+    )
+    try:
+        publish = (
+            client.publish_independent_review_check
+            if reviewer
+            else client.publish_integration_check
+        )
+        with pytest.raises(DomainError):
+            publish(decide, producer)
+        assert not active and not sent and len(decisions) == 2
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("reviewer", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "removed",
+        "before_id",
+        "before_head",
+        "unchanged",
+        "after_id",
+        "after_app",
+        "after_name",
+        "after_head",
+        "after_external",
+        "after_status",
+    ],
+)
+def test_guarded_withdrawal_requires_local_issuer_and_exact_failure(repo, reviewer, fault):
+    from app.routine_merge_authority import GOVERNANCE_CHECK, REVIEW_CHECK
+
+    name = REVIEW_CHECK if reviewer else GOVERNANCE_CHECK
+    producer = repo.target.reviewer_app.app_id if reviewer else 210
+    expected = dict(head_sha=TRIAL, external_id="a" * 64)
+    check = {
+        **expected,
+        "id": 630,
+        "app": {"id": producer},
+        "name": name,
+        "status": "completed",
+        "conclusion": "success",
+    }
+    sent, callbacks = [], []
+    if fault == "before_id":
+        check["id"] = 631
+    if fault == "before_head":
+        check["head_sha"] = BASE
+
+    def transport(request):
+        sent.append(request.method)
+        assert request.url.path.endswith("/check-runs/630")
+        if request.method == "PATCH":
+            result = {**check, **json.loads(request.content)}
+            if fault != "unchanged":
+                check.update(result)
+            return httpx.Response(200, json=result)
+        if "PATCH" in sent:
+            for key, value in [
+                ("id", 631),
+                ("app", {"id": producer + 1}),
+                ("name", "other"),
+                ("head_sha", BASE),
+                ("external_id", "b" * 64),
+                ("status", "in_progress"),
+            ]:
+                if fault == "after_" + key.split("_")[0]:
+                    check[key] = value
+        return httpx.Response(200, json=check)
+
+    def issuer():
+        if fault == "removed" and len(callbacks) >= 2:
+            raise DomainError("REVOKED", "Issuer revoked", 409)
+
+    def before_patch():
+        callbacks.append(True)
+
+    client = GitHubReader(
+        repo.target,
+        check_grant(repo, reviewer=reviewer, guard=issuer),
+        transport=httpx.MockTransport(transport),
+    )
+    try:
+        invalidate = (
+            client.invalidate_independent_review_check
+            if reviewer
+            else client.invalidate_integration_check
+        )
+        if fault is None:
+            invalidate(630, producer, before_patch, expected=expected)
+        else:
+            with pytest.raises(DomainError):
+                invalidate(630, producer, before_patch, expected=expected)
+        assert sent == (
+            ["GET"] if fault in {"removed", "before_id", "before_head"} else ["GET", "PATCH", "GET"]
+        )
+    finally:
+        client.close()
