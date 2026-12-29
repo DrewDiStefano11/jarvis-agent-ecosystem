@@ -1,5 +1,7 @@
 # Permanent-host acceptance and operator runbook
 
+Use the [consolidated activation sequence](handoffs/remote-readiness-20261228.md) for release gates and the optional `--campaign-start` check. The default rolling count of UTC dates does not establish 168 elapsed hours.
+
 Use the existing Python 3.12 API environment and locked frontend dependencies. Start a new installation with the [Windows host procedure](windows-host-setup.md). No script here installs/starts Ollama, downloads a model, enables cloud inference, provisions identities, changes permissions or promotes software. Do not run live-model options on the development computer.
 
 Use the [permanent-host return checklist](host-return.md) for the activation sequence.
@@ -51,14 +53,71 @@ Each invocation creates a fresh run directory under ignored `.local/permanent-ho
 
 Statuses are `PASS`, `FAIL`, `BLOCKED`, and `NOT TESTED`. Exit 1 means an executed check failed. Exit 2 means acceptance remains incomplete or blocked. Individual green controls cannot produce full readiness; all six operational criteria retain `NOT TESTED` until their complete host evidence is evaluated independently. This initial runner does not aggregate external attestations or substitute assertions for actual host security evidence.
 
-`--reliability-runtime-home` is the one explicit exception for Criterion A: it reads only the
-supervisor-owned `reliability.json` ledger from the given verified runtime home and adds a
-`reliability-window` check. The default window is seven UTC days (`--reliability-window-days`, 1–60).
+The explicit Criterion A option --reliability-runtime-home reads the supervisor's
+reliability.json, dated write-gap flags and reliability-write-gaps.log in the
+verified runtime home. The reliability-window check defaults to seven UTC
+dates. Use --reliability-window-days to select 1–60 dates.
 The check is `PASS` only when the supervisor recorded a heartbeat on each distinct UTC day
 in the window and a supervisor start, with no supervisor failure or unconfirmed process
 termination. It is `BLOCKED` when any required heartbeat or start is missing and `FAIL` when a
-failure or termination failure is recorded. The
-same result is copied to Criterion A and `FAIL` produces exit 1. A `PASS` here attests only to the
+failure or termination failure is recorded. A `FAIL` produces exit 1.
+Rolling dates alone leave Criterion A blocked even if the ledger check passes.
+For campaign acceptance, supply the recorded start using `--campaign-start`.
+Use an ISO date and time with `Z` or a signed `HH:MM` UTC offset. The
+wrapper checks numeric offset fields before time conversion. It reports
+heartbeat coverage separately from dates with any activity and lists
+process startup timeouts separately from exits. A backup alone cannot
+establish a heartbeat.
+The check must cover every UTC date touched and at least 168 elapsed hours.
+Use the actual start receipt and retain the offset. For example, if the recorded
+start was midnight UTC on December 1, run the following read-only command.
+
+```powershell
+python scripts/permanent-host-acceptance.py --reliability-runtime-home "C:\Users\OWNER\AppData\Local\Jarvis\Supervisor\INSTALL_HASH" --campaign-start "2026-12-01T00:00:00Z"
+```
+
+Both window selectors require a runtime home. Do not combine them. Acceptance
+uses one snapshot of the bounded version 1 ledger and checks the retained event
+tail against its counters. Invalid or unreadable evidence blocks preflight and
+leaves the summary and recovery counts unavailable. A confirmed supervisor or
+process termination failure still fails the check. The diagnostic dashboard
+can tolerate an incomplete snapshot and does not grant acceptance. Partial
+counts cover only recorded observations. Corroborate the supplied start, any
+interruptions and service recovery with independent timestamped records.
+The observer records UTC time after it reads the ledger. A concurrent Windows
+reader can briefly block replacement of that file. The supervisor retries
+the same update up to four times for destination sharing or access errors,
+with 150 ms of combined delay. It records a daily heartbeat in memory only
+after persistence. Check supervisor logs for any remaining write failures
+and treat those intervals as evidence gaps. The writer validates the same
+bounded snapshot and counters as the observer before appending. If the file
+is unreadable, ambiguous or inconsistent, the supervisor keeps its bytes
+intact and reports the write failure. Preserve the file and logs for operator
+recovery. A replacement history cannot prove coverage of the lost interval.
+
+The supervisor locks the runtime home as well as the coordination directory
+when they differ. An unsuccessful event write creates an empty
+`reliability-gap-YYYY-MM-DD.flag` in the runtime home for the affected UTC
+date. A covered gap blocks acceptance even after restart or a later successful
+write. Preserve those markers and use a new, independently corroborated
+window that excludes affected dates. Stop legacy supervisors before upgrades.
+The additional runtime lock prevents simultaneous writers using separate
+coordination directories.
+
+The supervisor opens an independent date log under both locks and verified
+ownership. It stores only affected UTC dates, including missed records during
+temporary loss of the ownership marker. It retries creation of the dated flags
+after ownership returns. A malformed, oversized or inaccessible date log
+blocks a positive assessment. An older installation may have no date log.
+Retain all files with the release evidence. When storage loses both the record
+and the separate signals, no local file can prove completeness. Inspect
+independent timestamped observations and service logs for any such interruption.
+A clean shutdown is counted only after cleanup, Job Object closure and
+successful persistence of the stopped state. The stopped state file contains
+the snapshot just before that final ledger event.
+The report separately counts supervisor starts, unclean shutdowns, process failures
+and worker recovery attempts. Verify actual restoration with the timestamped evidence.
+A `PASS` here attests only to the
 ledger's bounded runtime-recovery history and does not establish production readiness or replace the
 remaining Criterion A evidence below (real logon/reboot, workload, restore rehearsal, and power
 behavior). The runtime home path is the supervisor's actual runtime home (`status --json` reports

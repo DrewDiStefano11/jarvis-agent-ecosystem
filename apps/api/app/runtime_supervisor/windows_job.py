@@ -89,13 +89,17 @@ class WindowsJob:
         if not kernel32.AssignProcessToJobObject(self.handle, process_handle):
             raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        """Report native failure without interrupting other callers' process cleanup."""
         if self.handle is not None:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.restype = wintypes.BOOL
-            kernel32.CloseHandle(self.handle)
+            # Do not reuse or retry a raw handle after an uncertain close.
+            closed = kernel32.CloseHandle(self.handle)
             self.handle = None
+            return bool(closed)
+        return True
 
 
 def resume_initial_thread(process):

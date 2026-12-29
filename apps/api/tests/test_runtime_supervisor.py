@@ -2302,11 +2302,11 @@ def test_supervisor_run_releases_lock_when_job_close_fails(
     config = make_config(tmp_path)
     ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
     supervisor = RuntimeSupervisor(config)
-    released: list[bool] = []
+    released: list[Path] = []
     original_release = SingletonLock.release
 
     def track_release(self: SingletonLock) -> None:
-        released.append(True)
+        released.append(self.path)
         original_release(self)
 
     class FailingJob:
@@ -2321,10 +2321,13 @@ def test_supervisor_run_releases_lock_when_job_close_fails(
     supervisor.stop_requested = True
 
     assert supervisor.run() == 1
-    assert released == [True]
+    assert released == [config.runtime_home / "supervisor.lock", config.lock_path]
     state = read_json(config.state_path)
     assert state is not None
-    assert state["supervisorState"] == "stopped"
+    assert state["supervisorState"] == "failed"
+    assert state["lastCleanSupervisorShutdown"] is None
+    assert state["reliability"]["cleanShutdowns"] == 0
+    assert state["reliability"]["supervisorFailures"] == 1
 
 
 def test_supervisor_run_records_reliability_and_detects_unclean_previous_state(
@@ -2419,3 +2422,260 @@ def test_doctor_reports_uninstalled_or_unqueryable_autostart(
         else:
             assert autostart_check["status"] == "warning"
             assert "could not verify" in autostart_check["detail"]
+
+
+@pytest.mark.parametrize("damage", ["recursion", "surrogate", "oversize", "huge_totals"])
+def test_supervisor_state_survives_unreadable_reliability_data(tmp_path, monkeypatch, damage):
+    config = make_config(tmp_path)
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    path = config.runtime_home / "reliability.json"
+    raw = b'{"recentEvents": [{"at":"", "kind":"backup.success", "detail":"\\ud800"}]}'
+    if damage == "recursion":
+        raw = b'{"days":' + b"[" * 5000 + b"]" * 5000 + b"}"
+    if damage == "oversize":
+        raw = b"{}" + b" " * 1048576
+    if damage == "huge_totals":
+        from datetime import UTC, datetime, timedelta
+
+        today = datetime.now(UTC).date()
+        counter = b'{"event.supervisor.started":' + b"9" * 4300 + b"}"
+        raw = (
+            b'{"days":{'
+            + b",".join(
+                b'"' + (today - timedelta(days=day)).isoformat().encode() + b'":' + counter
+                for day in (0, 1)
+            )
+            + b"}}"
+        )
+    path.write_bytes(raw)
+    supervisor = RuntimeSupervisor(config)
+
+    class FakeJob:
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", FakeJob)
+    monkeypatch.setattr(supervisor, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(supervisor, "_probe_dependencies", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_ordered", lambda: None)
+    supervisor.stop_requested = True
+    assert supervisor.run() == 0
+    state = read_json(config.state_path)
+    assert state["supervisorState"] == "stopped"
+    assert state["reliability"]["status"] == "blocked"
+    assert not state["reliability"]["recentEvents"]
+    assert path.read_bytes() == raw
+
+
+def test_runtime_home_lock_prevents_conflicting_supervisors(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    assert config.coordination_home != config.runtime_home
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    supervisor = RuntimeSupervisor(config)
+    monkeypatch.setattr(
+        "app.runtime_supervisor.supervisor.WindowsJob", lambda: pytest.fail("child launch")
+    )
+    with SingletonLock(config.runtime_home / "supervisor.lock"):
+        assert supervisor.run() == 2
+        assert not config.state_path.exists()
+        assert not (config.runtime_home / "reliability.json").exists()
+        with SingletonLock(config.lock_path):
+            pass
+
+
+def _idle_supervisor(config, monkeypatch):
+    supervisor = RuntimeSupervisor(config)
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", lambda: None)
+    monkeypatch.setattr(supervisor, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(supervisor, "_probe_dependencies", lambda: None)
+    monkeypatch.setattr(supervisor, "_start_ordered", lambda: None)
+    supervisor.stop_requested = True
+    return supervisor
+
+
+@pytest.mark.parametrize(
+    ("prior", "last", "expected"), [("running", "stopped", 0), ("stopped", "running", 1)]
+)
+def test_previous_shutdown_is_measured_under_lifetime_locks(
+    tmp_path, monkeypatch, prior, last, expected
+):
+    config = make_config(tmp_path)
+    ensure_supervisor_homes(config.runtime_home, config.coordination_home, config.repository)
+    atomic_write_json(config.state_path, {"supervisorState": prior})
+    supervisor = _idle_supervisor(config, monkeypatch)
+    with SingletonLock(config.lock_path):
+        atomic_write_json(
+            config.state_path,
+            {"supervisorState": last, "lastCleanSupervisorShutdown": "2026-10-01T00:00:00Z"},
+        )
+    assert supervisor.run() == 0
+    assert summarize(config.runtime_home)["uncleanShutdownsDetected"] == expected
+
+
+def test_final_state_failure_prevents_clean_shutdown(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    supervisor = _idle_supervisor(config, monkeypatch)
+    save = supervisor._write_state
+
+    def reject(state, **extra):
+        if state == "stopped":
+            raise OSError("simulated failure")
+        return save(state, **extra)
+
+    monkeypatch.setattr(supervisor, "_write_state", reject)
+    assert supervisor.run() == 1
+    summary = summarize(config.runtime_home)
+    assert summary["supervisorFailures"] == 1 and summary["cleanShutdowns"] == 0
+    assert read_json(config.state_path)["supervisorState"] == "failed"
+    with SingletonLock(config.lock_path), SingletonLock(config.runtime_home / "supervisor.lock"):
+        pass
+
+
+@pytest.mark.parametrize("fault", ["ownership", "ledger_and_marker"])
+def test_runtime_gap_survives_ownership_or_marker_outage(tmp_path, monkeypatch, fault):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor import reliability
+    from app.runtime_supervisor import supervisor as module
+    from tests.test_host_acceptance import _write_reliability_window, host
+
+    config = make_config(tmp_path)
+    home = config.runtime_home
+    ensure_supervisor_homes(home, config.coordination_home, config.repository)
+    _write_reliability_window(home, days=8)
+    start = datetime.now(UTC) - timedelta(days=7)
+    assert host.evaluate_reliability(home, 8, start=start)["status"] == "PASS"
+    supervisor = _idle_supervisor(config, monkeypatch)
+    original = module.record_event
+    marker = Path.open
+
+    def restricted(path, *args, **kwargs):
+        if path.name.startswith("reliability-gap-"):
+            raise PermissionError("no new marker")
+        return marker(path, *args, **kwargs)
+
+    def outage():
+        with monkeypatch.context() as faults:
+            if fault == "ownership":
+                faults.setattr(module, "verified_runtime_home", lambda *args: False)
+                faults.setattr(
+                    module,
+                    "record_event",
+                    lambda *a, **k: pytest.fail("reopened an unverified path"),
+                )
+            else:
+
+                def fail_write(*args, **kwargs):
+                    raise OSError("write failed")
+
+                faults.setattr(reliability, "atomic_write_json", fail_write)
+                faults.setattr(Path, "open", restricted)
+            assert not supervisor._record_reliability(
+                "process.failure", component="api", detail="redacted"
+            )
+            assert supervisor._reliability_summary()["status"] == "blocked"
+            assert host.evaluate_reliability(home, 8, start=start)["ledgerEvidence"] == "write_gap"
+        assert module.record_event is original
+
+    monkeypatch.setattr(supervisor, "_start_ordered", outage)
+    assert supervisor.run() == 0
+    assert read_json(config.state_path)["reliability"]["status"] == "blocked"
+    assert next(home.glob("reliability-gap-*.flag")).is_file()
+    assert _idle_supervisor(config, monkeypatch).run() == 0
+    monkeypatch.setattr(host, "run_check", lambda *a, **kw: pytest.fail("live dispatch"))
+    code = host.main(
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "--reliability-runtime-home",
+            str(home),
+            "--campaign-start",
+            start.isoformat(),
+            "--local-model",
+            "--model",
+            "fixture",
+        ]
+    )
+    report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
+    assert code == 2 and report["checks"][0]["ledgerEvidence"] == "write_gap"
+    assert report["checks"][1]["reason"] == "requested_preflight_not_passing"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [b"\xff", b"[" * 5000 + b"]" * 5000, b'{"n":' + b"1" * 5000 + b"}"],
+    ids=["invalid-utf8", "nested", "oversized-number"],
+)
+def test_corrupt_ownership_cannot_hide_missed_event(tmp_path, monkeypatch, bad):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor import supervisor as module
+    from tests.test_host_acceptance import _write_reliability_window, host
+
+    config = make_config(tmp_path)
+    home = config.runtime_home
+    ensure_supervisor_homes(home, config.coordination_home, config.repository)
+    _write_reliability_window(home, days=8)
+    start = datetime.now(UTC) - timedelta(days=7)
+    assert host.evaluate_reliability(home, 8, start=start)["status"] == "PASS"
+    marker = home / ".jarvis-supervisor-runtime.json"
+    original = marker.read_bytes()
+    supervisor = _idle_supervisor(config, monkeypatch)
+
+    def corrupt_marker():
+        marker.write_bytes(bad)
+        try:
+            with monkeypatch.context() as faults:
+
+                def untrusted_write(*args, **kwargs):
+                    pytest.fail("ordinary write under unknown ownership")
+
+                faults.setattr(module, "record_event", untrusted_write)
+                faults.setattr(module, "mark_write_gap", untrusted_write)
+                assert not supervisor._record_reliability("process.failure", component="api")
+                supervisor._retry_gap_markers()
+                assert not supervisor._record_reliability("supervisor.failed")
+                assert (
+                    host.evaluate_reliability(home, 8, start=start)["ledgerEvidence"] == "write_gap"
+                )
+        finally:
+            marker.write_bytes(original)
+
+    monkeypatch.setattr(supervisor, "_start_ordered", corrupt_marker)
+    assert supervisor.run() == 0
+    assert _idle_supervisor(config, monkeypatch).run() == 0
+    assert host.evaluate_reliability(home, 8, start=start)["ledgerEvidence"] == "write_gap"
+
+
+@pytest.mark.parametrize("native", [0, 1])
+def test_real_windows_job_close_status_controls_shutdown(tmp_path, monkeypatch, native):
+    from types import SimpleNamespace
+
+    from app.runtime_supervisor import windows_job
+
+    config = make_config(tmp_path)
+    supervisor = _idle_supervisor(config, monkeypatch)
+    job = object.__new__(windows_job.WindowsJob)
+    job.handle = 123
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", lambda: job)
+    calls = []
+
+    def close(handle):
+        calls.append(handle)
+        return native
+
+    def dll(name, *, use_last_error):
+        assert name == "kernel32" and use_last_error
+        return SimpleNamespace(CloseHandle=close)
+
+    monkeypatch.setattr(windows_job, "ctypes", SimpleNamespace(WinDLL=dll))
+    assert supervisor.run() == (0 if native else 1)
+    assert calls == [123]
+    assert job.handle is None
+    state = read_json(config.state_path)
+    assert state["supervisorState"] == ("stopped" if native else "failed")
+    summary = summarize(config.runtime_home)
+    assert summary["supervisorFailures"] == 1 - native
+    assert summary["cleanShutdowns"] == native
+    with SingletonLock(config.lock_path), SingletonLock(config.runtime_home / "supervisor.lock"):
+        pass

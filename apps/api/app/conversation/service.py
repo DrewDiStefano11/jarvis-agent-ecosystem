@@ -50,16 +50,24 @@ def _bounded_reply(reply, finish_reason):
     return (text[: ends[-1]] if ends else text) + "\n\n" + notice
 
 
+_CREDENTIAL_PREFIX = re.compile(
+    r"(?<![a-z0-9-])(?:"
+    r"(?:gh[pousr]_|github_pat_|sk-|gsk_)[a-z0-9_-]+"
+    r"|(?-i:AKIA[0-9A-Z]+|AIza[0-9A-Za-z_-]+)"
+    r")"
+    r"|\bbearer\s+\S+"
+    r"|\bbasic\s+(?:[a-z0-9+/]+(?-i:[A-Z0-9+/=])[a-z0-9+/=]*|\S{16,})"
+    r"|(?:api|private)[ _-]*key",
+    re.I,
+)
+
+
 def _task_label(title):
     label = " ".join(title.split())
     if (
         SECRET_KEY.search(label)
         or redact_secrets(label) != label
-        or re.search(
-            r"gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s|\bbasic\s+(?:[a-z0-9+/]+(?-i:[A-Z0-9+/=])[a-z0-9+/=]*|\S{16,})|(?:api|private)[ _-]*key",
-            label,
-            re.I,
-        )
+        or _CREDENTIAL_PREFIX.search(label)
     ):
         return "[title withheld]"
     return label[:120]

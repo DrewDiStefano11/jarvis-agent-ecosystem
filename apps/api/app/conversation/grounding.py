@@ -103,13 +103,6 @@ _ACTIONS = (
         r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b)))",
     ),
     (
-        "roll (?:out|back)",
-        "rolled (?:out|back)",
-        "rolled (?:out|back)",
-        "rolling (?:out|back)",
-        r"(?:(?:a|the|our|your|this|that) )?(?:(?:new|last|latest) )?(?:releases?|builds?|versions?|updates?|code|apps?|services?|deployment|changes?)",
-    ),
-    (
         "publish|merge|approve",
         "published|merged|approved",
         "published|merged|approved",
@@ -121,21 +114,31 @@ _PRESENT_ACTION = "|".join(f"(?:{present}) (?:{target})" for present, _, _, _, t
 _COMPLETED_ACTION = "|".join(f"(?:{past}) (?:{target})" for _, past, _, _, target in _ACTIONS)
 _PERFECT_ACTION = "|".join(f"(?:{perfect}) (?:{target})" for _, _, perfect, _, target in _ACTIONS)
 _ONGOING_ACTION = "|".join(f"(?:{ongoing}) (?:{target})" for _, _, _, ongoing, target in _ACTIONS)
-# Deploy can stand on its own ("Can you deploy?"). Keep it adjacent
-# to the subject so an explanation of deployment stays conversational.
+# Keep deployment verbs adjacent to the subject so explanations remain
+# conversational. Particles can follow the object ("roll it back") or
+# precede it ("roll back to v2"). Leave other senses such as dough alone.
+_RELEASE = (
+    r"(?:(?:a|the|our|your|this|that) )?(?:(?:new|last|latest|previous|old) )?"
+    r"(?:releases?|builds?|versions?|updates?|code|apps?|services?|deployments?|changes?|patch(?:es)?|hotfix(?:es)?)"
+)
+_ROLL_OBJECT = rf"(?:{_RELEASE}|it|this|that|them|these|those)"
+_PARTICLE = (
+    rf"(?: (?:out|back) (?:{_ROLL_OBJECT}|to\b)"
+    rf"| {_ROLL_OBJECT} (?:out|back)| back(?=\s*(?:[?.!,;]|$)))"
+)
 _DEPLOY = r"(?:re)?deploy"
-_PRESENT_ACTION += rf"|{_DEPLOY}"
-_COMPLETED_ACTION += rf"|{_DEPLOY}ed"
-_PERFECT_ACTION += rf"|{_DEPLOY}ed"
-_ONGOING_ACTION += rf"|{_DEPLOY}ing"
+_PRESENT_ACTION += rf"|{_DEPLOY}|roll{_PARTICLE}"
+_COMPLETED_ACTION += rf"|{_DEPLOY}ed|rolled{_PARTICLE}"
+_PERFECT_ACTION += rf"|{_DEPLOY}ed|rolled{_PARTICLE}"
+_ONGOING_ACTION += rf"|{_DEPLOY}ing|rolling{_PARTICLE}"
 _ABILITY_QUESTION = re.compile(
     r"\b(?:(?:can|could|will|would) you (?:please )?|are you able to )"
     rf"(?:{_PRESENT_ACTION})\b"
     rf"|\bare you (?:currently )?(?:{_ONGOING_ACTION})\b"
     rf"|\b(?:did you (?:{_PRESENT_ACTION})|have you (?:{_PERFECT_ACTION}))\b"
 )
-_REMINDER_COMMAND = re.compile(
-    rf"^(?:please[ ,]+)?(?=(?:remind|set|create|schedule) )(?:{_PRESENT_ACTION})\b"
+_OPERATION_COMMAND = re.compile(
+    rf"^(?:please[ ,]+)?(?=(?:remind|set|create|schedule|roll|{_DEPLOY})\b)(?:{_PRESENT_ACTION})\b"
 )
 _AUTHORITY_POSSESSION = (
     r"(?:web|internet|live web|tool|file|calendar|browser) access|tools?\b|a (?:web )?browser\b"
@@ -195,7 +198,7 @@ def operational_topic(text, previous=None):
     query = text.lower().strip()
     # First-person web, tool, and execution questions stay grounded even with a
     # trailing follow-up sentence after the question mark.
-    if route_capability_question(query) or _REMINDER_COMMAND.match(query):
+    if route_capability_question(query) or _OPERATION_COMMAND.match(query):
         return "capabilities"
     # A trigger word alone should never reinterpret a greeting or a personal statement.
     if not (

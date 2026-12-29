@@ -9,6 +9,7 @@ import { ActionDrawer } from '../components/ActionDrawer'
 import { WorkDistribution, matchesWorkFilter, type WorkFilter } from '../components/WorkDistribution'
 import { SnapshotActivity } from '../components/SnapshotActivity'
 import { useAppStore } from '../state/AppStore'
+import { measuredOutbox } from '../state/outbox'
 import '../styles/dashboard.css'
 
 const PlanningInspector = lazy(() => import('./Runtime').then(module => ({ default: module.Runtime })))
@@ -47,7 +48,15 @@ export function Dashboard() {
   useEffect(() => { void loadIdentities?.().catch(() => { /* Shared projection reports errors. */ }) }, [loadIdentities])
 
   const stale = Boolean(error || resyncRequired || connection !== 'connected')
-  const worker = system?.autonomousWorker
+  const outbox = measuredOutbox(system)
+  const configuration = system?.autonomousWorker
+  const worker = system?.databaseHealthy && system.schemaCurrent
+    && configuration?.reasonCode !== 'autonomous_worker_status_unavailable'
+    && configuration?.reasonCode !== 'schema_unavailable' ? configuration : undefined
+  const execution = configuration?.enabled === false ? 'Disabled'
+    : worker ? worker.status.replaceAll('_', ' ') : 'Unknown'
+  const provider = configuration?.providerReady == null ? 'Unknown'
+    : configuration.providerReady ? 'Configured' : 'Not configured'
   const registryValue = runtime.identityError ? 'Unavailable' : runtime.identityLoaded ? runtime.identities.length : runtime.identityLoading ? 'Loading...' : 'Not loaded'
   const pending = approvals.filter(approval => approval.status === 'pending')
   const roots = tasks.filter(task => !task.parentTaskId)
@@ -62,7 +71,7 @@ export function Dashboard() {
   const attention: { title: string; detail: string; inspector: Inspector }[] = []
   if (system?.emergencyStop) attention.push({ title: 'Emergency stop is active', detail: 'Review interrupted work before resuming the system.', inspector: 'system' })
   if (system && (!system.databaseHealthy || !system.schemaCurrent)) attention.push({ title: 'Database needs attention', detail: 'Inspect connectivity and migration state.', inspector: 'system' })
-  if (system?.outboxExhaustedCount) attention.push({ title: `${system.outboxExhaustedCount} event deliveries exhausted`, detail: 'Durable events need operator reconciliation.', inspector: 'system' })
+  if (outbox?.outboxExhaustedCount) attention.push({ title: `${outbox.outboxExhaustedCount} event deliveries exhausted`, detail: 'Durable events need operator reconciliation.', inspector: 'system' })
   if (system?.staleWorkerCount || system?.expiredLeaseCount) attention.push({ title: 'Worker or lease recovery needed', detail: `${system.staleWorkerCount} stale workers; ${system.expiredLeaseCount} expired leases`, inspector: 'system' })
   if (worker?.enabled && worker.status !== 'healthy' && worker.status !== 'ready') attention.push({ title: `Local execution: ${worker.status}`, detail: worker.reasonCode?.replaceAll('_', ' ') ?? 'Inspect worker configuration and provider readiness.', inspector: 'planning' })
   if (system?.recoveryRequired) attention.push({ title: 'Demonstration recovery required', detail: 'A simulator workflow remains at its persisted checkpoint.', inspector: 'system' })
@@ -72,7 +81,7 @@ export function Dashboard() {
   const health = [
     ['API', system?.status ?? 'unavailable'],
     ['Database', !system ? 'unavailable' : !system.databaseHealthy ? 'unavailable' : system.schemaCurrent ? 'current' : 'stale'],
-    ['Event delivery', !system ? 'unavailable' : system.outboxExhaustedCount ? 'exhausted' : system.outboxPendingCount ? `${system.outboxPendingCount} pending` : 'clear'],
+    ['Event delivery', !outbox ? 'unavailable' : outbox.outboxExhaustedCount ? 'exhausted' : outbox.outboxPendingCount ? `${outbox.outboxPendingCount} pending` : 'clear'],
   ]
 
   return (
@@ -129,7 +138,7 @@ export function Dashboard() {
         </button>
         <button type="button" className="dashboard-kpi" onClick={() => setInspector('planning')}>
           <span className="kpi-icon"><NavIcon name="planning" /></span>
-          <span><small>Local execution</small><strong className="kpi-state">{!worker ? 'Unknown' : worker.enabled ? worker.status.replaceAll('_', ' ') : 'Disabled'}</strong><small>{!worker ? 'Provider unavailable' : worker.providerReady ? 'Provider configured' : 'Provider not ready'}</small></span>
+          <span><small>Local execution</small><strong className="kpi-state">{execution}</strong><small>{provider === 'Unknown' ? 'Provider configuration unknown' : `Provider ${provider.toLowerCase()}`}</small></span>
         </button>
       </div>
 
@@ -187,7 +196,7 @@ export function Dashboard() {
               ))}
             </dl>
             <p className="mc-note">
-              {!system ? 'Health unavailable' : !attention.length ? (error ? 'Last-known snapshot reported no system blockers. Refresh to confirm.' : 'No system blockers reported') : 'Review reported blockers above.'}
+              {!system || !outbox ? 'Health unavailable' : !attention.length ? (stale ? 'Last-known snapshot reported no system blockers. Refresh to confirm.' : 'No system blockers reported') : 'Review reported blockers above.'}
             </p>
           </section>
 
@@ -275,13 +284,13 @@ export function Dashboard() {
               <div className="runtime-readiness-banner">
                 <NavIcon name="provider" />
                 <div>
-                  <strong>{!worker ? 'Execution status unavailable' : worker.enabled ? worker.status.replaceAll('_', ' ') : 'Local execution is disabled'}</strong>
-                  <p>{worker?.providerReady ? 'Provider configured; a task plan still requires approval.' : 'Prepare a plan to inspect the available setup.'}</p>
+                  <strong>{execution === 'Disabled' ? 'Local execution is disabled' : execution === 'Unknown' ? 'Execution status unavailable' : execution}</strong>
+                  <p>{configuration?.providerReady ? 'Provider configured. Verify qualification and capacity before dispatch.' : 'Prepare a plan to inspect the available setup.'}</p>
                 </div>
               </div>
               <div className="readiness-path">
                 <div><NavIcon name="agents" /><span><small>Registered identities</small><strong>{registryValue}</strong></span></div>
-                <div><NavIcon name="provider" /><span><small>Local provider</small><strong>{worker ? (worker.providerReady ? 'Configured' : 'Not configured') : 'Unknown'}</strong></span></div>
+                <div><NavIcon name="provider" /><span><small>Provider setup</small><strong>{provider}</strong></span></div>
                 <div><NavIcon name="approvals" /><span><small>Workspace execution</small><strong>Separate approval</strong></span></div>
               </div>
               {runtime.identityError && <p role="alert">{runtime.identityError}</p>}

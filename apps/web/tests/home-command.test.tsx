@@ -235,7 +235,17 @@ describe('Home Command Interface', () => {
     expect(store.goals.submit).not.toHaveBeenCalled()
   })
 
-  it.each(['Improve task-level retries', 'Create risk-based review', 'Fix disk-space monitoring', 'Explain basic algebra'])('retains ordinary task titles for %s', title => {
+  it.each([
+    'Improve task-level retries',
+    'Create risk-based review',
+    'Fix disk-space monitoring',
+    'Explain basic algebra',
+    'Expand Slovakia regional pilot',
+    'Summarize boroughs_2026 metrics',
+    'Track weighs_tonnes schema',
+    'Migrate logsk_events table',
+    'Audit non-sk-route fallback',
+  ])('retains ordinary task titles for %s', title => {
     const store = makeStore()
     store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
     store.approvals = []
@@ -246,7 +256,18 @@ describe('Home Command Interface', () => {
     expect(document.querySelector('.workspace-answer')).toHaveTextContent(title)
   })
 
-  it.each(['Replace sk-EXAMPLE', 'Rotate github_pat_EXAMPLE', 'API key: EXAMPLE', 'private_key=EXAMPLE', 'Authorization: Basic EXAMPLE'])('withholds sensitive task labels on Home and in answers for %s', title => {
+  it.each([
+    'Replace sk-EXAMPLE',
+    'OPENAI_KEY=sk-EXAMPLE',
+    'Rotate ghp_EXAMPLE',
+    'Rotate github_pat_EXAMPLE',
+    'Revoke AKIAIOSFODNN7EXAMPLE',
+    'Revoke AIzaSyEXAMPLE',
+    'Revoke gsk_EXAMPLE',
+    'API key: EXAMPLE',
+    'private_key=EXAMPLE',
+    'Authorization: Basic EXAMPLE',
+  ])('withholds sensitive task labels on Home and in answers for %s', title => {
     const store = makeStore()
     store.tasks = [{ ...store.tasks[0]!, title, status: 'completed', completedAt: '2026-12-29T01:00:00Z' }]
     store.approvals = []
@@ -257,6 +278,10 @@ describe('Home Command Interface', () => {
     fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What tasks have you actually completed?' } })
     fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
     expect(document.querySelector('.workspace-answer')).toHaveTextContent('[title withheld]')
+    expect(document.body).not.toHaveTextContent('EXAMPLE')
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'Status of example' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }))
+    expect(document.querySelector('.workspace-answer')).toHaveTextContent('Matching tasks · 0')
     expect(document.body).not.toHaveTextContent('EXAMPLE')
   })
 

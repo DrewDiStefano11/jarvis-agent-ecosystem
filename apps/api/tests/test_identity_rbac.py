@@ -813,6 +813,129 @@ def test_resource_policies_match_every_active_subject(service, subject_type):
     assert decision.reason_code == "direct_grant"
     assert decision.matched_grants[0].startswith("policy:")
 
+    # Compare the stable-key and direct action paths with a non-derived key.
+    service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="access.door",
+            display_name="Door access",
+            resource_type="door",
+            action="enter",
+        ),
+    )
+    assert service.check_permission_resource_access(
+        actor.id, "access.door", "door", "door-a"
+    ) == service.check_resource_access(actor.id, "door", "door-a", "enter")
+
+
+def test_keyed_resource_decision_uses_current_transaction_and_bounded_queries(service):
+    from sqlalchemy import event
+
+    from app.db.models import IdentityAgentRow, IdentityPermissionRow
+
+    actor = agent(service, "agent.stable")
+    service.transition(actor.id, "active")
+    permission = service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="access.door",
+            display_name="Door access",
+            resource_type="door",
+            action="enter",
+        ),
+    )
+    service.assign_permission(
+        actor.id, AssignPermissionRequest(permission_id=permission.id, effect="allow")
+    )
+    with service.sessions.begin() as s:
+
+        def check(key="access.door", kind="door"):
+            return service.check_permission_resource_access(
+                actor.id, key, kind, "door-a", session=s
+            )
+
+        assert check().allowed
+        statements = []
+
+        def capture(*args):
+            statements.append(args[2])
+
+        connection = s.connection()
+        event.listen(connection, "before_cursor_execute", capture)
+        try:
+            first = check()
+            assert first.allowed and len(first.matched_grants) == 1
+            assert 0 < len(statements) <= 4
+            assert any("identity_permissions" in sql for sql in statements)
+            assert any("access_policies" in sql for sql in statements)
+        finally:
+            event.remove(connection, "before_cursor_execute", capture)
+
+        assert check("unknown").reason_code == "permission_unknown"
+        assert check(kind="asset").reason_code == "resource_type_mismatch"
+        policy = ResourceAccessPolicyRow(
+            id="policy-current",
+            subject_type="all",
+            subject_id=None,
+            resource_type="door",
+            resource_id="door-a",
+            action="enter",
+            effect="deny",
+        )
+        s.add(policy)
+        s.flush()
+        denied = check()
+        assert denied == service.check_resource_access(
+            actor.id, "door", "door-a", "enter", session=s
+        )
+        assert not denied.allowed and denied.matched_denials == ["policy:policy-current"]
+        policy.revoked_at = datetime.now(UTC)
+        s.flush()
+        assert check() == first
+        person = s.get(IdentityAgentRow, actor.id)
+        person.is_enabled = False
+        s.flush()
+        assert check().reason_code == "actor_inactive"
+        person.is_enabled = True
+        definition = s.get(IdentityPermissionRow, permission.id)
+        definition.is_enabled = False
+        s.flush()
+        assert check().reason_code == "permission_unknown"
+
+
+def test_resource_preselection_failure_does_not_return_direct_grant(service, monkeypatch):
+    from app.identity.service import _ANY_POLICY
+
+    actor = agent(service, "agent.failure")
+    service.transition(actor.id, "active")
+    permission = service.create_definition(
+        "permission",
+        CreatePermissionRequest(
+            stable_key="access.door",
+            display_name="Door access",
+            resource_type="door",
+            action="enter",
+        ),
+    )
+    service.assign_permission(
+        actor.id, AssignPermissionRequest(permission_id=permission.id, effect="allow")
+    )
+    with service.sessions.begin() as s:
+        original = s.scalar
+
+        def unavailable(statement, *args, **kwargs):
+            if statement is _ANY_POLICY:
+                raise RuntimeError("unavailable")
+            return original(statement, *args, **kwargs)
+
+        monkeypatch.setattr(s, "scalar", unavailable)
+        result = service.check_permission_resource_access(
+            actor.id, "access.door", "door", "door-a", session=s
+        )
+        assert not result.allowed
+        assert result.reason_code == "evaluation_failed"
+        assert not result.matched_grants
+
 
 def test_resource_policy_role_subject_respects_assignment_scope(service):
     actor = agent(service, "agent.policy.scope")

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from app.context.security import detect_injection, redact_sensitive_data
 from app.conversation.grounding import claims_unavailable_authority, operational_topic
+from app.conversation.service import _CREDENTIAL_PREFIX
 from app.core.errors import DomainError
 from app.model_providers.contracts import (
     MessageRole,
@@ -22,6 +23,10 @@ _PROMPT = (
     "workspace state, previous conversation, browsing, file access or action authority. "
     "Never claim to have inspected or performed anything for the user."
 )
+_DISCLOSED_SECRET = re.compile(
+    r"\b(?:my |the )?(?:password|secret|api[ _-]*key|access[ _-]*token)\s+(?:is|was)\b",
+    re.I,
+)
 
 
 def _safe(text):
@@ -29,13 +34,8 @@ def _safe(text):
         redact_secrets(text) == text
         and not redact_sensitive_data(text)[1]
         and not detect_injection(text)
-        and not re.search(
-            r"gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s|(?:api|private)[ _-]*key"
-            r"|\bbasic\s+(?:[a-z0-9+/]+(?-i:[A-Z0-9+/=])[a-z0-9+/=]*|\S{16,})"
-            r"|\b(?:my |the )?(?:password|secret|api[ _-]*key|access[ _-]*token)\s+(?:is|was)\b",
-            text,
-            re.I,
-        )
+        and not _CREDENTIAL_PREFIX.search(text)
+        and not _DISCLOSED_SECRET.search(text)
     )
 
 

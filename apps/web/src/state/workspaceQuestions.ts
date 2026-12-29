@@ -67,7 +67,9 @@ export function recordedCompletions(tasks: readonly Task[]) {
 // Match the Home conversation boundary before showing user-supplied task
 // and approval labels in command answers, activity cards or review prompts.
 export function taskLabel(title: string) {
-  return /(?:api|private)[\s_-]*key|authorization|password|credential|secret|token|gh[pousr]_|github_pat_|\bsk-|AKIA|AIza|gsk_|\bbearer\s/i.test(title)
+  return /(?:api|private)[\s_-]*key|authorization|password|credential|secret|token|\bbearer\s+\S+/i.test(title)
+    || /(?<![A-Za-z0-9-])(?:gh[pousr]_|github_pat_|sk-|gsk_)[A-Za-z0-9_-]+/i.test(title)
+    || /(?<![A-Za-z0-9-])(?:AKIA[0-9A-Z]+|AIza[0-9A-Za-z_-]+)/.test(title)
     || /\b[Bb][Aa][Ss][Ii][Cc]\s+(?:[A-Za-z0-9+/]+[A-Z0-9+/=][A-Za-z0-9+/=]*|\S{16,})/.test(title)
     ? '[title withheld]' : title
 }

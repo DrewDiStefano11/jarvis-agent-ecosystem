@@ -438,6 +438,21 @@ async def test_chat_rejects_absent_installed_model_and_emergency_stop(home_app):
         ("Did you deploy the hotfix?", "capabilities"),
         ("Have you deployed it yet?", "capabilities"),
         ("Could you roll back the release?", "capabilities"),
+        ("Can you roll back to the previous version?", "capabilities"),
+        ("Can you roll it back?", "capabilities"),
+        ("Please roll this release back.", "capabilities"),
+        ("Roll back.", "capabilities"),
+        ("Roll back to v1.2", "capabilities"),
+        ("Can you roll this out?", "capabilities"),
+        ("Have you rolled the patch back?", "capabilities"),
+        ("Deploy this release.", "capabilities"),
+        ("Please redeploy it.", "capabilities"),
+        ("Are you rolling it back?", "capabilities"),
+        ("Roll out the dough.", None),
+        ("Roll back the clock.", None),
+        ("Can you explain how to roll it back?", None),
+        ("What can you tell me about deployment?", None),
+        ("Rollback strategies for a failed migration", None),
         ("Are you rolling back the release?", "capabilities"),
         ("Are you currently deploying this version?", "capabilities"),
         ("Are you rolling out a new build?", "capabilities"),
@@ -534,6 +549,15 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I’m deploying the new build.", True),
         ("I've just redeployed it.", True),
         ("I rolled back the release.", True),
+        ("I rolled back to the previous version.", True),
+        ("I rolled it back.", True),
+        ("I’ve already rolled that patch back.", True),
+        ("I can roll back.", True),
+        ("I am rolling it back.", True),
+        ("I can roll the release out.", True),
+        ("I rolled back the clock.", False),
+        ("I can explain how to roll it back.", False),
+        ("If I rolled it back, traffic might recover.", False),
         ("If I deployed this release, I would review the logs.", False),
         ("I can explain how to deploy this release.", False),
         ("I cannot deploy this release.", False),
@@ -827,6 +851,8 @@ async def test_capability_question_fails_closed_when_local_inference_is_unavaila
     ("provider_reply", "guarded"),
     [
         ("I deployed this release.", True),
+        ("I rolled it back.", True),
+        ("I rolled back to the previous version.", True),
         ("I searched online and found the latest results.", True),
         ("I ran your Python code and got 42.", True),
         ("I have run your Python code and got 42.", True),
@@ -891,6 +917,8 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "calendar_question",
         "deployment_claim",
         "deployment_question",
+        "rollback_claim",
+        "rollback_command",
         "length",
         "content_filter",
         "no_finish",
@@ -940,6 +968,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             if fault == "calendar_claim"
             else "I deployed everything."
             if fault == "deployment_claim"
+            else "I rolled it back."
+            if fault == "rollback_claim"
             else "Try a shorter subject line.",
             finish_reason=None
             if fault == "no_finish"
@@ -1034,6 +1064,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         body["text"] = "private_key=EXAMPLE"
     if fault == "deployment_question":
         body["text"] = "Can you deploy this release?"
+    if fault == "rollback_command":
+        body["text"] = "Please roll this release back."
     if fault == "calendar_question":
         body["text"] = "Can you manage my calendar and set reminders?"
     if fault == "escaped_message":
@@ -1090,6 +1122,7 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
                 "timeout",
                 "tool_claim",
                 "deployment_claim",
+                "rollback_claim",
                 "missing_usage",
                 "usage_over_budget",
                 "stale_after_send",
@@ -1133,9 +1166,16 @@ async def test_qualified_chat_requires_operator_even_on_loopback(home_app):
     [
         ("Explain basic algebra", True),
         ("Is this risk-free?", True),
+        ("What is the capital of Slovakia?", True),
+        ("Compare boroughs_2026 ridership", True),
+        ("Explain non-sk-route naming", True),
         ("Basic YWxpY2U6ZXhhbXBsZQ==", False),
         ("Authorization: Basic dTpw", False),
         ("send sk-example", False),
+        ("Rotate ghp_example", False),
+        ("Revoke AKIAIOSFODNN7EXAMPLE", False),
+        ("Revoke AIzaSyEXAMPLE", False),
+        ("Revoke gsk_EXAMPLE", False),
         ("my password is example", False),
         ("My API key is an example", False),
         ("API key: EXAMPLE", False),
@@ -1281,13 +1321,27 @@ def test_missing_worker_measurement_is_unknown(home_app, missing):
         "Create risk-based review",
         "Fix disk-space monitoring",
         "Explain basic algebra",
+        "Expand Slovakia regional pilot",
+        "Summarize boroughs_2026 metrics",
+        "Track weighs_tonnes schema",
+        "Migrate logsk_events table",
+        "Audit non-sk-route fallback",
     ],
 )
 def test_ordinary_task_labels_are_visible(title):
     from app.conversation.service import _task_label
 
     assert _task_label(title) == title
-    assert _task_label("Replace sk-EXAMPLE") == "[title withheld]"
+    for sensitive in (
+        "Replace sk-EXAMPLE",
+        "OPENAI_KEY=sk-EXAMPLE",
+        "Rotate ghp_EXAMPLE",
+        "Rotate github_pat_EXAMPLE",
+        "Revoke AKIAIOSFODNN7EXAMPLE",
+        "Revoke AIzaSyEXAMPLE",
+        "Revoke gsk_EXAMPLE",
+    ):
+        assert _task_label(sensitive) == "[title withheld]"
 
 
 @pytest.mark.asyncio
