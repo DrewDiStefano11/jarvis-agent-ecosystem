@@ -1082,7 +1082,7 @@ def test_gap_detection_covers_only_observed_dates_and_unreadable_markers(tmp_pat
 
 @pytest.mark.parametrize(
     "content",
-    [b"x", b"2026-01-01", b"2026-02-30\\n", b"0" * 65537],
+    [b"x", b"2026-01-01", b"2026-02-30\n", b"0" * 65537],
     ids=["partial", "missing-eol", "invalid-date", "oversize"],
 )
 def test_invalid_durable_gap_dates_block_older_ledger(tmp_path, content):

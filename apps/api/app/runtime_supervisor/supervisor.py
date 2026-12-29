@@ -396,6 +396,7 @@ class RuntimeSupervisor:
         detail: str | None = None,
     ) -> bool:
         observed = datetime.now(UTC)
+        self._retry_gap_markers()
         if not verified_runtime_home(self.config.runtime_home, self.config.repository):
             self._record_gap(observed.date())
             if self.logger is not None:
@@ -403,7 +404,6 @@ class RuntimeSupervisor:
                     "runtime ownership unavailable, reliability event missed on %s", observed.date()
                 )
             return False
-        self._retry_gap_markers()
         safe_detail = detail
         if safe_detail is not None:
             for secret in self.secret_values:
@@ -548,8 +548,8 @@ class RuntimeSupervisor:
             except Exception as exc:
                 log.warning("could not refresh application shutdown metadata: %s", exc)
             try:
-                if self.job is not None:
-                    self.job.close()
+                if self.job is not None and self.job.close() is False:
+                    raise OSError("Windows Job Object close failed")
             except BaseException as exc:
                 log.exception("could not close Windows Job Object: %s", exc)
                 if cleanup_failure is None:

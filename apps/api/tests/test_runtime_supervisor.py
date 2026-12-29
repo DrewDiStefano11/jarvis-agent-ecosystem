@@ -2599,3 +2599,83 @@ def test_runtime_gap_survives_ownership_or_marker_outage(tmp_path, monkeypatch, 
     report = json.loads(next((tmp_path / "out").glob("*/acceptance.json")).read_bytes())
     assert code == 2 and report["checks"][0]["ledgerEvidence"] == "write_gap"
     assert report["checks"][1]["reason"] == "requested_preflight_not_passing"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [b"\xff", b"[" * 5000 + b"]" * 5000, b'{"n":' + b"1" * 5000 + b"}"],
+    ids=["invalid-utf8", "nested", "oversized-number"],
+)
+def test_corrupt_ownership_cannot_hide_missed_event(tmp_path, monkeypatch, bad):
+    from datetime import UTC, datetime, timedelta
+
+    from app.runtime_supervisor import supervisor as module
+    from tests.test_host_acceptance import _write_reliability_window, host
+
+    config = make_config(tmp_path)
+    home = config.runtime_home
+    ensure_supervisor_homes(home, config.coordination_home, config.repository)
+    _write_reliability_window(home, days=8)
+    start = datetime.now(UTC) - timedelta(days=7)
+    assert host.evaluate_reliability(home, 8, start=start)["status"] == "PASS"
+    marker = home / ".jarvis-supervisor-runtime.json"
+    original = marker.read_bytes()
+    supervisor = _idle_supervisor(config, monkeypatch)
+
+    def corrupt_marker():
+        marker.write_bytes(bad)
+        try:
+            with monkeypatch.context() as faults:
+
+                def untrusted_write(*args, **kwargs):
+                    pytest.fail("ordinary write under unknown ownership")
+
+                faults.setattr(module, "record_event", untrusted_write)
+                faults.setattr(module, "mark_write_gap", untrusted_write)
+                assert not supervisor._record_reliability("process.failure", component="api")
+                supervisor._retry_gap_markers()
+                assert not supervisor._record_reliability("supervisor.failed")
+                assert (
+                    host.evaluate_reliability(home, 8, start=start)["ledgerEvidence"] == "write_gap"
+                )
+        finally:
+            marker.write_bytes(original)
+
+    monkeypatch.setattr(supervisor, "_start_ordered", corrupt_marker)
+    assert supervisor.run() == 0
+    assert _idle_supervisor(config, monkeypatch).run() == 0
+    assert host.evaluate_reliability(home, 8, start=start)["ledgerEvidence"] == "write_gap"
+
+
+@pytest.mark.parametrize("native", [0, 1])
+def test_real_windows_job_close_status_controls_shutdown(tmp_path, monkeypatch, native):
+    from types import SimpleNamespace
+
+    from app.runtime_supervisor import windows_job
+
+    config = make_config(tmp_path)
+    supervisor = _idle_supervisor(config, monkeypatch)
+    job = object.__new__(windows_job.WindowsJob)
+    job.handle = 123
+    monkeypatch.setattr("app.runtime_supervisor.supervisor.WindowsJob", lambda: job)
+    calls = []
+
+    def close(handle):
+        calls.append(handle)
+        return native
+
+    def dll(name, *, use_last_error):
+        assert name == "kernel32" and use_last_error
+        return SimpleNamespace(CloseHandle=close)
+
+    monkeypatch.setattr(windows_job, "ctypes", SimpleNamespace(WinDLL=dll))
+    assert supervisor.run() == (0 if native else 1)
+    assert calls == [123]
+    assert job.handle is None
+    state = read_json(config.state_path)
+    assert state["supervisorState"] == ("stopped" if native else "failed")
+    summary = summarize(config.runtime_home)
+    assert summary["supervisorFailures"] == 1 - native
+    assert summary["cleanShutdowns"] == native
+    with SingletonLock(config.lock_path), SingletonLock(config.runtime_home / "supervisor.lock"):
+        pass
