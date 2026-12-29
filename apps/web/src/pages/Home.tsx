@@ -3,7 +3,9 @@ import { Link, useNavigate } from 'react-router-dom'
 import { Maximize2, Minimize2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { ConversationMemoryScope } from '../components/ConversationMemoryScope'
 import { GoalComposer, type ProactiveSignal } from '../components/GoalComposer'
+import { HomeAcceptedWork } from '../components/HomeAcceptedWork'
 import { HomeDocumentAnswer } from '../components/HomeDocumentAnswer'
 import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
@@ -60,6 +62,7 @@ export function Home() {
 
   const initialPrefs = readHomePrefs()
   const motionLevel = initialPrefs.motionLevel
+  const [memoryThreadId, setMemoryThreadId] = useState<string | null>(null)
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
@@ -74,6 +77,7 @@ export function Home() {
   const [steerBusy, setSteerBusy] = useState(false)
   const [steerFeedback, setSteerFeedback] = useState('')
   const [steerError, setSteerError] = useState('')
+  const [acceptedWork, setAcceptedWork] = useState<{ conversationId: string; actorId: string } | null>(null)
   const [companionTime, setCompanionTime] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   )
@@ -82,6 +86,10 @@ export function Home() {
   const { refresh } = goals
   const refreshChats = chat?.refresh
   const chatThread = chat?.selected
+  const acceptedWorkScope = results.reviewerScope
+  if (acceptedWork && (acceptedWork.conversationId !== chatThread?.id || acceptedWork.actorId !== acceptedWorkScope?.actorId)) {
+    setAcceptedWork(null)
+  }
   const hasThread = Boolean(goals.selected || chatThread)
   const chatTail = useRef<HTMLDivElement>(null)
   const finalTurn = chatThread?.turns.at(-1)?.id
@@ -540,12 +548,30 @@ export function Home() {
                 <IntelligenceCore state={canonicalOrbState} activeAgents={activeTasks.length} size="xs" motionLevel={motionLevel} />
                 <h2 id="conversation-heading">{chatThread.title}</h2>
               </div>
-              {railCollapsed && (
-                <button type="button" className="secondary" onClick={() => setRailCollapsed(false)}>
-                  Show conversations
-                </button>
-              )}
+              <div className="chat-thread-badges">
+                {!isShowcase && (
+                  <button type="button" className="secondary" disabled={chat.busy || chat.loading}
+                    onClick={() => setMemoryThreadId(chatThread.id)}>
+                    Conversation memory
+                  </button>
+                )}
+                {railCollapsed && (
+                  <button type="button" className="secondary" onClick={() => setRailCollapsed(false)}>
+                    Show conversations
+                  </button>
+                )}
+              </div>
             </div>
+            {memoryThreadId === chatThread.id && (
+              <ConversationMemoryScope
+                key={chatThread.id}
+                id={chatThread.id}
+                projects={[...new Set(tasks.flatMap(task => task.projectId ? [task.projectId] : []))]
+                  .sort().map(id => ({ id, title: projectTitle(id) }))}
+                onClose={() => setMemoryThreadId(null)}
+                onSaved={() => setMemoryThreadId(null)}
+              />
+            )}
             <div className="chat-scroll-region">
               <section className="chat-stream" aria-labelledby="conversation-heading" aria-live="polite">
                 {chatThread.historyTruncated && <p className="muted">Showing the 40 most recent turns.</p>}
@@ -572,7 +598,17 @@ export function Home() {
                 <div ref={chatTail} aria-hidden="true" />
               </section>
             </div>
+            {acceptedWork?.conversationId === chatThread.id && acceptedWorkScope?.actorId === acceptedWork.actorId && (
+              <HomeAcceptedWork conversationId={chatThread.id} actorId={acceptedWork.actorId}
+                revision={acceptedWorkScope.revision} refreshing={results.loading} onClose={() => setAcceptedWork(null)} />
+            )}
             <div className="chat-composer-dock">
+              {acceptedWorkScope && results.actorId && !results.error && !isShowcase && (
+                <button type="button" className="secondary" disabled={chat.busy || chat.loading}
+                  onClick={() => setAcceptedWork({ conversationId: chatThread.id, actorId: acceptedWorkScope.actorId })}>
+                  Accepted work
+                </button>
+              )}
               <GoalComposer
                 key={chatThread.id}
                 coreStateOverride={canonicalOrbState}

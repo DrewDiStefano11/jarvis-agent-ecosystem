@@ -90,6 +90,7 @@
     "tests/test_candidate_discovery.py",
     "tests/test_lifecycle_persistence.py",
     "tests/test_model_evaluation.py",
+    "tests/test_conversation_evaluation.py",
     "tests/test_host_acceptance.py",
     "tests/test_office.py",
     "tests/test_outbox_ordering.py",

@@ -19,7 +19,7 @@ from app.models.documents import DocumentAnswer
 _HISTORY = 40
 _TURN_DEADLINE = timedelta(seconds=100)
 # Older readers exclude grounded rows, including when an older build is restored.
-_VISIBLE = ("completed", "grounded")
+VISIBLE_TURN_STATES = ("completed", "grounded")
 
 
 class ConversationTurnRow(Base):
@@ -44,7 +44,7 @@ def _utc(value):
 def _turns(conversation_id):
     return select(ConversationTurnRow).where(
         ConversationTurnRow.conversation_id == conversation_id,
-        ConversationTurnRow.state.in_(_VISIBLE),
+        ConversationTurnRow.state.in_(VISIBLE_TURN_STATES),
     )
 
 
@@ -60,7 +60,7 @@ class ConversationRepository:
                     ConversationTurnRow.conversation_id,
                     func.max(ConversationTurnRow.started_at).label("updated"),
                 )
-                .where(ConversationTurnRow.state.in_(_VISIBLE))
+                .where(ConversationTurnRow.state.in_(VISIBLE_TURN_STATES))
                 .group_by(ConversationTurnRow.conversation_id)
                 .subquery()
             )
@@ -198,7 +198,7 @@ class ConversationRepository:
                     raise DomainError(
                         "CHAT_REQUEST_CHANGED", "Send changed attachments as a new request.", 409
                     )
-                if existing.state in _VISIBLE:
+                if existing.state in VISIBLE_TURN_STATES:
                     return self._view(session, conversation), True
                 if existing.state == "pending" and now - _utc(existing.started_at) < _TURN_DEADLINE:
                     raise DomainError(

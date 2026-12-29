@@ -455,7 +455,7 @@ def home_question(web, text, *, rows=None, thread=None, request_id=None, status=
     return payload(response)
 
 
-def home_model(app, answer=None):
+def home_model(app, answer=None, *, ordinary_requests=None):
     prompts = []
     provider = app.state.model_router.registry.get("ollama")
 
@@ -468,6 +468,8 @@ def home_model(app, answer=None):
         body = json.loads(request.content)
         assert "tools" not in body
         if not body.get("format"):
+            if ordinary_requests is not None:
+                ordinary_requests.append(body)
             return httpx.Response(
                 200, json={"model": "fixture:local", "message": {"content": "Hello."}, "done": True}
             )
@@ -539,7 +541,8 @@ def test_home_documents_restore_follow_up_and_hide_deleted_history(web, document
         web, payload(upload(web, "report.md", b"# Dates\nThe conference starts on 14 June."))
     )
     csv = process(web, payload(upload(web, "budget.csv", b"Item,Count\nChairs,17")))
-    prompts = home_model(document_app)
+    ordinary_requests = []
+    prompts = home_model(document_app, ordinary_requests=ordinary_requests)
     request_id = str(uuid4())
     thread = home_question(web, "Compare these files", rows=[plain, csv], request_id=request_id)
     assert thread["completedTurns"] == 1
@@ -577,9 +580,37 @@ def test_home_documents_restore_follow_up_and_hide_deleted_history(web, document
     unlinked = payload(web.put(path + "/documents", json={"documentIds": []}))
     assert unlinked["documents"] == []
     assert payload(web.get(f"{BASE}/{plain['id']}"))["id"] == plain["id"]
-    ordinary = home_question(web, "Hello", thread=unlinked)
+    payload(
+        web.post(
+            "/api/personal-memory",
+            json={"category": "preference", "topic": "Chairs", "text": "I prefer navy chairs."},
+        ),
+        status=201,
+    )
+    grounded_source = web.post(
+        "/api/personal-memory",
+        json={
+            "category": "fact",
+            "text": "The conference starts on 14 June.",
+            "source": "inferred",
+            "conversationId": thread["id"],
+            "turnId": thread["turns"][0]["id"],
+        },
+    )
+    assert grounded_source.status_code == 404
+    assert grounded_source.json()["error"]["code"] == "MEMORY_SOURCE_NOT_FOUND"
+    payload(web.put("/api/personal-memory/controls", json={"recallEnabled": True}))
+    lookup = "Look up the Chairs preference I shared earlier."
+    ordinary = home_question(web, lookup, thread=unlinked)
     assert ordinary["turns"][-1]["reply"] == "Hello."
     assert ordinary["turns"][-1]["documentGrounded"] is False
+    assert len(ordinary_requests) == 1
+    prompt = ordinary_requests[0]["messages"][-1]["content"]
+    saved, current = prompt.split("\n\nCurrent user message:\n", 1)
+    assert current == lookup
+    assert [row["text"] for row in json.loads(saved)["saved_memory"]] == ["I prefer navy chairs."]
+    assert "14 June" not in str(ordinary_requests[0])
+    assert "Compare these files" not in str(ordinary_requests[0])
 
 
 @pytest.mark.parametrize("failure", ["deleted", "truncated", "incomplete"])

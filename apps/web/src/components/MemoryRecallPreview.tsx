@@ -53,11 +53,11 @@ export function MemoryRecallPreview({ conversationId }: { conversationId?: strin
     <details className={conversationId ? undefined : 'panel'} onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary>Preview memory for a message</summary>
       <div className="personal-memory-form">
-        <p>Preview the saved context selected for a message. This preview runs locally and does not call a model.</p>
+        <p>Review saved matches locally. Automatic recall applies a smaller limit and omits saved instructions.</p>
         {!conversationId && controls && (
           <label className="personal-memory-check">
             <input type="checkbox" checked={controls.recallEnabled} disabled={busy} onChange={event => void toggle(event.target.checked)} />
-            Enable workspace recall preview
+            Allow saved memory in local replies
           </label>
         )}
         <form className="personal-memory-filters" onSubmit={event => void preview(event)}>

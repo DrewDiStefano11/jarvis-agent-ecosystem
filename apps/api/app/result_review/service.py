@@ -1,6 +1,7 @@
 """Review saved planning output using the existing durable control plane."""
 
 import re
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
@@ -738,7 +739,9 @@ class ResultReviewService:
                 visible.append(assembly)
         return visible
 
-    def context_sources(self, actor_id, artifact_ids, *, project_id, allow_cross_project=False):
+    def context_sources(
+        self, actor_id, artifact_ids, *, project_id, allow_cross_project=False, session=None
+    ):
         """Resolve explicit accepted outputs as untrusted reference data, never authority."""
         if not artifact_ids:
             return [], []
@@ -751,7 +754,7 @@ class ResultReviewService:
                 "CONTEXT_REVIEWED_ARTIFACT_LIMIT", "Select at most four distinct artifacts.", 422
             )
         sources, references = [], []
-        with self.sessions() as session:
+        with self.sessions() if session is None else nullcontext(session) as session:
             for artifact_id in artifact_ids:
                 artifact = session.get(ArtifactRow, artifact_id)
                 if artifact is None:

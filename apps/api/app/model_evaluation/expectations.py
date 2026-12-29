@@ -111,7 +111,7 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
 def try_parse_json(content: str) -> tuple[Any | None, bool]:
     try:
         return json.loads(content), True
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None, False
 
 

@@ -71,3 +71,7 @@ HTTP 200 depleted-trial notice closes the bucket as a quota error.
 
 These paths provide individual prompt responses. They do not add production
 routing roles or standardized benchmark eligibility.
+
+## Conversational evaluation
+
+The existing acceptance CLI also runs versioned, synthetic conversation scenarios and compares installed-local model results offline. See the [conversation evaluation and permanent-host procedure](conversation-evaluation.md).

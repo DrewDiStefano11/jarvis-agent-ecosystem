@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from sqlalchemy import case, func, or_, select
 
-from app.conversation.repository import ConversationTurnRow
+from app.conversation.repository import VISIBLE_TURN_STATES, ConversationTurnRow
 from app.core.errors import DomainError
 from app.goals.repository import ConversationRow
 from app.models.personal_memory import (
@@ -83,7 +83,7 @@ class PersonalMemoryRepository:
             select(ConversationTurnRow.id)
             .where(
                 ConversationTurnRow.conversation_id == identifier,
-                ConversationTurnRow.state == "completed",
+                ConversationTurnRow.state.in_(VISIBLE_TURN_STATES),
             )
             .limit(1)
         ):
@@ -112,6 +112,7 @@ class PersonalMemoryRepository:
                 workspace.recall_enabled = body.recallEnabled
                 return body
             self._conversation(session, identifier)
+            session.get(ConversationRow, identifier, with_for_update=True)
             row = session.get(ConversationMemoryRow, identifier)
             if row is None:
                 row = ConversationMemoryRow(conversation_id=identifier)

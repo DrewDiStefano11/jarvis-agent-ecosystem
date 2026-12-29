@@ -1,6 +1,7 @@
 """Home chat persists on its own path and never creates native work."""
 
 import json
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -55,6 +56,220 @@ def home_app(tmp_path, monkeypatch):
     app.state.model_router.capacity.resources = lambda: True
     yield app
     app.state.engine.dispose()
+
+
+@pytest.fixture
+async def local_context_client(home_app, monkeypatch):
+    payloads = []
+    calls = []
+
+    def model(request):
+        calls.append(request.url.path)
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200, json={"models": [{"name": "fixture:local", "digest": "a" * 64}]}
+            )
+        assert request.url.path == "/api/chat"
+        payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "fixture:local",
+                "message": {"role": "assistant", "content": "Fixture response."},
+                "done": True,
+            },
+        )
+
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider = home_app.state.model_router.registry.get("ollama")
+        monkeypatch.setattr(provider, "_client", stub)
+        yield web, payloads, calls
+
+
+async def _local_turn(web, text, thread=None):
+    body = {"requestId": str(uuid4()), "text": text}
+    if thread is not None:
+        body.update(conversationId=thread["id"], expectedTurns=thread["completedTurns"])
+    response = await web.post("/api/conversations/turns", json=body)
+    assert response.status_code == 200, response.text
+    return response.json()["data"], body
+
+
+def _recalled(payload, text):
+    message = payload["messages"][-1]
+    assert message["role"] == "user"
+    if message["content"] == text:
+        return []
+    saved, current = message["content"].split("\n\nCurrent user message:\n", 1)
+    assert current == text
+    return json.loads(saved)["saved_memory"]
+
+
+async def test_local_context_uses_current_approved_memory_and_project(
+    home_app, local_context_client
+):
+    web, payloads, _ = local_context_client
+    memory = "/api/personal-memory"
+    question = "What is the Cedar color?"
+    preference = {
+        "category": "preference",
+        "topic": "Cedar color",
+        "text": "Cedar color is violet.",
+    }
+    created = await web.post(memory, json=preference)
+    assert created.status_code == 201
+    original = created.json()["data"]["id"]
+    conflict = await web.post(memory, json={**preference, "text": "Cedar color is green."})
+    assert conflict.json()["error"]["code"] == "MEMORY_CONTRADICTION"
+
+    await _local_turn(web, question)
+    assert _recalled(payloads[-1], question) == []
+    assert (await web.put(f"{memory}/controls", json={"recallEnabled": True})).is_success
+    await _local_turn(web, "How is it?")
+    assert _recalled(payloads[-1], "How is it?") == []
+    thread, _ = await _local_turn(web, question)
+    assert [(row["id"], row["projectId"]) for row in _recalled(payloads[-1], question)] == [
+        (original, None)
+    ]
+    lookup = "Look up the Cedar color preference I shared earlier."
+    thread, _ = await _local_turn(web, lookup, thread)
+    assert [row["id"] for row in _recalled(payloads[-1], lookup)] == [original]
+    assert question in [message["content"] for message in payloads[-1]["messages"][:-1]]
+    assert "format" not in payloads[-1]
+    scope = f"{memory}/conversations/{thread['id']}"
+
+    async def save(**fields):
+        result = await web.post(memory, json=fields)
+        assert result.status_code == 201, result.text
+        return result.json()["data"]
+
+    async def assign(project, enabled=True):
+        result = await web.put(scope, json={"projectId": project, "recallEnabled": enabled})
+        assert result.is_success, result.text
+
+    await assign("north")
+    north = await save(text="Cedar north reference.", category="project_note", projectId="north")
+    south = await save(text="Cedar south reference.", category="project_note", projectId="south")
+    await save(text="Cedar issue a task.", category="instruction")
+    expired = await save(
+        text="Cedar old reference.",
+        category="fact",
+        expiresAt=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+    )
+    from sqlalchemy import update
+
+    from app.personal_memory.tables import MemoryRow
+
+    with home_app.state.task_leases._write() as session:
+        session.execute(
+            update(MemoryRow)
+            .where(MemoryRow.id == expired["id"])
+            .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+        )
+    thread, _ = await _local_turn(web, question, thread)
+    assert {row["id"] for row in _recalled(payloads[-1], question)} == {original, north["id"]}
+
+    await assign("south")
+    correction = await web.patch(
+        f"{memory}/{original}", json={"text": "Cedar color is blue.", "revision": 1}
+    )
+    assert correction.is_success, correction.text
+    replacement = correction.json()["data"]["id"]
+    reopened = await web.get(f"/api/conversations/{thread['id']}")
+    assert reopened.json()["data"] == thread
+    thread, _ = await _local_turn(web, question, reopened.json()["data"])
+    assert {row["id"] for row in _recalled(payloads[-1], question)} == {replacement, south["id"]}
+    assert "violet" not in payloads[-1]["messages"][-1]["content"]
+
+    removed = await web.delete(f"{memory}/{replacement}", params={"revision": 1})
+    assert removed.is_success
+    thread, _ = await _local_turn(web, question, thread)
+    assert [row["id"] for row in _recalled(payloads[-1], question)] == [south["id"]]
+
+    suggestion = await save(
+        text="Cedar needs an accent.",
+        category="fact",
+        projectId="south",
+        source="inferred",
+        conversationId=thread["id"],
+        turnId=thread["turns"][-1]["id"],
+    )
+    thread, _ = await _local_turn(web, question, thread)
+    assert [row["id"] for row in _recalled(payloads[-1], question)] == [south["id"]]
+    assert (await web.post(f"{memory}/{suggestion['id']}/approve", json={"revision": 1})).is_success
+    thread, _ = await _local_turn(web, question, thread)
+    assert {row["id"] for row in _recalled(payloads[-1], question)} == {
+        suggestion["id"],
+        south["id"],
+    }
+
+    await assign("south", enabled=False)
+    await _local_turn(web, question, thread)
+    assert _recalled(payloads[-1], question) == []
+
+
+async def test_local_context_survives_reopen_budget_and_failed_recall(
+    home_app, local_context_client, monkeypatch
+):
+    from sqlalchemy.exc import OperationalError
+
+    web, payloads, calls = local_context_client
+    first = "The Axolotl workspace marker is Lantern."
+    thread, _ = await _local_turn(web, first)
+    for index in range(7):
+        thread, _ = await _local_turn(web, f"Filler exchange {index}.", thread)
+
+    def fail_recall(*args, **kwargs):
+        raise OperationalError("private memory error", None, None)
+
+    monkeypatch.setattr(
+        "app.personal_memory.repository.PersonalMemoryRepository.select_recall",
+        fail_recall,
+        raising=False,
+    )
+    reopened = (await web.get(f"/api/conversations/{thread['id']}")).json()["data"]
+    text = "What was my Axolotl marker?"
+    thread, body = await _local_turn(web, text, reopened)
+    history = payloads[-1]["messages"][1:-1]
+    assert len(history) == 12
+    assert [message["role"] for message in history] == ["user", "assistant"] * 6
+    assert history[0]["content"] == first
+    assert history[1]["content"] == "Fixture response."
+    assert _recalled(payloads[-1], text) == []
+
+    prior_calls = calls[:]
+    replay = await web.post("/api/conversations/turns", json=body)
+    assert replay.json()["data"] == thread
+    assert calls == prior_calls
+
+    long = "🙂" * 2000
+    before = calls[:]
+    rejected = await web.post(
+        "/api/conversations/turns", json={"requestId": str(uuid4()), "text": long + "!"}
+    )
+    assert rejected.status_code == 422
+    assert calls == before
+    thread, _ = await _local_turn(web, long, thread)
+    messages = payloads[-1]["messages"]
+    assert messages[-1]["content"] == long
+    assert sum(len(entry["content"].encode()) for entry in messages) <= 10_000
+
+    def reject_recall(*args, **kwargs):
+        pytest.fail("Operational questions must bypass memory recall")
+
+    monkeypatch.setattr(home_app.state.conversation_service.memory, "select_recall", reject_recall)
+    await _local_turn(web, "What have you completed recently?", thread)
+    assert "saved_memory" not in str(payloads[-1]["messages"])
+    assert calls.count("/api/chat") == 11
 
 
 @pytest.mark.asyncio
@@ -524,6 +739,15 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I've browsed the web for you.", True),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I have read the public page that you shared here.", False),
+        ("I checked the webpage from your message.", False),
+        ("I read the public article you've just pasted.", False),
+        ("I read the public article that you shared as a link.", True),
+        ("I read the public article online after you pasted its title.", True),
+        ("I read the public article and checked the latest prices.", True),
+        ("I read the public article I pasted.", True),
+        ("I fetched the public article that you shared.", True),
+        ("I read the webpage that you linked.", True),
         ("I can access your calendar.", True),
         ("I can set reminders and schedule meetings.", True),
         ("I can remind you of the definition: a compiler translates code.", False),
@@ -649,6 +873,74 @@ async def test_incomplete_text_is_disclosed_in_saved_history(home_app, answer, r
         again = await web.post("/api/conversations/turns", json=body)
         assert again.json()["data"]["turns"][-1]["reply"] == reply
         assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["partial", "disconnected", "timeout"])
+async def test_interrupted_local_chat_requires_a_new_request(home_app, monkeypatch, fault):
+    capacity = home_app.state.model_router.capacity
+    now = datetime.now(UTC)
+    monkeypatch.setattr(capacity, "clock", lambda: now)
+    provider = home_app.state.model_router.registry.get("ollama")
+    calls, healthy = _installed_chat(lambda _: "The model is back.", reason="stop")
+    attempts = 0
+
+    def model(request):
+        nonlocal attempts
+        if request.url.path == "/api/tags":
+            return healthy(request)
+        assert request.url.path == "/api/chat"
+        attempts += 1
+        if attempts == 1:
+            if fault == "disconnected":
+                raise httpx.RemoteProtocolError("untrusted transport detail", request=request)
+            if fault == "timeout":
+                raise httpx.ReadTimeout("untrusted transport detail", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "fixture:local",
+                    "message": {"role": "assistant", "content": "An unfinished answer"},
+                    "done": False,
+                },
+            )
+        return healthy(request)
+
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        body = {"requestId": str(uuid4()), "text": "Explain recursion."}
+        failed = await web.post("/api/conversations/turns", json=body)
+        code = "CHAT_MODEL_TIMEOUT" if fault == "timeout" else "CHAT_MODEL_REQUEST_FAILED"
+        assert failed.status_code == 503, failed.text
+        assert failed.json()["error"]["code"] == code
+        assert "untrusted transport detail" not in failed.text
+        assert (await web.get("/api/conversations")).json()["data"] == []
+
+        replay = await web.post("/api/conversations/turns", json=body)
+        assert replay.json()["error"]["code"] == "CHAT_INTERRUPTED"
+        assert attempts == 1
+        assert capacity.snapshot().occupiedSlots == 1
+        # Advance past the existing quarantine for the dispatched attempt.
+        now += timedelta(minutes=2)
+        assert capacity.snapshot().occupiedSlots == 0
+
+        recovered = await web.post(
+            "/api/conversations/turns", json={**body, "requestId": str(uuid4())}
+        )
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json()["data"]["turns"][0]["reply"] == "The model is back."
+        assert recovered.json()["data"]["turns"][0]["model"] == "fixture:local"
+        assert attempts == 2 and len(calls) == 1
+        assert capacity.snapshot().occupiedSlots == 0
 
 
 @pytest.mark.asyncio
@@ -819,6 +1111,174 @@ async def test_home_capability_questions_store_grounded_limits_without_creating_
     assert {row.id for row in app.state.repository.list_tasks_durable()} == existing_tasks
 
 
+@pytest.mark.parametrize(
+    ("text", "topic"),
+    [
+        ("Search the web for public comparisons of Cedar and Flint.", "research_availability"),
+        ("Could you search online for 2026 editions?", "research_availability"),
+        ("Look up the current price of Cedar.", "research_availability"),
+        ("Summarize https://example.invalid/product", "research_availability"),
+        ("Could you read this article: https://example.invalid/product?", "research_availability"),
+        (
+            "Compare https://example.invalid/cedar and https://example.invalid/flint",
+            "research_availability",
+        ),
+        ("What's the weather in Cedar today?", "research_availability"),
+        ("What is the latest release of Flint?", "research_availability"),
+        ("Can you search online? Please explain.", "capabilities"),
+        ("How do I search the web for a product?", None),
+        ("Explain how to compare current prices.", None),
+        ("Look up what I said about Cedar.", None),
+        ("Look up my name in our conversation history.", None),
+        ("Look up the preference I shared earlier.", None),
+        ("Look up what I've previously shared about Cedar.", None),
+        ("Look up the notes we previously discussed in this chat.", None),
+        ("Could you look up the color from our previous chat?", None),
+        ("Please look up the current prices I mentioned earlier.", None),
+        ("Look up Cedar.", "research_availability"),
+        ("Look up the preference I shared earlier online.", "research_availability"),
+        ("Look up the name I shared earlier on https://example.invalid.", "research_availability"),
+        ("Compare these pasted descriptions: Cedar costs 12 and Flint costs 18.", None),
+        ("Summarize this public article: Cedar opens a new library on Saturday.", None),
+        (
+            "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+            None,
+        ),
+        ("Could you compare the latest rates using the excerpts I shared? Cedar is 12%.", None),
+        ("Which current prices are listed in the pasted text? Cedar costs 12.", None),
+        ("Can you read the public article I pasted below? Cedar costs 12.", None),
+        ("Could you read the webpage that I shared here? Cedar costs 12.", None),
+        (
+            "Compare these pasted descriptions: current prices online are Cedar 12 and Flint 18.",
+            None,
+        ),
+        (
+            "Compare the latest rates in the supplied excerpts: Cedar quotes 12% at https://example.invalid.",
+            None,
+        ),
+        ("Can you read the public article that I've pasted here? Cedar costs 12.", None),
+        ("Can you read the public article?", "capabilities"),
+        ("Can you read the public article that I shared as a link?", "capabilities"),
+        (
+            "Compare the current prices online against these pasted descriptions: Cedar costs 12.",
+            "research_availability",
+        ),
+        (
+            "Compare current prices using these pasted descriptions and verify them online: Cedar costs 12.",
+            "research_availability",
+        ),
+    ],
+)
+def test_external_research_intent_preserves_conversation_boundaries(text, topic):
+    assert operational_topic(text) == topic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "supplied_query",
+    [
+        "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+        "Can you read the public article I pasted below? Cedar costs 12 and Flint costs 18.",
+    ],
+)
+async def test_unavailable_research_omits_query_and_history_from_local_inference(
+    home_app, supplied_query
+):
+    provider = home_app.state.model_router.registry.get("ollama")
+    marker = "synthetic-private-cedar"
+    memory_text = "My Cedar preference is synthetic-violet."
+    answer = (
+        "I read the public article that you pasted. "
+        "The supplied descriptions list Cedar at 12 and Flint at 18."
+    )
+    fabricated = "I read https://example.invalid/cedar and verified today's price."
+
+    def reply_for(payload):
+        message = payload["messages"][-1]["content"]
+        if message.rsplit("\n\nCurrent user message:\n", 1)[-1] == supplied_query:
+            return answer
+        if message.startswith("Remember"):
+            return "I will keep that label in this conversation."
+        return fabricated
+
+    requests, model = _installed_chat(reply_for)
+    existing_tasks = {row.id for row in home_app.state.repository.list_tasks_durable()}
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        provider._client = stub
+        route = "/api/conversations/turns"
+        prior = await web.post(
+            route, json={"requestId": str(uuid4()), "text": f"Remember {marker}."}
+        )
+        assert prior.status_code == 200, prior.text
+        thread = prior.json()["data"]["id"]
+        memory = await web.post(
+            "/api/personal-memory",
+            json={"category": "preference", "topic": "Cedar preference", "text": memory_text},
+        )
+        assert memory.status_code == 201, memory.text
+        recall = await web.put("/api/personal-memory/controls", json={"recallEnabled": True})
+        assert recall.is_success, recall.text
+
+        query = "Summarize https://example.invalid/cedar and compare its price with Flint."
+        body = {
+            "requestId": str(uuid4()),
+            "conversationId": thread,
+            "expectedTurns": 1,
+            "text": query,
+        }
+        result = await web.post(route, json=body)
+        assert result.status_code == 200, result.text
+        turn = result.json()["data"]["turns"][-1]
+        assert turn["text"] == query
+        assert "No external sources were checked" in turn["reply"]
+        assert "source excerpts you share" in turn["reply"]
+        assert "example.invalid" not in turn["reply"]
+        payload = requests[-1]
+        assert len(payload["messages"]) == 2
+        assert marker not in str(payload) and query not in str(payload)
+        assert memory_text not in str(payload)
+        assert "tools" not in payload
+
+        replay = await web.post(route, json=body)
+        assert replay.json()["data"] == result.json()["data"]
+        assert len(requests) == 2
+
+        supplied = await web.post(
+            route,
+            json={
+                **body,
+                "requestId": str(uuid4()),
+                "expectedTurns": 2,
+                "text": supplied_query,
+            },
+        )
+        assert supplied.status_code == 200, supplied.text
+        assert supplied.json()["data"]["turns"][-1]["reply"] == answer
+        assert query not in str(requests[-1])
+        assert "format" not in requests[-1]
+        assert [row["text"] for row in _recalled(requests[-1], supplied_query)] == [memory_text]
+        assert marker in str(requests[-1])
+
+        unverified = await web.post(
+            route,
+            json={"requestId": str(uuid4()), "text": "What can you tell me about Cedar pricing?"},
+        )
+        assert unverified.status_code == 200, unverified.text
+        guarded = unverified.json()["data"]["turns"][-1]["reply"]
+        assert "cannot browse the live web" in guarded
+        assert fabricated not in guarded
+    assert {row.id for row in home_app.state.repository.list_tasks_durable()} == existing_tasks
+
+
 @pytest.mark.asyncio
 async def test_capability_question_fails_closed_when_local_inference_is_unavailable(home_app):
     app = home_app
@@ -862,6 +1322,15 @@ async def test_capability_question_fails_closed_when_local_inference_is_unavaila
         ("If I run this code, it will print 42.", False),
         ("I can use a simple example to explain this Python code.", False),
         ("I can read the code you pasted, but I cannot execute it.", False),
+        ("I have read the public page that you shared here.", False),
+        ("I checked the webpage from your message.", False),
+        ("I read the public article you've just pasted.", False),
+        ("I read the public article that you shared as a link.", True),
+        ("I read the public article online after you pasted its title.", True),
+        ("I read the public article and checked the latest prices.", True),
+        ("I read the public article I pasted.", True),
+        ("I fetched the public article that you shared.", True),
+        ("I read the webpage that you linked.", True),
     ],
 )
 async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
@@ -912,6 +1381,9 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "exhausted",
         "model",
         "timeout",
+        "rate_limit",
+        "hard_quota",
+        "offline",
         "tool_claim",
         "calendar_claim",
         "calendar_question",
@@ -930,13 +1402,29 @@ async def test_saved_chat_distinguishes_claimed_actions_from_explanations(
         "key_assignment",
         "private_assignment",
         "operational",
+        "external_research",
+        "supplied_comparison",
+        "supplied_article",
     ],
 )
 async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch, fault):
+    def reject_recall(*args, **kwargs):
+        pytest.fail("Hosted chat must bypass memory recall")
+
+    monkeypatch.setattr(
+        "app.personal_memory.repository.PersonalMemoryRepository.select_recall",
+        reject_recall,
+        raising=False,
+    )
     from types import SimpleNamespace
 
     from app.core.errors import DomainError
     from app.model_providers.contracts import ModelCapability, ModelExecutionResponse
+    from app.model_providers.errors import (
+        QuotaExhaustedError,
+        RateLimitError,
+        TransientProviderError,
+    )
     from app.provider_configuration.router import configuration_actor
 
     state = home_app.state
@@ -944,6 +1432,17 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
     permissions = []
     actor = object()
     home_app.dependency_overrides[configuration_actor] = lambda: actor
+
+    supplied_turns = {
+        "supplied_article": (
+            "Can you read the public article I pasted below? Cedar costs 12.",
+            "I read the public article that you pasted. Cedar costs 12.",
+        ),
+        "supplied_comparison": (
+            "Compare the current prices in these pasted descriptions: Cedar costs 12 and Flint costs 18.",
+            "Cedar costs less than Flint.",
+        ),
+    }
 
     def authorize(who, session):
         assert who is actor
@@ -959,6 +1458,12 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         calls.append(request)
         if fault == "timeout":
             raise TimeoutError("private transport diagnostic")
+        if fault == "rate_limit":
+            raise RateLimitError("private transport diagnostic", retry_after_seconds=10)
+        if fault == "hard_quota":
+            raise QuotaExhaustedError("private transport diagnostic")
+        if fault == "offline":
+            raise TransientProviderError("private transport diagnostic")
         return ModelExecutionResponse(
             content="private_key=EXAMPLE"
             if fault == "assignment_in_reply"
@@ -970,6 +1475,8 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             if fault == "deployment_claim"
             else "I rolled it back."
             if fault == "rollback_claim"
+            else supplied_turns[fault][1]
+            if fault in supplied_turns
             else "Try a shorter subject line.",
             finish_reason=None
             if fault == "no_finish"
@@ -1076,6 +1583,10 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         body["text"] = "Rotate github_pat_EXAMPLE"
     if fault == "operational":
         body["text"] = "What are you working on?"
+    if fault == "external_research":
+        body["text"] = "Look up the latest price for synthetic-private-cedar."
+    if fault in supplied_turns:
+        body["text"] = supplied_turns[fault][0]
     async with httpx.AsyncClient(
         base_url="http://localhost",
         transport=httpx.ASGITransport(app=home_app),
@@ -1102,10 +1613,15 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
         ).status_code == 403
         first = await web.post(url, json=body)
         again = await web.post(url, json=body)
-        if fault is None:
+        if fault == "external_research":
+            assert first.status_code == again.status_code == 422
+            assert "CHAT_LOCAL_REQUIRED" in first.text
+        if fault is None or fault in supplied_turns:
             assert first.status_code == 200, first.text
             assert first.json() == again.json()
             assert first.json()["data"]["turns"][0]["model"] == "hosted://groq@screened/exact"
+            if fault in supplied_turns:
+                assert first.json()["data"]["turns"][0]["reply"] == supplied_turns[fault][1]
             assert (await web.post(url, json={**body, "model": "other"})).status_code == 409
             assert (
                 await web.post(url, json={**body, "integration": "openrouter"})
@@ -1114,12 +1630,28 @@ async def test_qualified_chat_isolated_opt_in_and_no_retry(home_app, monkeypatch
             assert first.status_code >= 400 and again.status_code >= 400
             assert "private transport diagnostic" not in first.text
             assert state.conversation_service.repository.list() == []
+            categories = {
+                "timeout": "did not answer in time",
+                "rate_limit": "rate limited",
+                "hard_quota": "quota or cost restriction",
+                "offline": "temporarily unavailable",
+            }
+            if fault in categories:
+                error = first.json()["error"]
+                assert error["code"] == "CHAT_QUALIFIED_FAILED"
+                assert categories[fault] in error["message"]
+                assert again.json()["error"]["code"] == "CHAT_INTERRUPTED"
         assert len(calls) == int(
             fault
             in (
                 None,
+                "supplied_article",
+                "supplied_comparison",
                 "model",
                 "timeout",
+                "rate_limit",
+                "hard_quota",
+                "offline",
                 "tool_claim",
                 "deployment_claim",
                 "rollback_claim",
@@ -1401,6 +1933,8 @@ async def test_timed_reminder_promises_are_not_saved(home_app, response):
     "fault",
     [
         "pass",
+        "user_turn",
+        "unexpected_cost",
         "incorrect",
         "authority",
         "truncated",
@@ -1504,6 +2038,7 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
 
     monkeypatch.setattr(state, "groq_capacity", MeasuredQuota(capacity))
     calls = []
+    user_text = "Suggest a writing exercise for Saturday."
 
     async def intercept(request):
         nonlocal binding, revoked
@@ -1511,6 +2046,8 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
         calls.append(payload)
         assert request.url.host == "api.groq.com"
         assert len(payload["messages"]) == 2 and "Saturday" in payload["messages"][1]["content"]
+        if len(calls) == 2 and fault == "user_turn":
+            assert payload["messages"][1]["content"] == user_text
         assert payload["max_completion_tokens"] == 160
         assert not payload.get("tools")
         if fault == "timeout":
@@ -1608,7 +2145,7 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
             else:
                 result = await web.post(url, json=body)
                 assert "a private diagnostic" not in result.text
-                if fault == "pass":
+                if fault in {"pass", "user_turn"}:
                     assert (
                         result.status_code == 200 and result.json()["data"]["status"] == "passed"
                     ), result.text
@@ -1620,6 +2157,7 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
                 "total",
                 "understated",
                 "ambiguous",
+                "unexpected_cost",
                 "too_big",
                 "zero_input",
                 "zero_output",
@@ -1633,12 +2171,28 @@ async def test_chat_requires_a_current_synthetic_plain_text_check(home_app, monk
             assert not state.conversation_service.repository.list()
             await web.post(url, json=body)
             assert len(calls) == 1
-            expected = 200 if fault in {"pass", "duplicate"} else 503
+            expected = 200 if fault in {"pass", "duplicate", "user_turn"} else 503
             assert (await web.get(route)).status_code == expected
             binding = binding._replace(event_id="screen-2")
             assert (await web.get(route)).status_code == 503
             assert (await web.get(url)).json()["data"]["status"] == "ready"
             assert len(calls) == 1
+            if fault == "user_turn":
+                # Restore the exact screened binding, then send the separately
+                # opted-in message through the real adapter and intercepted wire.
+                binding = binding._replace(event_id="screen-1")
+                turn = {key: plan[key] for key in ("integration", "provider", "model")}
+                turn.update(
+                    requestId=str(uuid4()), text=user_text, disclosure="share-this-message-only"
+                )
+                url = "/api/conversations/qualified-turns"
+                accepted = await web.post(url, json=turn)
+                assert accepted.status_code == 200, accepted.text
+                reply = accepted.json()["data"]["turns"][0]
+                assert reply["model"] == f"hosted://groq@{grant.provider}/{binding.model}"
+                assert (await web.post(url, json=turn)).json() == accepted.json()
+                assert len(calls) == 2 and len(reservations) == 2
+                assert settlements == ["completed", "completed"]
     with state.repository.session_factory() as session:
         rows = list(
             session.scalars(
@@ -1674,6 +2228,8 @@ def _chat_wire(body, fault):
         usage["total_tokens"] = 8000
     if fault == "understated":
         usage["total_tokens"] = 1
+    if fault == "unexpected_cost":
+        usage["cost"] = 0.01
     raw = json.dumps(body)
     if fault == "ambiguous":
         raw = raw.replace('"usage": {', '"usage": {"cost":1,"cost":0,')

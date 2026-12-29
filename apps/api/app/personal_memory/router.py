@@ -8,7 +8,10 @@ from app.models.context import ReviewedArtifactReference
 from app.models.conversation import ConversationId
 from app.models.domain import TypedApiResponse
 from app.models.personal_memory import (
+    AcceptedWorkQuestion,
+    AcceptedWorkReply,
     AcceptedWorkSelection,
+    AcceptedWorkState,
     ConversationMatch,
     ConversationMemoryControls,
     ConversationSearchQuery,
@@ -19,8 +22,10 @@ from app.models.personal_memory import (
     MemoryQuery,
     MemoryRecord,
     RecallPreview,
+    SavedAcceptedWorkSelection,
     SavedConversationSummary,
 )
+from app.personal_memory.accepted_work import HomeAcceptedWork
 from app.personal_memory.repository import PersonalMemoryRepository
 from app.personal_memory.summaries import ConversationSummaries
 from app.provider_configuration.router import require_local_operator_origin
@@ -134,6 +139,41 @@ def accepted_work(
         actor_id, body.artifactIds, project_id=project_id
     )
     return TypedApiResponse(data=references)
+
+
+@router.get(
+    "/conversations/{identifier}/accepted-work",
+    response_model=TypedApiResponse[AcceptedWorkState],
+)
+def get_saved_accepted_work(identifier: ConversationId, request: Request):
+    actor_id = result_actor(request)
+    return TypedApiResponse(data=HomeAcceptedWork(request.app.state).get(identifier, actor_id))
+
+
+@router.put(
+    "/conversations/{identifier}/accepted-work",
+    response_model=TypedApiResponse[AcceptedWorkState],
+)
+def save_accepted_work(
+    identifier: ConversationId, body: SavedAcceptedWorkSelection, request: Request
+):
+    actor_id = result_actor(request)
+    return TypedApiResponse(
+        data=HomeAcceptedWork(request.app.state).save(identifier, actor_id, body.artifactIds)
+    )
+
+
+@router.post(
+    "/conversations/{identifier}/accepted-work/answer",
+    response_model=TypedApiResponse[AcceptedWorkReply],
+)
+async def answer_from_accepted_work(
+    identifier: ConversationId, body: AcceptedWorkQuestion, request: Request
+):
+    actor_id = result_actor(request)
+    return TypedApiResponse(
+        data=await HomeAcceptedWork(request.app.state).answer(identifier, actor_id, body)
+    )
 
 
 @router.get("/{identifier}", response_model=TypedApiResponse[MemoryRecord])
