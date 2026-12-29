@@ -418,6 +418,10 @@ class GitHubReader:
             require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             final = decision(original=payload)
             require_guard(payload.recheck, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            # Neither decision may expire while reading the other
+            # proof. These checks perform no further file or network I/O.
+            require_guard(final.clocks, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
+            require_guard(payload.clocks, "ROUTINE_GOVERNANCE_CHECK_CHANGED")
             if final.binding != payload.binding or dict(final) != dict(payload):
                 raise DomainError(
                     "ROUTINE_GOVERNANCE_CHECK_CHANGED", "Integration check changed.", 409

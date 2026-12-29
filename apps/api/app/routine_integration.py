@@ -205,11 +205,8 @@ def _prepared(
             require_guard(final_guard, "ROUTINE_AUTHORITY_CHANGED")
 
     def check_clocks():
-        # The last remote read or local issuer/owner lookup can coincide
-        # with withdrawal of a previously valid signed proof. Check its
-        # exact bytes again, then sample every deadline after these reads.
         if original_proofs:
-            _require_current_reviews((*original_proofs, *final_proofs))
+            _require_fresh_reviews(tuple(p.issued_at for p in (*original_proofs, *final_proofs)))
         now = datetime.now(UTC)
         if window is not None:
             require(window[0] <= now < window[1], "ROUTINE_OWNER_ACCEPTANCE_REQUIRED")
@@ -219,7 +216,14 @@ def _prepared(
                 "ROUTINE_VALIDATION_EXPIRED",
             )
 
-    check_clocks()
+    def recheck():
+        # Read the pinned proof again after issuer, evidence and owner
+        # lookups. Both preparations must pass a final clock-only check.
+        if original_proofs:
+            _require_current_reviews((*original_proofs, *final_proofs))
+        check_clocks()
+
+    recheck()
     return PreparedCheck(
         target,
         app_id,
@@ -227,8 +231,9 @@ def _prepared(
         (binding, validated, identity),
         refresh,
         check_authority,
-        check_clocks,
+        recheck,
         require_active,
+        check_clocks,
     )
 
 
@@ -995,9 +1000,9 @@ class RoutineIntegrator:
         )
         return pr
 
-    def advance(self, number, branch, code, *, revalidate, claim):
+    def advance(self, number, branch, code, *, revalidate, claim, validation_times=()):
         try:
-            return self._advance(number, branch, code, revalidate, claim)
+            return self._advance(number, branch, code, revalidate, claim, tuple(validation_times))
         except (
             AttributeError,
             TypeError,
@@ -1011,7 +1016,7 @@ class RoutineIntegrator:
                 "ROUTINE_EVIDENCE_INVALID", "Incomplete release evidence.", 409
             ) from None
 
-    def _advance(self, number, branch, code, revalidate, claim):
+    def _advance(self, number, branch, code, revalidate, claim, validation_times):
         reader, scope = self.reader, self.scope
         require(revalidate() == code)
         pr = self._current(number, branch, code)
@@ -1084,6 +1089,7 @@ class RoutineIntegrator:
             risk=risk.value,
         )
         guards = []
+        claim_proofs = None
 
         def check_guards(local=None):
             # A protected claim may wait after policy readback. Recheck
@@ -1094,10 +1100,26 @@ class RoutineIntegrator:
             for check in checks:
                 if type(check) is RuleRecheck:
                     require_guard(check.require_active, "ROUTINE_DESTINATION_UNVERIFIED")
+            # A local proof read may block. Finish it before sampling
+            # the original rules, owner, validation and review deadlines.
+            if claim_proofs is not None:
+                _require_current_reviews(claim_proofs)
             for check in checks:
                 clock = check.clocks if type(check) is RuleRecheck else check
                 if clock is not None:
                     require(callable(clock) and clock() is None, "ROUTINE_AUTHORITY_CHANGED")
+
+            if validation_times:
+                now = datetime.now(UTC)
+                require(
+                    all(
+                        timedelta(0) <= now - finished <= timedelta(hours=1)
+                        for finished in validation_times
+                    ),
+                    "ROUTINE_VALIDATION_EXPIRED",
+                )
+            if claim_proofs is not None:
+                _require_fresh_reviews(tuple(p.issued_at for p in claim_proofs))
 
         def current_candidate():
             current = self._current(number, branch, code)
@@ -1193,13 +1215,11 @@ class RoutineIntegrator:
                 "canary_sha256": scope.automatic.canary_sha256,
             }
         check_guards()
-        _require_current_reviews(claim_proofs)
         require(
             claim("merge", evidence, reviews=reviews) == readiness_identity(evidence),
             "ROUTINE_READINESS_REQUIRED",
         )
         check_guards()
-        _require_current_reviews(claim_proofs)
         if scope.automatic is None:
             return Result("awaiting_protected_merge", tree, risk)
 
@@ -1221,19 +1241,16 @@ class RoutineIntegrator:
                 "ROUTINE_REVIEWS_CHANGED",
             )
             check_guards()
-            _require_current_reviews(claim_proofs)
             return current_reviews
 
         def before_send():
             current_reviews = merge_evidence()
             local = claim("merge", evidence, reviews=current_reviews, before_send=True)
             check_guards()
-            _require_current_reviews(claim_proofs)
             # Review responses are detached snapshots. A claim can wait behind
             # another writer. Never re-verify only the old response after it.
             merge_evidence()
             check_guards(local)
-            _require_current_reviews(claim_proofs)
 
         response = self.merge_transport(number, code.head_sha, before_send)
         require(response["merged"] is True, "ROUTINE_MERGE_UNCONFIRMED")
