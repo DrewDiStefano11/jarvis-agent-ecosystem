@@ -4,7 +4,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from app.models.conversation import ConversationId
+from app.models.context import ReviewedArtifactReference
+from app.models.conversation import ConversationId, MessageText
 from app.models.result_review import FeedbackReference
 
 ProjectId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
@@ -142,3 +143,22 @@ class AcceptedWorkSelection(BaseModel):
         if len(set(self.artifactIds)) != len(self.artifactIds):
             raise ValueError("Select distinct accepted artifacts.")
         return self
+
+
+class SavedAcceptedWorkSelection(AcceptedWorkSelection):
+    artifactIds: list[FeedbackReference] = Field(max_length=4)
+
+
+class AcceptedWorkState(BaseModel):
+    projectId: ProjectId | None
+    references: list[ReviewedArtifactReference]
+
+
+class AcceptedWorkQuestion(AcceptedWorkSelection):
+    text: MessageText
+
+
+class AcceptedWorkReply(BaseModel):
+    reply: str
+    model: str
+    references: list[ReviewedArtifactReference]

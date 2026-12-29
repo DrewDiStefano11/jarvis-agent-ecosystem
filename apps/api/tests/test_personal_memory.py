@@ -120,6 +120,127 @@ async def test_accepted_work_references_check_scope_and_live_result_permissions(
     assert denied.json()["error"]["code"] == "RESULT_REVIEW_PERMISSION_DENIED"
 
 
+async def test_durable_accepted_work_stays_scoped_and_out_of_chat_history(paused, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from app.model_providers.contracts import ModelExecutionResponse
+    from app.personal_memory.tables import AcceptedWorkRow
+
+    app, client, worker_actor, _, execution, origin = paused
+    reviewer, receipt, _ = accept_knowledge(paused)
+    actor_id = reviewer["X-Jarvis-Actor-Id"]
+    task = client.get(f"/api/tasks/{execution.taskId}").json()["data"]
+    identifier, _ = seed_conversation(app, "Private scope", "Old transcript marker")
+    scope = f"{MEMORY}/conversations/{identifier}"
+    path = f"{scope}/accepted-work"
+    control = {"recallEnabled": False, "projectId": task["projectId"]}
+    client.put(scope, headers=origin, json=control).raise_for_status()
+    body = {"artifactIds": [receipt["artifactId"]]}
+    worker = origin | {"X-Jarvis-Actor-Id": worker_actor}
+
+    assert client.put(path, headers=worker, json=body).status_code == 403
+    assert (
+        client.put(
+            path, headers=reviewer | {"Origin": "https://example.invalid"}, json=body
+        ).status_code
+        == 403
+    )
+    saved_selection = client.put(path, headers=reviewer, json=body)
+    assert saved_selection.is_success, saved_selection.text
+    expected = saved_selection.json()["data"]
+    assert expected["references"][0]["resultHash"] == receipt["resultHash"]
+    assert client.get(path, headers=reviewer).json()["data"] == expected
+    assert client.get(path, headers=worker).json()["data"]["references"] == []
+    with app.state.task_leases.session_factory() as session:
+        saved = session.get(AcceptedWorkRow, (identifier, actor_id))
+        assert saved.references == expected["references"]
+
+    requests = []
+    revoke = False
+
+    async def execute(request):
+        requests.append(request)
+        if revoke:
+            app.state.identity_service.transition(actor_id, "suspended")
+        return ModelExecutionResponse(
+            content="Private answer from fixture.",
+            provider="ollama",
+            model="fixture:local",
+            latency_ms=1,
+        )
+
+    async def admitted(generate, *, timeout_seconds):
+        assert timeout_seconds > 0
+        return await generate()
+
+    async def digest(model):
+        assert model == "fixture:local"
+        return "a" * 64
+
+    fake = SimpleNamespace(
+        default_model="fixture:local",
+        local_model_digest=digest,
+        execute=execute,
+        timeout_seconds=65,
+    )
+    monkeypatch.setattr(app.state.conversation_service, "_provider", lambda: fake)
+    monkeypatch.setattr(
+        app.state.model_router, "capacity", SimpleNamespace(run=admitted), raising=False
+    )
+    query = body | {"text": "What did the accepted checklist cover?"}
+
+    def ask(value=query):
+        return client.post(f"{path}/answer", headers=reviewer, json=value)
+
+    assert ask(query | {"artifactIds": ["other"]}).status_code == 409
+    client.put(scope, headers=origin, json=control | {"projectId": "elsewhere"}).raise_for_status()
+    assert client.get(path, headers=reviewer).status_code == 403
+    assert ask().status_code == 403
+    assert not requests
+    client.put(scope, headers=origin, json=control).raise_for_status()
+
+    response = ask()
+    assert response.is_success, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json()["data"]["references"] == expected["references"]
+    prompt = requests[-1].messages[-1].content
+    assert "Level 1 trapeze prefab QC checklist" in prompt
+    assert receipt["artifactId"] in prompt and receipt["resultHash"] in prompt
+    assert "Old transcript marker" not in prompt
+    assert requests[-1].tools == []
+    assert (
+        "Private answer" not in client.get(f"/api/conversations/{identifier}", headers=origin).text
+    )
+    assert (
+        client.post(
+            "/api/conversations/qualified-turns",
+            headers=reviewer,
+            json={
+                "requestId": str(uuid4()),
+                "text": query["text"],
+                "artifactIds": body["artifactIds"],
+            },
+        ).status_code
+        == 422
+    )
+
+    monkeypatch.setattr("app.personal_memory.accepted_work._INPUT_BYTES", 40)
+    assert ask().status_code == 422
+    assert len(requests) == 1
+    monkeypatch.setattr("app.personal_memory.accepted_work._INPUT_BYTES", 10_000)
+    client.put(path, headers=reviewer, json={"artifactIds": []}).raise_for_status()
+    assert ask().status_code == 409
+    client.put(path, headers=reviewer, json=body).raise_for_status()
+
+    revoke = True
+    denied = ask()
+    assert denied.status_code == 403
+    assert "Private answer" not in denied.text
+    assert client.get(path, headers=reviewer).status_code == 403
+    assert ask().status_code == 403
+    assert len(requests) == 2
+
+
 def test_crud_revision_duplicate_conflict_and_restart(local_api):
     client, _, url = local_api
     original = saved(client, text="The release is Friday", topic="Release day")
@@ -308,6 +429,82 @@ def test_upgrade_and_guarded_downgrade(tmp_path, monkeypatch):
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version")) == DATABASE_REVISION
         )
+    engine.dispose()
+
+
+def test_accepted_work_upgrade_and_rollback_preserve_library_and_memory(tmp_path, monkeypatch):
+    url = database_url(tmp_path / "accepted-work.db")
+    monkeypatch.setenv("JARVIS_DATABASE_URL", url)
+    monkeypatch.setenv("JARVIS_DATA_DIRECTORY", str(tmp_path))
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root / "alembic.ini"))
+    config.set_main_option("script_location", str(root / "migrations"))
+    document_revision = "20261229_document_library"
+    accepted_revision = "20261229_home_accepted_work"
+    command.upgrade(config, document_revision)
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO workspace_conversations (id, title, created_at) "
+                "VALUES ('existing-chat', 'Existing conversation', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO personal_memories "
+                "(id, text, normalized_text, category, source, status, conversation_id, "
+                "revision, created_at, updated_at) "
+                "VALUES ('saved-memory', 'Saved note', 'saved note', 'fact', 'manual', "
+                "'active', 'existing-chat', 1, '2026-01-01', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            text("INSERT INTO document_blobs (digest, content) VALUES (:digest, :content)"),
+            {"digest": "a" * 64, "content": b"Preserve this original"},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO documents (id, digest, scope, name, format, size, created_at, status, segments) "
+                "VALUES ('saved-doc', :digest, 'personal', 'original.txt', 'txt', 22, '2026-01-01', "
+                "'ready', 0)"
+            ),
+            {"digest": "a" * 64},
+        )
+    command.upgrade(config, accepted_revision)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                'INSERT INTO home_accepted_work_selections (conversation_id, actor_id, "references") '
+                "VALUES ('existing-chat', 'fixture-reader', '[]')"
+            )
+        )
+    with pytest.raises(RuntimeError, match="Clear saved accepted-work selections"):
+        command.downgrade(config, document_revision)
+    with engine.begin() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == accepted_revision
+        )
+        assert (
+            connection.scalar(text("SELECT actor_id FROM home_accepted_work_selections"))
+            == "fixture-reader"
+        )
+        connection.execute(text("DELETE FROM home_accepted_work_selections"))
+    command.downgrade(config, document_revision)
+    assert not inspect(engine).has_table("home_accepted_work_selections")
+    command.upgrade(config, accepted_revision)
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == accepted_revision
+        )
+        assert connection.scalar(text("SELECT text FROM personal_memories")) == "Saved note"
+        assert connection.scalar(text("SELECT name FROM documents")) == "original.txt"
+        assert (
+            connection.scalar(text("SELECT content FROM document_blobs"))
+            == b"Preserve this original"
+        )
+        assert connection.scalar(text("PRAGMA integrity_check")) == "ok"
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     engine.dispose()
 
 
