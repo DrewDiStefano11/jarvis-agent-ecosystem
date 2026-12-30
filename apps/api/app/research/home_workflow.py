@@ -34,6 +34,7 @@ from app.research.page_evidence import extract_page_evidence
 from app.research.public_page import RetrievedPage
 from app.research_search import SearchProvider, normalize_candidates, validate_provider_policy
 
+_PASSAGES_PER_SOURCE = 4
 _UNAVAILABLE = {
     "RESEARCH_CONTENT_UNSUPPORTED",
     "RESEARCH_HEADERS_TOO_LARGE",
@@ -136,7 +137,7 @@ async def answer(
         statuses.append(
             ResearchSourceStatus(request=source, status="retrieved", truncated=evidence.truncated)
         )
-        for passage in evidence.passages[:4]:
+        for passage in evidence.passages[:_PASSAGES_PER_SOURCE]:
             if redact_sensitive_data(passage.text)[1]:
                 continue
             candidates.append(
@@ -239,8 +240,9 @@ async def answer(
     ):
         return HomeResearchOutcome(status="local_model_unavailable", sources=sources)
     try:
-        value = json.loads(response.content, object_pairs_hook=list)
-        if type(value) is not list or len(value) != 1 or value[0][0] != "passages":
+        # Preserve duplicate keys and distinguish an empty object from an empty array.
+        value = json.loads(response.content, object_pairs_hook=tuple)
+        if type(value) is not tuple or len(value) != 1 or value[0][0] != "passages":
             raise ValueError("invalid passage response")
         picks = value[0][1]
         if (
@@ -280,7 +282,12 @@ def for_operator_review(outcome: HomeResearchOutcome) -> PlanningReviewResult:
     )
     return PlanningReviewResult(
         summary="Public research · source excerpts for operator review",
-        analysis=f"Retrieval status\n{status_lines}\n\nCited source excerpts\n{analysis}",
+        analysis=(
+            f"Retrieval status\n{status_lines}\n\n"
+            f"Selection considered at most the first {_PASSAGES_PER_SOURCE} passages per source. "
+            "Sensitive passages were excluded.\n\n"
+            f"Cited source excerpts\n{analysis}"
+        ),
         missingInformation=[
             f"Unavailable source: {source.request.sourceUrl}"
             for source in outcome.sources

@@ -414,6 +414,9 @@ async def test_page_rejects_invalid_result_binding_before_effects():
         ('{"passages":[1]}', {}),
         ('{"passages":[42]}', {}),
         ('{"passages":[]}', {}),
+        ('{"passages":{}}', {}),
+        ('{"passages":[],"passages":[1]}', {}),
+        ('{"passages":[true]}', {}),
         ('{"passages":[1]}', {"remote_model": "cloud-alias"}),
         ('{"passages":[1]}', {"remote_host": "https://example.org"}),
     ],
@@ -526,9 +529,16 @@ async def test_home_research_reports_partial_retrieval_and_only_cites_real_local
         assert result.citations[0].text == "Cedar weighs 12 kg."
         payload = for_operator_review(result)
         assert payload.requiresHumanReview
+        assert "first 4 passages per source" in payload.analysis
         assert "[1] Cedar weighs 12 kg." in payload.analysis
         assert "Unavailable source: https://example.org/b" in payload.missingInformation
     else:
+        expected = (
+            "insufficient_evidence"
+            if model_reply == '{"passages":[]}'
+            else "local_model_unavailable"
+        )
+        assert result.status == expected
         assert not result.citations
         with pytest.raises(DomainError) as missing:
             for_operator_review(result)

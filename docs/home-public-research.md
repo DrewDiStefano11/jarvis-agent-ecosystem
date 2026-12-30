@@ -27,6 +27,14 @@ contract. The callers in this branch are isolated tests. Library acceptance is
 exercised through the existing authenticated review and artifact routes with a
 fixture worker and disposable database.
 
+The selector considers only the first four passages from each retrieved source
+and skips passages flagged as sensitive. Its result reports this sampling bound
+separately from extraction truncation. A valid empty selection means there was
+insufficient evidence. A malformed model response produces a model failure.
+Before live dispatch, the native controller must bind the separately approved
+public question without appended attachment text and revalidate any reloaded
+outcome against the original source receipts and bytes.
+
 ## Coordination
 
 This branch is based on #309 and does not modify its adapters. It does not
