@@ -415,6 +415,14 @@ function Write-OfflinePartition([string]$blank,[string]$template,[string]$candid
 }
 
 
+# The controller derives this cutoff from the durable gate start. Expiry
+# blocks new work only. Abort and settlement must still restore the disk.
+function Assert-GateWindow {
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$seal.gateAdmissionBeforeMs) {
+        throw 'Staged validation gate expired. Do not install or boot this disk.'
+    }
+}
+Assert-GateWindow
 $parent = Get-VHD -Path $base
 if ($parent.ParentPath -or $parent.Attached -or $parent.Size -ne 32213303296L -or
     $parent.Size -gt $enrolled.diskBytes -or [IO.DriveInfo]::new('C:\').AvailableFreeSpace -lt 6GB) {
@@ -442,6 +450,7 @@ $serviceAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
 [IO.File]::SetAccessControl($service, $serviceAcl)
 Assert-AssignedDisk $service $vmPrincipal
 $originalDrive = Get-SafeDisk $original
+Assert-GateWindow
 Set-VMHardDiskDrive -VMHardDiskDrive $originalDrive -Path $service
 $null = Get-SafeDisk $service
 Assert-AssignedDisk $service $vmPrincipal

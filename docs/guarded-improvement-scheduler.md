@@ -160,8 +160,13 @@ actor. Audit the identity assignment, local_admission input binding, schedule_pl
 binding and runtime authorization metadata together.
 
 Use an exact deny on the same resource for immediate revocation or suspend the
-worker. Emergency stop remains available. A running provider call cannot be
-unsent. Recheck leases and use native recovery for interrupted work. Expiration
+worker. Emergency stop remains available. Dispatch reserves the one request
+inside the same serialized write that checks current authority, task binding,
+denials, lease and runtime state. The worker checks again before provider I/O.
+An already sent request cannot be recalled. A crash before reservation leaves
+an unused preparation recoverable. After reservation, a crash without a durable
+result pauses the task for review with `model_dispatch_outcome_unknown`.
+Do not replay the request or infer a result from a start event. Expiration
 blocks new admissions until explicit renewal. A new assignment changes the policy
 digest and never adopts old tasks. Before dispatch, a cancelled task's queued
 run can settle on the next worker pass only while its original grant and

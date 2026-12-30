@@ -33,7 +33,11 @@ unreviewed checkout. Keep the trusted helper separate from generated code.
 4. Run the preview again for CI and review observations at the selected head.
    Check the actual PR and required jobs independently. A base that moved,
    a missing or changed source ref, and a previously closed or merged PR
-   are separate observations. A deleted source branch does not erase the PR.
+   are separate observations. Prefix siblings are separate refs. A deleted
+   or reused source branch can still have a verified terminal PR. Look for
+   `sourceBranch` equal to `absent`, `changed` or `exact`. Only an unambiguous
+   matching head with the original author, repositories, base branch, title
+   and marked body can be reported. A moved branch cannot be published.
    Reconcile the exact head before taking another action. Missing data, stale
    reviews and a clean status grant no authority. Resolve findings and review
    new changes under CONTRIBUTING.md. Only the owner can authorize integration.

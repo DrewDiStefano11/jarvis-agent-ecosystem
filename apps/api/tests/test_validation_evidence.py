@@ -586,6 +586,7 @@ def test_worker_and_collector_invalidate_new_admission_dispatch_and_stop_rules(m
         "agent_runtime/authorization.py",
         "agent_runtime/service.py",
         "models/improvement_schedule.py",
+        "autonomous_worker/repository.py",
         "self_improvement/local_authority.py",
         "self_improvement/backlog_service.py",
         "self_improvement/schedule.py",

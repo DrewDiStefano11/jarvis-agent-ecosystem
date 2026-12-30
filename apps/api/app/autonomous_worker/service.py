@@ -284,6 +284,14 @@ class AutonomousWorkerService:
                 execution_request_hash=execution_request_hash,
                 cycle=cycle,
             )
+            # A scheduled dispatch consumes its reservation before provider I/O.
+            # Reclaiming an uncommitted response cannot prove the call was unused.
+            if (
+                recovered_uncommitted
+                and execution.requestCount
+                and is_scheduled_planning(execution.runtimeRunId)
+            ):
+                raise AutonomousWorkerError("MODEL_DISPATCH_OUTCOME_UNKNOWN")
             snapshot = self._checkpoint_with_fence(
                 snapshot,
                 actor,
@@ -1165,7 +1173,11 @@ class AutonomousWorkerService:
                         provider=provider_name,
                         model=model,
                         dispatch_kind="initial",
+                        scheduled_actor=actor,
                     )
+                    # A later revocation cannot undo a committed call intent,
+                    # but can still prevent the provider request.
+                    self._assert_live_policy(snapshot, actor, worker_id, lease_token)
 
         async def after_failure(provider_name: str, model: str, category: str) -> None:
             self._assert_live_policy(snapshot, actor, worker_id, lease_token)

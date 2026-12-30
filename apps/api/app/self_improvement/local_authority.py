@@ -360,6 +360,69 @@ def authorize_run(identity, actor, operation, spec, session):
     )
 
 
+def guard_dispatch(
+    session, sessions, settings, row, actor, metadata, first_call, worker_id, lease_token
+):
+    """Only the original, live scheduled planning attempt can dispatch once."""
+    from hashlib import sha256
+
+    from app.identity.service import IdentityService
+    from app.models.agent_runtime import AgentRunSnapshot, AgentRunState
+    from app.self_improvement.scheduled_planning import is_scheduled_planning
+
+    if not is_scheduled_planning(row.runtime_run_id):
+        return
+    if (
+        not isinstance(actor, ScheduledPlanningActor)
+        and not (settings and settings.improvement_schedule_policy.local_runtime_assignment_id)
+        and not session.get(ImprovementRecordRow, digest([KIND, row.task_id]))
+    ):
+        # An ordinary task-specific schedule has no standing admission.
+        return
+    if not isinstance(actor, ScheduledPlanningActor) or actor.settings is not settings:
+        raise denied()
+    run = session.get(AgentRuntimeRunRow, row.runtime_run_id)
+    task = session.get(TaskRow, row.task_id)
+    if (
+        run is None
+        or task is None
+        or task.status != "in_progress"
+        or run.state != AgentRunState.RUNNING.value
+        or run.task_id != row.task_id
+        or run.active_attempt_id != row.runtime_attempt_id
+        or row.target_agent_id != actor.actor_id
+        or row.worker_id != worker_id
+        or row.lease_token_fingerprint != sha256(lease_token.encode()).hexdigest()
+        or not first_call
+        or row.request_count != 1
+    ):
+        raise denied()
+    snapshot = AgentRunSnapshot.model_validate_json(run.snapshot_json)
+    spec = snapshot.specification
+    request = spec.autonomous_execution
+    if (
+        snapshot.state != AgentRunState.RUNNING
+        or snapshot.active_attempt_id != row.runtime_attempt_id
+        or spec.run_id != row.runtime_run_id
+        or spec.task_id != row.task_id
+        or request is None
+        or request.context_assembly_id != row.context_assembly_id
+        # The single-profile route binds the file via the schedule receipt
+        # and direct grant. An explicit request pin selects a pool instead.
+        or request.planner_profile_sha256 is not None
+        or not settings.improvement_schedule_policy.planner_profile_sha256
+        or settings.improvement_schedule_policy.planner_profile_pool
+        or metadata
+        != {
+            "provider": request.provider_preference,
+            "model": request.model_name,
+            "dispatchKind": "initial",
+        }
+    ):
+        raise denied()
+    authorize_run(IdentityService(sessions), actor, "start_attempt", spec, session)
+
+
 def guard_lease(session, sessions, actor, task_id):
     from app.identity.service import IdentityService
     from app.self_improvement.scheduled_planning import RUN_PREFIX

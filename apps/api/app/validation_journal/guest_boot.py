@@ -12,7 +12,7 @@ from app.models.development_validation import Contract, Digest
 from app.models.native_delivery import NativeDeliveryIntent
 from app.models.validation_execution import Identifier
 from app.validation_journal.containment import OwnedVmContainmentService
-from app.validation_journal.guest_command import _native_deadline
+from app.validation_journal.guest_command import _native_deadline, gate_deadline
 from app.validation_journal.guest_interlock import SETTLEMENT_SECONDS, STOP_RESERVE_SECONDS
 from app.validation_journal.native_delivery import NativeDeliveryJournal, pinned_delivery
 from app.validation_journal.service import fail
@@ -42,6 +42,17 @@ def refuse():
         "GUEST_BOOT_UNAVAILABLE",
         "A new guest boot requires an unclaimed gate and preapproved containment.",
     )
+
+
+def require_fresh_gate(snapshot):
+    """Reserve a full boot and execution window before admitting new effects."""
+    if not snapshot.steps or snapshot.steps[-1].state != "started":
+        refuse()
+    end = gate_deadline(snapshot, snapshot.steps[-1].gate)
+    latest = end - timedelta(seconds=300 - STOP_RESERVE_SECONDS - SETTLEMENT_SECONDS)
+    if datetime.now(UTC) >= latest:
+        fail("GUEST_BOOT_UNAVAILABLE", "Insufficient time on the original started gate.")
+    return latest
 
 
 class GuestBootFence:
@@ -148,6 +159,8 @@ class GuestBootFence:
 
             def require_time(transaction):
                 transaction.flush()
+                if existing is None:
+                    require_fresh_gate(snapshot)
                 if datetime.now(UTC) >= deadline:
                     refuse()
 

@@ -81,6 +81,16 @@ $env:JARVIS_PROTECTED_MAINTENANCE_SHA256 = $Installation
 
 The controller reopens the task, original lease, exact queue and validation plan. It pins the source during measurement, prepares a read-only ISO and checks the preboot assignment again before sealing. Save `journal`, `storage`, `bundle`, `attachment` and `seal`. Verify the last started gate and the capsule, release and partition pins. No VM has booted yet. Each gate needs its own disk and stop authority.
 
+The gate clock starts when the journal records `step_started`, before ISO
+staging and sealing. The original Ruff limit is 900 seconds and the test
+limit is 3,600 seconds. The sealed `gateAdmissionBeforeUtc` reserves 145
+seconds for a new boot and execution. Finish disk assignment and boot
+admission before that time. The actual command also ends at the earliest
+applicable lease, approval, run, gate or stop cutoff. Renewing a lease or
+repeating stage does not restart the gate clock. After expiry use settlement
+or abort as appropriate and reconcile the task. A new trial requires new
+approval. Expiry never prevents the owner from restoring the disk.
+
 ```powershell
 $gateArgs = @{
   SealSha256 = $Seal

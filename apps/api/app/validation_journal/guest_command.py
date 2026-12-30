@@ -31,6 +31,13 @@ def recorded_signature_matches(command, signing_key):
     )
 
 
+def gate_deadline(snapshot, gate):
+    # For a live started step the last journal timestamp is the durable start,
+    # also used for guest evidence. Staging and lease renewal cannot move it.
+    selected = next(c for c in snapshot.intent.plan.commands if c.gate == gate)
+    return snapshot.updated_at + timedelta(seconds=selected.timeout_seconds)
+
+
 def _native_deadline(service, actor, request, expected, snapshot, session):
     # Read original native records; a message/quantity/model never grants time.
     lease = service.repository.leases._require_lease(
@@ -41,11 +48,10 @@ def _native_deadline(service, actor, request, expected, snapshot, session):
         approval_end = datetime.fromisoformat(approval.payload["payload"]["expiresAt"])
         if approval_end.tzinfo is None or approval_end.utcoffset() is None:
             raise ValueError("missing native approval time")
-        selected = next(c for c in snapshot.intent.plan.commands if c.gate == expected.gate)
         ends = [
             _utc(lease.expires_at),
             approval_end,
-            datetime.now(UTC) + timedelta(seconds=selected.timeout_seconds),
+            gate_deadline(snapshot, expected.gate),
         ]
         if approval.event_type == SOURCE_DECISION:
             row = session.get(DevelopmentWorkspaceRow, expected.owner.workspace_id)

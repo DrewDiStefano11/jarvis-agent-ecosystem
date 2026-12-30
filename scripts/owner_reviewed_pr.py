@@ -191,14 +191,24 @@ def reconcile(read, selection, *, publishing=False):
         require(main == selection["base"], "main_changed")
     ref = "refs/heads/" + selection["branch"]
     refs = read(REMOTE + "/git/matching-refs/heads/" + selection["branch"])
-    require(isinstance(refs, list) and len(refs) <= 1, "ambiguous_remote_branch")
-    if refs:
+    require(isinstance(refs, list), "ambiguous_remote_branch")
+    exact = []
+    for candidate in refs:
         require(
-            refs[0]["ref"] == ref
-            and refs[0]["object"]["type"] == "commit"
-            and refs[0]["object"]["sha"] == selection["head"],
-            "remote_branch_conflict",
+            isinstance(candidate, dict)
+            and isinstance(candidate.get("ref"), str)
+            and candidate["ref"].startswith(ref)
+            and isinstance(candidate.get("object"), dict)
+            and candidate["object"].get("type") == "commit"
+            and isinstance(candidate["object"].get("sha"), str)
+            and OID.fullmatch(candidate["object"]["sha"]),
+            "invalid_remote_branch",
         )
+        if candidate["ref"] == ref:
+            exact.append(candidate["object"]["sha"])
+    require(len(exact) <= 1, "ambiguous_remote_branch")
+    moved = bool(exact and exact[0] != selection["head"])
+    require(not (publishing and moved), "remote_branch_conflict")
     pulls = read(
         REMOTE
         + "/pulls?state=all&per_page=100&head="
@@ -206,14 +216,27 @@ def reconcile(read, selection, *, publishing=False):
         + ":"
         + selection["branch"]
     )
-    require(isinstance(pulls, list) and len(pulls) <= 1, "ambiguous_pr")
+    require(isinstance(pulls, list) and len(pulls) < 100, "ambiguous_pr")
+    if len(pulls) > 1:
+        # A reused branch can have unrelated later PRs. Only observe a unique,
+        # fully verified terminal result. Never select among PRs for a write.
+        require(not publishing, "ambiguous_pr")
+        historical = [
+            item for item in pulls if item["head"]["sha"] == selection["head"]
+        ]
+        require(
+            len(historical) == 1 and historical[0]["state"] == "closed",
+            "ambiguous_pr",
+        )
+        pulls = historical
     tips = {
         "mainHead": main,
         "mainChanged": main != selection["base"],
-        "sourceBranch": "exact" if refs else "absent",
+        "sourceBranch": "changed" if moved else "exact" if exact else "absent",
     }
     if not pulls:
-        return "branch_only" if refs else "unpublished", None, tips
+        require(not moved, "remote_branch_conflict")
+        return "branch_only" if exact else "unpublished", None, tips
     item = pulls[0]
     number = item["number"]
     require(
@@ -229,7 +252,7 @@ def reconcile(read, selection, *, publishing=False):
         and item["body"] == draft_body(selection),
         "pr_conflict",
     )
-    # A closed PR retains its exact head even after deleting the branch.
+    # A closed PR can retain its exact head even after deletion or reuse.
     # Verify both repository identities and the original approval marker above,
     # independently of a moving target branch. Never write against drift.
     tips.update(
@@ -237,11 +260,11 @@ def reconcile(read, selection, *, publishing=False):
         prBaseChanged=item["base"]["sha"] != selection["base"],
     )
     if publishing:
-        require(refs and not tips["prBaseChanged"], "pr_conflict")
+        require(exact and not tips["prBaseChanged"], "pr_conflict")
     if item["state"] == "closed":
         return ("merged" if item.get("merged_at") else "closed"), number, tips
     require(item["state"] == "open" and type(item["draft"]) is bool, "unverified_pr")
-    require(refs, "open_pr_missing_branch")
+    require(exact and not moved, "open_pr_missing_or_changed_branch")
     return ("draft" if item["draft"] else "open"), number, tips
 
 

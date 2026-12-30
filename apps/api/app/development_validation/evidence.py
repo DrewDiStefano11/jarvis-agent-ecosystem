@@ -71,6 +71,7 @@ WORKER_VERIFICATION_SOURCES = (
     # The installation and controller must agree on the signed role bindings
     # and on local or qualified cloud eligibility before accepting a receipt.
     "autonomous_worker/service.py",
+    "autonomous_worker/repository.py",
     "model_providers/ollama.py",
     # Evaluate the same case catalog, role requirements, account status and
     # provider profile in the limited worker and the independent controller.

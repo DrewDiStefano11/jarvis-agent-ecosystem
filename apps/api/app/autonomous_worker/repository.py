@@ -507,6 +507,7 @@ class ModelExecutionRepository:
         provider: str | None = None,
         model: str | None = None,
         dispatch_kind: str | None = None,
+        scheduled_actor=None,
     ) -> ModelExecutionResult:
         return self._transition(
             execution_id,
@@ -521,6 +522,7 @@ class ModelExecutionRepository:
             worker_id=worker_id,
             lease_token=lease_token,
             request_count=request_count,
+            scheduled_actor=scheduled_actor,
             metadata=(
                 {"provider": provider, "model": model, "dispatchKind": dispatch_kind}
                 if provider is not None
@@ -1152,11 +1154,13 @@ class ModelExecutionRepository:
         lease_token: str,
         request_count: int | None = None,
         metadata: dict[str, Any] | None = None,
+        scheduled_actor=None,
     ) -> ModelExecutionResult:
-        now = datetime.now(UTC)
         with self._write() as session:
             row = self._require_row(session, execution_id)
+            now = datetime.now(UTC)
             self._require_fence(session, row, worker_id, lease_token, now)
+            first_call = row.stage == ModelExecutionStage.PREPARED.value and row.request_count == 0
             row.stage = stage.value
             row.updated_at = now
             if request_count is not None:
@@ -1168,6 +1172,25 @@ class ModelExecutionRepository:
                 {"requestCount": row.request_count, **(metadata or {})},
             )
             session.flush()
+            if stage == ModelExecutionStage.CALL_STARTED:
+                from app.self_improvement.local_authority import guard_dispatch
+
+                # Validate inside the writer, after all waits and event writes.
+                # Failure rolls back the call count, audit and outbox together.
+                guard_dispatch(
+                    session,
+                    self.sessions,
+                    self.goal_settings,
+                    row,
+                    scheduled_actor,
+                    metadata,
+                    first_call,
+                    worker_id,
+                    lease_token,
+                )
+                self._require_task_fence(
+                    session, row.task_id, worker_id, lease_token, datetime.now(UTC)
+                )
             return self._contract(row)
 
     @staticmethod

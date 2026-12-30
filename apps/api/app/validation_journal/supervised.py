@@ -20,7 +20,7 @@ from app.development_validation.evidence import pin_collector_sources
 from app.models.development_validation import Digest
 from app.models.hyper_v_control import HyperVBinding
 from app.models.validation_execution import Identifier
-from app.validation_journal.guest_boot import refuse
+from app.validation_journal.guest_boot import refuse, require_fresh_gate
 from app.validation_journal.guest_launcher import (
     _advance_settled_gate,
     _recover_detachment,
@@ -583,6 +583,7 @@ def _staged(args, root, profile, journal, actor, request, guard):
         or snapshot.steps[-1].gate == "repository_integrity"
     ):
         refuse()
+    latest = require_fresh_gate(snapshot)
     journal_id = snapshot.intent.journal_id
     staged, intent = stage_native_source(
         NativeValidationTransfer(journal_service=journal, reader=journal.state_reader),
@@ -620,10 +621,13 @@ def _staged(args, root, profile, journal, actor, request, guard):
     pin = sha256(bundle).hexdigest()
 
     def recheck():
+        require_fresh_gate(snapshot)
         if exact() != bundle:
             refuse()
 
     result = _summary(snapshot) | {
+        "gateAdmissionBeforeMs": int(latest.timestamp() * 1000),
+        "gateAdmissionBeforeUtc": latest.isoformat(),
         "storage": staged.registration_digest,
         "attachment": intent.effect_id,
         "enrollment": enrolled.enrollmentId,
@@ -709,7 +713,8 @@ def _preflight(root, profile, context, args):
             preboot=True,
             recover_attachment=args.recover_attachment,
             unclaimed_only=not args.recover_attachment,
-        ):
+        ) as (_, snapshot, _, _):
+            require_fresh_gate(snapshot)
             return capsule.capsule_digest == intent.capsule_digest
 
     report = evaluate_activation_preflight(
@@ -757,8 +762,7 @@ def _start_maintenance(context, profile, task_id):
         ):
             refuse()
         snapshot = fold(service.journal._entries(session, owner.task_id, source.journal_id))
-        if not snapshot.steps or snapshot.steps[-1].state != "started":
-            refuse()
+        require_fresh_gate(snapshot)
         gate = snapshot.steps[-1].gate
         if (
             dict(

@@ -95,6 +95,29 @@ def test_slow_boundary_cannot_claim_an_expired_command(authenticated_guest_journ
             )
 
 
+@pytest.mark.parametrize("remaining", [-1, 8])
+def test_gate_deadline_cannot_be_rebased_by_fresh_authority(authenticated_guest_journal, remaining):
+    from app.models.guest_observation import GuestCommandBinding
+    from app.validation_journal.guest_command import _native_deadline
+
+    app, actor, service, _, request, snapshot, _, binding, _, _ = authenticated_guest_journal
+    expected = GuestCommandBinding.model_validate(binding)
+    selected = next(c for c in snapshot.intent.plan.commands if c.gate == expected.gate)
+    now = datetime.now(UTC)
+    end = now + timedelta(seconds=remaining)
+    aged = snapshot.model_copy(
+        update={"updated_at": end - timedelta(seconds=selected.timeout_seconds)}
+    )
+    with app.state.repository.session_factory.begin() as db:
+        db.get(TaskLeaseRow, expected.owner.task_id).expires_at = now + timedelta(minutes=5)
+        if remaining < 0:
+            with pytest.raises(DomainError) as exc:
+                _native_deadline(service, actor, request, expected, aged, db)
+            assert exc.value.code == "GUEST_COMMAND_UNAVAILABLE"
+        else:
+            assert _native_deadline(service, actor, request, expected, aged, db) == end
+
+
 @pytest.mark.parametrize("change", ["lease", "approval", "shorten", "renew"])
 def test_dispatched_guest_deadline_uses_original_native_expirations(
     authenticated_guest_journal, monkeypatch, change
@@ -4860,6 +4883,8 @@ def test_protected_controller_single_dispatch(
     "case",
     [
         "late_guard",
+        "expired_gate",
+        "insufficient_gate_time",
         "prepared",
         "restart",
         "stop_claimed",
@@ -4976,6 +5001,38 @@ def test_guest_boot_requires_current_distinct_maintenance_and_one_claim(
             authority_check=lambda: None,
         )
 
+    if case in {"expired_gate", "insufficient_gate_time"}:
+        from contextlib import contextmanager
+
+        from app.validation_journal.guest_boot import require_fresh_gate
+
+        owner = fence()
+        scope = delivery._started_scope
+        elapsed = plan.commands[0].timeout_seconds + (1 if case == "expired_gate" else -144)
+        aged = current.model_copy(
+            update={"updated_at": datetime.now(UTC) - timedelta(seconds=elapsed)}
+        )
+        assert require_fresh_gate(current) == current.updated_at + timedelta(
+            seconds=plan.commands[0].timeout_seconds - 145
+        )
+        with pytest.raises(DomainError):
+            require_fresh_gate(aged)
+
+        @contextmanager
+        def delayed(*args, **kwargs):
+            with scope(*args, **kwargs) as (session, snapshot, step, selected):
+                assert snapshot == current
+                yield session, aged, step, selected
+
+        monkeypatch.setattr(delivery, "_started_scope", delayed)
+        with pytest.raises(DomainError) as exc:
+            owner.claim(intent, capsule)
+        assert exc.value.code == (
+            "GUEST_COMMAND_UNAVAILABLE" if case == "expired_gate" else "GUEST_BOOT_UNAVAILABLE"
+        )
+        with delivery.service.repository.sessions() as session:
+            assert not owner._claims(session, current.intent.owner.task_id)
+        return
     if case == "late_guard":
         from app.validation_journal import guest_boot
 

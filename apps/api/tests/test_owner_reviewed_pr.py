@@ -293,6 +293,64 @@ def test_read_only_terminal_pr_survives_main_advance_and_branch_removal(monkeypa
         remote.deliver()
 
 
+@pytest.mark.parametrize("reuse", [True, False])
+@pytest.mark.parametrize("merged", [True, False])
+def test_terminal_pr_survives_changed_branch_but_never_publishes(monkeypatch, reuse, merged):
+    remote = Remote()
+    monkeypatch.setattr(client, "confirm", lambda *_: None)
+    remote.deliver(publish=True)
+    remote.branch = "4" * 40
+    with pytest.raises(client.Refusal):
+        remote.deliver()  # Open PR with conflicting live ref.
+    item = remote.pulls[0]
+    if reuse:
+        remote.pulls.insert(0, item | {"number": 8, "head": item["head"] | {"sha": remote.branch}})
+    item["state"] = "closed"
+    if merged:
+        item["merged_at"] = "2026-12-29T10:00:00Z"
+    graph = remote.observe(7)
+    monkeypatch.setattr(
+        remote, "observe", lambda _: graph | {"state": "MERGED" if merged else "CLOSED"}
+    )
+    result = remote.deliver()
+    assert result["publication"] == ("merged" if merged else "closed")
+    assert result["number"] == 7 and result["sourceBranch"] == "changed"
+    with pytest.raises(client.Refusal):
+        remote.deliver(publish=True)
+    remote.pulls.append(item | {"number": 9})
+    with pytest.raises(client.Refusal):
+        remote.deliver()  # Same head in two closed PRs is ambiguous.
+    remote.pulls.clear()
+    with pytest.raises(client.Refusal):
+        remote.deliver()
+    assert remote.effects == ["push", "draft"]
+
+
+def test_prefix_siblings_are_distinct_and_duplicate_exact_refs_are_refused(monkeypatch):
+    remote = Remote()
+    read = remote.read
+    sibling = {
+        "ref": "refs/heads/" + BRANCH + "-other",
+        "object": {"type": "commit", "sha": "2" * 40},
+    }
+
+    def with_prefix(path):
+        result = read(path)
+        return [sibling, *result] if "/matching-refs/" in path else result
+
+    monkeypatch.setattr(remote, "read", with_prefix)
+    assert remote.deliver()["sourceBranch"] == "absent"
+    remote.branch = HEAD
+    assert remote.deliver()["sourceBranch"] == "exact"
+    sibling["ref"] = "refs/heads/" + BRANCH
+    with pytest.raises(client.Refusal):
+        remote.deliver()
+    sibling["object"]["sha"] = ""
+    with pytest.raises(client.Refusal):
+        remote.deliver(publish=True)
+    assert not remote.effects
+
+
 def test_report_drift_before_publication_without_writing(monkeypatch):
     remote = Remote()
     remote.main = "4" * 40
