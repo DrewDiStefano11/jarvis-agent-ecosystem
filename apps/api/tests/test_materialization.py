@@ -954,6 +954,53 @@ def test_sized_inventory_accepts_approved_tree_near_unsized_output_limit(checkou
     assert len(raw) > 1048576
     entries = inventory(driver, policy, plan, root)
     assert len(entries) == 4096 and sum(entry[3] for entry in entries) == 24576
+    from app.self_build.materialization import read_originals
+
+    # Force both directions of the pipe beyond the Windows pipe buffer.
+    assert read_originals(driver, policy, plan, root, entries) == [b"hello\n"] * 4096
+    for wrong in [entries[:-1], entries[::-1], [("100644", "HEAD", "file", 6), *entries[1:]]]:
+        with pytest.raises(DomainError) as error:
+            read_originals(driver, policy, plan, root, wrong)
+        assert error.value.code == "SELF_BUILD_GIT_OPERATION_INVALID"
+
+
+@pytest.mark.parametrize(
+    "case", ["valid", "wrong-kind", "substituted", "extended", "short", "reordered", "trailer"]
+)
+def test_approved_batch_requires_exact_binary_frames_and_eof(case):
+    from types import SimpleNamespace
+
+    from app.self_build.materialization import blob_digest, read_originals
+
+    bodies = [b"\x00one\nline\r\n\x80", b"", b"unchanged"]
+    rows = [
+        ("100644", blob_digest(data), f"source-{i}.txt", len(data)) for i, data in enumerate(bodies)
+    ]
+    frames = [
+        f"{oid} blob {size}\n".encode() + data + b"\n"
+        for (_, oid, _, size), data in zip(rows, bodies, strict=True)
+    ]
+    raw = b"".join(frames)
+    wrong = {
+        "wrong-kind": raw.replace(b" blob ", b" tree ", 1),
+        "substituted": raw.replace(b"one", b"two", 1),
+        "extended": raw.replace(b"unchanged", b"unchanged!", 1),
+        "short": raw[:-1],
+        "reordered": b"".join(reversed(frames)),
+        "trailer": raw + b"\n",
+    }
+
+    def invoke(policy, operation, plan, target, *, blob):
+        assert operation == "blobs" and blob == tuple(row[:3] for row in rows)
+        return wrong.get(case, raw)
+
+    driver = SimpleNamespace(invoke=invoke)
+    if case == "valid":
+        assert read_originals(driver, None, None, None, rows) == bodies
+    else:
+        with pytest.raises(DomainError) as failure:
+            read_originals(driver, None, None, None, rows)
+        assert failure.value.code == "SELF_BUILD_MATERIALIZATION_UNSAFE"
 
 
 def test_unapproved_empty_directory_is_preserved_without_ready_publication(checkout):
@@ -1256,3 +1303,31 @@ def test_source_mutation_publication_stage_inserted_after_final_absence_is_fence
     assert failure.value.code == "SELF_BUILD_GIT_STATE_CHANGED"
     assert inserted and journal["completed"] == 1
     assert stage.read_bytes() == b"foreign late artifact"
+
+
+def test_dense_materialization_yields_before_rechecking_live_authority(monkeypatch):
+    from app.self_build import materialization
+
+    now = [1.0]
+    calls = []
+
+    def yield_to_workers(seconds):
+        assert 0.1 < seconds < 0.2
+        calls.append("yield")
+        now[0] += seconds
+
+    def fence():
+        calls.append("check")
+        if "yield" in calls:
+            raise DomainError("WORKER_STOPPED", "Worker stopped during readback.", 409)
+
+    monkeypatch.setattr(materialization, "monotonic", lambda: now[0])
+    monkeypatch.setattr(materialization, "sleep", yield_to_workers)
+    check = materialization._file_fence(fence)
+    check()
+    now[0] += 0.05
+    check()
+    now[0] += 2.0
+    with pytest.raises(DomainError, match="Worker stopped"):
+        check()
+    assert calls == ["check", "check", "yield", "check"]

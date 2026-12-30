@@ -22,7 +22,7 @@ from app.models.source_change import (
     SourceObservation,
     Topology,
 )
-from app.self_build.checkout_driver import pin_read_tree, supports_mutation
+from app.self_build.checkout_driver import _scan_authority, pin_read_tree, supports_mutation
 from app.self_build.git_namespace_watch import namespace_watch
 from app.self_build.git_observer import pinned_metadata_file
 from app.self_build.policy import digest
@@ -259,8 +259,10 @@ def pin_source_tree(stack, target, authority_check):
     def walk_error(error):
         raise error
 
+    authority_check()
+    scan = _scan_authority(authority_check)
     for parent, directories, files in os.walk(target, followlinks=False, onerror=walk_error):
-        authority_check()
+        scan()
         nodes += len(directories) + len(files)
         if nodes > 8192:
             refuse("SOURCE_MUTATION_INVENTORY_LIMIT")
@@ -268,7 +270,9 @@ def pin_source_tree(stack, target, authority_check):
             require_source_directory(name)
             open_directory(stack, Path(parent) / name, internal=True)
         for name in files:
+            scan()
             stack.enter_context(read_pin(Path(parent) / name))
+    authority_check()
     check()
     return check
 
@@ -510,10 +514,10 @@ class SourceMutationDriver:
                 base_inventory = inventory(driver, policy, creation_plan, owned)
                 base_modes = {path: mode for mode, _, path, _ in base_inventory}
                 base = {}
-                from app.self_build.materialization import blob_digest
+                from app.self_build.materialization import blob_digest, read_originals
 
-                for mode, blob, path, size in base_inventory:
-                    data = driver.invoke(policy, "blob", creation_plan, owned, blob=blob)
+                originals = read_originals(driver, policy, creation_plan, owned, base_inventory)
+                for (mode, blob, path, size), data in zip(base_inventory, originals, strict=True):
                     if len(data) != size or blob_digest(data) != blob:
                         refuse("SOURCE_MUTATION_BASE_CONFLICT")
                     base[path] = (sha256(data).hexdigest(), mode)

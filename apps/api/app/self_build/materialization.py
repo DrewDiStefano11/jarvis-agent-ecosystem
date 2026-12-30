@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from ctypes import wintypes
 from hashlib import sha1, sha256
 from pathlib import Path
+from time import monotonic, sleep
 
 from app.self_build.checkout_driver import fail, pin_read_tree, supports_mutation
 from app.self_build.git_observer import COMMIT, pinned_metadata_file
@@ -89,6 +90,30 @@ def blob_digest(content):
     return sha1(
         b"blob " + str(len(content)).encode() + b"\0" + content, usedforsecurity=False
     ).hexdigest()
+
+
+def read_originals(driver, policy, plan, target, entries):
+    """Return strictly framed raw Git bytes before exposing any of them for use."""
+    if not entries:
+        return []
+    if len(entries) == 1:
+        return [driver.invoke(policy, "blob", plan, target, blob=entries[0][1])]
+    raw = driver.invoke(policy, "blobs", plan, target, blob=tuple(row[:3] for row in entries))
+    result = []
+    offset = 0
+    for _, oid, _, size in entries:
+        header = f"{oid} blob {size}\n".encode("ascii")
+        end = offset + len(header) + size
+        if not raw.startswith(header, offset) or raw[end : end + 1] != b"\n":
+            fail("SELF_BUILD_MATERIALIZATION_UNSAFE", "Invalid raw Git batch frame.")
+        content = raw[offset + len(header) : end]
+        if blob_digest(content) != oid:
+            fail("SELF_BUILD_MATERIALIZATION_UNSAFE", "Git batch object changed.")
+        result.append(content)
+        offset = end + 1
+    if offset != len(raw):
+        fail("SELF_BUILD_MATERIALIZATION_UNSAFE", "Unexpected data after Git batch.")
+    return result
 
 
 def move_without_replace(source, target):
@@ -209,6 +234,24 @@ def write_file(driver, root, private, path, content):
                 )
 
 
+def _file_fence(authority_check):
+    """Give waiting SQLite writers a turn during long file and recovery scans."""
+    next_pause = monotonic() + 1.5
+
+    def check():
+        nonlocal next_pause
+        if monotonic() >= next_pause:
+            # A live fence uses BEGIN IMMEDIATE. A dense replay can reacquire
+            # it between every busy retry for the entire five-second timeout.
+            # Leave one full retry interval outside any transaction and then
+            # recheck all authority before touching the next file.
+            sleep(0.125)
+            next_pause = monotonic() + 1.5
+        authority_check()
+
+    return check
+
+
 def materialize(driver, policy, plan, owner, *, acknowledge, finalize=None):
     """Persisted native phase authority/checkpoints belong to the calling service.
 
@@ -254,9 +297,12 @@ def materialize(driver, policy, plan, owner, *, acknowledge, finalize=None):
         private_key = ".jarvis-owner-" + plan.workspace_id
         private = open_directory(stack, root.path / private_key, root, private_key, internal=True)
         measured = []
-        for index, (mode, blob, path, size) in enumerate(entries):
-            driver.authority_check()
-            content = driver.invoke(policy, "blob", plan, target, blob=blob)
+        file_fence = _file_fence(driver.authority_check)
+        contents = read_originals(driver, policy, plan, target, entries)
+        for index, ((mode, blob, path, size), content) in enumerate(
+            zip(entries, contents, strict=True)
+        ):
+            file_fence()
             if len(content) != size or blob_digest(content) != blob:
                 fail(
                     "SELF_BUILD_MATERIALIZATION_UNSAFE",
@@ -328,7 +374,7 @@ def materialize(driver, policy, plan, owner, *, acknowledge, finalize=None):
         observed_names = set()
         directory_count = 0
         for directory, directories, files in os.walk(target, followlinks=False):
-            driver.authority_check()
+            file_fence()
             directory_count += len(directories)
             if len(observed_names) + directory_count > plan.file_count * 16 + 2:
                 fail(
@@ -360,7 +406,7 @@ def materialize(driver, policy, plan, owner, *, acknowledge, finalize=None):
             )
         final_measurements = []
         for mode, blob, path, size in entries:
-            driver.authority_check()
+            file_fence()
             with ExitStack() as file_stack:
                 directory = checkout
                 segments = repository_parts(path)

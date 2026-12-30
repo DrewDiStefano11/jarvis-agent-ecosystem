@@ -1,7 +1,11 @@
 """Exact software-state validation contracts; model output is not test evidence."""
 
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
+from functools import wraps
+from threading import get_ident
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -33,6 +37,50 @@ FailureKind = Literal[
 ]
 
 
+_path_checks = ContextVar("validation_path_checks", default=None)
+
+
+@contextmanager
+def reuse_path_checks():
+    """Only pure string predicates, within one synchronous pinned policy scope."""
+    results = {}
+    owner = get_ident()
+    active = True
+
+    def evaluate(check, path):
+        if not active or get_ident() != owner or type(path) is not str:
+            return check(path)
+        key = check, path
+        if key in results:
+            return results[key]
+        value = check(path)
+        if len(path) <= 240 and len(results) < 4 * 4096:
+            results[key] = value
+        return value
+
+    token = _path_checks.set(evaluate)
+    try:
+        yield
+    finally:
+        active = False
+        results.clear()
+        _path_checks.reset(token)
+
+
+def path_predicate(check):
+    """Never use for filesystem state, grants, claims, clocks or payloads."""
+
+    @wraps(check)
+    def evaluate(*args, **kwargs):
+        scope = _path_checks.get()
+        if scope is None or kwargs or len(args) != 1:
+            return check(*args, **kwargs)
+        return scope(check, args[0])
+
+    return evaluate
+
+
+@path_predicate
 def checked_path(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 240 or value != value.strip():
         raise ValueError("invalid repository-relative path")

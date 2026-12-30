@@ -8,8 +8,15 @@ from pathlib import Path
 
 from app.core.errors import DomainError
 from app.self_build.atomic_directory import pinned_target_directory, supports_atomic_directory
+from app.self_build.git_observer import pinned_metadata_file
 from app.self_build.policy import digest
-from app.tool_execution.filesystem import open_directory, open_file, read_bytes, workspace_lock
+from app.tool_execution.filesystem import (
+    LOCK,
+    open_directory,
+    open_file,
+    read_bytes,
+    workspace_lock,
+)
 
 KEY = re.compile(r"jarvis-[a-f0-9]{32}\Z")
 MARKER = "owner.json"
@@ -28,6 +35,7 @@ def owned_namespace(
     authority_check,
     validate_existing_target=None,
     before_target_claim=None,
+    shared_read=False,
 ):
     """Claim/verify one generated namespace under a registered, pinned root.
 
@@ -70,6 +78,8 @@ def owned_namespace(
             try:
                 os.stat(root.name(private_key), follow_symlinks=False, **root.kwargs)
             except FileNotFoundError:
+                if shared_read:
+                    fail("SELF_BUILD_OWNERSHIP_UNCERTAIN", "Existing ownership required.")
                 try:
                     os.stat(root.name(workspace_key), follow_symlinks=False, **root.kwargs)
                 except FileNotFoundError:
@@ -79,11 +89,13 @@ def owned_namespace(
                         "SELF_BUILD_OWNERSHIP_CONFLICT",
                         "An existing target cannot receive a new ownership claim.",
                     )
-            try:
-                os.mkdir(root.name(private_key), 0o700, **root.kwargs)
-                created = True
-            except FileExistsError:
-                created = False
+            created = False
+            if not shared_read:
+                try:
+                    os.mkdir(root.name(private_key), 0o700, **root.kwargs)
+                    created = True
+                except FileExistsError:
+                    pass
             private = open_directory(
                 stack, root.path / private_key, root, private_key, internal=True
             )
@@ -109,7 +121,19 @@ def owned_namespace(
                     "SELF_BUILD_OWNERSHIP_CONFLICT",
                     "The generated namespace belongs to different intent.",
                 )
-            with workspace_lock(private):
+            # A supervised controller and its separate watchdog must be able
+            # to measure the *same* frozen source concurrently. Deny write and
+            # delete on the existing lock file. All writers open it read/write.
+            lock = (
+                pinned_metadata_file(private.path / LOCK)
+                if shared_read
+                else workspace_lock(private)
+            )
+            with lock:
+                if shared_read:
+                    with open_file(private, LOCK, os.O_RDONLY, internal=True) as fd:
+                        if read_bytes(fd, 1) != b"0":
+                            fail("SELF_BUILD_OWNERSHIP_UNCERTAIN", "Existing lock required.")
                 authority_check()
                 target = root.path / workspace_key
                 claim = None
@@ -121,6 +145,8 @@ def owned_namespace(
                 except (ValueError, UnicodeError):
                     fail("SELF_BUILD_OWNERSHIP_UNCERTAIN", "Target claim integrity failed.")
                 if claim is None:
+                    if shared_read:
+                        fail("SELF_BUILD_OWNERSHIP_UNCERTAIN", "Existing target required.")
                     if callable(before_target_claim):
                         before_target_claim(stack, root, target)
                     authority_check()

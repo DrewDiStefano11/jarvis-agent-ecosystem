@@ -14,11 +14,17 @@ from app.models import git_changes as contracts
 from app.models import source_change as source_contracts
 from app.models.git_changes import FileChange, FileIdentity, GitChangeObservation, NativeArtifact
 from app.models.source_change import source_path
-from app.self_build.checkout_driver import CheckoutDriver, fail, pin_read_tree, supports_mutation
+from app.self_build.checkout_driver import (
+    CheckoutDriver,
+    _scan_authority,
+    fail,
+    pin_read_tree,
+    supports_mutation,
+)
 from app.self_build.creation_service import CREATION_POLICY_DIGEST, ownership
 from app.self_build.git_namespace_watch import namespace_watch
 from app.self_build.git_observer import COMMIT, pinned_metadata_file
-from app.self_build.materialization import blob_digest, inventory
+from app.self_build.materialization import blob_digest, inventory, read_originals
 from app.self_build.policy import digest
 from app.self_build.workspace_namespace import owned_namespace
 from app.tool_execution.filesystem import (
@@ -101,7 +107,8 @@ def index_entries(raw):
 
 
 class ChangeVerifier:
-    def __init__(self, observer, authority_check):
+    def __init__(self, observer, authority_check, *, shared_read=False):
+        self.shared_read = shared_read
         self.driver = CheckoutDriver(observer, authority_check)
         self.guard = authority_check
 
@@ -178,6 +185,7 @@ class ChangeVerifier:
                 record.workspace_id,
                 owner,
                 authority_check=self.guard,
+                shared_read=self.shared_read,
                 validate_existing_target=lambda stack, parent, target: (
                     self.driver.validate_existing_target(stack, parent, target, policy, plan)
                 ),
@@ -234,16 +242,20 @@ class ChangeVerifier:
                 def walk_error(error):
                     raise error
 
+                # Source and Git metadata are pinned for the entire read.
+                self.guard()
+                scan = _scan_authority(self.guard)
                 walk_root = Path(windows_native_path(target))
                 for directory, children, files in os.walk(
                     walk_root, followlinks=False, onerror=walk_error
                 ):
-                    self.guard()
+                    scan()
                     for leaf in children:
                         directories.append(
                             (Path(directory) / leaf).relative_to(walk_root).as_posix()
                         )
                     for leaf in files:
+                        scan()
                         path = (Path(directory) / leaf).relative_to(walk_root).as_posix()
                         if path == ".jarvis-workspace.lock":
                             with open_file(checkout, leaf, os.O_RDONLY, internal=True) as fd:
@@ -326,6 +338,7 @@ class ChangeVerifier:
                         if total > plan.maximum_total_bytes:
                             fail("SELF_BUILD_CHANGE_LIMIT", "Source bytes exceed their bound.")
                         actual[path] = content
+                self.guard()
                 # Combine all three namespaces so a deleted parent cannot hide
                 # an added case alias or a file/directory replacement.
                 if not expected_artifacts.keys() <= measured_artifacts.keys():
@@ -342,8 +355,8 @@ class ChangeVerifier:
                 )
                 modes = {item[2]: item[0] for item in indexed}
                 before = {}
-                for mode, blob, path, size in original:
-                    content = self.driver.invoke(policy, "blob", plan, target, blob=blob)
+                contents = read_originals(self.driver, policy, plan, target, original)
+                for (mode, blob, path, size), content in zip(original, contents, strict=True):
                     if len(content) != size or blob_digest(content) != blob:
                         fail(
                             "SELF_BUILD_CHANGE_UNSAFE",

@@ -115,14 +115,29 @@ class NativeValidationTransfer:
                 include_execution_plan=True,
             )
 
-            def guard(checked_root, checked_capsule):
-                if (
-                    checked_root != root
-                    or checked_capsule != capsule
-                    or (self.journal.workspace.policies.get(repository_id).checked() != policy)
-                ):
+            from app.self_build.checkout_driver import _scan_authority
+
+            # Native capture holds read-only Windows source, metadata and
+            # namespace pins over this complete in-memory copy. Keep checking
+            # live authorization at bounded intervals and at both boundaries.
+            def current():
+                if self.journal.workspace.policies.get(repository_id).checked() != policy:
                     refuse()
                 native_guard()
+
+            current()
+            scan = _scan_authority(current)
+            verified = None
+
+            def guard(checked_root, checked_capsule):
+                nonlocal verified
+                if checked_root != root:
+                    refuse()
+                if verified is not checked_capsule:
+                    if checked_capsule != capsule:
+                        refuse()
+                    verified = checked_capsule
+                scan()
 
             payload = export_snapshot(
                 root,
@@ -133,7 +148,7 @@ class NativeValidationTransfer:
                 native_inventory_digest=inventory,
                 authority_check=guard,
             )
-            native_guard()
+            current()
             return capsule, payload
 
         result = self.reader.capture_source(actor, workspace_id, native_command, finalize=measured)

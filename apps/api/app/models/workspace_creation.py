@@ -22,6 +22,7 @@ class WorkspaceCreationPlan(Contract):
     tool_sha256: Digest
     creation_policy_digest: Digest
     mutation_platform: Literal["windows"] = "windows"
+    checkpoint_interval: Literal["each_file", "group_32"] = "each_file"
     maximum_initial_metadata_nodes: Literal[16352] = 16352
     metadata_growth_reserve: Literal[32] = 32
     maximum_file_bytes: Literal[8388608] = 8388608
@@ -92,6 +93,12 @@ class WorkspaceCreationRecord(Contract):
     def measured_lineage(self):
         if self.workspace_id != self.plan.workspace_id:
             raise ValueError("creation record must retain its original workspace")
+        if (
+            self.plan.checkpoint_interval == "group_32"
+            and self.completed_file_count != self.plan.file_count
+            and self.completed_file_count % 32
+        ):
+            raise ValueError("creation acknowledgement is not a checkpoint boundary")
         if self.completed_file_count > self.plan.file_count:
             raise ValueError("creation acknowledgement exceeds approved inventory")
         if self.state == "prepared" and (

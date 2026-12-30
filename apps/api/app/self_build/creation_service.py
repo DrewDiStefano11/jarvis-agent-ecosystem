@@ -82,7 +82,8 @@ def persisted_intent_digest(payload, nonce):
 
 
 class WorkspaceCreationService:
-    def __init__(self, app):
+    def __init__(self, app, *, checkpoint_interval="each_file"):
+        self.checkpoint_interval = checkpoint_interval
         self.app = app
         self.git = app.state.self_build_git_service
         self.workspace = self.git.workspace
@@ -118,6 +119,13 @@ class WorkspaceCreationService:
             tool_identity_digest=inspection.plan.tool_identity_digest,
             tool_sha256=inspection.plan.tool_sha256,
             creation_policy_digest=CREATION_POLICY_DIGEST,
+            # Once acknowledged, every reader reconstructs the exact persisted
+            # cadence. A restart or the default dispatch reader must not switch it.
+            checkpoint_interval=(
+                self.checkpoint_interval
+                if row.creation_json is None
+                else self.intent(row)[0].plan.checkpoint_interval
+            ),
         )
         provisional = WorkspaceCreationPlan(**payload, plan_hash="0" * 64)
         return row, provisional.model_copy(
@@ -523,16 +531,27 @@ class WorkspaceCreationService:
         recovery_count = record.completed_file_count
         recovery_digest = record.source_digest
 
+        last_seen = 0
+
         def acknowledge_file(count, source_digest):
-            nonlocal record
+            nonlocal record, last_seen
+            if count != last_seen + 1:
+                fail("SELF_BUILD_CREATION_CONFLICT", "Materialization position is inconsistent.")
+            last_seen = count
             if count < recovery_count:
                 return
             if count == recovery_count:
                 if source_digest != recovery_digest:
                     fail("SELF_BUILD_CREATION_CONFLICT", "Acknowledged source prefix changed.")
                 return
-            if expected is not None or count != record.completed_file_count + 1:
+            # Only the approved checkpoint cadence varies. Native authority,
+            # per-file readback, and prefix verification still run on every file.
+            interval = 32 if record.plan.checkpoint_interval == "group_32" else 1
+            boundary = min(record.completed_file_count + interval, record.plan.file_count)
+            if expected is not None or not record.completed_file_count < count <= boundary:
                 fail("SELF_BUILD_CREATION_CONFLICT", "Materialization position is inconsistent.")
+            if count != boundary:
+                return
             record = self.transition(
                 actor,
                 workspace_id,
