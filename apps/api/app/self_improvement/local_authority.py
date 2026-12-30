@@ -111,6 +111,18 @@ def check_task(session, identity, policy, task_id):
             raise denied(decision.reason_code, key)
 
 
+def _prior_closed(session, policy, receipt):
+    previous = session.get(AgentPermissionAssignmentRow, receipt["assignment"])
+    return bool(
+        previous
+        and previous.agent_id == policy.actor_id
+        and (
+            previous.revoked_at
+            or (previous.expires_at and utc(previous.expires_at) <= datetime.now(UTC))
+        )
+    )
+
+
 def waiting(session, identity, policy, *, include_expired=False):
     """Reserve semantic scopes. Yield only unstarted, unleased, denied admissions."""
     from app.self_improvement.scheduled_planning import RUN_PREFIX
@@ -163,15 +175,7 @@ def waiting(session, identity, policy, *, include_expired=False):
                 continue
         if baseline != expected:
             # Retain old work for explicit disposition. Never rebind to a new grant.
-            previous = session.get(AgentPermissionAssignmentRow, receipt["assignment"])
-            if (
-                previous
-                and previous.agent_id == policy.actor_id
-                and (
-                    previous.revoked_at
-                    or (previous.expires_at and utc(previous.expires_at) <= datetime.now(UTC))
-                )
-            ):
+            if _prior_closed(session, policy, receipt):
                 held += 1
             continue
         try:
@@ -250,8 +254,9 @@ def parked(session, identity, policy):
         # Bound the combined review and denial queue, retaining every scope.
         from app.self_improvement.scheduled_planning import RUN_PREFIX
 
-        reviews = session.scalars(
-            select(TaskRow.id)
+        expected = policy_digest(policy)
+        reviews = session.execute(
+            select(TaskRow.id, ImprovementRecordRow.baseline_id, ImprovementRecordRow.payload)
             .join(
                 ImprovementRecordRow,
                 ImprovementRecordRow.payload["task_id"].as_string() == TaskRow.id,
@@ -260,8 +265,8 @@ def parked(session, identity, policy):
             .join(ModelExecutionRow, ModelExecutionRow.runtime_run_id == AgentRuntimeRunRow.run_id)
             .where(
                 ImprovementRecordRow.kind == KIND,
-                ImprovementRecordRow.baseline_id == policy_digest(policy),
                 TaskRow.status == "under_review",
+                AgentRuntimeRunRow.task_id == TaskRow.id,
                 AgentRuntimeRunRow.state == "paused",
                 ModelExecutionRow.stage == "human_review_required",
                 ModelExecutionRow.result_hash.is_not(None),
@@ -271,7 +276,11 @@ def parked(session, identity, policy):
             .distinct()
             .limit(MAX_PARKED)
         ).all()
-        return min(held + len(reviews) + _held_legacy_task(session, identity, policy), MAX_PARKED)
+        held += sum(
+            baseline == expected or _prior_closed(session, policy, receipt)
+            for _, baseline, receipt in reviews
+        )
+        return min(held + _held_legacy_task(session, identity, policy), MAX_PARKED)
     except RuntimePermissionDeniedError:
         return 0
 

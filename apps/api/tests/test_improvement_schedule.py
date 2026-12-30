@@ -2848,7 +2848,7 @@ async def test_local_schedule_rechecks_at_lease_write(schedule_app, tmp_path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_access", ["legacy", "denied", "expired"])
+@pytest.mark.parametrize("first_access", ["legacy", "denied", "expired", "review"])
 async def test_local_schedule_admits_an_independent_scope_without_rebinding_prior_work(
     schedule_app, tmp_path, first_access
 ):
@@ -2861,7 +2861,9 @@ async def test_local_schedule_admits_an_independent_scope_without_rebinding_prio
     now = datetime.now(UTC)
     if first_access == "legacy":
         first = await scheduler.tick(now)
-    app, actor, scheduler, _, permissions, grant = await standing_fixture(schedule_app, tmp_path)
+    app, actor, scheduler, provider, permissions, grant = await standing_fixture(
+        schedule_app, tmp_path
+    )
     if first_access == "legacy":
         with scheduler.sessions() as db:
             assert scheduler.admission_capacity(db).work_slots_used == 1
@@ -2881,6 +2883,20 @@ async def test_local_schedule_admits_an_independent_scope_without_rebinding_prio
                 ),
             )
         else:
+            if first_access == "review":
+                import httpx
+
+                await queue_scheduled_planning(app, scheduler)
+                worker = app.state.task_leases.register_worker("review", "review", 60)
+                async with httpx.AsyncClient(
+                    base_url="http://127.0.0.1:9",
+                    transport=httpx.MockTransport(planner_fixture_transport([])),
+                ) as client:
+                    provider._client = client
+                    result = await app.state.autonomous_worker_service.run_once(
+                        worker.id, task_id=first.task_id
+                    )
+                    assert result.stage == "human_review_required"
             with scheduler.sessions.begin() as db:
                 row = db.get(
                     AgentPermissionAssignmentRow, scheduler.policy.local_runtime_assignment_id
@@ -2906,9 +2922,13 @@ async def test_local_schedule_admits_an_independent_scope_without_rebinding_prio
     assert second.outcome == "selected" and second.task_id != first.task_id
     await queue_scheduled_planning(app, restarted)
     runtime = app.state.agent_runtime_service.repository
-    assert runtime.load_run(RUN_PREFIX + first.task_id) is None
+    earlier = runtime.load_run(RUN_PREFIX + first.task_id)
+    status = app.state.repository.get_task_durable(first.task_id).status
+    if first_access == "review":
+        assert earlier.state == "paused" and status == "under_review"
+    else:
+        assert earlier is None and status == "queued"
     assert runtime.load_run(RUN_PREFIX + second.task_id).state == "queued"
-    assert app.state.repository.get_task_durable(first.task_id).status == "queued"
     with restarted.sessions() as db:
         assert restarted.admission_capacity(db).work_slots_used == 1
         count, scopes = restarted.backlog.backlog.active_scopes_in_session(db)
