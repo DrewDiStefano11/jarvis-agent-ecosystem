@@ -160,7 +160,7 @@ def plan(git, base, head, branch, title, body):
     return data | {"approval": fingerprint(data)}
 
 
-def identity(read, selection):
+def identity(read):
     repo = read(REMOTE)
     owner = read("user")
     require(
@@ -179,13 +179,16 @@ def identity(read, selection):
     require(
         base["ref"] == "refs/heads/main"
         and base["object"]["type"] == "commit"
-        and base["object"]["sha"] == selection["base"],
-        "main_changed",
+        and OID.fullmatch(base["object"]["sha"]),
+        "main_unverified",
     )
+    return base["object"]["sha"]
 
 
-def reconcile(read, selection):
-    identity(read, selection)
+def reconcile(read, selection, *, publishing=False):
+    main = identity(read)
+    if publishing:
+        require(main == selection["base"], "main_changed")
     ref = "refs/heads/" + selection["branch"]
     refs = read(REMOTE + "/git/matching-refs/heads/" + selection["branch"])
     require(isinstance(refs, list) and len(refs) <= 1, "ambiguous_remote_branch")
@@ -204,28 +207,42 @@ def reconcile(read, selection):
         + selection["branch"]
     )
     require(isinstance(pulls, list) and len(pulls) <= 1, "ambiguous_pr")
+    tips = {
+        "mainHead": main,
+        "mainChanged": main != selection["base"],
+        "sourceBranch": "exact" if refs else "absent",
+    }
     if not pulls:
-        return "branch_only" if refs else "unpublished", None
+        return "branch_only" if refs else "unpublished", None, tips
     item = pulls[0]
     number = item["number"]
     require(
-        refs
-        and type(number) is int
+        type(number) is int
         and number > 0
         and item["head"]["repo"]["id"] == item["base"]["repo"]["id"] == REPOSITORY_ID
         and item["head"]["ref"] == selection["branch"]
         and item["head"]["sha"] == selection["head"]
         and item["base"]["ref"] == "main"
-        and item["base"]["sha"] == selection["base"]
+        and OID.fullmatch(item["base"]["sha"])
         and item["user"]["id"] == OWNER_ID
         and item["title"] == selection["title"]
         and item["body"] == draft_body(selection),
         "pr_conflict",
     )
+    # A closed PR retains its exact head even after deleting the branch.
+    # Verify both repository identities and the original approval marker above,
+    # independently of a moving target branch. Never write against drift.
+    tips.update(
+        prBase=item["base"]["sha"],
+        prBaseChanged=item["base"]["sha"] != selection["base"],
+    )
+    if publishing:
+        require(refs and not tips["prBaseChanged"], "pr_conflict")
     if item["state"] == "closed":
-        return ("merged" if item.get("merged_at") else "closed"), number
+        return ("merged" if item.get("merged_at") else "closed"), number, tips
     require(item["state"] == "open" and type(item["draft"]) is bool, "unverified_pr")
-    return ("draft" if item["draft"] else "open"), number
+    require(refs, "open_pr_missing_branch")
+    return ("draft" if item["draft"] else "open"), number, tips
 
 
 def draft_body(selection):
@@ -247,20 +264,26 @@ def confirm(operation, selection):
 def delivery(selection, read, push, create, observe, *, publish=False):
     # Every write is separately confirmed and preceded by a new independent read.
     # A response lost after dispatch requires a new read-only invocation first.
-    state, number = reconcile(read, selection)
+    state, number, tips = reconcile(read, selection, publishing=publish)
     if publish and state == "unpublished":
         confirm("push", selection)
-        require(reconcile(read, selection) == ("unpublished", None), "remote_changed")
+        require(
+            reconcile(read, selection, publishing=True)[:2] == ("unpublished", None),
+            "remote_changed",
+        )
         print(
             "Dispatching one create-only branch push. On interruption re-run preview.",
             flush=True,
         )
         push(selection)
-        state, number = reconcile(read, selection)
+        state, number, tips = reconcile(read, selection, publishing=publish)
         require(state == "branch_only", "push_requires_reconciliation")
     if publish and state == "branch_only":
         confirm("draft", selection)
-        require(reconcile(read, selection) == ("branch_only", None), "remote_changed")
+        require(
+            reconcile(read, selection, publishing=True)[:2] == ("branch_only", None),
+            "remote_changed",
+        )
         print(
             "Dispatching one draft creation. On interruption re-run preview.",
             flush=True,
@@ -274,12 +297,12 @@ def delivery(selection, read, push, create, observe, *, publish=False):
                 "draft": True,
             }
         )
-        state, number = reconcile(read, selection)
+        state, number, tips = reconcile(read, selection, publishing=publish)
         require(
             state == "draft" and created["number"] == number,
             "draft_requires_reconciliation",
         )
-    result = {"publication": state, "number": number, "mergeAuthorized": False}
+    result = {"publication": state, "number": number, "mergeAuthorized": False, **tips}
     if number is not None:
         result["url"] = f"https://github.com/{REPOSITORY}/pull/{number}"
         try:
@@ -287,7 +310,7 @@ def delivery(selection, read, push, create, observe, *, publish=False):
             require(
                 observation["number"] == number
                 and observation["headRefOid"] == selection["head"]
-                and observation["baseRefOid"] == selection["base"]
+                and observation["baseRefOid"] == tips["prBase"]
                 and observation["state"]
                 == ("OPEN" if state in {"open", "draft"} else state.upper())
                 and (

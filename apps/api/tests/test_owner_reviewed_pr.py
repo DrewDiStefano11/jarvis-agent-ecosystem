@@ -260,3 +260,47 @@ def test_manual_create_only_cannot_advance_a_racing_git_ref(tmp_path, monkeypatc
         client.push_branch(git, {"branch": BRANCH, "head": head})
     assert git("rev-parse", ref, at=remote) == base
     assert git("for-each-ref", "--format=%(refname)", at=remote) == ref
+
+
+@pytest.mark.parametrize("merged", [True, False])
+def test_read_only_terminal_pr_survives_main_advance_and_branch_removal(monkeypatch, merged):
+    remote = Remote()
+    monkeypatch.setattr(client, "confirm", lambda *_: None)
+    remote.deliver(publish=True)
+    remote.branch = None
+    remote.main = "4" * 40
+    item = remote.pulls[0]
+    item["state"] = "closed"
+    if merged:
+        item["merged_at"] = "2026-12-29T10:00:00Z"
+    rest_base = "5" * 40
+    item["base"]["sha"] = rest_base
+    graph = remote.observe(7)
+    monkeypatch.setattr(
+        remote,
+        "observe",
+        lambda _: graph | dict(baseRefOid=rest_base, state="MERGED" if merged else "CLOSED"),
+    )
+    result = remote.deliver()
+    assert result["publication"] == ("merged" if merged else "closed")
+    assert result["mainChanged"] and result["prBaseChanged"] and result["sourceBranch"] == "absent"
+    assert result["checks"][0]["conclusion"] == "FAILURE" and not result["mergeAuthorized"]
+    with pytest.raises(client.Refusal):
+        remote.deliver(publish=True)
+    assert remote.effects == ["push", "draft"]
+    item["head"]["sha"] = "6" * 40
+    with pytest.raises(client.Refusal):
+        remote.deliver()
+
+
+def test_report_drift_before_publication_without_writing(monkeypatch):
+    remote = Remote()
+    remote.main = "4" * 40
+    monkeypatch.setattr(client, "confirm", lambda *_: pytest.fail("ineligible write"))
+    for branch in (None, HEAD):
+        remote.branch = branch
+        preview = remote.deliver()
+        assert preview["mainChanged"] and not preview["mergeAuthorized"]
+        with pytest.raises(client.Refusal):
+            remote.deliver(publish=True)
+    assert not remote.effects

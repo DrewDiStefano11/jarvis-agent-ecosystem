@@ -31,7 +31,10 @@ unreviewed checkout. Keep the trusted helper separate from generated code.
    before any additional attempt. A changed base, branch, title, author or
    body requires a new review.
 4. Run the preview again for CI and review observations at the selected head.
-   Check the actual PR and required jobs independently. Missing data, stale
+   Check the actual PR and required jobs independently. A base that moved,
+   a missing or changed source ref, and a previously closed or merged PR
+   are separate observations. A deleted source branch does not erase the PR.
+   Reconcile the exact head before taking another action. Missing data, stale
    reviews and a clean status grant no authority. Resolve findings and review
    new changes under CONTRIBUTING.md. Only the owner can authorize integration.
 
