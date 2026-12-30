@@ -242,14 +242,19 @@ class ImprovementScheduler:
         else:
             count, _ = self.backlog.backlog.active_scopes_in_session(session)
             pending = None
+        holds_full = False
         if self.policy.local_runtime_assignment_id:
-            from app.self_improvement.local_authority import parked
+            from app.self_improvement.local_authority import MAX_PARKED, parked
 
-            count -= parked(session, self.identity, self.policy)
+            held = parked(session, self.identity, self.policy)
+            count -= held
+            # A new plan can itself pause or be denied. Reserve room for it
+            # before admission, even if no plan is currently executing.
+            holds_full = held >= MAX_PARKED
         blocker = None
         if pending is not None and pending >= draft_limit:
             blocker = "draft_limit"
-        elif count >= self.policy.maximum_active_tasks:
+        elif holds_full or count >= self.policy.maximum_active_tasks:
             blocker = "work_limit"
         return ImprovementAdmissionCapacity(
             work_slots_used=count, drafts_pending_review=pending, blocker=blocker

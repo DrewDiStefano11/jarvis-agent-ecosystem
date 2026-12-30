@@ -163,10 +163,19 @@ Use an exact deny on the same resource for immediate revocation or suspend the
 worker. Emergency stop remains available. A running provider call cannot be
 unsent. Recheck leases and use native recovery for interrupted work. Expiration
 blocks new admissions until explicit renewal. A new assignment changes the policy
-digest and never adopts old tasks. Unstarted unleased denied work, expired former
+digest and never adopts old tasks. Before dispatch, a cancelled task's queued
+run can settle on the next worker pass only while its original grant and
+binding remain valid. After revocation the worker cannot settle the run.
+Reconcile that run explicitly through an independently authorized runtime
+cancellation. The cancelled task cannot dispatch a model request.
+
+Unstarted unleased denied work, expired former
 assignments for that worker and paused validated plans awaiting review can yield
-up to eight slots in total while retaining semantic scope and history. At the
-bound, review or cancel held tasks before accepting more.
+capacity while retaining semantic scope and history. The combined limit is
+eight held tasks, including any eligible prior admission. Seven held tasks
+leave room for one more plan. At eight the scheduler reports `work_limit`
+even when no worker is busy. Review or cancel held tasks before accepting
+more.
 
 During an upgrade the owner can also name one hold_unstarted_task_id in the
 new policy. Use the exact task-improve ID from the previous scheduler result.

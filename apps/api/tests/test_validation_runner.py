@@ -1055,7 +1055,10 @@ def test_watchdog_reopens_capsule_from_authenticated_media(isolation_bundle, mon
 
 
 @pytest.mark.parametrize("revoked", [None, 1, 2, 3, 4, 5])
-def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp_path, revoked):
+@pytest.mark.parametrize("supervised", [False, True])
+def test_windows_source_stage_uses_original_native_handles(
+    isolation_bundle, tmp_path, revoked, supervised, monkeypatch
+):
     import csv
     import ctypes
     import os
@@ -1077,12 +1080,36 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
         [str(whoami), "/user", "/fo", "csv", "/nh"], check=True, capture_output=True, text=True
     )
     ((_, sid),) = csv.reader(result.stdout.splitlines())
+    if supervised:
+        # Substitute only the test owner. Keep native descriptors, per-VM
+        # read rights, creation, identity, content and reopen checks real.
+        from app.validation_runner import cleanup, guest_registry
+
+        monkeypatch.setattr(source_storage, "ADMINISTRATORS", sid)
+        monkeypatch.setattr(cleanup, "ADMINISTRATORS", sid)
+
+        def registry_acl(fd, expected):
+            assert expected == "S-1-5-32-544"
+            cleanup.private_acl(fd, sid)
+
+        monkeypatch.setattr(guest_registry, "private_acl", registry_acl)
     registry, storage = tmp_path / "registry", tmp_path / "storage"
     with source_storage._private_creation(sid) as (create_directory, _, security, _):
         for root in (registry, storage):
             assert create_directory(str(root), ctypes.byref(security))
 
-    plan, _, capsule, content = isolation_bundle
+    plan, owner, capsule, content = isolation_bundle
+    if supervised:
+        from app.validation_runner.isolation import build_capsule
+
+        capsule = build_capsule(
+            plan,
+            owner=owner,
+            journal_digest=capsule.journal_digest,
+            native_inventory_digest=capsule.inventory_digest,
+            files=capsule.files,
+            include_execution_plan=True,
+        )
     binding = HyperVBinding(
         host_identity="fixture-host",
         host_machine_guid="aaaaaaaa-1234-1234-1234-123456789abc",
@@ -1110,7 +1137,7 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
     args = (storage, registry, binding, "journal-fixture", capsule, medium, sid, live_guard)
     if revoked:
         with pytest.raises(DomainError) as denied:
-            source_storage._stage_files(*args, started_digest="c" * 64)
+            source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
         assert denied.value.code == "TEST_REVOKED"
         # Directory, image create/write and registration create/write each
         # need fresh authority. Never trust or overwrite a partial allocation.
@@ -1129,10 +1156,29 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
         else:
             assert not list(registry.iterdir())
         with pytest.raises(OSError):
-            source_storage._stage_files(*args, started_digest="c" * 64)
+            source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
         return
 
-    staged = source_storage._stage_files(*args, started_digest="c" * 64)
+    staged = source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
+    if supervised:
+        reopen = (storage, registry, binding, "journal-fixture", capsule, medium, live_guard)
+        assert (
+            source_storage._reopen_staged_files(
+                *reopen, started_digest="c" * 64, registration_digest=staged.registration_digest
+            )
+            == staged
+        )
+        with pytest.raises(DomainError):
+            source_storage._reopen_staged_files(
+                *reopen, started_digest="d" * 64, registration_digest=staged.registration_digest
+            )
+        with pytest.raises(DomainError):
+            source_storage._reopen_staged_files(
+                *reopen, started_digest="c" * 64, registration_digest="a" * 64
+            )
+        image = storage / staged.registration.registration.allocation_name / "source.iso"
+        with image.open("rb") as stream, pytest.raises(DomainError):
+            cleanup.private_acl(stream.fileno(), sid)  # ISO grant cannot be a host-only record.
     registered = staged.registration.registration
     record = registry / f"controller-storage-{staged.registration_digest}.json"
     raw = record.read_bytes()
@@ -1152,11 +1198,11 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
     )
     assert reopen_source_capsule(storage, intent, authority_check=guard) == capsule
     with pytest.raises(OSError):
-        source_storage._stage_files(*args, started_digest="c" * 64)
+        source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
     assert record.read_bytes() == raw
     assert len(list(storage.iterdir())) == 1
     assert len(list(registry.iterdir())) == 1
-    next_gate = source_storage._stage_files(*args, started_digest="d" * 64)
+    next_gate = source_storage._stage_files(*args, supervised=supervised, started_digest="d" * 64)
     assert next_gate.registration.registration.journal_digest == registered.journal_digest
     assert next_gate.registration.registration.allocation_name != registered.allocation_name
     assert next_gate.registration_digest != staged.registration_digest

@@ -184,7 +184,10 @@ class AutonomousWorkerService:
         self.validate_enabled()
         actor = self.runtime.authenticate_actor(self.settings.autonomous_worker_actor_id)
         try:
-            self._recover_cancelled_before_dispatch(actor, task_id)
+            from app.self_improvement.local_authority import internal_actor
+
+            planning_actor = internal_actor(actor, self.settings)
+            self._recover_cancelled_before_dispatch(planning_actor, task_id)
             if self.development_executor is not None and task_id is None:
                 from app.development_agent.execution import REVIEW_HANDOFF_CONFIRMED
 
@@ -197,9 +200,7 @@ class AutonomousWorkerService:
                 tool_result = await self.tool_executor.run_once(worker_id, actor)
                 if tool_result is not None:
                     return tool_result
-            from app.self_improvement.local_authority import internal_actor
-
-            actor = internal_actor(actor, self.settings)
+            actor = planning_actor
             if self._recover_pre_execution_pause(worker_id, actor, task_id):
                 return None
             recovered = await self._recover_finalization(worker_id, actor, task_id)

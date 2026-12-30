@@ -21,6 +21,7 @@ from app.operating_hyperv import require_operating_hyperv
 from app.tool_execution.filesystem import windows_directory, windows_final_path
 from app.validation_journal.native_delivery import NativeDeliveryJournal
 from app.validation_runner.cleanup import (
+    ADMINISTRATORS,
     deletion_handle,
     private_acl,
     private_windows_acl,
@@ -32,8 +33,6 @@ from app.validation_runner.guest_registry import (
 )
 from app.validation_runner.media import build_source_media, pinned_source_media
 from app.validation_runner.source_transfer import NativeValidationTransfer
-
-ADMINISTRATORS = "S-1-5-32-544"
 
 
 def refuse():
@@ -250,6 +249,8 @@ def _stage_files(
 ):
     # All gates bind the same source origin; each started checkpoint owns one allocation.
     # Without the independent storage pin, retries cannot adopt an existing allocation.
+    if supervised and sid != ADMINISTRATORS:
+        refuse()
     name = _allocation_name(started_digest)
     image_digest = sha256(medium).hexdigest()
     allocation = storage_root / name
@@ -270,19 +271,21 @@ def _stage_files(
         private_windows_acl(handle, sid)
         allocation_id = _identity(allocation.stat(follow_symlinks=False))
         media_vm = binding.vm_id if supervised else None
-        media_security = security
+        # Each native function is typed to its own SECURITY_ATTRIBUTES.
+        # Keep the VM-readable image and the host-only receipt pairs intact.
+        media_create, media_security, media_kernel = create_file, security, kernel
         if supervised:
-            if sid != ADMINISTRATORS:
-                refuse()
-            _, _, media_security, _ = stack.enter_context(_private_creation(sid, media_vm=media_vm))
+            _, media_create, media_security, media_kernel = stack.enter_context(
+                _private_creation(sid, media_vm=media_vm)
+            )
         image_id = _write_new(
             image,
             medium,
             image_digest,
             sid,
-            create_file,
+            media_create,
             media_security,
-            kernel,
+            media_kernel,
             guard,
             media_vm=media_vm,
         )

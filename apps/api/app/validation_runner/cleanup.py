@@ -16,6 +16,8 @@ from app.core.errors import DomainError
 from app.models.validation_cleanup import StorageRegistration
 from app.tool_execution.filesystem import open_directory, windows_final_path
 
+ADMINISTRATORS = "S-1-5-32-544"
+
 
 def refuse():
     raise DomainError(
@@ -119,7 +121,7 @@ def private_windows_acl(handle, service_sid, *, media_vm=None):
             # ACE to its own VM. Never grant directory, secret, or write access.
             if (
                 media_vm is None
-                or service_sid != "S-1-5-32-544"
+                or service_sid != ADMINISTRATORS
                 or sid != vm_reader(media_vm)
                 or ctypes.c_ubyte.from_address(entry.value + 1).value != 0
                 or ctypes.c_uint32.from_address(entry.value + 4).value != 0x120089
@@ -230,7 +232,7 @@ def deletion_handle(
             or os.path.normcase(windows_final_path(fd)) != os.path.normcase(str(path))
         ):
             refuse()
-        if media_vm is not None and service_sid == "S-1-5-32-544":
+        if media_vm is not None and service_sid == ADMINISTRATORS:
             if directory or path.name != "source.iso":
                 refuse()
             private_acl(fd, service_sid, media_vm=media_vm)

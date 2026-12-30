@@ -5795,7 +5795,9 @@ def test_supervised_settlement_uses_the_exact_gate_and_replays_without_boot(monk
 
     records = []
     profile = NS(
-        supervised=NS(operator_sid="owner"), storage_digest="1" * 64, activation_digest="2" * 64
+        supervised=NS(operator_sid="owner", maintenance_actor_id=None),
+        storage_digest="1" * 64,
+        activation_digest="2" * 64,
     )
     step = NS(state="measured", gate="backend_tests", receipt=NS(measurement=NS(outcome="passed")))
     previous = NS(digest="3" * 64, steps=(step,), state="active", intent=NS(journal_id="journal"))
@@ -5805,7 +5807,10 @@ def test_supervised_settlement_uses_the_exact_gate_and_replays_without_boot(monk
         recover_measurement=lambda entry, **kw: previous,
         delivery=NS(require_detached=lambda entry: records.append(("detach", entry))),
     )
-    context = NS(open_settled_gate=lambda att, stop: (fence, intent))
+    context = NS(
+        open_settled_gate=lambda att, stop: (fence, intent),
+        containment=NS(journal=NS(app=NS(state=NS()))),
+    )
     monkeypatch.setattr(
         cli, "open_protected_controller", lambda: nullcontext(("root", profile, context))
     )
@@ -5818,9 +5823,7 @@ def test_supervised_settlement_uses_the_exact_gate_and_replays_without_boot(monk
     monkeypatch.setattr(
         cli, "_store_record", lambda r, k, doc, g: records.append((k, doc)) or "5" * 64
     )
-    monkeypatch.setattr(
-        cli, "run_configured_protected_gate", lambda *a, **kw: pytest.fail("no boot")
-    )
+    monkeypatch.setattr(cli, "run_enrolled_protected_gate", lambda *a, **kw: pytest.fail("no boot"))
     args = cli.parser().parse_args(
         ["advance", "--attachment", "attachment", "--stop-approval", "stop"]
     )

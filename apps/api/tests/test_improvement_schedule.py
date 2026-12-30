@@ -2730,9 +2730,30 @@ async def standing_fixture(schedule_app, tmp_path):
     return app, actor, scheduler, provider, definitions, grant
 
 
+def _check_local_hold_limit(scheduler, db, monkeypatch):
+    from app.self_improvement import local_authority
+
+    # Keep the real reviewed plan and live permission. Add one previously held
+    # admission and enough denied entries to straddle the combined ceiling.
+    monkeypatch.setattr(local_authority, "_held_legacy_task", lambda *args: 1)
+    for total in (7, 8, 9):
+        with monkeypatch.context() as counts:
+            counts.setattr(local_authority, "waiting", lambda *a, n=total, **kw: (n - 2, None))
+            counts.setattr(
+                scheduler.backlog.backlog,
+                "active_scopes_in_session",
+                lambda db, n=total: (n, set()),
+            )
+            capacity = scheduler.admission_capacity(db)
+            assert capacity.work_slots_used == max(0, total - 8)
+            assert capacity.blocker == (None if total < 8 else "work_limit")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["run", "deny", "suspend", "edit", "hosted", "wrong_pin"])
-async def test_standing_local_schedule_is_internal_and_revocable(schedule_app, tmp_path, change):
+async def test_standing_local_schedule_is_internal_and_revocable(
+    schedule_app, tmp_path, change, monkeypatch
+):
     import httpx
 
     from app.agent_runtime.errors import RuntimePermissionDeniedError
@@ -2789,9 +2810,62 @@ async def test_standing_local_schedule_is_internal_and_revocable(schedule_app, t
         assert len(calls) == 1 and result.stage == "human_review_required"
         with scheduler.sessions() as db:
             assert scheduler.admission_capacity(db).work_slots_used == 0
+            _check_local_hold_limit(scheduler, db, monkeypatch)
     else:
         assert not calls and result is None
         assert runtime.repository.load_run(run_id).state == "queued"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_cancelled_local_admission_rechecks_grant_without_dispatch(
+    schedule_app, tmp_path, revoked
+):
+    import httpx
+
+    from app.autonomous_worker.service import AutonomousWorkerService
+    from app.db.models import AgentPermissionAssignmentRow, TaskLeaseRow
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, _, scheduler, provider, *_ = await standing_fixture(schedule_app, tmp_path)
+    task_id = (await scheduler.tick(datetime.now(UTC))).task_id
+    await queue_scheduled_planning(app, scheduler)
+    run_id = RUN_PREFIX + task_id
+    service = app.state.autonomous_worker_service
+    runtime = service.runtime.repository
+    worker = service.task_leases.register_worker("local", "local", 60)
+    assert runtime.load_run(run_id).state == "queued"
+    if revoked:
+        with scheduler.sessions.begin() as db:
+            row = db.get(AgentPermissionAssignmentRow, scheduler.policy.local_runtime_assignment_id)
+            row.revoked_at = datetime.now(UTC)
+    service.task_leases.cancel_task(task_id)
+    calls = []
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9",
+        transport=httpx.MockTransport(planner_fixture_transport(calls)),
+    ) as client:
+        provider._client = client
+        events = None
+        for _ in range(2):
+            restarted = AutonomousWorkerService(
+                settings=service.settings,
+                executions=service.executions,
+                task_leases=service.task_leases,
+                runtime=service.runtime,
+                router=service.router,
+                context_access=service.context_access,
+            )
+            assert await restarted.run_once(worker.id) is None
+            assert runtime.load_run(run_id).state == ("queued" if revoked else "cancelled")
+            if events is not None:
+                assert runtime.list_events(run_id) == events
+            events = runtime.list_events(run_id)
+    assert events
+    assert sum(e.event_type == "run_cancelled" for e in events) == int(not revoked)
+    assert not calls and service.executions.get_by_run(run_id) is None
+    with scheduler.sessions() as db:
+        assert db.get(TaskLeaseRow, task_id) is None
 
 
 @pytest.mark.asyncio
