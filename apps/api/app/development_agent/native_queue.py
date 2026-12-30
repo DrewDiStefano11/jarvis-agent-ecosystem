@@ -402,7 +402,11 @@ def selected(
 def protected_commit_selection(
     service, actor, workspace_id, authority, dispatch_id, session, authority_check
 ):
-    """Read an existing acknowledged standing commit inside the isolated controller only."""
+    """Read only an acknowledged commit under the installed controller's exact authority."""
+    if getattr(service.app.state, "supervised_validation", None) is not None:
+        return _supervised_commit_selection(
+            service, actor, workspace_id, authority, dispatch_id, session, authority_check
+        )
     from app.models.operational_authorization import MachineInstallationTrust
 
     state = service.app.state
@@ -447,6 +451,94 @@ def protected_commit_selection(
         record,
         standing_commit_only=True,
     )
+
+
+def _supervised_commit_selection(
+    service, actor, workspace_id, authority, dispatch_id, session, guard
+):
+    from app.self_build.commit_execution import APPROVED
+    from app.validation_journal.maintenance_entry import SupervisedValidation
+
+    state = service.app.state
+    scope, installed = state.supervised_validation
+    owner = state.settings.remote_operator_id
+    if (
+        type(scope) is not SupervisedValidation
+        or installed is not guard
+        or not callable(guard)
+        or not state.protected_maintenance_only
+        or not owner
+        or owner in (actor.actor_id, DECISION_ISSUER)
+        or state.settings.model_execution_mode != "disabled"
+        or state.settings.model_verified_cloud_enabled
+        or state.settings.autonomous_worker_enabled
+        or state.development_model_router is not None
+        or service.router is not None
+        or service.settings.enabled
+        or service.settings.worker_enabled
+        or actor.actor_id != scope.source_actor_id
+        or workspace_id != scope.workspace_id
+    ):
+        refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
+    guard()
+    root, record = service.dispatches.check_in_session(
+        actor, workspace_id, authority, dispatch_id, session, advancing=True
+    )
+    if (
+        root.approved_by != owner
+        or root.plan.task_id != scope.task_id
+        or not root.plan.limits.queued_for_worker
+        or record.editing_binding is None
+        or record.response is None
+    ):
+        refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
+    value = _validated_selection(
+        service, actor, workspace_id, authority, dispatch_id, "commit", session, root, record
+    )
+    if (
+        value is None
+        or value.kind != "commit"
+        or value.queued_by != owner
+        or value.queue_id != scope.queue_id
+        or value.task_id != scope.task_id
+        or (
+            scope.purpose == "publication"
+            and value.validation_execution_plan_hash != scope.execution_plan_hash
+        )
+    ):
+        refuse("DEVELOPMENT_NATIVE_QUEUE_INVALID")
+    _require_not_cancelled(service)
+    service.dispatches.remaining_seconds(root)
+    for reference, kind in (
+        (scope.validation_approval_id, "development_validation.approved"),
+        (value.refs.get("approval_id"), APPROVED),
+    ):
+        approval = session.get(AuditEventRow, reference) if reference else None
+        if (
+            approval is None
+            or approval.event_type != kind
+            or approval.actor != owner
+            or approval.task_id != scope.task_id
+        ):
+            refuse("DEVELOPMENT_NATIVE_APPROVAL_REQUIRED")
+        if reference == scope.validation_approval_id:
+            try:
+                payload = approval.payload["payload"]
+                if (
+                    payload["workspaceId"] != scope.workspace_id
+                    or payload["plan"]["execution_plan_hash"] != scope.execution_plan_hash
+                    or payload["manualSelection"]
+                    != {
+                        "queueId": scope.queue_id,
+                        "dispatchId": dispatch_id,
+                        "purpose": scope.purpose,
+                    }
+                ):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                refuse("DEVELOPMENT_NATIVE_APPROVAL_REQUIRED")
+    guard()
+    return value
 
 
 def _validated_selection(

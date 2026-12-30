@@ -863,6 +863,14 @@ async def approved_worker_preparation(development, native_approval_window):
         assert request.method == "POST" and request.url.path == "/api/chat"
         body = json.loads(request.content)
         assert body["model"] == "coding-model" and "tools" not in body
+        if coding_profile_sha256:
+            assert body["think"] is False
+            assert body["options"]["temperature"] == 0.0
+            assert body["format"]["properties"]["context_hash"]["enum"] == [context.context_hash]
+        else:
+            assert "think" not in body
+            assert "temperature" not in body["options"]
+            assert "enum" not in body["format"]["properties"]["context_hash"]
         assert authority.lease_token not in request.content.decode()
         assert context.context_hash in request.content.decode()
         assert "Add a reusable value accessor" in request.content.decode()
@@ -1181,6 +1189,21 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
             )
             assert rejected.status_code == 409, rejected.text
             assert rejected.json()["error"]["code"] == "DEVELOPMENT_NATIVE_VALIDATION_CONFLICT"
+        preview_path = validation_path.removesuffix("approve") + "preview"
+        choice = {"queue_id": queued.queue_id}
+        assert client.post(preview_path, json=choice).status_code == 401
+        viewed = client.post(preview_path, json=choice, headers=operator_headers)
+        assert viewed.status_code == 200
+        assert viewed.json()["data"] == preview.validation.model_dump(mode="json")
+        for invalid in (0, 3601, True, "300"):
+            assert (
+                client.post(
+                    validation_path,
+                    json={**validation_body, "valid_for_seconds": invalid},
+                    headers=operator_headers,
+                ).status_code
+                == 422
+            )
         approval_started = datetime.now(UTC)
         response = client.post(validation_path, json=validation_body, headers=operator_headers)
         assert response.status_code == 200, response.text
@@ -1202,6 +1225,7 @@ async def test_approved_worker_commits_and_publishes_once_with_real_validation_j
             assert event.event_type == "development_validation.approved"
             assert event.actor == operator.actor_id
             assert event.task_id == queued.task_id
+    _check_supervised_queue(app, actor, operator, queued, source_approval, authority, monkeypatch)
     for _ in range(5):
         assert await service.run_once(authority.worker_id, actor) is None
     assert not (c.target / ".git").is_dir()
@@ -2325,3 +2349,90 @@ def test_completed_policy_draft_can_handoff_without_live_effect_approval(monkeyp
     assert len(retained) == 1 and retained[0][2] is event
     with pytest.raises(DomainError):
         check(service, actor, authority, queue, row, session)
+
+
+def _check_supervised_queue(app, actor, operator, queued, approval, authority, monkeypatch):
+    """Reopen the actual operator queue without a standing signer or a worker router."""
+    from contextlib import nullcontext
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app.models.validation_journal import JournalRequest
+    from app.validation_journal import maintenance_entry as entry
+    from app.validation_journal.worker_verification import worker_database
+
+    settings = app.state.settings
+    scope = entry.SupervisedValidation(
+        task_id=queued.task_id,
+        workspace_id=queued.workspace_id,
+        source_actor_id=actor.actor_id,
+        operator_sid="S-1-5-21-1-2-3-1001",
+        queue_id=queued.queue_id,
+        validation_approval_id=approval.approval_id,
+        execution_plan_hash=approval.plan.execution_plan_hash,
+        release="release-" + "a" * 40,
+        guest_profile_sha256="b" * 64,
+        template_sha256="c" * 64,
+        template_layout_sha256="b" * 64,
+        collector_key_sha256="f" * 64,
+        enrollment_sha256="d" * 64,
+        start_script_sha256="e" * 64,
+        command_key_id="command",
+        observation_key_id="observation",
+    )
+    profile = entry.ProtectedRuntimeProfile(
+        database=worker_database(app),
+        database_owner=scope.operator_sid,
+        operator_id=operator.actor_id,
+        repositories=json.loads(settings.self_build_repositories_json),
+        git_executable=Path(settings.self_build_git_executable),
+        git_sha256=settings.self_build_git_sha256,
+        collector_id="fixture",
+        receipt_key_id="key-1",
+        supervised=scope,
+    )
+    request = JournalRequest(
+        worker_id=authority.worker_id,
+        lease_token=authority.lease_token,
+        approval_id=scope.validation_approval_id,
+        expected_plan_hash=scope.execution_plan_hash,
+    )
+    with monkeypatch.context() as fixture:
+        # Exercise application composition with temporary custody and collector fixtures only.
+        fixture.setattr(entry, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True)))
+        fixture.setattr(entry, "os", SimpleNamespace(name="nt", O_RDONLY=entry.os.O_RDONLY))
+        fixture.setattr(entry, "windows_directory", lambda *a, **kw: nullcontext(1))
+        fixture.setattr(entry, "private_windows_acl", lambda *a: None)
+        fixture.setattr(entry, "private_acl", lambda *a: None)
+        fixture.setattr(entry, "collector_provider", lambda _: lambda: b"k" * 32)
+        fixture.setattr(
+            "app.validation_journal.supervised._elevated_owner", lambda: scope.operator_sid
+        )
+
+        def current():
+            return None
+
+        with entry._open_protected_journal(profile, authority_check=current) as journal:
+            state = journal.app.state
+            assert state.engine is not app.state.engine and state.development_model_router is None
+            assert (
+                state.protected_maintenance_only
+                and not state.autonomous_worker_service.settings.autonomous_worker_enabled
+            )
+            with journal.repository.sessions() as session:
+                _, _, plan = journal._fence(
+                    actor, queued.workspace_id, request, session, advancing=True
+                )
+                assert plan == approval.plan
+                for changed in (
+                    scope.model_copy(update={"queue_id": "0" * 64}),
+                    scope.model_copy(update={"validation_approval_id": "wrong"}),
+                    scope.model_copy(update={"purpose": "review"}),
+                    scope.model_copy(update={"task_id": "wrong"}),
+                ):
+                    state.supervised_validation = (changed, current)
+                    with pytest.raises(DomainError):
+                        journal._fence(actor, queued.workspace_id, request, session)
+                state.supervised_validation = (scope, lambda: None)
+                with pytest.raises(DomainError):
+                    journal._fence(actor, queued.workspace_id, request, session)

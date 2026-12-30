@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from secrets import token_urlsafe
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import Settings
@@ -18,6 +18,7 @@ from app.development_agent.native_validation import QueuedCommitStateReader
 from app.development_validation.evidence import ReceiptVerifier
 from app.models.development_validation import Contract, Digest
 from app.models.operational_authorization import InstallationTrust
+from app.models.source_validation_approval import ValidationPurpose
 from app.models.validation_execution import Identifier
 from app.self_build.git_image import pinned_image
 from app.self_build.policy import RepositoryPolicy
@@ -67,6 +68,30 @@ class WorkerVerificationPins(Contract):
     start_script_sha256: Digest | None = None
 
 
+class SupervisedValidation(Contract):
+    """Protected owner pin for one existing manual approval, never standing authority."""
+
+    task_id: Identifier
+    workspace_id: Identifier
+    operator_sid: str = Field(pattern=r"^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$")
+    source_actor_id: Identifier
+    maintenance_actor_id: Identifier | None = None
+    maintenance_task_ids: tuple[Identifier, Identifier] | None = None
+    queue_id: Digest
+    purpose: ValidationPurpose = "publication"
+    validation_approval_id: Identifier
+    execution_plan_hash: Digest
+    release: str = Field(pattern=r"^release-[a-f0-9]{40}$")
+    guest_profile_sha256: Digest
+    template_sha256: Digest
+    template_layout_sha256: Digest
+    collector_key_sha256: Digest
+    enrollment_sha256: Digest
+    start_script_sha256: Digest
+    command_key_id: Identifier
+    observation_key_id: Identifier
+
+
 class ProtectedRuntimeProfile(Contract):
     database: Path
     database_owner: str = Field(pattern=r"^S-1-5-(?:[0-9]+-){0,14}[0-9]+$")
@@ -78,6 +103,31 @@ class ProtectedRuntimeProfile(Contract):
     receipt_key_id: Identifier
     operating_verifier_trust: InstallationTrust | None = None
     worker_verification: WorkerVerificationPins | None = None
+    supervised: SupervisedValidation | None = None
+
+    @model_validator(mode="after")
+    def separate_supervised(self):
+        scope = self.supervised
+        if scope is not None and (
+            self.operating_verifier_trust is not None
+            or self.worker_verification is not None
+            or scope.source_actor_id == self.operator_id
+            or (scope.maintenance_actor_id is None) != (scope.maintenance_task_ids is None)
+            or scope.maintenance_actor_id in (scope.source_actor_id, self.operator_id)
+            or (
+                scope.maintenance_task_ids is not None
+                and (
+                    scope.purpose != "review"
+                    or len({*scope.maintenance_task_ids, scope.task_id}) != 3
+                    or scope.operator_sid != self.database_owner
+                )
+            )
+            or len({scope.command_key_id, scope.observation_key_id, self.receipt_key_id}) != 3
+            or getattr(self, "enrollment_digest", scope.enrollment_sha256)
+            != scope.enrollment_sha256
+        ):
+            raise ValueError("Supervised validation requires a separate exact manual scope")
+        return self
 
 
 class MaintenanceProfile(ProtectedRuntimeProfile):
@@ -218,6 +268,10 @@ def open_protected_runtime(profile, *, authority_check, verification_only=False)
         or not callable(authority_check)
     ):
         refuse()
+    if profile.supervised is not None:
+        from app.validation_journal.supervised import _require_scope
+
+        _require_scope(profile)
     for path in (profile.database, profile.git_executable):
         _require_local_path(path)
     authority_check()
@@ -233,6 +287,11 @@ def open_protected_runtime(profile, *, authority_check, verification_only=False)
         private_acl(database, profile.database_owner)
         app = _open_runtime(profile, verification_only=verification_only)
         stack.callback(app.state.engine.dispose)
+        if profile.supervised is not None:
+            if verification_only:
+                refuse()
+            app.state.supervised_validation = (profile.supervised, authority_check)
+            stack.callback(delattr, app.state, "supervised_validation")
         trust = profile.operating_verifier_trust
         if trust is not None and trust.standing is not None:
             auth = app.state.operating_authorization
@@ -242,8 +301,23 @@ def open_protected_runtime(profile, *, authority_check, verification_only=False)
         yield app
 
 
+def collector_provider(profile):
+    """Never use a same-user Credential Manager secret for a supervised installation."""
+    scope = getattr(profile, "supervised", None)
+    if scope is None:
+        return WindowsCollectorKey()
+
+    from app.validation_runner.windows_credential_store import ProtectedCollectorKey
+
+    return ProtectedCollectorKey(
+        root=Path(os.environ.get(ROOT_ENV, "")),
+        release=scope.release,
+        expected_sha256=scope.collector_key_sha256,
+    )
+
+
 def _protected_receipt_verifier(profile):
-    key = WindowsCollectorKey()()
+    key = collector_provider(profile)()
     if type(key) is not bytes or len(key) != 32 or not any(key):
         refuse()
     return ReceiptVerifier({(profile.collector_id, profile.receipt_key_id): key})
@@ -262,9 +336,42 @@ def _open_protected_journal(profile, *, authority_check, verification_only=False
                 app, controller_guard=None if verification_only else authority_check
             ),
             receipt_verifier=_protected_receipt_verifier(profile),
+            manual_purpose=profile.supervised.purpose if profile.supervised else "publication",
         )
         authority_check()
         yield journal
+
+
+def supervised_source(journal):
+    from app.models.validation_journal import JournalRequest
+    from app.validation_journal.maintenance_watch import MaintenanceWatchContext
+
+    scope, check = journal.app.state.supervised_validation
+    check()
+    actor = journal.runtime.authenticate_actor(scope.source_actor_id)
+    with journal.repository.sessions() as session:
+        row = journal.repository.lookup(session, scope.workspace_id)
+        if row is None or row.task_id != scope.task_id or row.actor_id != actor.actor_id:
+            refuse()
+        request = JournalRequest(
+            expected_plan_hash=scope.execution_plan_hash,
+            approval_id=scope.validation_approval_id,
+            worker_id=row.worker_id,
+            lease_token=MaintenanceWatchContext._original_lease(session, row),
+        )
+    return actor, request
+
+
+def with_supervised_source(journal, operation):
+    """Pin one physical measurement per supervised process, never transfer authority."""
+    selection = getattr(journal.app.state, "supervised_validation", None)
+    if selection is None:
+        return operation()
+    from app.development_validation.evidence import pin_collector_sources
+
+    with pin_collector_sources():
+        actor, request = supervised_source(journal)
+        return journal.with_queued_source(actor, selection[0].workspace_id, request, operation)
 
 
 def stage_protected_gate_source(
@@ -321,7 +428,7 @@ def measure_protected_gate_integrity(
                 reader=journal.state_reader,
                 collector_id=profile.collector_id,
                 key_id=profile.receipt_key_id,
-                key_provider=WindowsCollectorKey(),
+                key_provider=collector_provider(profile),
                 authority_check=authority_check,
             ),
         )
