@@ -115,7 +115,15 @@ Require the expected measured outcome, Off, detachment, `settlement` and `comple
 & $gate @gateArgs -SettlementSha256 $Settlement
 ```
 
-Require `OriginalDiskRestored`. Repeat from `stage --seal` with the **installation** digest, a fresh storage and seal, fresh gate arguments, and the second stop task only after the first passes. Keep the same journal. A failed test remains failed even when containment succeeded.
+Verify that `completedStopTask` is the selected task and that the result
+includes `OriginalDiskRestored`. A started successor in the journal can
+precede durable closure of the previous stop. It cannot authorize staging,
+launch, a verdict or delivery. For each previous gate the controller requires
+a passing measurement, a matching protected settlement, the completed stop
+task with no lease, and the successful maintenance run and completion command.
+An existing maintenance run is valid only for the same gate and task.
+
+Repeat from `stage --seal` with the **installation** digest, a fresh storage and seal, fresh gate arguments, and the second stop task only after the first passes. Keep the same journal. A failed test remains failed even when containment succeeded.
 
 ## Accept or recover
 
@@ -139,7 +147,7 @@ Require `under_review`, `paused` and `published=false`. Check the trial's task e
 | Task must stop | In a clean limited console change to the printed trial directory and use the printed `-I -B -m app.development_agent.owner_trial --stop <operator-id>` with the same installed Python. Verify stop and the independent watchdog. If the exact enrolled VM remains running, use the owner’s Hyper-V emergency turn-off on that ID, verify Off and reconcile the journal. No blind boot or replay. |
 | Lost preparation reply | Preserve the directory and protected storage records. Match the journal and started digest. Use `stage --storage <registered digest>` to reopen only that allocation. Use `seal --storage <digest> --bundle <digest>` to reproduce or verify the original sealed copy. Reject any mismatched or partial file. |
 | Lost approval or launch reply | Reconcile the recorded maintenance run, attachment, start marker and current VM state. `arm --maintenance-run <id>` can review an existing live run. `inspect --attachment <id> --stop-approval <id>` is read-only. Never repeat a claimed launch. If attachment alone is known to have completed, the explicit recovery path requires `--recover-attachment` and fresh interactive launch confirmation. |
-| Measured but unsettled | Under the same maintenance digest use `advance --attachment <id> --stop-approval <id>`, adding `--recover-detachment` only to reconcile the exact detachment. Verify Off and the settlement. `close-stop --settlement <digest>` retries only stop-task closure. A failed result cannot advance a passing gate. |
+| Measured but unsettled | Under the same maintenance digest use `advance --attachment <id> --stop-approval <id>`, adding `--recover-detachment` only to reconcile the exact detachment. Verify Off and the settlement. After a settlement is recorded, `close-stop --settlement <digest>` retries only stop-task closure. Check the exact completed stop before continuing. If its active authorization or deadline expired, keep the VM Off, restore the disk using the applicable settlement or abort procedure, preserve the trial and reconcile the unfinished stop. Do not boot again or deliver the review from that trial. A failed result cannot advance a passing gate. |
 | Abandoned disk without settlement | After removing any active launcher and confirming the exact VM is Off, use `& $gate @gateArgs -Abort` and type `abort <seal>`. This permanently retires the disk's launch interlock, restores only the original disk and records abandonment. A pending native boot may require a separately approved full Windows restart before reconciliation. It never counts as a successful validation. |
 | Review transition interrupted | Inspect the same sealed document and rerun `finish --journal <id>` against the installation pin. A stale or altered receipt, changed source or expired authority remains closed. Preserve recorded evidence and obtain fresh approval for any new attempt. |
 

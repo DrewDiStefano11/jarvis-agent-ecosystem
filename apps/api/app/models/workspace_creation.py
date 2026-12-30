@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from app.models.self_build import Commit, Contract, Digest, Identifier, WorkspacePlan
 
@@ -35,6 +35,15 @@ class WorkspaceCreationPlan(Contract):
     read_prefixes: tuple[Literal["."]] = (".",)
     write_prefixes: tuple[()] = ()
     plan_hash: Digest
+
+    @model_serializer(mode="wrap")
+    def original_shape(self, handler):
+        value = handler(self)
+        # Legacy approvals and ownership records hash the per-file plan.
+        # Include the cadence only when an explicitly approved plan changes it.
+        if self.checkpoint_interval == "each_file":
+            value.pop("checkpoint_interval", None)
+        return value
 
     @model_validator(mode="after")
     def generated_identity(self):

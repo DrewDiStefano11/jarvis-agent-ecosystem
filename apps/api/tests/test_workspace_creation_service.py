@@ -975,6 +975,9 @@ def test_native_preparation_checkpoint_and_outbox_are_replayable_without_files(c
     assert len(checkpoints) == 1 and checkpoints[0].checkpoint_id == result.checkpoint_id
     with app.state.repository.session_factory() as session:
         private = session.get(DevelopmentWorkspaceRow, workspace_id).creation_json
+        # Existing approvals, ownership files and checkpoint digests all bind
+        # the historical plan shape, which has no default cadence field.
+        assert "checkpoint_interval" not in private["record"]["plan"]
         assert checkpoints[0].integrity_digest == "sha256:" + private["digest"]
         events = list(
             session.scalars(
@@ -1271,9 +1274,15 @@ def test_native_creation_checkpoint_crash_resumes_same_owned_effects(creation, m
     pending = service.read(actor, workspace_id)
     assert pending.checkpoint_id is None
     original_operation = pending.operation_id
+    assert "checkpoint_interval" not in pending.plan.model_dump(mode="json")
     monkeypatch.setattr(service.runtime, "handle_authorized", native)
-    result = WorkspaceCreationService(app).create(actor, workspace_id, request)
+    # Readers with the new setting still resume the acknowledged old plan.
+    restarted = WorkspaceCreationService(app, checkpoint_interval="group_32")
+    assert restarted.preview(actor, workspace_id, request.inspection_id) == pending.plan
+    result = restarted.create(actor, workspace_id, request)
     assert result.state == "ready" and result.operation_id == original_operation
+    assert result.plan.plan_hash == request.expected_plan_hash
+    assert result.ownership_digest == pending.ownership_digest
     assert len(service.runtime.checkpoints_authorized("run-1", actor)) == 4
 
 

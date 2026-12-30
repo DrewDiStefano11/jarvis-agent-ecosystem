@@ -55,7 +55,7 @@ These features stay off until the host owner separately completes all of the fol
 1. Keep `JARVIS_MODEL_EXECUTION_MODE=free_only` and set `JARVIS_MODEL_VERIFIED_CLOUD_ENABLED=true` only after independent zero-cost account evidence is current.
 2. Save the exact provider profile, credential and namespaced model. Include `structured_output` and the role capability on the standing allowance. List the provider in `JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS`.
 3. Run the native screen on that exact revision and credential. Confirm the current screen measured the required role, structured output and, for planning, the trust-boundary case. A passing bounded text screen without those measurements is insufficient. If the previous Groq acceptance succeeded and then expired, prepare a new exact acceptance against the current profile and credential. Do not clear the rate ledger.
-4. After a fresh screen, the existing local operator GET `/api/model-configuration/profiles` returns an optional `qualified_planner` on each profile. This requires the dashboard origin and a current `models.configure` actor. Read only this projection. It includes the exact three schedule pins and the account evidence expiry. A null projection means the role is unavailable. This view reserves no tokens, sends no prompts and creates no grant. The dispatch must still fit the current shared quota, profile revision, screen, account and task authority. For remote planning, pin `remote_planner_provider`, `remote_planner_model`, the current `remote_planner_binding_sha256` from the live role binding, and `remote_context_authorized=true`. Do not combine that pin with a local profile, profile pool or local runtime assignment. Remote context requires a separate disclosure decision and task-scoped runtime authority. A failed or unavailable route stays held. Use the separately approved local policy for future work after reconciling pending tasks. Never automatically resend, change provider or transmit a local task.
+4. For remote planning, pin `remote_planner_provider`, `remote_planner_model`, the current `remote_planner_binding_sha256` from the live role binding, and `remote_context_authorized=true`. Do not combine that pin with a local planner profile.
 5. For remote coding, add the current coding role binding to standing `remote_coding_bindings`, set development provider `verified`, and pin the exact hosted provider and namespaced model. Source mutation, validation and publication remain local and independently authorized.
 6. Reconcile in-flight scheduled planning and development under the previous policy digests before deploying this revision. Recompute schedule and development policy digests after the upgrade.
 7. Standing workers still require the measured launcher, protected receipt verifier and live installation guard. The stock CLI continues to refuse standing startup.
@@ -83,12 +83,3 @@ qualification, authorization and lease checks. Its receipt and saved proposal
 can be recovered while the account is out of capacity, with zero repeat calls.
 The next request requires fresh capacity under the existing no-paid-fallback
 policy.
-
-Scheduled hosted planning checks the explicitly selected route's free
-eligibility after task authorization and before context assembly or queueing.
-When the route is unavailable, the scheduler logs
-`reason=free_route_unavailable` and leaves the current admission pending.
-The precheck does not reserve quota. The provider still reserves against
-the shared ledger at dispatch, using the actual request and current policy.
-Local planning remains a separately selected policy. Changing the selection
-changes the schedule digest and requires reconciliation of existing admissions.

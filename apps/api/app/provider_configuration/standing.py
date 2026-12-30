@@ -25,7 +25,7 @@ from app.models.ai_capacity import (
     SambaNovaManualAllowance,
     TyphoonManualAllowance,
 )
-from app.models.provider_configuration import ProviderLiveTestView, QualifiedPlannerView
+from app.models.provider_configuration import ProviderLiveTestView
 from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC_MODEL
 from app.provider_configuration.owner_qualification import billing_blocked
 from app.self_build.policy import digest
@@ -301,10 +301,6 @@ class StandingRoutes:
         )
 
     def route(self, name, profile_digest=None):
-        resolved = self._resolve(name, profile_digest)
-        return resolved[0] if resolved is not None else None
-
-    def _resolve(self, name, profile_digest):
         grant = self.grants.get(name)
         if grant is None or self.service.credential_vault is not None:
             return None
@@ -315,14 +311,13 @@ class StandingRoutes:
                 profile_digest is not None and binding.profile_digest != profile_digest
             ):
                 return None
-            route = make_adapter(
+            return make_adapter(
                 self.state,
                 grant,
                 binding.key,
                 lambda: self._current(grant, binding),
                 capabilities=binding.capabilities,
             )
-            return route, grant, binding
         except (DomainError, ModelProviderError, SQLAlchemyError, ValidationError):
             return None
 
@@ -402,21 +397,8 @@ class StandingRoutes:
     def routes(self):
         return [route for name in self.grants if (route := self.route(name)) is not None]
 
-    def active_profile(self, name, profile_digest):
-        # Keep the projection on the same account, screen and profile revision
-        # as the capability check. Never project the credential-bearing binding.
-        resolved = self._resolve(name, profile_digest)
-        if resolved is None:
-            return [], None
-        route, grant, binding = resolved
-        if not route.free_eligible(route.default_model):
-            return [], None
-        planner = None
-        if autonomous_role_ready("planning", grant, binding):
-            planner = QualifiedPlannerView(
-                remote_planner_provider=grant.provider,
-                remote_planner_model=binding.model,
-                remote_planner_binding_sha256=role_binding_digest("planning", grant, binding),
-                evidence_expires_at=grant.valid_until,
-            )
-        return sorted(route.capabilities), planner
+    def active_capabilities(self, name, profile_digest):
+        route = self.route(name, profile_digest)
+        if route is None or not route.free_eligible(route.default_model):
+            return []
+        return sorted(route.capabilities)

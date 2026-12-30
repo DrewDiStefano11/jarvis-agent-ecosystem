@@ -184,10 +184,7 @@ class AutonomousWorkerService:
         self.validate_enabled()
         actor = self.runtime.authenticate_actor(self.settings.autonomous_worker_actor_id)
         try:
-            from app.self_improvement.local_authority import internal_actor
-
-            planning_actor = internal_actor(actor, self.settings)
-            self._recover_cancelled_before_dispatch(planning_actor, task_id)
+            self._recover_cancelled_before_dispatch(actor, task_id)
             if self.development_executor is not None and task_id is None:
                 from app.development_agent.execution import REVIEW_HANDOFF_CONFIRMED
 
@@ -200,7 +197,6 @@ class AutonomousWorkerService:
                 tool_result = await self.tool_executor.run_once(worker_id, actor)
                 if tool_result is not None:
                     return tool_result
-            actor = planning_actor
             if self._recover_pre_execution_pause(worker_id, actor, task_id):
                 return None
             recovered = await self._recover_finalization(worker_id, actor, task_id)
@@ -213,8 +209,6 @@ class AutonomousWorkerService:
                 if coordination is not None:
                     return coordination
             work = self._acquire_work(worker_id, actor, task_id)
-        except RuntimePermissionDeniedError:
-            raise AutonomousWorkerError("EXECUTION_AUTHORIZATION_REVOKED") from None
         except DomainError as exc:
             if exc.code == "EMERGENCY_STOP_ACTIVE":
                 raise AutonomousWorkerError(
@@ -286,14 +280,6 @@ class AutonomousWorkerService:
                 execution_request_hash=execution_request_hash,
                 cycle=cycle,
             )
-            # A scheduled dispatch consumes its reservation before provider I/O.
-            # Reclaiming an uncommitted response cannot prove the call was unused.
-            if (
-                recovered_uncommitted
-                and execution.requestCount
-                and is_scheduled_planning(execution.runtimeRunId)
-            ):
-                raise AutonomousWorkerError("MODEL_DISPATCH_OUTCOME_UNKNOWN")
             snapshot = self._checkpoint_with_fence(
                 snapshot,
                 actor,
@@ -337,7 +323,6 @@ class AutonomousWorkerService:
                 latency_ms=result[5],
                 finish_reason=result[1].finish_reason,
                 estimated_cost_usd=result[6],
-                scheduled_actor=actor,
             )
             snapshot = self._checkpoint_with_fence(
                 self.runtime.read_run_authorized(snapshot.specification.run_id, actor),
@@ -448,7 +433,7 @@ class AutonomousWorkerService:
     def _recover_cancelled_before_dispatch(
         self, actor: RuntimeActorContext, task_id: str | None
     ) -> None:
-        """Settle a pre-dispatch cancellation without taking a lease or using inference."""
+        """Settle one queued cancellation without taking a lease or using inference."""
         for page in self.executions.iter_cancelled_before_dispatch_pages(task_id):
             for candidate in page:
                 try:
@@ -517,8 +502,7 @@ class AutonomousWorkerService:
                 request = snapshot.specification.autonomous_execution
                 if request is None:
                     continue
-                acquired = self._acquire_planning_lease(
-                    actor,
+                acquired = self.task_leases.acquire_task(
                     worker_id,
                     min(
                         self.settings.autonomous_worker_lease_seconds,
@@ -534,7 +518,6 @@ class AutonomousWorkerService:
                     worker_id=worker_id,
                     lease_token=lease.leaseToken,
                     task_attempt_number=lease.attemptNumber,
-                    scheduled_actor=actor,
                 )
                 return snapshot, execution, lease
 
@@ -598,8 +581,7 @@ class AutonomousWorkerService:
                     # An unusable review lineage fails closed for this candidate
                     # only; later valid candidates still progress.
                     continue
-                acquired = self._acquire_planning_lease(
-                    actor,
+                acquired = self.task_leases.acquire_task(
                     worker_id,
                     min(
                         self.settings.autonomous_worker_lease_seconds,
@@ -629,8 +611,7 @@ class AutonomousWorkerService:
                 request = snapshot.specification.autonomous_execution
                 if request is None:
                     continue
-                acquired = self._acquire_planning_lease(
-                    actor,
+                acquired = self.task_leases.acquire_task(
                     worker_id,
                     min(
                         self.settings.autonomous_worker_lease_seconds,
@@ -684,8 +665,7 @@ class AutonomousWorkerService:
         request = snapshot.specification.autonomous_execution
         if request is None:
             return None
-        acquired = self._acquire_planning_lease(
-            actor,
+        acquired = self.task_leases.acquire_task(
             worker_id,
             min(
                 self.settings.autonomous_worker_lease_seconds,
@@ -811,7 +791,6 @@ class AutonomousWorkerService:
                     task_attempt_number=task_attempt_number,
                     lease_token=lease_token,
                     execution_request_hash=execution_request_hash,
-                    scheduled_actor=actor,
                 )
                 if (
                     execution.runtimeAttemptId != attempt_id
@@ -1178,11 +1157,7 @@ class AutonomousWorkerService:
                         provider=provider_name,
                         model=model,
                         dispatch_kind="initial",
-                        scheduled_actor=actor,
                     )
-                    # A later revocation cannot undo a committed call intent,
-                    # but can still prevent the provider request.
-                    self._assert_live_policy(snapshot, actor, worker_id, lease_token)
 
         async def after_failure(provider_name: str, model: str, category: str) -> None:
             self._assert_live_policy(snapshot, actor, worker_id, lease_token)
@@ -1235,16 +1210,11 @@ class AutonomousWorkerService:
         elif assembly.reviewedArtifactReferences or assembly.researchReferences:
             # Permission can change during provider eligibility or capacity waits.
             dispatch_options["before_dispatch"] = budget_dispatch
-
-        def renewal_guard(session):
-            self.executions.guard_renewal(session, execution_id, actor, worker_id, lease_token)
-
         heartbeat = asyncio.create_task(
             self._lease_heartbeat(
                 snapshot.specification.task_id,
                 worker_id,
                 lease_token,
-                commit_guard=renewal_guard if scheduled else None,
             )
         )
         try:
@@ -1294,9 +1264,7 @@ class AutonomousWorkerService:
         )
         return response
 
-    async def _lease_heartbeat(
-        self, task_id: str, worker_id: str, lease_token: str, *, commit_guard=None
-    ) -> None:
+    async def _lease_heartbeat(self, task_id: str, worker_id: str, lease_token: str) -> None:
         while True:
             await asyncio.sleep(self.settings.autonomous_worker_heartbeat_interval_seconds)
             self.task_leases.renew_lease(
@@ -1304,23 +1272,7 @@ class AutonomousWorkerService:
                 worker_id,
                 lease_token,
                 self.settings.autonomous_worker_lease_seconds,
-                **({"commit_guard": commit_guard} if commit_guard is not None else {}),
             )
-
-    def _acquire_planning_lease(self, actor, worker_id, seconds, task_id):
-        from app.agent_runtime.authorization import ScheduledPlanningActor
-
-        if isinstance(actor, ScheduledPlanningActor) and task_id.startswith("task-improve-"):
-            try:
-                return self.task_leases.acquire_task(
-                    worker_id,
-                    seconds,
-                    task_id,
-                    scheduled_actor=actor,
-                )
-            except RuntimePermissionDeniedError:
-                return None
-        return self.task_leases.acquire_task(worker_id, seconds, task_id)
 
     def _require_scheduled_planning(self, snapshot):
         if is_scheduled_planning(snapshot.specification.run_id):
@@ -1378,9 +1330,15 @@ class AutonomousWorkerService:
             lease_token,
         )
 
-    @staticmethod
-    def _execution_checkpoint_digest(execution: ModelExecutionResult, name: str) -> str:
-        return (
+    def _checkpoint(
+        self,
+        snapshot: AgentRunSnapshot,
+        actor: RuntimeActorContext,
+        execution: ModelExecutionResult,
+        attempt_id: str,
+        name: str,
+    ) -> AgentRunSnapshot:
+        digest = (
             "sha256:"
             + sha256(
                 canonical_json(
@@ -1393,16 +1351,6 @@ class AutonomousWorkerService:
                 ).encode()
             ).hexdigest()
         )
-
-    def _checkpoint(
-        self,
-        snapshot: AgentRunSnapshot,
-        actor: RuntimeActorContext,
-        execution: ModelExecutionResult,
-        attempt_id: str,
-        name: str,
-    ) -> AgentRunSnapshot:
-        digest = self._execution_checkpoint_digest(execution, name)
         return self._handle(
             RecordCheckpointCommand,
             snapshot,
@@ -1762,8 +1710,7 @@ class AutonomousWorkerService:
             # revision loop; exhaustion of either terminates it deterministically.
             exhausted = current.attempt_count >= specification.maximum_permitted_attempts
             if lease_token is None:
-                acquired = self._acquire_planning_lease(
-                    actor,
+                acquired = self.task_leases.acquire_task(
                     worker_id,
                     self.settings.autonomous_worker_lease_seconds,
                     execution.taskId,
@@ -1966,14 +1913,6 @@ class AutonomousWorkerService:
             raise AutonomousWorkerError("RUNTIME_EXECUTION_NOT_ELIGIBLE")
         return self.executions.mark_completed(execution.executionId)
 
-    @staticmethod
-    def _scheduled_pause_fence(execution, worker_id, lease_token):
-        if not is_scheduled_planning(execution.runtimeRunId):
-            return None
-        return RuntimeExecutionFence(
-            task_id=execution.taskId, worker_id=worker_id, lease_token=lease_token
-        )
-
     def _pause_for_review(
         self,
         snapshot: AgentRunSnapshot,
@@ -1987,7 +1926,6 @@ class AutonomousWorkerService:
             snapshot,
             actor,
             reason_code="model_result_review_required",
-            execution_fence=self._scheduled_pause_fence(execution, worker_id, lease_token),
             request_suffix=self._scoped("request-review", cycle),
             request_detail="Validated result requires human review",
             confirm_suffix=self._scoped("confirm-review", cycle),
@@ -2025,7 +1963,6 @@ class AutonomousWorkerService:
             current,
             actor,
             reason_code=failure_code,
-            execution_fence=self._scheduled_pause_fence(execution, worker_id, lease_token),
             request_suffix=self._scoped("request-failure-review", cycle),
             request_detail="Autonomous execution requires operator review",
             confirm_suffix=self._scoped("confirm-failure-review", cycle),
@@ -2155,8 +2092,7 @@ class AutonomousWorkerService:
         if request is None:
             return False
         self._authorize_recovery_action(current, actor, "confirm_pause")
-        acquired = self._acquire_planning_lease(
-            actor,
+        acquired = self.task_leases.acquire_task(
             worker_id,
             min(
                 self.settings.autonomous_worker_lease_seconds,
@@ -2229,7 +2165,6 @@ class AutonomousWorkerService:
         confirm_suffix: str,
         confirm_detail: str,
         requestable_states: set[AgentRunState] | None = None,
-        execution_fence: RuntimeExecutionFence | None = None,
     ) -> AgentRunSnapshot:
         if self.runtime.authorizer is not None:
             self.runtime.authorizer.authorize(actor, "confirm_pause", snapshot=snapshot)
@@ -2241,8 +2176,6 @@ class AutonomousWorkerService:
                 snapshot,
                 actor,
                 request_suffix,
-                execution_fence=execution_fence,
-                require_execution_enabled=execution_fence is not None,
                 reason_code=reason_code,
                 detail=request_detail,
             )
@@ -2252,8 +2185,6 @@ class AutonomousWorkerService:
                 snapshot,
                 actor,
                 confirm_suffix,
-                execution_fence=execution_fence,
-                require_execution_enabled=execution_fence is not None,
                 detail=confirm_detail,
             )
         if snapshot.state != AgentRunState.PAUSED:
@@ -2285,53 +2216,6 @@ class AutonomousWorkerService:
                 if recovered is not None:
                     return recovered
         return None
-
-    def _recover_scheduled_result_checkpoint(
-        self, snapshot, actor, execution, worker_id, lease_token
-    ) -> AgentRunSnapshot:
-        # Storage and runtime commands commit separately. Rebuild only the
-        # missing checkpoint of this attempt, never replay the provider call.
-        self._assert_live_policy(snapshot, actor, worker_id, lease_token)
-        attempt = execution.runtimeAttemptId
-        name = self._scoped("result-persisted", self._attempt_cycle(attempt))
-        checkpoints = {
-            cp.checkpoint_id: cp
-            for cp in self.runtime.checkpoints_authorized(execution.runtimeRunId, actor)
-        }
-        latest = checkpoints.get(snapshot.latest_checkpoint_id)
-        if (
-            snapshot.active_attempt_id != attempt
-            or not execution.resultHash
-            or latest is None
-            or latest.attempt_id != attempt
-            or latest.metadata.get("executionId") != execution.executionId
-        ):
-            raise AutonomousWorkerError("MODEL_RESULT_CONFLICT")
-        stage = latest.metadata.get("stage")
-        recorded = self._review_checkpoint_id(execution, name) in checkpoints
-        if recorded:
-            if stage != name:
-                raise AutonomousWorkerError("MODEL_RESULT_CONFLICT")
-            source = execution
-        else:
-            if (
-                snapshot.state != AgentRunState.RUNNING
-                or not isinstance(stage, str)
-                or not (stage == "prepared" or re.fullmatch(r"recovered-[0-9]+", stage))
-            ):
-                raise AutonomousWorkerError("MODEL_RESULT_CONFLICT")
-            source = execution.model_copy(update={"resultHash": None})
-        if (
-            latest.checkpoint_id != self._review_checkpoint_id(execution, stage)
-            or latest.state_reference != f"model-execution:{execution.executionId}:{stage}"
-            or latest.integrity_digest != self._execution_checkpoint_digest(source, stage)
-        ):
-            raise AutonomousWorkerError("MODEL_RESULT_CONFLICT")
-        if recorded:
-            return snapshot
-        return self._checkpoint_with_fence(
-            snapshot, actor, execution, attempt, name, worker_id, lease_token
-        )
 
     async def _recover_finalization_candidate(
         self,
@@ -2416,8 +2300,7 @@ class AutonomousWorkerService:
                 )
         elif task_state is not None and task_state[0] == "completed":
             return self._finalize_committed_task(snapshot, actor, execution)
-        acquired = self._acquire_planning_lease(
-            actor,
+        acquired = self.task_leases.acquire_task(
             worker_id,
             self.settings.autonomous_worker_lease_seconds,
             execution.taskId,
@@ -2426,10 +2309,6 @@ class AutonomousWorkerService:
             return None
         _, lease = acquired
         if self._requires_operator_review(execution):
-            if is_scheduled_planning(execution.runtimeRunId):
-                snapshot = self._recover_scheduled_result_checkpoint(
-                    snapshot, actor, execution, worker_id, lease.leaseToken
-                )
             return self._pause_for_review(
                 snapshot,
                 actor,
@@ -2866,10 +2745,6 @@ class AutonomousWorkerService:
         actor: RuntimeActorContext,
         attempt_id: str,
     ) -> None:
-        # A stale worker cannot abandon a scheduled attempt. A replacement
-        # owns its original preparation, call reservation or stored result.
-        if is_scheduled_planning(snapshot.specification.run_id):
-            return
         try:
             current = self.runtime.read_run_authorized(snapshot.specification.run_id, actor)
             if current.state in {AgentRunState.RUNNING, AgentRunState.STARTING}:

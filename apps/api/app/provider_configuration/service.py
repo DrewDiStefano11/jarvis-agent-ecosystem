@@ -134,10 +134,8 @@ class ProviderConfigurationService:
                             ):
                                 state = "capacity_unavailable"
         standing = getattr(self.app.state, "standing_routes", None)
-        capabilities, planner = (
-            standing.active_profile(row.provider_name, row.private_digest)
-            if standing
-            else ([], None)
+        capabilities = (
+            standing.active_capabilities(row.provider_name, row.private_digest) if standing else []
         )
         return ProviderProfileView(
             **configuration.model_dump(exclude={"allowance"}),
@@ -147,7 +145,6 @@ class ProviderConfigurationService:
             credential_fingerprint=credential_fingerprint,
             standing_route_active=bool(capabilities),
             standing_capabilities=capabilities,
-            qualified_planner=planner,
             state="restart_required"
             if state == "configured"
             and not self.app.state.provider_configuration.current(row.provider_name)

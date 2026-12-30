@@ -233,16 +233,30 @@ async def test_operator_acceptance(tmp_path, monkeypatch):
                         print("watch", round(time.monotonic() - start, 2), flush=True)
 
                     entry.with_supervised_source(watchdog, challenge)
-                _stop_actor(journal, scope, snapshot, capsule, shim)
                 with pytest.raises(DomainError):
                     supervised._review(
                         tmp_path, journal, actor, scope, request, snapshot, lambda: None
                     )
 
-                return _fixture_receipts(journal, actor, scope, request, snapshot, shim, tmp_path)
+                return _fixture_receipts(
+                    journal, actor, scope, request, snapshot, shim, tmp_path, capsule
+                )
 
             identifier = entry.with_supervised_source(journal, run)
             from app.development_agent import local_review
+
+            # Even a recorded verdict cannot replace either protected stop.
+            with shim.context() as incomplete:
+                read = supervised._pinned_registry_record
+
+                def missing(root, name, pin):
+                    if name.startswith("controller-settled-"):
+                        supervised.refuse()
+                    return read(root, name, pin)
+
+                incomplete.setattr(supervised, "_pinned_registry_record", missing)
+                with pytest.raises(DomainError):
+                    supervised._finish_review(journal, s, identifier)
 
             # A lost pause-confirmation response must not repeat any guest
             # operation, re-acquire a lease or grant publication authority.
@@ -267,18 +281,22 @@ async def test_operator_acceptance(tmp_path, monkeypatch):
                 entry.supervised_source(reopened)
 
 
-def _fixture_receipts(journal, actor, profile, request, snapshot, shim, tmp_path):
+def _fixture_receipts(journal, actor, profile, request, snapshot, shim, tmp_path, capsule):
     """Test-only signed receipts. No boot, VM, external authority or publication."""
     from datetime import UTC, datetime
 
+    from app.core.errors import DomainError
     from app.models.validation_execution import ResourceMeasurements
     from app.validation_journal import supervised
     from app.validation_runner.collector import sign_measurement
     from tests.test_validation_evidence import receipt
 
+    shim.setattr("app.validation_runner.guest_registry.private_acl", lambda *_: None)
+    shim.setenv(supervised.ROOT_ENV, str(tmp_path))
     owner = snapshot.intent.owner
     address = (actor, owner.workspace_id, request, snapshot.intent.journal_id)
     for i in range(2):
+        close = _stop_actor(journal, profile, snapshot, capsule, shim, i)
         finished = datetime.now(UTC)
         step = snapshot.steps[-1]
         m = receipt(
@@ -315,6 +333,18 @@ def _fixture_receipts(journal, actor, profile, request, snapshot, shim, tmp_path
             *address, expected_snapshot=snapshot, require_settled=lambda _: None
         )
 
+        # The next marker was persisted, but the maintenance process died.
+        # Never consume it until the exact stop task and run have closed.
+        with pytest.raises(DomainError):
+            supervised._prepare(journal, actor, profile.supervised, request)
+        if i == 1:
+            with pytest.raises(DomainError):
+                supervised._review(
+                    tmp_path, journal, actor, profile, request, snapshot, lambda: None
+                )
+        close(tmp_path, snapshot)
+        assert supervised._prepare(journal, actor, profile.supervised, request) == snapshot
+
     def save(root, kind, document, check):
         check()
         assert kind == "review" and document["purpose"] == "local_review_only"
@@ -326,14 +356,12 @@ def _fixture_receipts(journal, actor, profile, request, snapshot, shim, tmp_path
 
     shim.setattr(supervised, "collector_provider", lambda _: lambda: b"k" * 32)
     shim.setattr(supervised, "_store_record", save)
-    shim.setattr("app.validation_runner.guest_registry.private_acl", lambda *_: None)
-    shim.setenv(supervised.ROOT_ENV, str(tmp_path))
     result = supervised._review(tmp_path, journal, actor, profile, request, snapshot, lambda: None)
     assert result["assessment"]["ready"] and result["review"]
     return snapshot.intent.journal_id
 
 
-def _stop_actor(journal, profile, snapshot, capsule, shim):
+def _stop_actor(journal, profile, snapshot, capsule, shim, index):
     from types import SimpleNamespace
 
     from app.core.errors import DomainError
@@ -419,7 +447,7 @@ def _stop_actor(journal, profile, snapshot, capsule, shim):
         containment=containment, registration_id="fixture", authority_check=lambda: None
     )
     with pytest.raises(DomainError):
-        supervised._start_maintenance(context, profile, s.maintenance_task_ids[1])
+        supervised._start_maintenance(context, profile, s.maintenance_task_ids[1 - index])
     from datetime import timedelta
 
     from sqlalchemy import select
@@ -432,9 +460,9 @@ def _stop_actor(journal, profile, snapshot, capsule, shim):
         (profile.operator_id, "remote.control", "remote_control"),
         (profile.operator_id, "validation.maintenance_stop", s.task_id),
         (s.maintenance_actor_id, "validation.maintenance_stop", s.task_id),
-        (s.maintenance_actor_id, "runtime.read", s.maintenance_task_ids[0]),
-        (s.maintenance_actor_id, "runtime.checkpoint", s.maintenance_task_ids[0]),
-        (s.maintenance_actor_id, "runtime.complete", s.maintenance_task_ids[0]),
+        (s.maintenance_actor_id, "runtime.read", s.maintenance_task_ids[index]),
+        (s.maintenance_actor_id, "runtime.checkpoint", s.maintenance_task_ids[index]),
+        (s.maintenance_actor_id, "runtime.complete", s.maintenance_task_ids[index]),
     ):
         with containment.leases._write() as session:
             row = session.scalars(
@@ -452,18 +480,18 @@ def _stop_actor(journal, profile, snapshot, capsule, shim):
             reference, expires = row.id, row.expires_at
             row.expires_at = datetime.now(UTC) + timedelta(seconds=200)
         with pytest.raises(DomainError) as limited:
-            supervised._start_maintenance(context, profile, s.maintenance_task_ids[0])
+            supervised._start_maintenance(context, profile, s.maintenance_task_ids[index])
         assert limited.value.code == "CONTAINMENT_AUTHORITY_EXPIRED"
         with containment.leases._write() as session:
-            assert session.get(TaskLeaseRow, s.maintenance_task_ids[0]) is None
+            assert session.get(TaskLeaseRow, s.maintenance_task_ids[index]) is None
             session.get(AgentPermissionAssignmentRow, reference).expires_at = expires
-    run_id = supervised._start_maintenance(context, profile, s.maintenance_task_ids[0])
+    run_id = supervised._start_maintenance(context, profile, s.maintenance_task_ids[index])
     monitor = journal.runtime.authenticate_actor(s.maintenance_actor_id)
     assert journal.runtime.read_run_authorized(run_id, monitor).state == "running"
     with pytest.raises(DomainError):
-        supervised._start_maintenance(context, profile, s.maintenance_task_ids[0])
+        supervised._start_maintenance(context, profile, s.maintenance_task_ids[index])
 
-    stop_id = s.maintenance_task_ids[0]
+    stop_id = s.maintenance_task_ids[index]
     with containment.leases._write() as session:
         lease = session.get(TaskLeaseRow, stop_id)
         request = MaintenanceRequest(
@@ -475,24 +503,60 @@ def _stop_actor(journal, profile, snapshot, capsule, shim):
         operator, monitor, context.registration_id, request, plan.plan_hash
     )
     containment.prepare(monitor, request, approval.approval_id)
-    record = {"stopApproval": approval.approval_id, "journal": snapshot.intent.journal_id}
-    pin = "a" * 64
+    step = snapshot.steps[-1]
+    record = {
+        "stopApproval": approval.approval_id,
+        "journal": snapshot.intent.journal_id,
+        "gate": step.gate,
+        "gateCommand": step.command_run_id,
+        "stopTask": stop_id,
+        "stopRun": run_id,
+    }
     with pytest.raises(DomainError):
-        owner_run.finish_stop(context, profile, record, pin)
+        owner_run.finish_stop(context, profile, record, "a" * 64)
     containment.stop(monitor, request, approval.approval_id)
 
-    def gap(*_):
-        raise RuntimeError("stop completion interrupted")
+    def close(root, successor):
+        with containment.leases._write() as db, pytest.raises(DomainError):
+            supervised._require_gate_stop(db, s, successor, stop_id)
+        if index == 0:
+            # The original run and lease are still live, but belong to Ruff.
+            stale = SimpleNamespace(maintenance_run=run_id, begin_task=None, run_attachment=None)
+            with shim.context() as resumed:
+                resumed.setattr("builtins.input", lambda _: pytest.fail("wrong gate prompted"))
+                with pytest.raises(DomainError):
+                    supervised._approve_maintenance(stale, root, profile, context)
+        record["snapshot"] = successor.digest
+        raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        pin = sha256(raw).hexdigest()
+        (root / ("controller-settled-" + pin + ".json")).write_bytes(raw)
 
-    with shim.context() as broken:
-        broken.setattr(containment.leases, "complete_task_in_session", gap)
-        with pytest.raises(RuntimeError, match="stop completion interrupted"):
-            owner_run.finish_stop(context, profile, record, pin)
-    for _ in range(2):
-        assert owner_run.finish_stop(context, profile, record, pin) == stop_id
-    assert calls == ["stop", "inspect"]
-    with pytest.raises(DomainError):
-        owner_run.finish_stop(context, profile, record, "b" * 64)
+        class Expired(datetime):
+            @classmethod
+            def now(cls, tz):
+                return plan.deadline + timedelta(seconds=1)
+
+        with shim.context() as expired:
+            expired.setattr(owner_run, "datetime", Expired)
+            with pytest.raises(DomainError):
+                owner_run.finish_stop(context, profile, record, pin)
+
+        def gap(*_):
+            raise RuntimeError("stop completion interrupted")
+
+        with shim.context() as broken:
+            broken.setattr(containment.leases, "complete_task_in_session", gap)
+            with pytest.raises(RuntimeError, match="stop completion interrupted"):
+                owner_run.finish_stop(context, profile, record, pin)
+        with containment.leases._write() as db, pytest.raises(DomainError):
+            supervised._require_closed_stops(db, s, successor, index + 1)
+        for _ in range(2):
+            assert owner_run.finish_stop(context, profile, record, pin) == stop_id
+        assert calls == ["stop", "inspect"]
+        with pytest.raises(DomainError):
+            owner_run.finish_stop(context, profile, record, "b" * 64)
+
+    return close
 
 
 @pytest.mark.asyncio

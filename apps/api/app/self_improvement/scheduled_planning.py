@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import aliased
 
-from app.agent_runtime.errors import AgentRuntimeError, RuntimePermissionDeniedError
+from app.agent_runtime.errors import AgentRuntimeError
 from app.core.errors import DomainError
 from app.db.models import AgentRuntimeRunRow, TaskRow
 from app.goal_planning.guards import task_input_hash
@@ -159,30 +159,14 @@ def _candidates(expected):
 def _planning_tasks(scheduler, expected, limit):
     with scheduler.sessions() as session:
         scheduler.authorize(session, expected)
-        query = _candidates(expected)
-        if scheduler.policy.local_runtime_assignment_id:
-            from app.self_improvement.local_authority import waiting
-
-            try:
-                _, first = waiting(session, scheduler.identity, scheduler.policy)
-            except RuntimePermissionDeniedError as exc:
-                raise _denied() from exc
-            query = query.where(TaskRow.id == first)
-        rows = session.scalars(query.order_by(TaskRow.created_at, TaskRow.id).limit(limit))
+        rows = session.scalars(
+            _candidates(expected).order_by(TaskRow.created_at, TaskRow.id).limit(limit)
+        )
         return [(row.id, row.payload) for row in rows.unique()]
 
 
 def _preflight(runtime, actor, task_id):
-    from app.agent_runtime.authorization import ScheduledPlanningActor
-
     current = runtime.repository.load_run(RUN_PREFIX + task_id)
-    if isinstance(actor, ScheduledPlanningActor):
-        from app.self_improvement.local_authority import preflight
-
-        identity = runtime.authorizer.identity
-        with identity.sessions() as session:
-            preflight(session, identity, actor.settings, task_id)
-        return current
     if current is None:
         # Do not query a model catalog or assemble a context for tasks
         # lacking creation or queue rights. Command and commit checks remain.
@@ -199,8 +183,11 @@ async def queue_scheduled_planning(app, scheduler):
     expected = policy_digest(policy)
     profiles = None
     remote = remote_planner_selected(policy)
-    if not remote and not policy.planner_profile_pool:
-        profile = await schedule_stage(load_qualified_planner, settings, policy)
+    if remote:
+        _, binding, route = load_qualified_remote_planner(app, policy)
+        profiles = ((policy.remote_planner_binding_sha256, binding, route),)
+    elif not policy.planner_profile_pool:
+        profile = load_qualified_planner(settings, policy)
         if not any(
             type(provider) is OllamaProvider
             and provider.name == profile.provider
@@ -210,28 +197,16 @@ async def queue_scheduled_planning(app, scheduler):
             raise _denied()
         profiles = ((None, profile),)
     tasks = await schedule_stage(_planning_tasks, scheduler, expected, policy.maximum_active_tasks)
-    if not tasks:
-        return
     runtime = app.state.agent_runtime_service
-    from app.self_improvement.local_authority import internal_actor
-
-    actor = internal_actor(runtime.authenticate_actor(policy.actor_id), settings)
-    logger = logging.getLogger(__name__)
+    actor = runtime.authenticate_actor(policy.actor_id)
     for task_id, payload in tasks:
         try:
             current = await schedule_stage(_preflight, runtime, actor, task_id)
             if current is not None and current.state != "created":
                 continue
-            if remote:
-                _, binding, route = await schedule_stage(load_qualified_remote_planner, app, policy)
-                if not await schedule_stage(route.free_eligible, binding.model):
-                    logger.warning(
-                        "Scheduled planning deferred task_id=%s reason=free_route_unavailable",
-                        task_id,
-                    )
-                    continue
-                profiles = ((policy.remote_planner_binding_sha256, binding, route),)
-            elif current is None and profiles is None:
+            if current is None and profiles is None:
+                if remote:
+                    raise _denied()
                 profiles = await ranked_installed_planners(
                     settings, policy, direct_providers(app.state.model_router)
                 )
@@ -246,16 +221,8 @@ async def queue_scheduled_planning(app, scheduler):
                 profiles,
                 current,
             )
-        except RuntimePermissionDeniedError as error:
-            logger.warning(
-                "Scheduled planning deferred task_id=%s error_code=%s permission=%s reason=%s",
-                task_id,
-                error.code,
-                error.metadata.get("permissionKey", "unknown"),
-                error.metadata.get("reasonCode", "unknown"),
-            )
         except (AgentRuntimeError, DomainError, ValueError) as error:
-            logger.warning(
+            logging.getLogger(__name__).warning(
                 "Scheduled planning deferred task_id=%s error_code=%s",
                 task_id,
                 getattr(error, "code", "invalid_planning_context"),
@@ -414,11 +381,7 @@ def _queue_task(app, scheduler, runtime, actor, task, expected, profiles, curren
             expected_run_version=current.version,
             timestamp=command_time,
             actor_reference=actor.actor_id,
-            detail=(
-                "Scheduled admission queued for bounded verified free planning and review"
-                if remote_planner_selected(settings.improvement_schedule_policy)
-                else "Scheduled admission queued for bounded loopback planning and review"
-            ),
+            detail="Scheduled admission queued for bounded loopback planning and review",
         ),
         actor,
         require_execution_enabled=True,

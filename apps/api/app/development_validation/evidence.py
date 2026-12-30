@@ -156,7 +156,6 @@ WORKER_VERIFICATION_SOURCES = (
     "development_agent/source_validation_approval.py",
     "models/source_validation_approval.py",
     "validation_runner/activation_preflight.py",
-    "self_improvement/local_authority.py",
     "models/improvement_schedule.py",
     "self_improvement/backlog_service.py",
     "self_improvement/schedule.py",

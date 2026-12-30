@@ -301,7 +301,6 @@ class TaskLeaseRepository:
         task_id: str | None = None,
         *,
         commit_guard=None,
-        scheduled_actor=None,
     ) -> tuple[Task, TaskLease] | None:
         self.recover_expired_leases()
         with self._write() as session:
@@ -384,22 +383,7 @@ class TaskLeaseRepository:
                     TaskRow.created_at,
                     TaskRow.id,
                 )
-            from app.self_improvement.local_authority import KIND, guard_lease
-            from app.self_improvement.repository import ImprovementRecordRow
-
-            if scheduled_actor is None or task_id is None:
-                task_query = task_query.where(
-                    ~select(ImprovementRecordRow.id)
-                    .where(
-                        ImprovementRecordRow.kind == KIND,
-                        ImprovementRecordRow.payload["task_id"].as_string() == TaskRow.id,
-                    )
-                    .exists()
-                )
             task = session.scalar(task_query.limit(1))
-            if task is not None and scheduled_actor is not None:
-                guard_lease(session, self.session_factory, scheduled_actor, task.id)
-                now = datetime.now(UTC)
             if task is None:
                 return None
             if commit_guard is not None:

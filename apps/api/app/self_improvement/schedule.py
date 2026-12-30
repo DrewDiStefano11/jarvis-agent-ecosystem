@@ -42,16 +42,11 @@ COMMAND = "improvement.schedule"
 # Changes to capture, analysis, authority or native admission invalidate policy identity.
 POLICY_SOURCES = (
     "self_improvement/schedule.py",
-    "self_improvement/local_authority.py",
-    "repositories/task_leases.py",
-    "agent_runtime/authorization.py",
-    "agent_runtime/service.py",
     "self_improvement/scheduled_planning.py",
     "model_qualification/scheduled_routing.py",
     "provider_configuration/standing.py",
     "models/improvement_schedule.py",
     "autonomous_worker/service.py",
-    "autonomous_worker/repository.py",
     "services/execution_budget.py",
     "self_improvement/service.py",
     "self_improvement/repository.py",
@@ -151,12 +146,6 @@ class ImprovementScheduler:
             raise DomainError("IMPROVEMENT_SCHEDULE_CHANGED", "Scheduled policy changed.", 409)
         return policy
 
-    def _record_admission(self, session, task):
-        if self.policy.local_runtime_assignment_id:
-            from app.self_improvement.local_authority import record_admission
-
-            record_admission(session, self.identity, self.policy, task)
-
     def _final_authorize(self, session, expected, claim):
         # Recheck live authority after bounded reads under the same writer
         # lock. Do not count this transaction's own admission a second time.
@@ -243,19 +232,10 @@ class ImprovementScheduler:
         else:
             count, _ = self.backlog.backlog.active_scopes_in_session(session)
             pending = None
-        holds_full = False
-        if self.policy.local_runtime_assignment_id:
-            from app.self_improvement.local_authority import MAX_PARKED, parked
-
-            held = parked(session, self.identity, self.policy)
-            count -= held
-            # A new plan can itself pause or be denied. Reserve room for it
-            # before admission, even if no plan is currently executing.
-            holds_full = held >= MAX_PARKED
         blocker = None
         if pending is not None and pending >= draft_limit:
             blocker = "draft_limit"
-        elif holds_full or count >= self.policy.maximum_active_tasks:
+        elif count >= self.policy.maximum_active_tasks:
             blocker = "work_limit"
         return ImprovementAdmissionCapacity(
             work_slots_used=count, drafts_pending_review=pending, blocker=blocker
@@ -405,7 +385,6 @@ class ImprovementScheduler:
                         SimpleNamespace(actor_id=self.policy.actor_id),
                         SelectImprovementRequest(baseline_ids=(analysis.baseline.id,)),
                         capture.id,
-                        on_admission=self._record_admission,
                         additional_authorize=lambda session: scheduler.authorize(
                             session, expected, claim=fence, admission=True
                         ),

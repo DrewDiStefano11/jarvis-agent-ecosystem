@@ -5903,6 +5903,40 @@ def test_supervised_settlement_uses_the_exact_gate_and_replays_without_boot(monk
     assert records == [("detach", intent)]
 
 
+@pytest.mark.parametrize("gate", ["backend_tests", "repository_integrity"])
+def test_supervised_successor_refuses_an_unclosed_stop(gate):
+    """A crash after journal advance cannot unlock staging or verdict."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal import supervised as cli
+
+    scope = NS(
+        purpose="review",
+        task_id="source",
+        workspace_id="workspace",
+        maintenance_actor_id="monitor",
+        maintenance_task_ids=("first", "second"),
+        validation_approval_id="approval",
+        execution_plan_hash="e" * 64,
+    )
+    names = ("backend_ruff", "backend_tests", "repository_integrity")
+    steps = tuple(
+        NS(
+            gate=name,
+            state="started" if name == gate else "measured",
+            command_run_id="run-" + name,
+            receipt=NS(measurement=NS(outcome="passed")),
+        )
+        for name in names[: names.index(gate) + 1]
+    )
+    snapshot = NS(intent=NS(owner=NS(approval_id="approval"), journal_id="journal"), steps=steps)
+    reader = NS(get=lambda *_: NS(status="in_progress", result=None))
+    journal = NS(prepare=lambda *_: snapshot, repository=NS(sessions=lambda: nullcontext(reader)))
+    with pytest.raises(DomainError):
+        cli._prepare(journal, object(), scope, object())
+
+
 def _waiting_cutoff(raw, released, pipe, prepared, ready):
     """Exercise the real standby protocol using an independent, inert child."""
     from contextlib import contextmanager

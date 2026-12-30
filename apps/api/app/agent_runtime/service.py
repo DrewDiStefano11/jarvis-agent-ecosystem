@@ -195,9 +195,7 @@ class AgentRuntimeService:
     ) -> RuntimeCommandResult:
         command = self._command_with_verified_actor(command, actor)
         context = self._authorize_command(command, actor)
-        if (
-            commit_guard is not None or context.decision.decisive_rule == "scheduled_local_planning"
-        ) and isinstance(self.authorizer, IdentityRuntimeAuthorizer):
+        if commit_guard is not None and isinstance(self.authorizer, IdentityRuntimeAuthorizer):
             domain_guard = commit_guard
             target = (
                 command.specification
@@ -206,8 +204,7 @@ class AgentRuntimeService:
             )
 
             def commit_guard(session):
-                if domain_guard is not None:
-                    domain_guard(session)
+                domain_guard(session)
                 self.authorizer.authorize(
                     actor, command.command_type, specification=target, session=session
                 )

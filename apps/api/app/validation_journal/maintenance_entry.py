@@ -113,6 +113,7 @@ class ProtectedRuntimeProfile(Contract):
             or self.worker_verification is not None
             or scope.source_actor_id == self.operator_id
             or (scope.maintenance_actor_id is None) != (scope.maintenance_task_ids is None)
+            or (scope.purpose == "review" and scope.maintenance_actor_id is None)
             or scope.maintenance_actor_id in (scope.source_actor_id, self.operator_id)
             or (
                 scope.maintenance_task_ids is not None

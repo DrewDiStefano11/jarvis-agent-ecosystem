@@ -7,6 +7,7 @@ inference, new identities, credential export, policy issuance or unattended boot
 import argparse
 import json
 import os
+import re
 import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -276,10 +277,92 @@ def _bind(args):
     return {"installation": pin, "executionEnabled": False}
 
 
+_GUEST_GATES = ("backend_ruff", "backend_tests")
+
+
+def _require_closed_stops(session, scope, snapshot, count):
+    """A successor marker by itself cannot prove the previous stop committed."""
+    from app.db.models import (
+        AgentRuntimeProcessedCommandRow,
+        AgentRuntimeRunRow,
+        TaskLeaseRow,
+        TaskRow,
+    )
+    from app.validation_journal.owner_run import stop_request
+
+    if scope.maintenance_actor_id is None:
+        if scope.purpose == "review":
+            refuse()
+        return
+    if count not in (0, 1, 2) or len(snapshot.steps) < count:
+        refuse()
+    for index in range(count):
+        gate = _GUEST_GATES[index]
+        step = snapshot.steps[index]
+        stop = scope.maintenance_task_ids[index]
+        task = session.get(TaskRow, stop)
+        if (
+            task is None
+            or task.status != "completed"
+            or task.original_request != stop_request(scope.task_id, gate)
+            or session.get(TaskLeaseRow, stop) is not None
+            or step.gate != gate
+            or step.state != "measured"
+            or step.receipt is None
+            or step.receipt.measurement.outcome != "passed"
+            or not re.fullmatch(r"validation-stop:[a-f0-9]{64}", task.result or "")
+        ):
+            refuse()
+        pin = task.result.removeprefix("validation-stop:")
+        root = Path(os.environ[ROOT_ENV])
+        with _pinned_registry_record(root, "controller-settled-" + pin + ".json", pin) as raw:
+            record = json.loads(raw, object_pairs_hook=_object)
+        if (
+            record.get("journal"),
+            record.get("gate"),
+            record.get("gateCommand"),
+            record.get("stopTask"),
+        ) != (snapshot.intent.journal_id, gate, step.command_run_id, stop):
+            refuse()
+        run = session.get(AgentRuntimeRunRow, record["stopRun"])
+        if (
+            run is None
+            or run.task_id != stop
+            or run.agent_id != scope.maintenance_actor_id
+            or run.state != "succeeded"
+        ):
+            refuse()
+        proof = session.get(AgentRuntimeProcessedCommandRow, (run.run_id, "finish-stop-" + pin))
+        if (
+            proof is None
+            or proof.command_type != "complete_run"
+            or proof.verified_actor_id != run.agent_id
+        ):
+            refuse()
+
+
+def _require_gate_stop(session, scope, snapshot, task_id):
+    """Bind a new or resumed maintenance run to the one active gate."""
+    if scope.maintenance_actor_id is None:
+        return
+    index = len(snapshot.steps) - 1
+    if (
+        index not in (0, 1)
+        or snapshot.steps[index].state != "started"
+        or snapshot.steps[index].gate != _GUEST_GATES[index]
+        or scope.maintenance_task_ids[index] != task_id
+    ):
+        refuse()
+    _require_closed_stops(session, scope, snapshot, index)
+
+
 def _prepare(journal, actor, scope, request):
     snapshot = journal.prepare(actor, scope.workspace_id, request)
     if snapshot.intent.owner.approval_id != scope.validation_approval_id:
         refuse()
+    if len(snapshot.steps) > 1:
+        with journal.repository.sessions() as session:
+            _require_closed_stops(session, scope, snapshot, len(snapshot.steps) - 1)
     if not snapshot.steps or snapshot.steps[-1].state == "intended":
         snapshot = journal.begin_next_gate(
             actor,
@@ -342,6 +425,8 @@ def _review_document(transfer, actor, scope, request, snapshot, verdict, guard):
 def _review(root, journal, actor, profile, request, snapshot, guard):
     scope = profile.supervised
     args = (actor, scope.workspace_id, request, snapshot.intent.journal_id)
+    with journal.repository.sessions() as session:
+        _require_closed_stops(session, scope, snapshot, 2)
     if snapshot.state != "finalized":
         if not snapshot.steps or snapshot.steps[-1].gate != "repository_integrity":
             refuse()
@@ -398,6 +483,8 @@ def _finish_review(journal, scope, journal_id):
         or snapshot.intent.plan.execution_plan_hash != scope.execution_plan_hash
     ):
         refuse()
+    with journal.repository.sessions() as session:
+        _require_closed_stops(session, scope, snapshot, 2)
     proof = local_review._proof(journal, actor, snapshot, scope.queue_id)
     service = journal.app.state.development_executor
     leases = journal.repository.leases
@@ -457,6 +544,7 @@ def _finish_review(journal, scope, journal_id):
                         != verdict
                     ):
                         refuse()
+                    _require_closed_stops(session, scope, snapshot, 2)
                     leases.pause_for_review_in_session(
                         session,
                         owner.task_id,
@@ -713,8 +801,9 @@ def _preflight(root, profile, context, args):
             preboot=True,
             recover_attachment=args.recover_attachment,
             unclaimed_only=not args.recover_attachment,
-        ) as (_, snapshot, _, _):
+        ) as (session, snapshot, _, _):
             require_fresh_gate(snapshot)
+            _require_gate_stop(session, profile.supervised, snapshot, fence.request.task_id)
             return capsule.capsule_digest == intent.capsule_digest
 
     report = evaluate_activation_preflight(
@@ -764,13 +853,7 @@ def _start_maintenance(context, profile, task_id):
         snapshot = fold(service.journal._entries(session, owner.task_id, source.journal_id))
         require_fresh_gate(snapshot)
         gate = snapshot.steps[-1].gate
-        if (
-            dict(
-                zip(("backend_ruff", "backend_tests"), scope.maintenance_task_ids, strict=True)
-            ).get(gate)
-            != task_id
-        ):
-            refuse()
+        _require_gate_stop(session, scope, snapshot, task_id)
         service._permission(actor.actor_id, owner.task_id, session)
         service._permission(profile.operator_id, owner.task_id, session)
         service.require_stop_window(
@@ -861,6 +944,12 @@ def _approve_maintenance(args, root, profile, context):
     ):
         refuse()
     with service.leases._write() as db:
+        if scope.maintenance_actor_id is not None:
+            from app.validation_journal.reducer import fold
+
+            snapshot = fold(service.journal._entries(db, scope.task_id, plan.source.journal_id))
+            require_fresh_gate(snapshot)
+            _require_gate_stop(db, scope, snapshot, request.task_id)
         service.require_stop_window(
             db, profile.operator_id, actor_id, scope.task_id, request.task_id, plan.deadline
         )
@@ -925,6 +1014,15 @@ def _settle(args, root, profile, context):
         "journal": intent.validation_journal_id,
         "snapshot": successor.digest,
     }
+    if profile.supervised.maintenance_actor_id:
+        # On replay the journal may already hold the started successor.
+        step = last if last.state == "measured" else measured.steps[-2]
+        record.update(
+            gate=step.gate,
+            gateCommand=step.command_run_id,
+            stopTask=fence.request.task_id,
+            stopRun=fence.request.run_id,
+        )
     pin = _store_record(root, "controller-settled", record, fence.guard)
     result = _summary(successor) | {"settlement": pin}
     if profile.supervised.maintenance_actor_id:
