@@ -203,6 +203,23 @@ describe('Home Command Interface', () => {
     expect(document.querySelector('.intelligence-core')).toHaveAttribute('data-state', 'listening')
   })
 
+  it('saves an explicit research draft without model or network authority even when planning is enabled', async () => {
+    const store = makeStore()
+    store.goals.planning.policy = {
+      enabled: true, maximumGoals: 3, admittedGoals: 0, expiresAt: '2099-01-01T00:00:00Z',
+    } as NonNullable<typeof store.goals.planning.policy>
+    vi.mocked(store.goals.submit).mockResolvedValue({ title: 'Cedar specifications' } as Awaited<ReturnType<typeof store.goals.submit>>)
+    vi.mocked(useAppStore).mockReturnValue(store)
+    render(<MemoryRouter><Home /></MemoryRouter>)
+    fireEvent.click(screen.getByRole('combobox', { name: 'Request mode' }))
+    fireEvent.click(screen.getByRole('option', { name: /Research draft/ }))
+    fireEvent.change(screen.getByLabelText('Describe your goal'), { target: { value: 'What is the weight of Cedar?' } })
+    expect(screen.getByText(/Web search and source retrieval are unavailable/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Save research draft' }))
+    await waitFor(() => expect(store.goals.submit).toHaveBeenCalledWith('[Research request] What is the weight of Cedar?', false, undefined, undefined))
+    expect(store.chat.send).not.toHaveBeenCalled()
+  })
+
   it('uses dated, non-demo completions and never upgrades a status to a verified delivery', () => {
     const store = makeStore()
     const task = store.tasks[0]!

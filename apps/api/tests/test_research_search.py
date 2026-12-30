@@ -430,3 +430,38 @@ async def test_searxng_revocation_discards_results_and_timeout_is_sanitized():
         await searxng(time_out).search(QUERY, maximum_results=1)
     assert caught.value.code == "RESEARCH_SEARXNG_TIMEOUT"
     assert "fixture private diagnostics" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_home_discovery_uses_separate_exact_authority_and_never_fetches_a_page():
+    from app.research.home_workflow import discover
+
+    emitted = []
+
+    def handler(request):
+        emitted.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=httpx.ByteStream(
+                b'{"results":[{"url":"https://example.org/guidance","title":"Public guidance"}]}'
+            ),
+        )
+
+    budget = SearchBudget(allowedProviders=("searxng",), allowRemote=True)
+    provider = searxng(handler, budget=budget)
+    with pytest.raises(DomainError) as denied:
+        await discover(QUERY, provider=provider, budget=budget, authorize=lambda _: False)
+    assert denied.value.code == "RESEARCH_AUTHORITY_DENIED"
+    assert not emitted
+    approved = []
+
+    def authorize(query):
+        assert query == QUERY
+        approved.append(query)
+
+    result = await discover(QUERY, provider=provider, budget=budget, authorize=authorize)
+    assert approved == [QUERY, QUERY]
+    assert len(emitted) == 1 and emitted[0].url.host == "127.0.0.1"
+    assert result.leads[0].kind == "discovery_lead"
+    assert result.leads[0].url == "https://example.org/guidance"
