@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.event import listen
 
 from app.agent_runtime.authorization import (
     RUNTIME_PERMISSION_KEYS,
@@ -58,6 +59,7 @@ def grant(session, identity, policy):
         or assignment.resource_type != "administrative_function"
         or assignment.resource_id != policy.planner_profile_sha256
         or not assignment.expires_at
+        or assignment.revoked_at is not None
         or utc(assignment.expires_at) - utc(assignment.starts_at) > timedelta(days=30)
         or not identity.check_resource_access(
             policy.actor_id,
@@ -73,18 +75,29 @@ def grant(session, identity, policy):
             "analyze_improvement",
             session=session,
         ).allowed
+        or utc(assignment.expires_at) <= datetime.now(UTC)
     ):
         raise denied()
     return decision
 
 
 def record_admission(session, identity, policy, task):
-    try:
-        grant(session, identity, policy)
-    except RuntimePermissionDeniedError as exc:
-        raise DomainError(
-            "SCHEDULE_LOCAL_GRANT_REQUIRED", "Local planning grant unavailable.", 403
-        ) from exc
+    def require_authority(writer):
+        try:
+            grant(writer, identity, policy)
+        except RuntimePermissionDeniedError as exc:
+            raise DomainError(
+                "SCHEDULE_LOCAL_GRANT_REQUIRED", "Local planning grant unavailable.", 403
+            ) from exc
+
+    def before_commit(writer):
+        # Check after policy hashing, selection, task and event writes. Expiry
+        # aborts all of them in the same transaction.
+        writer.flush()
+        require_authority(writer)
+
+    require_authority(session)
+    listen(session, "before_commit", before_commit, once=True)
     session.add(
         ImprovementRecordRow(
             id=digest([KIND, task.id]),
@@ -124,13 +137,14 @@ def _prior_closed(session, policy, receipt):
 
 
 def waiting(session, identity, policy, *, include_expired=False):
-    """Reserve semantic scopes. Yield only unstarted, unleased, denied admissions."""
+    """Reserve scope for held work. Only a fresh admission can enter the queue."""
     from app.self_improvement.scheduled_planning import RUN_PREFIX
 
     expected = policy_digest(policy)
     rows = session.execute(
         select(
             TaskRow.id,
+            TaskRow.status,
             AgentRuntimeRunRow.state,
             AgentRuntimeRunRow.run_id,
             ImprovementRecordRow.baseline_id,
@@ -160,18 +174,27 @@ def waiting(session, identity, policy, *, include_expired=False):
     ).all()
     eligible, held = [], 0
     seen = set()
-    for task_id, state, run_id, baseline, receipt in rows:
+    for task_id, status, state, run_id, baseline, receipt in rows:
         if task_id in seen or (run_id is not None and run_id != RUN_PREFIX + task_id):
             continue
         seen.add(task_id)
+        interrupted = status == "retrying" and state in {
+            "claimed",
+            "starting",
+            "running",
+            "pause_requested",
+            "paused",
+        }
         if state is not None:
             run = session.get(AgentRuntimeRunRow, RUN_PREFIX + task_id)
-            if (
-                not run
-                or run.state != state
-                or state not in ("created", "queued")
-                or run.attempt_count
-            ):
+            if not run or run.state != state:
+                continue
+            if interrupted:
+                # Only the original recovery path can reclaim this attempt.
+                # Count a denial or closed assignment for capacity only.
+                if not include_expired:
+                    continue
+            elif state not in ("created", "queued") or run.attempt_count:
                 continue
         if baseline != expected:
             # Retain old work for explicit disposition. Never rebind to a new grant.
@@ -186,7 +209,8 @@ def waiting(session, identity, policy, *, include_expired=False):
             else:
                 raise
         else:
-            eligible.append(({"queued": 0, "created": 1, None: 2}[state], task_id))
+            if not interrupted:
+                eligible.append(({"queued": 0, "created": 1, None: 2}[state], task_id))
     return held, min(eligible, key=lambda item: item[0])[1] if eligible else None
 
 
@@ -250,7 +274,8 @@ def parked(session, identity, policy):
     try:
         grant(session, identity, policy)
         held, _ = waiting(session, identity, policy, include_expired=True)
-        # A validated plan waiting for its human decision uses no worker.
+        # A paused plan or failed request awaiting review uses no worker.
+        # Failure releases capacity but never qualifies as a saved result.
         # Bound the combined review and denial queue, retaining every scope.
         from app.self_improvement.scheduled_planning import RUN_PREFIX
 
@@ -269,7 +294,6 @@ def parked(session, identity, policy):
                 AgentRuntimeRunRow.task_id == TaskRow.id,
                 AgentRuntimeRunRow.state == "paused",
                 ModelExecutionRow.stage == "human_review_required",
-                ModelExecutionRow.result_hash.is_not(None),
                 ModelExecutionRow.task_id == TaskRow.id,
                 ~select(TaskLeaseRow.task_id).where(TaskLeaseRow.task_id == TaskRow.id).exists(),
             )
@@ -360,10 +384,35 @@ def authorize_run(identity, actor, operation, spec, session):
     )
 
 
-def guard_dispatch(
-    session, sessions, settings, row, actor, metadata, first_call, worker_id, lease_token
+def _require_single_slot(session, task_id):
+    # An interrupted run retains its place in the journal, not a worker slot.
+    # Recovery competes for the same one lease as a first acquisition.
+    busy = session.scalar(
+        select(TaskLeaseRow.task_id)
+        .join(
+            ImprovementRecordRow,
+            ImprovementRecordRow.payload["task_id"].as_string() == TaskLeaseRow.task_id,
+        )
+        .where(ImprovementRecordRow.kind == KIND, TaskLeaseRow.task_id != task_id)
+        .limit(1)
+    )
+    if busy:
+        raise denied()
+
+
+def guard_execution(
+    session,
+    sessions,
+    settings,
+    row,
+    actor,
+    worker_id,
+    lease_token,
+    *,
+    preparing=False,
+    reclaiming=False,
 ):
-    """Only the original, live scheduled planning attempt can dispatch once."""
+    """Validate a standing attempt under the writer, returning its bound request."""
     from hashlib import sha256
 
     from app.identity.service import IdentityService
@@ -383,25 +432,28 @@ def guard_dispatch(
         raise denied()
     run = session.get(AgentRuntimeRunRow, row.runtime_run_id)
     task = session.get(TaskRow, row.task_id)
+    states = {AgentRunState.RUNNING}
+    if preparing:
+        states = {AgentRunState.STARTING}
+    if reclaiming:
+        states.update({AgentRunState.STARTING, AgentRunState.PAUSE_REQUESTED, AgentRunState.PAUSED})
     if (
         run is None
         or task is None
         or task.status != "in_progress"
-        or run.state != AgentRunState.RUNNING.value
+        or run.state not in {state.value for state in states}
         or run.task_id != row.task_id
         or run.active_attempt_id != row.runtime_attempt_id
         or row.target_agent_id != actor.actor_id
         or row.worker_id != worker_id
         or row.lease_token_fingerprint != sha256(lease_token.encode()).hexdigest()
-        or not first_call
-        or row.request_count != 1
     ):
         raise denied()
     snapshot = AgentRunSnapshot.model_validate_json(run.snapshot_json)
     spec = snapshot.specification
     request = spec.autonomous_execution
     if (
-        snapshot.state != AgentRunState.RUNNING
+        snapshot.state.value != run.state
         or snapshot.active_attempt_id != row.runtime_attempt_id
         or spec.run_id != row.runtime_run_id
         or spec.task_id != row.task_id
@@ -412,6 +464,21 @@ def guard_dispatch(
         or request.planner_profile_sha256 is not None
         or not settings.improvement_schedule_policy.planner_profile_sha256
         or settings.improvement_schedule_policy.planner_profile_pool
+    ):
+        raise denied()
+    _require_single_slot(session, row.task_id)
+    authorize_run(IdentityService(sessions), actor, "start_attempt", spec, session)
+    return request
+
+
+def guard_dispatch(
+    session, sessions, settings, row, actor, metadata, first_call, worker_id, lease_token
+):
+    """Only the original, live scheduled planning attempt can dispatch once."""
+    request = guard_execution(session, sessions, settings, row, actor, worker_id, lease_token)
+    if request is not None and (
+        not first_call
+        or row.request_count != 1
         or metadata
         != {
             "provider": request.provider_preference,
@@ -420,7 +487,6 @@ def guard_dispatch(
         }
     ):
         raise denied()
-    authorize_run(IdentityService(sessions), actor, "start_attempt", spec, session)
 
 
 def guard_lease(session, sessions, actor, task_id):
@@ -440,15 +506,5 @@ def guard_lease(session, sessions, actor, task_id):
         _, first = waiting(session, identity, policy)
         if first != task_id:
             raise denied()
-        busy = session.scalar(
-            select(TaskLeaseRow.task_id)
-            .join(
-                ImprovementRecordRow,
-                ImprovementRecordRow.payload["task_id"].as_string() == TaskLeaseRow.task_id,
-            )
-            .where(ImprovementRecordRow.kind == KIND)
-            .limit(1)
-        )
-        if busy:
-            raise denied()
+    _require_single_slot(session, task_id)
     preflight(session, identity, actor.settings, task_id)

@@ -625,7 +625,9 @@ def test_active_improvement_policy_requires_bounded_integer(value):
         ImprovementSchedulePolicy(maximum_active_tasks=value)
 
 
-@pytest.mark.parametrize("source", ["draft_capacity.py", "native_queue.py"])
+@pytest.mark.parametrize(
+    "source", ["draft_capacity.py", "native_queue.py", "autonomous_worker/repository.py"]
+)
 def test_draft_capacity_source_changes_invalidate_scheduling_policy(monkeypatch, source):
     from pathlib import Path
 
@@ -638,7 +640,11 @@ def test_draft_capacity_source_changes_invalidate_scheduling_policy(monkeypatch,
 
     def changed(path, *args, **kwargs):
         data = read_text(path, *args, **kwargs)
-        return data + "\n# different policy implementation" if path.name == source else data
+        return (
+            data + "\n# different policy implementation"
+            if path.as_posix().endswith("/" + source)
+            else data
+        )
 
     monkeypatch.setattr(Path, "read_text", changed)
     assert policy_digest(policy) != before
@@ -2818,8 +2824,9 @@ async def test_standing_local_schedule_is_internal_and_revocable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("before", ["created", "queued"])
 async def test_cancelled_local_admission_rechecks_grant_without_dispatch(
-    schedule_app, tmp_path, revoked
+    schedule_app, tmp_path, revoked, before, monkeypatch
 ):
     import httpx
 
@@ -2829,12 +2836,27 @@ async def test_cancelled_local_admission_rechecks_grant_without_dispatch(
 
     app, _, scheduler, provider, *_ = await standing_fixture(schedule_app, tmp_path)
     task_id = (await scheduler.tick(datetime.now(UTC))).task_id
-    await queue_scheduled_planning(app, scheduler)
-    run_id = RUN_PREFIX + task_id
     service = app.state.autonomous_worker_service
+    if before == "created":
+        from app.models.agent_runtime import QueueAgentRunCommand
+
+        handle = service.runtime.handle_authorized
+
+        def interrupt(command, *args, **kwargs):
+            if isinstance(command, QueueAgentRunCommand):
+                raise RuntimeError("interrupted before queue")
+            return handle(command, *args, **kwargs)
+
+        with monkeypatch.context() as crash:
+            crash.setattr(service.runtime, "handle_authorized", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted before queue"):
+                await queue_scheduled_planning(app, scheduler)
+    else:
+        await queue_scheduled_planning(app, scheduler)
+    run_id = RUN_PREFIX + task_id
     runtime = service.runtime.repository
     worker = service.task_leases.register_worker("local", "local", 60)
-    assert runtime.load_run(run_id).state == "queued"
+    assert runtime.load_run(run_id).state == before
     if revoked:
         with scheduler.sessions.begin() as db:
             row = db.get(AgentPermissionAssignmentRow, scheduler.policy.local_runtime_assignment_id)
@@ -2857,7 +2879,7 @@ async def test_cancelled_local_admission_rechecks_grant_without_dispatch(
                 context_access=service.context_access,
             )
             assert await restarted.run_once(worker.id) is None
-            assert runtime.load_run(run_id).state == ("queued" if revoked else "cancelled")
+            assert runtime.load_run(run_id).state == (before if revoked else "cancelled")
             if events is not None:
                 assert runtime.list_events(run_id) == events
             events = runtime.list_events(run_id)
@@ -2897,12 +2919,59 @@ async def test_expired_local_grant_yields_after_explicit_rotation_without_rebind
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "interruption", ["deny", "expired", "revoked", "cancel", "lost_lease", "rebound"]
-)
-async def test_local_schedule_rechecks_at_dispatch_write(
-    schedule_app, tmp_path, monkeypatch, interruption
+async def test_local_schedule_expiry_after_final_admission_reads_rolls_back(
+    schedule_app, tmp_path, monkeypatch
 ):
+    from sqlalchemy import select
+
+    from app.core.errors import DomainError
+    from app.db.models import AgentPermissionAssignmentRow, TaskRow
+    from app.identity import service as identity
+    from app.self_improvement.local_authority import KIND
+    from app.self_improvement.repository import ImprovementRecordRow
+    from app.self_improvement.schedule import ImprovementScheduler
+
+    _, _, scheduler, *_ = await standing_fixture(schedule_app, tmp_path)
+    future = datetime.now(UTC) + timedelta(minutes=10)
+    with scheduler.sessions.begin() as db:
+        grant = db.get(AgentPermissionAssignmentRow, scheduler.policy.local_runtime_assignment_id)
+        grant.expires_at = future
+        tasks = set(db.scalars(select(TaskRow.id)))
+    finalize = ImprovementScheduler._final_authorize
+    crossed = []
+
+    def expire_after_checks(*args, **kwargs):
+        finalize(*args, **kwargs)
+        crossed.append(True)
+        monkeypatch.setattr(identity, "now", lambda: future)
+
+    monkeypatch.setattr(ImprovementScheduler, "_final_authorize", expire_after_checks)
+    with pytest.raises(DomainError) as exc:
+        await scheduler.tick(datetime.now(UTC))
+    assert crossed and exc.value.code == "SCHEDULE_LOCAL_GRANT_REQUIRED"
+    assert not scheduler.backlog.backlog.entries()
+    with scheduler.sessions() as db:
+        assert set(db.scalars(select(TaskRow.id))) == tasks
+        assert (
+            db.scalar(select(ImprovementRecordRow.id).where(ImprovementRecordRow.kind == KIND))
+            is None
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "boundary,interruption",
+    [
+        (boundary, change)
+        for boundary in ("prepare", "record_call_started", "renew_lease", "persist_result")
+        for change in ("deny", "expired", "revoked", "cancel", "lost_lease", "rebound", "stop")
+    ]
+    + [("renew_lease", "live"), ("reclaim_uncommitted", "deny")],
+)
+async def test_local_schedule_rechecks_at_execution_write(
+    schedule_app, tmp_path, monkeypatch, boundary, interruption
+):
+    import asyncio
     from contextlib import contextmanager
 
     import httpx
@@ -2913,6 +2982,7 @@ async def test_local_schedule_rechecks_at_dispatch_write(
         AgentPermissionAssignmentRow,
         AuditEventRow,
         OutboxEventRow,
+        SystemStateRow,
         TaskLeaseRow,
     )
     from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
@@ -2924,15 +2994,28 @@ async def test_local_schedule_rechecks_at_dispatch_write(
     worker = app.state.task_leases.register_worker("dispatch", "dispatch", 60)
     service = app.state.autonomous_worker_service
     repository = service.executions
-    original = repository.record_call_started
-    write = repository._write
+    renewal = boundary == "renew_lease"
+    gate = app.state.task_leases if renewal else repository
+    original = getattr(gate, boundary)
+    write = gate._write
+    sent_request = asyncio.Event()
+    if renewal:
+        app.state.settings.autonomous_worker_heartbeat_interval_seconds = 1
+        heartbeat = service._lease_heartbeat
+
+        async def after_send(*args, **kwargs):
+            await sent_request.wait()
+            await heartbeat(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_lease_heartbeat", after_send)
+    attempted = asyncio.Event()
     calls = []
     intervened = []
 
     @contextmanager
     def competing_write():
         # Model the previous writer committing after the service's final
-        # provider check but before the dispatch transaction acquires its lock.
+        # live check but before the worker transaction acquires its lock.
         if not intervened:
             intervened.append(interruption)
             if interruption == "deny":
@@ -2945,13 +3028,16 @@ async def test_local_schedule_rechecks_at_dispatch_write(
                         AgentPermissionAssignmentRow, scheduler.policy.local_runtime_assignment_id
                     )
                     row.revoked_at = datetime.now(UTC)
+            elif interruption == "stop":
+                with scheduler.sessions.begin() as db:
+                    db.get(SystemStateRow, 1).emergency_stop = True
             elif interruption == "cancel":
                 app.state.task_leases.cancel_task(task_id)
             elif interruption == "rebound":
                 app.state.settings.improvement_schedule_json = scheduler.policy.model_copy(
                     update={"planner_profile_sha256": "e" * 64}
                 ).model_dump_json()
-            else:
+            elif interruption != "live":
                 with scheduler.sessions.begin() as db:
                     if interruption == "expired":
                         row = db.get(
@@ -2966,15 +3052,42 @@ async def test_local_schedule_rechecks_at_dispatch_write(
         with write() as db:
             yield db
 
-    def competing_dispatch(*args, **kwargs):
-        with monkeypatch.context() as race:
-            race.setattr(repository, "_write", competing_write)
-            return original(*args, **kwargs)
+    def competing_operation(*args, **kwargs):
+        try:
+            with monkeypatch.context() as race:
+                race.setattr(gate, "_write", competing_write)
+                return original(*args, **kwargs)
+        finally:
+            attempted.set()
 
-    monkeypatch.setattr(repository, "record_call_started", competing_dispatch)
+    respond = planner_fixture_transport(calls)
+
+    async def transport(request):
+        result = respond(request)
+        if renewal and request.method == "POST":
+            sent_request.set()
+            await asyncio.wait_for(attempted.wait(), timeout=15)
+        return result
+
+    interrupted = None
+    if boundary == "reclaim_uncommitted":
+
+        async def crash(**kwargs):
+            raise RuntimeError("prepared")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(service, "_call_and_validate", crash)
+            with pytest.raises(RuntimeError, match="prepared"):
+                await service.run_once(worker.id, task_id=task_id)
+        interrupted = repository.get_by_run(run_id)
+        with scheduler.sessions.begin() as db:
+            db.get(TaskLeaseRow, task_id).expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        assert app.state.task_leases.recover_expired_leases() == 1
+        worker = app.state.task_leases.register_worker("replacement", "replacement", 60)
+    monkeypatch.setattr(gate, boundary, competing_operation)
     async with httpx.AsyncClient(
         base_url="http://127.0.0.1:9",
-        transport=httpx.MockTransport(planner_fixture_transport(calls)),
+        transport=httpx.MockTransport(transport),
     ) as client:
         provider._client = client
         try:
@@ -2982,18 +3095,329 @@ async def test_local_schedule_rechecks_at_dispatch_write(
         except AutonomousWorkerError as exc:
             assert exc.code in {
                 "EXECUTION_AUTHORIZATION_REVOKED",
+                "EXECUTION_EMERGENCY_STOPPED",
                 "EXECUTION_LEASE_LOST",
                 "EXECUTION_CANCELLED",
                 "RUNTIME_EXECUTION_NOT_ELIGIBLE",
             }
         else:
-            assert result is None
+            if interruption == "live":
+                assert result.resultHash and result.stage == "human_review_required"
+            else:
+                assert result is None
     assert intervened == [interruption]
-    assert calls == []
-    assert repository.get_by_run(run_id).requestCount == 0
+    sent = boundary in {"renew_lease", "persist_result"}
+    row = repository.get_by_run(run_id)
+    if interrupted is not None:
+        assert row == interrupted
+    assert len(calls) == int(sent)
+    if boundary == "prepare":
+        assert row is None
+    else:
+        assert row.requestCount == int(sent)
+        assert (row.resultHash is not None) == (interruption == "live")
     with scheduler.sessions() as db:
         for cls in (AuditEventRow, OutboxEventRow):
-            assert db.scalar(select(cls.id).where(cls.event_type == "model.call.started")) is None
+            prepared = db.scalar(select(cls.id).where(cls.event_type == "model.request.prepared"))
+            assert (prepared is None) == (boundary == "prepare")
+            assert (
+                db.scalar(select(cls.id).where(cls.event_type == "model.execution.recovered"))
+                is None
+            )
+            for event in ("model.result.persisted", "task.lease.renewed"):
+                committed = db.scalar(select(cls.id).where(cls.event_type == event))
+                assert (committed is not None) == (interruption == "live")
+            started = db.scalar(select(cls.id).where(cls.event_type == "model.call.started"))
+            assert (started is not None) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "unavailable", "malformed"])
+async def test_local_schedule_records_one_failed_request_without_replay(
+    schedule_app, tmp_path, failure
+):
+    import httpx
+    from sqlalchemy import select
+
+    from app.db.models import AuditEventRow, OutboxEventRow, TaskLeaseRow
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, _, scheduler, provider, *_ = await standing_fixture(schedule_app, tmp_path)
+    task_id = (await scheduler.tick(datetime.now(UTC))).task_id
+    await queue_scheduled_planning(app, scheduler)
+    worker = app.state.task_leases.register_worker("unavailable", "unavailable", 60)
+    service = app.state.autonomous_worker_service
+    calls = []
+    respond = planner_fixture_transport(calls)
+
+    def transport(request):
+        reply = respond(request)
+        if request.method == "GET":
+            return reply
+        if failure == "timeout":
+            raise httpx.ReadTimeout("provider timeout", request=request)
+        return httpx.Response(503 if failure == "unavailable" else 200, json={})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9", transport=httpx.MockTransport(transport)
+    ) as client:
+        provider._client = client
+        result = await service.run_once(worker.id, task_id=task_id)
+        assert await service.run_once(worker.id, task_id=task_id) is None
+    assert result.stage == "human_review_required"
+    assert len(calls) == result.requestCount == 1
+    assert result.resultHash is None
+    with scheduler.sessions() as db:
+        assert scheduler.admission_capacity(db).work_slots_used == 0
+    assert (
+        result.failureCode
+        == {
+            "timeout": "model_execution_timeout",
+            "unavailable": "no_local_provider_available",
+            "malformed": "model_output_invalid",
+        }[failure]
+    )
+    assert app.state.task_leases.task_status(task_id) == "under_review"
+    assert (
+        app.state.agent_runtime_service.repository.load_run(RUN_PREFIX + task_id).state == "paused"
+    )
+    with scheduler.sessions() as db:
+        assert db.get(TaskLeaseRow, task_id) is None
+        for cls in (AuditEventRow, OutboxEventRow):
+            assert sorted(
+                db.scalars(select(cls.event_type).where(cls.event_type.like("model.call.%")))
+            ) == ["model.call.failed", "model.call.started"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "prepared",
+        "sent",
+        "persisted",
+        "saved",
+        "checkpointed",
+        "requesting",
+        "confirming",
+        "paused",
+    ],
+)
+async def test_local_schedule_restart_preserves_attempt_and_review_position(
+    schedule_app, tmp_path, monkeypatch, gap
+):
+    import asyncio
+
+    import httpx
+
+    from app.autonomous_worker.errors import AutonomousWorkerError
+    from app.db.models import TaskLeaseRow
+    from app.result_review.provisioning import configure_result_reviewer
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, _, scheduler, provider, *_ = await standing_fixture(schedule_app, tmp_path)
+    task_id = (await scheduler.tick(datetime.now(UTC))).task_id
+    await queue_scheduled_planning(app, scheduler)
+    run_id = RUN_PREFIX + task_id
+    service = app.state.autonomous_worker_service
+    runtime = service.runtime.repository
+    leases = service.task_leases
+    old = leases.register_worker("initial", "initial", 60)
+    new = leases.register_worker("new", "new", 60)
+    calls = []
+    respond = planner_fixture_transport(calls)
+    call = service._call_and_validate
+    save = service.executions.persist_result
+    took_over = asyncio.Event()
+    finish = asyncio.Event()
+    replacement = []
+
+    def expire():
+        with scheduler.sessions.begin() as db:
+            db.get(TaskLeaseRow, task_id).expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    async def prepared(**kwargs):
+        if kwargs["worker_id"] == old.id:
+            expire()
+            assert leases.recover_expired_leases() == 1
+            replacement.append(asyncio.create_task(service.run_once(new.id, task_id=task_id)))
+            await asyncio.wait_for(took_over.wait(), 20)
+        else:
+            took_over.set()
+            await asyncio.wait_for(finish.wait(), 20)
+        return await call(**kwargs)
+
+    def transport(request):
+        reply = respond(request)
+        if gap == "sent" and request.method == "POST":
+            expire()
+        return reply
+
+    def persisted(*args, **kwargs):
+        result = save(*args, **kwargs)
+        if gap == "persisted":
+            expire()
+        if gap == "saved":
+            raise RuntimeError("lost acknowledgement")
+        return result
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("lost acknowledgement")
+
+    handle = service._handle
+
+    def expire_at_pause(command, *args, **kwargs):
+        if (gap, command.__name__) in {
+            ("requesting", "RequestPauseCommand"),
+            ("confirming", "ConfirmPauseCommand"),
+        }:
+            expire()
+        return handle(command, *args, **kwargs)
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9", transport=httpx.MockTransport(transport)
+    ) as client:
+        provider._client = client
+        with monkeypatch.context() as fault:
+            if gap == "prepared":
+                fault.setattr(service, "_call_and_validate", prepared)
+            if gap == "checkpointed":
+                fault.setattr(service, "_pause_for_review", interrupted)
+            if gap == "paused":
+                fault.setattr(leases, "pause_for_review", interrupted)
+            fault.setattr(service, "_handle", expire_at_pause)
+            fault.setattr(service.executions, "persist_result", persisted)
+            try:
+                if gap in {"saved", "checkpointed", "paused"}:
+                    with pytest.raises(RuntimeError, match="lost acknowledgement"):
+                        await service.run_once(old.id, task_id=task_id)
+                    expire()
+                else:
+                    with pytest.raises(AutonomousWorkerError) as lost:
+                        await service.run_once(old.id, task_id=task_id)
+                    assert lost.value.code == "EXECUTION_LEASE_LOST"
+            finally:
+                finish.set()
+        before = service.executions.get_by_run(run_id)
+        assert runtime.load_run(run_id).state == {
+            "confirming": "pause_requested",
+            "paused": "paused",
+        }.get(gap, "running")
+        if replacement:
+            result = await replacement[0]
+        else:
+            assert leases.recover_expired_leases() == 1
+            result = await service.run_once(new.id, task_id=task_id)
+        assert await service.run_once(new.id, task_id=task_id) is None
+    assert len(calls) == result.requestCount == 1
+    assert result.executionId == before.executionId
+    assert result.runtimeAttemptId == before.runtimeAttemptId
+    assert leases.task_status(task_id) == "under_review"
+    assert runtime.load_run(run_id).state == "paused"
+    with scheduler.sessions() as db:
+        assert db.get(TaskLeaseRow, task_id) is None
+    reviewer = configure_result_reviewer(app.state.identity_service)
+    pending = app.state.result_review_service.pending(reviewer)
+    if gap == "sent":
+        assert pending == [] and result.resultHash is None
+        assert result.failureCode == "model_dispatch_outcome_unknown"
+    else:
+        (item,) = pending
+        assert item.execution.resultHash == result.resultHash
+        expected = f"checkpoint-{result.executionId[-32:]}-result-persisted"
+        assert item.checkpointId == expected
+        assert sum(cp.checkpoint_id == expected for cp in runtime.list_checkpoints(run_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_local_schedule_recovery_cannot_take_a_second_active_lease(
+    schedule_app, tmp_path, monkeypatch
+):
+    import httpx
+    from sqlalchemy import select
+
+    from app.db.models import AgentPermissionAssignmentRow, TaskLeaseRow
+    from app.models.identity import AssignPermissionRequest
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    configure_refill(schedule_app, maximum=1)
+    app, actor, scheduler, provider, permissions, _ = await standing_fixture(schedule_app, tmp_path)
+    leases = app.state.task_leases
+    service = app.state.autonomous_worker_service
+    runtime = app.state.agent_runtime_service.repository
+    now = datetime.now(UTC)
+    first = (await scheduler.tick(now)).task_id
+    await queue_scheduled_planning(app, scheduler)
+    assert runtime.load_run(RUN_PREFIX + first).state == "queued"
+
+    def deny(task_id):
+        return app.state.identity_service.assign_permission(
+            actor.actor_id,
+            AssignPermissionRequest(
+                permission_id=permissions["runtime.checkpoint"],
+                effect="deny",
+                resource_type="task",
+                resource_id=task_id,
+            ),
+        )
+
+    def lift(decision):
+        with scheduler.sessions.begin() as db:
+            db.get(AgentPermissionAssignmentRow, decision.id).revoked_at = datetime.now(UTC)
+
+    held = deny(first)
+    second = (
+        await scheduler.tick(now + timedelta(seconds=scheduler.policy.interval_seconds))
+    ).task_id
+    assert second and second != first
+    await queue_scheduled_planning(app, scheduler)
+    assert runtime.load_run(RUN_PREFIX + second).state == "queued"
+    interrupted = leases.register_worker("interrupted", "interrupted", 60)
+    active = leases.register_worker("active", "active", 60)
+    recovery = leases.register_worker("recovery", "recovery", 60)
+    calls = []
+
+    async def crash(**kwargs):
+        raise RuntimeError("before dispatch")
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9",
+        transport=httpx.MockTransport(planner_fixture_transport(calls)),
+    ) as client:
+        provider._client = client
+        with monkeypatch.context() as m:
+            m.setattr(service, "_call_and_validate", crash)
+            with pytest.raises(RuntimeError, match="before dispatch"):
+                await service.run_once(interrupted.id, task_id=second)
+        assert service.executions.get_by_run(RUN_PREFIX + second).stage == "prepared"
+        with scheduler.sessions.begin() as db:
+            db.get(TaskLeaseRow, second).expires_at = now - timedelta(seconds=1)
+        assert leases.recover_expired_leases() == 1
+        paused = deny(second)
+        with scheduler.sessions() as db:
+            assert scheduler.admission_capacity(db).work_slots_used == 0
+        lift(held)
+        original = service._call_and_validate
+
+        async def overlapping_workers(**kwargs):
+            if kwargs["execution"].taskId == first:
+                with scheduler.sessions() as db:
+                    assert scheduler.admission_capacity(db).work_slots_used == 1
+                lift(paused)
+                other = await service.run_once(recovery.id, task_id=second)
+                assert not calls and other is None
+                with scheduler.sessions() as db:
+                    assert list(db.scalars(select(TaskLeaseRow.task_id))) == [first]
+            return await original(**kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(service, "_call_and_validate", overlapping_workers)
+            result = await service.run_once(active.id, task_id=first)
+        assert result.resultHash and len(calls) == 1
+        recovered = await service.run_once(recovery.id, task_id=second)
+        assert recovered.resultHash and len(calls) == 2
+    with scheduler.sessions() as db:
+        assert not list(db.scalars(select(TaskLeaseRow.task_id)))
 
 
 @pytest.mark.asyncio
@@ -3096,7 +3520,7 @@ async def test_local_schedule_rechecks_at_lease_write(schedule_app, tmp_path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_access", ["legacy", "denied", "expired", "review"])
+@pytest.mark.parametrize("first_access", ["legacy", "denied", "expired", "review", "interrupted"])
 async def test_local_schedule_admits_an_independent_scope_without_rebinding_prior_work(
     schedule_app, tmp_path, first_access
 ):
@@ -3131,6 +3555,24 @@ async def test_local_schedule_admits_an_independent_scope_without_rebinding_prio
                 ),
             )
         else:
+            if first_access == "interrupted":
+                from app.db.models import TaskLeaseRow
+
+                await queue_scheduled_planning(app, scheduler)
+                leases = app.state.task_leases
+                worker = leases.register_worker("paused", "paused", 60)
+
+                async def crash(**kwargs):
+                    raise RuntimeError("before request")
+
+                with pytest.MonkeyPatch.context() as fault:
+                    service = app.state.autonomous_worker_service
+                    fault.setattr(service, "_call_and_validate", crash)
+                    with pytest.raises(RuntimeError, match="before request"):
+                        await service.run_once(worker.id, task_id=first.task_id)
+                with scheduler.sessions.begin() as db:
+                    db.get(TaskLeaseRow, first.task_id).expires_at = now - timedelta(seconds=1)
+                assert leases.recover_expired_leases() == 1
             if first_access == "review":
                 import httpx
 
@@ -3174,6 +3616,10 @@ async def test_local_schedule_admits_an_independent_scope_without_rebinding_prio
     status = app.state.repository.get_task_durable(first.task_id).status
     if first_access == "review":
         assert earlier.state == "paused" and status == "under_review"
+    elif first_access == "interrupted":
+        assert earlier.state == "running" and status == "retrying"
+        assert await service.run_once(worker.id, task_id=first.task_id) is None
+        assert service.executions.get_by_run(RUN_PREFIX + first.task_id).requestCount == 0
     else:
         assert earlier is None and status == "queued"
     assert runtime.load_run(RUN_PREFIX + second.task_id).state == "queued"

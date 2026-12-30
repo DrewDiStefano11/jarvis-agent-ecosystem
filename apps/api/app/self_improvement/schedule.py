@@ -51,6 +51,7 @@ POLICY_SOURCES = (
     "provider_configuration/standing.py",
     "models/improvement_schedule.py",
     "autonomous_worker/service.py",
+    "autonomous_worker/repository.py",
     "services/execution_budget.py",
     "self_improvement/service.py",
     "self_improvement/repository.py",

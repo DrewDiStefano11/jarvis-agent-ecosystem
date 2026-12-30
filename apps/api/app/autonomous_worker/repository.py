@@ -162,7 +162,26 @@ class ModelExecutionRepository:
     def iter_cancelled_before_dispatch_pages(
         self, task_id: str | None = None
     ) -> Iterator[list[AgentRunSnapshot]]:
+        from app.self_improvement.local_authority import KIND
+        from app.self_improvement.repository import ImprovementRecordRow
+        from app.self_improvement.scheduled_planning import RUN_PREFIX
+
+        # Create and queue are separate commits. Reconcile that gap only for a
+        # bound local admission, without taking over unrelated created runs.
         filters = (
+            or_(
+                AgentRuntimeRunRow.state == AgentRunState.QUEUED.value,
+                and_(
+                    AgentRuntimeRunRow.run_id == RUN_PREFIX + AgentRuntimeRunRow.task_id,
+                    AgentRuntimeRunRow.attempt_count == 0,
+                    exists().where(
+                        ImprovementRecordRow.kind == KIND,
+                        ImprovementRecordRow.payload["task_id"].as_string()
+                        == AgentRuntimeRunRow.task_id,
+                    ),
+                    ~exists().where(TaskLeaseRow.task_id == AgentRuntimeRunRow.task_id),
+                ),
+            ),
             AgentRuntimeRunRow.active_attempt_id.is_(None),
             exists().where(
                 TaskRow.id == AgentRuntimeRunRow.task_id,
@@ -172,7 +191,9 @@ class ModelExecutionRepository:
         )
         if task_id is not None:
             filters += (AgentRuntimeRunRow.task_id == task_id,)
-        yield from self._iter_runtime_recovery_pages({AgentRunState.QUEUED}, filters=filters)
+        yield from self._iter_runtime_recovery_pages(
+            {AgentRunState.CREATED, AgentRunState.QUEUED}, filters=filters
+        )
 
     def iter_pre_execution_pause_recovery_pages(
         self,
@@ -377,10 +398,11 @@ class ModelExecutionRepository:
         task_attempt_number: int,
         lease_token: str,
         execution_request_hash: str,
+        scheduled_actor=None,
     ) -> ModelExecutionResult:
         execution_id = self.execution_id(snapshot.specification.run_id, attempt_id)
-        now = datetime.now(UTC)
         with self._write() as session:
+            now = datetime.now(UTC)
             # The preparation row is the durable recovery marker.  Fence its
             # transaction just like result-stage transitions so a stale worker
             # cannot manufacture recovery state after lease loss or stop.
@@ -432,7 +454,24 @@ class ModelExecutionRepository:
                 {"requestHash": row.request_hash},
             )
             session.flush()
+            self._guard_preparation(session, row, scheduled_actor, worker_id, lease_token)
             return self._contract(row)
+
+    def _guard_preparation(self, session, row, actor, worker_id, lease_token, *, reclaiming=False):
+        from app.self_improvement.local_authority import guard_execution
+
+        guard_execution(
+            session,
+            self.sessions,
+            self.goal_settings,
+            row,
+            actor,
+            worker_id,
+            lease_token,
+            preparing=not reclaiming,
+            reclaiming=reclaiming,
+        )
+        self._require_task_fence(session, row.task_id, worker_id, lease_token, datetime.now(UTC))
 
     def get_by_run(self, run_id: str) -> ModelExecutionResult | None:
         with self.sessions() as session:
@@ -583,6 +622,15 @@ class ModelExecutionRepository:
             request_count=request_count,
         )
 
+    def guard_renewal(self, session, execution_id, actor, worker_id, lease_token):
+        from app.self_improvement.local_authority import guard_execution
+
+        row = self._require_row(session, execution_id)
+        self._require_fence(session, row, worker_id, lease_token, datetime.now(UTC))
+        guard_execution(
+            session, self.sessions, self.goal_settings, row, actor, worker_id, lease_token
+        )
+
     def persist_result(
         self,
         execution_id: str,
@@ -598,13 +646,19 @@ class ModelExecutionRepository:
         latency_ms: float,
         finish_reason: str | None,
         estimated_cost_usd: float | None,
+        scheduled_actor=None,
     ) -> ModelExecutionResult:
+        from app.self_improvement.local_authority import denied, guard_execution
+
         payload = result.model_dump(mode="json")
         result_hash = sha256(canonical_json(payload).encode()).hexdigest()
-        now = datetime.now(UTC)
         with self._write() as session:
             row = self._require_row(session, execution_id)
+            now = datetime.now(UTC)
             self._require_fence(session, row, worker_id, lease_token, now)
+            reserved = (
+                row.stage == ModelExecutionStage.RESPONSE_RECEIVED.value and row.request_count == 1
+            )
             if row.result_hash is not None:
                 if row.result_hash != result_hash:
                     raise AutonomousWorkerError("MODEL_RESULT_CONFLICT")
@@ -634,6 +688,26 @@ class ModelExecutionRepository:
                 },
             )
             session.flush()
+            # A successful provider observation is not authority to persist payload.
+            # On refusal, roll back the result and both of its event records.
+            request = guard_execution(
+                session,
+                self.sessions,
+                self.goal_settings,
+                row,
+                scheduled_actor,
+                worker_id,
+                lease_token,
+            )
+            if request is not None and (
+                not reserved
+                or row.request_count != 1
+                or (provider, model) != (request.provider_preference, request.model_name)
+            ):
+                raise denied()
+            self._require_task_fence(
+                session, row.task_id, worker_id, lease_token, datetime.now(UTC)
+            )
             return self._contract(row)
 
     def mark_finalization_pending(
@@ -859,28 +933,18 @@ class ModelExecutionRepository:
         worker_id: str,
         lease_token: str,
         task_attempt_number: int,
+        scheduled_actor=None,
     ) -> ModelExecutionResult:
-        now = datetime.now(UTC)
         with self._write() as session:
             row = self._require_row(session, execution_id)
+            now = datetime.now(UTC)
             if row.result_hash is not None or row.stage not in {
                 ModelExecutionStage.PREPARED.value,
                 ModelExecutionStage.CALL_STARTED.value,
                 ModelExecutionStage.RESPONSE_RECEIVED.value,
             }:
                 raise AutonomousWorkerError("MODEL_RESULT_CONFLICT")
-            state = session.get(SystemStateRow, 1)
-            if state is not None and state.emergency_stop:
-                raise AutonomousWorkerError("EXECUTION_EMERGENCY_STOPPED", status_code=423)
-            lease = session.get(TaskLeaseRow, row.task_id)
-            if (
-                lease is None
-                or lease.worker_id != worker_id
-                or lease.lease_token != lease_token
-                or lease.expires_at.replace(tzinfo=UTC) <= now
-            ):
-                raise AutonomousWorkerError("EXECUTION_LEASE_LOST")
-            self._require_target_active(session, row.target_agent_id)
+            self._require_fence(session, row, worker_id, lease_token, now)
             row.worker_id = worker_id
             row.task_attempt_number = task_attempt_number
             row.lease_token_fingerprint = sha256(lease_token.encode()).hexdigest()
@@ -893,6 +957,9 @@ class ModelExecutionRepository:
                 {"previousCallMayHaveCompleted": True},
             )
             session.flush()
+            self._guard_preparation(
+                session, row, scheduled_actor, worker_id, lease_token, reclaiming=True
+            )
             return self._contract(row)
 
     def status(
@@ -1172,7 +1239,9 @@ class ModelExecutionRepository:
                 {"requestCount": row.request_count, **(metadata or {})},
             )
             session.flush()
-            if stage == ModelExecutionStage.CALL_STARTED:
+            # Failure records describe the previous request. They do not
+            # reserve a new call or change the durable request count.
+            if stage == ModelExecutionStage.CALL_STARTED and event_type != "model.call.failed":
                 from app.self_improvement.local_authority import guard_dispatch
 
                 # Validate inside the writer, after all waits and event writes.
@@ -1188,9 +1257,9 @@ class ModelExecutionRepository:
                     worker_id,
                     lease_token,
                 )
-                self._require_task_fence(
-                    session, row.task_id, worker_id, lease_token, datetime.now(UTC)
-                )
+            self._require_task_fence(
+                session, row.task_id, worker_id, lease_token, datetime.now(UTC)
+            )
             return self._contract(row)
 
     @staticmethod
