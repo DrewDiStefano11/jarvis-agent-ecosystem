@@ -41,20 +41,24 @@ from app.validation_runner.activation_preflight import evaluate_activation_prefl
 
 
 def _load_bounded_json(path: Path) -> dict:
-    raw = path.read_bytes()
+    with path.open("rb") as stream:
+        raw = stream.read(16385)
     if len(raw) > 16384:
         raise ValueError("configuration exceeds bound")
-    return json.loads(raw.decode("utf-8"))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError("configuration must be a JSON object")
+    return data
 
 
 def _load_binding(path: Path) -> HyperVBinding:
     data = _load_bounded_json(path)
-    if isinstance(data, dict) and isinstance(data.get("binding"), dict):
+    if isinstance(data.get("binding"), dict):
         data = data["binding"]
     return HyperVBinding.model_validate(data)
 
 
-def _read_only_vm_probe(config_path: Path):
+def _read_only_vm_probe(config: dict, binding: HyperVBinding):
     """Build an inspect-only VM probe from the protected acceptance config.
 
     The config shape matches the existing read-only acceptance fixture:
@@ -64,9 +68,6 @@ def _read_only_vm_probe(config_path: Path):
     """
     from app.validation_runner.hyper_v import NativeHyperVAdapter, NativeHyperVTransport
 
-    config = _load_bounded_json(config_path)
-    binding = HyperVBinding.model_validate(config["binding"])
-
     def read_only(current, operation):
         if current != binding or operation != "inspect":
             raise DomainError(
@@ -75,7 +76,7 @@ def _read_only_vm_probe(config_path: Path):
 
     transport = NativeHyperVTransport(**config["transport"], authority_check=read_only)
     adapter = NativeHyperVAdapter(transport, authority_check=read_only)
-    return binding, lambda: adapter.inspect(binding)
+    return lambda: adapter.inspect(binding)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -108,11 +109,18 @@ def main(argv: list[str] | None = None) -> int:
     binding = None
     binding_error = ""
     try:
-        if args.readonly_acceptance_config is not None:
-            binding, vm_inspect = _read_only_vm_probe(args.readonly_acceptance_config)
-        elif args.binding_json is not None:
+        if args.binding_json is not None:
             binding = _load_binding(args.binding_json)
-        else:
+        if args.readonly_acceptance_config is not None:
+            inspect_config = _load_bounded_json(args.readonly_acceptance_config)
+            inspect_binding = HyperVBinding.model_validate(inspect_config["binding"])
+            if binding is not None and inspect_binding != binding:
+                binding_error = "binding_source_mismatch"
+                binding = None
+            else:
+                binding = inspect_binding
+                vm_inspect = _read_only_vm_probe(inspect_config, binding)
+        if binding is None and not binding_error:
             binding_error = "binding_source_missing"
     except (OSError, ValueError, KeyError, TypeError, DomainError):
         binding_error = "binding_source_invalid"
