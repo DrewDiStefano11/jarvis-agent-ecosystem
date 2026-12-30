@@ -52,6 +52,13 @@ class RuntimeActorContext:
 
 
 @dataclass(frozen=True)
+class ScheduledPlanningActor(RuntimeActorContext):
+    """Only constructed by the internal scheduler and planning worker."""
+
+    settings: object = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
 class ScopedRuntimeEvidenceActor(RuntimeActorContext):
     """Internal evidence reader whose protected caller checks authority on each use."""
 
@@ -145,6 +152,13 @@ class IdentityRuntimeAuthorizer(RuntimeAuthorizer):
         target = specification or (snapshot.specification if snapshot is not None else None)
         if target is None:
             raise RuntimePermissionDeniedError(metadata={"operation": operation})
+        if isinstance(actor, ScheduledPlanningActor):
+            from app.self_improvement.scheduled_planning import is_scheduled_planning
+
+            if is_scheduled_planning(target.run_id):
+                from app.self_improvement.local_authority import authorize_run
+
+                return authorize_run(self.identity, actor, operation, target, session)
         if isinstance(actor, ScopedRuntimeEvidenceActor) and operation == "read":
             if snapshot is None or snapshot.specification.run_id != actor.run_id:
                 raise RuntimePermissionDeniedError(metadata={"operation": operation})

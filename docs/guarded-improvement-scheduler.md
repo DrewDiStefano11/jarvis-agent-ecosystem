@@ -134,3 +134,37 @@ draft delivery settles the original finding for admission purposes. The
 scheduler can use the freed slot for other work and reconsider the same scope
 when materially new evidence appears. Delivery review records the disposition
 of the draft and carries no merge or experiment validation authority.
+
+## Opt-in local planning assignment
+
+The optional local_runtime_assignment_id pins a **single native direct assignment**
+in the installed schedule. Absence retains task-by-task authorization. This option
+only accepts one planner_profile_sha256, local_only at execution, an interval of
+at least 3600 seconds, maximum_active_tasks 1 and maximum_admissions_per_cycle 1.
+A grant covers up to 30 days. One task permits one local planning request, at most
+1536 output tokens, 300 seconds and no repair, tool, filesystem or publication.
+Operator review remains mandatory. Goal consents and scheduled source work are
+separate. This setting never replenishes a goal budget.
+
+After reviewed installation, use owner-only identity administration to create
+permission schedule.local_planning with resource_type administrative_function
+and action local_planning. Use the existing worker and verify all nine enabled
+runtime definitions, analyze_improvement on improvement_schedule and
+select_improvement on improvement_backlog. Assign the new permission directly
+to that worker with effect allow, resource_type administrative_function, resource_id
+equal to the approved local planner profile SHA-256 and an explicit UTC expiry.
+Pin the returned assignment ID in the schedule, refresh configuration and safety
+fingerprints and restart both processes. Broad grants, role grants and settings
+alone cannot activate this route. No public runtime command receives the internal
+actor. Audit the identity assignment, local_admission input binding, schedule_plan
+binding and runtime authorization metadata together.
+
+Use an exact deny on the same resource for immediate revocation or suspend the
+worker. Emergency stop remains available. A running provider call cannot be
+unsent. Recheck leases and use native recovery for interrupted work. Expiration
+blocks new admissions until explicit renewal. A new assignment changes the policy
+digest and never adopts old tasks. Unstarted unleased denied work, expired former
+assignments for that worker and paused validated plans awaiting review can yield
+up to eight slots in total while retaining semantic scope and history. At the
+bound, review or cancel held tasks before accepting more. Existing legacy
+admissions still need disposition under their original release before upgrading.

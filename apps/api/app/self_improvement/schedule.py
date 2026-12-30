@@ -42,6 +42,10 @@ COMMAND = "improvement.schedule"
 # Changes to capture, analysis, authority or native admission invalidate policy identity.
 POLICY_SOURCES = (
     "self_improvement/schedule.py",
+    "self_improvement/local_authority.py",
+    "repositories/task_leases.py",
+    "agent_runtime/authorization.py",
+    "agent_runtime/service.py",
     "self_improvement/scheduled_planning.py",
     "model_qualification/scheduled_routing.py",
     "provider_configuration/standing.py",
@@ -146,6 +150,12 @@ class ImprovementScheduler:
             raise DomainError("IMPROVEMENT_SCHEDULE_CHANGED", "Scheduled policy changed.", 409)
         return policy
 
+    def _record_admission(self, session, task):
+        if self.policy.local_runtime_assignment_id:
+            from app.self_improvement.local_authority import record_admission
+
+            record_admission(session, self.identity, self.policy, task)
+
     def _final_authorize(self, session, expected, claim):
         # Recheck live authority after bounded reads under the same writer
         # lock. Do not count this transaction's own admission a second time.
@@ -232,6 +242,10 @@ class ImprovementScheduler:
         else:
             count, _ = self.backlog.backlog.active_scopes_in_session(session)
             pending = None
+        if self.policy.local_runtime_assignment_id:
+            from app.self_improvement.local_authority import parked
+
+            count -= parked(session, self.identity, self.policy)
         blocker = None
         if pending is not None and pending >= draft_limit:
             blocker = "draft_limit"
@@ -385,6 +399,7 @@ class ImprovementScheduler:
                         SimpleNamespace(actor_id=self.policy.actor_id),
                         SelectImprovementRequest(baseline_ids=(analysis.baseline.id,)),
                         capture.id,
+                        on_admission=self._record_admission,
                         additional_authorize=lambda session: scheduler.authorize(
                             session, expected, claim=fence, admission=True
                         ),

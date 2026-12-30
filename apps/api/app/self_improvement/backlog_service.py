@@ -37,7 +37,14 @@ class ImprovementBacklogService:
             )
 
     async def select(
-        self, actor, request, idempotency_key, *, additional_authorize=None, final_authorize=None
+        self,
+        actor,
+        request,
+        idempotency_key,
+        *,
+        additional_authorize=None,
+        final_authorize=None,
+        on_admission=None,
     ):
         self.authorize(actor)
         self.backlog.assert_supported()
@@ -138,9 +145,11 @@ class ImprovementBacklogService:
                     blocked_proposals=blocked,
                 )
 
-                def admit(session, selected=entry):
+                def admit(session, selected=entry, selected_task=task):
                     current_authority(session)
                     self.backlog.admit_in_session(session, selected)
+                    if on_admission is not None:
+                        on_admission(session, selected_task)
                     # Scope validation traverses retained histories. Expiry
                     # here rolls back the admission and task in one write.
                     if final_authorize is not None:

@@ -159,14 +159,30 @@ def _candidates(expected):
 def _planning_tasks(scheduler, expected, limit):
     with scheduler.sessions() as session:
         scheduler.authorize(session, expected)
-        rows = session.scalars(
-            _candidates(expected).order_by(TaskRow.created_at, TaskRow.id).limit(limit)
-        )
+        query = _candidates(expected)
+        if scheduler.policy.local_runtime_assignment_id:
+            from app.self_improvement.local_authority import waiting
+
+            try:
+                _, first = waiting(session, scheduler.identity, scheduler.policy)
+            except RuntimePermissionDeniedError as exc:
+                raise _denied() from exc
+            query = query.where(TaskRow.id == first)
+        rows = session.scalars(query.order_by(TaskRow.created_at, TaskRow.id).limit(limit))
         return [(row.id, row.payload) for row in rows.unique()]
 
 
 def _preflight(runtime, actor, task_id):
+    from app.agent_runtime.authorization import ScheduledPlanningActor
+
     current = runtime.repository.load_run(RUN_PREFIX + task_id)
+    if isinstance(actor, ScheduledPlanningActor):
+        from app.self_improvement.local_authority import preflight
+
+        identity = runtime.authorizer.identity
+        with identity.sessions() as session:
+            preflight(session, identity, actor.settings, task_id)
+        return current
     if current is None:
         # Do not query a model catalog or assemble a context for tasks
         # lacking creation or queue rights. Command and commit checks remain.
@@ -197,7 +213,9 @@ async def queue_scheduled_planning(app, scheduler):
     if not tasks:
         return
     runtime = app.state.agent_runtime_service
-    actor = runtime.authenticate_actor(policy.actor_id)
+    from app.self_improvement.local_authority import internal_actor
+
+    actor = internal_actor(runtime.authenticate_actor(policy.actor_id), settings)
     logger = logging.getLogger(__name__)
     for task_id, payload in tasks:
         try:

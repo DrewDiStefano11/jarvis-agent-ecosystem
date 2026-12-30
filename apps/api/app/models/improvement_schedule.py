@@ -27,6 +27,9 @@ class ImprovementSchedulePolicy(Contract):
     safety_fingerprint: Digest | None = None
     auto_admit: bool = False
     queue_planning: bool = False
+    local_runtime_assignment_id: str | None = Field(
+        default=None, pattern=r"^aperm-[a-zA-Z0-9_-]{1,74}$"
+    )
     planner_profile_sha256: Digest | None = None
     planner_profile_pool: tuple[Digest, ...] = Field(default=(), max_length=4)
     remote_planner_provider: Identifier | None = None
@@ -40,6 +43,8 @@ class ImprovementSchedulePolicy(Contract):
     @model_serializer(mode="wrap")
     def preserve_existing_policy_identity(self, handler):
         data = handler(self)
+        if self.local_runtime_assignment_id is None:
+            data.pop("local_runtime_assignment_id", None)
         if self.maximum_review_pending_drafts == 0:
             data.pop("maximum_review_pending_drafts", None)
         if self.remote_planner_provider is None:
@@ -71,6 +76,15 @@ class ImprovementSchedulePolicy(Contract):
             raise ValueError("Planner profile pool pins must be distinct")
         if self.queue_planning and not (self.enabled and self.auto_admit):
             raise ValueError("Scheduled planning requires enabled automatic admission")
+        if self.local_runtime_assignment_id and not (
+            self.queue_planning
+            and self.planner_profile_sha256
+            and self.interval_seconds >= 3600
+            and self.maximum_active_tasks == self.maximum_admissions_per_cycle == 1
+        ):
+            raise ValueError(
+                "Standing local planning requires one pinned planner and one hourly slot"
+            )
         if self.enabled and (
             self.actor_id == "unconfigured"
             or self.actor_id != self.actor_id.strip()

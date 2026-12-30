@@ -197,6 +197,9 @@ class AutonomousWorkerService:
                 tool_result = await self.tool_executor.run_once(worker_id, actor)
                 if tool_result is not None:
                     return tool_result
+            from app.self_improvement.local_authority import internal_actor
+
+            actor = internal_actor(actor, self.settings)
             if self._recover_pre_execution_pause(worker_id, actor, task_id):
                 return None
             recovered = await self._recover_finalization(worker_id, actor, task_id)
@@ -502,7 +505,8 @@ class AutonomousWorkerService:
                 request = snapshot.specification.autonomous_execution
                 if request is None:
                     continue
-                acquired = self.task_leases.acquire_task(
+                acquired = self._acquire_planning_lease(
+                    actor,
                     worker_id,
                     min(
                         self.settings.autonomous_worker_lease_seconds,
@@ -581,7 +585,8 @@ class AutonomousWorkerService:
                     # An unusable review lineage fails closed for this candidate
                     # only; later valid candidates still progress.
                     continue
-                acquired = self.task_leases.acquire_task(
+                acquired = self._acquire_planning_lease(
+                    actor,
                     worker_id,
                     min(
                         self.settings.autonomous_worker_lease_seconds,
@@ -611,7 +616,8 @@ class AutonomousWorkerService:
                 request = snapshot.specification.autonomous_execution
                 if request is None:
                     continue
-                acquired = self.task_leases.acquire_task(
+                acquired = self._acquire_planning_lease(
+                    actor,
                     worker_id,
                     min(
                         self.settings.autonomous_worker_lease_seconds,
@@ -665,7 +671,8 @@ class AutonomousWorkerService:
         request = snapshot.specification.autonomous_execution
         if request is None:
             return None
-        acquired = self.task_leases.acquire_task(
+        acquired = self._acquire_planning_lease(
+            actor,
             worker_id,
             min(
                 self.settings.autonomous_worker_lease_seconds,
@@ -1274,6 +1281,21 @@ class AutonomousWorkerService:
                 self.settings.autonomous_worker_lease_seconds,
             )
 
+    def _acquire_planning_lease(self, actor, worker_id, seconds, task_id):
+        from app.agent_runtime.authorization import ScheduledPlanningActor
+
+        if isinstance(actor, ScheduledPlanningActor) and task_id.startswith("task-improve-"):
+            try:
+                return self.task_leases.acquire_task(
+                    worker_id,
+                    seconds,
+                    task_id,
+                    scheduled_actor=actor,
+                )
+            except RuntimePermissionDeniedError:
+                return None
+        return self.task_leases.acquire_task(worker_id, seconds, task_id)
+
     def _require_scheduled_planning(self, snapshot):
         if is_scheduled_planning(snapshot.specification.run_id):
             with self.executions.sessions() as session:
@@ -1710,7 +1732,8 @@ class AutonomousWorkerService:
             # revision loop; exhaustion of either terminates it deterministically.
             exhausted = current.attempt_count >= specification.maximum_permitted_attempts
             if lease_token is None:
-                acquired = self.task_leases.acquire_task(
+                acquired = self._acquire_planning_lease(
+                    actor,
                     worker_id,
                     self.settings.autonomous_worker_lease_seconds,
                     execution.taskId,
@@ -2092,7 +2115,8 @@ class AutonomousWorkerService:
         if request is None:
             return False
         self._authorize_recovery_action(current, actor, "confirm_pause")
-        acquired = self.task_leases.acquire_task(
+        acquired = self._acquire_planning_lease(
+            actor,
             worker_id,
             min(
                 self.settings.autonomous_worker_lease_seconds,
@@ -2300,7 +2324,8 @@ class AutonomousWorkerService:
                 )
         elif task_state is not None and task_state[0] == "completed":
             return self._finalize_committed_task(snapshot, actor, execution)
-        acquired = self.task_leases.acquire_task(
+        acquired = self._acquire_planning_lease(
+            actor,
             worker_id,
             self.settings.autonomous_worker_lease_seconds,
             execution.taskId,

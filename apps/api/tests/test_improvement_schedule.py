@@ -2693,3 +2693,155 @@ async def test_schedule_expiry_in_final_refill_validation(schedule_app, monkeypa
     recovered = await scheduler.tick(now)
     assert recovered.task_id and recovered.task_id != first.task_id
     assert len(scheduler.backlog.backlog.entries()) == 2
+
+
+async def standing_fixture(schedule_app, tmp_path):
+    from app.agent_runtime.authorization import RUNTIME_PERMISSION_KEYS
+    from app.models.identity import AssignPermissionRequest, CreatePermissionRequest
+    from app.self_improvement.local_authority import PERMISSION
+
+    app, actor, scheduler, policy, *_ = schedule_app
+    identity = app.state.identity_service
+    provider, path, data = await prepare_planner_fixture(app, scheduler, policy, actor, tmp_path)
+    path.write_bytes(data)
+    definitions = {}
+    for key in sorted(set(RUNTIME_PERMISSION_KEYS.values()) | {PERMISSION}):
+        definitions[key] = identity.create_definition(
+            "permission",
+            CreatePermissionRequest(
+                stable_key=key,
+                display_name=key,
+                resource_type="administrative_function" if key == PERMISSION else "task",
+                action=key.split(".")[1],
+            ),
+        ).id
+    grant = AssignPermissionRequest(
+        permission_id=definitions[PERMISSION],
+        effect="allow",
+        resource_type="administrative_function",
+        resource_id=scheduler.policy.planner_profile_sha256,
+        expires_at=datetime.now(UTC) + timedelta(days=7),
+    )
+    row = identity.assign_permission(actor.actor_id, grant)
+    scheduler.policy = scheduler.policy.model_copy(
+        update={"maximum_admissions_per_cycle": 1, "local_runtime_assignment_id": row.id}
+    )
+    app.state.settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    return app, actor, scheduler, provider, definitions, grant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["run", "deny", "suspend", "edit", "hosted", "wrong_pin"])
+async def test_standing_local_schedule_is_internal_and_revocable(schedule_app, tmp_path, change):
+    import httpx
+
+    from app.agent_runtime.errors import RuntimePermissionDeniedError
+    from app.db.models import TaskRow
+    from app.models.identity import AssignPermissionRequest
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, actor, scheduler, provider, definitions, grant = await standing_fixture(
+        schedule_app, tmp_path
+    )
+    runtime = app.state.agent_runtime_service
+    identity = app.state.identity_service
+    selected = await scheduler.tick(datetime.now(UTC))
+    task_id = selected.task_id
+    await queue_scheduled_planning(app, scheduler)
+    run_id = RUN_PREFIX + task_id
+    assert runtime.repository.load_run(run_id).state == "queued"
+    with pytest.raises(RuntimePermissionDeniedError):
+        runtime.read_run_authorized(run_id, actor)
+    worker = app.state.task_leases.register_worker("local", "local", 60)
+    assert app.state.task_leases.acquire_task(worker.id, task_id=task_id) is None
+    if change == "deny":
+        identity.assign_permission(
+            actor.actor_id,
+            AssignPermissionRequest(
+                permission_id=definitions["runtime.checkpoint"],
+                effect="deny",
+                resource_type="task",
+                resource_id=task_id,
+            ),
+        )
+        with scheduler.sessions() as db:
+            assert scheduler.admission_capacity(db).work_slots_used == 0
+    if change == "suspend":
+        identity.assign_permission(actor.actor_id, grant.model_copy(update={"effect": "deny"}))
+    if change == "edit":
+        with scheduler.sessions.begin() as db:
+            task = db.get(TaskRow, task_id)
+            task.payload = task.payload | {"request": "edited"}
+    if change == "hosted":
+        app.state.settings.model_execution_mode = "free_only"
+    if change == "wrong_pin":
+        app.state.settings.improvement_schedule_json = scheduler.policy.model_copy(
+            update={"planner_profile_sha256": "e" * 64}
+        ).model_dump_json()
+    calls = []
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:9",
+        transport=httpx.MockTransport(planner_fixture_transport(calls)),
+    ) as client:
+        provider._client = client
+        result = await app.state.autonomous_worker_service.run_once(worker.id, task_id=task_id)
+    if change == "run":
+        assert len(calls) == 1 and result.stage == "human_review_required"
+        with scheduler.sessions() as db:
+            assert scheduler.admission_capacity(db).work_slots_used == 0
+    else:
+        assert not calls and result is None
+        assert runtime.repository.load_run(run_id).state == "queued"
+
+
+@pytest.mark.asyncio
+async def test_expired_local_grant_yields_after_explicit_rotation_without_rebinding(
+    schedule_app, tmp_path, monkeypatch
+):
+    from app.db.models import AgentPermissionAssignmentRow
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, actor, scheduler, _, _, grant = await standing_fixture(schedule_app, tmp_path)
+    selected = await scheduler.tick(datetime.now(UTC))
+    with scheduler.sessions.begin() as db:
+        row = db.get(AgentPermissionAssignmentRow, scheduler.policy.local_runtime_assignment_id)
+        row.starts_at = datetime.now(UTC) - timedelta(days=2)
+        row.expires_at = datetime.now(UTC) - timedelta(days=1)
+    await queue_scheduled_planning(app, scheduler)
+    assert (
+        app.state.agent_runtime_service.repository.load_run(RUN_PREFIX + selected.task_id) is None
+    )
+    new = app.state.identity_service.assign_permission(actor.actor_id, grant)
+    scheduler.policy = scheduler.policy.model_copy(update={"local_runtime_assignment_id": new.id})
+    app.state.settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    with scheduler.sessions() as db:
+        assert scheduler.admission_capacity(db).work_slots_used == 0
+    await queue_scheduled_planning(app, scheduler)
+    assert (
+        app.state.agent_runtime_service.repository.load_run(RUN_PREFIX + selected.task_id) is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_schedule_rechecks_at_lease_write(schedule_app, tmp_path, monkeypatch):
+    from app.self_improvement.scheduled_planning import queue_scheduled_planning
+
+    app, actor, scheduler, _, _, grant = await standing_fixture(schedule_app, tmp_path)
+    task_id = (await scheduler.tick(datetime.now(UTC))).task_id
+    await queue_scheduled_planning(app, scheduler)
+    leases = app.state.task_leases
+    original = leases.acquire_task
+    called = []
+
+    def revoke(*args, **kwargs):
+        called.append(1)
+        app.state.identity_service.assign_permission(
+            actor.actor_id, grant.model_copy(update={"effect": "deny"})
+        )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(leases, "acquire_task", revoke)
+    worker = leases.register_worker("revoke", "revoke", 60)
+    assert await app.state.autonomous_worker_service.run_once(worker.id, task_id=task_id) is None
+    assert called == [1]
+    assert app.state.repository.get_task_durable(task_id).status == "queued"

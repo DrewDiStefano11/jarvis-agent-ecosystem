@@ -1,0 +1,326 @@
+"""Internal standing authority for controller-created, local, text-only schedule runs."""
+
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+
+from app.agent_runtime.authorization import (
+    RUNTIME_PERMISSION_KEYS,
+    RuntimeAuthorizationContext,
+    ScheduledPlanningActor,
+)
+from app.agent_runtime.errors import RuntimePermissionDeniedError
+from app.core.errors import DomainError
+from app.db.models import (
+    AgentPermissionAssignmentRow,
+    AgentRuntimeRunRow,
+    ModelExecutionRow,
+    SystemStateRow,
+    TaskLeaseRow,
+    TaskRow,
+)
+from app.goal_planning.guards import task_input_hash, utc
+from app.models.domain import Task
+from app.self_improvement.engine import digest
+from app.self_improvement.repository import ImprovementRecordRow
+from app.self_improvement.schedule import policy_digest
+
+PERMISSION = "schedule.local_planning"
+KIND = "local_admission"
+MAX_PARKED = 8
+KEYS = frozenset(RUNTIME_PERMISSION_KEYS.values())
+
+
+def internal_actor(actor, settings):
+    if settings.improvement_schedule_policy.local_runtime_assignment_id:
+        return ScheduledPlanningActor(actor.actor_id, actor.stable_key, settings)
+    return actor
+
+
+def denied(reason="local_planning_not_authorized", key=PERMISSION):
+    return RuntimePermissionDeniedError(metadata={"permissionKey": key, "reasonCode": reason})
+
+
+def grant(session, identity, policy):
+    assignment = session.get(AgentPermissionAssignmentRow, policy.local_runtime_assignment_id)
+    decision = identity.check_permission_resource_access(
+        policy.actor_id,
+        PERMISSION,
+        "administrative_function",
+        policy.planner_profile_sha256,
+        session=session,
+    )
+    if (
+        not decision.allowed
+        or assignment is None
+        or "direct:" + assignment.id not in decision.matched_grants
+        or assignment.resource_type != "administrative_function"
+        or assignment.resource_id != policy.planner_profile_sha256
+        or not assignment.expires_at
+        or utc(assignment.expires_at) - utc(assignment.starts_at) > timedelta(days=30)
+        or not identity.check_resource_access(
+            policy.actor_id,
+            "administrative_function",
+            "improvement_backlog",
+            "select_improvement",
+            session=session,
+        ).allowed
+        or not identity.check_resource_access(
+            policy.actor_id,
+            "administrative_function",
+            "improvement_schedule",
+            "analyze_improvement",
+            session=session,
+        ).allowed
+    ):
+        raise denied()
+    return decision
+
+
+def record_admission(session, identity, policy, task):
+    try:
+        grant(session, identity, policy)
+    except RuntimePermissionDeniedError as exc:
+        raise DomainError(
+            "SCHEDULE_LOCAL_GRANT_REQUIRED", "Local planning grant unavailable.", 403
+        ) from exc
+    session.add(
+        ImprovementRecordRow(
+            id=digest([KIND, task.id]),
+            kind=KIND,
+            baseline_id=policy_digest(policy),
+            created_at=datetime.now(UTC),
+            payload={
+                "task_id": task.id,
+                "input": task_input_hash(task),
+                "assignment": policy.local_runtime_assignment_id,
+            },
+        )
+    )
+
+
+def check_task(session, identity, policy, task_id):
+    # Only absence of a grant is filled by the exact schedule decision. Unknown,
+    # disabled, denied and failed native permissions all remain fail-closed.
+    for key in sorted(KEYS):
+        decision = identity.check_permission_resource_access(
+            policy.actor_id, key, "task", task_id, session=session
+        )
+        if not decision.allowed and decision.reason_code != "no_applicable_grant":
+            raise denied(decision.reason_code, key)
+
+
+def waiting(session, identity, policy, *, include_expired=False):
+    """Reserve semantic scopes. Yield only unstarted, unleased, denied admissions."""
+    from app.self_improvement.scheduled_planning import RUN_PREFIX
+
+    expected = policy_digest(policy)
+    rows = session.execute(
+        select(
+            TaskRow.id,
+            AgentRuntimeRunRow.state,
+            AgentRuntimeRunRow.run_id,
+            ImprovementRecordRow.baseline_id,
+            ImprovementRecordRow.payload,
+        )
+        .join(
+            ImprovementRecordRow, ImprovementRecordRow.payload["task_id"].as_string() == TaskRow.id
+        )
+        .outerjoin(AgentRuntimeRunRow, AgentRuntimeRunRow.task_id == TaskRow.id)
+        .where(
+            ImprovementRecordRow.kind == KIND,
+            ImprovementRecordRow.baseline_id == expected
+            if not include_expired
+            else ImprovementRecordRow.kind == KIND,
+            TaskRow.status.in_(("queued", "retrying")),
+            ~select(AgentRuntimeRunRow.run_id)
+            .where(
+                AgentRuntimeRunRow.task_id == TaskRow.id,
+                AgentRuntimeRunRow.run_id != RUN_PREFIX + TaskRow.id,
+            )
+            .correlate(TaskRow)
+            .exists(),
+            ~select(TaskLeaseRow.task_id).where(TaskLeaseRow.task_id == TaskRow.id).exists(),
+        )
+        .order_by(TaskRow.created_at, TaskRow.id)
+        .limit(MAX_PARKED + 2)
+    ).all()
+    eligible, held = [], 0
+    seen = set()
+    for task_id, state, run_id, baseline, receipt in rows:
+        if task_id in seen or (run_id is not None and run_id != RUN_PREFIX + task_id):
+            continue
+        seen.add(task_id)
+        if state is not None:
+            run = session.get(AgentRuntimeRunRow, RUN_PREFIX + task_id)
+            if (
+                not run
+                or run.state != state
+                or state not in ("created", "queued")
+                or run.attempt_count
+            ):
+                continue
+        if baseline != expected:
+            # Retain old work for explicit disposition. Never rebind to a new grant.
+            previous = session.get(AgentPermissionAssignmentRow, receipt["assignment"])
+            if (
+                previous
+                and previous.agent_id == policy.actor_id
+                and (
+                    previous.revoked_at
+                    or (previous.expires_at and utc(previous.expires_at) <= datetime.now(UTC))
+                )
+            ):
+                held += 1
+            continue
+        try:
+            check_task(session, identity, policy, task_id)
+        except RuntimePermissionDeniedError as exc:
+            if exc.metadata["reasonCode"] in {"explicit_denial", "resource_denial"}:
+                held += 1
+            else:
+                raise
+        else:
+            eligible.append(({"queued": 0, "created": 1, None: 2}[state], task_id))
+    return held, min(eligible, key=lambda item: item[0])[1] if eligible else None
+
+
+def parked(session, identity, policy):
+    try:
+        grant(session, identity, policy)
+        held, _ = waiting(session, identity, policy, include_expired=True)
+        # A validated plan waiting for its human decision uses no worker.
+        # Bound the combined review and denial queue, retaining every scope.
+        from app.self_improvement.scheduled_planning import RUN_PREFIX
+
+        reviews = session.scalars(
+            select(TaskRow.id)
+            .join(
+                ImprovementRecordRow,
+                ImprovementRecordRow.payload["task_id"].as_string() == TaskRow.id,
+            )
+            .join(AgentRuntimeRunRow, AgentRuntimeRunRow.run_id == RUN_PREFIX + TaskRow.id)
+            .join(ModelExecutionRow, ModelExecutionRow.runtime_run_id == AgentRuntimeRunRow.run_id)
+            .where(
+                ImprovementRecordRow.kind == KIND,
+                ImprovementRecordRow.baseline_id == policy_digest(policy),
+                TaskRow.status == "under_review",
+                AgentRuntimeRunRow.state == "paused",
+                ModelExecutionRow.stage == "human_review_required",
+                ModelExecutionRow.result_hash.is_not(None),
+                ModelExecutionRow.task_id == TaskRow.id,
+                ~select(TaskLeaseRow.task_id).where(TaskLeaseRow.task_id == TaskRow.id).exists(),
+            )
+            .distinct()
+            .limit(MAX_PARKED)
+        ).all()
+        return min(held + len(reviews), MAX_PARKED)
+    except RuntimePermissionDeniedError:
+        return 0
+
+
+def preflight(session, identity, settings, task_id):
+    policy = settings.improvement_schedule_policy
+    if (
+        settings.model_execution_mode != "local_only"
+        or settings.autonomous_worker_actor_id != policy.actor_id
+    ):
+        raise denied()
+    task = session.get(TaskRow, task_id)
+    receipt = session.get(ImprovementRecordRow, digest([KIND, task_id]))
+    if (
+        not settings.autonomous_worker_enabled
+        or not policy.local_runtime_assignment_id
+        or session.get(SystemStateRow, 1).emergency_stop
+        or task is None
+        or receipt is None
+        or receipt.kind != KIND
+        or receipt.baseline_id != policy_digest(policy)
+        or receipt.payload
+        != {
+            "task_id": task_id,
+            "input": task_input_hash(Task.model_validate(task.payload)),
+            "assignment": policy.local_runtime_assignment_id,
+        }
+    ):
+        raise denied()
+    check_task(session, identity, policy, task_id)
+    return grant(session, identity, policy)
+
+
+def authorize_run(identity, actor, operation, spec, session):
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, require_scheduled_planning
+
+    settings = actor.settings
+    policy = settings.improvement_schedule_policy
+    request = spec.autonomous_execution
+    if (
+        actor.actor_id != policy.actor_id
+        or spec.agent_id != policy.actor_id
+        or spec.run_id != RUN_PREFIX + spec.task_id
+        or spec.parent_run_id
+        or spec.maximum_permitted_attempts != 1
+        or request is None
+        or request.execution_type.value != "planning_review"
+        or request.response_format != "planning_review_json_v1"
+        or request.maximum_provider_requests != 1
+        or request.maximum_repair_calls
+        or request.maximum_execution_seconds > 300
+        or request.maximum_output_tokens > 1536
+        or request.verification_criteria
+        or request.correction_policy
+        or request.coordinator_verification
+        or request.tool_execution_id
+    ):
+        raise denied()
+    with nullcontext(session) if session is not None else identity.sessions() as db:
+        if operation != "create":
+            try:
+                require_scheduled_planning(db, settings, identity, spec)
+            except DomainError as exc:
+                raise denied() from exc
+        decision = preflight(db, identity, settings, spec.task_id)
+    return RuntimeAuthorizationContext(
+        actor,
+        RUNTIME_PERMISSION_KEYS[operation],
+        "task",
+        spec.task_id,
+        False,
+        decision.model_copy(update={"decisive_rule": "scheduled_local_planning"}),
+        extra={
+            "scheduleAssignment": policy.local_runtime_assignment_id,
+            "schedulePolicy": policy_digest(policy),
+        },
+    )
+
+
+def guard_lease(session, sessions, actor, task_id):
+    from app.identity.service import IdentityService
+    from app.self_improvement.scheduled_planning import RUN_PREFIX
+
+    if not session.get(ImprovementRecordRow, digest([KIND, task_id])):
+        return
+    if not isinstance(actor, ScheduledPlanningActor):
+        raise denied()
+    identity = IdentityService(sessions)
+    policy = actor.settings.improvement_schedule_policy
+    run = session.get(AgentRuntimeRunRow, RUN_PREFIX + task_id)
+    if run is None or actor.actor_id != policy.actor_id:
+        raise denied()
+    if run.state == "queued" and not run.attempt_count:
+        _, first = waiting(session, identity, policy)
+        if first != task_id:
+            raise denied()
+        busy = session.scalar(
+            select(TaskLeaseRow.task_id)
+            .join(
+                ImprovementRecordRow,
+                ImprovementRecordRow.payload["task_id"].as_string() == TaskLeaseRow.task_id,
+            )
+            .where(ImprovementRecordRow.kind == KIND)
+            .limit(1)
+        )
+        if busy:
+            raise denied()
+    preflight(session, identity, actor.settings, task_id)
