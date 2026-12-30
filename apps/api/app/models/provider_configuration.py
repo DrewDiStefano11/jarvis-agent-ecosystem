@@ -162,6 +162,16 @@ class ManageProvider(BaseModel):
     action: Literal["disable", "remove_credential", "remove"]
 
 
+class QualifiedPlannerView(BaseModel):
+    """Read-only schedule pins. Evidence expiry is an upper bound, never a reservation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    remote_planner_provider: str
+    remote_planner_model: str
+    remote_planner_binding_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    evidence_expires_at: AwareDatetime
+
+
 class ProviderProfileView(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     provider_name: str
@@ -171,6 +181,7 @@ class ProviderProfileView(BaseModel):
     model_assignments: dict[TextCapability, str]
     enabled: bool
     standing_route_active: bool = False
+    qualified_planner: QualifiedPlannerView | None = None
     standing_capabilities: list[TextCapability] = Field(default_factory=list)
     standing_route_disabled: bool = False
     removed: bool = False

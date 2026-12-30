@@ -607,6 +607,50 @@ async def test_connection_test_saves_only_after_authenticated_catalog(profile_ap
     assert calls == ["GET", "GET", "GET", "GET"]
 
 
+async def _check_planning_pin(app, actor, grant, monkeypatch):
+    import httpx
+
+    with monkeypatch.context() as local:
+        local.setenv("JARVIS_MODEL_EXECUTION_MODE", "free_only")
+        local.setenv("JARVIS_MODEL_VERIFIED_CLOUD_ENABLED", "true")
+        local.setenv("JARVIS_MODEL_AUTO_QUALIFIED_PROVIDERS", "groq")
+        local.setenv("JARVIS_MODEL_FREE_ALLOWANCES_JSON", f"[{grant.model_dump_json()}]")
+        active = create_app(database_url=app.state.settings.database_url)
+        try:
+            service = active.state.provider_configuration_service
+            routes = active.state.standing_routes
+            pin = service.list(actor)[0].qualified_planner
+            _, binding, expected = routes.role_binding("groq", "planning")
+            assert pin.remote_planner_binding_sha256 == expected
+            assert pin.remote_planner_model == binding.model
+            assert pin.remote_planner_provider == "groq"
+            assert pin.evidence_expires_at == grant.valid_until
+            assert SECRET not in pin.model_dump_json()
+            assert binding.profile_digest not in pin.model_dump_json()
+            headers = {
+                "X-Jarvis-Actor-Id": actor.actor_id,
+                "Origin": active.state.settings.web_origin,
+            }
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=active), base_url="http://127.0.0.1"
+            ) as client:
+                path = "/api/model-configuration/profiles"
+                assert (await client.get(path)).status_code == 403
+                reply = await client.get(path, headers=headers)
+                assert reply.status_code == 200, reply.text
+                assert reply.headers["cache-control"] == "no-store"
+                item = reply.json()["data"]["profiles"][0]
+                assert item["qualified_planner"] == pin.model_dump(mode="json")
+
+            routes.grants["groq"] = grant.model_copy(update={"capabilities": frozenset({"chat"})})
+            assert service.list(actor)[0].qualified_planner is None
+            routes.grants["groq"] = grant
+            local.setattr(active.state.groq_capacity, "available", lambda *_: False)
+            assert service.list(actor)[0].qualified_planner is None
+        finally:
+            active.state.engine.dispose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("remove_during_run", "inline_confirmation"), [(False, False), (True, False), (False, True)]
@@ -761,6 +805,27 @@ async def test_saved_groq_qualifies_before_production_activation(
             acceptance.approve(actor, view.id, view.plan_hash)
             receipt = await acceptance.execute(actor, view.id, view.plan_hash, client=client)
             assert receipt.initialized_capacity
+            from app.models.ai_capacity import FreeAllowance
+
+            standing = FreeAllowance(
+                provider="groq",
+                integration="groq",
+                account_id="fixture-free-org",
+                shared_bucket="groq-native",
+                models={MODEL},
+                capabilities={"chat", "structured_output"},
+                credential_env="GROQ_API_KEY",
+                credential_fingerprint=sha256(SECRET.encode()).hexdigest(),
+                evidence_reference="fixture://synthetic-console",
+                verified_at=now,
+                valid_until=now + timedelta(minutes=10),
+                nonbillable=True,
+                billing_enabled=False,
+                credit_consumption=False,
+                automatic_recharge=False,
+            )
+            if not remove_during_run:
+                app.state.standing_routes.grants["groq"] = standing
         await tick_provider_onboarding(service, client=client)
         await tick_provider_onboarding(service, client=client)
 
@@ -780,6 +845,9 @@ async def test_saved_groq_qualifies_before_production_activation(
         result.latency_ms is not None and result.input_tokens == 120 and result.output_tokens == 23
     )
     assert "stop_and_restore" in result.response
+    assert service.list(actor)[0].qualified_planner is None
+    await _check_planning_pin(app, actor, standing, monkeypatch)
+    assert len(inference_calls) == 7
     service.onboard(
         actor, OnboardProvider(integration="groq", expected_revision=saved.revision), retest=True
     )
