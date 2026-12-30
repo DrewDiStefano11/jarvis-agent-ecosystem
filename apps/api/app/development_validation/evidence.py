@@ -7,9 +7,13 @@ No API/model import, key generation, subprocess or runner is provided here.
 
 import hmac
 import json
+import os
 from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from itertools import islice
+from threading import get_ident
 
 from app.development_validation.planner import assess_validation, digest, plan_validation
 from app.models.development_validation import ValidationAssessment, ValidationEvidence
@@ -22,6 +26,8 @@ WORKER_VERIFICATION_SOURCES = (
     "db/session.py",
     "repositories/sqlalchemy.py",
     "repositories/task_leases.py",
+    "agent_runtime/authorization.py",
+    "agent_runtime/service.py",
     "runtime_supervisor/supervisor.py",
     "runtime_supervisor/config.py",
     "runtime_supervisor/ownership.py",
@@ -40,7 +46,19 @@ WORKER_VERIFICATION_SOURCES = (
     "self_build/git_service.py",
     "self_build/git_observer.py",
     "self_build/git_image.py",
+    "self_build/creation_admission.py",
+    "models/workspace_creation.py",
     "self_build/creation_service.py",
+    "self_build/checkout_driver.py",
+    "self_build/change_verifier.py",
+    "self_build/owned_process.py",
+    "self_build/materialization.py",
+    "self_build/workspace_namespace.py",
+    "source_mutation/driver.py",
+    "source_mutation/inspection.py",
+    "models/source_change.py",
+    "models/development_validation.py",
+    "development_validation/planner.py",
     "self_build/commit_service.py",
     "self_build/commit_journal.py",
     "self_build/commit_recovery_read.py",
@@ -118,6 +136,9 @@ WORKER_VERIFICATION_SOURCES = (
     "development_agent/native_validation.py",
     "development_agent/local_review.py",
     "development_agent/dispatch.py",
+    "development_agent/request.py",
+    "development_agent/proposals.py",
+    "development_agent/router.py",
     "development_agent/standing_worker.py",
     "development_agent/execution.py",
     "source_mutation/service.py",
@@ -125,6 +146,20 @@ WORKER_VERIFICATION_SOURCES = (
     "operating_installation.py",
     "installed_artifact_verifier.py",
     "validation_journal/maintenance_entry.py",
+    "validation_journal/containment.py",
+    "validation_journal/supervised.py",
+    "validation_journal/owner_run.py",
+    "development_agent/owner_trial.py",
+    "validation_runner/guest_template.py",
+    "validation_runner/guest_unit_generator.py",
+    "development_agent/source_validation_approval.py",
+    "models/source_validation_approval.py",
+    "validation_runner/activation_preflight.py",
+    "self_improvement/local_authority.py",
+    "models/improvement_schedule.py",
+    "self_improvement/backlog_service.py",
+    "self_improvement/schedule.py",
+    "self_improvement/scheduled_planning.py",
     "validation_journal/worker_service.py",
     "validation_journal/worker_verification.py",
     "validation_runner/worker_pipe.py",
@@ -275,70 +310,118 @@ def assess_receipts(
     )
 
 
-def build_execution_plan(state, **derivation):
-    """Packaged adapter identities and budgets; candidate plans cannot change them.
+_pinned_policy = ContextVar("supervised_collector_policy", default=None)
 
-    Adapter identifiers are contracts, not claims of implemented capabilities.
-    All executable adapters remain unavailable until verified isolation is added.
-    """
+
+def _collector_sources():
     from pathlib import Path
 
     from app.models import validation_execution, validation_runner
-    from app.models.validation_execution import CommandDefinition
     from app.validation_runner import catalog
 
-    validation = plan_validation(state, **derivation)
     root = Path(__file__).resolve().parents[1]
-    policy = digest(
+    return (
+        Path(__file__),
+        Path(validation_execution.__file__),
+        Path(catalog.__file__),
+        Path(validation_runner.__file__),
+        *(
+            root / name
+            for name in (
+                "models/guest_observation.py",
+                "models/validation_execution.py",
+                "validation_runner/guest_evidence.py",
+                "validation_runner/guest_channel.py",
+                "validation_runner/guest_command.py",
+                "validation_runner/guest_systemd.py",
+                "validation_runner/guest_service.py",
+                "validation_runner/guest_backend.py",
+                "validation_runner/guest_boot_proof.py",
+                "validation_runner/guest_registry.py",
+                "validation_runner/guest_image_slots.py",
+                "validation_runner/guest_partition.py",
+                "validation_runner/hyper_v.py",
+                "validation_runner/cleanup.py",
+                "validation_journal/guest_evidence.py",
+                "validation_journal/guest_command.py",
+                "validation_journal/native_delivery.py",
+                "validation_journal/guest_boot.py",
+                "validation_journal/guest_cutoff.py",
+                "validation_journal/guest_interlock.py",
+                "validation_journal/guest_launcher.py",
+                "validation_journal/maintenance_watch.py",
+                *WORKER_VERIFICATION_SOURCES,
+                "validation_runner/collector.py",
+                "validation_runner/windows_credential_store.py",
+                "self_build/native_validation_state.py",
+                "models/development_native.py",
+                "models/validation_journal.py",
+                "validation_runner/source_transfer.py",
+                "validation_runner/source_storage.py",
+                "validation_runner/media.py",
+                "validation_runner/isolation.py",
+                "models/validation_isolation.py",
+                "tool_execution/filesystem.py",
+            )
+        ),
+    )
+
+
+def _collector_policy(paths):
+    implementation = sha256()
+    for path in paths:
+        implementation.update(path.read_text(encoding="utf-8").encode())
+    return digest(
         {
             "version": "jarvis-validation-collector-v1",
-            "implementation": sha256(
-                Path(__file__).read_text(encoding="utf-8").encode()
-                + Path(validation_execution.__file__).read_text(encoding="utf-8").encode()
-                + Path(catalog.__file__).read_text(encoding="utf-8").encode()
-                + Path(validation_runner.__file__).read_text(encoding="utf-8").encode()
-                + b"".join(
-                    (root / name).read_text(encoding="utf-8").encode()
-                    for name in (
-                        "models/guest_observation.py",
-                        "models/validation_execution.py",
-                        "validation_runner/guest_evidence.py",
-                        "validation_runner/guest_channel.py",
-                        "validation_runner/guest_command.py",
-                        "validation_runner/guest_systemd.py",
-                        "validation_runner/guest_service.py",
-                        "validation_runner/guest_backend.py",
-                        "validation_runner/guest_boot_proof.py",
-                        "validation_runner/guest_registry.py",
-                        "validation_runner/guest_image_slots.py",
-                        "validation_runner/guest_partition.py",
-                        "validation_runner/hyper_v.py",
-                        "validation_runner/cleanup.py",
-                        "validation_journal/guest_evidence.py",
-                        "validation_journal/guest_command.py",
-                        "validation_journal/native_delivery.py",
-                        "validation_journal/guest_boot.py",
-                        "validation_journal/guest_cutoff.py",
-                        "validation_journal/guest_interlock.py",
-                        "validation_journal/guest_launcher.py",
-                        "validation_journal/maintenance_watch.py",
-                        *WORKER_VERIFICATION_SOURCES,
-                        "validation_runner/collector.py",
-                        "validation_runner/windows_credential_store.py",
-                        "self_build/native_validation_state.py",
-                        "models/development_native.py",
-                        "models/validation_journal.py",
-                        "validation_runner/source_transfer.py",
-                        "validation_runner/source_storage.py",
-                        "validation_runner/media.py",
-                        "validation_runner/isolation.py",
-                        "models/validation_isolation.py",
-                        "tool_execution/filesystem.py",
-                    )
-                )
-            ).hexdigest(),
+            "implementation": implementation.hexdigest(),
         }
     )
+
+
+@contextmanager
+def pin_collector_sources():
+    """Reuse a policy digest only under live Windows deny-write and deny-delete handles."""
+    if os.name != "nt":
+        raise ValueError("A supervised controller requires Windows file custody")
+    from app.models.development_validation import reuse_path_checks
+    from app.self_build.git_observer import pinned_metadata_file
+    from app.tool_execution.filesystem import open_directory
+
+    with ExitStack() as stack:
+        paths = _collector_sources()
+        parents = set()
+        for path in dict.fromkeys(paths):
+            for parent in reversed(path.parents):
+                if parent not in parents:
+                    open_directory(stack, parent, internal=True)
+                    parents.add(parent)
+            stack.enter_context(pinned_metadata_file(path))
+        policy = _collector_policy(paths)
+        active = True
+        owner = get_ident()
+
+        def current():
+            if not active or get_ident() != owner:
+                raise ValueError("Collector source pins have expired")
+            return policy
+
+        token = _pinned_policy.set(current)
+        try:
+            with reuse_path_checks():
+                yield
+        finally:
+            active = False
+            _pinned_policy.reset(token)
+
+
+def build_execution_plan(state, **derivation):
+    """Bind the trusted adapter identities, policy and budgets to the current state."""
+    from app.models.validation_execution import CommandDefinition
+
+    validation = plan_validation(state, **derivation)
+    pinned = _pinned_policy.get()
+    policy = _collector_policy(_collector_sources()) if pinned is None else pinned()
     commands = tuple(
         CommandDefinition(
             gate=g.gate,

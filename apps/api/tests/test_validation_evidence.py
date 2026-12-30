@@ -500,3 +500,126 @@ def test_windows_unsigned_crash_exit_and_failed_budget_overrun_remain_recordable
 def test_measurement_repository_identity_is_canonical_and_bounded(identity):
     with pytest.raises(ValidationError):
         receipt(build_execution_plan(state()), repository_identity=identity)
+
+
+def test_policy_reuse_requires_live_immutable_files(tmp_path, monkeypatch):
+    import os
+    from contextvars import copy_context
+
+    from app.development_validation import evidence
+
+    if os.name != "nt":
+        with pytest.raises(ValueError), evidence.pin_collector_sources():
+            pytest.fail("Windows custody assumed on another platform")
+        return
+
+    paths = evidence._collector_sources()
+    expected = evidence._collector_policy(paths)
+    with evidence.pin_collector_sources():
+        assert evidence._pinned_policy.get()() == expected
+
+    controlled = tmp_path / "component.py"
+    controlled.write_bytes(b"one\r\n")
+    monkeypatch.setattr(evidence, "_collector_sources", lambda: (controlled,))
+    with evidence.pin_collector_sources():
+        saved = copy_context()
+        reader = evidence._pinned_policy.get()
+        assert reader() == evidence._collector_policy((controlled,))
+        with pytest.raises(OSError):
+            controlled.write_bytes(b"two\n")
+        with pytest.raises(OSError):
+            controlled.rename(tmp_path / "moved.py")
+    assert evidence._pinned_policy.get() is None
+    with pytest.raises(ValueError):
+        saved.run(reader)
+    controlled.write_bytes(b"two\n")
+    with evidence.pin_collector_sources():
+        changed = evidence._pinned_policy.get()()
+    controlled.write_bytes(b"one\n")
+    assert changed != evidence._collector_policy((controlled,))
+
+
+def test_pinned_path_checks_are_lexical_bounded_and_scope_local():
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from app.core.errors import DomainError
+    from app.models.development_validation import path_predicate, reuse_path_checks
+    from app.models.source_change import canonical_path, source_path
+
+    calls = []
+
+    @path_predicate
+    def check(value):
+        calls.append(value)
+        return canonical_path(value)
+
+    with reuse_path_checks():
+        saved = copy_context()
+        for _ in range(2):
+            assert check("a/b") == "a/b"
+            assert canonical_path("private.key") == "private.key"
+            with pytest.raises(DomainError):
+                source_path("private.key")
+            with pytest.raises(ValueError):
+                check("../a")
+            with pytest.raises(ValueError):
+                check([])
+        assert calls.count("a/b") == 1
+        assert calls.count("../a") == 2 and calls.count([]) == 2
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(saved.run, check, "a/b").result() == "a/b"
+        assert calls.count("a/b") == 2
+    assert saved.run(check, "a/b") == "a/b"
+    assert check("a/b") == "a/b" and calls.count("a/b") == 4
+
+
+def test_worker_and_collector_invalidate_new_admission_dispatch_and_stop_rules(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app.development_validation import evidence
+    from app.validation_journal import worker_verification as worker
+
+    root = Path(evidence.__file__).resolve().parents[1]
+    pins = {
+        "agent_runtime/authorization.py",
+        "agent_runtime/service.py",
+        "models/improvement_schedule.py",
+        "self_improvement/local_authority.py",
+        "self_improvement/backlog_service.py",
+        "self_improvement/schedule.py",
+        "self_improvement/scheduled_planning.py",
+        "self_build/creation_admission.py",
+        "models/workspace_creation.py",
+        "models/development_validation.py",
+        "models/source_change.py",
+        "development_validation/planner.py",
+        "development_agent/request.py",
+        "development_agent/proposals.py",
+        "development_agent/router.py",
+        "validation_journal/containment.py",
+    }
+    sources = evidence._collector_sources()
+    assert pins <= set(worker.WORKER_VERIFICATION_SOURCES)
+    assert {root / path for path in pins} <= set(sources)
+    # Hold all other binding inputs constant. Emulate drift without touching source.
+    monkeypatch.setattr(worker, "git_identity", lambda *_: "test-image")
+    inputs = SimpleNamespace(model_dump=lambda **_: {}), "test-db", "test-git", "a" * 64
+    original = worker.binding(*inputs), evidence._collector_policy(sources)
+    read = Path.read_text
+    for name in (
+        "self_improvement/schedule.py",
+        "development_agent/proposals.py",
+        "validation_journal/containment.py",
+    ):
+
+        def revised(path, *args, target=root / name, **kwargs):
+            text = read(path, *args, **kwargs)
+            return text + "\n# changed\n" if path == target else text
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", revised)
+            assert worker.binding(*inputs) != original[0]
+            assert evidence._collector_policy(sources) != original[1]
+    assert (worker.binding(*inputs), evidence._collector_policy(sources)) == original

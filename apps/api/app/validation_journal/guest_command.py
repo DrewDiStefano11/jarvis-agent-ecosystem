@@ -129,13 +129,9 @@ def dispatch(
         signing_key = key_provider()
     except Exception:
         fail("GUEST_COMMAND_UNAVAILABLE", "Protected command signing key unavailable.")
-    command = seal_command(
-        expected,
-        key_id=key_id,
-        key_provider=lambda: signing_key,
-        authority_check=guard,
-        execution_deadline=execution_deadline,
-    )
+    # Recheck after key access, including the independent boot cutoff. The
+    # cutoff peer also needs the native writer and must not be called inside it.
+    guard()
 
     def claim():
         with service.repository.leases._write() as session:
@@ -196,6 +192,25 @@ def dispatch(
                         "GUEST_COMMAND_ALREADY_CLAIMED",
                         "Recover evidence or reconcile; never resend.",
                     )
+
+            # Start the short transmission window only after acquiring the
+            # serialized writer, fencing the source and rejecting prior claims.
+            # No credential retrieval or peer round trip inside this lock.
+            def signing_authority():
+                if (
+                    datetime.now(UTC) >= execution_deadline
+                    or _native_deadline(service, actor, request, expected, checked, session)
+                    < execution_deadline
+                ):
+                    fail("GUEST_COMMAND_UNAVAILABLE", "Original command authority changed.")
+
+            command = seal_command(
+                expected,
+                key_id=key_id,
+                key_provider=lambda: signing_key,
+                authority_check=signing_authority,
+                execution_deadline=execution_deadline,
+            )
             boundary_check(expected)
 
             def require_time(transaction):
@@ -217,9 +232,12 @@ def dispatch(
                 },
             )
 
-    service.with_queued_source(actor, workspace_id, request, claim)
+        return command
+
+    command = service.with_queued_source(actor, workspace_id, request, claim)
     service.repository.leases.repository.refresh_event_cursor()
-    guard()
+    # The exact native channel invokes guard before opening its socket.
+    # Keep native reauthorization on both sides of the bounded frame.
     channel.send(command, authority_check=guard)
     guard()
     # Delivery is not execution evidence. Only the signed observation consumer

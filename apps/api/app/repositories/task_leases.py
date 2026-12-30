@@ -730,54 +730,66 @@ class TaskLeaseRepository:
                 ):
                     return Task.model_validate(task.payload)
                 raise
-            task = session.get(TaskRow, task_id)
-            assert task is not None
-            self._require_execution_enabled(session)
-            if completion_guard is not None:
-                completion_guard(session)
-            payload = dict(task.payload)
-            payload.update(
-                {
-                    "status": "completed",
-                    "statusMessage": "Completed by lease owner",
-                    "result": result,
-                    "progress": 100,
-                    "updatedAt": now.isoformat(),
-                    "completedAt": now.isoformat(),
-                }
-            )
-            task.status = "completed"
-            task.status_message = "Completed by lease owner"
-            task.result = result
-            task.progress = 100
-            task.updated_at = now
-            task.completed_at = now
-            task.payload = payload
-            attempt = session.scalar(
-                select(TaskAttemptRow).where(TaskAttemptRow.lease_token == lease_token)
-            )
-            assert attempt is not None
-            attempt.ended_at = now
-            attempt.outcome = "completed"
-            attempt.checkpoint_id = lease.checkpoint_id
-            session.delete(lease)
-            self._add_event(
-                session,
-                "task.completed",
-                f"Worker {worker_id} completed task {task_id}",
-                task_id=task_id,
-                worker_id=worker_id,
-                previous="in_progress",
-                new="completed",
-                payload={
-                    "task": payload,
-                    "workerId": worker_id,
-                    "attemptNumber": attempt.attempt_number,
-                    "leaseTokenFingerprint": self._token_fingerprint(lease_token),
-                },
+            self._record_completed_task(
+                session, lease, result, now, completion_guard=completion_guard
             )
         self.repository.reload()
         return self.repository.tasks[task_id]
+
+    def complete_task_in_session(self, session, task_id, worker_id, lease_token, result):
+        """Settle an existing lease atomically with its runtime completion command."""
+        now = datetime.now(UTC)
+        lease = self._require_lease(session, task_id, worker_id, lease_token, now)
+        self._record_completed_task(session, lease, result, now)
+
+    def _record_completed_task(self, session, lease, result, now, *, completion_guard=None):
+        task_id, worker_id, lease_token = lease.task_id, lease.worker_id, lease.lease_token
+        task = session.get(TaskRow, task_id)
+        assert task is not None
+        self._require_execution_enabled(session)
+        if completion_guard is not None:
+            completion_guard(session)
+        payload = dict(task.payload)
+        payload.update(
+            {
+                "status": "completed",
+                "statusMessage": "Completed by lease owner",
+                "result": result,
+                "progress": 100,
+                "updatedAt": now.isoformat(),
+                "completedAt": now.isoformat(),
+            }
+        )
+        task.status = "completed"
+        task.status_message = "Completed by lease owner"
+        task.result = result
+        task.progress = 100
+        task.updated_at = now
+        task.completed_at = now
+        task.payload = payload
+        attempt = session.scalar(
+            select(TaskAttemptRow).where(TaskAttemptRow.lease_token == lease_token)
+        )
+        assert attempt is not None
+        attempt.ended_at = now
+        attempt.outcome = "completed"
+        attempt.checkpoint_id = lease.checkpoint_id
+        session.delete(lease)
+        self._add_event(
+            session,
+            "task.completed",
+            f"Worker {worker_id} completed task {task_id}",
+            task_id=task_id,
+            worker_id=worker_id,
+            previous="in_progress",
+            new="completed",
+            payload={
+                "task": payload,
+                "workerId": worker_id,
+                "attemptNumber": attempt.attempt_number,
+                "leaseTokenFingerprint": self._token_fingerprint(lease_token),
+            },
+        )
 
     def fail_task(
         self,

@@ -17,6 +17,7 @@ from app.agent_runtime.authorization import RuntimeActorContext
 from app.agent_runtime.repository import RuntimeExecutionFence
 from app.core.errors import DomainError
 from app.db.models import (
+    AgentPermissionAssignmentRow,
     AgentRuntimeAttemptRow,
     AgentRuntimeRunRow,
     AuditEventRow,
@@ -162,6 +163,44 @@ class OwnedVmContainmentService:
             actor_id, MAINTENANCE_PERMISSION, "task", source_task_id, session=session
         ).allowed:
             refuse("CONTAINMENT_PERMISSION_DENIED")
+
+    def require_stop_window(self, session, operator, monitor, task_id, stop_id, deadline):
+        """Before a supervised boot, reserve the *whole* approved stop and settlement window.
+
+        A currently valid short grant cannot support a later power-off. This is
+        an admission condition only. Never impose a new minimum on a live stop.
+        """
+        requirements = (
+            (operator, "remote.control", "administrative_function", "remote_control"),
+            (operator, MAINTENANCE_PERMISSION, "task", task_id),
+            (monitor, MAINTENANCE_PERMISSION, "task", task_id),
+            (monitor, "runtime.read", "task", stop_id),
+            (monitor, "runtime.checkpoint", "task", stop_id),
+            (monitor, "runtime.complete", "task", stop_id),
+        )
+        for actor, key, kind, resource in requirements:
+            decision = self.identity.check_permission_resource_access(
+                actor, key, kind, resource, session=session
+            )
+            if not decision.allowed:
+                refuse("CONTAINMENT_PERMISSION_DENIED")
+            for matched in decision.matched_grants:
+                if not matched.startswith("direct:"):
+                    continue
+                grant = session.get(AgentPermissionAssignmentRow, matched.removeprefix("direct:"))
+                if (
+                    grant is not None
+                    and grant.agent_id == actor
+                    and grant.effect == "allow"
+                    and grant.resource_type == kind
+                    and grant.resource_id == resource
+                    and grant.revoked_at is None
+                    and grant.expires_at
+                    and _utc(grant.expires_at) >= deadline
+                ):
+                    break
+            else:
+                refuse("CONTAINMENT_AUTHORITY_EXPIRED")
 
     def _maintenance(self, actor, request, source, source_actor, session):
         request = MaintenanceRequest.model_validate(request.model_dump(mode="json"))

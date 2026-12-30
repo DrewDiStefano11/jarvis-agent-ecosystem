@@ -95,6 +95,17 @@ class GuestBootFence:
                 or stop.execution_plan_hash != intent.execution_plan_hash
             ):
                 refuse()
+            if existing is None and getattr(
+                self.containment.app.state, "supervised_validation", None
+            ):
+                self.containment.require_stop_window(
+                    session,
+                    self.containment.app.state.settings.remote_operator_id,
+                    self.actor.actor_id,
+                    intent.registration.owner.task_id,
+                    self.request.task_id,
+                    stop.deadline,
+                )
             history = self.containment._history(stop, self.approval, session)
             if (
                 len(history) != 1

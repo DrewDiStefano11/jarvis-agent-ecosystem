@@ -4,10 +4,12 @@ import multiprocessing
 import os
 import sys
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from types import FunctionType
 from typing import NamedTuple
 
@@ -20,9 +22,11 @@ from app.models.validation_journal import JournalSnapshot
 from app.validation_journal.guest_boot import GuestBootClaim, GuestBootFence, refuse
 from app.validation_journal.guest_cutoff import CutoffClient, watch_boot
 from app.validation_journal.maintenance_entry import (
+    collector_provider,
     open_protected_controller,
     preflight_protected_maintenance,
     reopen_protected_maintenance,
+    with_supervised_source,
 )
 from app.validation_journal.maintenance_watch import MaintenanceWatchContext
 from app.validation_runner.guest_backend import PublicationProfile
@@ -106,7 +110,11 @@ def run_configured_protected_gate(
             boundary_check=boundary_check,
             collector_id=profile.collector_id,
             receipt_key_id=profile.receipt_key_id,
-            receipt_key_provider=WindowsCollectorKey(),
+            receipt_key_provider=(
+                collector_provider(profile)
+                if getattr(profile, "supervised", None)
+                else WindowsCollectorKey()
+            ),
             attachment=attachment,
             recover_attachment=recover_attachment,
         )
@@ -346,8 +354,12 @@ def _monitor(pipe, ready, encoded, reopen):
             with reopen(claim) as context:
                 if type(context) is not MaintenanceWatchContext:
                     refuse()
-                fence, intent, capsule = context.reopen(claim)
-                watch_boot(pipe, fence, intent, capsule, claim, ready=ready)
+
+                def monitor():
+                    fence, intent, capsule = context.reopen(claim)
+                    watch_boot(pipe, fence, intent, capsule, claim, ready=ready)
+
+                with_supervised_source(context.containment.journal, monitor)
     except BaseException:
         # Never expose deployment paths, authorization context or credentials.
         raise SystemExit(1) from None
@@ -365,11 +377,132 @@ def _require_maintenance_entry(reopen):
         refuse()
 
 
+def _standby_monitor(pipe, prepared, ready):
+    """Open the independent controller before the short stop window starts."""
+    try:
+        with pipe, open_protected_controller() as (_, profile, context):
+            if profile.supervised is None or type(context) is not MaintenanceWatchContext:
+                refuse()
+
+            def monitor():
+                context.authority_check()
+                prepared.set()
+                # No authority or VM operation exists in this waiting state.
+                try:
+                    if not pipe.poll(300):
+                        return
+                    encoded = pipe.recv_bytes(8192)
+                except (EOFError, BrokenPipeError):
+                    return
+                if encoded == b"":
+                    return
+                claim = GuestBootClaim.model_validate_json(encoded)
+                fence, intent, capsule = context.reopen(claim)
+                watch_boot(pipe, fence, intent, capsule, claim, ready=ready)
+
+            with_supervised_source(context.containment.journal, monitor)
+    except BaseException:
+        raise SystemExit(1) from None
+
+
+@dataclass
+class _Standby:
+    process: object
+    pipe: object
+    prepared: object
+    ready: object
+    used: bool = False
+
+    def wait(self):
+        end = monotonic() + 180
+        while not self.prepared.wait(0.25):
+            if not self.process.is_alive() or monotonic() >= end:
+                refuse()
+        if self.used or not self.process.is_alive():
+            refuse()
+
+
+_standby = ContextVar("supervised_watchdog", default=None)
+
+
+def _close_monitor(parent, process):
+    parent.close()
+    # Closing the pipe signals a stop. Never terminate a containment process.
+    if process.is_alive():
+        process.join(20)
+    if process.exitcode is None:
+        refuse()
+    code = process.exitcode
+    process.close()
+    if code:
+        refuse()
+
+
+@contextmanager
+def prepare_supervised_monitor():
+    """Both processes take their own read pins before the stop lease is consumed."""
+    if os.name != "nt" or not sys.flags.isolated or _standby.get() is not None:
+        refuse()
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=True)
+    with parent, child:
+        prepared, ready = ctx.Event(), ctx.Event()
+        process = ctx.Process(target=_standby_monitor, args=(child, prepared, ready), daemon=False)
+        process.start()
+        child.close()
+        standby = _Standby(process, parent, prepared, ready)
+        token = _standby.set(standby)
+        try:
+            yield standby
+        finally:
+            _standby.reset(token)
+            if not standby.used:
+                try:
+                    parent.send_bytes(b"")
+                except (BrokenPipeError, EOFError, OSError):
+                    pass
+                _close_monitor(parent, process)
+
+
+@contextmanager
+def _connected_monitor(parent, process, ready, claim, *, send_claim):
+    try:
+        if send_claim:
+            parent.send_bytes(claim.model_dump_json().encode("utf-8"))
+        client = CutoffClient(parent, process.pid, claim)
+        client.monitor = process
+        seconds = min(20, (claim.deadline - datetime.now(UTC)).total_seconds())
+        end = monotonic() + seconds
+        while True:
+            remaining = end - monotonic()
+            if remaining <= 0 or not process.is_alive():
+                refuse()
+            if ready.wait(min(0.25, remaining)):
+                break
+        if not process.is_alive():
+            refuse()
+        client.check(claim)
+        yield client
+    finally:
+        _close_monitor(parent, process)
+
+
 @contextmanager
 def _watchdog(claim, reopen):
     if os.name != "nt" or type(claim) is not GuestBootClaim:
         refuse()
     _require_maintenance_entry(reopen)
+    standby = _standby.get()
+    if standby is not None:
+        if type(standby) is not _Standby or reopen is not reopen_protected_maintenance:
+            refuse()
+        standby.wait()
+        standby.used = True
+        with _connected_monitor(
+            standby.pipe, standby.process, standby.ready, claim, send_claim=True
+        ) as client:
+            yield client
+        return
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe(duplex=True)
     with parent, child:
@@ -378,26 +511,9 @@ def _watchdog(claim, reopen):
             target=_monitor, args=(child, ready, claim.model_dump_json(), reopen), daemon=False
         )
         process.start()
-        try:
-            child.close()
-            client = CutoffClient(parent, process.pid, claim)
-            client.monitor = process
-            seconds = min(20, (claim.deadline - datetime.now(UTC)).total_seconds())
-            if seconds <= 0 or not ready.wait(seconds) or not process.is_alive():
-                refuse()
-            client.check(claim)
+        child.close()
+        with _connected_monitor(parent, process, ready, claim, send_claim=False) as client:
             yield client
-        finally:
-            parent.close()
-            # Never kill the independent maintenance process to meet a timeout.
-            if process.is_alive():
-                process.join(20)
-            if process.exitcode is None:
-                refuse()
-            code = process.exitcode
-            process.close()
-            if code:
-                refuse()
 
 
 def _preflight(

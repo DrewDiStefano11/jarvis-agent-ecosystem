@@ -248,6 +248,7 @@ def test_competing_guest_dispatchers_claim_once(authenticated_guest_journal, mon
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
+    from app.validation_journal import guest_command
     from app.validation_runner.guest_command import NativeGuestCommandChannel
 
     _, actor, service, workspace_id, request, snapshot, capsule, binding, _, _ = (
@@ -257,6 +258,16 @@ def test_competing_guest_dispatchers_claim_once(authenticated_guest_journal, mon
     channel = NativeGuestCommandChannel(
         authority_check=lambda: None, boundary_check=lambda checked: None
     )
+
+    signed = []
+    sign = guest_command.seal_command
+
+    def record_signing(*args, **kwargs):
+        command = sign(*args, **kwargs)
+        signed.append(command)
+        return command
+
+    monkeypatch.setattr(guest_command, "seal_command", record_signing)
 
     def key():
         barrier.wait(timeout=30)
@@ -293,6 +304,7 @@ def test_competing_guest_dispatchers_claim_once(authenticated_guest_journal, mon
             "sent",
         ]
     assert len(calls) == 1
+    assert signed == calls
 
 
 def test_guest_dispatch_rollback_does_not_publish_a_partial_claim(
@@ -5325,7 +5337,7 @@ def _reopen_launcher_fixture(claim):
 
     fence.stop_owned = stop
     context = MaintenanceWatchContext(
-        containment=None,
+        containment=NS(journal=NS(app=NS(state=NS()))),
         storage_root=Path("fixture-storage"),
         native_identity_verifier=lambda *_: None,
         registration_id=claim.registration_id,
@@ -5640,3 +5652,384 @@ def test_stop_closes_one_start_before_settlement(tmp_path, monkeypatch, case):
     assert seen == (["off", "other", "running"] if case == "parent_lost" else [])
     with pytest.raises(FileExistsError):
         marker.open("xb")
+
+
+def _review_state():
+    from app.models.development_validation import FileChange
+
+    return state().model_copy(
+        update={
+            "changes": (
+                FileChange(
+                    path="apps/api/tests/test_duration.py",
+                    before_hash="c" * 64,
+                    after_hash="d" * 64,
+                    before_mode="100644",
+                    after_mode="100644",
+                ),
+            )
+        }
+    )
+
+
+def test_supervised_review_scope_preserves_publication_requirements():
+    from app.development_agent.source_validation_approval import review_plan
+    from app.development_validation.evidence import build_execution_plan, verify_plan
+    from app.validation_runner.catalog import describe_invocations
+
+    current = _review_state()
+    review = review_plan(current)
+    assert verify_plan(review) == review
+    assert review.validation.boundary == "iteration"
+    assert tuple(c.gate for c in review.commands) == (
+        "backend_ruff",
+        "backend_tests",
+        "repository_integrity",
+    )
+    assert review.validation.gates[1].targets == ("apps/api/tests/test_duration.py",)
+    assert "tests/test_duration.py" in str(describe_invocations(review))
+    publication = build_execution_plan(current, boundary="publication")
+    assert publication.execution_plan_hash != review.execution_plan_hash
+    assert {c.gate for c in publication.commands} == {
+        "backend_ruff",
+        "backend_tests",
+        "frontend_typecheck",
+        "frontend_lint",
+        "frontend_tests",
+        "frontend_build",
+        "repository_integrity",
+        "migrations",
+    }
+    assert all(not gate.targets for gate in publication.validation.gates)
+    (single,) = current.changes
+    for changes in (
+        (),
+        (single, single),
+        (single.model_copy(update={"path": "apps/api/app/logic.py"}),),
+        (single.model_copy(update={"path": "apps/api/tests/test_bad name.py"}),),
+        (single.model_copy(update={"after_mode": "100755"}),),
+        (single.model_copy(update={"before_mode": "120000"}),),
+        (single.model_copy(update={"after_mode": None, "after_hash": None}),),
+    ):
+        with pytest.raises(DomainError) as denied:
+            review_plan(current.model_copy(update={"changes": changes}))
+        assert denied.value.code == "DEVELOPMENT_LOCAL_REVIEW_SCOPE"
+
+
+def test_supervised_review_starts_once_and_is_not_publication(journal):
+    from types import SimpleNamespace
+
+    from app.validation_journal.supervised import _prepare, _summary
+
+    app, actor, owner, standard, workspace_id, original = journal
+
+    def read(row, session):
+        return _review_state().model_copy(update={"base_sha": row.plan_json["base_sha"]})
+
+    standard.state_reader = read
+    local = ValidationJournalService(
+        app, state_reader=read, receipt_verifier=standard.verifier, manual_purpose="review"
+    )
+    before = datetime.now(UTC)
+    preview = local.preview(actor, workspace_id)
+    decision = local.approve(
+        owner, workspace_id, preview.execution_plan_hash, valid_for_seconds=3600
+    )
+    assert decision.expires_at >= before + timedelta(seconds=3600)
+    scope = SimpleNamespace(workspace_id=workspace_id, validation_approval_id=decision.approval_id)
+    request = original.model_copy(
+        update={
+            "approval_id": decision.approval_id,
+            "expected_plan_hash": preview.execution_plan_hash,
+        }
+    )
+    with pytest.raises(DomainError) as denied:
+        standard.prepare(actor, workspace_id, request)
+    assert denied.value.code == "VALIDATION_PLAN_CHANGED"
+    first = _prepare(local, actor, scope, request)
+    assert first.steps[-1].state == "started"
+    assert first.steps[-1].gate == "backend_ruff"
+    assert _prepare(local, actor, scope, request) == first
+    assert len(entries(app)) == 3
+    assert request.lease_token not in str(_summary(first))
+    with pytest.raises(DomainError):
+        _prepare(
+            local,
+            actor,
+            SimpleNamespace(workspace_id=workspace_id, validation_approval_id="other"),
+            request,
+        )
+
+
+def test_supervised_console_rejects_nonisolated_or_unapproved_inputs(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from app.validation_journal import supervised
+
+    cli = supervised.parser()
+    for invalid in (
+        ["run", "--attachment", "attach"],
+        ["run", "--attachment", "a", "--stop-approval", "b", "--command", "shell"],
+        ["stage", "--storage", "../input"],
+        ["seal", "--bundle", "a" * 64],
+        ["advance", "--attachment", "a", "--stop-approval", "b", "--recover-attachment"],
+    ):
+        with pytest.raises(SystemExit):
+            cli.parse_args(invalid)
+    monkeypatch.setattr(supervised, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=False)))
+    monkeypatch.setattr(
+        supervised,
+        "parser",
+        lambda: SimpleNamespace(parse_args=lambda: SimpleNamespace(action="stage")),
+    )
+    monkeypatch.setattr(supervised, "_stage", lambda _: pytest.fail("no effect"))
+    assert supervised.main() == 1
+    assert "GUEST_BOOT_UNAVAILABLE" in capsys.readouterr().out
+
+
+def test_supervised_settlement_uses_the_exact_gate_and_replays_without_boot(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal import supervised as cli
+
+    records = []
+    profile = NS(
+        supervised=NS(operator_sid="owner"), storage_digest="1" * 64, activation_digest="2" * 64
+    )
+    step = NS(state="measured", gate="backend_tests", receipt=NS(measurement=NS(outcome="passed")))
+    previous = NS(digest="3" * 64, steps=(step,), state="active", intent=NS(journal_id="journal"))
+    intent = NS(effect_id="attachment", validation_journal_id="journal")
+    fence = NS(
+        guard=lambda: None,
+        recover_measurement=lambda entry, **kw: previous,
+        delivery=NS(require_detached=lambda entry: records.append(("detach", entry))),
+    )
+    context = NS(open_settled_gate=lambda att, stop: (fence, intent))
+    monkeypatch.setattr(
+        cli, "open_protected_controller", lambda: nullcontext(("root", profile, context))
+    )
+    monkeypatch.setattr(cli, "_elevated_owner", lambda: "owner")
+    monkeypatch.setenv(cli.PROFILE_ENV, "4" * 64)
+    monkeypatch.setattr(cli, "_verify_settlement_off", lambda f, i: records.append(("off", i)))
+    monkeypatch.setattr(
+        cli, "_advance_settled_gate", lambda f, i, m: records.append(("next", i)) or m
+    )
+    monkeypatch.setattr(
+        cli, "_store_record", lambda r, k, doc, g: records.append((k, doc)) or "5" * 64
+    )
+    monkeypatch.setattr(
+        cli, "run_configured_protected_gate", lambda *a, **kw: pytest.fail("no boot")
+    )
+    args = cli.parser().parse_args(
+        ["advance", "--attachment", "attachment", "--stop-approval", "stop"]
+    )
+    assert cli._gate(args)["settlement"] == "5" * 64
+    assert [r[0] for r in records] == ["detach", "off", "next", "controller-settled"]
+    assert records[-1][1]["maintenance"] == "4" * 64
+    records.clear()
+    step.receipt.measurement.outcome = "failed"
+    answer = cli._gate(args)
+    assert answer["steps"][0]["outcome"] == "failed"
+    assert [r[0] for r in records] == ["detach", "off", "controller-settled"]
+    records.clear()
+
+    def uncertain(*args):
+        cli.refuse()
+
+    monkeypatch.setattr(cli, "_verify_settlement_off", uncertain)
+    with pytest.raises(DomainError):
+        cli._gate(args)
+    assert records == [("detach", intent)]
+
+
+def _waiting_cutoff(raw, released, pipe, prepared, ready):
+    """Exercise the real standby protocol using an independent, inert child."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal import guest_launcher
+    from app.validation_journal.guest_boot import GuestBootClaim
+
+    claim = GuestBootClaim.model_validate_json(raw)
+
+    @contextmanager
+    def controller():
+        with _reopen_launcher_fixture(claim) as context:
+            try:
+                yield None, NS(supervised=True), context
+            finally:
+                released.set()
+
+    guest_launcher.open_protected_controller = controller
+    guest_launcher._standby_monitor(pipe, prepared, ready)
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Private Windows message pipe")
+@pytest.mark.parametrize("case", ["run", "cancel", "changed"])
+def test_supervised_standby_uses_exactly_one_fresh_claim(monkeypatch, case):
+    import multiprocessing
+    import sys
+    from datetime import timedelta
+    from functools import partial
+    from types import SimpleNamespace as NS
+    from uuid import uuid4
+
+    from app.validation_journal import guest_launcher as launcher
+    from app.validation_journal.guest_boot import GuestBootClaim
+
+    claim = GuestBootClaim(
+        journal_id="journal",
+        started_digest="1" * 64,
+        attachment_id="attach",
+        registration_id="registration",
+        enrollment_id="enrollment",
+        vm_id=uuid4(),
+        command_run_id="gate",
+        capsule_digest="2" * 64,
+        plan_hash="3" * 64,
+        stop_approval_id="stop",
+        activation_digest="4" * 64,
+        deadline=datetime.now(UTC) + timedelta(seconds=60),
+    )
+    released = multiprocessing.get_context("spawn").Event()
+    monkeypatch.setattr(launcher, "sys", NS(flags=NS(isolated=True), modules=sys.modules))
+    monkeypatch.setattr(
+        launcher, "_standby_monitor", partial(_waiting_cutoff, claim.model_dump_json(), released)
+    )
+    with launcher.prepare_supervised_monitor() as child:
+        child.wait()
+        assert not child.used and not released.is_set()
+        with pytest.raises(DomainError), launcher.prepare_supervised_monitor():
+            pytest.fail("second supervisor")
+        with pytest.raises(DomainError), launcher._watchdog(claim, _reopen_launcher_fixture):
+            pytest.fail("standby accepted a foreign resolver")
+        if case == "changed":
+            altered = claim.model_copy(update={"vm_id": uuid4()})
+            with (
+                pytest.raises(DomainError),
+                launcher._watchdog(altered, launcher.reopen_protected_maintenance),
+            ):
+                pytest.fail("wrong VM claim")
+        elif case == "run":
+            with launcher._watchdog(claim, launcher.reopen_protected_maintenance) as client:
+                assert child.used and not released.is_set()
+                client.check(claim)
+            with (
+                pytest.raises(DomainError),
+                launcher._watchdog(claim, launcher.reopen_protected_maintenance),
+            ):
+                pytest.fail("standby consumed twice")
+    assert released.wait(5) and launcher._standby.get() is None
+
+
+def test_combined_stage_seals_only_the_unclaimed_original_bundle(
+    native_delivery_bundle, monkeypatch, tmp_path, capsys
+):
+    import json
+    from hashlib import sha256
+    from types import SimpleNamespace as NS
+
+    from app.validation_journal import supervised as cli
+    from app.validation_runner.guest_backend import PublicationProfile
+
+    _, effects, registration, capsule, plan = native_delivery_bundle
+    guest = PublicationProfile(
+        provisioning=delivery_profile(),
+        systemd_run_sha256="a" * 64,
+        systemctl_sha256="b" * 64,
+        python_sha256="c" * 64,
+        optical_device_number=2816,
+        pnpm_sha256="d" * 64,
+        package_sha256="e" * 64,
+        lockfile_sha256="f" * 64,
+    )
+    scope = NS(
+        release="release-" + "a" * 40,
+        enrollment_sha256="a" * 64,
+        guest_profile_sha256="b" * 64,
+        template_sha256=guest.provisioning.image_digest,
+        template_layout_sha256="e" * 64,
+        workspace_id=effects.workspace_id,
+        validation_approval_id=effects.request.approval_id,
+        command_key_id="command",
+        observation_key_id="result",
+    )
+    enrolled = NS(
+        hostMachineGuid=registration.binding.host_machine_guid,
+        vmId=registration.binding.vm_id,
+        ownershipDigest=registration.binding.ownership_digest,
+        enrollmentId="fixture-test",
+    )
+    staged = NS(
+        registration_digest="6" * 64, capsule=capsule, image_byte_count=65536, image_digest="e" * 64
+    )
+    records = {}
+    sealed = []
+
+    def store(root, kind, content, recheck):
+        recheck()
+        records[kind] = content
+        return sha256(
+            content if isinstance(content, bytes) else json.dumps(content).encode()
+        ).hexdigest()
+
+    def seal(root, selected, bundle, collector, recheck):
+        assert selected is scope and bundle == records["guest-preboot"]
+        recheck()
+        sealed.append(bundle)
+        return "f" * 64, NS(sha256="7" * 64, byte_count=8192)
+
+    def stage(*args, **kwargs):
+        assert kwargs["binding"].vm_id == enrolled.vmId
+        assert kwargs["binding"].provisioning_digest == registration.binding.provisioning_digest
+        assert kwargs["resume_registration_digest"] in (None, staged.registration_digest)
+        intent = effects.prepare(
+            registration,
+            capsule,
+            plan,
+            "attach_media",
+            staged.image_digest,
+            65536,
+            expected_snapshot_digest=kwargs["expected_snapshot_digest"],
+        )
+        return staged, intent
+
+    monkeypatch.setenv(cli.PROFILE_ENV, "8" * 64)
+    monkeypatch.setattr(
+        cli, "_public_record", lambda *a: guest if a[-1] is PublicationProfile else enrolled
+    )
+    monkeypatch.setattr(cli, "NativeValidationTransfer", lambda **kw: None)
+    monkeypatch.setattr(cli, "stage_native_source", stage)
+    monkeypatch.setattr(cli, "staged_source_delivery", lambda *a: effects)
+    monkeypatch.setattr(cli, "_store_record", store)
+    monkeypatch.setattr(cli, "collector_provider", lambda p: None)
+    monkeypatch.setattr(cli, "seal_template", seal)
+
+    def apply(*argv):
+        return cli._staged(
+            cli.parser().parse_args(argv),
+            tmp_path,
+            NS(supervised=scope),
+            effects.service,
+            effects.actor,
+            effects.request,
+            lambda: None,
+        )
+
+    first = apply("stage")
+    assert "seal" not in first and not sealed
+    with pytest.raises(DomainError):
+        apply("seal", "--storage", first["storage"], "--bundle", "9" * 64)
+    assert not sealed
+    combined = apply("stage", "--seal", "--storage", first["storage"])
+    assert json.loads(capsys.readouterr().out)["staged"] == first
+    assert first["bundle"] == sha256(sealed[0]).hexdigest()
+    assert apply("seal", "--storage", first["storage"], "--bundle", first["bundle"]) == combined
+    intent = effects.prepare(
+        registration, capsule, plan, "attach_media", staged.image_digest, 65536
+    )
+    effects.claim(intent)
+    with pytest.raises(DomainError):
+        apply("stage", "--seal", "--storage", first["storage"])
+    assert sealed == [records["guest-preboot"]] * 2
