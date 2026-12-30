@@ -67,6 +67,16 @@ Native task-scoped runtime permissions still apply.
 An operator can grant those permissions for an admitted task. The scheduler
 creates no permission assignments.
 
+A selection receipt can occupy the active task slot before native planning
+is authorized. For `work_limit` with no eligible run, correlate the queued
+task with the supervisor's API log. `runtime_permission_denied` includes the
+permission key and decision reason. Check the current worker's permissions on
+the exact task and its admission under the current policy digest. Use the
+existing Planning setup or identity administration to authorize the exact task
+if the operator approves it. If the operator declines, use native cancellation
+to settle the admission and release capacity. Preserve both dispositions in
+the audit history.
+
 Each admission binds one immutable task input and native run specification
 to the current scheduler policy. The worker rechecks that binding and
 scheduler permission before dispatch. The run allows one structured request
@@ -106,6 +116,9 @@ while queued planning bindings and prior-digest development roots or same-task
 correction lineages fail closed. Drain or retire queued bindings and active
 development roots under the existing revision before updating, and admit
 post-cutover follow-ups as new tasks.
+Changes to `scheduled_planning.py` also change the scheduled improvement policy
+digest. An unplanned admission under the old digest still counts against
+capacity and needs disposition under the old revision before cutover.
 
 An operator can accept a scheduled planning result in Inbox and explicitly
 create a development draft. The review transaction creates the same-project

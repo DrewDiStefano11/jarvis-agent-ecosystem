@@ -83,3 +83,12 @@ qualification, authorization and lease checks. Its receipt and saved proposal
 can be recovered while the account is out of capacity, with zero repeat calls.
 The next request requires fresh capacity under the existing no-paid-fallback
 policy.
+
+Scheduled hosted planning checks the explicitly selected route's free
+eligibility after task authorization and before context assembly or queueing.
+When the route is unavailable, the scheduler logs
+`reason=free_route_unavailable` and leaves the current admission pending.
+The precheck does not reserve quota. The provider still reserves against
+the shared ledger at dispatch, using the actual request and current policy.
+Local planning remains a separately selected policy. Changing the selection
+changes the schedule digest and requires reconciliation of existing admissions.

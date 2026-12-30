@@ -2375,7 +2375,66 @@ async def test_planning_denied_before_catalog_and_context(
     )
     await planning.queue_scheduled_planning(app, scheduler)
     assert "runtime_permission_denied" in caplog.text
+    assert "permission=runtime.create" in caplog.text
     assert samples and owner not in samples
+    assert (
+        app.state.agent_runtime_service.repository.load_run(planning.RUN_PREFIX + selected.task_id)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_explicit_hosted_planner_defers_before_context_when_free_route_is_unavailable(
+    schedule_app, tmp_path, monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    from app.autonomous_worker.provisioning import configure_task_actor
+    from app.self_improvement import scheduled_planning as planning
+
+    app, actor, scheduler, policy, _, _ = schedule_app
+    await prepare_planner_fixture(app, scheduler, policy, actor, tmp_path)
+    scheduler.policy = scheduler.policy.model_copy(
+        update={
+            "planner_profile_sha256": None,
+            "remote_planner_provider": "groq",
+            "remote_planner_model": "openai/gpt-oss-120b",
+            "remote_planner_binding_sha256": "a" * 64,
+            "remote_context_authorized": True,
+        }
+    )
+    settings = app.state.settings
+    settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    settings.model_execution_mode = "free_only"
+    settings.model_verified_cloud_enabled = True
+    selected = await scheduler.tick(datetime.now(UTC))
+    assert selected.task_id is not None
+    configure_task_actor(app, selected.task_id, actor.stable_key)
+
+    checked = []
+
+    def free_eligible(model):
+        checked.append(model)
+        return False
+
+    monkeypatch.setattr(
+        planning,
+        "load_qualified_remote_planner",
+        lambda *_: (
+            None,
+            SimpleNamespace(model=scheduler.policy.remote_planner_model),
+            SimpleNamespace(free_eligible=free_eligible),
+        ),
+    )
+    monkeypatch.setattr(
+        planning, "load_qualified_planner", lambda *_: pytest.fail("selected a local fallback")
+    )
+    monkeypatch.setattr(
+        app.state.context_assembler, "assemble", lambda *_: pytest.fail("assembled context")
+    )
+    await planning.queue_scheduled_planning(app, scheduler)
+    assert checked == ["openai/gpt-oss-120b"]
+    assert "reason=free_route_unavailable" in caplog.text
     assert (
         app.state.agent_runtime_service.repository.load_run(planning.RUN_PREFIX + selected.task_id)
         is None
