@@ -30,6 +30,7 @@ class ImprovementSchedulePolicy(Contract):
     local_runtime_assignment_id: str | None = Field(
         default=None, pattern=r"^aperm-[a-zA-Z0-9_-]{1,74}$"
     )
+    hold_unstarted_task_id: str | None = Field(default=None, pattern=r"^task-improve-[a-f0-9]{32}$")
     planner_profile_sha256: Digest | None = None
     planner_profile_pool: tuple[Digest, ...] = Field(default=(), max_length=4)
     remote_planner_provider: Identifier | None = None
@@ -45,6 +46,8 @@ class ImprovementSchedulePolicy(Contract):
         data = handler(self)
         if self.local_runtime_assignment_id is None:
             data.pop("local_runtime_assignment_id", None)
+        if self.hold_unstarted_task_id is None:
+            data.pop("hold_unstarted_task_id", None)
         if self.maximum_review_pending_drafts == 0:
             data.pop("maximum_review_pending_drafts", None)
         if self.remote_planner_provider is None:
@@ -76,6 +79,8 @@ class ImprovementSchedulePolicy(Contract):
             raise ValueError("Planner profile pool pins must be distinct")
         if self.queue_planning and not (self.enabled and self.auto_admit):
             raise ValueError("Scheduled planning requires enabled automatic admission")
+        if self.hold_unstarted_task_id and not self.local_runtime_assignment_id:
+            raise ValueError("Holding a prior admission requires the local planning policy")
         if self.local_runtime_assignment_id and not (
             self.queue_planning
             and self.planner_profile_sha256

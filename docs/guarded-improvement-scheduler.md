@@ -166,5 +166,15 @@ blocks new admissions until explicit renewal. A new assignment changes the polic
 digest and never adopts old tasks. Unstarted unleased denied work, expired former
 assignments for that worker and paused validated plans awaiting review can yield
 up to eight slots in total while retaining semantic scope and history. At the
-bound, review or cancel held tasks before accepting more. Existing legacy
-admissions still need disposition under their original release before upgrading.
+bound, review or cancel held tasks before accepting more.
+
+During an upgrade the owner can also name one hold_unstarted_task_id in the
+new policy. Use the exact task-improve ID from the previous scheduler result.
+This permanent record remains queued for explicit disposition. It yields a
+slot only while it is the same worker's older admission with no local grant
+receipt, run or lease, and with a missing or denied creation or queue right.
+The old scope stays reserved. The new grant never starts that task. Omit this
+field to retain the original capacity accounting, or remove it after explicit
+disposition. A separate task with different evidence can continue at the next
+eligible interval. Replacing this policy requires a restart and changes its
+digest.

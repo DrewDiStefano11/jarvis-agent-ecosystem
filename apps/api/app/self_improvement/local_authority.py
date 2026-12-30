@@ -186,6 +186,62 @@ def waiting(session, identity, policy, *, include_expired=False):
     return held, min(eligible, key=lambda item: item[0])[1] if eligible else None
 
 
+def _held_legacy_task(session, identity, policy):
+    """Hold one exact prior scheduler admission without adopting it or clearing its scope."""
+    from sqlalchemy.orm import aliased
+
+    from app.self_improvement.backlog_repository import ENTRY_KIND
+    from app.self_improvement.schedule import CAPTURE, RESULT
+
+    task_id = policy.hold_unstarted_task_id
+    if not task_id:
+        return 0
+    capture = aliased(ImprovementRecordRow)
+    row = session.scalar(
+        select(TaskRow)
+        .join(
+            ImprovementRecordRow,
+            ImprovementRecordRow.payload["task_id"].as_string() == TaskRow.id,
+        )
+        .join(capture, capture.id == ImprovementRecordRow.baseline_id)
+        .where(
+            TaskRow.id == task_id,
+            TaskRow.status == "queued",
+            ImprovementRecordRow.kind == RESULT,
+            capture.kind == CAPTURE,
+            capture.baseline_id != policy_digest(policy),
+            ~select(AgentRuntimeRunRow.run_id)
+            .where(AgentRuntimeRunRow.task_id == task_id)
+            .exists(),
+            ~select(TaskLeaseRow.task_id).where(TaskLeaseRow.task_id == task_id).exists(),
+        )
+        .limit(1)
+    )
+    if (
+        row is None
+        or Task.model_validate(row.payload).createdBy != policy.actor_id
+        or session.get(ImprovementRecordRow, digest([KIND, task_id])) is not None
+        or not session.scalar(
+            select(ImprovementRecordRow.id)
+            .where(
+                ImprovementRecordRow.kind == ENTRY_KIND,
+                ImprovementRecordRow.payload["task_id"].as_string() == task_id,
+            )
+            .limit(1)
+        )
+    ):
+        return 0
+    return int(
+        any(
+            identity.check_permission_resource_access(
+                policy.actor_id, RUNTIME_PERMISSION_KEYS[action], "task", task_id, session=session
+            ).reason_code
+            in {"no_applicable_grant", "explicit_denial", "resource_denial"}
+            for action in ("create", "queue")
+        )
+    )
+
+
 def parked(session, identity, policy):
     try:
         grant(session, identity, policy)
@@ -215,7 +271,7 @@ def parked(session, identity, policy):
             .distinct()
             .limit(MAX_PARKED)
         ).all()
-        return min(held + len(reviews), MAX_PARKED)
+        return min(held + len(reviews) + _held_legacy_task(session, identity, policy), MAX_PARKED)
     except RuntimePermissionDeniedError:
         return 0
 

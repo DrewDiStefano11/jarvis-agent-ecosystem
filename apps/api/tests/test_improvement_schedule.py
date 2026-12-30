@@ -2845,3 +2845,71 @@ async def test_local_schedule_rechecks_at_lease_write(schedule_app, tmp_path, mo
     assert await app.state.autonomous_worker_service.run_once(worker.id, task_id=task_id) is None
     assert called == [1]
     assert app.state.repository.get_task_durable(task_id).status == "queued"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_access", ["legacy", "denied", "expired"])
+async def test_local_schedule_admits_an_independent_scope_without_rebinding_prior_work(
+    schedule_app, tmp_path, first_access
+):
+    from app.db.models import AgentPermissionAssignmentRow
+    from app.models.identity import AssignPermissionRequest
+    from app.self_improvement.schedule import ImprovementScheduler
+    from app.self_improvement.scheduled_planning import RUN_PREFIX, queue_scheduled_planning
+
+    app, actor, scheduler, *_ = configure_refill(schedule_app, maximum=1)
+    now = datetime.now(UTC)
+    if first_access == "legacy":
+        first = await scheduler.tick(now)
+    app, actor, scheduler, _, permissions, grant = await standing_fixture(schedule_app, tmp_path)
+    if first_access == "legacy":
+        with scheduler.sessions() as db:
+            assert scheduler.admission_capacity(db).work_slots_used == 1
+        scheduler.policy = scheduler.policy.model_copy(
+            update={"hold_unstarted_task_id": first.task_id}
+        )
+    else:
+        first = await scheduler.tick(now)
+        if first_access == "denied":
+            app.state.identity_service.assign_permission(
+                actor.actor_id,
+                AssignPermissionRequest(
+                    permission_id=permissions["runtime.queue"],
+                    effect="deny",
+                    resource_type="task",
+                    resource_id=first.task_id,
+                ),
+            )
+        else:
+            with scheduler.sessions.begin() as db:
+                row = db.get(
+                    AgentPermissionAssignmentRow, scheduler.policy.local_runtime_assignment_id
+                )
+                row.starts_at = now - timedelta(days=2)
+                row.expires_at = now - timedelta(days=1)
+            replacement = app.state.identity_service.assign_permission(actor.actor_id, grant)
+            scheduler.policy = scheduler.policy.model_copy(
+                update={"local_runtime_assignment_id": replacement.id}
+            )
+    app.state.settings.improvement_schedule_json = scheduler.policy.model_dump_json()
+    restarted = ImprovementScheduler(
+        app.state.repository,
+        app.state.broker,
+        app.state.identity_service,
+        app.state.settings.improvement_schedule_policy,
+        source_factory=scheduler.source_factory,
+        resources=lambda: True,
+    )
+    with restarted.sessions() as db:
+        assert restarted.admission_capacity(db).work_slots_used == 0
+    second = await restarted.tick(now + timedelta(seconds=scheduler.policy.interval_seconds))
+    assert second.outcome == "selected" and second.task_id != first.task_id
+    await queue_scheduled_planning(app, restarted)
+    runtime = app.state.agent_runtime_service.repository
+    assert runtime.load_run(RUN_PREFIX + first.task_id) is None
+    assert runtime.load_run(RUN_PREFIX + second.task_id).state == "queued"
+    assert app.state.repository.get_task_durable(first.task_id).status == "queued"
+    with restarted.sessions() as db:
+        assert restarted.admission_capacity(db).work_slots_used == 1
+        count, scopes = restarted.backlog.backlog.active_scopes_in_session(db)
+        assert count == len(scopes) == 2
