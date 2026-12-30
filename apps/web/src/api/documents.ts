@@ -4,6 +4,11 @@ export const documentFormats = ['pdf', 'docx', 'xlsx', 'csv', 'txt', 'md', 'json
 export type DocumentFormat = (typeof documentFormats)[number]
 export type DocumentStatus = 'pending' | 'processing' | 'ready' | 'partial' | 'failed'
 
+export const documentStatuses: Record<DocumentStatus, string> = {
+  pending: 'Awaiting processing', processing: 'Processing', ready: 'Ready',
+  partial: 'Partial extraction', failed: 'Processing failed',
+}
+
 export interface LibraryDocument {
   id: string
   name: string
@@ -30,6 +35,17 @@ export interface Evidence {
     cells: string | null
   }
   text: string
+}
+
+export function documentLocation(source: Evidence) {
+  const place = source.location
+  return [
+    place.page && `Page ${place.page}`,
+    place.section,
+    place.worksheet && `Worksheet ${place.worksheet}`,
+    place.cells ?? (place.rowStart && (place.rowEnd && place.rowEnd !== place.rowStart
+      ? `Rows ${place.rowStart}–${place.rowEnd}` : `Row ${place.rowStart}`)),
+  ].filter(Boolean).join(' · ') || `Passage ${source.segment}`
 }
 
 export interface DocumentAnswer {

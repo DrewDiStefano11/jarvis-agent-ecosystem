@@ -1,28 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { documentFormats, documentsApi, type DocumentStatus, type Evidence, type LibraryDocument } from '../api/documents'
+import { documentFormats, documentLocation as location, documentStatuses as statuses, documentsApi, type LibraryDocument } from '../api/documents'
 import { useAppStore } from '../state/AppStore'
 import { documentError, useDocuments, type DocumentPreviewState } from '../state/useDocuments'
 import { projectTitle } from '../state/projectVisual'
 import '../styles/documents.css'
 
-const statuses: Record<DocumentStatus, string> = {
-  pending: 'Awaiting processing', processing: 'Processing', ready: 'Ready', partial: 'Partial extraction', failed: 'Processing failed',
-}
-
 function fileSize(bytes: number) {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
   return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`
-}
-
-function location(source: Evidence) {
-  const place = source.location
-  return [
-    place.page && `Page ${place.page}`,
-    place.section,
-    place.worksheet && `Worksheet ${place.worksheet}`,
-    place.cells ?? (place.rowStart && `Row ${place.rowStart}`),
-  ].filter(Boolean).join(' · ') || `Passage ${source.segment}`
 }
 
 function saveFile(blob: Blob, name: string) {
@@ -62,8 +48,10 @@ function DocumentPreview({ preview, close, navigate }: {
   )
 }
 
-function DocumentWorkspace({ project, conversation }: { project: string; conversation: string }) {
-  const state = useDocuments(project, conversation)
+function DocumentWorkspace({ project, conversation, citation }: {
+  project: string; conversation: string; citation?: { id: string; index: number }
+}) {
+  const state = useDocuments(project, conversation, citation)
   const { list, listError, filters, setFilters, selected, answer, busy, asking, preview, openPreview } = state
   const [question, setQuestion] = useState('')
   const [confirm, setConfirm] = useState<string | null>(null)
@@ -231,6 +219,10 @@ export function Documents() {
   const [params, setParams] = useSearchParams()
   const project = params.get('project') ?? ''
   const conversation = params.get('conversation') ?? ''
+  const id = params.get('document') ?? ''
+  const index = Number(params.get('passage'))
+  const citation = /^[0-9a-f-]{36}$/i.test(id) && Number.isInteger(index) && index >= 1 && index <= 300
+    ? { id, index } : undefined
   const projects = [...new Set(tasks.flatMap(task => task.projectId ? [task.projectId] : []))]
   const showcase = Boolean(import.meta.env.VITE_SHOWCASE)
   useEffect(() => {
@@ -239,6 +231,7 @@ export function Documents() {
 
   function select(key: string, value: string) {
     const next = new URLSearchParams(params)
+    if (key === 'project') { next.delete('document'); next.delete('passage') }
     if (value) next.set(key, value)
     else next.delete(key)
     setParams(next)
@@ -266,6 +259,6 @@ export function Documents() {
     </header>
     {historyError && <p role="alert">{historyError}</p>}
     {showcase ? <p>Document storage is available in the local operator workspace.</p> :
-      <DocumentWorkspace key={project} project={project} conversation={conversation} />}
+      <DocumentWorkspace key={`${project}/${id}/${index}`} project={project} conversation={conversation} citation={citation} />}
   </div>
 }
