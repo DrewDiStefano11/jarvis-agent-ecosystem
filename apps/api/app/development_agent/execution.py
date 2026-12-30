@@ -17,12 +17,11 @@ from app.development_agent.config import (
 )
 from app.development_agent.context import refuse
 from app.development_agent.dispatch import DevelopmentDispatchService, protected_storage
-from app.development_agent.proposals import DevelopmentProposalService
+from app.development_agent.proposals import DevelopmentProposalService, proposal_for_plan
 from app.development_agent.repository import DevelopmentAdmissionRow, DevelopmentDispatchRow
 from app.model_providers.budget import TaskBudget
 from app.model_providers.errors import ModelProviderError
 from app.model_qualification.scheduled_routing import verify_coding_dispatch
-from app.models.development_agent import DevelopmentProposal
 from app.models.development_dispatch import DevelopmentAdmission, DevelopmentIteration
 from app.models.source_mutation import ApplySourceMutation
 from app.models.workspace_creation import CreateWorkspaceRequest, WorkspaceCreationRecord
@@ -561,7 +560,7 @@ class DevelopmentExecutor:
                 raise
             editing = None
         if editing is None:
-            proposal = DevelopmentProposal.model_validate_json(current.response.content)
+            proposal = proposal_for_plan(current.response, root.plan.limits)
 
             def commit_guard(session):
                 self.enabled()

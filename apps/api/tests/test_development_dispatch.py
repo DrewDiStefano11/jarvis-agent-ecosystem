@@ -557,6 +557,12 @@ def test_native_dispatch_response_restart_and_one_root_budget(development):
     assert not record.reservation.request.tools
     assert record.reservation.context_manifest["includedSources"]
     response = result(record)
+    for invalid in ('{"summary":"private-reply"}', '{"files":[],"files":[]}', "[]", "[" * 2000):
+        with pytest.raises(DomainError) as failure:
+            service.validate_response(record, root, result(record, content=invalid))
+        assert failure.value.code == "DEVELOPMENT_RESPONSE_INVALID"
+        assert "private-reply" not in str(failure.value)
+        assert failure.value.__context__ is None
     received = service.receive(
         actor, context.workspace_id, authority, record.reservation.dispatch_id, response
     )
@@ -977,3 +983,66 @@ def test_one_dispatch_requires_one_complete_current_checkpoint_snapshot(developm
                 service.require_acknowledged(actor, record)
             assert caught.value.code == code
         assert calls == [(context.runtime_run_id, actor)]
+
+
+def test_optional_final_lf_is_limited_to_an_exact_single_new_local_file():
+    from types import SimpleNamespace
+
+    from app.development_agent.proposals import proposal_for_plan
+
+    path = "apps/api/tests/test_control.py"
+    data = dict(
+        provider="ollama",
+        local_endpoint="http://127.0.0.1:11434",
+        coding_profile_sha256="a" * 64,
+        completion_criteria=("Add the selected test.",),
+        model="qualified:4b",
+        maximum_dispatches=1,
+    )
+    previous = DevelopmentLimits(**data)
+    assert "final_lf_for_new_file" not in previous.model_dump(mode="json")
+    data["final_lf_for_new_file"] = path
+    policy = DevelopmentLimits(**data)
+    assert policy.model_dump(mode="json")["final_lf_for_new_file"] == path
+    for invalid in (
+        dict(final_lf_for_new_file="test.txt"),
+        dict(final_lf_for_new_file="../test.py"),
+        dict(coding_profile_sha256=None),
+        dict(provider="external"),
+        dict(local_endpoint=None),
+        dict(maximum_dispatches=2),
+        dict(allow_delete=True),
+    ):
+        with pytest.raises(ValidationError):
+            DevelopmentLimits(**(data | invalid))
+
+    def response(text, *, extra=False, **fields):
+        file = dict(path=path, text=text, operation="add", before_digest=None) | fields
+        payload = dict(
+            context_hash="e" * 64,
+            summary="Example",
+            completion_criteria=["Example"],
+            files=[file, file | {"path": "two.py"}] if extra else [file],
+        )
+        return SimpleNamespace(content=json.dumps(payload))
+
+    for text in ("# one", "# café", "# one\r\n", "# one\n\n", "# one\n"):
+        receipt = response(text)
+        before = receipt.content
+        assert proposal_for_plan(receipt, previous).files[0].text == text
+        expected = text if text.endswith("\n") else text + "\n"
+        for _ in range(2):
+            assert proposal_for_plan(receipt, policy).files[0].text == expected
+            assert receipt.content == before
+    for invalid in (
+        response("# test", operation="modify", before_digest="b" * 64),
+        response(None, operation="delete", before_digest="b" * 64),
+        response("# test", path="two.py"),
+        response("# test", extra=True),
+        response(""),
+        response("line\r"),
+        response("a" * 65536),
+    ):
+        with pytest.raises(DomainError) as exc:
+            proposal_for_plan(invalid, policy)
+        assert exc.value.code == "DEVELOPMENT_PROPOSAL_INVALID"
