@@ -682,6 +682,15 @@ def _activation_check(
         return _fail(
             "activation_record", "storage", "ACTIVATION_STORAGE_MISMATCH", "storage_mismatch"
         )
+    if "serviceDiskLocation" in parsed and (
+        not versioned or parsed["serviceDiskLocation"] != "protected-root-v1"
+    ):
+        return _fail(
+            "activation_record",
+            "disk",
+            "ACTIVATION_SERVICE_DISK_INVALID",
+            "service_disk_location_mismatch",
+        )
     if versioned:
         registered_storage = parsed.get("storageSha256")
         if not _valid_digest(registered_storage) or parsed.get("serviceDiskName") != (

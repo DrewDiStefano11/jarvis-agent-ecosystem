@@ -483,3 +483,76 @@ def test_protected_backend_profile_rechecks_exact_unit(isolation_bundle, name, m
         executor.control.cleanup_guard("unowned.service")
     executor.control.cleanup_guard(unit)
     assert cleaned == [(expected, unit)]
+
+
+@pytest.mark.parametrize("lost_frame", [True, False])
+def test_cold_boot_only_retries_prechallenge_connect(isolation_bundle, monkeypatch, lost_frame):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.models.guest_observation import GuestCommandBinding
+    from app.validation_runner import guest_boot_proof as proof
+
+    plan, owner, capsule, _ = isolation_bundle
+    assignment = GuestCommandBinding.model_validate(
+        binding(plan, owner, capsule, describe_invocations(plan)[0])
+    )
+    claim = SimpleNamespace(
+        vm_id=assignment.vm_id,
+        enrollment_id=assignment.enrollment_id,
+        journal_id=assignment.journal_id,
+        started_digest=assignment.started_digest,
+        capsule_digest=assignment.capsule_digest,
+        command_run_id=assignment.command_run_id,
+        plan_hash=assignment.execution_plan_hash,
+        deadline=datetime.now(UTC) + timedelta(seconds=60),
+    )
+    secret = b"h" * 32
+    attempts = []
+    writes = []
+
+    class Socket:
+        def __init__(self, *args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def settimeout(self, seconds):
+            assert 0 < seconds <= 5
+
+        def connect(self, target):
+            assert target == (str(claim.vm_id), proof.SERVICE_ID)
+            attempts.append(target)
+            if len(attempts) == 1:
+                raise TimeoutError
+            if len(attempts) == 2:
+                raise ConnectionRefusedError
+            assert len(attempts) == 3
+
+        def getpeername(self):
+            return attempts[-1]
+
+    def read(*_):
+        if lost_frame:
+            raise TimeoutError
+        return proof._answer(writes[0], secret, assignment).model_dump(mode="json")
+
+    monkeypatch.setattr(proof, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(
+        proof,
+        "socket",
+        SimpleNamespace(socket=Socket, AF_HYPERV=34, HV_PROTOCOL_RAW=1, SOCK_STREAM=1),
+    )
+    monkeypatch.setattr(proof, "_send", lambda _, frame, *args: writes.append(frame))
+    monkeypatch.setattr(proof, "_receive", read)
+    monkeypatch.setattr(proof, "sleep", lambda _: None)
+    if lost_frame:
+        with pytest.raises(TimeoutError):
+            proof.authenticate_boot(secret, claim, lambda: None)
+    else:
+        assert proof.authenticate_boot(secret, claim, lambda: None) == assignment
+    assert len(attempts) == 3 and len(writes) == 1

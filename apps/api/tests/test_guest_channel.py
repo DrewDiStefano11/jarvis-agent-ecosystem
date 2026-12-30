@@ -373,6 +373,8 @@ def test_controller_offline_registry_fails_closed(change):
         "foreign_storage",
         "no_storage",
         "versioned",
+        "protected_root",
+        "unversioned_root",
         "wrong_disk_name",
     ],
 )
@@ -405,14 +407,16 @@ def test_protected_activation_is_bound_to_original_enrollment(case):
         record["storageSha256"] = "7" * 64
     if case == "no_storage":
         del record["storageSha256"]
-    if case == "versioned":
+    if case in {"protected_root", "unversioned_root"}:
+        record["serviceDiskLocation"] = "protected-root-v1"
+    if case in {"versioned", "protected_root"}:
         record["serviceDiskName"] = "service-" + "6" * 64 + ".vhdx"
     if case == "wrong_disk_name":
         record["serviceDiskName"] = "service-" + "7" * 64 + ".vhdx"
     raw = json.dumps(record).encode()
     digest = "5" * 64 if case == "digest" else sha256(raw).hexdigest()
-    versioned = case in {"versioned", "wrong_disk_name"}
-    if case in {"ok", "versioned"}:
+    versioned = case in {"versioned", "wrong_disk_name", "protected_root"}
+    if case in {"ok", "versioned", "protected_root"}:
         _check_activation(
             raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned
         )
@@ -721,6 +725,7 @@ def test_activation_preflight_wrong_vm_identity_is_enrollment_mismatch(tmp_path)
     "mutation,detail",
     [
         ({"serviceDiskSha256": "3" * 64}, "service_disk_mismatch"),
+        ({"serviceDiskLocation": "../other"}, "service_disk_location_mismatch"),
         ({"serviceDiskName": "service-" + "7" * 64 + ".vhdx"}, "service_disk_name_mismatch"),
     ],
 )

@@ -23,14 +23,23 @@ def refuse():
     ) from None
 
 
-def private_acl(fd, service_sid):
+def vm_reader(vm_id):
+    """The Windows virtual account of this exact enrolled Hyper-V VM."""
+    from uuid import UUID
+
+    if type(vm_id) is not UUID or not vm_id.int:
+        refuse()
+    return "S-1-5-83-1-" + "-".join(str(x) for x in unpack_from("<IIII", vm_id.bytes_le))
+
+
+def private_acl(fd, service_sid, *, media_vm=None):
     """Inspect the opened object's protected owner/DACL; never change permissions."""
     import msvcrt
 
-    private_windows_acl(msvcrt.get_osfhandle(fd), service_sid)
+    private_windows_acl(msvcrt.get_osfhandle(fd), service_sid, media_vm=media_vm)
 
 
-def private_windows_acl(handle, service_sid):
+def private_windows_acl(handle, service_sid, *, media_vm=None):
     """Inspect a native file or directory handle without changing its ACL."""
     from ctypes import wintypes
 
@@ -101,7 +110,20 @@ def private_windows_acl(handle, service_sid):
             kind = ctypes.c_ubyte.from_address(entry.value).value
             if kind == 1:  # ACCESS_DENIED_ACE cannot grant access.
                 continue
-            if kind != 0 or sid_string(entry.value + 8) not in permitted:
+            if kind != 0:
+                refuse()
+            sid = sid_string(entry.value + 8)
+            if sid in permitted:
+                continue
+            # Only the registered source ISO can grant a direct FILE_GENERIC_READ
+            # ACE to its own VM. Never grant directory, secret, or write access.
+            if (
+                media_vm is None
+                or service_sid != "S-1-5-32-544"
+                or sid != vm_reader(media_vm)
+                or ctypes.c_ubyte.from_address(entry.value + 1).value != 0
+                or ctypes.c_uint32.from_address(entry.value + 4).value != 0x120089
+            ):
                 refuse()
     finally:
         if descriptor.value:
@@ -162,7 +184,9 @@ class DeletionHandle:
 
 
 @contextmanager
-def deletion_handle(path, identity, *, directory, service_sid, deletable=True, allow_missing=False):
+def deletion_handle(
+    path, identity, *, directory, service_sid, deletable=True, allow_missing=False, media_vm=None
+):
     import msvcrt
     from ctypes import wintypes
 
@@ -206,7 +230,12 @@ def deletion_handle(path, identity, *, directory, service_sid, deletable=True, a
             or os.path.normcase(windows_final_path(fd)) != os.path.normcase(str(path))
         ):
             refuse()
-        private_acl(fd, service_sid)
+        if media_vm is not None and service_sid == "S-1-5-32-544":
+            if directory or path.name != "source.iso":
+                refuse()
+            private_acl(fd, service_sid, media_vm=media_vm)
+        else:
+            private_acl(fd, service_sid)
         ordinary_streams(fd, kernel, directory=directory)
         yield opened
     finally:
@@ -298,6 +327,9 @@ def cleanup_registered_storage(
                         item.identity,
                         directory=item.kind == "directory",
                         service_sid=registration.service_sid,
+                        media_vm=registration.binding.vm_id
+                        if item.path == "source.iso" and item.kind == "file"
+                        else None,
                         allow_missing=True,
                     )
                 )

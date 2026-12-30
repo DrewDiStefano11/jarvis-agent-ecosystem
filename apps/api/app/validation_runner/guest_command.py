@@ -296,15 +296,25 @@ class NativeGuestCommandChannel:
             def guard():
                 self.guard()
                 self.boundary(command.binding)
-                authority_check()
                 if not command.issued_at <= datetime.now(UTC) < command.expires_at:
                     refuse()
 
+            # Perform the full journal, VM and permission check immediately
+            # before connecting. The guest waits five seconds for the entire
+            # frame including EOF. Within it, challenge the independent live
+            # cutoff and verify binding and expiry on every write.
+            authority_check()
+            guard()
             deadline = _deadline(5)
             with socket.socket(
                 socket.AF_HYPERV, socket.SOCK_STREAM, socket.HV_PROTOCOL_RAW
             ) as connection:
-                connection.settimeout(_remaining(deadline, guard))
+                connection.settimeout(
+                    min(
+                        _remaining(deadline, guard),
+                        max(0, (command.expires_at - datetime.now(UTC)).total_seconds()),
+                    )
+                )
                 target = (str(command.binding.vm_id), SERVICE_ID)
                 connection.connect(target)
                 if tuple(connection.getpeername()) != target:
@@ -326,7 +336,10 @@ def receive_guest_command(*, authority_check, ready=None):
             listener.listen(1)
             if ready is not None:
                 ready()
-                deadline = _deadline(5)
+                # The protected host must authenticate the boot, recheck the
+                # VM and record its one-shot claim before it can connect.
+                # Waiting for that connection grants no execution authority.
+                deadline = _deadline(30)
             while True:
                 listener.settimeout(min(0.1, _remaining(deadline, authority_check)))
                 try:
@@ -338,7 +351,7 @@ def receive_guest_command(*, authority_check, ready=None):
                 if peer[0] != socket.VMADDR_CID_HOST:
                     refuse()
                 return SignedGuestCommand.model_validate(
-                    _receive(connection, deadline, authority_check)
+                    _receive(connection, min(deadline, _deadline(5)), authority_check)
                 )
     except (OSError, ValueError, TypeError):
         refuse()

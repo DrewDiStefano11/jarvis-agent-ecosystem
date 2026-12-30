@@ -101,7 +101,7 @@ def prove_boot(secret, binding, guard):
 
 
 def authenticate_boot(secret, claim, guard):
-    """Only a refused pre-connection is retryable. Never repeat a challenge."""
+    """Retry only while connecting to the cold guest. Never repeat a challenge."""
     if (
         os.name != "nt"
         or not hasattr(socket, "AF_HYPERV")
@@ -125,11 +125,15 @@ def authenticate_boot(secret, claim, guard):
     while True:
         _remaining(end, guard)
         with socket.socket(socket.AF_HYPERV, socket.SOCK_STREAM, socket.HV_PROTOCOL_RAW) as conn:
-            limit = min(end, _deadline(5))
-            conn.settimeout(_remaining(limit, guard))
+            # Include repeated, independent watchdog challenges when receiving
+            # the proof. The guest's frame bound and claim deadline are unchanged.
+            limit = min(end, _deadline(15))
+            conn.settimeout(min(5, _remaining(limit, guard)))
             try:
                 conn.connect(target)
-            except ConnectionRefusedError:
+            except (ConnectionRefusedError, TimeoutError):
+                # No challenge has been sent. All subsequent errors, including
+                # a partial frame or a receive timeout, terminate this boot.
                 pass
             else:
                 if tuple(conn.getpeername()) != target:

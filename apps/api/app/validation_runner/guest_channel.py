@@ -186,8 +186,11 @@ class NativeGuestObservationChannel:
             with socket.socket(
                 socket.AF_HYPERV, socket.SOCK_STREAM, socket.HV_PROTOCOL_RAW
             ) as connection:
-                deadline = min(limit, _deadline(5))
-                connection.settimeout(_remaining(deadline, current))
+                # A full native VM inspection and watchdog challenge surrounds
+                # each frame read. Charge these against the hard execution
+                # deadline, with a separate bound on the connect operation.
+                deadline = min(limit, _deadline(30 if end is not None else 5))
+                connection.settimeout(min(5, _remaining(deadline, current)))
                 try:
                     connection.connect(target)
                 except ConnectionRefusedError:
@@ -219,7 +222,9 @@ def publish_guest_observation(observation, *, authority_check):
             if isinstance(observation, SignedGuestObservation)
             else observation
         )
-        deadline = _deadline(5)
+        # A completed result may precede the host's post-dispatch checks.
+        # No command is accepted here. Retain the five-second frame bound.
+        deadline = _deadline(30)
         _remaining(deadline, authority_check)
         with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM, 0) as listener:
             listener.bind((socket.VMADDR_CID_ANY, PORT))
@@ -234,6 +239,11 @@ def publish_guest_observation(observation, *, authority_check):
             with connection:
                 if peer[0] != socket.VMADDR_CID_HOST:
                     refuse()
-                _send(connection, observation.model_dump(mode="json"), deadline, authority_check)
+                _send(
+                    connection,
+                    observation.model_dump(mode="json"),
+                    min(deadline, _deadline(5)),
+                    authority_check,
+                )
     except (OSError, ValueError, TypeError):
         refuse()

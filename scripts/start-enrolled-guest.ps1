@@ -26,6 +26,21 @@ function Assert-PrivateObject([string]$Path) {
         if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted) { throw 'Unexpected access' }
     }
 }
+function Assert-AssignedDisk([string]$Path, [Security.Principal.SecurityIdentifier]$Principal) {
+    $item = Get-Item -LiteralPath $Path -Force
+    $acl = Get-Acl -LiteralPath $Path
+    $allowed = [Security.AccessControl.FileSystemRights]'Read, Write, Synchronize'
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $acl.AreAccessRulesProtected -or
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') { throw 'Unprotected assigned disk' }
+    $access = $false
+    foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+        if ($ace.AccessControlType -ne 'Allow' -or $ace.IdentityReference.Value -in @('S-1-5-18','S-1-5-32-544')) { continue }
+        if ($ace.IdentityReference.Value -cne $Principal.Value -or $ace.IsInherited -or
+            [int]$ace.FileSystemRights -ne [int]$allowed) { throw 'Foreign disk access' }
+        $access = $true
+    }
+    if (-not $access) { throw 'Enrolled VM disk access missing' }
+}
 function Read-PinnedRecord([string]$Name,[string]$Expected) {
     $path=Join-Path $PSScriptRoot $Name
     Assert-PrivateObject $path
@@ -35,6 +50,13 @@ function Read-PinnedRecord([string]$Name,[string]$Expected) {
     try { $actual=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') } finally { $sha.Dispose() }
     if ($actual -ne $Expected) { throw 'Record mismatch' }
     [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+}
+function New-LaunchMarker([string]$Path) {
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    return [IO.FileStream]::new($Path,[IO.FileMode]::CreateNew,
+        [Security.AccessControl.FileSystemRights]::FullControl,
+        [IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,$acl)
 }
 function Assert-Current {
     $remaining=$DeadlineMs-[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -79,7 +101,14 @@ try {
             $active.serviceDiskName -cne "service-$($active.storageSha256).vhdx") { throw 'Protected service disk required' }
         $serviceDiskName=$active.serviceDiskName
     }
-    $osDisk=Join-Path (Join-Path $PSScriptRoot $enrolled.vmName) $serviceDiskName
+    if ($active.PSObject.Properties['serviceDiskLocation']) {
+        if (!$versioned -or $active.serviceDiskLocation -cne 'protected-root-v1') { throw 'Unknown service disk location' }
+        $osDisk=Join-Path $PSScriptRoot $serviceDiskName
+        $diskPrincipal=[Security.Principal.NTAccount]::new("NT VIRTUAL MACHINE\$VmId").Translate([Security.Principal.SecurityIdentifier])
+        Assert-AssignedDisk $osDisk $diskPrincipal
+    } else {
+        $osDisk=Join-Path (Join-Path $PSScriptRoot $enrolled.vmName) $serviceDiskName
+    }
     $source=(Get-VMDvdDrive -VM (Get-VM -Id $VmId)).Path
     if (!$source -or $source -ne $SourcePath -or $source -isnot [string] -or $source -notmatch '^[a-zA-Z]:\\.+\\source\.iso$') { throw 'Missing optical source' }
     foreach ($path in @($base,(Split-Path $osDisk -Parent),$osDisk,$source)) {
@@ -89,22 +118,37 @@ try {
     if ((Get-Item -LiteralPath $source).Length -gt 140000000 -or (Get-FileHash -LiteralPath $source).Hash -ne $SourceDigest -or
         (Get-FileHash -LiteralPath $base).Hash -ne $enrolled.parentSha256 -or (Get-FileHash -LiteralPath $osDisk).Hash -ne $active.serviceDiskSha256) { throw 'Image mismatch' }
     $vm=Assert-Current
-    $claim=Join-Path $PSScriptRoot ("start-"+$ClaimDigest+".claim")
-    $file=[IO.File]::Open($claim,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    if ($active.PSObject.Properties['serviceDiskLocation']) { Assert-AssignedDisk $osDisk $diskPrincipal }
+    # One irreversible per-disk interlock in addition to the native per-run
+    # interlock. Offline abort competes for this exact file even if the boot
+    # process has not created its journal-specific start marker yet.
+    $gate=$null
     try {
-        # Stop and start compete for the same exclusive, never-reused claim.
-        # A crash before Running leaves an ambiguous marker, never proof of Off.
-        $file.WriteByte(0)
-        $file.Flush($true)
-        if ($DeadlineMs -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { throw 'Expired' }
-        Start-VM -VM $vm -ErrorAction Stop | Out-Null
-        $vm=Get-VM -Id $VmId -ErrorAction Stop
-        if ($vm.State -ne 'Running' -or $vm.Notes -cne "jarvis-validation-v1:$OwnerDigest") { throw 'Start uncertain' }
-        $bytes=[Text.Encoding]::ASCII.GetBytes('running:' + $ClaimDigest)
-        $file.Position=0
-        $file.Write($bytes,0,$bytes.Length)
-        $file.Flush($true)
-    } finally { $file.Dispose() }
+        if ($active.PSObject.Properties['serviceDiskLocation']) {
+            $lock=Join-Path $PSScriptRoot ("gate-"+$active.storageSha256+".claim")
+            $gate=New-LaunchMarker $lock
+            $attempt=[Text.Encoding]::ASCII.GetBytes("boot:$ClaimDigest")
+            $gate.Write($attempt,0,$attempt.Length)
+            $gate.Flush($true)
+            $vm=Assert-Current
+        }
+        $claim=Join-Path $PSScriptRoot ("start-"+$ClaimDigest+".claim")
+        $file=New-LaunchMarker $claim
+        try {
+            # Stop and start compete for the same exclusive, never-reused claim.
+            # A crash before Running leaves an ambiguous marker, never proof of Off.
+            $file.WriteByte(0)
+            $file.Flush($true)
+            if ($DeadlineMs -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { throw 'Expired' }
+            Start-VM -VM $vm -ErrorAction Stop | Out-Null
+            $vm=Get-VM -Id $VmId -ErrorAction Stop
+            if ($vm.State -ne 'Running' -or $vm.Notes -cne "jarvis-validation-v1:$OwnerDigest") { throw 'Start uncertain' }
+            $bytes=[Text.Encoding]::ASCII.GetBytes('running:' + $ClaimDigest)
+            $file.Position=0
+            $file.Write($bytes,0,$bytes.Length)
+            $file.Flush($true)
+        } finally { $file.Dispose() }
+    } finally { if ($gate) { $gate.Dispose() } }
     @{vmId="$VmId";claimDigest=$ClaimDigest;state='running';commandOutcome='unmeasured'} | ConvertTo-Json -Compress
 } catch {
     [Console]::Error.WriteLine('HYPERV_START_RECONCILIATION_REQUIRED')

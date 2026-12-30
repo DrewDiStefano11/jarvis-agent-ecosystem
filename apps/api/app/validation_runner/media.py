@@ -228,6 +228,7 @@ def _pinned_registered_image(root, registration, image_digest, image_byte_count,
                 entry.identity,
                 directory=False,
                 service_sid=registration.service_sid,
+                media_vm=registration.binding.vm_id,
                 deletable=False,
             )
         )
