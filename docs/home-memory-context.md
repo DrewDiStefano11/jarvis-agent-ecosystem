@@ -17,9 +17,32 @@ are excluded before ranking. Generic question words alone do not trigger a
 memory search. If the memory read fails, Home discards partial matches and
 continues with same-thread history and the current user message.
 
+Home matches whole words in saved text and topics. Optional semantic recall adds
+paraphrase matches after keyword matches. To enable it, set
+`JARVIS_MEMORY_EMBEDDING_MODEL` to an already installed exact local tag such as
+`all-minilm:latest` and `JARVIS_MEMORY_EMBEDDING_DIGEST` to its full 64-character
+manifest digest from that Ollama server's `/api/tags` response. Use a loopback
+Ollama instance with cloud functionality disabled (`OLLAMA_NO_CLOUD=1`). Restart
+the API after changing the settings and enable workspace recall in Personal
+memory. Configuration can be reverted by clearing both values and restarting the API.
+
+Inside the ordinary Home model capacity slot, JARVIS checks the exact local
+manifest and sends one bounded batch of the redacted query and up to 24 eligible
+records to `/api/embed`. Local cosine scores of at least 0.45 qualify. The batch
+starts with up to 12 keyword matches and fills from recent eligible records.
+Keyword recall still works after an embedding error, timeout, or digest mismatch.
+Embeddings are request-scoped. There is no vector database, separate record
+lifecycle, or schema upgrade. See the [initial synthetic comparison](memory-retrieval-evaluation.md)
+and the [competitive evaluation](competitive-memory-evaluation.md).
+
+The optional [Mem0 backend](mem0-memory-integration.md) reconstructs an
+in-process index of up to 96 eligible records for each ordinary local Home
+reply. It uses the same controls, provenance, keyword priority, and prompt
+budget. Changing back to native recall requires a setting change and API restart.
+
 The input content budget is 10,000 UTF-8 bytes. Saved records occupy at most
-1,600 bytes of serialized redacted JSON, with the existing record ID, source,
-category, and workspace or project attribution. The current user text is
+1,600 bytes of serialized redacted JSON, with the record ID, source,
+category, update timestamp, and workspace or project attribution. The current user text is
 preserved. Up to six complete exchanges fit into the remaining budget, capped
 at 1,200 UTF-8 bytes per message. The selector prefers five recent eligible
 pairs and can pick one older pair when its user text matches the current

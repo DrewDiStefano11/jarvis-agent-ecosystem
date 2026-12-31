@@ -23,11 +23,14 @@ jobs:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: apps/api/pyproject.toml
-      - run: python -m pip install -e './apps/api[dev]'
+      - run: python -m pip install -e './apps/api[dev,memory]'
       - run: python -m ruff format apps/api scripts --check
       - run: python -m ruff check apps/api scripts
       - name: Prove backend shard coverage against full pytest collection
         run: python scripts/backend_ci.py check --artifacts "${{ runner.temp }}/backend-check"
+      - name: Exercise the installed Mem0 SDK in isolated memory
+        working-directory: apps/api
+        run: python -m pytest -q tests/test_personal_memory.py tests/test_home_conversations.py -k mem0_snapshot --basetemp "${{ runner.temp }}/mem0-integration"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

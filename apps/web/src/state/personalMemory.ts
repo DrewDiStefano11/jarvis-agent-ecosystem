@@ -51,6 +51,24 @@ export interface ConversationMatch {
   projectId: string | null
 }
 
+export type MemoryTurnSource = Pick<ConversationMatch, 'conversationId' | 'turnId' | 'title'> & {
+  projectId?: string | null
+  userText?: string
+}
+
+export function memoryDraftFromTurn(text: string) {
+  const statement = text.trim()
+  const explicit = statement.match(/^remember(?: that)?[,:]?\s+(.+)/i)?.[1]
+  const sentence = (explicit ?? statement).split(/(?<=[.!?])\s+|\n/).find(part =>
+    /^i (?:prefer|like|use|work on)\b|^(?:my|our)\s+/i.test(part) && !part.endsWith('?'),
+  )
+  const candidate = sentence ?? (explicit && !explicit.endsWith('?') ? explicit : '')
+  return {
+    text: Array.from(candidate).slice(0, 800).join(''),
+    category: /^i (?:prefer|like)\b/i.test(candidate) ? 'preference' as const : 'fact' as const,
+  }
+}
+
 export interface SavedConversationSummary {
   completedTurns: number
   updatedAt: string

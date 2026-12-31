@@ -28,7 +28,9 @@ from app.model_providers.security import SECRET_KEY, redact_secrets
 from app.models.conversation import SavedDocumentAnswer
 from app.models.documents import DocumentSelection
 from app.personal_memory.home_context import local_home_messages
+from app.personal_memory.mem0_recall import Mem0Recall
 from app.personal_memory.repository import PersonalMemoryRepository
+from app.personal_memory.semantic import LocalMemoryEmbeddings
 
 # Fixed IDs created only by services.seed and simulator.engine. User-submitted
 # titles and generated task IDs do not establish demonstration provenance.
@@ -132,7 +134,20 @@ class ConversationService:
         self.state = state
         self.system_status = system_status
         self.repository = ConversationRepository(state.task_leases)
-        self.memory = PersonalMemoryRepository(state.task_leases)
+        settings = state.settings
+        embeddings = None
+        if settings.memory_embedding_model and settings.memory_embedding_digest:
+            embeddings = LocalMemoryEmbeddings(
+                settings.memory_embedding_model, settings.memory_embedding_digest
+            )
+        framework = (
+            Mem0Recall(embeddings)
+            if embeddings and settings.memory_recall_backend == "mem0"
+            else None
+        )
+        self.memory = PersonalMemoryRepository(
+            state.task_leases, embeddings=embeddings, framework=framework
+        )
 
     def _require_clear_stop(self):
         with self.state.repository.session_factory() as session:

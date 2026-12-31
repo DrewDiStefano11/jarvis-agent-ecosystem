@@ -5,6 +5,12 @@ in the same migrated workspace database as Home conversations. Preferences, fact
 saved instructions, and project notes are managed from this panel. A project note
 requires a project identifier selected from the task workspace.
 
+In Home, choose **Save as memory** on a saved user message. The editor can prefill
+a first-person preference, a fact stated by the user, or an explicit “remember”
+request. Review the excerpt, category, topic, and expiration before saving. The
+record links to the exact source turn and inherits its conversation's saved
+project. You can inspect, search, correct, or delete it in Personal memory.
+
 Search accepts up to eight distinct keyword terms and returns at most 50 memories.
 It ranks matching terms first and uses update time to break ties. Filter by project,
 category, source, status, or update date. Workspace-only filtering excludes project
@@ -39,6 +45,9 @@ the configured browser Origin on a direct loopback request. Search terms are sen
 in request bodies to keep them out of request URLs. The recall repository selects
 bounded, relevant text from the current project plus workspace-wide records.
 Workspace recall defaults to off, and a conversation can independently opt out.
+Within a project, a current record takes precedence over a workspace record with
+the same category and normalized topic. Expiring or deleting the project record
+makes the workspace default eligible again.
 The **Preview memory for a message** control shows manual matches and their source
 labels without invoking a model. In a saved Home thread, **Conversation memory**
 opens the project, recall and summary controls. [Automatic local recall](home-memory-context.md)

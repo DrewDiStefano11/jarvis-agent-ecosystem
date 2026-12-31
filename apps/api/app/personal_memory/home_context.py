@@ -26,7 +26,7 @@ _TURN_BYTES = 1200
 _MAX_HISTORY_PAIRS = 6
 _RECALL_WORD = re.compile(r"[^\W_]+")
 _RECALL_COMMON = frozenset(
-    "about again am an and are as at be can could did do does for from had has have how "
+    "a about again am an and are as at be can could did do does for from had has have how "
     "i if in is it me my of on or our please should so that the this to was we were "
     "what when where which who why will with would you your".split()
 )
@@ -86,9 +86,7 @@ def _older_match(turns: Sequence[ConversationTurn], text: str, recent_start: int
     return best
 
 
-def _history(
-    turns: Sequence[ConversationTurn], text: str, byte_budget: int
-) -> list[ModelMessage]:
+def _history(turns: Sequence[ConversationTurn], text: str, byte_budget: int) -> list[ModelMessage]:
     recent_start = max(0, len(turns) - (_MAX_HISTORY_PAIRS - 1))
     older = _older_match(turns, text, recent_start)
     recent = list(range(len(turns) - 1, recent_start - 1, -1))
@@ -154,6 +152,7 @@ def local_home_messages(
             "category": item.category,
             "projectId": item.projectId,
             "text": redact_secrets(item.text),
+            "updatedAt": item.updatedAt.isoformat(),
         }
         prospective = json.dumps(
             {"saved_memory": [*records, entry]}, ensure_ascii=False, separators=(",", ":")
@@ -178,6 +177,8 @@ def local_home_messages(
                 conversation_id=conversation_id,
                 accept=accept,
                 exclude_category="instruction",
+                semantic_endpoint=provider.base_url,
+                semantic_query=user_message[:160],
             )
         except (SQLAlchemyError, ValidationError):
             # Drop the entire selection on read failure, including partial matches.

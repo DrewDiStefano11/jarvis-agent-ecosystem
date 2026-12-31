@@ -61,6 +61,190 @@ def saved(client, **fields):
     return response.json()["data"]
 
 
+def test_semantic_recall_uses_only_current_eligible_records(local_api):
+    client, app, _ = local_api
+    identifier, turns = seed_conversation(app, "North", "I prefer silent notifications.")
+    scope = f"{MEMORY}/conversations/{identifier}"
+    controls = {"projectId": "north", "recallEnabled": True}
+    client.put(scope, json=controls).raise_for_status()
+    target = saved(
+        client,
+        text="I prefer silent notifications.",
+        category="preference",
+        projectId="north",
+        conversationId=identifier,
+        turnId=turns[0],
+    )
+    saved(client, text="Other project's secret", projectId="south")
+    saved(client, text="Never run the compressor", category="instruction")
+    saved(
+        client,
+        text="Unreviewed guess",
+        source="inferred",
+        projectId="north",
+        conversationId=identifier,
+        turnId=turns[0],
+    )
+    unrelated = saved(client, text="Hydrogen inventory.")
+    batches = []
+
+    class Embeddings:
+        def scores(self, endpoint, query, candidates):
+            batches.append(candidates)
+            assert query == "Should alerts make a sound?"
+            return [0.9 if "notifications" in value else 0.01 for value in candidates]
+
+    store = PersonalMemoryRepository(app.state.task_leases, embeddings=Embeddings())
+
+    def recall():
+        return store.select_recall(
+            "alerts make sound",
+            conversation_id=identifier,
+            accept=lambda item: True,
+            exclude_category="instruction",
+            semantic_endpoint="http://127.0.0.1:11434",
+            semantic_query="Should alerts make a sound?",
+        )
+
+    assert recall() == []
+    assert batches == []
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    assert [str(item.id) for item in recall()] == [target["id"]]
+    assert set(batches[-1]) == {target["text"], unrelated["text"]}
+    change = client.patch(
+        f"{MEMORY}/{target['id']}",
+        json={"revision": target["revision"], "text": "Audible notifications."},
+    )
+    change.raise_for_status()
+    corrected = change.json()["data"]
+    assert [str(item.id) for item in recall()] == [corrected["id"]]
+    assert target["text"] not in batches[-1]
+    client.delete(f"{MEMORY}/{corrected['id']}?revision=1").raise_for_status()
+    assert recall() == []
+    assert batches[-1] == [unrelated["text"]]
+    client.put(scope, json=controls | {"recallEnabled": False}).raise_for_status()
+    before = len(batches)
+    assert recall() == []
+    assert len(batches) == before
+
+
+def test_project_topic_overrides_workspace_default_until_deleted(local_api):
+    client, _, _ = local_api
+    identifier, _ = seed_conversation(client.app, "North", "How should alerts sound?")
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    client.put(
+        f"{MEMORY}/conversations/{identifier}",
+        json={
+            "projectId": "north",
+            "recallEnabled": True,
+        },
+    ).raise_for_status()
+    default = saved(client, text="Alerts are audible.", topic="Alerts")
+    override = saved(client, text="Alerts are silent.", topic="Alerts", projectId="north")
+
+    def preview():
+        response = client.post(
+            f"{MEMORY}/recall-preview",
+            json={
+                "query": "audible alerts",
+                "conversationId": identifier,
+            },
+        )
+        response.raise_for_status()
+        return [item["id"] for item in response.json()["data"]]
+
+    assert preview() == [override["id"]]
+    client.delete(f"{MEMORY}/{override['id']}?revision=1").raise_for_status()
+    assert preview() == [default["id"]]
+
+
+def test_mem0_snapshot_recalls_older_scoped_records_and_rebuilds_after_edits(
+    local_api, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MEM0_TELEMETRY", "false")
+    monkeypatch.setenv("MEM0_DIR", str(tmp_path / "mem0"))
+    pytest.importorskip("mem0", exc_type=ImportError)
+    from app.personal_memory.mem0_recall import Mem0Recall
+
+    client, app, _ = local_api
+    client.put(f"{MEMORY}/controls", json={"recallEnabled": True}).raise_for_status()
+    thread, turns = seed_conversation(app, "North", "Record the photography process.")
+    scope = f"{MEMORY}/conversations/{thread}"
+    client.put(scope, json={"projectId": "north", "recallEnabled": True}).raise_for_status()
+    original = saved(
+        client,
+        text="Photographs use ultraviolet barcodes.",
+        projectId="north",
+        conversationId=thread,
+        turnId=turns[0],
+    )
+    for index in range(30):
+        saved(client, text=f"Inspection {index} finished.", projectId="north")
+    saved(client, text="South uses a secret marker.", projectId="south")
+    saved(
+        client,
+        text="An unconfirmed marker.",
+        projectId="north",
+        conversationId=thread,
+        turnId=turns[0],
+        source="inferred",
+    )
+
+    calls = []
+
+    class Embeddings:
+        model = "fixture:local"
+
+        def vectors(self, endpoint, texts, *, budget_seconds):
+            calls.append(texts)
+            return [
+                [1.0, 0.0] if index == 0 or "barcodes" in text else [0.0, 1.0]
+                for index, text in enumerate(texts)
+            ]
+
+        def scores(self, *_):
+            pytest.fail("Native fallback would mask an SDK failure in this test")
+
+    embeddings = Embeddings()
+    store = PersonalMemoryRepository(
+        app.state.task_leases,
+        embeddings=embeddings,
+        framework=Mem0Recall(embeddings),
+    )
+
+    def recall():
+        return store.select_recall(
+            "invisible light",
+            conversation_id=thread,
+            accept=lambda _: True,
+            exclude_category="instruction",
+            semantic_endpoint="http://127.0.0.1:11434",
+            semantic_query="How are images tagged with invisible light?",
+        )
+
+    (first,) = recall()
+    assert str(first.id) == original["id"] and str(first.turnId) == turns[0]
+    assert len(calls[-1]) == 32
+    assert all("secret" not in text and "unconfirmed" not in text for text in calls[-1])
+    response = client.patch(
+        f"{MEMORY}/{original['id']}",
+        json={
+            "revision": 1,
+            "text": "Photos use infrared barcodes.",
+        },
+    )
+    response.raise_for_status()
+    corrected = response.json()["data"]
+    assert [str(item.id) for item in recall()] == [corrected["id"]]
+    assert original["text"] not in calls[-1]
+    client.delete(f"{MEMORY}/{corrected['id']}?revision=1").raise_for_status()
+    assert recall() == []
+    assert corrected["text"] not in calls[-1]
+    client.put(scope, json={"projectId": "north", "recallEnabled": False}).raise_for_status()
+    assert recall() == []
+    assert len(calls) == 3
+
+
 @pytest.mark.asyncio
 async def test_accepted_work_references_check_scope_and_live_result_permissions(paused):  # noqa: F811
     app, client, worker_actor, _, execution, origin = paused

@@ -114,6 +114,76 @@ def _recalled(payload, text):
     return json.loads(saved)["saved_memory"]
 
 
+async def test_local_home_includes_semantic_memory_with_provenance(
+    home_app, local_context_client, monkeypatch
+):
+    web, payloads, _ = local_context_client
+    path = "/api/personal-memory"
+    created = await web.post(
+        path,
+        json={
+            "category": "preference",
+            "text": "I prefer silent notifications.",
+        },
+    )
+    created.raise_for_status()
+    record = created.json()["data"]
+    (await web.put(f"{path}/controls", json={"recallEnabled": True})).raise_for_status()
+    question = "Should alerts play a sound?"
+
+    class Embeddings:
+        def scores(self, endpoint, query, candidates):
+            assert endpoint == "http://127.0.0.1:11434"
+            assert query == question
+            assert candidates == [record["text"]]
+            return [0.8]
+
+    monkeypatch.setattr(home_app.state.conversation_service.memory, "embeddings", Embeddings())
+    await _local_turn(web, question)
+    (item,) = _recalled(payloads[-1], question)
+    assert item["id"] == record["id"]
+    assert item["source"] == "user_provided"
+    assert datetime.fromisoformat(item["updatedAt"]) == datetime.fromisoformat(record["updatedAt"])
+
+
+async def test_mem0_snapshot_reaches_home_prompt(
+    home_app, local_context_client, monkeypatch, tmp_path
+):
+    from app.personal_memory.mem0_recall import Mem0Recall
+
+    monkeypatch.setenv("MEM0_TELEMETRY", "false")
+    monkeypatch.setenv("MEM0_DIR", str(tmp_path / "mem0-home"))
+    pytest.importorskip("mem0", exc_type=ImportError)
+    web, payloads, _ = local_context_client
+    path = "/api/personal-memory"
+    draft = {"category": "fact", "text": "Photographs use ultraviolet barcodes."}
+    created = (await web.post(path, json=draft)).raise_for_status().json()["data"]
+    (await web.put(f"{path}/controls", json={"recallEnabled": True})).raise_for_status()
+
+    class Embeddings:
+        model = "fixture:local"
+
+        def vectors(self, endpoint, texts, *, budget_seconds):
+            assert texts == [question, draft["text"]]
+            return [[1.0, 0.0], [1.0, 0.0]]
+
+        def scores(self, *_):
+            pytest.fail("Native fallback would mask a Home integration failure")
+
+    question = "How are images tagged with invisible light?"
+    embeddings = Embeddings()
+    store = home_app.state.conversation_service.memory
+    monkeypatch.setattr(store, "embeddings", embeddings)
+    monkeypatch.setattr(store, "framework", Mem0Recall(embeddings))
+    await _local_turn(web, question)
+    (item,) = _recalled(payloads[-1], question)
+    assert (item["id"], item["text"], item["source"]) == (
+        created["id"],
+        draft["text"],
+        "user_provided",
+    )
+
+
 async def test_local_context_uses_current_approved_memory_and_project(
     home_app, local_context_client
 ):

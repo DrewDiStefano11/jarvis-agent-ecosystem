@@ -253,6 +253,11 @@ class Settings(BaseSettings):
     decomposition_maximum_output_tokens: int = Field(
         4096, alias="JARVIS_DECOMPOSITION_MAXIMUM_OUTPUT_TOKENS", ge=128, le=4096
     )
+    memory_recall_backend: Literal["native", "mem0"] = Field(
+        "native", alias="JARVIS_MEMORY_RECALL_BACKEND"
+    )
+    memory_embedding_model: str = Field("", alias="JARVIS_MEMORY_EMBEDDING_MODEL", max_length=120)
+    memory_embedding_digest: str = Field("", alias="JARVIS_MEMORY_EMBEDDING_DIGEST", max_length=64)
     model_ollama_enabled: bool = Field(False, alias="JARVIS_MODEL_OLLAMA_ENABLED")
     model_ollama_name: str = Field(
         "ollama", alias="JARVIS_MODEL_OLLAMA_NAME", min_length=1, max_length=120

@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { PersonalMemory } from '../src/pages/PersonalMemory'
+import { PersonalMemoryRecord } from '../src/components/PersonalMemoryRecord'
+import { memoryDraftFromTurn } from '../src/state/personalMemory'
 
 const api = vi.hoisted(() => ({
   request: vi.fn(),
@@ -71,4 +73,36 @@ test('saves a preference and refreshes the filtered memory list', async () => {
     text: 'Use short bullets', category: 'preference',
   })))
   await waitFor(() => expect(api.request).toHaveBeenCalledTimes(2))
+})
+
+test('reviews a Home preference before saving it in the source project', async () => {
+  api.request.mockResolvedValue({ projectId: 'north', recallEnabled: false })
+  api.post.mockResolvedValue({})
+  render(
+    <PersonalMemoryRecord projects={[{ id: 'north', title: 'North' }]}
+      source={{
+        conversationId: 'chat-saved', turnId: 'turn-a', title: 'North conversation',
+        userText: 'I prefer silent notifications. Can you check the schedule?',
+      }}
+      onClose={vi.fn()} onSaved={vi.fn()}
+    />,
+  )
+  expect(screen.getByLabelText('Memory', { exact: true })).toHaveValue('I prefer silent notifications.')
+  expect(screen.getByLabelText('Category')).toHaveValue('preference')
+  await waitFor(() => expect(screen.getByLabelText('Project')).toHaveValue('north'))
+  expect(api.post).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Save memory' }))
+  await waitFor(() => expect(api.post).toHaveBeenCalledWith('/api/personal-memory', expect.objectContaining({
+    category: 'preference', text: 'I prefer silent notifications.', projectId: 'north',
+    conversationId: 'chat-saved', turnId: 'turn-a',
+  })))
+})
+
+test.each([
+  ['Remember that North uses Postgres.', 'North uses Postgres.', 'fact'],
+  ['Can you check the schedule?', '', 'fact'],
+  ['Our launch is in May. Can you check the schedule?', 'Our launch is in May.', 'fact'],
+  ['Do I prefer silent notifications?', '', 'fact'],
+])('extracts a reviewable memory from %s', (text, expected, category) => {
+  expect(memoryDraftFromTurn(text)).toEqual({ text: expected, category })
 })
