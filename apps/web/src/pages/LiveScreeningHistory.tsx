@@ -28,8 +28,15 @@ function measurements(record: LiveScreeningRecord) {
     return value == null ? 'Unavailable' : Math.round(value) + ' ms'
   }
   function tokens(field: 'input_tokens' | 'output_tokens') {
-    const reported = attempts.flatMap(attempt => attempt[field] == null ? [] : [attempt[field]])
-    return reported.length ? `${reported.reduce((sum, value) => sum + value, 0)} (${reported.length}/${attempts.length} reported)` : 'Unavailable'
+    const sources = [
+      { quality: 'exact', label: 'reported' },
+      { quality: 'estimated', label: 'estimated' },
+      { quality: 'unknown', label: 'source unknown' },
+    ]
+    return sources.flatMap(({ quality, label }) => {
+      const values = attempts.flatMap(attempt => (attempt.usage_quality ?? 'unknown') !== quality || attempt[field] == null ? [] : [attempt[field]])
+      return values.length ? [`${values.reduce((sum, value) => sum + value, 0)} (${values.length}/${attempts.length} ${label})`] : []
+    }).join(' · ') || 'Unavailable'
   }
   return { median: formatLatency(0.5), tail: formatLatency(0.95), input: tokens('input_tokens'), output: tokens('output_tokens') }
 }
@@ -37,15 +44,15 @@ function measurements(record: LiveScreeningRecord) {
 function exportLiveCsv(records: LiveScreeningRecord[]) {
   const header = ['run_id', 'started_at', 'provider', 'model', 'dataset_version', 'scoring_version', 'status', 'quality_percent',
     'task_id', 'task_quality_percent', 'result', 'failure_category', 'latency_ms', 'input_tokens', 'output_tokens',
-    'checks_passed', 'checks_total', 'response', 'timeout_seconds_per_request']
+    'checks_passed', 'checks_total', 'response', 'timeout_seconds_per_request', 'usage_quality']
   const rows = records.flatMap(({ summary, report }) => {
     const identity = [summary.run_id, summary.started_at, summary.provider_name, summary.model, summary.dataset_version,
       summary.scoring_version, summary.status, summary.quality_percent]
-    if (!report) return [[...identity, ...Array<null>(11).fill(null)]]
+    if (!report) return [[...identity, ...Array<null>(header.length - identity.length).fill(null)]]
     return report.result.tasks.flatMap(task => task.attempts.map(attempt => [
       ...identity, task.task_id, task.quality_percent, attempt.result, report.failure_categories[task.task_id] ?? null,
       attempt.latency_ms, attempt.input_tokens, attempt.output_tokens, attempt.checks.filter(item => item.passed).length,
-      attempt.checks.length, attempt.response, report.plan.timeout_seconds_per_request,
+      attempt.checks.length, attempt.response, report.plan.timeout_seconds_per_request, attempt.usage_quality ?? null,
     ]))
   })
   downloadBenchmark('jarvis-live-screening.csv', 'text/csv;charset=utf-8', [
@@ -82,8 +89,8 @@ export function LiveScreeningHistory({ runs, records, refresh, open }: {
     ['Timeout per request', ({ report }) => report ? report.plan.timeout_seconds_per_request + ' s' : 'Unavailable'],
     ['Median response latency', record => metrics.get(record.summary.run_id)?.median],
     ['95th percentile response latency', record => metrics.get(record.summary.run_id)?.tail],
-    ['Reported input tokens', record => metrics.get(record.summary.run_id)?.input],
-    ['Reported output tokens', record => metrics.get(record.summary.run_id)?.output],
+    ['Input tokens by source', record => metrics.get(record.summary.run_id)?.input],
+    ['Output tokens by source', record => metrics.get(record.summary.run_id)?.output],
   ]
   async function load(operation: () => Promise<void>, failure: string) {
     setBusy(true)

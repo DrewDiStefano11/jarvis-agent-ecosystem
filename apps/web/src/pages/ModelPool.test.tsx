@@ -42,7 +42,15 @@ it('filters exact model identities and shows quota provenance and unknowns', () 
       last_checked_at: null, next_check_at: null, blocker: null,
     } },
     model_pool: { observed_at: new Date(now).toISOString(), native_unattributed: null,
-      entries: [model, { ...model, model: 'fixture/other', configured: false }] },
+      entries: [{
+        ...model,
+        latest_live_benchmark: {
+          run_id: 'screening-1', provider_name: 'profile', integration: 'groq', model: model.model,
+          dataset_version: 'jarvis-screening/2', scoring_version: 'deterministic/2',
+          started_at: '2026-12-29T11:59:30Z', finished_at: '2026-12-29T11:59:40Z',
+          status: 'partial', quality_percent: null,
+        },
+      }, { ...model, model: 'fixture/other', configured: false }] },
   }
   render(<ModelPool data={data} loading={false} error={null} now={now} />)
   const current = screen.getByText('fixture/current').closest('details')!
@@ -52,6 +60,9 @@ it('filters exact model identities and shows quota provenance and unknowns', () 
   expect(within(current).getByText(/Provider reported.*minute.*Remaining 7/)).toBeInTheDocument()
   expect(within(current).getByText(/Locally estimated.*Expired observation/)).toBeInTheDocument()
   expect(within(other).getByText(/Remaining quota and reset are unknown/)).toBeInTheDocument()
+  expect(within(current).getByText(/partial.*jarvis-screening\/2.*Unscored/)).toBeInTheDocument()
+  expect(within(current).getByText('No matching pass recorded')).toBeInTheDocument()
+  expect(within(other).queryByText('Latest live benchmark')).not.toBeInTheDocument()
   expect(screen.getByText(/Provider billing is unavailable/)).toBeInTheDocument()
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'fixture/other' } })
   expect(screen.queryByText('fixture/current')).not.toBeInTheDocument()

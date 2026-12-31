@@ -55,6 +55,7 @@ function ModelDetails({ entry, quotas, measurement, now }: {
   measurement?: ProviderLiveTest
   now: number
 }) {
+  const benchmark = entry.latest_live_benchmark
   return (
     <details className="res-pool-model">
       <summary>
@@ -71,9 +72,13 @@ function ModelDetails({ entry, quotas, measurement, now }: {
           <div><dt>Routing</dt><dd>{entry.route_reason}</dd></div>
           <div><dt>Configured tasks</dt><dd>{entry.configured_capabilities.map(words).join(', ') || 'No explicit assignment'}</dd></div>
           {entry.adapter_capabilities.length > 0 && <div><dt>Adapter capabilities</dt><dd>{entry.adapter_capabilities.map(words).join(', ')}</dd></div>}
-          <div><dt>Recorded screening</dt><dd>{entry.screening_passed_at
-            ? `Passed ${date(entry.screening_passed_at)} · ${entry.screened_roles.map(words).join(', ') || 'roles unavailable'}${entry.screening_quality_percent == null ? '' : ` · ${entry.screening_quality_percent}% fixture score`}`
+          <div><dt>Saved-profile qualification</dt><dd>{entry.screening_passed_at
+            ? `Passed ${date(entry.screening_passed_at)} · ${entry.screened_roles.map(words).join(', ') || 'roles unavailable'}${entry.screening_quality_percent == null ? '' : ` · ${entry.screening_quality_percent}% quality`}`
             : 'No matching pass recorded'}</dd></div>
+          {benchmark && <div><dt>Latest live benchmark</dt><dd>
+            {words(benchmark.status)} · {benchmark.dataset_version} · {benchmark.scoring_version} · {date(benchmark.started_at)}
+            {' · '}{benchmark.quality_percent == null ? 'Unscored' : `${benchmark.quality_percent}% quality`}
+          </dd></div>}
         </dl>
         <QuotaDetails quotas={quotas} now={now} />
         {measurement && <p>

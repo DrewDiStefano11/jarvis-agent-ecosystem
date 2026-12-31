@@ -1,3 +1,5 @@
+import type { LiveScreeningSummary } from './screeningBenchmark'
+
 export interface Activity {
   source: 'native_execution' | 'manual_test'
   window_days: 1 | 7
@@ -36,6 +38,7 @@ export interface ModelPoolEntry {
   screened_roles: string[]
   screening_passed_at: string | null
   screening_quality_percent: number | null
+  latest_live_benchmark?: LiveScreeningSummary | null
   route_state: 'registered' | 'configured' | 'excluded' | 'unknown'
   route_reason: string
   activity: Activity[]

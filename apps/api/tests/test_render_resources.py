@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from importlib.util import find_spec
 from uuid import UUID, uuid4
 
 import httpx
@@ -675,7 +678,7 @@ async def test_gemini_schema_diagnostic_is_a_separately_approved_two_case_run(
     ],
 )
 async def test_gated_standard_suite_through_hosted_adapters(
-    hosted, monkeypatch, integration, model, endpoint
+    hosted, monkeypatch, tmp_path, integration, model, endpoint
 ):
     from app.model_evaluation.screening_cases import SCREENING_CASES
     from app.models.screening_benchmark import GROQ_REASONING_DIAGNOSTIC
@@ -934,6 +937,9 @@ async def test_gated_standard_suite_through_hosted_adapters(
         assert record["result"]["successful_responses"] == 6
         assert all(task["timeout_seconds"] == 30 for task in record["tasks"])
         assert all(task["attempts"][0]["input_tokens"] == 10 for task in record["result"]["tasks"])
+        assert all(
+            task["attempts"][0]["usage_quality"] == "exact" for task in record["result"]["tasks"]
+        )
         assert record["failure_categories"] == {}
         saved_results = await client.get(benchmark + "/runs", headers=AUTH)
         assert saved_results.headers["cache-control"] == "no-store"
@@ -945,6 +951,14 @@ async def test_gated_standard_suite_through_hosted_adapters(
         detail = await client.get(f"{benchmark}/runs/{plan['run_id']}", headers=AUTH)
         assert detail.json()["data"]["report"] == record
         assert KEY not in detail.text and approval["plan_signature"] not in detail.text
+        pool = (await client.get(BASE + "/profiles", headers=AUTH)).json()["data"]["model_pool"]
+        [entry] = [
+            entry
+            for entry in pool["entries"]
+            if entry["model"] == model and entry["provider"] == integration
+        ]
+        assert entry["latest_live_benchmark"] == summaries[0]
+        assert entry["screening_passed_at"] is None and entry["route_state"] == "excluded"
         if integration != "groq":
             assert (
                 portal.app.state.live_screening_service.free.snapshot()[0]["remaining_requests"]
@@ -1099,6 +1113,43 @@ async def test_gated_standard_suite_through_hosted_adapters(
         else:
             assert partial["failure_categories"]["coding-clamp-001"] == "temporary_rate_limit"
         assert partial["failure_categories"]["debug-window-001"] == "skipped_after_provider_failure"
+        pool = (await client.get(BASE + "/profiles", headers=AUTH)).json()["data"]["model_pool"]
+        [entry] = [
+            entry
+            for entry in pool["entries"]
+            if entry["model"] == model and entry["provider"] == integration
+        ]
+        assert entry["latest_live_benchmark"] == history[0]
+        assert entry["screening_passed_at"] is None and entry["route_state"] == "excluded"
+        if model in {"openai/gpt-oss-120b", "google/gemma-4-31b-it:free"} and find_spec(
+            "inspect_ai"
+        ):
+            exported = tmp_path / "screening.json"
+            exported.write_text(
+                json.dumps([detail.json()["data"], {"summary": history[0], "report": partial}]),
+                encoding="utf-8",
+            )
+            replay = await asyncio.to_thread(
+                subprocess.run,
+                [
+                    sys.executable,
+                    "-m",
+                    "app.model_evaluation.inspect_screening",
+                    str(exported),
+                    "--log-dir",
+                    str(tmp_path / "inspect-logs"),
+                ],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            assert "matched: 6; mismatched: 0; unscored: 6" in replay.stdout
+            [log_file] = (tmp_path / "inspect-logs").glob("*.json")
+            log = json.loads(log_file.read_text(encoding="utf-8"))
+            assert log["stats"]["model_usage"] == {}
+            assert KEY not in log_file.read_text(encoding="utf-8")
         if integration != "groq":
             free_state = portal.app.state.live_screening_service.free.snapshot()[0]
             if integration == "gemini":

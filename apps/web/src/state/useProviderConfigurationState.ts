@@ -440,10 +440,10 @@ export function useProviderConfigurationState(localActorId: string, selectActor:
     } finally {
       if (currentActor.current === actorId) {
         // Reconcile the saved run after success or an uncertain transport outcome using reads only.
-        await Promise.allSettled([refreshLiveScreening(), openLiveScreening([approval.plan.run_id])])
+        await Promise.allSettled([refreshLiveScreening(), openLiveScreening([approval.plan.run_id]), refreshProviders(actorId)])
       }
     }
-  }, [actorId, discardLiveProposal, openLiveScreening, refreshLiveScreening])
+  }, [actorId, discardLiveProposal, openLiveScreening, refreshLiveScreening, refreshProviders])
   const refreshManualTestHistory = useCallback(async () => {
     if (!actorId || currentActor.current !== actorId) return
     const ticket = ++manualHistoryTicket.current

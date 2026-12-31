@@ -155,19 +155,15 @@ def _screening_result(model, cases, *, expected_cases, repetitions, response_for
                         sum(check.passed for check in attempt.expectations)
                         / len(attempt.expectations)
                     )
-            result = attempt.failure_code.value
-            if attempt.failure_code == EvalFailureCode.EXPECTATION_FAILED and any(
-                check.category == "structure" and not check.passed for check in attempt.expectations
-            ):
-                result = "response_format_invalid"
             attempts.append(
                 ScreeningAttempt(
                     repetition=attempt.repetition,
                     response=response,
-                    result=result,
+                    result=screening_result_code(attempt.failure_code, attempt.expectations),
                     latency_ms=attempt.latency_ms if record_usage else None,
                     input_tokens=attempt.input_tokens if record_usage else None,
                     output_tokens=attempt.output_tokens if record_usage else None,
+                    usage_quality=attempt.usage_quality if record_usage else None,
                     checks=[
                         ScreeningCheck(name=check.name, passed=check.passed, detail=check.detail)
                         for check in attempt.expectations
@@ -191,3 +187,11 @@ def _screening_result(model, cases, *, expected_cases, repetitions, response_for
         successful_responses=successes,
         failed_responses=sum(len(task.attempts) for task in tasks) - successes,
     )
+
+
+def screening_result_code(failure, checks):
+    if failure == EvalFailureCode.EXPECTATION_FAILED and any(
+        check.category == "structure" and not check.passed for check in checks
+    ):
+        return "response_format_invalid"
+    return failure.value

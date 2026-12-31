@@ -108,6 +108,7 @@ class ScreeningAttempt(BaseModel):
     latency_ms: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    usage_quality: UsageQuality | None = None
 
 
 class ScreeningTaskResult(BaseModel):
@@ -233,7 +234,7 @@ LiveScreeningState = Literal["running", "completed", "partial", "interrupted"]
 class LiveScreeningSummary(BaseModel):
     run_id: UUID
     provider_name: str
-    integration: Literal["groq", "gemini", "openrouter"] | ManualOnlyIntegration
+    integration: Literal["groq", "gemini", "openrouter", "cloudflare"] | ManualOnlyIntegration
     model: str
     dataset_version: str
     scoring_version: str

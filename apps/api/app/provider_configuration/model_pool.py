@@ -312,6 +312,20 @@ def project_model_pool(service, actor, profiles, onboarding, router, execution_m
         native, unattributed = (
             _native_observations(session, start, now) if router is not None else ({}, None)
         )
+    live_benchmarks = service.live_screening_history.recent(actor)
+    for summary in live_benchmarks:
+        key = (summary.provider_name, summary.integration, summary.model)
+        entry = entries.get(key)
+        if entry is None:
+            entry = entries[key] = ModelPoolEntry(
+                provider=summary.provider_name,
+                integration=summary.integration,
+                model=summary.model,
+                kind="hosted",
+                route_reason="Historical benchmark. Current configuration unavailable.",
+            )
+        if entry.latest_live_benchmark is None:
+            entry.latest_live_benchmark = summary
     for key, observations in manual.items():
         provider, integration, model = key
         entry = entries.get(key)
