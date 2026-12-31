@@ -28,7 +28,7 @@ const report: NonNullable<LiveScreeningRecord['report']> = {
   result: { model: 'sample', quality_percent: 100, successful_responses: 1, failed_responses: 0,
     tasks: [{ task_id: 'coding-one', quality_percent: 100,
       attempts: [{ repetition: 1, result: 'ok', response: '=unsafe_formula', latency_ms: 23, input_tokens: 20,
-        output_tokens: null, checks: [{ name: 'Bounded', passed: true, detail: 'Passed' }] }],
+        output_tokens: null, usage_quality: 'estimated', checks: [{ name: 'Bounded', passed: true, detail: 'Passed' }] }],
     }] },
   failure_categories: {},
 }
@@ -54,7 +54,8 @@ it('loads two owned runs, shows partial status and exports sanitized attempt row
   expect(table.getByRole('columnheader', { name: 'groq / sample' })).toBeInTheDocument()
   expect(table.getByRole('row', { name: /Status Completed Partial/ })).toBeInTheDocument()
   expect(table.getByRole('row', { name: /Timeout per request 30 s 30 s/ })).toBeInTheDocument()
-  expect(table.getByRole('row', { name: /Reported output tokens Unavailable Unavailable/ })).toBeInTheDocument()
+  expect(table.getByRole('row', { name: /Input tokens by source 20 \(1\/1 estimated\) Unavailable/ })).toBeInTheDocument()
+  expect(table.getByRole('row', { name: /Output tokens by source Unavailable Unavailable/ })).toBeInTheDocument()
   expect(table.getByRole('row', { name: /Clamp expression 100% Unscored/ })).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Export live CSV' }))
   expect(vi.mocked(downloadBenchmark).mock.lastCall?.[2]).toContain(`"'=unsafe_formula"`)

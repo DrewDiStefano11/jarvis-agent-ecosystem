@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.models.screening_benchmark import LiveScreeningSummary
+
 
 class ModelActivity(BaseModel):
     source: Literal["native_execution", "manual_test"]
@@ -44,6 +46,7 @@ class ModelPoolEntry(BaseModel):
     screened_roles: list[str] = Field(default_factory=list)
     screening_passed_at: datetime | None = None
     screening_quality_percent: float | None = None
+    latest_live_benchmark: LiveScreeningSummary | None = None
     route_state: Literal["registered", "configured", "excluded", "unknown"] = "unknown"
     route_reason: str
     activity: list[ModelActivity] = Field(default_factory=list)

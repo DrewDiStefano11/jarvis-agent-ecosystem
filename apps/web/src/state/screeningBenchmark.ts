@@ -62,7 +62,7 @@ export interface ScreeningComparison {
 export interface LiveScreeningSummary {
   run_id: string
   provider_name: string
-  integration: 'groq' | 'gemini' | 'openrouter' | 'kilo' | 'typhoon' | 'cohere' | 'aihubmix'
+  integration: 'groq' | 'gemini' | 'openrouter' | 'cloudflare' | 'kilo' | 'typhoon' | 'cohere' | 'aihubmix' | 'sambanova'
   model: string
   dataset_version: string
   scoring_version: string
@@ -78,6 +78,7 @@ type LiveAttempt = TaskResult['attempts'][number] & {
   latency_ms: number | null
   input_tokens: number | null
   output_tokens: number | null
+  usage_quality?: 'exact' | 'estimated' | 'unknown' | null
 }
 
 export interface LiveScreeningApprovalProposal {
