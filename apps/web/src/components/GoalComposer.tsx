@@ -27,7 +27,7 @@ const modeOptions: SelectOption[] = [
   { value: 'auto', label: 'Automatic', description: 'Routes chat, workspace lookups, and explicit goals', icon: 'sparkles' },
   { value: 'goal', label: 'Goal', description: 'Submit objective for bounded planning', icon: 'tasks' },
   { value: 'draft', label: 'Draft only', description: 'Save request without starting a model run', icon: 'file' },
-  { value: 'research', label: 'Research', description: 'Bounded planning draft (external web inactive)', icon: 'search' },
+  { value: 'research', label: 'Research draft', description: 'Save a research question for review', icon: 'search' },
   { value: 'monitor', label: 'Monitor', description: 'Save monitoring intent (cron disabled)', icon: 'planning' },
 ]
 
@@ -165,8 +165,8 @@ export function GoalComposer({
     : documentMode ? 'Local conversation · Library documents' : 'Local conversation · Text responses only'
   const clarify = missingScope || (!conversation && !steeringCmd && !question && !goals.pending && !attachment && mode === 'auto' && needsClarification(text))
   const answered = workspaceQuestion(answer)
-  const plan = goals.pending ? Boolean(goals.pending.planningConsent) : !steeringCmd && !draftOnly && mode !== 'monitor' && !conversation && !clarify && !question && canPlan && !outsideScope
-  const action = chat?.busy ? 'Waiting for Jarvis…' : goals.busy ? 'Saving…' : goals.pending ? 'Retry same request' : steeringCmd ? `Confirm ${steeringCmd} task` : clarify ? 'Choose a mode' : question ? 'Show answer' : conversation ? 'Send message' : plan ? 'Send for bounded planning' : 'Save goal'
+  const plan = goals.pending ? Boolean(goals.pending.planningConsent) : !steeringCmd && !draftOnly && mode !== 'monitor' && mode !== 'research' && !conversation && !clarify && !question && canPlan && !outsideScope
+  const action = chat?.busy ? 'Waiting for Jarvis…' : goals.busy ? 'Saving…' : goals.pending ? 'Retry same request' : steeringCmd ? `Confirm ${steeringCmd} task` : clarify ? 'Choose a mode' : question ? 'Show answer' : conversation ? 'Send message' : plan ? 'Send for bounded planning' : mode === 'research' ? 'Save research draft' : 'Save goal'
   const suggestion = !project && !parentId && !goals.pending && suggestProject(text, projects)
 
   // Real system activity state for the Intelligence Core
@@ -208,7 +208,7 @@ export function GoalComposer({
           : conversation ? 'Conversation' : mode === 'monitor'
             ? 'Monitoring draft (cron off)'
             : mode === 'research'
-              ? 'Bounded research draft'
+              ? 'Research draft'
               : plan
                 ? 'Bounded planning'
                 : 'Draft intake'
@@ -553,9 +553,7 @@ export function GoalComposer({
                     : mode === 'monitor'
                       ? 'Monitoring specification saved as draft · Recurring schedules are disabled'
                       : mode === 'research'
-                        ? plan
-                          ? 'Research objective queued for bounded planning · External web browsing inactive'
-                          : 'Research objective saved as draft · External web browsing inactive'
+                        ? 'Save the research question for review. Web search and source retrieval are unavailable.'
                         : plan
                           ? 'Send for bounded planning · Review required before any workspace action'
                           : !goals.pending && outsideScope && mode !== 'draft'

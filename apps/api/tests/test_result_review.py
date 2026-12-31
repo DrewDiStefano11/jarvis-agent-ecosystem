@@ -1412,3 +1412,71 @@ async def test_regular_result_review_cannot_create_an_improvement_development_dr
     )
     assert response.status_code == 409
     assert app.state.repository.get_task_durable(execution.taskId).status == "under_review"
+
+
+async def test_cited_public_research_uses_the_existing_native_acceptance_and_library(tmp_path):
+    from app.models.home_research import HomeResearchOutcome, ResearchCitation, ResearchSourceStatus
+    from app.models.research_retrieval import RetrievalLimits, RetrievalRequest
+    from app.research.home_workflow import for_operator_review
+    from app.research.public_page import PageResponse, retrieve_public_page
+    from tests.test_research_retrieval_contracts import PUBLIC_IP, FixturePageTransport
+
+    source = RetrievalRequest(
+        requestId="fixture-research-request",
+        taskId="task-demo",
+        runtimeRunId="run-public-research-review",
+        sourceUrl="https://example.org/cedar",
+    )
+    raw = b"Cedar weighs 12 kg."
+    captured = await retrieve_public_page(
+        source,
+        result_id="fixture-result",
+        artifact_id="fixture-source",
+        limits=RetrievalLimits(),
+        guard=lambda _: None,
+        transport=FixturePageTransport(PageResponse(200, PUBLIC_IP, raw, "text/plain", "utf-8")),
+    )
+    receipt = captured.evidence.receipt
+    passage = captured.evidence.passages[0]
+    citation = ResearchCitation(
+        sourceUrl=receipt.sourceUrl,
+        finalUrl=receipt.finalUrl,
+        retrievedAt=receipt.retrievedAt,
+        contentDigest=receipt.contentDigest,
+        passage=passage.index,
+        text=passage.text,
+    )
+    result = for_operator_review(
+        HomeResearchOutcome(
+            status="answered",
+            citations=(citation,),
+            sources=(ResearchSourceStatus(request=source, status="retrieved"),),
+        )
+    )
+    app, client, _, worker = worker_fixture(
+        tmp_path,
+        router=FakeRouter([result.model_dump_json()]),
+        run_id=source.runtimeRunId,
+    )
+    try:
+        execution = await app.state.autonomous_worker_service.run_once(worker.id)
+        assert execution.stage == "human_review_required"
+        operator = prepare_reviewer(client, {"Origin": app.state.settings.web_origin})
+        assert client.get("/api/results/artifacts", headers=operator).json()["data"] == []
+        pending = client.get("/api/results/reviews", headers=operator).json()["data"]
+        review = client.post(
+            f"/api/results/executions/{execution.executionId}/review",
+            headers=operator,
+            json=decision_body(pending[0], operator["X-Jarvis-Actor-Id"]),
+        )
+        assert review.status_code == 200, review.text
+        artifact = review.json()["data"]["artifactId"]
+        saved = client.get(f"/api/results/artifacts/{artifact}/content", headers=operator)
+        assert saved.status_code == 200
+        assert sha256(saved.content).hexdigest() == execution.resultHash
+        assert "[1] Cedar weighs 12 kg." in saved.json()["analysis"]
+        assert "https://example.org/cedar" in saved.json()["analysis"]
+        assert receipt.retrievedAt.isoformat() in saved.json()["analysis"]
+        assert sha256(raw).hexdigest() in saved.json()["analysis"]
+    finally:
+        client.__exit__(None, None, None)
