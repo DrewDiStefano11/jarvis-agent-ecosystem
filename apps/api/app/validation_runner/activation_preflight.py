@@ -346,6 +346,13 @@ def evaluate_activation_preflight(
     if not authority_ok:
         checks.append(_fail("authority", "authority", "AUTHORITY_UNAVAILABLE", "guard_refused"))
 
+    def may_probe(name):
+        nonlocal authority_ok
+        authority_ok = authority_ok and _guard(authority_check)
+        if not authority_ok:
+            checks.append(_fail(name, "authority", "AUTHORITY_UNAVAILABLE", "guard_refused"))
+        return authority_ok
+
     def blocked(name, category, code, detail="blocked_by_prior_check"):
         return _not_supplied(name, category, code, detail)
 
@@ -561,35 +568,33 @@ def evaluate_activation_preflight(
     # --- Live VM inspection ----------------------------------------------------------
     if vm_inspect is None:
         checks.append(_not_supplied("vm_inspection", "vm", "VM_INSPECTION_NOT_SUPPLIED"))
-    elif not _guard(authority_check):
-        checks.append(_fail("vm_inspection", "authority", "AUTHORITY_UNAVAILABLE", "guard_refused"))
-    else:
-        checks.append(_vm_check(vm_inspect, enrollment))
+    elif binding_ok and may_probe("vm_inspection"):
+        checks.append(_vm_check(vm_inspect, enrollment, binding))
+    elif not binding_ok:
+        checks.append(blocked("vm_inspection", "vm", "VM_INSPECTION_NOT_SUPPLIED"))
 
     # --- Watchdog ----------------------------------------------------------------------
-    if watchdog_probe is None:
-        check = _default_watchdog_check("watchdog", platform, isolated)
-        if not _guard(authority_check):
-            check = _fail("watchdog", "authority", "AUTHORITY_UNAVAILABLE", "guard_refused")
-        checks.append(check)
-    else:
-        ok, detail = _probe_bool(watchdog_probe)
-        checks.append(
-            _pass("watchdog", "watchdog", "WATCHDOG_AVAILABLE")
-            if ok
-            else _fail("watchdog", "watchdog", "WATCHDOG_UNAVAILABLE", detail)
-        )
+    if may_probe("watchdog"):
+        if watchdog_probe is None:
+            checks.append(_default_watchdog_check("watchdog", platform, isolated))
+        else:
+            ok, detail = _probe_bool(watchdog_probe)
+            checks.append(
+                _pass("watchdog", "watchdog", "WATCHDOG_AVAILABLE")
+                if ok
+                else _fail("watchdog", "watchdog", "WATCHDOG_UNAVAILABLE", detail)
+            )
 
     # --- Approval ----------------------------------------------------------------------
     if approval_probe is None:
         checks.append(_not_supplied("approval", "approval", "APPROVAL_NOT_SUPPLIED"))
-    else:
+    elif may_probe("approval"):
         checks.append(_approval_check(approval_probe))
 
     # --- Source integrity -----------------------------------------------------------------
     if source_probe is None:
         checks.append(_not_supplied("source_integrity", "source", "SOURCE_NOT_SUPPLIED"))
-    else:
+    elif may_probe("source_integrity"):
         ok, detail = _probe_bool(source_probe)
         checks.append(
             _pass("source_integrity", "source", "SOURCE_PINNED")
@@ -608,7 +613,7 @@ def evaluate_activation_preflight(
                 blocking=False,
             )
         )
-    else:
+    elif may_probe("guest_attestation"):
         ok, detail = _probe_bool(attestation_probe)
         checks.append(
             _pass("guest_attestation", "attestation", "GUEST_ATTESTATION_RECORDED")
@@ -626,7 +631,7 @@ def evaluate_activation_preflight(
                 blocking=False,
             )
         )
-    else:
+    elif may_probe("detachment"):
         ok, detail = _probe_bool(detachment_probe)
         checks.append(
             _pass("detachment", "detachment", "DETACHED_CONFIRMED")
@@ -676,6 +681,15 @@ def _activation_check(
     if storage_digest is not None and parsed.get("storageSha256") != storage_digest:
         return _fail(
             "activation_record", "storage", "ACTIVATION_STORAGE_MISMATCH", "storage_mismatch"
+        )
+    if "serviceDiskLocation" in parsed and (
+        not versioned or parsed["serviceDiskLocation"] != "protected-root-v1"
+    ):
+        return _fail(
+            "activation_record",
+            "disk",
+            "ACTIVATION_SERVICE_DISK_INVALID",
+            "service_disk_location_mismatch",
         )
     if versioned:
         registered_storage = parsed.get("storageSha256")
@@ -791,7 +805,7 @@ def _profile_check(
     return _pass("maintenance_profile", "configuration", "MAINTENANCE_PROFILE_PINNED")
 
 
-def _vm_check(vm_inspect, enrollment):
+def _vm_check(vm_inspect, enrollment, binding):
     try:
         observed = vm_inspect()
     except DomainError as error:
@@ -803,31 +817,37 @@ def _vm_check(vm_inspect, enrollment):
     elif isinstance(observed, dict):
         values = observed
     else:
-        values = {
-            field: getattr(observed, field, None)
-            for field in (
-                "state",
-                "generation",
-                "cpu_count",
-                "memory_startup_bytes",
-                "connected_network_adapters",
-                "checkpoint_count",
-                "dynamic_memory",
-                "automatic_start",
-            )
-        }
+        return _fail("vm_inspection", "vm", "VM_OBSERVATION_INVALID", "unsupported_observation")
+    try:
+        observed_binding = HyperVBinding.model_validate(values.get("binding"))
+    except ValueError:
+        return _fail("vm_inspection", "vm", "VM_OBSERVATION_INVALID", "field:binding")
+    if observed_binding != binding:
+        return _fail("vm_inspection", "vm", "VM_BINDING_MISMATCH")
     state = values.get("state")
-    if state not in _VM_STATES:
+    if not isinstance(state, str) or state not in _VM_STATES:
         return _fail("vm_inspection", "vm", "VM_OBSERVATION_INVALID", "unknown_state")
     if state != "off":
         return _fail("vm_inspection", "vm", "VM_STATE_NOT_OFF", f"state={state}")
     generation = values.get("generation")
-    if generation is not None and generation != 2:
-        return _fail("vm_inspection", "vm", "VM_GENERATION_MISMATCH", f"generation={generation}")
+    if "generation" in values and (type(generation) is not int or generation != 2):
+        return _fail("vm_inspection", "vm", "VM_GENERATION_MISMATCH", "field:generation")
+    for field in (
+        "cpu_count",
+        "memory_startup_bytes",
+        "connected_network_adapters",
+        "checkpoint_count",
+    ):
+        minimum = 1 if field in ("cpu_count", "memory_startup_bytes") else 0
+        value = values.get(field)
+        if type(value) is not int or value < minimum:
+            return _fail("vm_inspection", "vm", "VM_OBSERVATION_INVALID", f"field:{field}")
+    if type(values.get("dynamic_memory")) is not bool:
+        return _fail("vm_inspection", "vm", "VM_OBSERVATION_INVALID", "field:dynamic_memory")
     if enrollment is not None:
-        if values.get("cpu_count") not in (None, enrollment.cpuCount):
+        if values["cpu_count"] != enrollment.cpuCount:
             return _fail("vm_inspection", "vm", "VM_CONFIGURATION_MISMATCH", "field:cpu_count")
-        if values.get("memory_startup_bytes") not in (None, enrollment.memoryBytes):
+        if values["memory_startup_bytes"] != enrollment.memoryBytes:
             return _fail(
                 "vm_inspection", "vm", "VM_CONFIGURATION_MISMATCH", "field:memory_startup_bytes"
             )
@@ -836,7 +856,7 @@ def _vm_check(vm_inspect, enrollment):
             return _fail("vm_inspection", "vm", "VM_CONFIGURATION_MISMATCH", f"field:{field}")
     if values.get("dynamic_memory"):
         return _fail("vm_inspection", "vm", "VM_CONFIGURATION_MISMATCH", "field:dynamic_memory")
-    if values.get("automatic_start") not in (None, "nothing"):
+    if values.get("automatic_start") != "nothing":
         return _fail("vm_inspection", "vm", "VM_CONFIGURATION_MISMATCH", "field:automatic_start")
     return _pass("vm_inspection", "vm", "VM_OFF_PINNED_CONFIGURATION")
 

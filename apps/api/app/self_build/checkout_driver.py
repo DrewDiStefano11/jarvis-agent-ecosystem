@@ -142,8 +142,27 @@ class CheckoutDriver:
     def _invoke(self, policy, operation, plan, target, *, blob=None):
         if operation == "blob" and (not isinstance(blob, str) or not COMMIT.fullmatch(blob)):
             fail("SELF_BUILD_GIT_OPERATION_INVALID", "An approved exact blob object is required.")
+        ids = None
+        if operation == "blobs":
+            # No revision or path language. Only the exact ordered IDs of the
+            # measured base tree can be written to this fixed command.
+            if (
+                type(blob) is not tuple
+                or not 1 <= len(blob) == plan.file_count <= 4096
+                or any(
+                    type(row) is not tuple
+                    or len(row) != 3
+                    or not isinstance(row[1], str)
+                    or not COMMIT.fullmatch(row[1])
+                    for row in blob
+                )
+                or digest(blob) != plan.inventory_digest
+            ):
+                fail("SELF_BUILD_GIT_OPERATION_INVALID", "The exact base inventory is required.")
+            ids = b"".join(row[1].encode("ascii") + b"\n" for row in blob)
         metadata = Path(policy.primary_root) / ".git" / "worktrees" / plan.workspace_id
         commands = {
+            "blobs": ["cat-file", "--batch"],
             "create": [
                 "worktree",
                 "add",
@@ -202,7 +221,9 @@ class CheckoutDriver:
                 GIT_OBJECT_DIRECTORY=str(Path(policy.primary_root) / ".git" / "objects"),
             )
         output_limit = (
-            plan.maximum_file_bytes
+            plan.maximum_total_bytes + 64 * plan.file_count
+            if operation == "blobs"
+            else plan.maximum_file_bytes
             if operation == "blob"
             else 1048576 + plan.file_count * 32
             if operation == "inventory"
@@ -227,6 +248,14 @@ class CheckoutDriver:
         lock, overflow, errors = Lock(), Event(), Event()
         last = [0.0]
         threads = []
+
+        def send(stream, payload):
+            try:
+                with stream:
+                    if stream.write(payload) != len(payload):
+                        errors.set()
+            except (ValueError, OSError):
+                errors.set()
 
         def drain(stream, index, maximum):
             try:
@@ -256,6 +285,8 @@ class CheckoutDriver:
                         Thread(target=drain, args=(process.stdout, 0, output_limit), daemon=True),
                         Thread(target=drain, args=(process.stderr, 1, 65536), daemon=True),
                     ]
+                    if ids is not None:
+                        threads.append(Thread(target=send, args=(process.stdin, ids), daemon=True))
                     for thread in threads:
                         thread.start()
                     checked = monotonic()

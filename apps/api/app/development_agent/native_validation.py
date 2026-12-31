@@ -121,7 +121,27 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
     if source != plan.applied_source:
         refuse("DEVELOPMENT_NATIVE_SOURCE_CONFLICT")
 
+    handoff = None
+
     def authority():
+        if handoff is not None:
+            # Only a post-commit readback after the explicit review pause
+            # consumed the source lease. No further effects or reads of Git.
+            from app.db.models import TaskRow
+
+            with native.repository.sessions() as session:
+                row = native.repository.lookup(session, workspace_id)
+                task = session.get(TaskRow, row.task_id)
+                if (
+                    handoff.workspace_id != workspace_id
+                    or handoff.command_id != request.command_id
+                    or row.actor_id != actor.actor_id
+                    or task.status != "under_review"
+                    or task.result != "validation:" + handoff.journal_id
+                    or session.get(TaskLeaseRow, row.task_id) is not None
+                ):
+                    refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+            return
         with native.repository.sessions() as session:
             row, live_attempt, live_policy, live_creation, live_nonce = native.preparation.live(
                 actor, workspace_id, session, request=request
@@ -149,7 +169,15 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
         state = original_state(plan)
         if finalize is None:
             return state
-        return finalize(state, plan, observation.current_inventory, guard)
+        nonlocal handoff
+        from app.self_build.commit_recovery_read import _ReviewHandoff
+
+        result = finalize(state, plan, observation.current_inventory, guard)
+        if type(result) is _ReviewHandoff:
+            if getattr(app.state, "supervised_validation", None) is None:
+                refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+            handoff = result
+        return result
 
     from app.self_build.native_artifacts import mutation_artifacts
 
@@ -160,9 +188,11 @@ def capture(app, actor, workspace_id, request, *, finalize=None):
             actor, workspace_id, plan.preparation.plan.source_edit_record_id
         ),
     )
-    return ChangeVerifier(native.preparation.git.tool(), authority).inspect(
-        policy, creation, nonce, finalize=measured, native_artifacts=artifacts.artifacts
-    )
+    return ChangeVerifier(
+        native.preparation.git.tool(),
+        authority,
+        shared_read=getattr(app.state, "supervised_validation", None) is not None,
+    ).inspect(policy, creation, nonce, finalize=measured, native_artifacts=artifacts.artifacts)
 
 
 class QueuedCommitStateReader:
@@ -223,7 +253,23 @@ class QueuedCommitStateReader:
         return measured[0] if finalize is None else finalize(*measured)
 
     def _binding(self, row, session):
-        return workspace_binding(self.app, row, session, controller_guard=self.controller_guard)
+        binding = workspace_binding(self.app, row, session, controller_guard=self.controller_guard)
+        held = self._measurement.get()
+        if held is not None and getattr(self.app.state, "supervised_validation", None) is not None:
+            from app.self_build.commit_journal import NativeCommitJournal
+
+            # Reuse only immutable physical measurements, never the actor,
+            # authorization, approval windows, lease, attempt, or stop state.
+            actor, _, _, request = binding
+            _, plan, _, _ = held(row.id, binding)
+            live, *_ = self.service.preparation.live(actor, row.id, session, request=request)
+            if live is not row:
+                refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+            _, _, recheck = NativeCommitJournal(self.service).effect_authority(
+                actor, row, plan, request, session
+            )
+            recheck()
+        return binding
 
     def __call__(self, row, session):
         return self._read(row, session, self._binding(row, session))
@@ -281,11 +327,23 @@ class QueuedCommitStateReader:
             refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
         return request
 
+    def _capture(self, actor, workspace_id, request, measured):
+        held = self._measurement.get()
+        if held is None or getattr(self.app.state, "supervised_validation", None) is None:
+            return capture(self.app, actor, workspace_id, request, finalize=measured)
+        with self.service.repository.sessions() as session:
+            row = self.service.repository.lookup(session, workspace_id)
+            binding = self._binding(row, session)
+            if binding[0] != actor or binding[3] != request:
+                refuse("DEVELOPMENT_NATIVE_OWNER_CHANGED")
+            pinned = held(workspace_id, binding)
+        return measured(*pinned)
+
     def capture_source(self, actor, workspace_id, request, *, finalize):
         def measured(state, plan, inventory, guard):
             return finalize(state, plan.preparation.plan.proposal.lineage, inventory, guard)
 
-        return capture(self.app, actor, workspace_id, request, finalize=measured)
+        return self._capture(actor, workspace_id, request, measured)
 
     def capture_integrity(self, actor, workspace_id, request, *, finalize):
         def measured(state, plan, inventory, guard):
@@ -302,7 +360,7 @@ class QueuedCommitStateReader:
                 guard,
             )
 
-        return capture(self.app, actor, workspace_id, request, finalize=measured)
+        return self._capture(actor, workspace_id, request, measured)
 
 
 class JournalNativeCommitConsumer:

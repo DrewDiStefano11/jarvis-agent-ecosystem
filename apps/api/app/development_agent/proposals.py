@@ -23,6 +23,37 @@ from app.source_change.planner import observation_identity, plan_source_changes
 from app.source_edit_planning.service import SourceEditingPlanService
 
 
+def proposal_for_plan(response, limits):
+    """Interpret an opt-in file terminator before creating the reviewable source intent.
+
+    The unmodified receipt is still hashed, retained and used again on recovery.
+    No transformation is permitted on an existing file, a correction or a plan
+    that has already been compiled.
+    """
+    proposal = DevelopmentProposal.model_validate_json(response.content)
+    path = limits.final_lf_for_new_file
+    if path is None:
+        return proposal
+    file = proposal.files[0]
+    if (
+        len(proposal.files) != 1
+        or file.path != path
+        or file.operation != "add"
+        or not file.text
+        or file.text.endswith("\r")
+    ):
+        refuse("DEVELOPMENT_PROPOSAL_INVALID")
+    if file.text.endswith("\n"):
+        return proposal
+    payload = proposal.model_dump(mode="json")
+    payload["files"][0]["text"] += "\n"
+    try:
+        return DevelopmentProposal.model_validate(payload)
+    except ValueError:
+        pass
+    refuse("DEVELOPMENT_PROPOSAL_INVALID")
+
+
 def mutation_observation(context, changed_paths):
     """Match native immediate-sibling observations without inventing source evidence."""
     selected = set(changed_paths)

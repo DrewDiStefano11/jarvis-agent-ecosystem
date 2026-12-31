@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps" / "api"))
 
+from app.validation_runner import guest_unit_generator as generator
 from app.validation_runner.guest_image_slots import (
     BLOCK_SIZE,
     CREDENTIAL_NAMES,
@@ -23,7 +24,22 @@ from app.validation_runner.guest_image_slots import (
 KEY_DIRECTORY = "/etc/jarvis-validation"
 WANTS_DIRECTORY = "/etc/systemd/system/multi-user.target.wants"
 SYSTEMD_DIRECTORY = "/etc/systemd/system"
-DROP_IN = "jarvis-validation.service.d/10-assignment.conf"
+DROP_IN = generator.DROP_IN
+GENERATORS = "/etc/systemd/system-generators"
+GENERATOR = f"{GENERATORS}/jarvis-accounting"
+SERVICE = "/usr/local/lib/jarvis/serve.py"
+
+
+def supervised_service(original):
+    """Use the exact accounting slice installed by the boot-time generator."""
+    target = b'Path("/etc/systemd/system") / unit_slice(unit)'
+    if original.count(target) != 1:
+        raise ValueError("Unexpected retained guest cleanup policy.")
+    updated = original.replace(
+        target, b'Path("/run/systemd/generator") / unit_slice(unit)'
+    )
+    compile(updated, SERVICE, "exec")
+    return updated
 
 
 def debugfs(image, *arguments):
@@ -77,46 +93,39 @@ def read_bundle(path, expected_sha256):
         if type(value) is not dict or len(encoded) > 16384:
             raise ValueError("Invalid guest configuration file.")
         files[f"{KEY_DIRECTORY}/{name}.json"] = encoded
-    units = bundle["units"]
-    if type(units) is not dict or not 2 <= len(units) <= 129:
-        raise ValueError("Invalid guest accounting units.")
-    slices = []
-    for name, value in units.items():
-        if name == DROP_IN:
-            continue
-        if (
-            not re.fullmatch(r"jv[a-f0-9]{32}\.slice", name)
-            or type(value) is not str
-            or not re.fullmatch(
-                r"\[Unit\]\nDescription=Jarvis single invocation accounting\n"
-                r"\[Slice\]\nCPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n"
-                r"CPUQuota=[1-4]00%\nMemoryMax=[1-9][0-9]{0,11}\nTasksMax=[1-9][0-9]{0,5}\n",
-                value,
-            )
-        ):
-            raise ValueError("Unexpected systemd accounting instruction.")
-        slices.append(name)
-        files[f"{SYSTEMD_DIRECTORY}/{name}"] = value.encode("ascii")
-    required = " ".join(sorted(slices))
-    expected = (
-        f"[Unit]\nRequires={required}\nAfter={required}\n[Service]\nRestart=no\n"
-        "LoadCredential=assignment.json:/etc/jarvis-validation/assignment.json\n"
-        "LoadCredential=command.key:/etc/jarvis-validation/command.key\n"
-        "LoadCredential=observation.key:/etc/jarvis-validation/observation.key\n"
-        "LoadCredential=boot.key:/etc/jarvis-validation/boot.key\n"
-    )
-    if not slices or units.get(DROP_IN) != expected:
-        raise ValueError("Unexpected guest service drop-in.")
+    slices, expected = generator.checked_units(bundle["units"])
+    for name, data in slices.items():
+        files[f"{SYSTEMD_DIRECTORY}/{name}"] = data.encode("ascii")
     files[f"{SYSTEMD_DIRECTORY}/{DROP_IN}"] = expected.encode("ascii")
     return files
 
 
-def reserve(template, expected_sha256, output, *, bundle=None, bundle_sha256=None):
+def reserve(
+    template,
+    expected_sha256,
+    output,
+    *,
+    bundle=None,
+    bundle_sha256=None,
+    supervised=False,
+):
+    if supervised and bundle is not None:
+        raise ValueError("An inert template cannot include an assignment.")
     if (bundle is None) != (bundle_sha256 is None):
         raise ValueError(
             "Guest preparation bundle and SHA-256 must be supplied together."
         )
     configuration = {} if bundle is None else read_bundle(bundle, bundle_sha256)
+    blank = {}
+    if supervised:
+        for name, length in generator.SIZES.items():
+            directory = SYSTEMD_DIRECTORY if name == DROP_IN else KEY_DIRECTORY
+            path = f"{directory}/{name}"
+            blank[name] = path
+            configuration[path] = b" " * length
+        configuration[GENERATOR] = (
+            Path(generator.__file__).read_bytes().replace(b"\r\n", b"\n")
+        )
     clone(template, expected_sha256, output)
     if not re.search(
         r"^Block size:\s+4096\s*$", debugfs(output, "-R", "stats"), re.MULTILINE
@@ -133,6 +142,13 @@ def reserve(template, expected_sha256, output, *, bundle=None, bundle_sha256=Non
     with TemporaryDirectory(prefix="jarvis-guest-slots-") as temporary:
         scratch = Path(temporary)
         commands = []
+        if supervised:
+            if "/system-generators/" not in debugfs(output, "-R", "ls -p /etc/systemd"):
+                commands.append(f"mkdir {GENERATORS}")
+            retained = scratch / "service"
+            debugfs(output, "-R", f"dump {SERVICE} {retained}")
+            configuration[SERVICE] = supervised_service(retained.read_bytes())
+            commands.append(f"rm {SERVICE}")
         if configuration:
             commands.append(f"mkdir {SYSTEMD_DIRECTORY}/jarvis-validation.service.d")
         contents = {
@@ -146,10 +162,12 @@ def reserve(template, expected_sha256, output, *, bundle=None, bundle_sha256=Non
             item = scratch / str(index)
             item.write_bytes(content)
             mode = "0100400" if path.startswith(f"{KEY_DIRECTORY}/") else "0100444"
+            if path == GENERATOR:
+                mode = "0100555"
             commands.extend(
                 (f"write {item} {path}", f"set_inode_field {path} mode {mode}")
             )
-        if configuration:
+        if configuration and not supervised:
             commands.append(
                 f"symlink {WANTS_DIRECTORY}/jarvis-validation.service ../jarvis-validation.service"
             )
@@ -163,6 +181,8 @@ def reserve(template, expected_sha256, output, *, bundle=None, bundle_sha256=Non
                 raise ValueError("Assigned guest configuration readback changed.")
             inode = debugfs(output, "-R", f"stat {path}")
             mode = "0400" if path.startswith(f"{KEY_DIRECTORY}/") else "0444"
+            if path == GENERATOR:
+                mode = "0555"
             if not re.search(
                 rf"Type: regular\s+Mode:\s+{mode}\b", inode
             ) or not re.search(r"User:\s+0\s+Group:\s+0\b", inode):
@@ -190,7 +210,7 @@ def reserve(template, expected_sha256, output, *, bundle=None, bundle_sha256=Non
     enabled = "jarvis-validation.service" in debugfs(
         output, "-R", f"ls -p {WANTS_DIRECTORY}"
     )
-    if enabled != bool(configuration):
+    if enabled != (bool(configuration) and not supervised):
         raise ValueError("Unexpected guest validation service enablement.")
     if enabled and 'Fast link dest: "../jarvis-validation.service"' not in debugfs(
         output, "-R", f"stat {WANTS_DIRECTORY}/jarvis-validation.service"
@@ -212,6 +232,30 @@ def reserve(template, expected_sha256, output, *, bundle=None, bundle_sha256=Non
                 )
         image.seek(0)
         digest = file_digest(image, "sha256").hexdigest()
+    if supervised:
+        by_name = {}
+        used = set(offsets.values())
+        with output.open("rb") as image:
+            for name, path in blank.items():
+                blocks = []
+                for index in range(generator.SIZES[name] // BLOCK_SIZE):
+                    physical = debugfs(output, "-R", f"bmap {path} {index}").strip()
+                    if not re.fullmatch(r"[1-9][0-9]*", physical):
+                        raise ValueError("Missing configuration block.")
+                    start = int(physical) * BLOCK_SIZE
+                    image.seek(start)
+                    if start in used or image.read(BLOCK_SIZE) != b" " * BLOCK_SIZE:
+                        raise ValueError("Overlapping or nonempty configuration block.")
+                    used.add(start)
+                    blocks.append(start)
+                by_name[name] = blocks
+        return {
+            "schema": "jarvis-supervised-template-v1",
+            "imageSha256": digest,
+            "imageByteCount": size,
+            "credentials": offsets,
+            "configuration": by_name,
+        }
     return {
         "imageSha256": digest,
         "imageByteCount": size,
@@ -228,6 +272,7 @@ def main():
     parser.add_argument("template_sha256")
     parser.add_argument("output", type=Path)
     parser.add_argument("layout", type=Path)
+    parser.add_argument("--supervised-template", action="store_true")
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--bundle-sha256")
     args = parser.parse_args()
@@ -239,6 +284,7 @@ def main():
         args.output,
         bundle=args.bundle,
         bundle_sha256=args.bundle_sha256,
+        supervised=args.supervised_template,
     )
     raw = (json.dumps(layout, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"

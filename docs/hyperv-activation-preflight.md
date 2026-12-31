@@ -113,6 +113,13 @@ Without `--json` the tool prints one line per check plus the overall code.
 `--out` additionally writes the same JSON report to an operator-chosen
 evidence file; without it, nothing is written anywhere.
 
+When both binding inputs are supplied, their complete VM bindings must match.
+The inspection must return that binding and complete power, CPU, memory,
+network, checkpoint and automatic-start observations. A generation reading,
+when present, must be Gen 2. The pinned boot path independently verifies the
+VM before use. If an embedded operator guard refuses authority, the evaluator
+skips the remaining probes during that invocation.
+
 ## What this diagnostic deliberately does not check
 
 - Windows ACLs on protected files and the database. The boot path verifies

@@ -17,6 +17,7 @@ from app.models.development_publication import PublicationSourceAnchor
 from app.models.development_validation import Contract, Digest
 from app.models.improvement_backlog import ImprovementDevelopmentEvidence
 from app.models.self_build import Identifier
+from app.models.source_change import source_path
 
 
 class DevelopmentLimits(Contract):
@@ -33,6 +34,8 @@ class DevelopmentLimits(Contract):
     maximum_seconds: int = Field(default=600, ge=1, le=3600, strict=True)
     allow_delete: bool = Field(default=False, strict=True)
     queued_for_worker: bool = Field(default=False, strict=True)
+    # This path is part of the exact admission. The response stays byte-exact.
+    final_lf_for_new_file: str | None = None
 
     _safe_identifiers = field_validator("provider", "model")(validate_safe_identifier)
 
@@ -77,10 +80,23 @@ class DevelopmentLimits(Contract):
             value.pop("coding_qualification_sha256", None)
         if not self.queued_for_worker:
             value.pop("queued_for_worker", None)
+        if self.final_lf_for_new_file is None:
+            value.pop("final_lf_for_new_file", None)
         return value
 
     @model_validator(mode="after")
     def bounded(self):
+        if self.final_lf_for_new_file is not None:
+            source_path(self.final_lf_for_new_file)
+            if (
+                not self.final_lf_for_new_file.endswith(".py")
+                or self.provider != "ollama"
+                or self.local_endpoint is None
+                or self.coding_profile_sha256 is None
+                or self.maximum_dispatches != 1
+                or self.allow_delete
+            ):
+                raise ValueError("DEVELOPMENT_LIMITS_INVALID")
         if (
             self.output_tokens_per_dispatch > self.maximum_reserved_output_tokens
             or (
@@ -154,6 +170,9 @@ class AdmissionPlan(Contract):
 
     @model_validator(mode="after")
     def complete_lineage(self):
+        path = self.limits.final_lf_for_new_file
+        if path is not None and (path not in self.selection.paths or self.baseline_id is not None):
+            raise ValueError("DEVELOPMENT_LIMITS_INVALID")
         values = (
             self.origin_admission_digest,
             self.baseline_id,

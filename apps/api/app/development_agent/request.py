@@ -163,6 +163,18 @@ def build_request(assembler, task, context, admission, dispatch_id, timeout, *, 
     )
     if len(messages) > 16 or sum(len(m.content.encode("utf-8")) for m in messages) > 131072:
         refuse("DEVELOPMENT_CONTEXT_LIMIT")
+    local_qualified = (
+        admission.plan.limits.provider == "ollama"
+        and admission.plan.limits.coding_profile_sha256 is not None
+    )
+    output_schema = proposal_output_schema()
+    if local_qualified:
+        # The fresh schema guides constrained generation. Receipt validation still
+        # compares the actual response to the persisted context independently.
+        output_schema.json_schema["properties"]["context_hash"] = {
+            "type": "string",
+            "enum": [context_hash],
+        }
     return ModelExecutionRequest(
         messages=messages,
         model=admission.plan.limits.model,
@@ -171,6 +183,10 @@ def build_request(assembler, task, context, admission, dispatch_id, timeout, *, 
         task_id=task.id,
         correlation_id=dispatch_id,
         required_capability=ModelCapability.CODE_GENERATION,
-        output_schema=proposal_output_schema(),
+        # Match the installed coding qualification request. A reasoning model
+        # otherwise spends the bounded structured-output window on hidden tokens.
+        prefer_no_reasoning=local_qualified,
+        temperature=0.0 if local_qualified else None,
+        output_schema=output_schema,
         metadata={"context_hash": context_hash},
     ), assembly.manifest.model_dump(mode="json")

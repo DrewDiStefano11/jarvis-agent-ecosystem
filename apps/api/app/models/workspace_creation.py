@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from app.models.self_build import Commit, Contract, Digest, Identifier, WorkspacePlan
 
@@ -22,6 +22,7 @@ class WorkspaceCreationPlan(Contract):
     tool_sha256: Digest
     creation_policy_digest: Digest
     mutation_platform: Literal["windows"] = "windows"
+    checkpoint_interval: Literal["each_file", "group_32"] = "each_file"
     maximum_initial_metadata_nodes: Literal[16352] = 16352
     metadata_growth_reserve: Literal[32] = 32
     maximum_file_bytes: Literal[8388608] = 8388608
@@ -34,6 +35,15 @@ class WorkspaceCreationPlan(Contract):
     read_prefixes: tuple[Literal["."]] = (".",)
     write_prefixes: tuple[()] = ()
     plan_hash: Digest
+
+    @model_serializer(mode="wrap")
+    def original_shape(self, handler):
+        value = handler(self)
+        # Legacy approvals and ownership records hash the per-file plan.
+        # Include the cadence only when an explicitly approved plan changes it.
+        if self.checkpoint_interval == "each_file":
+            value.pop("checkpoint_interval", None)
+        return value
 
     @model_validator(mode="after")
     def generated_identity(self):
@@ -92,6 +102,12 @@ class WorkspaceCreationRecord(Contract):
     def measured_lineage(self):
         if self.workspace_id != self.plan.workspace_id:
             raise ValueError("creation record must retain its original workspace")
+        if (
+            self.plan.checkpoint_interval == "group_32"
+            and self.completed_file_count != self.plan.file_count
+            and self.completed_file_count % 32
+        ):
+            raise ValueError("creation acknowledgement is not a checkpoint boundary")
         if self.completed_file_count > self.plan.file_count:
             raise ValueError("creation acknowledgement exceeds approved inventory")
         if self.state == "prepared" and (

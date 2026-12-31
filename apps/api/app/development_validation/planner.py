@@ -59,6 +59,7 @@ if len(IGNORE_PATTERNS) > 128 or any(
     raise ValueError("repository output policy needs explicit supported matching rules")
 
 
+@validation_contracts.path_predicate
 def ignored_output(path):
     """Match the repository's bounded positive ignore rules without running Git.
 

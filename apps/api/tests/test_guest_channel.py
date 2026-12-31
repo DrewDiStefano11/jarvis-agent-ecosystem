@@ -373,6 +373,8 @@ def test_controller_offline_registry_fails_closed(change):
         "foreign_storage",
         "no_storage",
         "versioned",
+        "protected_root",
+        "unversioned_root",
         "wrong_disk_name",
     ],
 )
@@ -405,14 +407,16 @@ def test_protected_activation_is_bound_to_original_enrollment(case):
         record["storageSha256"] = "7" * 64
     if case == "no_storage":
         del record["storageSha256"]
-    if case == "versioned":
+    if case in {"protected_root", "unversioned_root"}:
+        record["serviceDiskLocation"] = "protected-root-v1"
+    if case in {"versioned", "protected_root"}:
         record["serviceDiskName"] = "service-" + "6" * 64 + ".vhdx"
     if case == "wrong_disk_name":
         record["serviceDiskName"] = "service-" + "7" * 64 + ".vhdx"
     raw = json.dumps(record).encode()
     digest = "5" * 64 if case == "digest" else sha256(raw).hexdigest()
-    versioned = case in {"versioned", "wrong_disk_name"}
-    if case in {"ok", "versioned"}:
+    versioned = case in {"versioned", "wrong_disk_name", "protected_root"}
+    if case in {"ok", "versioned", "protected_root"}:
         _check_activation(
             raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned
         )
@@ -645,6 +649,7 @@ def _preflight_kwargs(fixture):
         "platform": "nt",
         "isolated": True,
         "vm_inspect": lambda: {
+            "binding": fixture["binding"],
             "state": "off",
             "generation": 2,
             "cpu_count": 2,
@@ -720,6 +725,7 @@ def test_activation_preflight_wrong_vm_identity_is_enrollment_mismatch(tmp_path)
     "mutation,detail",
     [
         ({"serviceDiskSha256": "3" * 64}, "service_disk_mismatch"),
+        ({"serviceDiskLocation": "../other"}, "service_disk_location_mismatch"),
         ({"serviceDiskName": "service-" + "7" * 64 + ".vhdx"}, "service_disk_name_mismatch"),
     ],
 )
@@ -818,6 +824,34 @@ def test_activation_preflight_interrupted_boot_preparation_detected(tmp_path, ob
     assert report.overall.code == code
 
 
+@pytest.mark.parametrize(
+    "field", ["binding", "cpu_count", "connected_network_adapters", "dynamic_memory"]
+)
+def test_activation_preflight_requires_complete_vm_observation(tmp_path, field):
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    kwargs = _preflight_kwargs(_activation_preflight_fixture(tmp_path))
+    observed = kwargs["vm_inspect"]()
+    del observed[field]
+    kwargs["vm_inspect"] = lambda: observed
+    report = evaluate_activation_preflight(**kwargs)
+    assert report.overall.code == "VM_OBSERVATION_INVALID"
+    assert report.overall.detail == f"field:{field}"
+
+
+def test_activation_preflight_refuses_vm_observation_for_another_binding(tmp_path):
+    from uuid import uuid4
+
+    from app.validation_runner.activation_preflight import evaluate_activation_preflight
+
+    fixture = _activation_preflight_fixture(tmp_path)
+    kwargs = _preflight_kwargs(fixture)
+    observed = kwargs["vm_inspect"]()
+    observed["binding"] = fixture["binding"].model_copy(update={"vm_id": uuid4()})
+    kwargs["vm_inspect"] = lambda: observed
+    assert evaluate_activation_preflight(**kwargs).overall.code == "VM_BINDING_MISMATCH"
+
+
 def test_activation_preflight_failed_guest_validation_is_attestation_failure(tmp_path):
     from app.validation_runner.activation_preflight import evaluate_activation_preflight
 
@@ -887,7 +921,15 @@ def test_activation_preflight_revoked_authority_never_calls_probes(tmp_path):
         raise PermissionError
 
     kwargs = _preflight_kwargs(fixture)
-    kwargs["vm_inspect"] = lambda: called.append(True)
+    for name in (
+        "vm_inspect",
+        "watchdog_probe",
+        "approval_probe",
+        "source_probe",
+        "attestation_probe",
+        "detachment_probe",
+    ):
+        kwargs[name] = lambda: called.append(True)
     kwargs["authority_check"] = authority
     report = evaluate_activation_preflight(**kwargs)
     assert report.overall.code == "AUTHORITY_UNAVAILABLE"
@@ -919,16 +961,26 @@ def test_activation_preflight_is_read_only(tmp_path):
     json.dumps(report.to_dict())
 
 
-def test_activation_preflight_cli_records_only_never_claims_ready(tmp_path):
+@pytest.mark.parametrize("mismatched_binding", [False, True])
+def test_activation_preflight_cli_records_only_never_claims_ready(tmp_path, mismatched_binding):
     import json
     import subprocess
     import sys
     from pathlib import Path
+    from uuid import uuid4
 
     fixture = _activation_preflight_fixture(tmp_path)
     binding_path = tmp_path / "binding.json"
     binding_path.write_text(fixture["binding"].model_dump_json(), encoding="utf-8")
     script = Path(__file__).resolve().parents[3] / "scripts" / "hyperv-activation-preflight.py"
+    inspect_args = []
+    if mismatched_binding:
+        other = fixture["binding"].model_copy(update={"vm_id": uuid4()})
+        inspect_path = tmp_path / "inspect.json"
+        inspect_path.write_text(
+            json.dumps({"binding": other.model_dump(mode="json")}), encoding="utf-8"
+        )
+        inspect_args = ["--readonly-acceptance-config", str(inspect_path)]
     result = subprocess.run(
         [
             sys.executable,
@@ -951,6 +1003,7 @@ def test_activation_preflight_cli_records_only_never_claims_ready(tmp_path):
             fixture["profile_digest"],
             "--binding-json",
             str(binding_path),
+            *inspect_args,
         ],
         capture_output=True,
         text=True,
@@ -960,6 +1013,9 @@ def test_activation_preflight_cli_records_only_never_claims_ready(tmp_path):
     assert result.returncode == 2, result.stderr
     report = json.loads(result.stdout)
     assert report["ready_for_activation"] is False
+    if mismatched_binding:
+        assert report["overall_detail"] == "binding_source_mismatch"
+        return
     checks = {check["name"]: check for check in report["checks"]}
     assert checks["enrollment_record"]["status"] == "pass"
     assert checks["activation_record"]["status"] == "pass"

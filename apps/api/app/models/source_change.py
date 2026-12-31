@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from app.models.development_validation import Commit, Contract, Digest, checked_path
+from app.models.development_validation import Commit, Contract, Digest, checked_path, path_predicate
 from app.models.self_build import Identifier
 from app.tool_execution.filesystem import relative_parts, repository_parts
 
@@ -17,6 +17,7 @@ MAX_TOTAL_BYTES = 1048576
 RegularMode = Literal["100644", "100755"]
 
 
+@path_predicate
 def canonical_path(value):
     """Require a canonical spelling; never silently normalize reviewed authority."""
     checked_path(value)
@@ -30,6 +31,7 @@ def canonical_path(value):
     return value
 
 
+@path_predicate
 def source_path(value):
     canonical_path(value)
     repository_parts(value)

@@ -529,8 +529,9 @@ def test_claim_clock_starts_after_waiting_for_writer_and_guard(tmp_path, monkeyp
                 )
 
 
+@pytest.mark.parametrize("tied", [False, True])
 def test_aged_eligible_work_survives_restart_and_precedes_fresh_priority(
-    tmp_path: Path,
+    tmp_path: Path, tied: bool
 ) -> None:
     url = database_url(tmp_path / "queue-age.db")
     app = create_app(delay_ms=1, database_url=url)
@@ -553,13 +554,19 @@ def test_aged_eligible_work_survives_restart_and_precedes_fresh_priority(
         repository.tasks[blocked].createdAt = now - timedelta(hours=3)
         repository.tasks[oldest].createdAt = now - timedelta(hours=2)
         repository.tasks[older].createdAt = now - timedelta(hours=1)
+        # Adjacent API requests can share a Windows clock tick. Exercise
+        # both FIFO by creation time and the stable task-ID tie breaker.
+        higher_id, lower_id = sorted((urgent_first, urgent_second), reverse=True)
+        repository.tasks[higher_id].createdAt = now - timedelta(seconds=2)
+        repository.tasks[lower_id].createdAt = now - timedelta(seconds=2 if tied else 1)
+        urgent = (lower_id, higher_id) if tied else (higher_id, lower_id)
         repository.persist()
 
     restarted_app = create_app(delay_ms=1, database_url=url)
     with TestClient(restarted_app) as client:
         leases = restarted_app.state.task_leases
         assert leases.acquire_task(worker["id"], task_id=blocked) is None
-        for expected in (oldest, older, urgent_first, urgent_second, fresh_low):
+        for expected in (oldest, older, *urgent, fresh_low):
             work = acquire(client, worker["id"])
             assert work is not None
             assert work["task"]["id"] == expected

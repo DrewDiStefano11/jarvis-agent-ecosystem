@@ -39,7 +39,11 @@ from app.models.domain import TypedApiResponse
 from app.models.git_applied_source import AppliedCommitPreparation
 from app.models.operational_authorization import ApproveOperatingSourceValidation
 from app.models.source_edit_planning import EditingPlanRecord
-from app.models.source_validation_approval import ApproveQueuedSourceValidation
+from app.models.source_validation_approval import (
+    ApproveQueuedSourceValidation,
+    QueuedSourceValidation,
+)
+from app.models.validation_execution import ExecutionPlan
 from app.models.validation_journal import JournalApproval
 from app.remote_control.router import Actor as Operator
 from app.self_build.router import Actor
@@ -290,6 +294,26 @@ def queue_policy_commit(
             dispatch_id,
             body,
             kind="commit",
+        )
+    )
+
+
+@operator_router.post(
+    "/{workspace_id}/iterations/{dispatch_id}/native-commit/validation/preview",
+    response_model=TypedApiResponse[ExecutionPlan],
+)
+def preview_source_validation(
+    workspace_id: str,
+    dispatch_id: str,
+    body: QueuedSourceValidation,
+    request: Request,
+    principal: Operator,
+):
+    from app.development_agent.source_validation_approval import preview_queued_source_validation
+
+    return TypedApiResponse(
+        data=preview_queued_source_validation(
+            request.app, principal, workspace_id, dispatch_id, body
         )
     )
 

@@ -895,6 +895,57 @@ def creation(git_workspace, native_approval_window):
     return app, actor, operator, service, reservation.workspace_id, request, scope
 
 
+@pytest.mark.parametrize("git_workspace", [39], indirect=True)
+def test_grouped_checkout_requires_distinct_consent_and_recovers_partial_group(
+    creation, monkeypatch
+):
+    from app.self_build import materialization
+
+    app, actor, operator, native, workspace_id, original, _ = creation
+    grouped = WorkspaceCreationService(app, checkpoint_interval="group_32")
+    plan = grouped.preview(actor, workspace_id, original.inspection_id)
+    assert plan.plan_hash != original.expected_plan_hash
+    with pytest.raises(DomainError, match="Creation authority changed"):
+        grouped.prepare(actor, workspace_id, original)
+    approval = grouped.approve(
+        operator,
+        ApproveWorkspaceCreation(
+            workspace_id=workspace_id,
+            inspection_id=original.inspection_id,
+            expected_plan_hash=plan.plan_hash,
+        ),
+    )
+    request = original.model_copy(
+        update=dict(expected_plan_hash=plan.plan_hash, approval_id=approval.approval_id)
+    )
+    with pytest.raises(DomainError, match="Creation authority changed"):
+        native.prepare(actor, workspace_id, request)
+    written = []
+    original_write = materialization.write_file
+
+    def interrupt(driver, checkout, private, path, content):
+        original_write(driver, checkout, private, path, content)
+        written.append(checkout.path / path)
+        if len(written) == 37:
+            raise RuntimeError("lost before grouped checkpoint")
+
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="lost before grouped"):
+        patch.setattr(materialization, "write_file", interrupt)
+        grouped.create(actor, workspace_id, request)
+    record = grouped.read(actor, workspace_id)
+    assert record.completed_file_count == 32 and record.checkpoint_id
+    identities = [path.stat().st_ino for path in written]
+    restarted = WorkspaceCreationService(app)
+    assert restarted.preview(actor, workspace_id, original.inspection_id) == plan
+    ready = restarted.create(actor, workspace_id, request)
+    assert ready.state == "ready" and ready.completed_file_count == 39
+    assert [path.stat().st_ino for path in written] == identities
+    assert [
+        item.resume_cursor
+        for item in restarted.runtime.checkpoints_authorized(plan.workspace.runtime_run_id, actor)
+    ] == ["prepared", "git_created", "materializing-32", "materializing-39", "ready"]
+
+
 @pytest.mark.parametrize("identity", ["digest", "path"])
 def test_source_mutation_changed_git_tool_refuses_before_intent_and_files(editing, identity):
     from app.source_mutation.repository import SourceMutationRow
@@ -924,6 +975,9 @@ def test_native_preparation_checkpoint_and_outbox_are_replayable_without_files(c
     assert len(checkpoints) == 1 and checkpoints[0].checkpoint_id == result.checkpoint_id
     with app.state.repository.session_factory() as session:
         private = session.get(DevelopmentWorkspaceRow, workspace_id).creation_json
+        # Existing approvals, ownership files and checkpoint digests all bind
+        # the historical plan shape, which has no default cadence field.
+        assert "checkpoint_interval" not in private["record"]["plan"]
         assert checkpoints[0].integrity_digest == "sha256:" + private["digest"]
         events = list(
             session.scalars(
@@ -1220,9 +1274,15 @@ def test_native_creation_checkpoint_crash_resumes_same_owned_effects(creation, m
     pending = service.read(actor, workspace_id)
     assert pending.checkpoint_id is None
     original_operation = pending.operation_id
+    assert "checkpoint_interval" not in pending.plan.model_dump(mode="json")
     monkeypatch.setattr(service.runtime, "handle_authorized", native)
-    result = WorkspaceCreationService(app).create(actor, workspace_id, request)
+    # Readers with the new setting still resume the acknowledged old plan.
+    restarted = WorkspaceCreationService(app, checkpoint_interval="group_32")
+    assert restarted.preview(actor, workspace_id, request.inspection_id) == pending.plan
+    result = restarted.create(actor, workspace_id, request)
     assert result.state == "ready" and result.operation_id == original_operation
+    assert result.plan.plan_hash == request.expected_plan_hash
+    assert result.ownership_digest == pending.ownership_digest
     assert len(service.runtime.checkpoints_authorized("run-1", actor)) == 4
 
 

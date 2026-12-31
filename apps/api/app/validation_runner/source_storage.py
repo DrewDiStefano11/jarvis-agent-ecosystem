@@ -20,15 +20,19 @@ from app.models.validation_isolation import SourceCapsule
 from app.operating_hyperv import require_operating_hyperv
 from app.tool_execution.filesystem import windows_directory, windows_final_path
 from app.validation_journal.native_delivery import NativeDeliveryJournal
-from app.validation_runner.cleanup import deletion_handle, private_acl, private_windows_acl
+from app.validation_runner.cleanup import (
+    ADMINISTRATORS,
+    deletion_handle,
+    private_acl,
+    private_windows_acl,
+    vm_reader,
+)
 from app.validation_runner.guest_registry import (
     pinned_storage_registration,
     read_maintenance_enrollment,
 )
 from app.validation_runner.media import build_source_media, pinned_source_media
 from app.validation_runner.source_transfer import NativeValidationTransfer
-
-ADMINISTRATORS = "S-1-5-32-544"
 
 
 def refuse():
@@ -130,6 +134,11 @@ def stage_native_source(
                 ADMINISTRATORS,
                 guard,
                 started_digest=snapshot.digest,
+                **(
+                    {"supervised": True}
+                    if getattr(journal.app.state, "supervised_validation", None) is not None
+                    else {}
+                ),
             )
         else:
             return _reopen_staged_files(
@@ -226,10 +235,22 @@ def _reopen_staged_files(
 
 
 def _stage_files(
-    storage_root, registry_root, binding, journal_id, capsule, medium, sid, guard, *, started_digest
+    storage_root,
+    registry_root,
+    binding,
+    journal_id,
+    capsule,
+    medium,
+    sid,
+    guard,
+    *,
+    started_digest,
+    supervised=False,
 ):
     # All gates bind the same source origin; each started checkpoint owns one allocation.
     # Without the independent storage pin, retries cannot adopt an existing allocation.
+    if supervised and sid != ADMINISTRATORS:
+        refuse()
     name = _allocation_name(started_digest)
     image_digest = sha256(medium).hexdigest()
     allocation = storage_root / name
@@ -249,8 +270,24 @@ def _stage_files(
         handle = stack.enter_context(windows_directory(allocation, internal=True))
         private_windows_acl(handle, sid)
         allocation_id = _identity(allocation.stat(follow_symlinks=False))
+        media_vm = binding.vm_id if supervised else None
+        # Each native function is typed to its own SECURITY_ATTRIBUTES.
+        # Keep the VM-readable image and the host-only receipt pairs intact.
+        media_create, media_security, media_kernel = create_file, security, kernel
+        if supervised:
+            _, media_create, media_security, media_kernel = stack.enter_context(
+                _private_creation(sid, media_vm=media_vm)
+            )
         image_id = _write_new(
-            image, medium, image_digest, sid, create_file, security, kernel, guard
+            image,
+            medium,
+            image_digest,
+            sid,
+            media_create,
+            media_security,
+            media_kernel,
+            guard,
+            media_vm=media_vm,
         )
         registration = StorageRegistration(
             binding=binding,
@@ -270,7 +307,12 @@ def _stage_files(
         ):
             stack.enter_context(
                 deletion_handle(
-                    path, identity, directory=directory, service_sid=sid, deletable=False
+                    path,
+                    identity,
+                    directory=directory,
+                    service_sid=sid,
+                    deletable=False,
+                    media_vm=None if directory else media_vm,
                 )
             )
         record = RegisteredValidationVm(registration=registration, journal_id=journal_id)
@@ -295,7 +337,7 @@ def _identity(info):
 
 
 @contextmanager
-def _private_creation(sid):
+def _private_creation(sid, *, media_vm=None):
     from ctypes import wintypes
 
     class SecurityAttributes(ctypes.Structure):
@@ -334,8 +376,14 @@ def _private_creation(sid):
     ]
     create_file.restype = wintypes.HANDLE
     descriptor = ctypes.c_void_p()
+    if media_vm is not None and sid != ADMINISTRATORS:
+        refuse()
+    extra = "" if media_vm is None else f"(A;;FR;;;{vm_reader(media_vm)})"
     if not convert(
-        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)", 1, ctypes.byref(descriptor), None
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA){extra}",
+        1,
+        ctypes.byref(descriptor),
+        None,
     ):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -349,9 +397,13 @@ def _private_creation(sid):
         kernel.LocalFree(descriptor)
 
 
-def _write_new(path, content, expected_digest, sid, create_file, security, kernel, guard):
+def _write_new(
+    path, content, expected_digest, sid, create_file, security, kernel, guard, *, media_vm=None
+):
     guard()
-    with _open_new_private_file(path, sid, create_file, security, kernel) as output:
+    with _open_new_private_file(
+        path, sid, create_file, security, kernel, media_vm=media_vm
+    ) as output:
         # A delayed open must not authorize any bytes on its own.
         guard()
         output.write(content)
@@ -364,7 +416,7 @@ def _write_new(path, content, expected_digest, sid, create_file, security, kerne
 
 
 @contextmanager
-def _open_new_private_file(path, sid, create_file, security, kernel):
+def _open_new_private_file(path, sid, create_file, security, kernel, *, media_vm=None):
     import msvcrt
 
     # GENERIC_READ | GENERIC_WRITE, CREATE_NEW, FILE_FLAG_WRITE_THROUGH.
@@ -377,7 +429,12 @@ def _open_new_private_file(path, sid, create_file, security, kernel):
         kernel.CloseHandle(handle)
         raise
     with os.fdopen(fd, "w+b") as output:
-        private_acl(fd, sid)
+        if media_vm is not None:
+            if path.name != "source.iso" or sid != ADMINISTRATORS:
+                refuse()
+            private_acl(fd, sid, media_vm=media_vm)
+        else:
+            private_acl(fd, sid)
         if os.path.normcase(windows_final_path(fd)) != os.path.normcase(str(path)):
             refuse()
         yield output

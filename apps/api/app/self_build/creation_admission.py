@@ -70,8 +70,8 @@ class WorkspaceCreationSlots(DurableProcessSlots):
 class AdmittedWorkspaceCreationService(WorkspaceCreationService):
     """Add backpressure without changing the native producer or plan digests."""
 
-    def __init__(self, app):
-        super().__init__(app)
+    def __init__(self, app, *, checkpoint_interval="each_file"):
+        super().__init__(app, checkpoint_interval=checkpoint_interval)
         self.slots = WorkspaceCreationSlots(
             self.repository.sessions,
             maximum=app.state.settings.self_build_git_creation_max_concurrency,

@@ -83,7 +83,9 @@ def owned_process(argv, *, cwd, env, authority_check, launch):
             argv,
             cwd=cwd,
             env=env,
-            stdin=subprocess.DEVNULL,
+            # The verified object reader supplies only a bounded sequence
+            # of 40-hex object IDs. Every other fixed command has closed input.
+            stdin=(subprocess.PIPE if argv[-2:] == ["cat-file", "--batch"] else subprocess.DEVNULL),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
@@ -108,5 +110,7 @@ def owned_process(argv, *, cwd, env, authority_check, launch):
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=5)
+            if process.stdin is not None:
+                process.stdin.close()
             for stream in (process.stdout, process.stderr):
                 stream.close()

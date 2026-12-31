@@ -660,9 +660,12 @@ class NativeDeliveryJournal:
         if proven != binding:
             fail("GUEST_BOOT_UNAVAILABLE", "Boot assignment differs from approved journal.")
 
-        def boundary(current):
+        def require_binding(current):
             if current != binding:
                 fail("GUEST_COMMAND_UNAVAILABLE", "Guest assignment changed.")
+
+        def boundary(current):
+            require_binding(current)
             # This also runs inside the dispatch write lock. Never wait for
             # a peer which must acquire that same lock here. The transport
             # checks the independent cutoff before and throughout I/O.
@@ -692,7 +695,10 @@ class NativeDeliveryJournal:
         context = (self.actor, self.workspace_id, self.request, self.journal_id)
         command = self.service.dispatch_guest_command(
             *context,
-            channel=NativeGuestCommandChannel(authority_check=live, boundary_check=boundary),
+            # The journal checks the full live boot, authority and hardware
+            # around transmission. The channel challenges the independent
+            # watchdog during framing and requires the exact binding.
+            channel=NativeGuestCommandChannel(authority_check=live, boundary_check=require_binding),
             binding=binding,
             capsule=capsule,
             key_id=command_key_id,

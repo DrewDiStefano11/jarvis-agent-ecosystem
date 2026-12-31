@@ -54,7 +54,10 @@ def _pin_queued_source(operation):
 
 
 class ValidationJournalService:
-    def __init__(self, app, *, state_reader, receipt_verifier):
+    def __init__(self, app, *, state_reader, receipt_verifier, manual_purpose="publication"):
+        if manual_purpose not in {"publication", "committed_head", "review"}:
+            raise ValueError("Unsupported validation purpose")
+        self.manual_purpose = manual_purpose
         self.app = app
         self.workspace = app.state.self_build_workspace_service
         self.repository = self.workspace.repository
@@ -73,6 +76,20 @@ class ValidationJournalService:
         if callable(hold):
             with self.repository.sessions() as session:
                 event = session.get(AuditEventRow, request.approval_id)
+                supervised = getattr(self.app.state, "supervised_validation", None)
+                if supervised is not None:
+                    scope, check = supervised
+                    check()
+                    row, _ = self._context(actor, workspace_id, session, write=True)
+                    if (
+                        scope.workspace_id != row.id
+                        or scope.source_actor_id != actor.actor_id
+                        or scope.execution_plan_hash != request.expected_plan_hash
+                        or scope.validation_approval_id != request.approval_id
+                        or scope.purpose != self.manual_purpose
+                    ):
+                        fail("VALIDATION_OWNER_MISMATCH", "Exact supervised request required.")
+                    return hold(row, session, scope.queue_id, operation)
                 if event is not None and event.event_type == SOURCE_DECISION:
                     row, _ = self._context(actor, workspace_id, session, write=True)
                     self.repository.leases._require_lease(
@@ -156,7 +173,14 @@ class ValidationJournalService:
                 fail(
                     "VALIDATION_SOURCE_MISMATCH", "Trusted source identity differs from workspace."
                 )
-            plan = build_execution_plan(state, boundary=boundary)
+            if self.manual_purpose == "review":
+                from app.development_agent.source_validation_approval import review_plan
+
+                if queue_id is not None or committed_head or finalize is not None:
+                    fail("VALIDATION_PLAN_CHANGED", "Review evidence cannot authorize publication.")
+                plan = review_plan(state)
+            else:
+                plan = build_execution_plan(state, boundary=boundary)
             if queue_id is not None and plan.execution_plan_hash != queued_plan_hash:
                 fail(
                     "VALIDATION_PLAN_CHANGED", "Acknowledged validation queue differs from source."
@@ -218,7 +242,15 @@ class ValidationJournalService:
             )
         )
 
-    def approve(self, operator, workspace_id, expected_plan_hash, *, valid_for_seconds=300):
+    def approve(
+        self,
+        operator,
+        workspace_id,
+        expected_plan_hash,
+        *,
+        valid_for_seconds=300,
+        manual_selection=None,
+    ):
         if type(valid_for_seconds) is not int or not 1 <= valid_for_seconds <= 3600:
             fail("VALIDATION_APPROVAL_INVALID", "Approval lifetime is invalid.")
         with self.repository.leases._write() as session:
@@ -241,6 +273,11 @@ class ValidationJournalService:
                     "workspaceId": workspace_id,
                     "plan": plan.model_dump(mode="json"),
                     "expiresAt": expires.isoformat(),
+                    **(
+                        {"manualSelection": manual_selection}
+                        if manual_selection is not None
+                        else {}
+                    ),
                 },
             )
             result = JournalApproval(
@@ -263,6 +300,22 @@ class ValidationJournalService:
             or digest(request.lease_token) != row.lease_fingerprint
         ):
             fail("VALIDATION_OWNER_MISMATCH", "Validation requires the original workspace lease.")
+        supervised = getattr(self.app.state, "supervised_validation", None)
+        if supervised is not None:
+            scope, check = supervised
+            check()
+            if scope.purpose != self.manual_purpose or (
+                actor.actor_id,
+                workspace_id,
+                request.approval_id,
+                request.expected_plan_hash,
+            ) != (
+                scope.source_actor_id,
+                scope.workspace_id,
+                scope.validation_approval_id,
+                scope.execution_plan_hash,
+            ):
+                fail("VALIDATION_APPROVAL_REQUIRED", "Supervised scope changed.", 403)
         event = session.get(AuditEventRow, request.approval_id)
         if event is not None and event.event_type == SOURCE_DECISION:
             approval = OperatingSourceValidation(self)

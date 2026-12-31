@@ -259,7 +259,7 @@ def handoff(service, actor, authority, value, snapshot):
     return snapshot
 
 
-def confirm(service, actor, worker_id, workspace_id, run):
+def confirm(service, actor, worker_id, workspace_id, run, *, journal=None):
     """Recover a lost confirmation only. No lease, fresh effect or approval is issued."""
     if (
         run.state != "pause_requested"
@@ -269,7 +269,10 @@ def confirm(service, actor, worker_id, workspace_id, run):
         refuse(INVALID)
     metadata = run.pause_reason.metadata
     repository = service.dispatches.repository
-    journal = service.app.state.development_validation_journal_service
+    if journal is None:
+        journal = service.app.state.development_validation_journal_service
+    elif journal.app is not service.app:
+        refuse(INVALID)
 
     def recorded(session):
         row = repository.lookup(session, workspace_id)

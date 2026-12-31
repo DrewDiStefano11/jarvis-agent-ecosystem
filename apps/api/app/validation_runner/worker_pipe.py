@@ -160,6 +160,11 @@ def _limited_sid(process_token):
         )
     )
     _require(not elevated.value)
+    return _user_sid(process_token, info, string, length)
+
+
+def _user_sid(process_token, info, string, length):
+    ptr = ctypes.c_void_p
     user = ctypes.create_string_buffer(512)
     _require(info(process_token, 1, user, len(user), ctypes.byref(length)))
     output = ptr()

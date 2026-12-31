@@ -132,3 +132,50 @@ def load_staged_guest_channel_keys(registry_root, release, *, authority_check):
         ) from None
     authority_check()
     return StagedGuestChannelKeys(*values)
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectedCollectorKey:
+    """Host-only file pinned at supervised enrollment. Never included in guest media."""
+
+    root: Path
+    release: str
+    expected_sha256: str
+
+    def __call__(self):
+        import sys
+        from hashlib import sha256
+
+        try:
+            if (
+                os.name != "nt"
+                or not sys.flags.isolated
+                or not self.root.is_absolute()
+                or self.root.drive.startswith(chr(92) * 2)
+                or ".." in self.root.parts
+                or not re.fullmatch(r"release-[a-f0-9]{40}", self.release)
+            ):
+                raise ValueError
+            with ExitStack() as stack:
+                for path in (self.root, self.root / self.release):
+                    handle = stack.enter_context(windows_directory(path, internal=True))
+                    private_windows_acl(handle, "S-1-5-32-544")
+                with open_file(
+                    Directory(self.root / self.release, None),
+                    "collector.key",
+                    os.O_RDONLY,
+                    internal=True,
+                ) as fd:
+                    private_acl(fd, "S-1-5-32-544")
+                    value = read_bytes(fd, 32)
+                    if (
+                        len(value) != 32
+                        or not any(value)
+                        or sha256(value).hexdigest() != self.expected_sha256
+                    ):
+                        raise ValueError
+                    return value
+        except (OSError, ValueError, DomainError):
+            raise DomainError(
+                "COLLECTOR_KEY_UNAVAILABLE", "Supervised collector is unavailable.", 409
+            ) from None

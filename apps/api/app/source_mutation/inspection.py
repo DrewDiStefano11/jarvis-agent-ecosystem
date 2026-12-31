@@ -24,7 +24,7 @@ from app.models.source_mutation_inspection import MutationInspection
 from app.self_build.atomic_directory import pinned_target_directory
 from app.self_build.checkout_driver import CheckoutDriver, pin_read_tree, supports_mutation
 from app.self_build.creation_service import ownership
-from app.self_build.materialization import blob_digest, inventory
+from app.self_build.materialization import blob_digest, inventory, read_originals
 from app.self_build.policy import digest
 from app.source_mutation.artifacts import plan_expected_artifacts
 from app.source_mutation.driver import (
@@ -219,8 +219,9 @@ class MutationInspector:
             verify_creation_marker(checkout, creation.plan)
             verify_base_index(driver, policy, creation.plan, target)
             base = {}
-            for mode, blob, path, size in inventory(driver, policy, creation.plan, target):
-                data = driver.invoke(policy, "blob", creation.plan, target, blob=blob)
+            entries = inventory(driver, policy, creation.plan, target)
+            originals = read_originals(driver, policy, creation.plan, target, entries)
+            for (mode, blob, path, size), data in zip(entries, originals, strict=True):
                 if len(data) != size or blob_digest(data) != blob:
                     refuse("SOURCE_MUTATION_BASE_CONFLICT")
                 base[path] = (sha256(data).hexdigest(), mode)

@@ -864,12 +864,17 @@ class DevelopmentDispatchService:
             refuse("DEVELOPMENT_RESPONSE_INVALID")
         import httpx
 
-        proposal = DevelopmentProposal.model_validate(
-            decode_model_response(
-                httpx.Response(200, content=response.content.encode("utf-8")), tools_enabled=True
+        try:
+            proposal = DevelopmentProposal.model_validate(
+                decode_model_response(
+                    httpx.Response(200, content=response.content.encode("utf-8")),
+                    tools_enabled=True,
+                )
             )
-        )
-        if proposal.context_hash != request.metadata["context_hash"]:
+        except (ValueError, RecursionError):
+            # Keep malformed content out of exception chains and durable evidence.
+            proposal = None
+        if proposal is None or proposal.context_hash != request.metadata["context_hash"]:
             refuse("DEVELOPMENT_RESPONSE_INVALID")
         # Persist known provider evidence before native source-plan interpretation.
         # A semantically invalid edit is repairable within the same root allowance;
@@ -1054,7 +1059,11 @@ class DevelopmentDispatchService:
         return "development-plan-" + dispatch_id
 
     def validate_editing(self, session, root, record, editing_record_id):
-        from app.development_agent.proposals import compile_proposal, mutation_observation
+        from app.development_agent.proposals import (
+            compile_proposal,
+            mutation_observation,
+            proposal_for_plan,
+        )
         from app.models.source_change import PlanReferences
         from app.source_change.planner import plan_source_changes
         from app.source_edit_planning.repository import SourceEditingPlanRow
@@ -1065,7 +1074,7 @@ class DevelopmentDispatchService:
             refuse("DEVELOPMENT_EDITING_PLAN_REQUIRED")
         editing = SourceEditingPlanService.record(stored)
         context = record.reservation.context
-        proposal = DevelopmentProposal.model_validate_json(record.response.content)
+        proposal = proposal_for_plan(record.response, root.plan.limits)
         references = PlanReferences(
             original_plan_hash=root.plan.workspace_plan_hash,
             authorization_reference=root.plan.workspace_approval_id,

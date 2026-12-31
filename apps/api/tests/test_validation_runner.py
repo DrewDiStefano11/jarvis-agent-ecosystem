@@ -1,5 +1,8 @@
 """Fixed family descriptions and non-bypassable execution denial."""
 
+import os
+from pathlib import Path
+
 import pytest
 
 from app.core.errors import DomainError
@@ -492,7 +495,9 @@ def test_original_host_command_signature_and_binding(isolation_bundle, attack):
             authenticate_command(message, **arguments)
 
 
-@pytest.mark.parametrize("attack", ["none", "peer", "wildcard", "stop"])
+@pytest.mark.parametrize(
+    "attack", ["none", "peer", "wildcard", "stop", "slow", "expired", "interrupted"]
+)
 def test_native_host_command_uses_fixed_concrete_vm(isolation_bundle, monkeypatch, attack):
     import socket
     from types import SimpleNamespace
@@ -509,7 +514,29 @@ def test_native_host_command_uses_fixed_concrete_vm(isolation_bundle, monkeypatc
         expected, key_id="host", key_provider=lambda: b"h" * 32, authority_check=lambda: None
     )
     first, second = frame_pair()
+    from datetime import UTC, datetime, timedelta
+
+    from app.validation_runner import guest_channel
+
     calls = []
+    hardware = []
+    started = datetime.now(UTC)
+    elapsed = 0
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            assert tz is UTC
+            return started + timedelta(seconds=elapsed)
+
+    def authority():
+        nonlocal elapsed
+        hardware.append(elapsed)
+        if attack in {"slow", "expired"}:
+            elapsed += 16 if attack == "expired" else 4
+
+    monkeypatch.setattr(guest_channel, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(native, "datetime", Clock)
     target = (expected["vm_id"], native.SERVICE_ID)
 
     class Connection:
@@ -535,7 +562,7 @@ def test_native_host_command_uses_fixed_concrete_vm(isolation_bundle, monkeypatc
             first.shutdown(how)
 
     def guard():
-        if attack == "stop":
+        if attack == "stop" or (attack == "interrupted" and calls):
             raise DomainError("EMERGENCY_STOP_ACTIVE", "stop", 423)
 
     with first, second:
@@ -551,15 +578,17 @@ def test_native_host_command_uses_fixed_concrete_vm(isolation_bundle, monkeypatc
         channel = native.NativeGuestCommandChannel(
             authority_check=guard, boundary_check=lambda checked: None
         )
-        if attack == "none":
-            channel.send(command, authority_check=lambda: None)
+        if attack in {"none", "slow"}:
+            channel.send(command, authority_check=authority)
             assert receive_frame(second, authority_check=lambda: None) == command.model_dump(
                 mode="json"
             )
         else:
             with pytest.raises(DomainError):
-                channel.send(command, authority_check=lambda: None)
-        assert calls == ([] if attack in {"wildcard", "stop"} else [target])
+                channel.send(command, authority_check=authority)
+        if attack == "slow":
+            assert hardware == [0]
+        assert calls == ([] if attack in {"wildcard", "stop", "expired"} else [target])
 
 
 @pytest.mark.parametrize("foreign", [False, True])
@@ -1026,7 +1055,10 @@ def test_watchdog_reopens_capsule_from_authenticated_media(isolation_bundle, mon
 
 
 @pytest.mark.parametrize("revoked", [None, 1, 2, 3, 4, 5])
-def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp_path, revoked):
+@pytest.mark.parametrize("supervised", [False, True])
+def test_windows_source_stage_uses_original_native_handles(
+    isolation_bundle, tmp_path, revoked, supervised, monkeypatch
+):
     import csv
     import ctypes
     import os
@@ -1048,12 +1080,36 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
         [str(whoami), "/user", "/fo", "csv", "/nh"], check=True, capture_output=True, text=True
     )
     ((_, sid),) = csv.reader(result.stdout.splitlines())
+    if supervised:
+        # Substitute only the test owner. Keep native descriptors, per-VM
+        # read rights, creation, identity, content and reopen checks real.
+        from app.validation_runner import cleanup, guest_registry
+
+        monkeypatch.setattr(source_storage, "ADMINISTRATORS", sid)
+        monkeypatch.setattr(cleanup, "ADMINISTRATORS", sid)
+
+        def registry_acl(fd, expected):
+            assert expected == "S-1-5-32-544"
+            cleanup.private_acl(fd, sid)
+
+        monkeypatch.setattr(guest_registry, "private_acl", registry_acl)
     registry, storage = tmp_path / "registry", tmp_path / "storage"
     with source_storage._private_creation(sid) as (create_directory, _, security, _):
         for root in (registry, storage):
             assert create_directory(str(root), ctypes.byref(security))
 
-    plan, _, capsule, content = isolation_bundle
+    plan, owner, capsule, content = isolation_bundle
+    if supervised:
+        from app.validation_runner.isolation import build_capsule
+
+        capsule = build_capsule(
+            plan,
+            owner=owner,
+            journal_digest=capsule.journal_digest,
+            native_inventory_digest=capsule.inventory_digest,
+            files=capsule.files,
+            include_execution_plan=True,
+        )
     binding = HyperVBinding(
         host_identity="fixture-host",
         host_machine_guid="aaaaaaaa-1234-1234-1234-123456789abc",
@@ -1081,7 +1137,7 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
     args = (storage, registry, binding, "journal-fixture", capsule, medium, sid, live_guard)
     if revoked:
         with pytest.raises(DomainError) as denied:
-            source_storage._stage_files(*args, started_digest="c" * 64)
+            source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
         assert denied.value.code == "TEST_REVOKED"
         # Directory, image create/write and registration create/write each
         # need fresh authority. Never trust or overwrite a partial allocation.
@@ -1100,10 +1156,29 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
         else:
             assert not list(registry.iterdir())
         with pytest.raises(OSError):
-            source_storage._stage_files(*args, started_digest="c" * 64)
+            source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
         return
 
-    staged = source_storage._stage_files(*args, started_digest="c" * 64)
+    staged = source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
+    if supervised:
+        reopen = (storage, registry, binding, "journal-fixture", capsule, medium, live_guard)
+        assert (
+            source_storage._reopen_staged_files(
+                *reopen, started_digest="c" * 64, registration_digest=staged.registration_digest
+            )
+            == staged
+        )
+        with pytest.raises(DomainError):
+            source_storage._reopen_staged_files(
+                *reopen, started_digest="d" * 64, registration_digest=staged.registration_digest
+            )
+        with pytest.raises(DomainError):
+            source_storage._reopen_staged_files(
+                *reopen, started_digest="c" * 64, registration_digest="a" * 64
+            )
+        image = storage / staged.registration.registration.allocation_name / "source.iso"
+        with image.open("rb") as stream, pytest.raises(DomainError):
+            cleanup.private_acl(stream.fileno(), sid)  # ISO grant cannot be a host-only record.
     registered = staged.registration.registration
     record = registry / f"controller-storage-{staged.registration_digest}.json"
     raw = record.read_bytes()
@@ -1123,11 +1198,11 @@ def test_windows_source_stage_uses_original_native_handles(isolation_bundle, tmp
     )
     assert reopen_source_capsule(storage, intent, authority_check=guard) == capsule
     with pytest.raises(OSError):
-        source_storage._stage_files(*args, started_digest="c" * 64)
+        source_storage._stage_files(*args, supervised=supervised, started_digest="c" * 64)
     assert record.read_bytes() == raw
     assert len(list(storage.iterdir())) == 1
     assert len(list(registry.iterdir())) == 1
-    next_gate = source_storage._stage_files(*args, started_digest="d" * 64)
+    next_gate = source_storage._stage_files(*args, supervised=supervised, started_digest="d" * 64)
     assert next_gate.registration.registration.journal_digest == registered.journal_digest
     assert next_gate.registration.registration.allocation_name != registered.allocation_name
     assert next_gate.registration_digest != staged.registration_digest
@@ -2995,15 +3070,44 @@ def test_native_acl_refuses_unenrolled_owner_without_deletion(tmp_path):
     assert file.read_bytes() == b"preserve"
 
 
-@pytest.mark.parametrize("case", ["valid", "owner", "public", "unprotected", "callback", "error"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "owner",
+        "public",
+        "unprotected",
+        "callback",
+        "error",
+        "media",
+        "other_vm",
+        "executable",
+        "inherit",
+        "write",
+        "foreign_media",
+        "ordinary_file",
+    ],
+)
 def test_cleanup_acl_policy_deterministically_rejects_unsafe_descriptors(monkeypatch, case):
     import ctypes
     import sys
     from types import SimpleNamespace
+    from uuid import UUID
 
     from app.validation_runner import cleanup
 
-    service = "S-1-5-21-1-2-3-4567"
+    vm = UUID("00000001-0002-0000-0300-000004000000")
+    assert cleanup.vm_reader(vm) == "S-1-5-83-1-1-2-3-4"
+    media = case in {
+        "media",
+        "other_vm",
+        "executable",
+        "inherit",
+        "write",
+        "foreign_media",
+        "ordinary_file",
+    }
+    service = "S-1-5-21-1-2-3-4567" if not media or case == "foreign_media" else "S-1-5-32-544"
     owner = ctypes.create_string_buffer(16)
     descriptor = ctypes.create_string_buffer(16)
     dacl = ctypes.create_string_buffer(8)
@@ -3011,6 +3115,12 @@ def test_cleanup_acl_policy_deterministically_rejects_unsafe_descriptors(monkeyp
     entry = ctypes.create_string_buffer(32)
     entry[0] = b"\x09" if case == "callback" else b"\x00"
     strings, freed = [], []
+    if media:
+        ctypes.c_uint32.from_buffer(entry, 4).value = 0x120089 | {"executable": 32, "write": 2}.get(
+            case, 0
+        )
+        if case == "inherit":
+            entry[1] = b"\x10"
 
     def get(handle, kind, flags, owner_out, group_out, dacl_out, sacl_out, descriptor_out):
         owner_out._obj.value = ctypes.addressof(owner)
@@ -3033,6 +3143,8 @@ def test_cleanup_acl_policy_deterministically_rejects_unsafe_descriptors(monkeyp
             sid = "S-1-5-21-9-9-9-9"
         if case == "public" and address == ctypes.addressof(entry) + 8:
             sid = "S-1-1-0"
+        if media and address == ctypes.addressof(entry) + 8:
+            sid = cleanup.vm_reader(vm) if case != "other_vm" else "S-1-5-83-1-1-2-3-5"
         text = ctypes.create_unicode_buffer(sid)
         strings.append(text)
         output._obj.value = ctypes.addressof(text)
@@ -3052,11 +3164,12 @@ def test_cleanup_acl_policy_deterministically_rejects_unsafe_descriptors(monkeyp
     monkeypatch.setattr(
         ctypes, "WinDLL", lambda name, **_: advapi if name == "advapi32" else kernel, raising=False
     )
-    if case == "valid":
-        cleanup.private_acl(123, service)
+    allowed = vm if media and case != "ordinary_file" else None
+    if case in {"valid", "media"}:
+        cleanup.private_acl(123, service, media_vm=allowed)
     else:
         with pytest.raises(DomainError):
-            cleanup.private_acl(123, service)
+            cleanup.private_acl(123, service, media_vm=allowed)
     assert ctypes.addressof(descriptor) in freed
 
 
@@ -3395,3 +3508,331 @@ foreach($case in 'pass','network','owner','disk','firmware','order','running','c
         check=True,
     )
     assert result.stdout.strip() == "passed"
+
+
+def _blank_supervised_template():
+    import json
+    from hashlib import sha256
+
+    from app.validation_runner.guest_image_slots import BLOCK_SIZE, CREDENTIAL_NAMES, slot_marker
+    from app.validation_runner.guest_template import SIZES, read_layout
+
+    image = bytearray(BLOCK_SIZE)
+    credentials = {}
+    for name in CREDENTIAL_NAMES:
+        credentials[name] = len(image)
+        image.extend(slot_marker(name).ljust(BLOCK_SIZE, b"\0"))
+    slots = {}
+    for name, size in SIZES.items():
+        slots[name] = list(range(len(image), len(image) + size, BLOCK_SIZE))
+        image.extend(b" " * size)
+    # Preserve the real 512-byte-aligned Ubuntu partition tail.
+    image.extend(b"t" * 3584)
+    digest = sha256(image).hexdigest()
+    raw = json.dumps(
+        dict(
+            schema="jarvis-supervised-template-v1",
+            imageByteCount=len(image),
+            imageSha256=digest,
+            credentials=credentials,
+            configuration=slots,
+        )
+    ).encode()
+    return bytes(image), read_layout(raw, sha256(raw).hexdigest(), digest)
+
+
+def _template_bundle():
+    from app.validation_runner.guest_unit_generator import DROP_IN
+
+    name = "jv" + "a" * 32 + ".slice"
+    units = {
+        name: "[Unit]\nDescription=Jarvis single invocation accounting\n"
+        "[Slice]\nCPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n"
+        "CPUQuota=200%\nMemoryMax=2123000000\nTasksMax=44\n",
+        DROP_IN: f"[Unit]\nRequires={name}\nAfter={name}\n[Service]\nRestart=no\n"
+        "LoadCredential=assignment.json:/etc/jarvis-validation/assignment.json\n"
+        "LoadCredential=command.key:/etc/jarvis-validation/command.key\n"
+        "LoadCredential=observation.key:/etc/jarvis-validation/observation.key\n"
+        "LoadCredential=boot.key:/etc/jarvis-validation/boot.key\n",
+    }
+    return {"profile": {"test": 1}, "assignment": {"test": 2}, "units": units}
+
+
+def test_supervised_template_replays_only_an_identical_protected_copy(tmp_path):
+    import io
+    import json
+    from hashlib import sha256
+
+    from app.validation_runner.guest_template import assignment_blocks, copy_partition
+
+    image, layout = _blank_supervised_template()
+    bundle = json.dumps(_template_bundle()).encode()
+    checks = []
+    keys = {k: bytes([i]) * 32 for i, k in enumerate(layout["credentials"], 1)}
+    expected = bytearray(image)
+    for offset, data in assignment_blocks(layout, bundle).items():
+        expected[offset : offset + 4096] = data
+    for name, offset in layout["credentials"].items():
+        expected[offset : offset + 32] = keys[name]
+    path = tmp_path / "private"
+    args = layout, bundle, keys, lambda: checks.append(True)
+    with path.open("x+b") as f:
+        pin = copy_partition(io.BytesIO(image), f, *args)
+    assert (
+        pin == sha256(expected).hexdigest() and path.read_bytes() == expected and len(checks) >= 3
+    )
+    with path.open("rb") as f:
+        assert copy_partition(io.BytesIO(image), f, *args, replay=True) == pin
+    path.write_bytes(expected[:-1])
+    with path.open("rb") as f, pytest.raises(DomainError):
+        copy_partition(io.BytesIO(image), f, *args, replay=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "digest",
+        "overflow",
+        "overlap",
+        "alignment",
+        "extra",
+        "length",
+        "mutable_marker",
+        "key",
+        "revoked",
+        "injected_slice",
+        "injected_dropin",
+        "oversize",
+    ],
+)
+def test_supervised_template_rejects_wrong_layout_or_assignment(case, tmp_path):
+    import io
+    import json
+    from hashlib import sha256
+
+    from app.validation_runner.guest_template import DROP_IN, copy_partition, read_layout
+
+    image, layout = _blank_supervised_template()
+    bundle = _template_bundle()
+    keys = {k: bytes([i]) * 32 for i, k in enumerate(layout["credentials"], 1)}
+    configuration = layout["configuration"]["profile.json"]
+    if case == "digest":
+        image = b"x" + image[1:]
+    elif case == "overflow":
+        configuration[0] = len(image)
+    elif case == "overlap":
+        configuration[0] = layout["credentials"]["boot.key"]
+    elif case == "alignment":
+        configuration[0] += 1
+    elif case == "extra":
+        layout["executable"] = "custom"
+    elif case == "length":
+        configuration.pop()
+    elif case == "mutable_marker":
+        image = image[:-3585] + b"!" + image[-3584:]
+        layout["imageSha256"] = sha256(image).hexdigest()
+    elif case == "key":
+        keys["observation.key"] = keys["command.key"]
+    elif case == "injected_slice":
+        bundle["units"]["../custom.service"] = "foreign"
+    elif case == "injected_dropin":
+        bundle["units"][DROP_IN] += "Restart=always\n"
+    elif case == "oversize":
+        bundle["profile"]["test"] = "x" * 16385
+
+    def guard():
+        if case == "revoked":
+            raise PermissionError
+
+    raw = json.dumps(layout).encode()
+    with (
+        (tmp_path / "private").open("x+b") as f,
+        pytest.raises((DomainError, ValueError, PermissionError)),
+    ):
+        current = read_layout(raw, sha256(raw).hexdigest(), layout["imageSha256"])
+        copy_partition(io.BytesIO(image), f, current, json.dumps(bundle).encode(), keys, guard)
+    assert not (tmp_path / "private").read_bytes()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows PowerShell file sharing")
+def test_supervised_disk_interlock_prevents_start_after_abort(tmp_path):
+    import subprocess
+
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    start = (scripts / "start-enrolled-guest.ps1").read_text()
+    install = (scripts / "install-supervised-gate.ps1").read_text()
+    assert (
+        start.index("$gate=New-LaunchMarker")
+        < start.index("$file=New-LaunchMarker")
+        < start.index("Start-VM -VM $vm")
+    )
+    assert '("gate-"+$active.storageSha256+".claim")' in start
+    check = install[
+        install.index("function Read-LaunchMarker") : install.index("function Restore-AbortedDisk")
+    ]
+    assert "Start-VM -VM" not in check and "Set-VM" not in check
+    # Exercise real Windows CreateNew/exclusive sharing, using the temporary
+    # test user's ACL. No Hyper-V module, real enrollment or protected files.
+    check = (
+        check[: check.index("        $acl = ")]
+        + """
+        $stream = [IO.File]::Open($marker,'CreateNew','Write','None')
+"""
+        + check[check.index("        try {\n            $raw = ") :]
+    )
+    runner = tmp_path / "check.ps1"
+    runner.write_text(
+        r"""
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$root=$PSScriptRoot
+$SealSha256='1'*64
+$claim='2'*64
+function Assert-PrivateItem([string]$Path) {
+    if ([IO.Path]::GetDirectoryName($Path) -cne $root) { throw 'Foreign path' }
+}
+function Get-CimInstance { @{ LastBootUpTime=[datetime]::UtcNow.AddHours(-1) } }
+function Assert-Closed {
+    $failed=$false
+    try { $null=Close-AssignedStart } catch { $failed=$true }
+    if (-not $failed) { throw 'Unresolved state accepted' }
+}
+"""
+        + check
+        + r"""
+$StorageSha256='a'*64
+if ((Close-AssignedStart) -cne 'blocked-before-start') { throw 'Unprotected disk' }
+if ((Close-AssignedStart) -cne 'blocked-before-start') { throw 'Retry failed' }
+$failed=$false
+try {
+    $file=[IO.File]::Open("$root\gate-$StorageSha256.claim",'CreateNew','Write','None')
+    $file.Dispose()
+} catch [IO.IOException] { $failed=$true }
+if (-not $failed) { throw 'Reissued after abort' }
+$StorageSha256='b'*64
+$marker="$root\gate-$StorageSha256.claim"
+$busy=[IO.File]::Open($marker,'CreateNew','Write','None')
+try { Assert-Closed } finally { $busy.Dispose() }
+Assert-Closed
+[IO.File]::WriteAllText($marker,"boot:$claim")
+if ((Close-AssignedStart) -cne 'blocked-before-native-claim') { throw 'Lost pre-claim stop' }
+$pending="$root\start-$claim.claim"
+[IO.File]::WriteAllBytes($pending,[byte[]]@(0))
+Assert-Closed
+[IO.File]::WriteAllText($pending,("running:"+'c'*64))
+Assert-Closed
+foreach ($state in @("running:$claim","closed:$claim")) {
+    [IO.File]::WriteAllText($pending,$state)
+    if ((Close-AssignedStart) -cne $state) { throw 'Lost claim' }
+    if ([IO.File]::ReadAllText($pending) -cne $state) { throw 'Overwritten evidence' }
+}
+""",
+        encoding="ascii",
+    )
+    executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-File", runner],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell enrollment procedure")
+def test_supervised_offline_media_upgrade_and_exact_restore(tmp_path):
+    import subprocess
+
+    release = (
+        Path(__file__).resolve().parents[3] / "scripts/install-supervised-release.ps1"
+    ).read_text()
+    functions = release[
+        release.index("function Get-MediaLayout") : release.index("function Assert-Runtime")
+    ]
+    assert "Start-VM" not in functions
+    # Only extracted functions with local, non-elevated Hyper-V test doubles.
+    runner = tmp_path / "media.ps1"
+    runner.write_text(
+        r"""
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$root=$PSScriptRoot
+$enrollment='fixture'
+$enrollmentPin='1'*64
+$start='start'
+$oldStart='2'*64
+$ManifestSha256='3'*64
+function Read-Manifest { @{vmId=[guid]::Empty; vmName='trial';ownershipDigest='fixed'} }
+function Assert-Pin {}
+function Confirm-Action {}
+function Assert-OfflineBaseline {}
+function Assert-ProtectedItem([string]$File,[switch]$Strict) {
+    if ([IO.Path]::GetDirectoryName($File) -cne $root) {throw 'wrong path'}
+}
+function Save-PrivateFile([string]$File,[IO.Stream]$Content) {
+    Assert-ProtectedItem $File
+    [IO.File]::WriteAllBytes($File,$Content.ToArray())
+}
+$item=[pscustomobject]@{State='Off';Name='trial';Notes='jarvis-validation-v1:fixed'}
+$disk=[pscustomobject]@{Id='disk';Path=(Join-Path $root 'trial\guest.vhdx');ControllerNumber=0;ControllerLocation=0}
+$dvd=[pscustomobject]@{Id='dvd';Path=$null;ControllerNumber=0;ControllerLocation=1}
+function Get-VM { $script:item }
+function Get-VMFirmware {
+    $boot=@(foreach($d in $script:sequence){[pscustomobject]@{Device=$d}})
+    return @{SecureBoot='On';SecureBootTemplate='MicrosoftUEFICertificateAuthority';BootOrder=$boot}
+}
+function Get-VMHardDiskDrive { $script:disk }
+function Get-VMDvdDrive { if ($script:exists) { $script:dvd } }
+function Add-VMDvdDrive {
+    if ($script:exists) { throw 'duplicate drive' }
+    $script:exists=$true
+    $script:sequence=@($script:disk,$script:dvd)
+}
+function Set-VMFirmware($VM,$BootOrder){$script:sequence=$BootOrder}
+function Remove-VMDvdDrive($VMDvdDrive){
+    if ($VMDvdDrive.Id -cne 'dvd') {throw 'unrelated drive'}
+    $script:exists=$false
+    $script:sequence=@($script:disk)
+}
+"""
+        + functions
+        + r"""
+foreach ($case in 'missing','opticalFirst','diskOnly'){
+    $manifest=@{commit=$case}
+    $exists=$case -ne 'missing'
+    $sequence=@($disk)
+    if ($case -eq 'opticalFirst') { $sequence=@($dvd,$disk) }
+    $initial=Get-MediaLayout
+    $Action='PrepareMedia'
+    Set-ReviewedMedia
+    Set-ReviewedMedia
+    $installed=Get-MediaLayout
+    if (-not $exists -or $installed.Order -cne 'disk') { throw 'setup failed' }
+    if ($case -eq 'diskOnly') {
+        if (Test-Path -LiteralPath (Join-Path $root 'media-before-diskOnly.json')) { throw 'changed known-good layout' }
+        continue
+    }
+    $Action='RestoreMedia'
+    $dvd.Path='foreign'
+    $failed=$false
+    try { Set-ReviewedMedia } catch { $failed=$true }
+    if (-not $failed) { throw 'mounted media modified' }
+    $dvd.Path=$null
+    $item.State='Running'
+    $failed=$false
+    try { Set-ReviewedMedia } catch { $failed=$true }
+    if (-not $failed) { throw 'running guest modified' }
+    $item.State='Off'
+    Set-ReviewedMedia
+    $restored=Get-MediaLayout
+    if ($restored.Order -cne $initial.Order -or $restored.Media.Count -ne $initial.Media.Count) { throw 'wrong rollback' }
+}
+""",
+        encoding="ascii",
+    )
+    executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-File", runner],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
