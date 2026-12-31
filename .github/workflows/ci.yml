@@ -28,6 +28,11 @@ jobs:
       - run: python -m ruff check apps/api scripts
       - name: Prove backend shard coverage against full pytest collection
         run: python scripts/backend_ci.py check --artifacts "${{ runner.temp }}/backend-check"
+      - name: Require the installed Mem0 SDK to import
+        env:
+          MEM0_TELEMETRY: 'false'
+          MEM0_DIR: ${{ runner.temp }}/mem0-import
+        run: python -c "from mem0 import Memory"
       - name: Exercise the installed Mem0 SDK in isolated memory
         working-directory: apps/api
         run: python -m pytest -q tests/test_personal_memory.py tests/test_home_conversations.py -k mem0_snapshot --basetemp "${{ runner.temp }}/mem0-integration"
