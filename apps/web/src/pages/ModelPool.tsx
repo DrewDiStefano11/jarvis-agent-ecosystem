@@ -11,15 +11,18 @@ const date = (value: string | null | undefined) => value ? new Date(value).toLoc
 function ActivityTable({ rows }: { rows: Activity[] }) {
   if (!rows.length) return <p>No activity in the included ledgers.</p>
   return (
-    <div className="res-pool-table">
+    <div className="res-pool-table" role="region" aria-label="Recorded model activity" tabIndex={0}>
       <table>
         <thead><tr><th scope="col">Source and window</th><th scope="col">Recorded</th><th scope="col">Succeeded</th>
-          <th scope="col">Failed</th><th scope="col">Unsettled</th><th scope="col">Mean latency</th></tr></thead>
+          <th scope="col">Failed</th><th scope="col">Unsettled</th><th scope="col">Failure rate (settled)</th><th scope="col">Mean latency</th></tr></thead>
         <tbody>{rows.map(row => (
           <tr key={`${row.source}-${row.window_days}`}>
             <th scope="row">{row.source === 'manual_test' ? 'Manual tests' : 'Native execution'} · {row.window_days}d</th>
             <td>{quantity(row.recorded)}</td><td>{quantity(row.succeeded)}</td><td>{quantity(row.failed)}</td>
-            <td>{quantity(row.unsettled)}</td><td>{row.mean_latency_ms == null ? 'Unknown'
+            <td>{quantity(row.unsettled)}</td>
+            <td>{row.succeeded + row.failed === 0 ? 'Unknown'
+              : `${Math.round(100 * row.failed / (row.succeeded + row.failed))}%`}</td>
+            <td>{row.mean_latency_ms == null ? 'Unknown'
               : `${quantity(Math.round(row.mean_latency_ms))} ms (${row.latency_samples})`}</td>
           </tr>
         ))}</tbody>
@@ -40,17 +43,18 @@ function QuotaDetails({ quotas, now }: { quotas: ProviderQuotaObservation[]; now
       {quotas.map((quota, index) => {
         const expired = quotaObservationExpired(quota, now)
         return <li key={index}>
-          {quotaSources[quota.source]} · {quota.scope ?? 'model'} · {words(quota.label ?? 'free')} · {words(quota.unit)} / {words(quota.window)}.
+          {quotaSources[quota.source]} · {quota.scope ?? 'model'} · {words(quota.label ?? 'quota')} · {words(quota.unit)} / {words(quota.window)}.
           {' '}{expired ? 'Expired observation. Remaining unknown.' : `Remaining ${quantity(quota.remaining)}.`}
-          {' '}Limit {quantity(quota.limit)}. Observed {date(quota.observed_at)}. Reset {date(quota.resets_at)}.
+          {' '}{quota.used != null && `Observed usage ${quantity(quota.used)}. `}Limit {quantity(quota.limit)}. Observed {date(quota.observed_at)}. Reset {date(quota.resets_at)}.
         </li>
       })}
     </ul>
   )
 }
 
-function ModelDetails({ entry, quotas, measurement, now }: {
+function ModelDetails({ entry, selected, quotas, measurement, now }: {
   entry: ModelPoolEntry
+  selected: boolean
   quotas: ProviderQuotaObservation[]
   measurement?: ProviderLiveTest
   now: number
@@ -59,7 +63,7 @@ function ModelDetails({ entry, quotas, measurement, now }: {
     <details className="res-pool-model">
       <summary>
         <strong>{entry.model}</strong>
-        <span>{entry.kind === 'unknown' ? 'Hosting unknown' : entry.kind} · {entry.configured ? 'Configured' : entry.discovered ? 'Discovered' : 'Observed'}</span>
+        <span>{entry.kind === 'unknown' ? 'Hosting unknown' : entry.kind} · {selected ? 'Selected in profile' : entry.configured ? 'Configured' : entry.discovered ? 'Discovered' : 'Observed'}</span>
         <span>{entry.route_state === 'excluded' ? entry.route_reason : words(entry.route_state)}</span>
       </summary>
       <div className="res-provider-details">
@@ -87,7 +91,6 @@ function ModelDetails({ entry, quotas, measurement, now }: {
             <p>{row.source === 'manual_test' ? 'Manual tests' : 'Native execution (record update time)'} · 7d.
               {' '}Last success {date(row.last_success_at)}. Last failure {date(row.last_failure_at)}.
               {' '}Last rate-limit or quota error {date(row.last_rate_limit_at)}.
-              {row.source === 'manual_test' && row.failed + row.succeeded > 0 && ` Success among settled records ${Math.round(100 * row.succeeded / (row.failed + row.succeeded))}%.`}
             </p>
             <p>{row.source === 'manual_test'
               ? `Reported tokens ${quantity(row.reported_input_tokens)} input / ${quantity(row.reported_output_tokens)} output. Estimated tokens ${quantity(row.estimated_input_tokens)} input / ${quantity(row.estimated_output_tokens)} output.`
@@ -108,6 +111,7 @@ export function ModelPool({ data, loading, error, now }: {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const pool = data?.model_pool
+  const profiles = new Map(data?.profiles.map(profile => [profile.provider_name, profile]))
   const groups = new Map<string, ModelPoolEntry[]>()
   for (const entry of pool?.entries ?? []) {
     const text = [entry.provider, entry.integration, entry.model].join(' ').toLowerCase()
@@ -130,13 +134,18 @@ export function ModelPool({ data, loading, error, now }: {
               <option value="all">All</option><option value="local">Local</option><option value="hosted">Hosted</option><option value="unknown">Unknown</option>
             </select></label>
           </div>
-          <p>Snapshot {date(pool.observed_at)}. Activity covers native execution records and your manual tests. Token totals include measured records only. Provider billing is unavailable.</p>
+          <p>Snapshot {date(pool.observed_at)}. Activity covers native execution records and your manual tests. Home chat usage and provider billing are unavailable.</p>
           {!groups.size && <p>{pool.entries.length ? 'No models match these filters.' : 'No models recorded.'}</p>}
           {[...groups].map(([group, entries]) => (
             <div key={group} className="res-pool-group">
               <h4>{group}</h4>
               {entries.map(entry => {
-                const onboarding = entry.profile_state && data?.onboarding?.[entry.provider]
+                const profile = profiles.get(entry.provider)
+                const exactProfile = entry.kind === 'hosted' && entry.profile_state
+                  && profile?.integration === entry.integration ? profile : undefined
+                const savedObservation = data?.onboarding?.[entry.provider]
+                const onboarding = exactProfile && savedObservation?.profile_revision === exactProfile.revision
+                  ? savedObservation : undefined
                 const measurement = onboarding
                   ? [onboarding.live_test, onboarding.last_inference]
                     .filter((test): test is ProviderLiveTest => test?.model === entry.model)
@@ -145,7 +154,7 @@ export function ModelPool({ data, loading, error, now }: {
                   : undefined
                 const quotas = onboarding && entry.kind === 'hosted' && onboarding.quota_model === entry.model && (entry.configured || entry.discovered)
                   ? onboarding.quota_observations ?? [] : []
-                return <ModelDetails key={JSON.stringify([entry.kind, entry.model])} entry={entry} quotas={quotas} measurement={measurement} now={now} />
+                return <ModelDetails key={JSON.stringify([entry.kind, entry.model])} entry={entry} selected={exactProfile?.selected_model === entry.model} quotas={quotas} measurement={measurement} now={now} />
               })}
             </div>
           ))}

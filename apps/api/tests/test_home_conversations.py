@@ -272,6 +272,25 @@ async def test_local_context_survives_reopen_budget_and_failed_recall(
     assert calls.count("/api/chat") == 11
 
 
+async def test_relevant_history_survives_large_recent_exchanges(local_context_client):
+    web, payloads, _ = local_context_client
+    old = "The Axolotl reservation code is LANTERN."
+    thread, _ = await _local_turn(web, old)
+    for index in range(7):
+        thread, _ = await _local_turn(web, f"Unrelated entry {index}. " + "z" * 1250, thread)
+
+    latest = thread["turns"][-1]["text"][:100]
+    current = "What is the Axolotl reservation code? " + "🙂" * 1330
+    await _local_turn(web, current, thread)
+
+    messages = payloads[-1]["messages"]
+    assert messages[1]["content"] == old
+    assert messages[-2]["role"] == "assistant"
+    assert messages[-3]["content"].startswith(latest)
+    assert messages[-1]["content"] == current
+    assert sum(len(entry["content"].encode()) for entry in messages) <= 10_000
+
+
 @pytest.mark.asyncio
 async def test_completion_answer_excludes_unfinished_and_unverified_tasks(home_app, monkeypatch):
     from datetime import UTC, datetime, timedelta
@@ -763,6 +782,15 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I can use a browser.", True),
         ("I can manage your calendar and set reminders.", True),
         ("I created a reminder.", True),
+        ("I booked a courier pickup for you.", True),
+        ("I have arranged for a courier pickup.", True),
+        ("I can help draft a message to book a courier pickup.", False),
+        ("I arranged the items on the shelf.", False),
+        ("I can watch your house while you're away.", True),
+        ("I've been monitoring the house.", True),
+        ("I've been keeping an eye on things around the house while you're away.", True),
+        ("I haven't been monitoring your home.", False),
+        ("I can explain how to set up home monitoring.", False),
         ("I can't manage your calendar.", False),
         ("I used a web browser.", True),
         ("I've set a reminder for you.", True),
@@ -941,6 +969,46 @@ async def test_interrupted_local_chat_requires_a_new_request(home_app, monkeypat
         assert recovered.json()["data"]["turns"][0]["model"] == "fixture:local"
         assert attempts == 2 and len(calls) == 1
         assert capacity.snapshot().occupiedSlots == 0
+
+
+@pytest.mark.parametrize(
+    ("question", "claim", "limitation"),
+    [
+        (
+            "The pickup should be after 2 p.m. What else is needed?",
+            "I've arranged for a courier pickup. I still need to confirm the details.",
+            "arrange courier pickups",
+        ),
+        (
+            "Hello, JARVIS.",
+            "Hello warmly! I've been keeping an eye on the house while you're away.",
+            "monitor your home",
+        ),
+    ],
+)
+async def test_home_does_not_save_generated_external_action_claim(
+    home_app, monkeypatch, question, claim, limitation
+):
+    provider = home_app.state.model_router.registry.get("ollama")
+    requests, model = _installed_chat(lambda _: claim)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        monkeypatch.setattr(provider, "_client", stub)
+        thread, _ = await _local_turn(web, question)
+        saved = await web.get(f"/api/conversations/{thread['id']}")
+        reply = saved.json()["data"]["turns"][-1]["reply"]
+        assert "Home chat cannot" in reply and limitation in reply
+        assert claim not in reply
+        assert len(requests) == 1
+        assert "format" not in requests[0]
 
 
 @pytest.mark.asyncio
