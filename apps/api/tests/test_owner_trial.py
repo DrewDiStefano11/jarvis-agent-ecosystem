@@ -3,15 +3,200 @@
 import json
 import os
 import subprocess
+import sys
 import time
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from app.development_agent import owner_trial as trial
 from tests.native_git import native_git_executable
+
+
+def test_confirmation_retries_the_same_operation(monkeypatch, capsys):
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(trial, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
+    current = "a" * 64
+    previous = "b" * 64
+    responses = iter(("", f"approve {previous}", current, f"approve {current}"))
+    prompts = []
+
+    def respond(prompt):
+        prompts.append(prompt)
+        return next(responses)
+
+    monkeypatch.setattr("builtins.input", respond)
+    trial.consent("inspect registered Git metadata", {"detail": "Review me"}, current)
+
+    output = capsys.readouterr().out
+    assert prompts == ["Approve inspect registered Git metadata, or type decline > "] * 4
+    assert output.count(f"Approval input: approve {current}") == 4
+    assert output.count("Review me") == 1
+    assert "No approval entered" in output
+    assert output.count("Input did not match this operation") == 2
+
+
+@pytest.mark.parametrize("interruption", ["decline", EOFError, KeyboardInterrupt])
+def test_confirmation_can_be_declined(monkeypatch, interruption):
+    from app.core.errors import DomainError
+
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(trial, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
+
+    def respond(_):
+        if interruption == "decline":
+            return interruption
+        raise interruption
+
+    monkeypatch.setattr("builtins.input", respond)
+    with pytest.raises(DomainError) as refused:
+        trial.consent("reserve the disposable workspace", {})
+    assert refused.value.code == "OWNER_TRIAL_REFUSED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("elapsed", "failure"),
+    [
+        (0, None),
+        (trial.WINDOW + 1, None),
+        (trial.WINDOW + 3, None),
+        (0, "reload"),
+        (0, "claim"),
+        (0, "scope"),
+    ],
+)
+async def test_desktop_abandonment_releases_the_original_lease(
+    tmp_path, monkeypatch, capsys, elapsed, failure
+):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+
+    from app.agent_runtime.service import AgentRuntimeService
+    from app.core.errors import DomainError
+    from app.db.models import AuditEventRow, TaskLeaseRow
+    from app.models.agent_runtime import ClaimAgentRunCommand
+    from app.repositories.sqlalchemy import SqlAlchemyRepository
+
+    for name in ("source", "trees", "data"):
+        (tmp_path / name).mkdir()
+    monkeypatch.chdir(tmp_path)
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(
+        trial,
+        "sys",
+        SimpleNamespace(stdin=terminal, stdout=terminal, stderr=sys.stderr, executable="python"),
+    )
+    started = now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(trial, "datetime", Clock)
+    monkeypatch.setattr(trial.owner_run, "datetime", Clock)
+    monkeypatch.setattr("app.identity.service.now", lambda: now)
+    monkeypatch.setattr("app.repositories.task_leases.datetime", Clock)
+    release = trial.Release(
+        operator_sid="S-1-5-21-1-2-3-1001",
+        release="release-" + "a" * 40,
+        **{name: "a" * 64 for name in trial.Release.model_fields if name.endswith("sha256")},
+    )
+    workspace_inputs = iter(("", "approve " + "b" * 64, "decline"))
+
+    def respond(prompt):
+        nonlocal now
+        if prompt.startswith("Approve enroll "):
+            now += timedelta(seconds=2)
+            return capsys.readouterr().out.split("Approval input: ")[-1].strip()
+        assert prompt.startswith("Approve reserve the disposable workspace,")
+        answer = next(workspace_inputs)
+        if elapsed and answer == "decline":
+            now = started + timedelta(seconds=elapsed)
+        return answer
+
+    monkeypatch.setattr("builtins.input", respond)
+    scope_file = tmp_path / "review-scope.json"
+    error_code = "OWNER_TRIAL_REFUSED"
+    if failure == "reload":
+        error_code = "TEST_RELOAD_FAILED"
+        reload_repository = SqlAlchemyRepository.reload
+        fault_injected = False
+
+        def fail_acquisition_reload(repository):
+            nonlocal fault_injected
+            with repository.session_factory() as session:
+                if not fault_injected and session.scalar(select(TaskLeaseRow.task_id).limit(1)):
+                    fault_injected = True
+                    raise DomainError(error_code, "Fault after acquisition committed.", 409)
+            return reload_repository(repository)
+
+        monkeypatch.setattr(SqlAlchemyRepository, "reload", fail_acquisition_reload)
+
+    if failure == "claim":
+        error_code = "TEST_CLAIM_FAILED"
+        handle = AgentRuntimeService.handle_authorized
+
+        def fail_runtime_claim(self, command, actor, **kwargs):
+            if isinstance(command, ClaimAgentRunCommand):
+                raise DomainError(error_code, "Fault after the lease was acquired.", 409)
+            return handle(self, command, actor, **kwargs)
+
+        monkeypatch.setattr(AgentRuntimeService, "handle_authorized", fail_runtime_claim)
+
+    if failure == "scope":
+        error_code = "TEST_SCOPE_WRITE_FAILED"
+
+        async def proposed(*_):
+            return object(), object()
+
+        monkeypatch.setattr(trial, "workspace", lambda *_: ("workspace-fixture", object()))
+        monkeypatch.setattr(trial, "propose", proposed)
+        queued = SimpleNamespace(queue_id="a" * 64)
+        approved = SimpleNamespace(
+            approval_id="approval-fixture", plan=SimpleNamespace(execution_plan_hash="b" * 64)
+        )
+        monkeypatch.setattr(trial, "review", lambda *_: (queued, approved))
+
+    def persist_scope(_):
+        assert failure == "scope"
+        scope_file.write_text("partial", encoding="utf-8")
+        raise DomainError(error_code, "Fault while persisting the protected scope.", 409)
+
+    with pytest.raises(DomainError) as refused:
+        await trial.exercise(
+            tmp_path,
+            release,
+            "a" * 40,
+            "c" * 64,
+            persist_scope,
+        )
+    assert refused.value.code == error_code
+    if failure == "scope":
+        assert scope_file.read_text(encoding="utf-8") == "partial"
+    else:
+        assert not scope_file.exists()
+    assert list((tmp_path / "trees").iterdir()) == []
+
+    repository = trial.RepositoryPolicy(
+        repository_identity=trial.REPO,
+        primary_root=str(tmp_path / "source"),
+        worktree_root=str(tmp_path / "trees"),
+    )
+    with trial.application(tmp_path, repository, release, "c" * 64) as app:
+        assert app.state.repository.system_control_snapshot().emergencyStop == (elapsed == 0)
+        with app.state.task_leases.session_factory() as session:
+            assert session.scalars(select(TaskLeaseRow)).all() == []
+            events = session.scalars(select(AuditEventRow.event_type)).all()
+    assert events.count("task.lease.acquired") == 1
+    cleanup_event = "task.lease.expired" if elapsed > trial.WINDOW + 2 else "task.lease.released"
+    assert events.count(cleanup_event) == 1
+    assert "self_build.workspace.approved" not in events
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only native worktree custody")
@@ -108,6 +293,7 @@ async def test_operator_acceptance(tmp_path, monkeypatch):
         if key.startswith("JARVIS_"):
             monkeypatch.delenv(key)
     approvals = []
+    interactive_consent = trial.consent
 
     def confirm(operation, value, pin=None):
         data = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
@@ -119,6 +305,13 @@ async def test_operator_acceptance(tmp_path, monkeypatch):
             reviewed = data["exactSourceForApproval"]["after"]
             assert not raw.endswith("\n") and reviewed["text"] == raw + "\n"
             assert reviewed["digest"] == sha256(reviewed["text"].encode()).hexdigest()
+        if operation == "persist this queue selection without consuming it":
+            terminal = SimpleNamespace(isatty=lambda: True)
+            responses = iter(("", "approve " + "0" * 64, f"approve {pin or trial.digest(data)}"))
+            with monkeypatch.context() as prompt:
+                prompt.setattr(trial, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
+                prompt.setattr("builtins.input", lambda _: next(responses))
+                interactive_consent(operation, value, pin)
         approvals.append(operation)
         print(round(time.monotonic() - start), operation, flush=True)
 
@@ -165,7 +358,7 @@ async def test_operator_acceptance(tmp_path, monkeypatch):
         base_url=trial.ENDPOINT, transport=httpx.MockTransport(transport), trust_env=False
     ) as provider:
         monkeypatch.setattr(OllamaProvider, "_client_or_new", lambda self: (provider, False))
-        scope = await trial.exercise(tmp_path, release, base, coding)
+        scope, _ = await trial.exercise(tmp_path, release, base, coding, lambda _: None)
     assert calls == ["/api/chat"] and len(approvals) == 11
     assert not (root / trial.TEST).exists()
     written = tmp_path / "trees" / scope.supervised.workspace_id / trial.TEST
