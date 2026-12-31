@@ -31,7 +31,7 @@ class Claimed:
         return dict(worker_id=self.worker_id, lease_token=self.lease_token)
 
 
-def claim(runtime, leases, actor, task, *, maintenance):
+def claim(runtime, leases, actor, task, *, maintenance, on_lease_prepared=None):
     seconds = 300 if maintenance else 3600
     role = "maintenance" if maintenance else "source"
     if task.status != "queued":
@@ -77,9 +77,19 @@ def claim(runtime, leases, actor, task, *, maintenance):
         actor,
     )
     worker = leases.register_worker(f"owner-{role}", f"owner-{role}-{token}", lease_seconds=seconds)
-    selected = leases.acquire_task(worker.id, task_id=task.id, lease_seconds=seconds)
+
+    def retain_proof(lease):
+        on_lease_prepared(Claimed(run_id, worker.id, lease.leaseToken))
+
+    selected = leases.acquire_task(
+        worker.id,
+        task_id=task.id,
+        lease_seconds=seconds,
+        on_lease_prepared=retain_proof if on_lease_prepared is not None else None,
+    )
     if not selected or selected[0].id != task.id:
         refuse()
+    claimed = Claimed(run_id, worker.id, selected[1].leaseToken)
     runtime.handle_authorized(
         ClaimAgentRunCommand(
             run_id=run_id,
@@ -90,7 +100,7 @@ def claim(runtime, leases, actor, task, *, maintenance):
         ),
         actor,
     )
-    return Claimed(run_id, worker.id, selected[1].leaseToken)
+    return claimed
 
 
 def start(runtime, actor, claimed):
