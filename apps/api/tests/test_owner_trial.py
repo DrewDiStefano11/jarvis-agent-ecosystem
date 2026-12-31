@@ -85,6 +85,9 @@ async def test_desktop_abandonment_releases_the_original_lease(
     for name in ("source", "trees", "data"):
         (tmp_path / name).mkdir()
     monkeypatch.chdir(tmp_path)
+    for key in tuple(os.environ):
+        if key.upper().startswith("JARVIS_"):
+            monkeypatch.delenv(key)
     terminal = SimpleNamespace(isatty=lambda: True)
     monkeypatch.setattr(
         trial,
