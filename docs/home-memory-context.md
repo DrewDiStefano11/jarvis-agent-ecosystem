@@ -23,7 +23,9 @@ category, and workspace or project attribution. The current user text is
 preserved. Up to six complete exchanges fit into the remaining budget, capped
 at 1,200 UTF-8 bytes per message. The selector prefers five recent eligible
 pairs and can pick one older pair when its user text matches the current
-message. It scans the display window of up to 40 completed turns with
+message. When the byte budget is tight, it tries the latest exchange first,
+then the older match, then the other recent exchanges. It sends the retained
+pairs in chronological order. It scans the display window of up to 40 completed turns with
 deterministic newest-first tie breaking. Operational exchanges are omitted
 from ordinary conversation context. Pending and failed rows never enter the
 window. Completed replies that reached the output limit retain their notice.

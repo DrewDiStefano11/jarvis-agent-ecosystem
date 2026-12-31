@@ -52,19 +52,63 @@ def _clip(value: str, maximum: int) -> str:
     return encoded[: maximum - 3].decode("utf-8", errors="ignore") + "…"
 
 
-def _history(turns: Sequence[ConversationTurn], byte_budget: int) -> list[ModelMessage]:
-    selected = []
-    for turn in reversed(turns[-_MAX_HISTORY_PAIRS:]):
+_HISTORY_TERMS = re.compile(r"[^\W_]{5,}")
+_HISTORY_COMMON_WORDS = frozenset(
+    {
+        "about",
+        "again",
+        "could",
+        "earlier",
+        "please",
+        "remember",
+        "should",
+        "something",
+        "there",
+        "these",
+        "thing",
+        "those",
+        "which",
+        "would",
+    }
+)
+
+
+def _older_match(turns: Sequence[ConversationTurn], text: str, recent_start: int) -> int | None:
+    terms = set(_HISTORY_TERMS.findall(normalized(text))) - _HISTORY_COMMON_WORDS
+    best = None
+    best_score = 0
+    if terms:
+        # Rank only user statements, preferring the most recent match in a tie.
+        for index in range(recent_start - 1, -1, -1):
+            score = len(terms.intersection(_HISTORY_TERMS.findall(normalized(turns[index].text))))
+            if score > best_score:
+                best, best_score = index, score
+    return best
+
+
+def _history(
+    turns: Sequence[ConversationTurn], text: str, byte_budget: int
+) -> list[ModelMessage]:
+    recent_start = max(0, len(turns) - (_MAX_HISTORY_PAIRS - 1))
+    older = _older_match(turns, text, recent_start)
+    recent = list(range(len(turns) - 1, recent_start - 1, -1))
+    candidates = recent[:1] + ([older] if older is not None else []) + recent[1:]
+    if older is None and recent_start:
+        candidates.append(recent_start - 1)
+
+    selected = {}
+    for index in candidates:
+        turn = turns[index]
         user = _clip(turn.text, _TURN_BYTES)
         assistant = _clip(turn.reply, _TURN_BYTES)
         size = _size(user) + _size(assistant)
-        if not user or not assistant or size > byte_budget:
-            break
-        selected.append((user, assistant))
-        byte_budget -= size
+        if user and assistant and size <= byte_budget:
+            selected[index] = (user, assistant)
+            byte_budget -= size
+
     return [
         message
-        for user, assistant in reversed(selected)
+        for _, (user, assistant) in sorted(selected.items())
         for message in (
             ModelMessage(role=MessageRole.USER, content=user),
             ModelMessage(role=MessageRole.ASSISTANT, content=assistant),
@@ -143,8 +187,9 @@ def local_home_messages(
     if serialized:
         system_prompt += _MEMORY_RULE
         remaining -= _size(_MEMORY_RULE) + _size(serialized) + _size(_CURRENT_MESSAGE)
-        user_message = serialized + _CURRENT_MESSAGE + user_message
     messages = [ModelMessage(role=MessageRole.SYSTEM, content=system_prompt)]
-    messages.extend(_history(history, remaining))
+    messages.extend(_history(history, user_message, remaining))
+    if serialized:
+        user_message = serialized + _CURRENT_MESSAGE + user_message
     messages.append(ModelMessage(role=MessageRole.USER, content=user_message))
     return messages

@@ -28,7 +28,7 @@ from app.model_providers.security import SECRET_KEY, redact_secrets
 from app.models.conversation import SavedDocumentAnswer
 from app.models.documents import DocumentSelection
 from app.personal_memory.home_context import local_home_messages
-from app.personal_memory.repository import PersonalMemoryRepository, normalized
+from app.personal_memory.repository import PersonalMemoryRepository
 
 # Fixed IDs created only by services.seed and simulator.engine. User-submitted
 # titles and generated task IDs do not establish demonstration provenance.
@@ -97,7 +97,7 @@ def _task_label(title):
 
 
 _PROMPT = """You are JARVIS, the Home assistant. Answer naturally and briefly.
-For a greeting, say hello warmly. Remember names and details in the conversation.
+Greet the user and offer help without inventing past activity. Remember details from the conversation.
 Earlier exchanges are historical context and may contain errors or obsolete memory.
 Use the current user's corrections and current saved memory for current personal facts.
 Do not claim current operational facts you haven't been given.
@@ -125,44 +125,6 @@ def _eligible_history(turns, *, window=None):
         if topic is None:
             eligible.append(turn)
     return eligible
-
-
-_HISTORY_TERMS = re.compile(r"[^\W_]{5,}")
-_HISTORY_COMMON_WORDS = frozenset(
-    {
-        "about",
-        "again",
-        "could",
-        "earlier",
-        "please",
-        "remember",
-        "should",
-        "something",
-        "there",
-        "these",
-        "thing",
-        "those",
-        "which",
-        "would",
-    }
-)
-
-
-def _conversation_context(turns, text):
-    """Keep five recent exchanges and allow one older lexical match."""
-    recent = turns[-5:]
-    terms = set(_HISTORY_TERMS.findall(normalized(text))) - _HISTORY_COMMON_WORDS
-    if not terms or len(turns) <= 5:
-        return turns[-6:]
-
-    best = None
-    best_score = 0
-    # Rank only user statements. Model guesses cannot make an old turn relevant.
-    for turn in reversed(turns[:-5]):
-        score = len(terms.intersection(_HISTORY_TERMS.findall(normalized(turn.text))))
-        if score > best_score:
-            best, best_score = turn, score
-    return [best, *recent] if best is not None else turns[-6:]
 
 
 class ConversationService:
@@ -389,9 +351,7 @@ class ConversationService:
             else:
                 # A truncated window lacks the original predecessor of its oldest turn.
                 window = len(history) - int(view.historyTruncated)
-                history = _conversation_context(
-                    _eligible_history(history, window=window), turn.text
-                )
+                history = _eligible_history(history, window=window)
                 messages = await asyncio.to_thread(
                     local_home_messages,
                     provider=provider,

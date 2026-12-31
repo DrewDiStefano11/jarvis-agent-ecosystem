@@ -32,3 +32,13 @@ Host-side installed model discovery, qualification and authorization still
 require the regular Windows evidence and acceptance flow. Cloud validation uses
 fixtures and intercepted responses. It does not consume free quota or activate
 any route.
+
+In AI providers → Operator Config, expand a model row to see the saved profile
+selection, quota provenance and activity. Quota and provider-test details
+require a matching integration, profile revision and exact model. A saved
+selection identifies a profile setting. Dispatch eligibility is displayed
+separately. The usage shown alongside a quota comes from the same observation.
+The activity failure rate uses failed and successful records for that source
+and window. Unsettled records have their own count, and the rate is unknown
+when the window has no settled observations. The pool does not include Home
+conversation usage.

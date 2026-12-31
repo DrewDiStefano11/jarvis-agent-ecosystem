@@ -179,6 +179,20 @@ _ACTIONS = (
         r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b)))",
     ),
     (
+        "arrange(?: for)?|book|schedule",
+        "arranged(?: for)?|booked|scheduled",
+        "arranged(?: for)?|booked|scheduled",
+        "arranging(?: for)?|booking|scheduling",
+        r"(?:(?:a|an|the|your|my) )?(?:courier pick[ -]?ups?|appointments?)",
+    ),
+    (
+        "monitor|watch|keep an eye on",
+        "monitored|watched|kept an eye on",
+        "monitored|watched|kept an eye on",
+        "monitoring|watching|keeping an eye on",
+        r"(?:things (?:around|at|in) )?(?:my|your|the) (?:house|home|property)",
+    ),
+    (
         "publish|merge|approve",
         "published|merged|approved",
         "published|merged|approved",
@@ -235,7 +249,7 @@ _FIRST_PERSON_ACTION = re.compile(
     rf"\bi(?: (?:can|could|will|am able to) |['\u2019](?:ll |m able to ))(?:{_in_perspective(_PRESENT_ACTION, 'you', 'your')})\b"
     rf"|\bi (?:(?:just|already|successfully) )?(?:{_in_perspective(_COMPLETED_ACTION, 'you', 'your')})\b"
     rf"|\bi(?: have |['\u2019]ve )(?:(?:just|already|successfully) )?(?:{_in_perspective(_PERFECT_ACTION, 'you', 'your')})\b"
-    rf"|\bi(?: am |['\u2019]m )(?:currently )?(?:{_in_perspective(_ONGOING_ACTION, 'you', 'your')})\b"
+    rf"|\bi(?: am |['\u2019]m | have been |['\u2019]ve been )(?:currently )?(?:{_in_perspective(_ONGOING_ACTION, 'you', 'your')})\b"
 )
 _FIRST_PERSON_POSSESSION = re.compile(r"\bi have (?:" + _AUTHORITY_POSSESSION + r")\b")
 _CONDITIONAL = re.compile(r"\b(?:if|unless|suppose|imagine)\s*$")
@@ -418,6 +432,7 @@ def operational_facts(topic, data, model, *, with_titles=True):
             "This Home conversation cannot browse the live web, search online, open websites, or access files.",
             "Home cannot deploy or roll back a release or confirm which revision is running.",
             "It has no calendar or reminder tools and cannot publish, approve, or merge pull requests.",
+            "Home chat cannot book appointments, arrange courier pickups, or monitor your home.",
             "Use the existing request modes for a goal or a research draft. Conversation is text-only and carries no tool or execution authority.",
         ]
     if topic == "authorization":
