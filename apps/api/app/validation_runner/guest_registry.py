@@ -122,7 +122,8 @@ def _check_activation(
     ):
         refuse("HYPERV_ACTIVATION_UNAVAILABLE")
     if "serviceDiskLocation" in entry and (
-        not versioned or entry["serviceDiskLocation"] != "protected-root-v1"
+        not versioned
+        or entry["serviceDiskLocation"] not in ("protected-root-v1", "isolated-disk-v1")
     ):
         refuse("HYPERV_ACTIVATION_UNAVAILABLE")
     registered_storage = entry.get("storageSha256")

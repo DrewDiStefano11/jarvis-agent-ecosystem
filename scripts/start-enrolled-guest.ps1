@@ -26,10 +26,11 @@ function Assert-PrivateObject([string]$Path) {
         if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted) { throw 'Unexpected access' }
     }
 }
-function Assert-AssignedDisk([string]$Path, [Security.Principal.SecurityIdentifier]$Principal) {
+function Assert-AssignedDisk([string]$Path, [Security.Principal.SecurityIdentifier]$Principal, [switch]$ReadOnly) {
     $item = Get-Item -LiteralPath $Path -Force
     $acl = Get-Acl -LiteralPath $Path
     $allowed = [Security.AccessControl.FileSystemRights]'Read, Write, Synchronize'
+    if ($ReadOnly) { $allowed = [Security.AccessControl.FileSystemRights]'Read, Synchronize' }
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $acl.AreAccessRulesProtected -or
         $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') { throw 'Unprotected assigned disk' }
     $access = $false
@@ -40,6 +41,16 @@ function Assert-AssignedDisk([string]$Path, [Security.Principal.SecurityIdentifi
         $access = $true
     }
     if (-not $access) { throw 'Enrolled VM disk access missing' }
+}
+function Assert-ServiceDiskAccess {
+    Assert-AssignedDisk $osDisk $diskPrincipal
+    if ($isolatedDisk) {
+        Assert-PrivateObject $diskDirectory
+        if (-not (Get-Acl -LiteralPath $diskDirectory).AreAccessRulesProtected) {
+            throw 'Unprotected service directory.'
+        }
+        Assert-AssignedDisk $base $diskPrincipal -ReadOnly
+    }
 }
 function Read-PinnedRecord([string]$Name,[string]$Expected) {
     $path=Join-Path $PSScriptRoot $Name
@@ -101,11 +112,20 @@ try {
             $active.serviceDiskName -cne "service-$($active.storageSha256).vhdx") { throw 'Protected service disk required' }
         $serviceDiskName=$active.serviceDiskName
     }
+    $isolatedDisk = $false
     if ($active.PSObject.Properties['serviceDiskLocation']) {
-        if (!$versioned -or $active.serviceDiskLocation -cne 'protected-root-v1') { throw 'Unknown service disk location' }
-        $osDisk=Join-Path $PSScriptRoot $serviceDiskName
+        if (!$versioned -or $active.serviceDiskLocation -cnotin @('protected-root-v1','isolated-disk-v1')) {
+            throw 'Unknown service disk location'
+        }
+        $isolatedDisk = $active.serviceDiskLocation -ceq 'isolated-disk-v1'
+        $diskDirectory = $PSScriptRoot
+        if ($isolatedDisk) {
+            $diskDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) "JarvisValidationDisk-$($active.storageSha256)"
+            $base = Join-Path $diskDirectory 'parent.vhdx'
+        }
+        $osDisk=Join-Path $diskDirectory $serviceDiskName
         $diskPrincipal=[Security.Principal.NTAccount]::new("NT VIRTUAL MACHINE\$VmId").Translate([Security.Principal.SecurityIdentifier])
-        Assert-AssignedDisk $osDisk $diskPrincipal
+        Assert-ServiceDiskAccess
     } else {
         $osDisk=Join-Path (Join-Path $PSScriptRoot $enrolled.vmName) $serviceDiskName
     }
@@ -118,7 +138,7 @@ try {
     if ((Get-Item -LiteralPath $source).Length -gt 140000000 -or (Get-FileHash -LiteralPath $source).Hash -ne $SourceDigest -or
         (Get-FileHash -LiteralPath $base).Hash -ne $enrolled.parentSha256 -or (Get-FileHash -LiteralPath $osDisk).Hash -ne $active.serviceDiskSha256) { throw 'Image mismatch' }
     $vm=Assert-Current
-    if ($active.PSObject.Properties['serviceDiskLocation']) { Assert-AssignedDisk $osDisk $diskPrincipal }
+    if ($active.PSObject.Properties['serviceDiskLocation']) { Assert-ServiceDiskAccess }
     # One irreversible per-disk interlock in addition to the native per-run
     # interlock. Offline abort competes for this exact file even if the boot
     # process has not created its journal-specific start marker yet.
@@ -131,6 +151,7 @@ try {
             $gate.Write($attempt,0,$attempt.Length)
             $gate.Flush($true)
             $vm=Assert-Current
+            Assert-ServiceDiskAccess
         }
         $claim=Join-Path $PSScriptRoot ("start-"+$ClaimDigest+".claim")
         $file=New-LaunchMarker $claim

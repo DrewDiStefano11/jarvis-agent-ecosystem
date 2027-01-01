@@ -102,6 +102,15 @@ $gateArgs = @{
 & $gate @gateArgs
 ```
 
+The installer assigns an empty child of a verified copy of the enrolled OS
+parent in a dedicated per-gate directory. Hyper-V can alter permissions on
+that directory and both disks at assignment. With the VM still Off, the
+installer re-establishes and verifies the private directory, VM-only child
+read/write access, and VM-only parent read access before replacing the empty
+child with the sealed image. No device reassignment follows that replacement.
+The installer records activation only after checking the replacement bytes,
+disk chain, ACLs, and remaining approval window.
+
 Check the Off state, service disk, activation digest and exact attachment ID. Save `MaintenanceSha256`. Select the first stop task for `backend_ruff` and the second for `backend_tests`. Verify all required grants and time remaining before proceeding.
 
 ```powershell

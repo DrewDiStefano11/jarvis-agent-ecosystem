@@ -374,6 +374,8 @@ def test_controller_offline_registry_fails_closed(change):
         "no_storage",
         "versioned",
         "protected_root",
+        "isolated_disk",
+        "unversioned_isolated_disk",
         "unversioned_root",
         "wrong_disk_name",
     ],
@@ -409,14 +411,16 @@ def test_protected_activation_is_bound_to_original_enrollment(case):
         del record["storageSha256"]
     if case in {"protected_root", "unversioned_root"}:
         record["serviceDiskLocation"] = "protected-root-v1"
-    if case in {"versioned", "protected_root"}:
+    if case in {"isolated_disk", "unversioned_isolated_disk"}:
+        record["serviceDiskLocation"] = "isolated-disk-v1"
+    if case in {"versioned", "protected_root", "isolated_disk"}:
         record["serviceDiskName"] = "service-" + "6" * 64 + ".vhdx"
     if case == "wrong_disk_name":
         record["serviceDiskName"] = "service-" + "7" * 64 + ".vhdx"
     raw = json.dumps(record).encode()
     digest = "5" * 64 if case == "digest" else sha256(raw).hexdigest()
-    versioned = case in {"versioned", "wrong_disk_name", "protected_root"}
-    if case in {"ok", "versioned", "protected_root"}:
+    versioned = case in {"versioned", "wrong_disk_name", "protected_root", "isolated_disk"}
+    if case in {"ok", "versioned", "protected_root", "isolated_disk"}:
         _check_activation(
             raw, digest, "2" * 64, enrollment, storage_digest="6" * 64, versioned=versioned
         )
@@ -501,7 +505,7 @@ def test_enrolled_media_lifetime_excludes_uncertain_detach(case, monkeypatch):
 # diagnostic distinguishes failure stages; it never proves host readiness.
 
 
-def _activation_preflight_fixture(tmp_path):
+def _activation_preflight_fixture(tmp_path, disk_location=None):
     import json
     from hashlib import sha256
 
@@ -589,6 +593,8 @@ def _activation_preflight_fixture(tmp_path):
         "storageSha256": storage_digest,
         "serviceDiskName": f"service-{storage_digest}.vhdx",
     }
+    if disk_location is not None:
+        activation["serviceDiskLocation"] = disk_location
     activation_raw = json.dumps(activation).encode()
     activation_digest = sha256(activation_raw).hexdigest()
     (root / f"controller-activation-{activation_digest}.json").write_bytes(activation_raw)
@@ -669,12 +675,12 @@ def _checks_by_name(report):
     return {check.name: check for check in report.checks}
 
 
-def test_activation_preflight_ready_when_all_prerequisites_pass(tmp_path):
+@pytest.mark.parametrize("disk_location", [None, "protected-root-v1", "isolated-disk-v1"])
+def test_activation_preflight_ready_when_all_prerequisites_pass(tmp_path, disk_location):
     from app.validation_runner.activation_preflight import evaluate_activation_preflight
 
-    report = evaluate_activation_preflight(
-        **_preflight_kwargs(_activation_preflight_fixture(tmp_path))
-    )
+    fixture = _activation_preflight_fixture(tmp_path, disk_location=disk_location)
+    report = evaluate_activation_preflight(**_preflight_kwargs(fixture))
     assert report.ready
     assert report.overall.code == "READY_FOR_ACTIVATION"
     assert report.exit_code() == 0

@@ -113,25 +113,30 @@ $guestDir = Join-Path $root $enrolled.vmName
 
 $release = Join-Path $root $scope.release
 $original = Join-Path $guestDir 'guest.vhdx'
-# The inherited ACL of a legacy VM directory is never a custody boundary.
-$service = Join-Path $root "service-$StorageSha256.vhdx"
+# Hyper-V changes the destination disk's ACL, its directory ACL and the
+# parent image ACL during assignment. Only inert copies enter that boundary.
+$diskDirectory = Join-Path (Split-Path -Parent $root) "JarvisValidationDisk-$StorageSha256"
+$service = Join-Path $diskDirectory "service-$StorageSha256.vhdx"
+$serviceBase = Join-Path $diskDirectory 'parent.vhdx'
+$prepared = Join-Path $diskDirectory 'prepared.vhdx'
+$blankBackup = Join-Path $diskDirectory 'inert-backup.vhdx'
 $vmPrincipal = [Security.Principal.NTAccount]::new("NT VIRTUAL MACHINE\$($enrolled.vmId)").Translate([Security.Principal.SecurityIdentifier])
 if ($vmPrincipal.Value -cnotmatch '^S-1-5-83-1-[0-9]+-[0-9]+-[0-9]+-[0-9]+$') { throw 'Unexpected VM principal' }
 $base = Join-Path $root 'noble.vhdx'
-$blank = Join-Path $release "blank-$StorageSha256.vhdx"
 $template = Join-Path $release "assigned-root-$LayoutSha256.ext4"
 $owner = $registered.registration.owner
 if ($registered.journal_id -cne $seal.journal -or $seal.enrollment -cne $enrolled.enrollmentId -or
     $owner.approval_id -cne $scope.validation_approval_id -or $owner.task_id -cne $scope.task_id -or
     $owner.workspace_id -cne $scope.workspace_id -or
-    (-not $SettlementSha256 -and -not $Abort -and ((Test-Path -LiteralPath $service) -or (Test-Path -LiteralPath $blank))) -or
+    (-not $SettlementSha256 -and -not $Abort -and (Test-Path -LiteralPath $diskDirectory)) -or
     (Test-Path -LiteralPath "$root\controller-activation-v1.json")) {
     throw 'Existing effect or foreign task. Preserve evidence for reconciliation.'
 }
-function Assert-AssignedDisk([string]$Path, [Security.Principal.SecurityIdentifier]$Principal) {
+function Assert-AssignedDisk([string]$Path, [Security.Principal.SecurityIdentifier]$Principal, [switch]$ReadOnly) {
     $item = Get-Item -LiteralPath $Path -Force
     $acl = Get-Acl -LiteralPath $Path
     $allowed = [Security.AccessControl.FileSystemRights]'Read, Write, Synchronize'
+    if ($ReadOnly) { $allowed = [Security.AccessControl.FileSystemRights]'Read, Synchronize' }
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $acl.AreAccessRulesProtected -or
         $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') { throw 'Unprotected assigned disk' }
     $access = $false
@@ -142,6 +147,23 @@ function Assert-AssignedDisk([string]$Path, [Security.Principal.SecurityIdentifi
         $access = $true
     }
     if (-not $access) { throw 'Enrolled VM disk access missing' }
+}
+function Set-AssignedDiskAccess([string]$Path, [Security.AccessControl.FileSystemRights]$Rights) {
+    $current = Get-Acl -LiteralPath $Path
+    if (((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $current.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+        throw 'Unexpected service disk owner or link.'
+    }
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($vmPrincipal, $Rights, 'Allow'))
+    [IO.File]::SetAccessControl($Path, $acl)
+}
+function Assert-ServiceDirectory {
+    Assert-PrivateItem $diskDirectory
+    if (-not (Get-Acl -LiteralPath $diskDirectory).AreAccessRulesProtected) {
+        throw 'Unprotected service directory.'
+    }
 }
 if (-not $Abort -and -not $SettlementSha256) {
     foreach ($path in @($release, $template)) { Assert-PrivateItem $path }
@@ -238,7 +260,8 @@ function Close-AssignedStart {
 
 function Restore-AbortedDisk {
     if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Owner console required' }
-    Assert-AssignedDisk $service $vmPrincipal
+    # Abort only returns an off VM to its enrolled disk. It must also work
+    # after assignment stopped before establishing the service disk ACL.
     $null = Get-SafeDisk $service -AllowAssignedMedia
     if ((Read-Host "Type abort $SealSha256 to permanently retire this gate and restore the offline disk") -cne "abort $SealSha256") {
         throw 'Explicit owner confirmation required'
@@ -308,7 +331,7 @@ if ($SettlementSha256) {
         $maintenance.storage_digest -cne $StorageSha256 -or
         $maintenance.supervised.validation_approval_id -cne $scope.validation_approval_id -or
         $maintenance.supervised.queue_id -cne $scope.queue_id -or
-        $activation.serviceDiskLocation -cne 'protected-root-v1' -or
+        $activation.serviceDiskLocation -cne 'isolated-disk-v1' -or
         $activation.serviceDiskName -cne "service-$StorageSha256.vhdx" -or
         $activation.storageSha256 -cne $StorageSha256 -or
         $activation.enrollmentSha256 -cne $enrollmentPin) { throw 'Gate records changed.' }
@@ -425,41 +448,104 @@ function Assert-GateWindow {
 Assert-GateWindow
 $parent = Get-VHD -Path $base
 if ($parent.ParentPath -or $parent.Attached -or $parent.Size -ne 32213303296L -or
-    $parent.Size -gt $enrolled.diskBytes -or [IO.DriveInfo]::new('C:\').AvailableFreeSpace -lt 6GB) {
+    $parent.Size -gt $enrolled.diskBytes -or
+    [IO.DriveInfo]::new('C:\').AvailableFreeSpace -lt (6GB + (Get-Item -LiteralPath $base).Length)) {
     throw 'Unsupported retained Ubuntu image geometry or capacity'
 }
-# Never mount a host volume. Only populate the empty, new differencing file.
-$null = New-VHD -Path $blank -ParentPath $base -Differencing
-Assert-PrivateItem $blank
+$directoryAcl = [Security.AccessControl.DirectorySecurity]::new()
+$directoryPolicy = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+$directoryAcl.SetSecurityDescriptorSddlForm($directoryPolicy)
+[IO.DirectoryInfo]::new($diskDirectory).Create($directoryAcl)
+Assert-ServiceDirectory
+[IO.File]::Copy($base, $serviceBase)
+Assert-PrivateItem $serviceBase
+if ((Get-FileHash -LiteralPath $serviceBase).Hash -ne $enrolled.parentSha256) {
+    throw 'Copied parent image digest mismatch.'
+}
+$null = New-VHD -Path $service -ParentPath $serviceBase -Differencing
+Assert-PrivateItem $service
 function Confirm-Child([string]$path){
  $disk=Get-VHD -Path $path -ErrorAction Stop
- if($disk.VhdType -ne 'Differencing' -or $disk.VhdFormat -ne 'VHDX' -or $disk.ParentPath -ne $base -or $disk.Attached -or $disk.Size -ne $parent.Size -or $disk.LogicalSectorSize -ne 512 -or !(Test-VHD -Path $path -ErrorAction Stop)){throw "Unexpected child $path"}
+ if($disk.VhdType -ne 'Differencing' -or $disk.VhdFormat -ne 'VHDX' -or $disk.ParentPath -ne $serviceBase -or $disk.Attached -or $disk.Size -ne $parent.Size -or $disk.LogicalSectorSize -ne 512 -or !(Test-VHD -Path $path -ErrorAction Stop)){throw "Unexpected child $path"}
  return $disk.BlockSize
 }
-$block=Confirm-Child $blank
-
-$null = Get-SafeDisk $original
-Write-OfflinePartition $blank $template $service $block $seal.partition
-Assert-PrivateItem $service
-if ((Confirm-Child $service) -ne $block) { throw 'Changed disk geometry' }
-$AssignedDiskSha256 = (Get-FileHash -LiteralPath $service).Hash.ToLowerInvariant()
-if ($AssignedDiskSha256 -eq $enrolled.childSha256) { throw 'Invalid service image' }
-$serviceAcl = Get-Acl -LiteralPath $service
-$serviceAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-    $vmPrincipal, [Security.AccessControl.FileSystemRights]'Read, Write, Synchronize', 'Allow'))
-[IO.File]::SetAccessControl($service, $serviceAcl)
+$block = Confirm-Child $service
+$inertDigest = (Get-FileHash -LiteralPath $service).Hash
+Set-AssignedDiskAccess $serviceBase 'Read, Synchronize'
+Set-AssignedDiskAccess $service 'Read, Write, Synchronize'
+Assert-AssignedDisk $serviceBase $vmPrincipal -ReadOnly
 Assert-AssignedDisk $service $vmPrincipal
 $originalDrive = Get-SafeDisk $original
 Assert-GateWindow
-Set-VMHardDiskDrive -VMHardDiskDrive $originalDrive -Path $service
-$null = Get-SafeDisk $service
-Assert-AssignedDisk $service $vmPrincipal
-if ((Get-FileHash -LiteralPath $service).Hash -ne $AssignedDiskSha256) {
-    throw 'Attached disk digest changed. Reconcile the off VM before proceeding.'
+try {
+    Set-VMHardDiskDrive -VMHardDiskDrive $originalDrive -Path $service
+    $null = Get-SafeDisk $service
+    Assert-PrivateItem $root
+    Assert-PrivateItem $start
+    # Re-establish custody while the attached image is still empty and the
+    # disposable parent contains only the pinned OS image.
+    $assignedDirectoryAcl = Get-Acl -LiteralPath $diskDirectory
+    if (((Get-Item -LiteralPath $diskDirectory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $assignedDirectoryAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') {
+        throw 'Unexpected service directory owner or link.'
+    }
+    $directoryAcl = [Security.AccessControl.DirectorySecurity]::new()
+    $directoryAcl.SetSecurityDescriptorSddlForm($directoryPolicy)
+    [IO.Directory]::SetAccessControl($diskDirectory, $directoryAcl)
+    Assert-ServiceDirectory
+    Set-AssignedDiskAccess $serviceBase 'Read, Synchronize'
+    Set-AssignedDiskAccess $service 'Read, Write, Synchronize'
+    Assert-AssignedDisk $serviceBase $vmPrincipal -ReadOnly
+    Assert-AssignedDisk $service $vmPrincipal
+    if ((Get-FileHash -LiteralPath $service).Hash -ne $inertDigest -or
+        (Get-FileHash -LiteralPath $serviceBase).Hash -ne $enrolled.parentSha256) {
+        throw 'Inert disk chain changed during assignment.'
+    }
+    Assert-GateWindow
+    Write-OfflinePartition $service $template $prepared $block $seal.partition
+    Assert-PrivateItem $prepared
+    if ((Confirm-Child $prepared) -ne $block) { throw 'Changed disk geometry' }
+    Set-AssignedDiskAccess $prepared 'Read, Write, Synchronize'
+    Assert-AssignedDisk $prepared $vmPrincipal
+    $AssignedDiskSha256 = (Get-FileHash -LiteralPath $prepared).Hash.ToLowerInvariant()
+    if ($AssignedDiskSha256 -eq $enrolled.childSha256) { throw 'Invalid service image' }
+    $null = Get-SafeDisk $service
+    Assert-GateWindow
+    # Both files are in the same private directory. Replace the offline
+    # placeholder without another Hyper-V device assignment.
+    [IO.File]::Replace($prepared, $service, $blankBackup)
+    Assert-ServiceDirectory
+    Assert-AssignedDisk $service $vmPrincipal
+    Assert-AssignedDisk $serviceBase $vmPrincipal -ReadOnly
+    if ((Confirm-Child $service) -ne $block -or
+        (Get-FileHash -LiteralPath $service).Hash -ne $AssignedDiskSha256 -or
+        (Get-FileHash -LiteralPath $blankBackup).Hash -ne $inertDigest) {
+        throw 'Offline replacement readback failed.'
+    }
+    $null = Get-SafeDisk $service
+    Assert-GateWindow
+} catch {
+    # No activation record exists yet. Restore only the verified, enrolled
+    # disk and retain the disposable directory and original failure.
+    $failedVm = Get-VM -Id ([guid]$enrolled.vmId) -ErrorAction Stop
+    $failedDisk = @(Get-VMHardDiskDrive -VM $failedVm)
+    if ($failedDisk.Count -eq 1 -and $failedDisk[0].Path -eq $service) {
+        $assigned = Get-SafeDisk $service
+        if ((Get-FileHash -LiteralPath $original).Hash -ne $enrolled.childSha256 -or
+            (Get-FileHash -LiteralPath $base).Hash -ne $enrolled.parentSha256) {
+            throw 'Original disk chain changed. Preserve the offline VM for recovery.'
+        }
+        Set-VMHardDiskDrive -VMHardDiskDrive $assigned -Path $original
+    }
+    $null = Get-SafeDisk $original
+    if ((Get-FileHash -LiteralPath $original).Hash -ne $enrolled.childSha256) {
+        throw 'Original disk failed readback after attempted assignment.'
+    }
+    throw
 }
 
 $record = [ordered]@{
-    serviceDiskLocation = 'protected-root-v1'
+    serviceDiskLocation = 'isolated-disk-v1'
     serviceDiskName = "service-$StorageSha256.vhdx"
     role = 'protected-validation'
     enrollmentSha256 = $enrollmentPin
