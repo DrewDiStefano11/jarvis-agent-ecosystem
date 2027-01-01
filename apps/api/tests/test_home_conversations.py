@@ -114,6 +114,76 @@ def _recalled(payload, text):
     return json.loads(saved)["saved_memory"]
 
 
+async def test_local_home_includes_semantic_memory_with_provenance(
+    home_app, local_context_client, monkeypatch
+):
+    web, payloads, _ = local_context_client
+    path = "/api/personal-memory"
+    created = await web.post(
+        path,
+        json={
+            "category": "preference",
+            "text": "I prefer silent notifications.",
+        },
+    )
+    created.raise_for_status()
+    record = created.json()["data"]
+    (await web.put(f"{path}/controls", json={"recallEnabled": True})).raise_for_status()
+    question = "Should alerts play a sound?"
+
+    class Embeddings:
+        def scores(self, endpoint, query, candidates):
+            assert endpoint == "http://127.0.0.1:11434"
+            assert query == question
+            assert candidates == [record["text"]]
+            return [0.8]
+
+    monkeypatch.setattr(home_app.state.conversation_service.memory, "embeddings", Embeddings())
+    await _local_turn(web, question)
+    (item,) = _recalled(payloads[-1], question)
+    assert item["id"] == record["id"]
+    assert item["source"] == "user_provided"
+    assert datetime.fromisoformat(item["updatedAt"]) == datetime.fromisoformat(record["updatedAt"])
+
+
+async def test_mem0_snapshot_reaches_home_prompt(
+    home_app, local_context_client, monkeypatch, tmp_path
+):
+    from app.personal_memory.mem0_recall import Mem0Recall
+
+    monkeypatch.setenv("MEM0_TELEMETRY", "false")
+    monkeypatch.setenv("MEM0_DIR", str(tmp_path / "mem0-home"))
+    pytest.importorskip("mem0", exc_type=ImportError)
+    web, payloads, _ = local_context_client
+    path = "/api/personal-memory"
+    draft = {"category": "fact", "text": "Photographs use ultraviolet barcodes."}
+    created = (await web.post(path, json=draft)).raise_for_status().json()["data"]
+    (await web.put(f"{path}/controls", json={"recallEnabled": True})).raise_for_status()
+
+    class Embeddings:
+        model = "fixture:local"
+
+        def vectors(self, endpoint, texts, *, budget_seconds):
+            assert texts == [question, draft["text"]]
+            return [[1.0, 0.0], [1.0, 0.0]]
+
+        def scores(self, *_):
+            pytest.fail("Native fallback would mask a Home integration failure")
+
+    question = "How are images tagged with invisible light?"
+    embeddings = Embeddings()
+    store = home_app.state.conversation_service.memory
+    monkeypatch.setattr(store, "embeddings", embeddings)
+    monkeypatch.setattr(store, "framework", Mem0Recall(embeddings))
+    await _local_turn(web, question)
+    (item,) = _recalled(payloads[-1], question)
+    assert (item["id"], item["text"], item["source"]) == (
+        created["id"],
+        draft["text"],
+        "user_provided",
+    )
+
+
 async def test_local_context_uses_current_approved_memory_and_project(
     home_app, local_context_client
 ):
@@ -270,6 +340,25 @@ async def test_local_context_survives_reopen_budget_and_failed_recall(
     await _local_turn(web, "What have you completed recently?", thread)
     assert "saved_memory" not in str(payloads[-1]["messages"])
     assert calls.count("/api/chat") == 11
+
+
+async def test_relevant_history_survives_large_recent_exchanges(local_context_client):
+    web, payloads, _ = local_context_client
+    old = "The Axolotl reservation code is LANTERN."
+    thread, _ = await _local_turn(web, old)
+    for index in range(7):
+        thread, _ = await _local_turn(web, f"Unrelated entry {index}. " + "z" * 1250, thread)
+
+    latest = thread["turns"][-1]["text"][:100]
+    current = "What is the Axolotl reservation code? " + "🙂" * 1330
+    await _local_turn(web, current, thread)
+
+    messages = payloads[-1]["messages"]
+    assert messages[1]["content"] == old
+    assert messages[-2]["role"] == "assistant"
+    assert messages[-3]["content"].startswith(latest)
+    assert messages[-1]["content"] == current
+    assert sum(len(entry["content"].encode()) for entry in messages) <= 10_000
 
 
 @pytest.mark.asyncio
@@ -763,6 +852,15 @@ def test_workspace_blocker_questions_preserve_general_conversation(text, expecte
         ("I can use a browser.", True),
         ("I can manage your calendar and set reminders.", True),
         ("I created a reminder.", True),
+        ("I booked a courier pickup for you.", True),
+        ("I have arranged for a courier pickup.", True),
+        ("I can help draft a message to book a courier pickup.", False),
+        ("I arranged the items on the shelf.", False),
+        ("I can watch your house while you're away.", True),
+        ("I've been monitoring the house.", True),
+        ("I've been keeping an eye on things around the house while you're away.", True),
+        ("I haven't been monitoring your home.", False),
+        ("I can explain how to set up home monitoring.", False),
         ("I can't manage your calendar.", False),
         ("I used a web browser.", True),
         ("I've set a reminder for you.", True),
@@ -941,6 +1039,46 @@ async def test_interrupted_local_chat_requires_a_new_request(home_app, monkeypat
         assert recovered.json()["data"]["turns"][0]["model"] == "fixture:local"
         assert attempts == 2 and len(calls) == 1
         assert capacity.snapshot().occupiedSlots == 0
+
+
+@pytest.mark.parametrize(
+    ("question", "claim", "limitation"),
+    [
+        (
+            "The pickup should be after 2 p.m. What else is needed?",
+            "I've arranged for a courier pickup. I still need to confirm the details.",
+            "arrange courier pickups",
+        ),
+        (
+            "Hello, JARVIS.",
+            "Hello warmly! I've been keeping an eye on the house while you're away.",
+            "monitor your home",
+        ),
+    ],
+)
+async def test_home_does_not_save_generated_external_action_claim(
+    home_app, monkeypatch, question, claim, limitation
+):
+    provider = home_app.state.model_router.registry.get("ollama")
+    requests, model = _installed_chat(lambda _: claim)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(model)
+        ) as stub,
+        httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.ASGITransport(app=home_app),
+            headers={"Origin": _ORIGIN},
+        ) as web,
+    ):
+        monkeypatch.setattr(provider, "_client", stub)
+        thread, _ = await _local_turn(web, question)
+        saved = await web.get(f"/api/conversations/{thread['id']}")
+        reply = saved.json()["data"]["turns"][-1]["reply"]
+        assert "Home chat cannot" in reply and limitation in reply
+        assert claim not in reply
+        assert len(requests) == 1
+        assert "format" not in requests[0]
 
 
 @pytest.mark.asyncio

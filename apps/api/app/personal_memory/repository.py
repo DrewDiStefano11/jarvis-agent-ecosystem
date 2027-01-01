@@ -9,6 +9,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from sqlalchemy import case, func, or_, select
+from sqlalchemy.orm import aliased
 
 from app.conversation.repository import VISIBLE_TURN_STATES, ConversationTurnRow
 from app.core.errors import DomainError
@@ -22,6 +23,8 @@ from app.models.personal_memory import (
     MemoryQuery,
     MemoryRecord,
 )
+from app.personal_memory.mem0_recall import MEM0_CANDIDATE_LIMIT, Mem0Recall
+from app.personal_memory.semantic import CANDIDATE_LIMIT, MIN_SIMILARITY, LocalMemoryEmbeddings
 from app.personal_memory.tables import ConversationMemoryRow, MemoryRow, WorkspaceMemoryRow
 
 
@@ -33,12 +36,16 @@ def keywords(query):
     return tuple(dict.fromkeys(re.findall(r"[^\W_]+", normalized(query))))[:8]
 
 
+def word_tokens(text: str | None) -> str:
+    return " " + " ".join(re.findall(r"[^\W_]+", text or "")) + " "
+
+
 def utc(value):
     return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
 
 
-def active(now):
-    return or_(MemoryRow.expires_at.is_(None), MemoryRow.expires_at > now)
+def active(now, row=MemoryRow):
+    return or_(row.expires_at.is_(None), row.expires_at > now)
 
 
 def record(row):
@@ -69,8 +76,16 @@ def matching(columns, terms):
 
 
 class PersonalMemoryRepository:
-    def __init__(self, leases):
+    def __init__(
+        self,
+        leases,
+        *,
+        embeddings: LocalMemoryEmbeddings | None = None,
+        framework: Mem0Recall | None = None,
+    ):
         self.leases = leases
+        self.embeddings = embeddings
+        self.framework = framework
 
     @staticmethod
     def _workspace(session, *, lock=False):
@@ -290,16 +305,37 @@ class PersonalMemoryRepository:
 
     @staticmethod
     def _query(
-        session, filters, *, include_global=False, exclude_category: MemoryCategory | None = None
+        session,
+        filters,
+        *,
+        include_global=False,
+        exclude_category: MemoryCategory | None = None,
+        whole_words=False,
     ):
+        now = datetime.now(UTC)
         query = select(MemoryRow).where(MemoryRow.status == filters.status)
         if filters.status != "superseded":
-            query = query.where(active(datetime.now(UTC)))
+            query = query.where(active(now))
         if filters.projectId is not None:
             scope = MemoryRow.project_id == filters.projectId
             query = query.where(
                 or_(scope, MemoryRow.project_id.is_(None)) if include_global else scope
             )
+            if include_global:
+                # A current project value overrides a workspace default for the same topic.
+                project = aliased(MemoryRow)
+                override = (
+                    select(project.id)
+                    .where(
+                        project.project_id == filters.projectId,
+                        project.status == "active",
+                        project.category == MemoryRow.category,
+                        project.normalized_topic == MemoryRow.normalized_topic,
+                        active(now, project),
+                    )
+                    .exists()
+                )
+                query = query.where(or_(scope, ~override))
         elif filters.scope == "global":
             query = query.where(MemoryRow.project_id.is_(None))
         if filters.category:
@@ -316,9 +352,13 @@ class PersonalMemoryRepository:
             terms = keywords(filters.query)
             if not terms:
                 return []
-            predicate, relevance = matching(
-                (MemoryRow.normalized_text, MemoryRow.normalized_topic), terms
-            )
+            columns = (MemoryRow.normalized_text, MemoryRow.normalized_topic)
+            if whole_words:
+                sqlite = session.connection().connection.driver_connection
+                sqlite.create_function("jarvis_memory_words", 1, word_tokens, deterministic=True)
+                columns = tuple(func.jarvis_memory_words(column) for column in columns)
+                terms = tuple(f" {term} " for term in terms)
+            predicate, relevance = matching(columns, terms)
             query = query.where(predicate).order_by(relevance.desc())
         return session.scalars(
             query.order_by(MemoryRow.updated_at.desc(), MemoryRow.id).limit(filters.limit)
@@ -363,6 +403,8 @@ class PersonalMemoryRepository:
         conversation_id: str | None,
         accept: Callable[[MemoryRecord], bool],
         exclude_category: MemoryCategory | None = None,
+        semantic_endpoint: str | None = None,
+        semantic_query: str | None = None,
     ) -> list[MemoryRecord]:
         """Offer eligible records in rank order and deduplicate only accepted records."""
         if not query.strip():
@@ -381,18 +423,64 @@ class PersonalMemoryRepository:
                 scope="project" if controls.projectId else "global",
                 limit=12,
             )
-            selected = []
-            seen = set()
-            for row in self._query(
-                session, filters, include_global=True, exclude_category=exclude_category
-            ):
-                if row.normalized_text in seen:
-                    continue
-                item = record(row)
-                if accept(item):
-                    selected.append(item)
-                    seen.add(row.normalized_text)
-            return selected
+            lexical = self._query(
+                session,
+                filters,
+                include_global=True,
+                exclude_category=exclude_category,
+                whole_words=semantic_endpoint is not None,
+            )
+            candidates = []
+            if self.embeddings and semantic_endpoint and semantic_query:
+                limit = MEM0_CANDIDATE_LIMIT if self.framework else CANDIDATE_LIMIT
+                recent = self._query(
+                    session,
+                    filters.model_copy(update={"query": None, "limit": limit}),
+                    include_global=True,
+                    exclude_category=exclude_category,
+                )
+                distinct = {}
+                for row in [*lexical, *recent]:
+                    key = row.project_id, row.normalized_text
+                    if key not in distinct:
+                        distinct[key] = row
+                candidates = list(distinct.values())[:limit]
+
+        ranked = lexical
+        if candidates and self.embeddings and semantic_endpoint and semantic_query:
+            inputs = [f"{row.topic}. {row.text}" if row.topic else row.text for row in candidates]
+            positions = (
+                self.framework.rank(semantic_endpoint, semantic_query, inputs)
+                if self.framework
+                else None
+            )
+            if positions is None:
+                scores = self.embeddings.scores(
+                    semantic_endpoint,
+                    semantic_query,
+                    inputs[:CANDIDATE_LIMIT],
+                )
+                positions = [
+                    index
+                    for index in sorted(range(len(scores)), key=lambda i: -scores[i])
+                    if scores[index] >= MIN_SIMILARITY
+                ]
+            # Keep keyword matches first and supplement with relevant paraphrases.
+            lexical_ids = {row.id for row in lexical}
+            related = (candidates[index] for index in positions)
+            ranked = [*lexical, *(row for row in related if row.id not in lexical_ids)]
+        selected = []
+        seen = set()
+        for row in ranked:
+            if row.normalized_text in seen:
+                continue
+            item = record(row)
+            if accept(item):
+                selected.append(item)
+                seen.add(row.normalized_text)
+                if len(selected) == filters.limit:
+                    break
+        return selected
 
     def search_conversations(self, filters):
         terms = keywords(filters.query)

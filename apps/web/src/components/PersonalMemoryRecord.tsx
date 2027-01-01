@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
-  explainMemoryError, memoryActions, memoryCategories, memorySources,
-  type MemoryCategory, type MemoryDraft, type MemoryRecord, type ConversationMatch,
+  explainMemoryError, memoryActions, memoryCategories, memoryDraftFromTurn, memorySources,
+  type MemoryCategory, type MemoryDraft, type MemoryRecord, type MemoryTurnSource,
 } from '../state/personalMemory'
 import { ActionDrawer } from './ActionDrawer'
 
@@ -24,20 +24,38 @@ export function PersonalMemoryRecord({
   record, source, projects, onClose, onSaved, onOpenConversation,
 }: {
   record?: MemoryRecord
-  source?: ConversationMatch
+  source?: MemoryTurnSource
   projects: ProjectOption[]
   onClose: () => void
   onSaved: () => void
-  onOpenConversation: (id: string) => void
+  onOpenConversation?: (id: string) => void
 }) {
-  const [body, setBody] = useState(record?.text ?? '')
-  const [category, setCategory] = useState<MemoryCategory>(record?.category ?? 'fact')
+  const extracted = source?.userText ? memoryDraftFromTurn(source.userText) : undefined
+  const [body, setBody] = useState(record?.text ?? extracted?.text ?? '')
+  const [category, setCategory] = useState<MemoryCategory>(record?.category ?? extracted?.category ?? 'fact')
   const [topic, setTopic] = useState(record?.topic ?? '')
   const [projectId, setProjectId] = useState(record?.projectId ?? source?.projectId ?? '')
   const [expires, setExpires] = useState(localDateTime(record?.expiresAt))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
+
+  const needsScope = Boolean(source && source.projectId === undefined)
+  const [scopeLoaded, setScopeLoaded] = useState(!needsScope)
+
+  useEffect(() => {
+    if (!source || !needsScope) return
+    const controller = new AbortController()
+    void memoryActions.getConversationControls(source.conversationId, controller.signal).then(
+      controls => {
+        if (controller.signal.aborted) return
+        setProjectId(controls.projectId ?? '')
+        setScopeLoaded(true)
+      },
+      caught => { if (!controller.signal.aborted) setError(explainMemoryError(caught)) },
+    )
+    return () => controller.abort()
+  }, [needsScope, source])
 
   async function mutate(operation: () => Promise<unknown>) {
     setBusy(true)
@@ -54,6 +72,7 @@ export function PersonalMemoryRecord({
 
   function save(event: FormEvent) {
     event.preventDefault()
+    if (!scopeLoaded) return
     const draft: MemoryDraft = {
       text: body.trim(),
       category,
@@ -80,7 +99,12 @@ export function PersonalMemoryRecord({
           </dl>
         )}
         {source && <p>Source conversation · {source.title}</p>}
-        {record?.conversationId && (
+        {extracted?.text && <p>Review the excerpt and choose what to save.</p>}
+        {record && record.source !== 'user_provided' && (
+          <p>This memory may be uncertain. Review its source conversation before relying on it.</p>
+        )}
+        {!scopeLoaded && !error && <p role="status">Loading conversation project…</p>}
+        {record?.conversationId && onOpenConversation && (
           <button type="button" className="secondary" onClick={() => { if (record.conversationId) onOpenConversation(record.conversationId) }}>
             Open source conversation
           </button>
@@ -119,7 +143,7 @@ export function PersonalMemoryRecord({
               </>
             )}
             <label>Expires<input type="datetime-local" value={expires} onChange={event => setExpires(event.target.value)} /></label>
-            <button className="primary" disabled={busy || !body.trim()}>{record ? 'Save correction' : 'Save memory'}</button>
+            <button className="primary" disabled={busy || !scopeLoaded || !body.trim()}>{record ? 'Save correction' : 'Save memory'}</button>
           </form>
         )}
         {record && (confirmDelete ? (

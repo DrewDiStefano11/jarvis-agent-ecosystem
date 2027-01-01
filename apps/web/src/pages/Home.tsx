@@ -10,10 +10,12 @@ import { HomeDocumentAnswer } from '../components/HomeDocumentAnswer'
 import { HomeAtmosphereCanvas } from '../components/HomeAtmosphereCanvas'
 import { IntelligenceCore, type IntelligenceState } from '../components/IntelligenceCore'
 import { NavIcon } from '../components/NavIcon'
+import { PersonalMemoryRecord } from '../components/PersonalMemoryRecord'
 import { PlanningOutput } from '../components/PlanningOutput'
 import { SelectMenu } from '../components/SelectMenu'
 import { useAppStore } from '../state/AppStore'
 import { readHomePrefs } from '../state/homePreferences'
+import type { MemoryTurnSource } from '../state/personalMemory'
 import { subjectFor } from '../state/projects'
 import { projectTitle, projectVisual } from '../state/projectVisual'
 import { isSeededGoal } from '../state/goalProvenance'
@@ -63,6 +65,8 @@ export function Home() {
   const initialPrefs = readHomePrefs()
   const motionLevel = initialPrefs.motionLevel
   const [memoryThreadId, setMemoryThreadId] = useState<string | null>(null)
+  const [memorySource, setMemorySource] = useState<MemoryTurnSource | null>(null)
+  const [savedMemoryTurnId, setSavedMemoryTurnId] = useState<string | null>(null)
   const [subject, setSubject] = useState('')
   const [filter, setFilter] = useState('')
   const [continuingId, setContinuingId] = useState<string | null>(null)
@@ -86,6 +90,9 @@ export function Home() {
   const { refresh } = goals
   const refreshChats = chat?.refresh
   const chatThread = chat?.selected
+  const memoryProjects = [...new Set(tasks.flatMap(task => task.projectId ? [task.projectId] : []))]
+    .sort().map(id => ({ id, title: projectTitle(id) }))
+  if (memorySource && memorySource.conversationId !== chatThread?.id) setMemorySource(null)
   const acceptedWorkScope = results.reviewerScope
   if (acceptedWork && (acceptedWork.conversationId !== chatThread?.id || acceptedWork.actorId !== acceptedWorkScope?.actorId)) {
     setAcceptedWork(null)
@@ -566,10 +573,19 @@ export function Home() {
               <ConversationMemoryScope
                 key={chatThread.id}
                 id={chatThread.id}
-                projects={[...new Set(tasks.flatMap(task => task.projectId ? [task.projectId] : []))]
-                  .sort().map(id => ({ id, title: projectTitle(id) }))}
+                projects={memoryProjects}
                 onClose={() => setMemoryThreadId(null)}
                 onSaved={() => setMemoryThreadId(null)}
+              />
+            )}
+            {memorySource?.conversationId === chatThread.id && (
+              <PersonalMemoryRecord
+                key={memorySource.turnId} source={memorySource} projects={memoryProjects}
+                onClose={() => setMemorySource(null)}
+                onSaved={() => {
+                  setSavedMemoryTurnId(memorySource.turnId)
+                  setMemorySource(null)
+                }}
               />
             )}
             <div className="chat-scroll-region">
@@ -581,6 +597,16 @@ export function Home() {
                       <article className="chat-bubble-user">
                         <div className="chat-turn-meta"><span>You</span></div>
                         <p>{turn.text}</p>
+                        {!isShowcase && !turn.documentGrounded && !turn.documentAnswer && (
+                          <button type="button" className="secondary" aria-haspopup="dialog"
+                            onClick={() => setMemorySource({
+                              conversationId: chatThread.id, turnId: turn.id,
+                              title: chatThread.title, userText: turn.text,
+                            })}>
+                            Save as memory
+                          </button>
+                        )}
+                        {savedMemoryTurnId === turn.id && <small role="status">Memory saved</small>}
                       </article>
                     </div>
                     <article className="chat-assistant-card" aria-label="Jarvis reply">
