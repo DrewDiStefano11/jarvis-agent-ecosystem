@@ -301,6 +301,7 @@ class TaskLeaseRepository:
         task_id: str | None = None,
         *,
         commit_guard=None,
+        on_lease_prepared: Callable[[TaskLease], None] | None = None,
     ) -> tuple[Task, TaskLease] | None:
         self.recover_expired_leases()
         with self._write() as session:
@@ -485,8 +486,13 @@ class TaskLeaseRepository:
                     "recoveryCheckpointId": recovery_checkpoint_id,
                 },
             )
+            prepared_lease = self._lease(lease, recovery_checkpoint_id)
+            # Let the owning caller retain cleanup proof before commit or reload can fail.
+            # The callback only records proof. Work must still wait for acquisition to return.
+            if on_lease_prepared is not None:
+                on_lease_prepared(prepared_lease)
         self.repository.reload()
-        return self.repository.tasks[task.id], self._lease(lease, recovery_checkpoint_id)
+        return self.repository.tasks[task.id], prepared_lease
 
     def assert_current(
         self,
@@ -915,22 +921,18 @@ class TaskLeaseRepository:
         self.repository.reload()
         return self.repository.tasks[task_id]
 
-    def recover_expired_leases(self) -> int:
+    def recover_expired_leases(self, *, task_id: str | None = None) -> int:
         now = datetime.now(UTC)
+        expired = select(TaskLeaseRow).where(TaskLeaseRow.expires_at <= now)
+        if task_id is not None:
+            expired = expired.where(TaskLeaseRow.task_id == task_id)
         with self.session_factory() as session:
-            has_expired = session.scalar(
-                select(TaskLeaseRow.task_id).where(TaskLeaseRow.expires_at <= now).limit(1)
-            )
-        if has_expired is None:
-            return 0
+            if session.scalar(expired.with_only_columns(TaskLeaseRow.task_id).limit(1)) is None:
+                return 0
         recovered = 0
         with self._write() as session:
             leases = list(
-                session.scalars(
-                    select(TaskLeaseRow)
-                    .where(TaskLeaseRow.expires_at <= now)
-                    .order_by(TaskLeaseRow.expires_at, TaskLeaseRow.task_id)
-                )
+                session.scalars(expired.order_by(TaskLeaseRow.expires_at, TaskLeaseRow.task_id))
             )
             for lease in leases:
                 task = session.get(TaskRow, lease.task_id)

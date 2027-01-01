@@ -115,14 +115,35 @@ def require(ok):
         )
 
 
+class ConfirmationDeclined(DomainError):
+    def __init__(self):
+        super().__init__("OWNER_TRIAL_REFUSED", "The operator declined the current operation.", 409)
+
+
 def consent(operation, value, pin=None):
     if hasattr(value, "model_dump"):
         value = value.model_dump(mode="json")
     expected = pin or digest(value)
     text = json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2)
     require(sys.stdin.isatty() and sys.stdout.isatty() and '"lease_token"' not in text)
-    print(json.dumps({"operation": operation, "approval": expected}), text, sep="\n")
-    require(input(f"Confirm {operation} with the reviewed SHA-256 > ").strip() == expected)
+    print(text)
+    approval = f"approve {expected}"
+    while True:
+        print(f"\nCurrent operation: {operation}\nApproval input: {approval}")
+        try:
+            response = input(f"Approve {operation}, or type decline > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise ConfirmationDeclined() from None
+        if response == approval:
+            return
+        if response == "decline":
+            raise ConfirmationDeclined()
+        if response:
+            print(
+                "Input did not match this operation. Copy its full approval line after the label."
+            )
+        else:
+            print("No approval entered. The same operation is still waiting.")
 
 
 def _identity(app, key, role, brief):
@@ -198,6 +219,7 @@ async def enroll(app, release, repository, base, coding):
         "additionalSpendingCents": 0,
     }
     consent("enroll three isolated identities and submit these tasks", scope)
+    require(datetime.now(UTC) < until)
     owner = _identity(
         app, "owner-review", "reviewer", "Interactive Windows owner " + release.operator_sid
     )
@@ -239,9 +261,8 @@ async def enroll(app, release, repository, base, coding):
     return owner, source, stop, tuple(task.id for _, task in goals)
 
 
-def workspace(app, actor, operator, task, base):
+def workspace(app, actor, operator, run, base):
     runtime = app.state.agent_runtime_service
-    run = owner_run.claim(runtime, app.state.task_leases, actor, task, maintenance=False)
     service = app.state.self_build_workspace_service
     intent = WorkspaceIntent(repository_id="jarvis", runtime_run_id=run.run_id, base_sha=base)
     plan = service.preview(actor, intent)
@@ -555,7 +576,7 @@ def application(directory, repository, release, coding, *, owner=None):
         app.state.engine.dispose()
 
 
-async def exercise(directory, release, base, coding):
+async def exercise(directory, release, base, coding, persist_scope):
     repository = RepositoryPolicy(
         repository_identity=REPO,
         primary_root=str(directory / "source"),
@@ -587,35 +608,72 @@ async def exercise(directory, release, base, coding):
         app.state.remote_control_service.access.authorize(operator, "control")
         actor = runtime.authenticate_actor(source)
         task = app.state.repository.get_task_durable(tasks[0])
-        workspace_id, authority = workspace(app, actor, operator, task, base)
-        result, mutation = await propose(app, actor, operator, workspace_id, authority, coding)
-        queued, approval = review(app, actor, operator, workspace_id, authority, result, mutation)
-        scope = SupervisedValidation(
-            **release.model_dump(exclude={"git_sha256"}),
-            task_id=tasks[0],
-            source_actor_id=source,
-            workspace_id=workspace_id,
-            queue_id=queued.queue_id,
-            purpose="review",
-            validation_approval_id=approval.approval_id,
-            execution_plan_hash=approval.plan.execution_plan_hash,
-            maintenance_actor_id=stop,
-            maintenance_task_ids=tasks[1:],
-            command_key_id="owner-command",
-            observation_key_id="owner-observation",
-        )
-        profile = ProtectedRuntimeProfile(
-            database=directory / "data" / "trial.db",
-            database_owner=release.operator_sid,
-            operator_id=owner,
-            repositories={"jarvis": repository},
-            git_executable=GIT,
-            git_sha256=release.git_sha256,
-            collector_id="owner-validator",
-            receipt_key_id="owner-collector",
-            supervised=scope,
-        )
-        return profile
+        leases = app.state.task_leases
+        acquired = None
+
+        def record_acquisition(claimed):
+            nonlocal acquired
+            acquired = claimed
+
+        try:
+            run = owner_run.claim(
+                runtime,
+                leases,
+                actor,
+                task,
+                maintenance=False,
+                on_lease_prepared=record_acquisition,
+            )
+            workspace_id, authority = workspace(app, actor, operator, run, base)
+            result, mutation = await propose(app, actor, operator, workspace_id, authority, coding)
+            queued, approval = review(
+                app, actor, operator, workspace_id, authority, result, mutation
+            )
+            scope = SupervisedValidation(
+                **release.model_dump(exclude={"git_sha256"}),
+                task_id=tasks[0],
+                source_actor_id=source,
+                workspace_id=workspace_id,
+                queue_id=queued.queue_id,
+                purpose="review",
+                validation_approval_id=approval.approval_id,
+                execution_plan_hash=approval.plan.execution_plan_hash,
+                maintenance_actor_id=stop,
+                maintenance_task_ids=tasks[1:],
+                command_key_id="owner-command",
+                observation_key_id="owner-observation",
+            )
+            profile = ProtectedRuntimeProfile(
+                database=directory / "data" / "trial.db",
+                database_owner=release.operator_sid,
+                operator_id=owner,
+                repositories={"jarvis": repository},
+                git_executable=GIT,
+                git_sha256=release.git_sha256,
+                collector_id="owner-validator",
+                receipt_key_id="owner-collector",
+                supervised=scope,
+            )
+            return profile, persist_scope(profile)
+        except (Exception, asyncio.CancelledError):
+            # Until scope delivery, this console holds the original source proof.
+            try:
+                await app.state.remote_control_service.system_control(
+                    operator, app.state.simulator, stop=True
+                )
+            except Exception:
+                print("Could not record the trial emergency stop.", file=sys.stderr)
+            if acquired is not None:
+                try:
+                    try:
+                        leases.release_lease(task.id, **acquired.proof())
+                    except DomainError as exc:
+                        if exc.code != "TASK_LEASE_LOST":
+                            raise
+                        leases.recover_expired_leases(task_id=task.id)
+                except Exception:
+                    print("Could not reconcile the trial source lease.", file=sys.stderr)
+            raise
 
 
 async def stop_trial(directory, owner, sid):
@@ -736,11 +794,24 @@ def main():
 
             with _private_creation(sid) as (_, create, security, kernel):
                 _write_new(db, b"", sha256(b"").hexdigest(), sid, create, security, kernel, guard)
-                profile = asyncio.run(exercise(directory, release, args.base, args.coding_sha256))
-                raw = profile.model_dump_json().encode("utf-8")
-                pin = sha256(raw).hexdigest()
-                _write_new(
-                    directory / "review-scope.json", raw, pin, sid, create, security, kernel, guard
+
+                def persist_scope(profile):
+                    raw = profile.model_dump_json().encode("utf-8")
+                    scope_pin = sha256(raw).hexdigest()
+                    _write_new(
+                        directory / "review-scope.json",
+                        raw,
+                        scope_pin,
+                        sid,
+                        create,
+                        security,
+                        kernel,
+                        guard,
+                    )
+                    return scope_pin
+
+                profile, pin = asyncio.run(
+                    exercise(directory, release, args.base, args.coding_sha256, persist_scope)
                 )
         print(
             json.dumps(
