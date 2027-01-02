@@ -2627,6 +2627,45 @@ def test_native_hyperv_malformed_response_is_sanitized(hyperv_binding, payload):
     assert "private-native-message" not in str(caught.value)
 
 
+def test_native_hyperv_child_uses_the_os_computer_name(tmp_path, monkeypatch, hyperv_binding):
+    import socket
+    from contextlib import nullcontext
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from app.validation_runner import hyper_v
+
+    system_root = tmp_path / "Windows"
+    executable = system_root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    monkeypatch.setenv("COMPUTERNAME", "inherited-name")
+    monkeypatch.setattr(hyper_v, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(socket, "gethostname", lambda: "local-host")
+    monkeypatch.setattr(hyper_v, "pinned_image", lambda *_: nullcontext({}))
+
+    def launch(_argv, *, env, **_kwargs):
+        assert env == {
+            "COMPUTERNAME": "local-host",
+            "SystemRoot": str(system_root),
+            "WINDIR": str(system_root),
+            "PATH": str(system_root / "System32"),
+            "PSModulePath": str(executable.parent / "Modules"),
+        }
+        return nullcontext(
+            SimpleNamespace(stdout=BytesIO(b"{}"), stderr=BytesIO(), poll=lambda: 0, returncode=0)
+        )
+
+    monkeypatch.setattr(hyper_v, "limited_process", launch)
+    transport = hyper_v.NativeHyperVTransport(
+        executable=executable,
+        executable_digest="a" * 64,
+        script=tmp_path / "control.ps1",
+        script_digest="b" * 64,
+        system_root=system_root,
+        authority_check=lambda *_: None,
+    )
+    assert transport.invoke(hyperv_binding, "inspect") == {}
+
+
 def test_real_hyperv_operator_enrolled_vm_configuration_only():
     """Opt-in read-only real VM check. No creation/start/source execution occurs."""
     import json

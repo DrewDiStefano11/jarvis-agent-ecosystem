@@ -113,6 +113,8 @@ disk chain, ACLs, and remaining approval window.
 
 Check the Off state, service disk, activation digest and exact attachment ID. Save `MaintenanceSha256`. Select the first stop task for `backend_ruff` and the second for `backend_tests`. Verify all required grants and time remaining before proceeding.
 
+The controller supplies the Windows hostname to its bounded PowerShell child so the Hyper-V cmdlets can address the local host. If `VM_INSPECTION_FAILED` blocks preflight, a successful interactive inspection confirms VM state only. Use the protected abort procedure if the gate cannot proceed.
+
 ```powershell
 $env:JARVIS_PROTECTED_MAINTENANCE_SHA256 = $MaintenanceSha256
 & $ControllerPython @ctl arm --begin-task $StopTask --run-attachment $Attachment

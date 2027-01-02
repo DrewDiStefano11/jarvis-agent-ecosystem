@@ -7,6 +7,7 @@ the app. A VM/resource observation cannot produce a passing command receipt.
 import json
 import os
 import re
+import socket
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -150,6 +151,8 @@ class NativeHyperVTransport:
                 error.set()
 
         try:
+            # Hyper-V cmdlets need the local machine name even in the restricted child environment.
+            env["COMPUTERNAME"] = socket.gethostname()
             # Both image and script (including ancestors) stay pinned through exit.
             with (
                 pinned_image(script, script_digest),
